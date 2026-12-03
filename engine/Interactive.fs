@@ -10,6 +10,10 @@ let mutable private nodeRegistry: Map<NodeId, DomNode> = Map.empty
 /// Track currently hovered node for change detection
 let mutable private currentHoveredNodeId: NodeId option = None
 
+// Pointer moves typically stay over the same icon. Key by the immutable layout
+// box, not its node ID: a new layout can change its viewport, style or paths.
+let mutable private lastSvgScene: (MLayoutBox * SvgLayout.Scene) option = None
+
 /// Register a node in the registry
 let rec registerNode (node: DomNode) : unit =
     nodeRegistry <- Map.add node.id node nodeRegistry
@@ -20,6 +24,7 @@ let rec registerNode (node: DomNode) : unit =
 let clearRegistry () =
     nodeRegistry <- Map.empty
     currentHoveredNodeId <- None
+    lastSvgScene <- None
 
 /// Get a node by ID from the registry
 let getNodeById (nodeId: NodeId) : DomNode option =
@@ -57,10 +62,29 @@ let private permitsChildHit x y boxX boxY (box: MLayoutBox) =
 let rec hitTest (x: float) (y: float) (box: MLayoutBox) (absX: float) (absY: float) : NodeId option =
     let boxX = absX + box.x
     let boxY = absY + box.y
+    match SvgLayout.outerMatrix box with
+    | None -> hitInBox x y box boxX boxY
+    | Some m ->
+        match Browser.Svg.Geometry.invertPoint m (x - boxX, y - boxY) with
+        | Some (lx, ly) -> hitInBox (lx + boxX) (ly + boxY) box boxX boxY
+        | None -> None
+
+and private hitInBox x y (box: MLayoutBox) boxX boxY =
 
     let inside = x >= boxX && x < boxX + box.width && y >= boxY && y < boxY + box.height
     let hitChild =
-        if permitsChildHit x y boxX boxY box then
+        if box.tag = "svg" then
+            if not inside then None
+            else
+                let scene =
+                    match lastSvgScene with
+                    | Some (previous, scene) when obj.ReferenceEquals(previous, box) -> scene
+                    | _ ->
+                        let scene = SvgLayout.build box
+                        lastSvgScene <- Some (box, scene)
+                        scene
+                SvgLayout.hit scene (x - boxX) (y - boxY) |> Option.map (fun shape -> shape.nodeId)
+        elif permitsChildHit x y boxX boxY box then
             // Children paint in source order; retain the last hit without
             // allocating a reversed child list at every visited box.
             box.children |> List.fold (fun found child ->
@@ -70,7 +94,9 @@ let rec hitTest (x: float) (y: float) (box: MLayoutBox) (absX: float) (absY: flo
         else None
     match hitChild with
     | Some _ -> hitChild
-    | None when inside && box.nodeId > 0 -> Some box.nodeId
+    | None when inside && box.nodeId > 0 && box.style.PointerEvents <> Some "none" &&
+                box.style.Visibility <> Some Browser.Style.VisibilityHidden &&
+                box.style.Visibility <> Some Browser.Style.VisibilityCollapse -> Some box.nodeId
     | None -> None
 
 /// Hit test to find which text node and character offset is under a point

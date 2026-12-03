@@ -207,27 +207,41 @@ let private toFilter (f: DrawOp.Filter) : R.Filter =
 // Main translation
 // ============================================================================
 
+type private CommandScope =
+    | SavedState of RenderState
+    | TransformGroup of R.Matrix3x2 * ResizeArray<Rbt.Renderer.Cmd>
+    | ClipGroup of R.PathSeg list * RenderState * ResizeArray<Rbt.Renderer.Cmd>
+    | FilterGroup of R.Filter list * ResizeArray<Rbt.Renderer.Cmd>
+
 /// Translate a list of DrawOps into a Rbt.Renderer.Cmd list
 let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
-    let state = createState()
-    let stateStack = System.Collections.Generic.Stack<RenderState>()
-    let cmds = ResizeArray<Rbt.Renderer.Cmd>()
+    let mutable state = createState()
+    let mutable cmds = ResizeArray<Rbt.Renderer.Cmd>()
+    let mutable scopes : CommandScope list = []
 
-    // For nested clip/layer tracking
-    let clipStack = System.Collections.Generic.Stack<ResizeArray<Rbt.Renderer.Cmd>>()
-    let clipShapeStack = System.Collections.Generic.Stack<R.PathSeg list>()
-    let layerStack = System.Collections.Generic.Stack<ResizeArray<Rbt.Renderer.Cmd> * DrawOp.Filter list>()
-
-    // Transform tracking: stack of (transform, commandBuffer) for Save/Restore pairs with transforms
-    let transformStack = System.Collections.Generic.Stack<R.Matrix3x2 * ResizeArray<Rbt.Renderer.Cmd>>()
-    let mutable currentTransform = R.Matrix3x2.identity
-
-    let output () =
-        if transformStack.Count > 0 then snd (transformStack.Peek())
-        elif clipStack.Count > 0 then clipStack.Peek()
-        else cmds
-
-    let emit cmd = (output()).Add(cmd)
+    // A clip opened inside a translated sticky box belongs to that transform,
+    // not beside it. Conversely a viewBox transform inside an SVG viewport
+    // clip moves the contents, not the clip. Preserve opening order for both.
+    let push scope =
+        scopes <- scope :: scopes
+        cmds <- ResizeArray()
+    let transform matrix =
+        if matrix <> R.Matrix3x2.identity then
+            match scopes with
+            | TransformGroup (prior, parent) :: rest when cmds.Count = 0 ->
+                scopes <- TransformGroup (R.Matrix3x2.multiply matrix prior, parent) :: rest
+            | _ -> push (TransformGroup (matrix, cmds))
+    let rec closeTransforms () =
+        match scopes with
+        | TransformGroup (matrix, parent) :: rest ->
+            if cmds.Count > 0 then
+                if matrix = R.Matrix3x2.identity then parent.AddRange cmds
+                else parent.Add(Rbt.Renderer.Cmd.Group(matrix, 1.0, List.ofSeq cmds))
+            cmds <- parent
+            scopes <- rest
+            closeTransforms ()
+        | _ -> ()
+    let emit cmd = cmds.Add(cmd)
     // An image under the current opacity: nothing at 0, an opacity filter below 1.
     let emitImage cmd =
         if state.Opacity <= 0.0 then ()
@@ -237,48 +251,34 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
     for op in ops do
         match op with
         | Save ->
-            stateStack.Push(copyState state)
-            // Push transform context: save current transform and start a new command buffer
-            transformStack.Push(currentTransform, ResizeArray<Rbt.Renderer.Cmd>())
+            scopes <- SavedState (copyState state) :: scopes
 
-        | Restore ->
-            if stateStack.Count > 0 then
-                let s = stateStack.Pop()
-                state.FillColor <- s.FillColor
-                state.StrokeColor <- s.StrokeColor
-                state.LineWidth <- s.LineWidth
-                state.StrokeCap <- s.StrokeCap
-                state.StrokeJoin <- s.StrokeJoin
-                state.DashArray <- s.DashArray
-                state.DashOffset <- s.DashOffset
-                state.Opacity <- s.Opacity
-                state.FontFamilies <- s.FontFamilies
-                state.FontSize <- s.FontSize
-                state.FontWeight <- s.FontWeight
-                state.FontItalic <- s.FontItalic
-            // Pop transform context and wrap in Group if non-identity
-            if transformStack.Count > 0 then
-                let (savedTransform, buffer) = transformStack.Pop()
-                let childCmds = buffer |> Seq.toList
-                if currentTransform <> savedTransform && childCmds.Length > 0 then
-                    // Compute relative transform (savedTransform^-1 * currentTransform)
-                    let relTransform =
-                        if savedTransform = R.Matrix3x2.identity then currentTransform
-                        else R.Matrix3x2.multiply currentTransform (R.Matrix3x2.inverse savedTransform)
-                    emit (Rbt.Renderer.Cmd.Group(relTransform, 1.0, childCmds))
-                else
-                    for cmd in childCmds do emit cmd
-                currentTransform <- savedTransform
+        | Restore | RestoreClip | RestoreLayer ->
+            closeTransforms ()
+            match scopes with
+            | SavedState saved :: rest ->
+                state <- saved
+                scopes <- rest
+            | ClipGroup (path, saved, parent) :: rest ->
+                parent.Add(Rbt.Renderer.Cmd.Clip(path, R.NonZero, List.ofSeq cmds))
+                cmds <- parent
+                state <- saved
+                scopes <- rest
+            | FilterGroup (filters, parent) :: rest ->
+                parent.Add(Rbt.Renderer.Cmd.Filtered(filters, List.ofSeq cmds))
+                cmds <- parent
+                scopes <- rest
+            | _ -> ()
 
         | Translate(tx, ty) ->
-            currentTransform <- R.Matrix3x2.multiply (R.Matrix3x2.translate tx ty) currentTransform
+            transform (R.Matrix3x2.translate tx ty)
         | Rotate angle ->
-            currentTransform <- R.Matrix3x2.multiply (R.Matrix3x2.rotate (angle * System.Math.PI / 180.0)) currentTransform
+            transform (R.Matrix3x2.rotate (angle * System.Math.PI / 180.0))
         | Scale(sx, sy) ->
-            currentTransform <- R.Matrix3x2.multiply (R.Matrix3x2.scale sx sy) currentTransform
+            transform (R.Matrix3x2.scale sx sy)
         | Skew(_, _) -> ()
         | ConcatMatrix(a, b, c, d, e, f) ->
-            currentTransform <- R.Matrix3x2.multiply { M11 = a; M12 = b; M21 = c; M22 = d; DX = e; DY = f } currentTransform
+            transform { M11 = a; M12 = b; M21 = c; M22 = d; DX = e; DY = f }
 
         | SetFillColor c ->
             state.FillColor <- toColor c
@@ -311,29 +311,10 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
             state.Opacity <- opacity
 
         | SaveClip(x, y, w, h) ->
-            let inner = ResizeArray<Rbt.Renderer.Cmd>()
-            clipStack.Push(inner)
-            clipShapeStack.Push(rectPath x y w h)
-            stateStack.Push(copyState state)
+            push (ClipGroup (rectPath x y w h, copyState state, cmds))
 
         | SaveClipPath pathData ->
-            let inner = ResizeArray<Rbt.Renderer.Cmd>()
-            clipStack.Push(inner)
-            clipShapeStack.Push(parseSvgPath pathData)
-            stateStack.Push(copyState state)
-
-        | RestoreClip ->
-            if clipStack.Count > 0 then
-                let inner = clipStack.Pop()
-                let clipPath = if clipShapeStack.Count > 0 then clipShapeStack.Pop() else rectPath 0.0 0.0 99999.0 99999.0
-                let clipCmds = Seq.toList inner
-                emit (Rbt.Renderer.Cmd.Clip(clipPath, R.NonZero, clipCmds))
-                if stateStack.Count > 0 then
-                    let s = stateStack.Pop()
-                    state.FillColor <- s.FillColor
-                    state.StrokeColor <- s.StrokeColor
-                    state.LineWidth <- s.LineWidth
-                    state.Opacity <- s.Opacity
+            push (ClipGroup (parseSvgPath pathData, copyState state, cmds))
 
         | DrawOp.FillRect(x, y, w, h) ->
             let color = applyOpacity state.Opacity state.FillColor
@@ -571,16 +552,10 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
             emit (Rbt.Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
 
         | SaveLayerWithFilters(_x, _y, _w, _h, filters) ->
-            let inner = ResizeArray<Rbt.Renderer.Cmd>()
-            layerStack.Push(inner, filters)
-            clipStack.Push(inner)
-            clipShapeStack.Push(rectPath 0.0 0.0 99999.0 99999.0)
+            push (FilterGroup (List.map toFilter filters, cmds))
 
         | SaveLayerWithBlur blurRadius ->
-            let inner = ResizeArray<Rbt.Renderer.Cmd>()
-            layerStack.Push(inner, [DrawOp.FilterBlur blurRadius])
-            clipStack.Push(inner)
-            clipShapeStack.Push(rectPath 0.0 0.0 99999.0 99999.0)
+            push (FilterGroup ([ R.Blur (int blurRadius) ], cmds))
 
         | FillPathWithPattern(pathData, fillRule, patternOps, patternWidth, patternHeight) ->
             let segs = parseSvgPath pathData
@@ -592,12 +567,6 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
             let paint = R.TilingPaint(patternFb, R.Matrix3x2.identity, R.Repeat, R.Repeat)
             emit (Rbt.Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
 
-        | RestoreLayer ->
-            if layerStack.Count > 0 then
-                let (inner, filters) = layerStack.Pop()
-                if clipStack.Count > 0 then clipStack.Pop() |> ignore
-                if clipShapeStack.Count > 0 then clipShapeStack.Pop() |> ignore
-                let rendererFilters = filters |> List.map toFilter
-                emit (Rbt.Renderer.Cmd.Filtered(rendererFilters, Seq.toList inner))
+    closeTransforms ()
 
     Seq.toList cmds

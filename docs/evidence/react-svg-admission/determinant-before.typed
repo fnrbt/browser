@@ -1,0 +1,22 @@
+
+=== typed tree: MatrixAliasDeterminant.detAlias ===
+declared: /home/dave/Dev/browser/tests/repro/MatrixAliasDeterminant.fs:15
+params: (n:Microsoft.FSharp.Core.int)
+
+CallWithWitnesses [15:24] : Microsoft.FSharp.Core.int64 -> Microsoft.FSharp.Core.Operators.int64
+  Lambda [15:24] : Microsoft.FSharp.Core.float -> Microsoft.FSharp.Core.int64
+    Call [15:24] : Microsoft.FSharp.Core.int64 -> Microsoft.FSharp.Core.LanguagePrimitives.ExplicitDynamic
+      Value [15:24] : Microsoft.FSharp.Core.float arg0_0
+  Application [15:31] : Microsoft.FSharp.Core.float
+    Application [15:52] : Microsoft.FSharp.Core.float * Microsoft.FSharp.Core.float
+      Call [15:38] : Microsoft.FSharp.Core.float * Microsoft.FSharp.Core.float -> MatrixAliasDeterminant.alias
+      NewTuple [15:38] : Microsoft.FSharp.Core.float * Microsoft.FSharp.Core.float
+        CallWithWitnesses [15:38] : Microsoft.FSharp.Core.float -> Microsoft.FSharp.Core.Operators.float
+          Lambda [15:38] : Microsoft.FSharp.Core.int -> Microsoft.FSharp.Core.float
+            Call [15:38] : Microsoft.FSharp.Core.float -> Microsoft.FSharp.Core.LanguagePrimitives.ExplicitDynamic
+              Value [15:38] : Microsoft.FSharp.Core.int arg0_0
+          Value [15:44] : Microsoft.FSharp.Core.int n
+        Const [15:47] : Microsoft.FSharp.Core.float
+    NewTuple [15:52] : Microsoft.FSharp.Core.float * Microsoft.FSharp.Core.float
+      Const [15:52] : Microsoft.FSharp.Core.float
+      Const [15:56] : Microsoft.FSharp.Core.float

@@ -86,13 +86,6 @@ let private scoreDirectDomTree () =
 let private literalListLength () =
     int64 [1; 2; 3].Length
 
-let private directChildrenAssignmentLength () =
-    let factory = MutableDom.createFactory ()
-    let root = MutableDom.createElement factory "main" []
-    let child = MutableDom.createElement factory "section" []
-    root.children <- [child]
-    int64 root.children.Length
-
 let private appendChildLength () =
     let factory = MutableDom.createFactory ()
     let root = MutableDom.createElement factory "main" []
@@ -117,9 +110,6 @@ let directMutableDomTreeSummaryBench (iterations: int) =
 
 let directMutableDomListLengthBench (iterations: int) =
     runBench iterations (fun _ -> literalListLength ())
-
-let directMutableDomAssignChildrenBench (iterations: int) =
-    runBench iterations (fun _ -> directChildrenAssignmentLength ())
 
 let directMutableDomAppendChildBench (iterations: int) =
     runBench iterations (fun _ -> appendChildLength ())

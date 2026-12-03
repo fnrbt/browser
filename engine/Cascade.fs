@@ -69,6 +69,21 @@ type CascadeOrigin =
     | UserAgent
     | User
     | Author
+/// Matched declaration with specificity and source order
+type MatchedDecl = {
+    Property: string
+    Value: Value
+    Specificity: Specificity
+    Order: int
+    Important: bool
+    /// Cascade-layer precedence index (CSS Cascade §6.1). -1 = unlayered (beats all
+    /// layers for normal decls; loses to all layered !important). 0,1,2,… = layer
+    /// declaration order (later layer wins for normal; earlier wins for !important).
+    LayerOrder: int
+    /// Origin (CSS Cascade §6.4): normal declarations rank UA < user < author;
+    /// !important declarations invert to author < user < UA.
+    Origin: CascadeOrigin
+}
 
 type CustomPropertyRegistration = {
     Name: string
@@ -85,16 +100,25 @@ type ContainerInfo = {
     Height: float
 }
 
+/// Keep precedence for comparisons and projected values for sharing between elements.
+type CascadeBase = { Winners: Map<string, MatchedDecl>; Values: Map<string, Value> }
+type UniversalCascade = { Physical: CascadeBase; Directional: CascadeBase; HasLogical: bool }
+
 /// Indexed stylesheet for fast selector matching
 type IndexedStylesheet = {
     ById: Map<string, IndexedRule list>
     ByClass: Map<string, IndexedRule list>
     ByTag: Map<string, IndexedRule list>
     Universal: IndexedRule list
+    ElementUniversal: IndexedRule list  // excludes flat rules folded into ElementBase
+    ElementBase: UniversalCascade option
     MediaRules: IndexedStyleSheetItem list  // Media rules need runtime evaluation
     ContainerRules: IndexedStyleSheetItem list  // Container rules need per-element evaluation
     OtherRules: IndexedStyleSheetItem list  // @supports/@layer and other nested rules
     CustomProperties: Map<string, CustomPropertyRegistration>
+    /// Longhands before selector matching. Order is relative to the original declaration
+    /// block; specificity, layer, origin and absolute order are supplied by the match.
+    PreparedDeclarations: System.Collections.Generic.Dictionary<obj, MatchedDecl list>
     /// Rules with RuleIndex < UaRuleCount are user-agent origin. The following UserRuleCount
     /// rules are user origin; remaining rules are author origin.
     UaRuleCount: int
@@ -118,14 +142,30 @@ type SelectorKey =
     | TagKey of string
     | UniversalKey
 
-let getSelectorKeys (selector: CssParser.Selector) : SelectorKey list =
-    let key = getKeySelector selector
-    match key with
+/// A disjunction of necessary subject keys, not a replacement for matching.
+/// A keyed base is already sufficient to admit the rule; otherwise every
+/// alternative must supply a key or arbitrary subjects still need testing.
+let rec getSelectorKeys (selector: CssParser.Selector) : SelectorKey list =
+    match selector with
     | CssParser.Id id -> [IdKey id]
     | CssParser.Class cls -> [ClassKey cls]
-    | CssParser.Element tag -> [TagKey tag]
-    | CssParser.Universal -> [UniversalKey]
-    | _ -> [UniversalKey]  // Complex selectors go to universal bucket
+    | CssParser.Element tag -> [TagKey (tag.ToLowerInvariant())]
+    | CssParser.WithPseudoClass (baseSel, CssParser.Is arms)
+    | CssParser.WithPseudoClass (baseSel, CssParser.Where arms) ->
+        match getSelectorKeys baseSel with
+        | [UniversalKey] ->
+            let keys = arms |> List.collect getSelectorKeys
+            if List.contains UniversalKey keys then [UniversalKey] else List.distinct keys
+        | keys -> keys
+    | CssParser.WithPseudoClass (inner, _)
+    | CssParser.WithPseudoElement (inner, _)
+    | CssParser.WithAttribute (inner, _, _, _) -> getSelectorKeys inner
+    | CssParser.Combined (_, _, subject) -> getSelectorKeys subject
+    | CssParser.Compound (left, right) ->
+        match getSelectorKeys right with
+        | [UniversalKey] -> getSelectorKeys left
+        | keys -> keys
+    | _ -> [UniversalKey]
 
 let rec selectorUsesHas (selector: CssParser.Selector) : bool =
     match selector with
@@ -166,53 +206,98 @@ let stylesheetUsesHas (stylesheet: StyleSheet) : bool =
             stylesheetUsesHasCache.[key] <- usesHas
             usesHas)
 
-let rec private selectorUsesSibling (selector: CssParser.Selector) : bool =
-    match selector with
-    | CssParser.Combined (left, combinator, right) ->
-        combinator = CssParser.AdjacentSibling || combinator = CssParser.GeneralSibling
-        || selectorUsesSibling left || selectorUsesSibling right
-    | CssParser.Compound (left, right) -> selectorUsesSibling left || selectorUsesSibling right
-    | CssParser.WithPseudoClass (inner, CssParser.Is selectors)
-    | CssParser.WithPseudoClass (inner, CssParser.Where selectors)
-    | CssParser.WithPseudoClass (inner, CssParser.Not selectors) ->
-        selectorUsesSibling inner || (selectors |> List.exists selectorUsesSibling)
-    | CssParser.WithPseudoClass (inner, _)
-    | CssParser.WithPseudoElement (inner, _)
-    | CssParser.WithAttribute (inner, _, _, _) -> selectorUsesSibling inner
+/// Necessary conditions on the *unchanged* target of a sibling relation. Never
+/// test the current class/state of its source: a removed class can stop a match.
+/// A > B ~ C additionally requires A on the shared parent of B and C.
+type SiblingDependency = { Parent: Selector; Target: Selector; Adjacent: bool; ReadsChildren: bool }
+
+let rec private readsEmpty = function
+    | WithPseudoClass (_, CssParser.Empty) -> true
+    | WithPseudoClass (s, Is xs) | WithPseudoClass (s, Where xs) | WithPseudoClass (s, Not xs) ->
+        readsEmpty s || List.exists readsEmpty xs
+    | WithPseudoClass (s, _) | WithPseudoElement (s, _) | WithAttribute (s, _, _, _) -> readsEmpty s
+    | Compound (a,b) | Combined (a,_,b) -> readsEmpty a || readsEmpty b
     | _ -> false
 
-let private computeStylesheetUsesSiblingSelectors (stylesheet: StyleSheet) : bool =
-    let rec itemUses item =
-        match item with
-        | CssParser.NormalRule rule -> rule.Selectors |> List.exists selectorUsesSibling
-        | CssParser.MediaRule rule -> rule.Items |> List.exists itemUses
-        | CssParser.SupportsRule rule -> rule.Items |> List.exists itemUses
-        | CssParser.LayerRule rule -> rule.Items |> List.exists itemUses
-        | CssParser.ContainerRule rule -> rule.Items |> List.exists itemUses
-        | CssParser.ScopeRule rule -> rule.Items |> List.exists itemUses
-        | _ -> false
-    stylesheet |> List.exists itemUses
+let rec private localSubject selector =
+    match selector with
+    | Combined (_, _, right) -> localSubject right
+    | Compound (left, right) -> Compound (localSubject left, localSubject right)
+    | WithAttribute (baseSel, name, op, value) -> WithAttribute (localSubject baseSel, name, op, value)
+    | WithPseudoClass (baseSel, Is branches)
+    | WithPseudoClass (baseSel, Where branches) ->
+        WithPseudoClass (localSubject baseSel, Is (List.map localSubject branches))
+    // Negation, state, :has and structural pseudos cannot safely reject a
+    // candidate based on its current state. Only their positive base is required.
+    | WithPseudoClass (baseSel, _) | WithPseudoElement (baseSel, _) -> localSubject baseSel
+    | simple -> simple
 
-let private stylesheetUsesSiblingSelectorsCache =
-    System.Collections.Generic.Dictionary<obj, bool>(HashIdentity.Reference)
+let private siblingDependenciesCache =
+    System.Collections.Generic.Dictionary<obj, SiblingDependency list * Selector list>(HashIdentity.Reference)
 
-/// Whether any selector has a + or ~ combinator.
-let stylesheetUsesSiblingSelectors (stylesheet: StyleSheet) : bool =
-    let key = box stylesheet
-    lock stylesheetUsesSiblingSelectorsCache (fun () ->
-        match stylesheetUsesSiblingSelectorsCache.TryGetValue key with
-        | true, uses -> uses
-        | false, _ ->
-            let uses = computeStylesheetUsesSiblingSelectors stylesheet
-            stylesheetUsesSiblingSelectorsCache.[key] <- uses
-            uses)
+let private structuralDependencies (stylesheet: StyleSheet) =
+    lock siblingDependenciesCache (fun () ->
+        match siblingDependenciesCache.TryGetValue (box stylesheet) with
+        | true, deps -> deps
+        | _ ->
+            let found = ResizeArray<SiblingDependency>()
+            let positions = ResizeArray<Selector>()
+            let rec collect selector =
+                match selector with
+                | Combined (left, combinator, right) ->
+                    if combinator = AdjacentSibling || combinator = GeneralSibling then
+                        let parent = match left with Combined (p, Child, _) -> localSubject p | _ -> Universal
+                        found.Add { Parent = parent; Target = localSubject right; Adjacent = combinator = AdjacentSibling; ReadsChildren = readsEmpty left }
+                    collect left
+                    collect right
+                | Compound (left, right) -> collect left; collect right
+                | WithPseudoClass (baseSel, Is branches)
+                | WithPseudoClass (baseSel, Where branches)
+                | WithPseudoClass (baseSel, Not branches) ->
+                    collect baseSel
+                    List.iter collect branches
+                | WithPseudoClass (baseSel, ((FirstChild | LastChild | OnlyChild | FirstOfType | LastOfType | OnlyOfType
+                                             | NthChild _ | NthLastChild _ | NthOfType _ | NthLastOfType _) as p)) ->
+                    positions.Add(WithPseudoClass(localSubject baseSel, p))
+                    collect baseSel
+                | WithPseudoClass (baseSel, Has rels) ->
+                    collect baseSel
+                    for _, sel in rels do collect sel
+                | WithPseudoClass (baseSel, _) | WithPseudoElement (baseSel, _)
+                | WithAttribute (baseSel, _, _, _) -> collect baseSel
+                | _ -> ()
+            let rec visit item =
+                match item with
+                | NormalRule r -> List.iter collect r.Selectors
+                | MediaRule r -> List.iter visit r.Items
+                | SupportsRule r -> List.iter visit r.Items
+                | LayerRule r -> List.iter visit r.Items
+                | ContainerRule r -> List.iter visit r.Items
+                | ScopeRule r -> List.iter visit r.Items
+                | _ -> ()
+            List.iter visit stylesheet
+            let deps = (found |> Seq.toList |> List.distinct), (positions |> Seq.toList |> List.distinct)
+            siblingDependenciesCache.[box stylesheet] <- deps
+            deps)
+
+let stylesheetSiblingDependencies stylesheet = fst (structuralDependencies stylesheet)
+let positionalSelectors stylesheet = snd (structuralDependencies stylesheet)
+
+let stylesheetUsesSiblingSelectors stylesheet = not (stylesheetSiblingDependencies stylesheet).IsEmpty
+
+let siblingReadsChildren stylesheet = stylesheetSiblingDependencies stylesheet |> List.exists (fun d -> d.ReadsChildren)
 
 /// An element a :has() is attached to (its anchor): its key selector, and, for an anchor that only
 /// a child combinator places (`.grid > *:has(...)`), the key its parent must have.
 type HasAnchor = { Key: SelectorKey; ParentKey: SelectorKey option }
 
 let private specificKey (selector: CssParser.Selector) : SelectorKey option =
-    getSelectorKeys selector |> List.tryFind (fun k -> k <> UniversalKey)
+    // Invalidation needs one mandatory key, not one alternative from a union.
+    match getKeySelector selector with
+    | CssParser.Id id -> Some (IdKey id)
+    | CssParser.Class cls -> Some (ClassKey cls)
+    | CssParser.Element tag -> Some (TagKey tag)
+    | _ -> None
 
 /// The anchors of the :has() in a selector, or None when one can be any element.
 /// `parentKey`: the key of the compound a `>` puts before this one, if any.
@@ -329,24 +414,46 @@ let private originForRuleIndex uaRuleCount userRuleCount ruleIndex =
     elif ruleIndex < uaRuleCount + userRuleCount then User
     else Author
 
-/// Build an indexed stylesheet from a parsed stylesheet. `uaRuleCount` = number of leading
-/// rules that came from the user-agent stylesheet; `userRuleCount` = the following user-origin
-/// rules. Remaining rules are author origin.
-let indexStylesheetWithOrigins (stylesheet: StyleSheet) (uaRuleCount: int) (userRuleCount: int) : IndexedStylesheet =
+// A top-level item's declarations and its nested rules share this source-order range.
+let private itemOrderStride = 100000
+
+let private buildStylesheetIndex (prepareRule: CssParser.Rule -> MatchedDecl list) prepareBase (stylesheet: StyleSheet) (uaRuleCount: int) (userRuleCount: int) : IndexedStylesheet =
     let mutable byId = Map.empty<string, IndexedRule list>
     let mutable byClass = Map.empty<string, IndexedRule list>
     let mutable byTag = Map.empty<string, IndexedRule list>
     let mutable universal = []
+    let mutable elementUniversal = []
+    let unconditional = ResizeArray<MatchedDecl>()
     let mutable mediaRules = []
     let mutable containerRules = []
     let mutable otherRules = []
     let customProperties = extractCustomPropertyRegistrations stylesheet
     let mutable ruleIndex = 0
+    let prepared = System.Collections.Generic.Dictionary<obj, MatchedDecl list>(HashIdentity.Reference)
+    let rec prepareItem item =
+        match item with
+        | CssParser.NormalRule rule ->
+            if not (prepared.ContainsKey(box rule)) then prepared.[box rule] <- prepareRule rule
+        | CssParser.MediaRule mr -> List.iter prepareItem mr.Items
+        | CssParser.SupportsRule sr -> List.iter prepareItem sr.Items
+        | CssParser.LayerRule lr -> List.iter prepareItem lr.Items
+        | CssParser.ContainerRule cr -> List.iter prepareItem cr.Items
+        | _ -> ()
 
     for cssRule in stylesheet do
+        prepareItem cssRule
         match cssRule with
         | CssParser.NormalRule rule ->
             let indexedRule = { Rule = rule; RuleIndex = ruleIndex }
+            // These arms have no keyed bucket. Every ordinary element matches with
+            // exactly zero specificity; pseudo-element matching still uses Universal.
+            let hoist =
+                List.exists (function CssParser.Universal -> true | _ -> false) rule.Selectors &&
+                (rule.Selectors |> List.forall (function CssParser.Universal | CssParser.WithPseudoElement (CssParser.Universal, _) -> true | _ -> false))
+            if hoist then
+                let origin = originForRuleIndex uaRuleCount userRuleCount ruleIndex
+                for d in prepared.[box rule] do
+                    unconditional.Add { d with Order = ruleIndex * itemOrderStride + d.Order; Origin = origin }
             // Index by each selector's key
             for selector in rule.Selectors do
                 let keys = getSelectorKeys selector
@@ -366,6 +473,7 @@ let indexStylesheetWithOrigins (stylesheet: StyleSheet) (uaRuleCount: int) (user
                             | None -> Some [indexedRule])
                     | UniversalKey ->
                         universal <- indexedRule :: universal
+                        if not hoist then elementUniversal <- indexedRule :: elementUniversal
             ruleIndex <- ruleIndex + 1
         | CssParser.MediaRule _ as mr ->
             mediaRules <- { Item = mr; ItemIndex = ruleIndex } :: mediaRules
@@ -396,43 +504,17 @@ let indexStylesheetWithOrigins (stylesheet: StyleSheet) (uaRuleCount: int) (user
         ByClass = byClass |> Map.map (fun _ rules -> List.rev rules)
         ByTag = byTag |> Map.map (fun _ rules -> List.rev rules)
         Universal = List.rev universal
+        ElementUniversal = List.rev elementUniversal
+        ElementBase = if unconditional.Count = 0 then None else Some (prepareBase (List.ofSeq unconditional))
         MediaRules = List.rev mediaRules
         ContainerRules = List.rev containerRules
         OtherRules = List.rev otherRules
         CustomProperties = customProperties
+        PreparedDeclarations = prepared
         UaRuleCount = uaRuleCount
         UserRuleCount = userRuleCount
     }
 
-/// The index of the stylesheet laid out last. A document lays out the same stylesheet object frame
-/// after frame; indexing it again made a new index each time, and the caches keyed by the index
-/// (the grouped-rule index, the pseudo-element content rules) gained an entry per layout that no
-/// later layout could hit.
-let private lastIndexed = System.Collections.Generic.List<StyleSheet * int * int * IndexedStylesheet>()
-
-/// indexStylesheetWithOrigins, reusing the last index when the stylesheet is the same object.
-let indexStylesheetWithOriginsReused (stylesheet: StyleSheet) (uaRuleCount: int) (userRuleCount: int) : IndexedStylesheet =
-    lock lastIndexed (fun () ->
-        let reused =
-            if lastIndexed.Count = 1 then
-                let (sheet, ua, user, indexed) = lastIndexed.[0]
-                if obj.ReferenceEquals(sheet, stylesheet) && ua = uaRuleCount && user = userRuleCount then Some indexed else None
-            else None
-        match reused with
-        | Some indexed -> indexed
-        | None ->
-            let indexed = indexStylesheetWithOrigins stylesheet uaRuleCount userRuleCount
-            lastIndexed.Clear()
-            lastIndexed.Add((stylesheet, uaRuleCount, userRuleCount, indexed))
-            indexed)
-
-/// Build an indexed stylesheet with only UA-vs-author origin distinction.
-let indexStylesheetWithOrigin (stylesheet: StyleSheet) (uaRuleCount: int) : IndexedStylesheet =
-    indexStylesheetWithOrigins stylesheet uaRuleCount 0
-
-/// Build an indexed stylesheet with no origin distinction (all author).
-let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
-    indexStylesheetWithOrigin stylesheet 0
 
 /// Number of leading rules in the document stylesheet that come from the user-agent sheet.
 /// The following documentUserRuleCount rules, if any, are user origin. Single-threaded;
@@ -837,6 +919,9 @@ let private matchesLanguageRange (language: string) (range: string) : bool =
         else
             CssScan.matchesExtendedLanguageRange parts lang
 
+let private classTokens (s: string) =
+    s.Split([| ' '; '\t'; '\r'; '\n'; '\u000C' |], System.StringSplitOptions.RemoveEmptyEntries)
+
 /// Create an element key
 let makeElementKey (elem: Element) (path: int list) : ElementKey =
     {
@@ -844,7 +929,7 @@ let makeElementKey (elem: Element) (path: int list) : ElementKey =
         Id = htmlAttr "id" elem
         Classes =
             htmlAttr "class" elem
-            |> Option.map (fun s -> s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList)
+            |> Option.map (classTokens >> Array.toList)
             |> Option.defaultValue []
         Path = path
     }
@@ -952,21 +1037,19 @@ let matchNthPattern (pattern: CssParser.NthPattern) (pos: int) : bool =
         else (pos - b) <= 0 && (pos - b) % a = 0
 
 let private hasClassToken (classes: string) (token: string) =
-    let separator c = c = ' ' || c = '\n' || c = '\r' || c = '\t'
-    let mutable index = 0
-    let mutable found = false
-    while index < classes.Length && not found do
-        while index < classes.Length && separator classes.[index] do
-            index <- index + 1
-        let start = index
-        while index < classes.Length && not (separator classes.[index]) do
-            index <- index + 1
-        if index > start && index - start = token.Length then
-            let mutable offset = 0
-            while offset < token.Length && classes.[start + offset] = token.[offset] do
-                offset <- offset + 1
-            found <- offset = token.Length
-    found
+    let separator c = c = ' ' || c = '\n' || c = '\r' || c = '\t' || c = '\u000C'
+    let rec search start =
+        let i = classes.IndexOf(token, start, System.StringComparison.Ordinal)
+        if i < 0 then false
+        else
+            let finish = i + token.Length
+            if (i = 0 || separator classes.[i-1]) && (finish = classes.Length || separator classes.[finish]) then
+                // Escaped whitespace in a selector is literal; it cannot span two tokens.
+                let mutable j = 0
+                while j < token.Length && not (separator token.[j]) do j <- j + 1
+                j = token.Length
+            else search (i+1)
+    token.Length > 0 && search 0
 
 /// Check if a simple selector matches element (for :is()/:where()/:not() arguments).
 /// siblingCtx/matchCtx carry the subject element's structural position so structural
@@ -1415,10 +1498,8 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 let isElement = function
                     | Dom.Element _ -> true
                     | _ -> false
-                let currentIndex =
-                    siblingCtx
-                    |> Option.map (fun c -> c.Index)
-                    |> Option.defaultValue ctx.PrecedingSiblings.Length
+                let currentIndex () =
+                    match siblingCtx with Some c -> c.Index | None -> ctx.PrecedingSiblings.Length
                 let siblingContextForPreceding rawOffset elementOffset sib =
                     let tag = elementTag sib
                     let olderSiblings = ctx.PrecedingSiblings |> List.skip (rawOffset + 1)
@@ -1426,7 +1507,7 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                         (ctx.PrecedingSiblings |> List.take rawOffset) @ [elem] @ ctx.FollowingSiblings
                     let allSiblings = (List.rev ctx.PrecedingSiblings) @ [elem] @ ctx.FollowingSiblings
                     let sibCtx =
-                        { Index = max 0 (currentIndex - elementOffset - 1)
+                        { Index = max 0 (currentIndex () - elementOffset - 1)
                           TotalSiblings = allSiblings |> List.filter isElement |> List.length
                           TypeIndex = olderSiblings |> List.filter (fun e -> isElement e && elementTag e = tag) |> List.length
                           TypeCount = allSiblings |> List.filter (fun e -> isElement e && elementTag e = tag) |> List.length
@@ -1435,8 +1516,20 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                         { ctx with
                             PrecedingSiblings = olderSiblings
                             FollowingSiblings = followingForSibling
+                            ChildCount =
+                                if Dom.Node.children sib |> List.exists (function
+                                    | Dom.Comment _ -> false
+                                    | Dom.Text s -> not (System.String.IsNullOrWhiteSpace s)
+                                    | _ -> true) then 1 else 0
                             SiblingCtx = Some sibCtx }
                     Some sibCtx, Some matchCtx
+                let matchesParent selector =
+                    match ctx.Ancestors with
+                    | parent :: grandparents ->
+                        let parentSib = ancCtxAt 0
+                        let parentCtx = Some { ctx with Ancestors = grandparents; AncestorSiblingCtxs = (match ctx.AncestorSiblingCtxs with _ :: r -> r | [] -> []); PrecedingSiblings = []; SiblingCtx = parentSib }
+                        matches parent None parentSib parentCtx selector
+                    | [] -> false
                 match combinator with
                 | CssParser.Descendant ->
                     // Left selector must match some ancestor, passing ancestor context for multi-level
@@ -1449,15 +1542,11 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                             let ancCtx = Some { ctx with Ancestors = rest; AncestorSiblingCtxs = restSibs; PrecedingSiblings = []; SiblingCtx = ancSib }
                             if matches anc None ancSib ancCtx leftSel then true
                             else walkAncestors rest restSibs
-                    walkAncestors ctx.Ancestors ctx.AncestorSiblingCtxs
-                | CssParser.Child ->
-                    // Left selector must match direct parent (first ancestor)
-                    match ctx.Ancestors with
-                    | parent :: grandparents ->
-                        let parentSib = ancCtxAt 0
-                        let parentCtx = Some { ctx with Ancestors = grandparents; AncestorSiblingCtxs = (match ctx.AncestorSiblingCtxs with _ :: r -> r | [] -> []); PrecedingSiblings = []; SiblingCtx = parentSib }
-                        matches parent None parentSib parentCtx leftSel
-                    | [] -> false
+                    match leftSel with
+                    | Class _ | Id _ | Element _ | Attribute _ ->
+                        ctx.Ancestors |> List.exists (fun anc -> matches anc None None None leftSel)
+                    | _ -> walkAncestors ctx.Ancestors ctx.AncestorSiblingCtxs
+                | CssParser.Child -> matchesParent leftSel
                 | CssParser.AdjacentSibling ->
                     // Left selector must match immediately preceding element sibling
                     // Siblings share ancestors, but structural pseudo-classes on
@@ -1471,16 +1560,22 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                         matches prevSib None leftSiblingCtx leftMatchCtx leftSel
                     | None -> false
                 | CssParser.GeneralSibling ->
-                    // Left selector must match any preceding element sibling
-                    ctx.PrecedingSiblings
-                    |> List.mapi (fun i sib -> i, sib)
-                    |> List.choose (fun (rawOffset, sib) ->
-                        if isElement sib then Some (rawOffset, sib) else None)
-                    |> List.mapi (fun elementOffset (rawOffset, sib) -> elementOffset, rawOffset, sib)
-                    |> List.exists (fun (elementOffset, rawOffset, sib) ->
-                            let leftSiblingCtx, leftMatchCtx = siblingContextForPreceding rawOffset elementOffset sib
-                            matches sib None leftSiblingCtx leftMatchCtx leftSel
-                    )
+                    let rec anyPreceding selector rawOffset elementOffset siblings =
+                        match siblings with
+                        | [] -> false
+                        | sib :: rest ->
+                            if isElement sib then
+                                let sibCtx, sibMatchCtx = siblingContextForPreceding rawOffset elementOffset sib
+                                matches sib None sibCtx sibMatchCtx selector ||
+                                    anyPreceding selector (rawOffset + 1) (elementOffset + 1) rest
+                            else anyPreceding selector (rawOffset + 1) elementOffset rest
+                    match ctx.PrecedingSiblings, leftSel with
+                    | [], _ -> false
+                    // In A > B ~ C every candidate B shares C's parent. Keep :has
+                    // on the ordinary path: it can read relative sibling context.
+                    | siblings, Combined (parent, CssParser.Child, sibling) when not (selectorUsesHas parent) ->
+                        matchesParent parent && anyPreceding sibling 0 0 siblings
+                    | siblings, _ -> anyPreceding leftSel 0 0 siblings
 
 /// Calculate specificity of a SimpleSelector (used by :is(), :where(), :not())
 let rec simpleSpecificity (simpleSelector: CssParser.SimpleSelector) : Specificity =
@@ -1538,21 +1633,16 @@ and specificity (selector: Selector) : Specificity =
         // Combined selector: sum specificities of both parts
         Specificity.add (specificity leftSel) (specificity rightSel)
 
-/// Matched declaration with specificity and source order
-type MatchedDecl = {
-    Property: string
-    Value: Value
-    Specificity: Specificity
-    Order: int
-    Important: bool
-    /// Cascade-layer precedence index (CSS Cascade §6.1). -1 = unlayered (beats all
-    /// layers for normal decls; loses to all layered !important). 0,1,2,… = layer
-    /// declaration order (later layer wins for normal; earlier wins for !important).
-    LayerOrder: int
-    /// Origin (CSS Cascade §6.4): normal declarations rank UA < user < author;
-    /// !important declarations invert to author < user < UA.
-    Origin: CascadeOrigin
-}
+// SVG presentation attributes are author declarations of specificity zero, before
+// every author stylesheet. Keep them in the cascade (including its indexed cache),
+// rather than consulting the DOM after a declaration has already won.
+let private svgPaintProperties =
+    [ "fill"; "fill-rule"; "fill-opacity"; "stroke"; "stroke-width"; "stroke-opacity"
+      "stroke-linecap"; "stroke-linejoin"; "stroke-miterlimit"; "stroke-dasharray"; "stroke-dashoffset" ]
+
+let private svgPresentationProperties =
+    Set.ofList (["color"; "opacity"; "visibility"; "pointer-events"; "font-size"; "font-family"; "clip-path"; "filter"] @ svgPaintProperties)
+
 
 /// Get inline style declarations from element
 let getInlineStyle (elem: Element) : MatchedDecl list =
@@ -1564,15 +1654,16 @@ let getInlineStyle (elem: Element) : MatchedDecl list =
             // Split on first colon only (values may contain colons in URLs like file://)
             let colonIdx = declStr.IndexOf(':')
             if colonIdx > 0 then
-                let prop = declStr.Substring(0, colonIdx).Trim()
+                let name = declStr.Substring(0, colonIdx).Trim()
+                let prop = if name.StartsWith("--") then name else name.ToLowerInvariant()
                 let rawValue = declStr.Substring(colonIdx + 1).Trim()
                 // Detect !important in inline styles
                 let important, value =
-                    let trimmed = rawValue.TrimEnd()
-                    if trimmed.EndsWith("!important") then
-                        true, trimmed.Substring(0, trimmed.Length - 10).Trim()
-                    else
-                        false, rawValue
+                    let mutable bang = rawValue.Length - 1
+                    while bang >= 0 && rawValue.[bang] <> '!' do bang <- bang - 1
+                    if bang >= 0 && rawValue.Substring(bang + 1).Trim().Equals("important", System.StringComparison.OrdinalIgnoreCase) then
+                        true, rawValue.Substring(0, bang).Trim()
+                    else false, rawValue
                 if prop.Length > 0 && value.Length > 0 then
                     let parsed = parseValue value
                     Some {
@@ -1589,6 +1680,17 @@ let getInlineStyle (elem: Element) : MatchedDecl list =
         |> Array.choose id
         |> Array.toList
     | None -> []
+
+let private elementDeclarations elem =
+    let inlineDecls = getInlineStyle elem
+    match elem with
+    | Dom.Element (_, Dom.SVG, attrs, _) ->
+        List.fold (fun decls (name, value) ->
+            if Set.contains name svgPresentationProperties then
+                { Property = name; Value = parseValue value; Specificity = Specificity.zero
+                  Order = -1; LayerOrder = 0; Origin = Author; Important = false } :: decls
+            else decls) inlineDecls attrs
+    | _ -> inlineDecls
 
 type MediaEnvironment = {
     PrefersColorScheme: string
@@ -1811,13 +1913,16 @@ let private knownSupportsProperties =
         "display"; "color"; "background-color"; "background"; "background-image"; "background-position"; "background-size"
         "background-repeat"; "background-origin"; "background-clip"; "background-attachment"; "width"; "height"; "margin"; "padding"
         "font-size"; "font-family"; "font-weight"; "font-style"; "line-height"; "text-align"
-        "position"; "top"; "right"; "bottom"; "left"; "z-index"; "overflow"; "scrollbar-gutter"; "opacity"
+        "position"; "top"; "right"; "bottom"; "left"; "z-index"; "overflow"; "scrollbar-gutter"; "scrollbar-color"; "opacity"
         "flex"; "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"
         "flex-grow"; "flex-shrink"; "flex-basis"; "order"; "align-self"
         "grid-template-columns"; "grid-template-rows"; "grid-auto-flow"; "grid-column"; "grid-row"; "gap"
         "border"; "border-top"; "border-right"; "border-bottom"; "border-left"
         "border-width"; "border-style"; "border-color"; "border-radius"
         "border-top-left-radius"; "border-top-right-radius"; "border-bottom-right-radius"; "border-bottom-left-radius"
+        "margin-inline"; "margin-block"; "margin-inline-start"; "margin-inline-end"; "margin-block-start"; "margin-block-end"
+        "padding-inline"; "padding-block"; "padding-inline-start"; "padding-inline-end"; "padding-block-start"; "padding-block-end"
+        "border-start-start-radius"; "border-start-end-radius"; "border-end-start-radius"; "border-end-end-radius"
         "box-shadow"; "text-shadow"; "transform"; "transition"; "animation"
         "animation-timeline"; "animation-range"; "scroll-timeline"; "view-timeline"
         "scroll-timeline-name"; "scroll-timeline-axis"; "view-timeline-name"; "view-timeline-axis"
@@ -1827,7 +1932,7 @@ let private knownSupportsProperties =
         "float"; "clear"; "object-fit"; "aspect-ratio"; "outline"; "outline-width"; "outline-style"; "outline-color"; "outline-offset"; "list-style"; "list-style-image"; "content"; "border-image-source"
         "border-collapse"; "table-layout"; "vertical-align"; "column-count"; "column-width"
         "resize"; "user-select"; "will-change"; "backface-visibility"; "color-scheme"; "appearance"
-    ]
+    ] |> Set.union (Set.ofList svgPaintProperties)
 
 let private allShorthandLonghands =
     [
@@ -1848,7 +1953,7 @@ let private allShorthandLonghands =
         "text-align"; "text-align-last"; "text-indent"; "text-overflow"; "white-space"; "word-break"
         "overflow-wrap"; "text-decoration"; "text-decoration-line"; "text-decoration-style"; "text-decoration-color"
         "text-transform"; "letter-spacing"; "word-spacing"; "text-shadow"; "tab-size"; "hyphens"
-        "visibility"; "opacity"; "overflow-x"; "overflow-y"; "scrollbar-gutter"; "overflow-clip-margin"; "cursor"; "pointer-events"; "resize"; "user-select"
+        "visibility"; "opacity"; "overflow-x"; "overflow-y"; "scrollbar-gutter"; "scrollbar-color"; "overflow-clip-margin"; "cursor"; "pointer-events"; "resize"; "user-select"
         "list-style-type"; "list-style-position"; "list-style-image"; "content"
         "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"; "align-self"
         "flex-grow"; "flex-shrink"; "flex-basis"; "order"; "gap"; "row-gap"; "column-gap"
@@ -1862,7 +1967,7 @@ let private allShorthandLonghands =
         "scroll-timeline-name"; "scroll-timeline-axis"; "view-timeline-name"; "view-timeline-axis"
         "color-scheme"; "appearance"; "caret-color"; "accent-color"; "touch-action"; "scroll-behavior"
         "overscroll-behavior"; "orphans"; "widows"; "quotes"; "content-visibility"; "writing-mode"; "text-orientation"
-    ]
+    ] @ svgPaintProperties
 
 let private stripBalancedOuterParens (text: string) =
     let rec strip (s: string) =
@@ -1935,7 +2040,7 @@ let private supportedKeywordValues =
         "object-fit", Set.ofList ["fill"; "contain"; "cover"; "none"; "scale-down"]
         "resize", Set.ofList ["none"; "both"; "horizontal"; "vertical"]
         "user-select", Set.ofList ["auto"; "text"; "none"; "all"]
-        "pointer-events", Set.ofList ["auto"; "none"]
+        "pointer-events", Set.ofList ["auto"; "none"; "visiblepainted"; "visiblefill"; "visiblestroke"; "visible"; "painted"; "fill"; "stroke"; "all"; "bounding-box"]
         "mix-blend-mode", Set.ofList ["normal"; "multiply"; "screen"; "overlay"; "darken"; "lighten"; "color-dodge"; "color-burn"; "hard-light"; "soft-light"; "difference"; "exclusion"; "hue"; "saturation"; "color"; "luminosity"]
         "appearance", Set.ofList ["none"; "auto"]
         "touch-action", Set.ofList ["auto"; "none"; "pan-x"; "pan-y"; "manipulation"]
@@ -2241,19 +2346,24 @@ let private supportsKnownPropertyValue prop value =
             || value = "fit-content"
             || supportsLengthValue false false value
         | "top" | "right" | "bottom" | "left" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
+        | "margin-inline-start" | "margin-inline-end" | "margin-block-start" | "margin-block-end"
         | "letter-spacing" | "word-spacing" | "text-indent" | "outline-offset" ->
             value = "auto" || value = "normal" || supportsLengthValue true false value
         | "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
+        | "padding-inline-start" | "padding-inline-end" | "padding-block-start" | "padding-block-end"
         | "gap" | "row-gap" | "column-gap" | "outline-width"
         | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
         | "column-rule-width" | "overflow-clip-margin" ->
             value = "normal" || value = "thin" || value = "medium" || value = "thick" || supportsLengthValue false false value
         | "margin" -> supportsLengthList 1 4 true true false value
         | "padding" -> supportsLengthList 1 4 false false false value
+        | "margin-inline" | "margin-block" -> supportsLengthList 1 2 true true false value
+        | "padding-inline" | "padding-block" -> supportsLengthList 1 2 false false false value
         | "border-width" -> supportsTokenList 1 4 supportsBorderWidthValue value
         | "border-style" -> supportsTokenList 1 4 supportsBorderStyleValue value
         | "border-color" -> supportsTokenList 1 4 supportsColorValue value
-        | "border-radius" | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-right-radius" | "border-bottom-left-radius" ->
+        | "border-radius" | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-right-radius" | "border-bottom-left-radius"
+        | "border-start-start-radius" | "border-start-end-radius" | "border-end-start-radius" | "border-end-end-radius" ->
             supportsBorderRadiusShorthand value
         | "border" | "border-top" | "border-right" | "border-bottom" | "border-left" ->
             supportsBorderSideShorthand value
@@ -2498,6 +2608,17 @@ let private collectLayeredStyleDecls
     collectItems None None 0 items |> ignore
     results |> Seq.toList
 
+let private rawRuleDeclarations origin orderBase layerOrder spec (rule: CssParser.Rule) =
+    rule.Declarations
+    |> List.mapi (fun i d ->
+        { Property = d.Property; Value = d.Value; Important = d.Important; Order = orderBase + i
+          Origin = origin; Specificity = spec; LayerOrder = layerOrder })
+
+let private preparedRuleDeclarations (indexed: IndexedStylesheet) origin orderBase layerOrder spec (rule: CssParser.Rule) =
+    indexed.PreparedDeclarations.[box rule]
+    |> List.map (fun d ->
+        { d with Order = orderBase + d.Order; Origin = origin; Specificity = spec; LayerOrder = layerOrder })
+
 /// Match stylesheet rules against element (with optional interactive state and sibling context)
 let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) : MatchedDecl list =
     let collectRuleDecls orderBase (rule: CssParser.Rule) =
@@ -2694,7 +2815,7 @@ let private collectGroupedDeclsIndexed
     (elemId: string option)
     (elemClasses: string list)
     (elemTag: string)
-    (collectRuleDecls: CascadeOrigin -> int -> CssParser.Rule -> MatchedDecl list)
+    (collectRuleDecls: CascadeOrigin -> int -> int -> CssParser.Rule -> MatchedDecl list)
     : MatchedDecl list =
     let candidates = System.Collections.Generic.SortedSet<int>()
     let addAll (positions: int list) = for p in positions do candidates.Add p |> ignore
@@ -2707,10 +2828,7 @@ let private collectGroupedDeclsIndexed
     addAll index.Universal
     [ for position in candidates do
         let rule = index.Rules.[position]
-        let decls = collectRuleDecls rule.Origin rule.OrderBase rule.Rule
-        match rule.LayerOrder with
-        | Some layerOrder -> yield! decls |> List.map (fun d -> { d with LayerOrder = layerOrder })
-        | None -> yield! decls ]
+        yield! collectRuleDecls rule.Origin rule.OrderBase (Option.defaultValue -1 rule.LayerOrder) rule.Rule ]
 
 let collectLayeredIndexedDeclsForDiagnostics
     (viewportWidth: float)
@@ -2721,44 +2839,72 @@ let collectLayeredIndexedDeclsForDiagnostics
     collectLayeredIndexedDecls
         viewportWidth
         viewportHeight
-        100000
+        itemOrderStride
         1000
         0
         0
         collectRuleDecls
         indexedItems
 
-/// Match indexed stylesheet rules against element (optimized version)
-let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) (containers: ContainerInfo list) : MatchedDecl list =
-    let itemOrderStride = 100000
+/// Per-pass diagnostic. A row is one rule, not one selector: a comma-list
+/// enters the index as a rule and tries its arms in order until the first hit.
+type CandidateRow = {
+    Source: string; Order: int; Rule: CssParser.Rule
+    mutable Visits: int
+    Hits: int[]; Misses: int[]; WrongKey: int[]
+}
+
+type CandidateTrace = System.Collections.Generic.Dictionary<obj,CandidateRow>
+
+let private traceCandidate (trace: CandidateTrace) source order (rule: CssParser.Rule)
+                           elemId classes tag predicate =
+    let row =
+        match trace.TryGetValue (box rule) with
+        | true, row -> row
+        | _ ->
+            let n = rule.Selectors.Length
+            let row = { Source = source; Order = order; Rule = rule; Visits = 0
+                        Hits = Array.zeroCreate n; Misses = Array.zeroCreate n; WrongKey = Array.zeroCreate n }
+            trace.[box rule] <- row
+            row
+    row.Visits <- row.Visits + 1
+    let mutable i = -1
+    rule.Selectors |> List.tryFind (fun sel ->
+        i <- i + 1
+        let ok = predicate sel
+        if ok then row.Hits.[i] <- row.Hits.[i] + 1
+        else
+            row.Misses.[i] <- row.Misses.[i] + 1
+            let wrong =
+                match getKeySelector sel with
+                | Id id -> Some id <> elemId
+                | Class c -> not (List.contains c classes)
+                | Element t -> t <> tag
+                | _ -> false
+            if wrong then row.WrongKey.[i] <- row.WrongKey.[i] + 1
+        ok)
+
+let private matchRulesIndexedUsing trace declarations universal (indexed: IndexedStylesheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) (containers: ContainerInfo list) : MatchedDecl list =
     let ruleOrderStride = 1000
     let uaCount = indexed.UaRuleCount
     let userCount = indexed.UserRuleCount
-    let collectRuleDecls origin orderBase (rule: CssParser.Rule) =
-        let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
-        match matched with
-        | Some selector ->
-            let spec = specificity selector
-            rule.Declarations
-            |> List.mapi (fun declIdx decl ->
-                {
-                    Property = decl.Property
-                    Value = decl.Value
-                    Specificity = spec
-                    Order = orderBase + declIdx
-                    Important = decl.Important
-                    LayerOrder = -1
-                    Origin = origin
-                })
-        | None -> []
 
     // Get element's id, classes, and tag for lookup
     let elemId = htmlAttr "id" elem
     let elemClasses =
         htmlAttr "class" elem
-        |> Option.map (fun s -> s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList)
+        |> Option.map (classTokens >> Array.toList)
         |> Option.defaultValue []
-    let elemTag = Dom.Node.tagName elem
+    let elemTag = (Dom.Node.tagName elem).ToLowerInvariant()
+    let collectRuleDecls source origin orderBase layerOrder (rule: CssParser.Rule) =
+        let predicate = matches elem interactiveState siblingCtx matchCtx
+        let matched =
+            match trace with
+            | None -> rule.Selectors |> List.tryFind predicate
+            | Some t -> traceCandidate t source orderBase rule elemId elemClasses elemTag predicate
+        match matched with
+        | Some selector -> declarations origin orderBase layerOrder (specificity selector) rule
+        | None -> []
 
     // Collect candidate rules from relevant buckets (avoiding duplicates)
     let seen = System.Collections.Generic.HashSet<int>()
@@ -2790,7 +2936,7 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
     | None -> ()
 
     // Add universal rules
-    for r in indexed.Universal do
+    for r in universal do
         if seen.Add(r.RuleIndex) then candidates.Add(r)
 
     // Media/supports/layer rules: walked once per media environment, in source order so nested
@@ -2798,13 +2944,13 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
     let groupedDecls =
         collectGroupedDeclsIndexed
             (groupedRuleIndexFor indexed viewportWidth viewportHeight itemOrderStride ruleOrderStride)
-            elemId elemClasses elemTag collectRuleDecls
+            elemId elemClasses elemTag (collectRuleDecls "group")
 
     // Match candidate rules against element
     let normalDecls =
         candidates
         |> Seq.collect (fun ir ->
-            collectRuleDecls (originForRuleIndex uaCount userCount ir.RuleIndex) (ir.RuleIndex * itemOrderStride) ir.Rule)
+            collectRuleDecls "flat" (originForRuleIndex uaCount userCount ir.RuleIndex) (ir.RuleIndex * itemOrderStride) -1 ir.Rule)
         |> Seq.toList
 
     // Process container rules (evaluated against ancestor container context)
@@ -2821,9 +2967,13 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
                     else []
                 | _ -> [])
             |> List.collect (fun (itemIndex, orderBase, rule) ->
-                collectRuleDecls (originForRuleIndex uaCount userCount itemIndex) orderBase rule)
+                collectRuleDecls "container" (originForRuleIndex uaCount userCount itemIndex) orderBase -1 rule)
 
     normalDecls @ groupedDecls @ containerDecls
+
+/// Match original (unexpanded) declarations for callers inspecting stylesheet matches.
+let matchRulesIndexed (indexed: IndexedStylesheet) elem interactiveState siblingCtx matchCtx viewportWidth viewportHeight containers =
+    matchRulesIndexedUsing None rawRuleDeclarations indexed.Universal indexed elem interactiveState siblingCtx matchCtx viewportWidth viewportHeight containers
 
 /// Expand CSS shorthand properties
 let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
@@ -2838,6 +2988,11 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         match decl.Property with
         | "margin" -> Some ["margin-top"; "margin-right"; "margin-bottom"; "margin-left"]
         | "padding" -> Some ["padding-top"; "padding-right"; "padding-bottom"; "padding-left"]
+        | "margin-inline" | "margin-block" | "padding-inline" | "padding-block" ->
+            Some [decl.Property + "-start"; decl.Property + "-end"]
+        | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius"
+        | "border-start-start-radius" | "border-start-end-radius" | "border-end-start-radius" | "border-end-end-radius" ->
+            Some [decl.Property; decl.Property + "-y"]
         | "border-width" -> Some ["border-top-width"; "border-right-width"; "border-bottom-width"; "border-left-width"]
         | "border-style" -> Some ["border-top-style"; "border-right-style"; "border-bottom-style"; "border-left-style"]
         | "border-color" -> Some ["border-top-color"; "border-right-color"; "border-bottom-color"; "border-left-color"]
@@ -3149,6 +3304,25 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             withReset [{ decl with Property = "background-image" }; { decl with Property = "background-color" }]
         | Keyword s -> keywordDecls s
         | _ -> withReset [{ decl with Property = "background-color" }]
+    | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius"
+    | "border-start-start-radius" | "border-start-end-radius" | "border-end-start-radius" | "border-end-end-radius" ->
+        let values =
+            match decl.Value with
+            | Keyword s -> splitTopLevelWhitespace s |> List.map CssParser.parseValue
+            | value -> [value]
+        match values with
+        | [a] -> [{ decl with Value = a }; { decl with Property = decl.Property + "-y"; Value = a }]
+        | [a; b] -> [{ decl with Value = a }; { decl with Property = decl.Property + "-y"; Value = b }]
+        | _ -> []
+    | "margin-inline" | "margin-block" | "padding-inline" | "padding-block" ->
+        let values =
+            match decl.Value with
+            | Keyword s -> splitTopLevelWhitespace s |> List.map CssParser.parseValue
+            | value -> [value]
+        match values with
+        | [a] -> [{ decl with Property = decl.Property + "-start"; Value = a }; { decl with Property = decl.Property + "-end"; Value = a }]
+        | [a; b] -> [{ decl with Property = decl.Property + "-start"; Value = a }; { decl with Property = decl.Property + "-end"; Value = b }]
+        | _ -> []
     | "padding" | "margin" ->
         // padding/margin: 20px / 10px 20px / 10px 20px 30px / 10px 20px 30px 40px
         let prefix = decl.Property
@@ -3716,6 +3890,8 @@ let private varShorthandLonghands (prop: string) : string list option =
     | "outline" -> Some [ "outline-width"; "outline-style"; "outline-color" ]
     | "margin" -> Some [ "margin-top"; "margin-right"; "margin-bottom"; "margin-left" ]
     | "padding" -> Some [ "padding-top"; "padding-right"; "padding-bottom"; "padding-left" ]
+    | "margin-inline" | "margin-block" | "padding-inline" | "padding-block" ->
+        Some [prop + "-start"; prop + "-end"]
     | "gap" -> Some [ "row-gap"; "column-gap" ]
     | "flex" -> Some [ "flex-grow"; "flex-shrink"; "flex-basis" ]
     | "flex-flow" -> Some [ "flex-direction"; "flex-wrap" ]
@@ -3750,6 +3926,12 @@ let expandShorthandWithReset (decl: MatchedDecl) : MatchedDecl list =
         expanded @ resets
     | _ -> expanded
 
+// The second pass expands intermediate shorthands (e.g. border -> border-width -> sides).
+// Pending var() longhands are markers here, not substituted values.
+let private expandDeclarations decls =
+    decls |> List.collect expandShorthandWithReset |> List.collect expandShorthand
+
+
 let private compareInt left right =
     if left < right then -1
     elif left > right then 1
@@ -3771,7 +3953,9 @@ let private layerRank (d: MatchedDecl) =
     // specificity. For normal decls a later layer wins and unlayered
     // (LayerOrder = -1) beats every layer; for !important the layer order is
     // inverted (earlier layer wins, unlayered !important loses to layered).
-    if d.Important then
+    // Style attributes outrank rules of the same origin and importance, even layered !important.
+    if d.Specificity = Specificity.inline_ then System.Int32.MaxValue
+    elif d.Important then
         if d.LayerOrder < 0 then System.Int32.MinValue else -d.LayerOrder
     else
         if d.LayerOrder < 0 then System.Int32.MaxValue else d.LayerOrder
@@ -3803,20 +3987,123 @@ let private compareCascadeDecl (left: MatchedDecl) (right: MatchedDecl) =
                 if spec <> 0 then spec
                 else compareInt left.Order right.Order
 
-/// Apply cascade: !important wins, then origin/layer, specificity, and source order.
-let cascade (decls: MatchedDecl list) : Map<string, Value> =
-    decls
-    |> List.collect expandShorthandWithReset  // Expand shorthands first (+ reset omitted longhands)
-    |> List.collect expandShorthand  // Expand again for nested shorthands (border -> border-width -> border-top-width)
+// Logical sides participate in the same cascade as their physical counterparts.
+// Keep winners for both inline directions until inheritance has resolved direction.
+let private physicalLogicalProperty rtl (property: string) =
+    let startSide = if rtl then "right" else "left"
+    let endSide = if rtl then "left" else "right"
+    let isY = property.EndsWith("-radius-y")
+    let prop = if isY then property.Substring(0, property.Length - 2) else property
+    let mapped =
+      match prop with
+      | "margin-inline-start" -> "margin-" + startSide
+      | "margin-inline-end" -> "margin-" + endSide
+      | "padding-inline-start" -> "padding-" + startSide
+      | "padding-inline-end" -> "padding-" + endSide
+      | "margin-block-start" -> "margin-top"
+      | "margin-block-end" -> "margin-bottom"
+      | "padding-block-start" -> "padding-top"
+      | "padding-block-end" -> "padding-bottom"
+      | "border-start-start-radius" -> "border-top-" + startSide + "-radius"
+      | "border-start-end-radius" -> "border-top-" + endSide + "-radius"
+      | "border-end-start-radius" -> "border-bottom-" + startSide + "-radius"
+      | "border-end-end-radius" -> "border-bottom-" + endSide + "-radius"
+      | _ -> prop
+    if isY then mapped + "-y" else mapped
+
+let private logicalCascadePrefix = "\u0002logical:"
+
+let private containsLogical (expanded: MatchedDecl list) =
+    expanded |> List.exists (fun d -> physicalLogicalProperty false d.Property <> d.Property)
+
+let private cascadeWinners hasLogical (expanded: MatchedDecl list) =
+    let candidates =
+        if not hasLogical then expanded
+        else
+            expanded |> List.collect (fun d ->
+                let left = physicalLogicalProperty false d.Property
+                let right = physicalLogicalProperty true d.Property
+                let isBoxSide =
+                    left.StartsWith("margin-") || left.StartsWith("padding-")
+                    || (left.StartsWith("border-") && left.Contains("-radius"))
+                if isBoxSide then
+                    [{ d with Property = logicalCascadePrefix + "ltr:" + left }
+                     { d with Property = logicalCascadePrefix + "rtl:" + right }]
+                else [d])
+    candidates
     |> List.fold (fun winners decl ->
         match Map.tryFind decl.Property winners with
         | Some current when compareCascadeDecl current decl > 0 -> winners
         | _ -> Map.add decl.Property decl winners)
         Map.empty
-    |> Map.map (fun _ decl -> decl.Value)
+
+let private winnerValues (winners: Map<string, MatchedDecl>) = winners |> Map.map (fun _ d -> d.Value)
+
+let private cascadeExpanded expanded =
+    expanded |> cascadeWinners (containsLogical expanded) |> winnerValues
+
+let private prepareUniversal expanded =
+    let build logical =
+        let winners = cascadeWinners logical expanded
+        { Winners = winners; Values = winnerValues winners }
+    let logical = containsLogical expanded
+    let directional = build true
+    { Physical = if logical then directional else build false
+      Directional = directional; HasLogical = logical }
+
+let private cascadeOnBase seed expanded =
+    match seed with
+    | None -> cascadeExpanded expanded
+    | Some baseRules ->
+        let logical = baseRules.HasLogical || containsLogical expanded
+        let basis = if logical then baseRules.Directional else baseRules.Physical
+        let overrides = cascadeWinners logical expanded
+        Map.fold (fun values key winner ->
+            match Map.tryFind key basis.Winners with
+            | Some universal when compareCascadeDecl universal winner > 0 -> values
+            | _ -> Map.add key winner.Value values) basis.Values overrides
+
+/// Index and prepare declaration blocks once. Origin counts refer to top-level stylesheet items.
+let indexStylesheetWithOrigins stylesheet uaRuleCount userRuleCount =
+    let prepare rule = rawRuleDeclarations Author 0 -1 Specificity.zero rule |> expandDeclarations
+    buildStylesheetIndex prepare prepareUniversal stylesheet uaRuleCount userRuleCount
+
+/// The index of the stylesheet laid out last. A document lays out the same stylesheet object frame
+/// after frame; indexing it again made a new index each time, and the caches keyed by the index
+/// (the grouped-rule index, the pseudo-element content rules) gained an entry per layout that no
+/// later layout could hit.
+let private lastIndexed = System.Collections.Generic.List<StyleSheet * int * int * IndexedStylesheet>()
+
+/// indexStylesheetWithOrigins, reusing the last index when the stylesheet is the same object.
+let indexStylesheetWithOriginsReused (stylesheet: StyleSheet) (uaRuleCount: int) (userRuleCount: int) : IndexedStylesheet =
+    lock lastIndexed (fun () ->
+        let reused =
+            if lastIndexed.Count = 1 then
+                let (sheet, ua, user, indexed) = lastIndexed.[0]
+                if obj.ReferenceEquals(sheet, stylesheet) && ua = uaRuleCount && user = userRuleCount then Some indexed else None
+            else None
+        match reused with
+        | Some indexed -> indexed
+        | None ->
+            let indexed = indexStylesheetWithOrigins stylesheet uaRuleCount userRuleCount
+            lastIndexed.Clear()
+            lastIndexed.Add((stylesheet, uaRuleCount, userRuleCount, indexed))
+            indexed)
+
+/// Build an indexed stylesheet with only UA-vs-author origin distinction.
+let indexStylesheetWithOrigin (stylesheet: StyleSheet) (uaRuleCount: int) : IndexedStylesheet =
+    indexStylesheetWithOrigins stylesheet uaRuleCount 0
+
+/// Build an indexed stylesheet with no origin distinction (all author).
+let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
+    indexStylesheetWithOrigin stylesheet 0
+
+/// Apply cascade: !important wins, then origin/layer, specificity, and source order.
+let cascade (decls: MatchedDecl list) : Map<string, Value> =
+    cascadeExpanded (expandDeclarations decls)
 
 /// Properties that inherit from parent
-let inheritedProperties = Set.ofList [
+let inheritedProperties = Set.ofList (svgPaintProperties @ [
     "color"
     "font-family"
     "font-size"
@@ -3834,6 +4121,7 @@ let inheritedProperties = Set.ofList [
     "letter-spacing"
     "word-spacing"
     "visibility"
+    "pointer-events"
     "list-style-type"
     "list-style-position"
     "list-style-image"
@@ -3850,6 +4138,7 @@ let inheritedProperties = Set.ofList [
     "hyphens"
     "text-shadow"
     "caret-color"
+    "scrollbar-color"
     "writing-mode"
     "direction"
     "text-orientation"
@@ -3859,7 +4148,7 @@ let inheritedProperties = Set.ofList [
     // CSS Color Adjust §2: color-scheme propagates down the tree so descendants
     // can resolve light-dark() and UA colors against the same scheme as :root.
     "color-scheme"
-]
+])
 
 /// Initial values for properties
 let initialValues = Map.ofList [
@@ -3947,6 +4236,17 @@ let initialValues = Map.ofList [
     "text-shadow", Keyword "none"
     "opacity", Length (1.0, "")
     "visibility", Keyword "visible"
+    "fill", Color (0uy, 0uy, 0uy, 255uy)
+    "fill-rule", Keyword "nonzero"
+    "fill-opacity", Length (1.0, "")
+    "stroke", Keyword "none"
+    "stroke-width", Length (1.0, "")
+    "stroke-opacity", Length (1.0, "")
+    "stroke-linecap", Keyword "butt"
+    "stroke-linejoin", Keyword "miter"
+    "stroke-miterlimit", Length (4.0, "")
+    "stroke-dasharray", Keyword "none"
+    "stroke-dashoffset", Length (0.0, "")
     "scrollbar-gutter", Keyword "auto"
     "overflow-clip-margin", Length (0.0, "px")
     "transform", Keyword "none"
@@ -4282,45 +4582,32 @@ let private registeredCustomFallback (registrations: Map<string, CustomPropertyR
     | Some reg -> reg.InitialValue
     | None -> None
 
-/// What an element takes from its parent before its own declarations: inherited properties,
-/// registered custom properties (inherited value or initial-value), and unregistered custom
-/// properties. Depends on the parent only, so it is built once per parent Map.
-let private inheritedLayer (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) : Map<string, Value> =
-    let mutable layer = Map.empty
+/// The base shared by every tag under this parent. Start with the persistent initial map
+/// instead of inserting all its non-inherited properties again for every new child tag.
+let private initialAndInherited (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) : Map<string, Value> =
+    let mutable layer = initialValues
     for KeyValue(prop, value) in parentStyle do
-        if Set.contains prop inheritedProperties then
+        if (prop.StartsWith("--") && not (Map.containsKey prop registrations))
+           || Set.contains prop inheritedProperties then
             layer <- Map.add prop value layer
-    // Registered custom properties: the inherited parent value or the registration's
-    // initial-value, before unregistered custom properties inherit.
+    // Registered properties inherit only if requested; otherwise they start at initial-value.
     for KeyValue(name, reg) in registrations do
         match Map.tryFind name parentStyle, reg.InitialValue with
         | Some pv, _ when reg.Inherits -> layer <- Map.add name pv layer
         | _, Some iv -> layer <- Map.add name iv layer
         | _ -> ()
-    // Custom properties (--*) inherit, unless registered with inherits: false.
-    for KeyValue(prop, value) in parentStyle do
-        if prop.StartsWith("--") then
-            match Map.tryFind prop registrations with
-            | Some reg when not reg.Inherits -> ()
-            | _ -> layer <- Map.add prop value layer
-    // A non-inheriting registered property with no value yet takes its initial-value.
-    for KeyValue(name, reg) in registrations do
-        if not (Map.containsKey name layer) then
-            match reg.InitialValue with
-            | Some iv -> layer <- Map.add name iv layer
-            | None -> ()
     layer
 
-let private uaBaseByTag = System.Collections.Generic.Dictionary<string, Map<string, Value>>()
+let private uaDefaultsByTag = System.Collections.Generic.Dictionary<string, Map<string, Value>>()
 
-/// initialValues with the tag's UA defaults applied.
-let private uaBase (tagName: string) : Map<string, Value> =
-    lock uaBaseByTag (fun () ->
-        match uaBaseByTag.TryGetValue tagName with
+/// Just the tag-specific overrides. The common initial values are already in the base.
+let private uaDefaults (tagName: string) : Map<string, Value> =
+    lock uaDefaultsByTag (fun () ->
+        match uaDefaultsByTag.TryGetValue tagName with
         | true, b -> b
         | _ ->
-            let b = applyUADefaults tagName initialValues
-            uaBaseByTag.[tagName] <- b
+            let b = applyUADefaults tagName Map.empty
+            uaDefaultsByTag.[tagName] <- b
             b)
 
 /// Per parent Map (by identity; equal computed styles are one object) and registrations: the
@@ -4346,7 +4633,7 @@ let private inheritedBase (registrations: Map<string, CustomPropertyRegistration
             | true, (regs, layer, byTag) when obj.ReferenceEquals(regs, registrations) -> (layer, byTag)
             | _ ->
                 if inheritedBaseCache.Count >= inheritedBaseCacheLimit then inheritedBaseCache.Clear()
-                let layer = inheritedLayer registrations parentStyle
+                let layer = initialAndInherited registrations parentStyle
                 let byTag = System.Collections.Generic.Dictionary<string, Map<string, Value>>()
                 inheritedBaseCache.[box parentStyle] <- (box registrations, layer, byTag)
                 (layer, byTag)
@@ -4354,8 +4641,8 @@ let private inheritedBase (registrations: Map<string, CustomPropertyRegistration
         | true, b -> b
         | _ ->
             let mutable b = layer
-            for KeyValue(prop, value) in uaBase tagName do
-                if not (Map.containsKey prop layer) then
+            for KeyValue(prop, value) in uaDefaults tagName do
+                if not (Set.contains prop inheritedProperties && Map.containsKey prop parentStyle) then
                     b <- Map.add prop value b
             byTag.[tagName] <- b
             b)
@@ -4393,6 +4680,22 @@ let computeStyleWithRegistrations (ctx: Units.Context) (registrations: Map<strin
                 | None -> Map.remove prop s
             | None -> Map.remove prop s
 
+    let direction =
+        match Map.tryFind "direction" cascaded with
+        | Some (Keyword "rtl") -> "rtl"
+        | Some (Keyword "ltr") | Some (Keyword "initial") -> "ltr"
+        | _ ->
+            match Map.tryFind "direction" parentStyle with
+            | Some (Keyword "rtl") -> "rtl"
+            | _ -> "ltr"
+    let selectedPrefix = logicalCascadePrefix + direction + ":"
+    let cascaded =
+        cascaded |> Map.fold (fun acc prop value ->
+            if prop.StartsWith(selectedPrefix) then
+                Map.remove prop acc |> Map.add (prop.Substring(selectedPrefix.Length)) value
+            elif prop.StartsWith(logicalCascadePrefix) then Map.remove prop acc
+            else acc) cascaded
+
     // Apply cascaded values (highest priority), resolving CSS-wide keywords (CSS Cascade §7.3).
     // 'revert'/'revert-layer' are approximated by keeping the pre-author value (UA defaults +
     // inheritance) already in `style`, since author rules are the only origin we cascade here.
@@ -4405,6 +4708,13 @@ let computeStyleWithRegistrations (ctx: Units.Context) (registrations: Map<strin
                 if Set.contains prop inheritedProperties || (prop.StartsWith("--") && Map.tryFind prop registrations |> Option.map (fun r -> r.Inherits) |> Option.defaultValue false) then inheritValue prop style
                 else initialValue prop style
             | Keyword "revert" | Keyword "revert-layer" -> style
+            // A universal rule commonly redeclares the same custom properties on every
+            // descendant. Keep their inherited map paths when the declaration already won
+            // on the parent; a different token stream still replaces the inherited value.
+            | _ when prop.StartsWith("--", System.StringComparison.Ordinal) ->
+                match Map.tryFind prop style with
+                | Some inherited when obj.ReferenceEquals(inherited, value) -> style
+                | _ -> Map.add prop value style
             | _ -> Map.add prop value style
 
     // Registered custom properties are invalid at computed-value time if their
@@ -4456,6 +4766,7 @@ let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>
 let rec valueToString (v: Value) : string =
     match v with
     | Keyword s -> s
+    | CurrentColor -> "currentcolor"
     | Length (n, u) -> sprintf "%g%s" n u
     | Color (r, g, b, a) -> if a < 255uy then sprintf "rgba(%d, %d, %d, %g)" r g b (float a / 255.0) else sprintf "rgb(%d, %d, %d)" r g b
     // A custom property from a style attribute is stored parsed: `--c: var(--d)` is Var, and it
@@ -4963,9 +5274,8 @@ let private resolveFontSizePx (ctx: Units.Context) (value: Value option) : float
         let v = match v with
                 | Keyword s -> parseLengthString s |> Option.defaultValue v
                 | other -> other
-        match v with
-        | Length (pct, "%") -> pct / 100.0 * ctx.FontSize
-        | _ -> Units.resolve ctx v |> Option.defaultValue ctx.FontSize
+        Units.resolveWithPercentageBase (Some ctx.FontSize) ctx v
+        |> Option.defaultValue ctx.FontSize |> max 0.0
     | None -> ctx.FontSize
 
 /// Convert CSS Value to Style properties with unit resolution
@@ -4994,7 +5304,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 match value with
                 | Keyword s -> parseLengthFromString s |> Option.defaultValue value
                 | other -> other
-            match Units.resolve { ctx with FontSize = fontSize } resolved with
+            match Units.resolveWithPercentageBase (Some fontSize) { ctx with FontSize = fontSize } resolved with
             | Some px when fontSize > 0.0 -> Some (px / fontSize)
             | _ -> None
 
@@ -6107,6 +6417,16 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | Some (Keyword "auto") -> Some Style.Auto
                 | Some (Keyword "clip") -> Some Style.Clip
                 | _ -> None
+        ScrollbarColor =
+            match get "scrollbar-color" with
+            | Some (Keyword s) ->
+                match splitTopLevelWhitespace s with
+                | [thumb; track] ->
+                    match parseColor (CssParser.parseValue thumb), parseColor (CssParser.parseValue track) with
+                    | Some a, Some b -> Some (a, b)
+                    | _ -> None
+                | _ -> None
+            | _ -> None
         ScrollbarGutter =
             match get "scrollbar-gutter" with
             | Some (Keyword "auto") -> Some Style.ScrollbarGutterAuto
@@ -6146,24 +6466,18 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             match get "box-shadow" with
             | Some (Keyword "none") -> None
             | Some (Keyword shadowStr) ->
-                // Simple parser: "2px 4px 8px 2px rgba(0,0,0,0.2)" or "2px 4px 8px #333"
-                // For now, parse single shadow (TODO: support multiple shadows with comma)
+                // Shadows are comma-separated; each may put its color or inset before the lengths.
                 let isLengthToken (t: string) =
                     t.Length > 0 && (System.Char.IsDigit t.[0] || t.[0] = '.' || t.[0] = '-' || t.[0] = '+')
                 let parseBoxShadow (s: string) : Style.BoxShadow option =
-                    let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
-                    if parts.Length >= 3 then
+                    let tokens = splitTopLevelWhitespace s
+                    let inset = tokens |> List.exists (fun part -> part = "inset")
+                    let parts = tokens |> List.filter (fun part -> part <> "inset") |> List.toArray
+                    let firstLength = parts |> Array.tryFindIndex isLengthToken
+                    match firstLength with
+                    | Some start when start + 1 < parts.Length && isLengthToken parts.[start + 1] ->
                         try
-                            let mutable idx = 0
-                            let mutable inset = false
-
-                            // Check for inset
-                            if parts.[idx] = "inset" then
-                                inset <- true
-                                idx <- idx + 1
-
-                            // Parse offsets and blur/spread (lengths start with a digit/sign/dot;
-                            // anything else begins the color).
+                            let mutable idx = start
                             let offsetX = parseLengthFromString parts.[idx] |> Option.bind parseLength |> Option.defaultValue 0.0
                             let offsetY = parseLengthFromString parts.[idx + 1] |> Option.bind parseLength |> Option.defaultValue 0.0
                             idx <- idx + 2
@@ -6182,7 +6496,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
 
                             // Remaining parts are the color (default: currentColor). Use the full
                             // color parser (named / hsl / hwb / oklab / oklch / lab / lch / etc.).
-                            let colorStr = (parts.[idx..] |> String.concat " ").Trim()
+                            let colorStr = (Array.append parts.[0..start-1] parts.[idx..] |> String.concat " ").Trim()
                             let color =
                                 if colorStr = "" || colorStr.ToLower() = "currentcolor" then textColor
                                 else
@@ -6201,7 +6515,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                         with
                         | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
                         | _ -> None
-                    else None
+                    | _ -> None
 
                 // Split by comma, respecting parentheses (for rgba/rgb functions)
                 let splitShadows (s: string) =
@@ -6879,7 +7193,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
 
         PointerEvents =
             match get "pointer-events" with
-            | Some (Keyword s) when s = "auto" || s = "none" -> Some s
+            | Some (Keyword s) when Set.contains (s.ToLowerInvariant()) supportedKeywordValues.["pointer-events"] -> Some (s.ToLowerInvariant())
             | _ -> None
 
         CaretColor =
@@ -6993,6 +7307,22 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
 /// element's custom properties into the shorthand's text and expand it. A value that is invalid
 /// after substitution makes the longhand unset (inherited, or its initial value).
 let resolvePendingShorthands (parentComputed: Map<string, Value>) (computed: Map<string, Value>) : Map<string, Value> =
+    // A child inherits the computed paint, not a var() that can be rebound by
+    // the child's custom properties. Invalid substitution falls back to the parent.
+    let computedPaint prop style =
+        let substitute v =
+            let value =
+                match tryResolveVar style Set.empty v with
+                | None | Some (Keyword "inherit") | Some (Keyword "unset") ->
+                    Map.tryFind prop parentComputed |> Option.defaultValue initialValues.[prop]
+                | Some (Keyword "initial") -> initialValues.[prop]
+                | Some resolved -> resolved
+            Map.add prop value style
+        match Map.tryFind prop style with
+        | Some (Var _ as v) -> substitute v
+        | Some (Keyword s as v) when s.Contains("var(") || s.Contains("light-dark(") -> substitute v
+        | _ -> style
+    let computed = computed |> computedPaint "fill" |> computedPaint "stroke"
     let pending =
         computed |> Map.filter (fun _ v -> match v with Keyword s -> s.StartsWith(pendingShorthandMarker) | _ -> false)
     if pending.IsEmpty then computed
@@ -7020,7 +7350,8 @@ let resolvePendingShorthands (parentComputed: Map<string, Value>) (computed: Map
                 if Set.contains prop inheritedProperties then Map.tryFind prop parentComputed
                 else Map.tryFind prop initialValues
             let resolved =
-                match longhands |> List.tryFind (fun d -> d.Property = prop) with
+                match longhands |> List.tryFind (fun d ->
+                    physicalLogicalProperty (Map.tryFind "direction" computed = Some (Keyword "rtl")) d.Property = prop) with
                 | Some d ->
                     match d.Value with
                     | Keyword "initial" -> Map.tryFind prop initialValues
@@ -7065,32 +7396,21 @@ let canonicalizeLineHeight (ctx: Units.Context) (computed: Map<string, Value>) :
         | Length (_, "px") -> computed          // already absolute
         | _ ->
             // Element's own font-size (em in font-size is vs parent = ctx.FontSize).
-            let fs =
-                match Map.tryFind "font-size" computed with
-                | Some v ->
-                    let v = match v with Keyword s -> CssParser.parseValue s | o -> o
-                    match v with
-                    | Length (pct, "%") -> pct / 100.0 * ctx.FontSize
-                    | _ -> Units.resolve ctx v |> Option.defaultValue ctx.FontSize
-                | None -> ctx.FontSize
-            let absPx =
-                match lh with
-                | Length (pct, "%") -> Some (pct / 100.0 * fs)        // % of own font-size
-                | other -> Units.resolve { ctx with FontSize = fs } other  // em/rem/lh/rlh/… vs context
+            let fs = resolveFontSizePx ctx (Map.tryFind "font-size" computed |> Option.map (resolveVar computed))
+            let absPx = Units.resolveWithPercentageBase (Some fs) { ctx with FontSize = fs } lh
             match absPx with
             | Some px -> Map.add "line-height" (Length (px, "px")) computed
             | None -> computed
 
 let computeElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : Map<string, Value> =
-    // 1. Match rules from stylesheet (using viewport dimensions for media queries)
-    let sheetDecls = matchRules stylesheet elem interactiveState siblingCtx matchCtx ctx.ViewportWidth ctx.ViewportHeight
-
-    // 2. Get inline styles
-    let inlineDecls = getInlineStyle elem
-
-    // 3. Combine and cascade
-    let allDecls = sheetDecls @ inlineDecls
-    let cascaded = cascade allDecls
+    // Only elements are selector subjects. Anonymous text starts with an empty
+    // cascade, so its computed style has inherited values and otherwise initials.
+    let cascaded =
+        match elem with
+        | Dom.Element _ ->
+            let sheetDecls = matchRules stylesheet elem interactiveState siblingCtx matchCtx ctx.ViewportWidth ctx.ViewportHeight
+            cascade (sheetDecls @ elementDeclarations elem)
+        | _ -> Map.empty
 
     // 4. Apply inheritance and initial values
     let tagName = Dom.Node.tagName elem
@@ -7262,12 +7582,12 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
         else
             let keys =
                 [ yield UniversalKey
-                  yield TagKey (Dom.Node.tagName elem)
+                  yield TagKey ((Dom.Node.tagName elem).ToLowerInvariant())
                   match htmlAttr "id" elem with
                   | Some id -> yield IdKey id
                   | None -> ()
                   match htmlAttr "class" elem with
-                  | Some cls -> for c in cls.Split([| ' ' |], System.StringSplitOptions.RemoveEmptyEntries) do yield ClassKey c
+                  | Some cls -> for c in classTokens cls do yield ClassKey c
                   | None -> () ]
             keys |> List.exists (fun key ->
                 match Map.tryFind key byKey with
@@ -7277,35 +7597,22 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
                         | _ -> false)
                 | None -> false)
     if not canHaveContent then None else
-    let itemOrderStride = 100000
     let ruleOrderStride = 1000
-    let collectRuleDecls orderBase (rule: CssParser.Rule) =
+    let collectRuleDecls orderBase layerOrder (rule: CssParser.Rule) =
         let matched =
             rule.Selectors
             |> List.tryFind (function
                 | WithPseudoElement (baseSelector, pe) when pe = pseudoElem && baseMatches elem baseSelector -> true
                 | _ -> false)
         match matched with
-        | Some selector ->
-            let spec = specificity selector
-            rule.Declarations
-            |> List.mapi (fun declIdx decl ->
-                {
-                    Property = decl.Property
-                    Value = decl.Value
-                    Specificity = spec
-                    Order = orderBase + declIdx
-                    Important = decl.Important
-                    LayerOrder = -1
-                    Origin = Author
-                })
+        | Some selector -> preparedRuleDeclarations indexed Author orderBase layerOrder (specificity selector) rule
         | None -> []
     let elemId = htmlAttr "id" elem
     let elemClasses =
         htmlAttr "class" elem
-        |> Option.map (fun s -> s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList)
+        |> Option.map (classTokens >> Array.toList)
         |> Option.defaultValue []
-    let elemTag = Dom.Node.tagName elem
+    let elemTag = (Dom.Node.tagName elem).ToLowerInvariant()
 
     let seen = System.Collections.Generic.HashSet<int>()
     let candidates = ResizeArray<IndexedRule>()
@@ -7338,19 +7645,19 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
     let normalDecls =
         candidates
         |> Seq.collect (fun indexedRule ->
-            collectRuleDecls (indexedRule.RuleIndex * itemOrderStride) indexedRule.Rule)
+            collectRuleDecls (indexedRule.RuleIndex * itemOrderStride) -1 indexedRule.Rule)
         |> Seq.toList
     let groupedDecls =
         collectGroupedDeclsIndexed
             (groupedRuleIndexFor indexed ctx.ViewportWidth ctx.ViewportHeight itemOrderStride ruleOrderStride)
             elemId elemClasses elemTag
-            (fun _ orderBase rule -> collectRuleDecls orderBase rule)
+            (fun _ orderBase layerOrder rule -> collectRuleDecls orderBase layerOrder rule)
     let pseudoDecls = normalDecls @ groupedDecls
 
     if not (pseudoDecls |> List.exists (fun d -> d.Property = "content")) then
         None
     else
-        let cascaded = cascade pseudoDecls
+        let cascaded = cascadeExpanded pseudoDecls
         let computed = computeStyle cascaded parentComputed "span" None |> resolvePendingShorthands parentComputed
         let style = valueToStyle ctx computed
         match style.Content with
@@ -7361,19 +7668,23 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
 // Indexed Style Computation (uses pre-built index for faster matching)
 // ============================================================================
 
+let cascadeIndexedElementTraced trace (ctx: Units.Context) (indexed: IndexedStylesheet) elem interactiveState siblingCtx matchCtx containers =
+    match elem with
+    | Dom.Element _ ->
+        let sheetDecls =
+            matchRulesIndexedUsing trace (preparedRuleDeclarations indexed) indexed.ElementUniversal indexed elem interactiveState siblingCtx matchCtx
+                ctx.ViewportWidth ctx.ViewportHeight containers
+        match elementDeclarations elem with
+        | [] -> cascadeOnBase indexed.ElementBase sheetDecls
+        | localDecls -> cascadeOnBase indexed.ElementBase (sheetDecls @ expandDeclarations localDecls)
+    | _ -> Map.empty
+
+let cascadeIndexedElement ctx indexed elem interactiveState siblingCtx matchCtx containers =
+    cascadeIndexedElementTraced None ctx indexed elem interactiveState siblingCtx matchCtx containers
+
 /// Compute style using indexed stylesheet (faster for large stylesheets)
 let computeElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (containers: ContainerInfo list) : Map<string, Value> =
-    // 1. Match rules using index
-    let sheetDecls = matchRulesIndexed indexed elem interactiveState siblingCtx matchCtx ctx.ViewportWidth ctx.ViewportHeight containers
-
-    // 2. Get inline styles
-    let inlineDecls = getInlineStyle elem
-
-    // 3. Combine and cascade
-    let allDecls = sheetDecls @ inlineDecls
-    let cascaded = cascade allDecls
-
-    // 4. Apply inheritance and initial values
+    let cascaded = cascadeIndexedElement ctx indexed elem interactiveState siblingCtx matchCtx containers
     let tagName = Dom.Node.tagName elem
     computeStyleWithRegistrations ctx indexed.CustomProperties cascaded parentComputed tagName (Some elem)
     |> resolvePendingShorthands parentComputed |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
@@ -7388,10 +7699,7 @@ let computeElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedSty
 let private presentationalAttributeNames =
     [ "align"; "bgcolor"; "border"; "cellpadding"; "cellspacing"; "height"; "type"; "valign"; "width" ]
 
-let computeElementStyleIndexedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (cache: StyleCache) (containers: ContainerInfo list) : Style.Style * Map<string, Value> =
-    // The steps of computeElementStyleIndexed, with the inheritance step looked up by its inputs.
-    let sheetDecls = matchRulesIndexed indexed elem interactiveState siblingCtx matchCtx ctx.ViewportWidth ctx.ViewportHeight containers
-    let cascaded = cascade (sheetDecls @ getInlineStyle elem)
+let resolveCascadedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) parentComputed (cache: StyleCache) cascaded =
     let tagName = Dom.Node.tagName elem
     let computeShared () =
         let computed =
@@ -7412,3 +7720,7 @@ let computeElementStyleIndexedCached (ctx: Units.Context) (indexed: IndexedStyle
                 cache.ByInputs.[key] <- result
                 result
     (style, shared)
+
+let computeElementStyleIndexedCached ctx indexed elem parentComputed interactiveState siblingCtx matchCtx cache containers =
+    let cascaded = cascadeIndexedElement ctx indexed elem interactiveState siblingCtx matchCtx containers
+    resolveCascadedCached ctx indexed elem parentComputed cache cascaded

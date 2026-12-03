@@ -113,6 +113,25 @@ module private DocumentRuntime =
         try readResponse (reader response)
         finally Native.hostBufferRelease response |> ignore
 
+    /// One diagnostic snapshot, no page text or attribute values. Preorder
+    /// preserves anonymous boxes, repeated node IDs and child ordering.
+    let captureScrollbar full narrow (work: System.Collections.Generic.Dictionary<int,int>) =
+        query (fun w ->
+            w.Byte 203
+            let rec tree (b: IncrementalLayout.MLayoutBox) =
+                writeInt w b.nodeId
+                writeString w b.tag
+                writeFloat w b.x
+                writeFloat w b.y
+                writeFloat w b.width
+                writeFloat w b.height
+                writeInt w b.children.Length
+                List.iter tree b.children
+            tree full
+            tree narrow
+            writeInt w work.Count
+            for KeyValue(id, n) in work do writeInt w id; writeInt w n) (fun r -> r.Byte () |> ignore)
+
     let failure r = readString r
     /// A cost-attribution timestamp (app/src/EngineAttribution.fs). The host answers it locally
     /// and it has no effect on the document; ids: 1 resources settled, 8 layout start,
@@ -133,12 +152,33 @@ module private DocumentRuntime =
             | 2 -> failwith (failure r)
             | _ -> failwith "Unexpected URL query response")
 
-    let locationComponent url part =
+    let private queryLocationComponent url part =
         query (fun w -> w.Byte 17; writeString w url; writeInt w part) (fun r ->
             match r.Byte () with
             | 1 -> readString r
             | 2 -> failwith (failure r)
             | _ -> failwith "Unexpected URL component response")
+
+    let locationComponent (doc: VmDocument.Document) part =
+        // Query 17 returns the URL itself for href; all other supported parts use
+        // the host's URI parser. Cache only its answers, below JS getter dispatch.
+        if part = 1 then doc.Url
+        elif part < 2 || part > 9 then queryLocationComponent doc.Url part
+        else
+            let parts =
+                match doc.LocationParts with
+                | Some parts -> parts
+                | None ->
+                    let parts = Array.create 8 None
+                    doc.LocationParts <- Some parts
+                    parts
+            let slot = part - 2
+            match parts.[slot] with
+            | Some value -> value
+            | None ->
+                let value = queryLocationComponent doc.Url part
+                parts.[slot] <- Some value
+                value
 
     let matchMedia queryText width height =
         query (fun w -> w.Byte 18; writeString w queryText; writeFloat w width; writeFloat w height) (fun r ->
@@ -160,45 +200,7 @@ module private DocumentRuntime =
                 pieceStart.[0] <- i - i % pieceSize
                 piece.[0] <- Native.hostBufferBytes chain pieceStart.[0] (min pieceSize (len - pieceStart.[0]))
             int piece.[0].[i - pieceStart.[0]]
-        let pieces = ResizeArray<string>()
-        let chars : char[] = Array.zeroCreate 16384
-        let mutable used = 0
-        let emit c =
-            if used = chars.Length then
-                pieces.Add(System.String(chars))
-                used <- 0
-            chars.[used] <- char c
-            used <- used + 1
-        let mutable i = 0
-        while i < len do
-            let b = byteAt i
-            i <- i + 1
-            let mutable cp = b
-            let mutable n = 0
-            if b >= 240 && b <= 244 then cp <- b &&& 7; n <- 3
-            elif b >= 224 && b <= 239 then cp <- b &&& 15; n <- 2
-            elif b >= 194 && b <= 223 then cp <- b &&& 31; n <- 1
-            elif b >= 128 then cp <- 65533
-            let mutable valid = true
-            let mutable k = 0
-            while k < n && valid do
-                if i >= len then valid <- false
-                else
-                    let next = byteAt i
-                    if next < 128 || next > 191 then valid <- false
-                    else
-                        cp <- (cp <<< 6) ||| (next &&& 63)
-                        i <- i + 1
-                k <- k + 1
-            if not valid || cp > 1114111 || (cp >= 55296 && cp <= 57343)
-               || (n = 1 && cp < 128) || (n = 2 && cp < 2048) || (n = 3 && cp < 65536) then cp <- 65533
-            if cp < 65536 then emit cp
-            else
-                let c = cp - 65536
-                emit (55296 + (c >>> 10))
-                emit (56320 + (c &&& 1023))
-        if used > 0 then pieces.Add(System.String(Array.init used (fun j -> chars.[j])))
-        String.concat "" pieces
+        decodeUtf8 len byteAt
 
     let fetch url =
         query (fun w -> w.Byte 2; writeString w url) (fun r ->
@@ -235,10 +237,7 @@ module private DocumentRuntime =
                 let chain = readInt r
                 let effective = readString r
                 if chain < 0 then Error "Missing script resource"
-                elif chain = 0 then Ok (Some ("", effective))
-                else
-                    try Ok (Some (utf8 chain, effective))
-                    finally Native.hostBufferRelease chain |> ignore
+                else Ok (Some (VmDocument.ScriptBuffer chain, effective))
             | _ -> failwith "Unexpected script resource response")
 
     /// The image resource `url` (absolute): the first poll requests it; a poll answers at once,
@@ -296,16 +295,21 @@ module private DocumentRuntime =
             | 2 -> failwith (failure r)
             | _ -> failwith "Unexpected font catalog response")
 
-    /// The host's system font answer for a spec (fontconfig on Linux).
-    let fontMatch (spec: string) : Fonts.SystemMatch =
-        query (fun w -> w.Byte 19; writeString w spec) (fun r ->
+    /// Match pending specs together; keep the mapping to document keys in the VM.
+    let deliverFontMatches fonts (requests: (string * string)[]) start count =
+        query (fun w ->
+            w.Byte 19
+            writeInt w count
+            for i in start .. start + count - 1 do writeString w (snd requests.[i])) (fun r ->
             match r.Byte () with
             | 19 ->
-                let handle = readInt r
-                let count = readInt r
-                if count < 0 || count > 4096 then failwith "Invalid font family count"
-                let families = List.init count (fun _ -> readString r)
-                Fonts.makeSystemMatch (if handle = 0 then None else Some handle) families
+                if readInt r <> count then failwith "Invalid font match answer count"
+                for i in start .. start + count - 1 do
+                    let handle = readInt r
+                    let n = readInt r
+                    if n < 0 || n > 4096 || n > r.Remaining() / 4 then failwith "Invalid font family count"
+                    let families = List.init n (fun _ -> readString r)
+                    Fonts.deliverMatch fonts (fst requests.[i]) (Fonts.makeSystemMatch (if handle = 0 then None else Some handle) families)
             | 2 -> failwith (failure r)
             | _ -> failwith "Unexpected font match response")
 
@@ -354,8 +358,14 @@ module private DocumentRuntime =
         if Fonts.catalogPending fonts then
             Fonts.deliverCatalog fonts (fontCatalog ())
             delivered <- true
-        for key, spec in Fonts.pendingMatches fonts do
-            Fonts.deliverMatch fonts key (fontMatch spec)
+        let pending = Fonts.pendingMatches fonts
+        if not pending.IsEmpty then
+            let requests = List.toArray pending
+            let mutable start = 0
+            while start < requests.Length do
+                let count = min maxFontMatchBatch (requests.Length - start)
+                deliverFontMatches fonts requests start count
+                start <- start + count
             delivered <- true
         for handle in Fonts.pendingFaces fonts do
             match fontFaceBytes handle with
@@ -380,7 +390,7 @@ module private DocumentRuntime =
                 match store.ImageUrls.TryGetValue url with
                 | true, value -> value
                 | _ ->
-                    let value = resolve doc.BaseUrl url
+                    let value = resolve store.Base url
                     store.ImageUrls.[url] <- value
                     value
             match pollImage absolute with
@@ -397,7 +407,7 @@ module private DocumentRuntime =
                 delivered <- true
             | None -> ()
         for url in store.Documents.Keys |> Seq.toList do
-            let absolute = resolve doc.BaseUrl url
+            let absolute = resolve store.Base url
             let frame =
                 match Map.tryFind absolute doc.Iframes with
                 | Some frame -> frame
@@ -419,10 +429,25 @@ module private DocumentRuntime =
             | None -> ()
         settleFonts doc || delivered
 
-    let rec extent (box: IncrementalLayout.MLayoutBox) =
-        box.children |> List.fold (fun (w, h) child ->
-            let cw, ch = extent child
-            max w cw, max h ch) (box.x + box.width, box.y + box.height)
+    let extent (root: IncrementalLayout.MLayoutBox) =
+        let rec walk ax ay (box: IncrementalLayout.MLayoutBox) =
+            let x, y = ax + box.x, ay + box.y
+            let own = x + box.width, y + box.height
+            let clips =
+                match box.style.OverflowX, box.style.OverflowY with
+                | Some Style.Hidden, _ | _, Some Style.Hidden
+                | Some Style.Scroll, _ | _, Some Style.Scroll
+                | Some Style.Auto, _ | _, Some Style.Auto
+                | Some Style.Clip, _ | _, Some Style.Clip -> true
+                | _ -> false
+            if clips && box.tag <> "html" && box.tag <> "body" then own
+            else
+                box.children |> List.fold (fun (w, h) child ->
+                    if child.style.Position = Style.Fixed then w, h
+                    else
+                        let cw, ch = walk x y child
+                        max w cw, max h ch) own
+        walk 0.0 0.0 root
 
     let canvasBox (root: IncrementalLayout.MLayoutBox) =
         let html = if root.tag = "html" then root else root.children |> List.tryFind (fun b -> b.tag = "html") |> Option.defaultValue root
@@ -478,7 +503,7 @@ module private DocumentRuntime =
                 Browser.Selection.currentSelection <- doc.Selection
                 Browser.Selection.domRoot <- Some doc.Root
                 Browser.Selection.focusedEditableId <- None
-                Paint.scrollState <- Map.empty
+                Paint.scrollState <- doc.InnerScroll
                 Paint.setViewportPaintContext scrollX scrollY width height
                 Paint.selectionTextNodes <- Some doc.Nodes
                 Paint.selectionTextOffsets <- Map.empty
@@ -533,6 +558,10 @@ module private DocumentJs =
     let private invoke0 doc name =
         invoke doc name (JsInterop.get (table doc) "emptyArguments") |> ignore
 
+    let sampleIntersections doc =
+        if JsInterop.toBoolean (JsInterop.get (table doc) "observingIntersections") then
+            invoke0 doc "sampleIntersections"
+
     let private executeScript doc source =
         let arguments = JsInterop.newArray 1
         JsInterop.setIndex arguments 0 (JsInterop.ofString source)
@@ -540,7 +569,11 @@ module private DocumentJs =
 
     let private executePageScript doc source isModule url =
         let arguments = JsInterop.newArray (if isModule then 2 else 1)
-        JsInterop.setIndex arguments 0 (JsInterop.ofString source)
+        let value =
+            match source with
+            | VmDocument.ScriptText text -> JsInterop.ofString text
+            | VmDocument.ScriptBuffer chain -> JsInterop.ofInt chain
+        JsInterop.setIndex arguments 0 value
         if isModule then JsInterop.setIndex arguments 1 (JsInterop.ofString url)
         invoke doc (if isModule then "executeModuleScript" else "executePageScript") arguments
         |> JsInterop.toBoolean
@@ -556,27 +589,6 @@ module private DocumentJs =
         match nodes with
         | [] -> false
         | (node: MutableDom.DomNode) :: rest -> node.id = id || containsNode id rest
-
-    let private rememberImage (doc: VmDocument.Document) (node: MutableDom.DomNode) =
-        match node.kind with
-        | MutableDom.ElementNode ("img", _, _, _) when not (containsNode node.id doc.PendingImages) ->
-            doc.PendingImages <- node :: doc.PendingImages
-        | _ -> ()
-
-    let private invalidate (doc: VmDocument.Document) node =
-        VmDocument.invalidate doc node
-        rememberImage doc node
-        match node.kind with
-        | MutableDom.ElementNode ("picture", _, _, _) ->
-            for child in node.children do rememberImage doc child
-        | _ -> ()
-        match node.parent with
-        | Some parent ->
-            match parent.kind with
-            | MutableDom.ElementNode ("picture", _, _, _) ->
-                for child in parent.children do rememberImage doc child
-            | _ -> ()
-        | None -> ()
 
     let private prepareLayout (doc: VmDocument.Document) =
         VmDocument.refreshResources doc
@@ -642,8 +654,10 @@ module private DocumentJs =
           CurrentScript = fun () -> doc.CurrentScript
           ReadyState = fun () -> doc.ReadyState
           Write = VmDocument.writeDocument doc
-          Invalidate = invalidate doc
+          InvalidateLayout = VmDocument.invalidateLayout doc
+          ImageCreated = VmDocument.imageCreated doc
           Layout = fun node -> prepareLayout doc; VmDocument.layoutNode doc node
+          IntersectionBoxes = fun ids -> (doc.ViewWidth, doc.ViewHeight), VmDocument.intersectionBoxes doc ids
           ComputedStyle = fun node name -> prepareLayout doc; VmDocument.computedStyle doc node name
           ImageState = fun node -> imageStateFor doc (selectedImage doc node)
           ScriptAttached = VmDocument.scriptAttached doc (executeScript doc)
@@ -652,15 +666,14 @@ module private DocumentJs =
               let absolute = DocumentRuntime.resolve doc.Url relative
               VmDocument.updateUrl doc absolute
               absolute
-          LocationComponent = fun part -> DocumentRuntime.locationComponent doc.Url part
+          LocationComponent = fun part -> DocumentRuntime.locationComponent doc part
           ViewportWidth = fun () -> int (doc.ViewWidth / doc.LastScale)
           ViewportHeight = fun () -> int (doc.ViewHeight / doc.LastScale)
           MatchMedia = fun query -> DocumentRuntime.matchMedia query (doc.ViewWidth / doc.LastScale) (doc.ViewHeight / doc.LastScale)
           ResolveUrl = fun url ->
-              VmDocument.refreshResources doc
-              DocumentRuntime.resolve doc.BaseUrl url
+              DocumentRuntime.resolve (VmDocument.documentBaseUrl doc) url
           MediaLoadSrc = fun node url ->
-              mediaCommand doc node 11 (fun w -> VmWire.writeString w (DocumentRuntime.resolve doc.BaseUrl url))
+              mediaCommand doc node 11 (fun w -> VmWire.writeString w (DocumentRuntime.resolve (VmDocument.documentBaseUrl doc) url))
           MediaPlay = fun node -> mediaCommand doc node 12 (fun _ -> ())
           MediaPause = fun node -> mediaCommand doc node 13 (fun _ -> ())
           MediaMseAttach = fun node resource -> mediaCommand doc node 14 (fun w -> VmWire.writeInt w resource) }
@@ -689,8 +702,7 @@ module private DocumentJs =
 
     let prepareImageRequests (doc: VmDocument.Document) =
         VmDocument.refreshResources doc
-        let pending = doc.PendingImages
-        doc.PendingImages <- []
+        let pending = VmDocument.takePendingImages doc
         if not pending.IsEmpty then prepareLayout doc
         pending |> List.map (fun node ->
                 let source = ImageSource.selectWithDensityForNode node
@@ -734,7 +746,7 @@ module private DocumentJs =
                         node.imageCurrentDensity <- source |> Option.map snd |> Option.defaultValue 1.0
                     | _ -> ()
                 | None -> ()
-                if status = 1 then rememberImage doc node
+                if status = 1 then VmDocument.rememberImage doc node
                 else
                     node.imageStatus <- status
                     let eventType = if status = 2 then "load" else "error"
@@ -797,15 +809,19 @@ module private DocumentJs =
         VmDocument.resourceCheckpoint doc
         microtaskCheckpoint doc
 
-    /// Parser scheduling and script completion remain in the document world.
+    /// Bound the ready async/defer/dynamic burst, not the tokenizer or a synchronous script.
+    /// A checkpoint belongs to the script that queued its jobs and finishes before we yield.
+    /// True asks the host for another turn even if no new resource or timer wakes it.
     let drive (doc: VmDocument.Document) =
         let mutable running = true
-        while running && not (invoke doc "navigationPending" (JsInterop.get (table doc) "emptyArguments") |> JsInterop.toBoolean) do
+        let mutable backgroundRemaining = 4
+        while running && backgroundRemaining > 0 && not (invoke doc "navigationPending" (JsInterop.get (table doc) "emptyArguments") |> JsInterop.toBoolean) do
             DocumentRuntime.install doc.Resources doc.Fonts
             let step = VmDocument.advance doc
             lifecycleEvents doc
             match step with
             | VmDocument.RunScript (isModule, source, url) ->
+                if not doc.RunningScript.Value.Blocking then backgroundRemaining <- backgroundRemaining - 1
                 let mutable succeeded = false
                 try
                     succeeded <- executePageScript doc source isModule url
@@ -813,6 +829,7 @@ module private DocumentJs =
                     VmDocument.finishScript doc succeeded
                     microtaskCheckpoint doc
             | VmDocument.WaitingResource | VmDocument.ParsingComplete -> running <- false
+        backgroundRemaining = 0
 
     let turn (doc: VmDocument.Document) =
         invoke0 doc "runTurn"
@@ -842,12 +859,12 @@ module private DocumentJs =
             JsInterop.setIndex arguments 1 details
             invoke doc "dispatchInput" arguments |> JsInterop.toBoolean
         prepareLayout doc
-        VmDocument.layoutNode doc doc.Root |> ignore
-        DocumentRuntime.mark 5
-        let result = VmDocument.inputWithEvents doc dispatch event
+        let result = VmDocument.inputWithEvents doc (fun () -> DocumentRuntime.mark 5) dispatch event
         DocumentRuntime.mark 6
+        let version = doc.InvalidationVersion
         microtaskCheckpoint doc
-        result
+        if version <> doc.InvalidationVersion then { result with LayoutDirty = true; PaintDirty = true }
+        else result
 
     let dispose (doc: VmDocument.Document) =
         try
@@ -856,9 +873,7 @@ module private DocumentJs =
             | None -> ()
         finally
             VmDom.detach (context doc)
-            doc.PendingImages <- []
-            doc.PendingMedia <- []
-            doc.Operations <- None
+            VmDocument.dispose doc
 
 let documentMain (iterations: int) : int64 =
     let mutable result = 0
@@ -885,6 +900,12 @@ let documentMain (iterations: int) : int64 =
                 DocumentRuntime.install (ResourceStore.create ()) (Fonts.create ())
                 match Browser.VmDocument.create DocumentRuntime.host url html with
                 | Ok doc ->
+                    let diagnostics = DocumentRuntime.query (fun w -> w.Byte 201) (fun r -> r.Byte())
+                    if diagnostics &&& 2 <> 0 then doc.CaptureScrollbar <- Some DocumentRuntime.captureScrollbar
+                    doc.ProfileSelectors <- diagnostics &&& 4 <> 0
+                    if diagnostics &&& 1 <> 0 then
+                        doc.TraceLayout <- Some (fun msg ->
+                            DocumentRuntime.query (fun w -> w.Byte 202; Browser.VmWire.writeString w msg) (fun r -> r.Byte() |> ignore))
                     Native.storeDocumentState (Some doc)
                     DocumentRuntime.install doc.Resources doc.Fonts
                     doc.ViewWidth <- width
@@ -911,12 +932,14 @@ let documentMain (iterations: int) : int64 =
                 | None -> failwith "No VM document"
                 | Some doc ->
                     if width <> doc.ViewWidth || height <> doc.ViewHeight || scale <> doc.LastScale then
+                        // Image selection and script-visible geometry below temporarily use
+                        // the new viewport; neither may reuse the old rendered layout.
+                        VmDocument.invalidateResourceLayout doc
                         VmDocument.refreshResources doc
                         for KeyValue(_, node) in doc.Nodes do
                             match node.kind with
                             | MutableDom.ElementNode ("img", _, _, _) ->
-                                if not (doc.PendingImages |> List.exists (fun n -> n.id = node.id)) then
-                                    doc.PendingImages <- node :: doc.PendingImages
+                                VmDocument.rememberImage doc node
                             | _ -> ()
                     let oldWidth, oldHeight, oldScale = doc.ViewWidth, doc.ViewHeight, doc.LastScale
                     doc.ViewWidth <- width
@@ -931,11 +954,22 @@ let documentMain (iterations: int) : int64 =
                     let w, h, color, ops =
                         DocumentRuntime.frame doc width height scale scrollX scrollY
                             (fun () -> DocumentJs.settleImageRequests doc requests false)
+                    DocumentJs.sampleIntersections doc
                     output.Byte 0
                     Browser.VmWire.writeFloat output w
                     Browser.VmWire.writeFloat output h
                     Browser.VmWire.writeString output doc.Title
                     output.Byte (int color.R); output.Byte (int color.G); output.Byte (int color.B); output.Byte (int color.A)
+                    let rootColors =
+                        doc.Layout |> Option.bind (fun root ->
+                            let html, _ = DocumentRuntime.canvasBox root
+                            html.style.ScrollbarColor)
+                    Browser.VmWire.writeBool output rootColors.IsSome
+                    match rootColors with
+                    | Some (thumb, track) ->
+                        output.Byte (int thumb.R); output.Byte (int thumb.G); output.Byte (int thumb.B); output.Byte (int thumb.A)
+                        output.Byte (int track.R); output.Byte (int track.G); output.Byte (int track.B); output.Byte (int track.A)
+                    | None -> ()
                     Browser.VmWire.writeBool output
                         (not DocumentRuntime.pending && doc.ReadyState = "complete" && doc.PendingImages.IsEmpty && doc.ResourceEvents.Count = 0)
                     Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops
@@ -962,14 +996,16 @@ let documentMain (iterations: int) : int64 =
                 | None -> failwith "No VM document"
                 | Some doc ->
                     DocumentJs.finishInstall doc
-                    DocumentJs.drive doc
+                    let more = DocumentJs.drive doc
                     output.Byte 0
+                    Browser.VmWire.writeBool output more
             | 6 ->
                 match Native.loadDocumentState<Browser.VmDocument.Document> () with
                 | None -> failwith "No VM document"
                 | Some doc ->
-                    DocumentJs.turn doc
+                    let more = DocumentJs.turn doc
                     output.Byte 0
+                    Browser.VmWire.writeBool output more
             | 7 ->
                 match Native.loadDocumentState<Browser.VmDocument.Document> () with
                 | None -> failwith "No VM document"

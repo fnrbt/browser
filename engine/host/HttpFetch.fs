@@ -10,6 +10,7 @@ open System.Net.Http
 open System.Security.Cryptography
 open System.Text
 open System.Threading
+open System.Threading.Tasks
 
 type AbstractHttpRequestBody =
     | AbstractTextBody of string
@@ -722,14 +723,17 @@ let private traceCache event url =
     if traceCacheEnabled() then
         eprintfn "[cache] %s %s" event url
 
-let private tryReadCachedBytes (hash: string) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) : (int * byte[] * string option) option =
-    match readMetaWithCancellation hash cancellationToken with
-    | Some entry when File.Exists(dataPath hash) && (allowStale || isFresh entry) ->
-        touchAccess hash entry
-        contentTypeCache.[url] <- entry.ContentType
-        traceCache (if allowStale && not (isFresh entry) then "stale-hit" else "hit") url
-        Some (entry.StatusCode, File.ReadAllBytesAsync(dataPath hash, cancellationToken).GetAwaiter().GetResult(), entry.ContentType)
-    | _ -> None
+let private tryReadCachedBytesAsync (hash: string) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) =
+    backgroundTask {
+        match readMetaWithCancellation hash cancellationToken with
+        | Some entry when File.Exists(dataPath hash) && (allowStale || isFresh entry) ->
+            touchAccess hash entry
+            contentTypeCache.[url] <- entry.ContentType
+            traceCache (if allowStale && not (isFresh entry) then "stale-hit" else "hit") url
+            let! bytes = File.ReadAllBytesAsync(dataPath hash, cancellationToken)
+            return Some (entry.StatusCode, bytes, entry.ContentType)
+        | _ -> return None
+    }
 
 let private tryReadCachedSegments (hash: string) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) : (int * ArraySegment<byte> list * string option) option =
     match readMetaWithCancellation hash cancellationToken with
@@ -871,7 +875,8 @@ let private requestCacheHashes (url: string) (httpMethod: string) (headers: (str
     distinctHashes (exact :: aliases)
 
 let private tryReadCachedBytesFromHashes (hashes: string list) (url: string) (allowStale: bool) =
-    hashes |> List.tryPick (fun hash -> tryReadCachedBytes hash url allowStale CancellationToken.None)
+    hashes |> List.tryPick (fun hash ->
+        (tryReadCachedBytesAsync hash url allowStale CancellationToken.None).GetAwaiter().GetResult())
 
 let private tryReadCachedSegmentsFromHashes (hashes: string list) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) =
     hashes |> List.tryPick (fun hash -> tryReadCachedSegments hash url allowStale cancellationToken)
@@ -1051,20 +1056,23 @@ let private syntheticHttpTraceBytes (request: HttpTraceRequest) =
     else
         None
 
-let private tryReplayHttpTraceBytes (request: HttpTraceRequest option) (cancellationToken: CancellationToken) =
-    cancellationToken.ThrowIfCancellationRequested()
-    match request with
-    | Some request when httpTraceReplayEnabled() ->
-        match readHttpTraceEntryWithFallback request cancellationToken with
-        | Some (servedRequest, entry) ->
-            contentTypeCache.[request.Url] <- entry.ContentType
-            httpTraceLog (if servedRequest.Occurrence = request.Occurrence then "replay" else "replay-fallback") servedRequest
-            Some (entry.StatusCode, File.ReadAllBytesAsync(entry.DataPath, cancellationToken).GetAwaiter().GetResult(), entry.ContentType)
-        | _ ->
-            match syntheticHttpTraceBytes request with
-            | Some response -> Some response
-            | None -> invalidOp (sprintf "HTTP trace miss in BROWSER_HTTP_TRACE_MODE=replay for #%d %s" request.Occurrence request.Url)
-    | _ -> None
+let private tryReplayHttpTraceBytesAsync (request: HttpTraceRequest option) (cancellationToken: CancellationToken) =
+    backgroundTask {
+        cancellationToken.ThrowIfCancellationRequested()
+        match request with
+        | Some request when httpTraceReplayEnabled() ->
+            match readHttpTraceEntryWithFallback request cancellationToken with
+            | Some (servedRequest, entry) ->
+                contentTypeCache.[request.Url] <- entry.ContentType
+                httpTraceLog (if servedRequest.Occurrence = request.Occurrence then "replay" else "replay-fallback") servedRequest
+                let! bytes = File.ReadAllBytesAsync(entry.DataPath, cancellationToken)
+                return Some (entry.StatusCode, bytes, entry.ContentType)
+            | _ ->
+                match syntheticHttpTraceBytes request with
+                | Some response -> return Some response
+                | None -> return invalidOp (sprintf "HTTP trace miss in BROWSER_HTTP_TRACE_MODE=replay for #%d %s" request.Occurrence request.Url)
+        | _ -> return None
+    }
 
 let private tryReplayHttpTraceSegments (request: HttpTraceRequest option) (cancellationToken: CancellationToken) =
     cancellationToken.ThrowIfCancellationRequested()
@@ -1100,94 +1108,96 @@ let private tryReplayHttpTraceFile (url: string) =
 
 /// Fetch an HTTP URL, using cache with RFC 9111 freshness and conditional requests.
 /// Returns (bodyBytes, contentType option).
-let private httpFetch (url: string) (cancellationToken: CancellationToken) : byte[] * string option =
-    cancellationToken.ThrowIfCancellationRequested()
-    eprintfn "[fetch] %s" url
-    let traceRequest = beginHttpTraceRequest url "GET"
-    let finish status bytes contentType =
+let private httpFetchAsync (url: string) (cancellationToken: CancellationToken) =
+    backgroundTask {
         cancellationToken.ThrowIfCancellationRequested()
-        writeHttpTraceBytes traceRequest status bytes contentType
-        cancellationToken.ThrowIfCancellationRequested()
-        (bytes, contentType)
-    let hash = hashUrl url
-    ensureCacheDir()
-    match tryReplayHttpTraceBytes traceRequest cancellationToken with
-    | Some (status, bytes, contentType) ->
-        finish status bytes contentType
-    | None ->
-        match tryReadCachedBytes hash url (forceCacheReads()) cancellationToken with
-        | Some (status, bytes, contentType) ->
-            finish status bytes contentType
-        | None when cacheOfflineOnly() ->
-            cacheMissOffline url
+        eprintfn "[fetch] %s" url
+        let traceRequest = beginHttpTraceRequest url "GET"
+        let finish status bytes contentType =
+            cancellationToken.ThrowIfCancellationRequested()
+            writeHttpTraceBytes traceRequest status bytes contentType
+            cancellationToken.ThrowIfCancellationRequested()
+            (bytes, contentType)
+        let hash = hashUrl url
+        ensureCacheDir()
+        let! replay = tryReplayHttpTraceBytesAsync traceRequest cancellationToken
+        match replay with
+        | Some (status, bytes, contentType) -> return finish status bytes contentType
         | None ->
-            let fetchAndStore (request: HttpRequestMessage) =
-                use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-                processSetCookieHeaders response url
-                response.EnsureSuccessStatusCode() |> ignore
-                let bytes = response.Content.ReadAsByteArrayAsync(cancellationToken).GetAwaiter().GetResult()
-                let ct = responseContentType response
-                let cc = cacheControlForResponse response
-                let entry = cacheEntryFromResponse url (int response.StatusCode) ct bytes.Length response cc
-                writeCachedBytes hash bytes entry cc
-                contentTypeCache.[url] <- ct
-                finish (int response.StatusCode) bytes ct
-
-            match readMetaWithCancellation hash cancellationToken with
-            | Some entry when File.Exists(dataPath hash) && isFresh entry ->
-                touchAccess hash entry
-                contentTypeCache.[url] <- entry.ContentType
-                finish entry.StatusCode (File.ReadAllBytesAsync(dataPath hash, cancellationToken).GetAwaiter().GetResult()) entry.ContentType
-            | Some entry when File.Exists(dataPath hash) ->
-                use request = new HttpRequestMessage(HttpMethod.Get, url)
-                addCookieHeader request url
-                match entry.ETag with
-                | Some etag -> request.Headers.TryAddWithoutValidation("If-None-Match", etag) |> ignore
-                | None -> ()
-                match entry.LastModified with
-                | Some lm -> request.Headers.TryAddWithoutValidation("If-Modified-Since", lm) |> ignore
-                | None -> ()
-                try
-                    use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-                    let effectiveUrl = rememberEffectiveUrl url response
-                    processSetCookieHeaders response url
-                    if response.StatusCode = Net.HttpStatusCode.NotModified then
-                        let cc = cacheControlForResponse response
-                        let responseDate =
-                            if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
-                            else entry.ResponseDate
-                        let updated =
-                            { entry with
-                                EffectiveUrl = Some effectiveUrl
-                                MaxAge = cc.MaxAge |> Option.orElse entry.MaxAge
-                                NoStore = cc.NoStore
-                                NoCache = cc.NoCache
-                                Immutable = cc.Immutable
-                                DateCached = DateTime.UtcNow
-                                ResponseDate = responseDate
-                                LastAccessed = DateTime.UtcNow }
-                        writeMeta hash updated
-                        contentTypeCache.[url] <- updated.ContentType
-                        finish updated.StatusCode (File.ReadAllBytesAsync(dataPath hash, cancellationToken).GetAwaiter().GetResult()) updated.ContentType
-                    else
-                        response.EnsureSuccessStatusCode() |> ignore
-                        let bytes = response.Content.ReadAsByteArrayAsync(cancellationToken).GetAwaiter().GetResult()
-                        let ct = responseContentType response
-                        let cc = cacheControlForResponse response
-                        let newEntry = cacheEntryFromResponse url (int response.StatusCode) ct bytes.Length response cc
-                        writeCachedBytes hash bytes newEntry cc
-                        contentTypeCache.[url] <- ct
-                        finish (int response.StatusCode) bytes ct
-                with ex ->
-                    cancellationToken.ThrowIfCancellationRequested()
-                    eprintfn "[cache] Revalidation failed for %s: %s — serving stale" url ex.Message
-                    touchAccess hash entry
+            let! cached = tryReadCachedBytesAsync hash url (forceCacheReads()) cancellationToken
+            match cached with
+            | Some (status, bytes, contentType) -> return finish status bytes contentType
+            | None when cacheOfflineOnly() -> return cacheMissOffline url
+            | None ->
+                let readCachedBody (entry: CacheEntry) = task {
                     contentTypeCache.[url] <- entry.ContentType
-                    finish entry.StatusCode (File.ReadAllBytesAsync(dataPath hash, cancellationToken).GetAwaiter().GetResult()) entry.ContentType
-            | _ ->
-                use request = new HttpRequestMessage(HttpMethod.Get, url)
-                addCookieHeader request url
-                fetchAndStore request
+                    let! bytes = File.ReadAllBytesAsync(dataPath hash, cancellationToken)
+                    return finish entry.StatusCode bytes entry.ContentType
+                }
+                let readSuccessfulResponse (response: HttpResponseMessage) = task {
+                    response.EnsureSuccessStatusCode() |> ignore
+                    let! bytes = response.Content.ReadAsByteArrayAsync(cancellationToken)
+                    let ct = responseContentType response
+                    let cc = cacheControlForResponse response
+                    let status = int response.StatusCode
+                    let entry = cacheEntryFromResponse url status ct bytes.Length response cc
+                    writeCachedBytes hash bytes entry cc
+                    contentTypeCache.[url] <- ct
+                    return finish status bytes ct
+                }
+                let send (request: HttpRequestMessage) =
+                    getHttpClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                match readMetaWithCancellation hash cancellationToken with
+                | Some entry when File.Exists(dataPath hash) && isFresh entry ->
+                    touchAccess hash entry
+                    return! readCachedBody entry
+                | Some entry when File.Exists(dataPath hash) ->
+                    use request = new HttpRequestMessage(HttpMethod.Get, url)
+                    addCookieHeader request url
+                    match entry.ETag with
+                    | Some etag -> request.Headers.TryAddWithoutValidation("If-None-Match", etag) |> ignore
+                    | None -> ()
+                    match entry.LastModified with
+                    | Some lm -> request.Headers.TryAddWithoutValidation("If-Modified-Since", lm) |> ignore
+                    | None -> ()
+                    try
+                        use! response = send request
+                        let effectiveUrl = rememberEffectiveUrl url response
+                        processSetCookieHeaders response url
+                        if response.StatusCode = Net.HttpStatusCode.NotModified then
+                            let cc = cacheControlForResponse response
+                            let responseDate =
+                                if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
+                                else entry.ResponseDate
+                            let updated =
+                                { entry with
+                                    EffectiveUrl = Some effectiveUrl
+                                    MaxAge = cc.MaxAge |> Option.orElse entry.MaxAge
+                                    NoStore = cc.NoStore
+                                    NoCache = cc.NoCache
+                                    Immutable = cc.Immutable
+                                    DateCached = DateTime.UtcNow
+                                    ResponseDate = responseDate
+                                    LastAccessed = DateTime.UtcNow }
+                            writeMeta hash updated
+                            return! readCachedBody updated
+                        else
+                            return! readSuccessfulResponse response
+                    with ex ->
+                        cancellationToken.ThrowIfCancellationRequested()
+                        eprintfn "[cache] Revalidation failed for %s: %s — serving stale" url ex.Message
+                        touchAccess hash entry
+                        return! readCachedBody entry
+                | _ ->
+                    use request = new HttpRequestMessage(HttpMethod.Get, url)
+                    addCookieHeader request url
+                    use! response = send request
+                    processSetCookieHeaders response url
+                    return! readSuccessfulResponse response
+    }
+
+let private httpFetch url cancellationToken =
+    (httpFetchAsync url cancellationToken).GetAwaiter().GetResult()
 
 // =============================================================================
 // Public API
@@ -1336,7 +1346,7 @@ let private fetchBytesWithRequestBody (url: string) (httpMethod: string) (header
         let finish status bytes contentType =
             writeHttpTraceBytes traceRequest status bytes contentType
             (status, bytes, contentType)
-        match tryReplayHttpTraceBytes traceRequest CancellationToken.None with
+        match (tryReplayHttpTraceBytesAsync traceRequest CancellationToken.None).GetAwaiter().GetResult() with
         | Some (status, bytes, contentType) ->
             finish status bytes contentType
         | None ->
@@ -1525,18 +1535,20 @@ let fetchString (url: string) : string =
 
 /// Fetch URL as raw bytes plus optional content type.
 /// Handles http(s), file://, and bare file paths.
+let fetchBytesWithContentTypeAsync (url: string) : Task<byte[] * string option> =
+    backgroundTask {
+        match tryDecodeDataUrl url with
+        | Some (bytes, contentType) ->
+            contentTypeCache.[url] <- contentType
+            return bytes, contentType
+        | None when isHttpUrl url -> return! httpFetchAsync url CancellationToken.None
+        | None ->
+            let! bytes = File.ReadAllBytesAsync(toLocalPath url)
+            return bytes, None
+    }
+
 let fetchBytesWithContentType (url: string) : byte[] * string option =
-    match tryDecodeDataUrl url with
-    | Some (bytes, contentType) ->
-        contentTypeCache.[url] <- contentType
-        (bytes, contentType)
-    | None ->
-        if isHttpUrl url then
-            httpFetch url CancellationToken.None
-        elif url.StartsWith("file://") then
-            (File.ReadAllBytes(toLocalPath url), None)
-        else
-            (File.ReadAllBytes(toLocalPath url), None)
+    (fetchBytesWithContentTypeAsync url).GetAwaiter().GetResult()
 
 let private fetchByteSegmentsWithContentTypeCore (url: string) (cancellationToken: CancellationToken) : ArraySegment<byte> list * string option =
     cancellationToken.ThrowIfCancellationRequested()
@@ -1612,34 +1624,34 @@ let fetchBytesWithContentTypeAndEffectiveUrl (url: string) (cancellationToken: C
 
 /// Fetch URL to a local file path (for image decoder).
 /// For HTTP: returns path to cached .data file. For local: returns path as-is.
-let fetchToFile (url: string) : string =
-    match materializeDataUrl url with
-    | Some path -> path
-    | None ->
-        if isHttpUrl url then
+let fetchToFileAsync (url: string) : Task<string> =
+    backgroundTask {
+        match materializeDataUrl url with
+        | Some path -> return path
+        | None when isHttpUrl url ->
             let hash = hashUrl url
             let dp = dataPath hash
             match tryReplayHttpTraceFile url with
-            | Some path -> path
+            | Some path -> return path
             | None when httpTraceRecordEnabled() ->
-                let (_bytes, _ct) = httpFetch url CancellationToken.None
-                dp
+                let! _ = httpFetchAsync url CancellationToken.None
+                return dp
             | None ->
                 match readMeta hash with
                 | Some entry when File.Exists(dp) && (forceCacheReads() || isFresh entry) ->
                     touchAccess hash entry
                     contentTypeCache.[url] <- entry.ContentType
                     traceCache (if forceCacheReads() && not (isFresh entry) then "stale-hit" else "hit") url
-                    dp
-                | _ when cacheOfflineOnly() ->
-                    cacheMissOffline url
+                    return dp
+                | _ when cacheOfflineOnly() -> return cacheMissOffline url
                 | _ ->
-                    let (_bytes, _ct) = httpFetch url CancellationToken.None
-                    dp
-        elif url.StartsWith("file://") then
-            toLocalPath url
-        else
-            toLocalPath url
+                    let! _ = httpFetchAsync url CancellationToken.None
+                    return dp
+        | None -> return toLocalPath url
+    }
+
+let fetchToFile (url: string) : string =
+    (fetchToFileAsync url).GetAwaiter().GetResult()
 
 /// Return a fresh cached local file path without performing network I/O.
 let tryGetCachedFile (url: string) : string option =

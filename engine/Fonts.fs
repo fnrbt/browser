@@ -86,7 +86,18 @@ type FontResolution = {
     mutable MeasuresWithChain: int
 }
 
+/// Per-layout counters for BROWSER_VM_LAYOUT_TRACE; never retained across passes.
+type TextWork = {
+    mutable Widths: int
+    mutable Lookups: int
+    mutable Shapes: int
+    mutable Segments: int
+    mutable LineLayouts: int
+    mutable PreservedLineLayouts: int
+}
+
 type Store = {
+    mutable TraceText: TextWork option
     /// A host with no fonts (the oracle): text is measured by TextMetrics's estimate and painted
     /// as FillText.
     Offline: bool
@@ -164,7 +175,7 @@ let private noResolution : FontResolution =
     { Families = []; Weight = -1; Italic = false; Generation = -1; Answer = None; Chain = None; MeasuresWithChain = -1 }
 
 let private emptyStore (offline: bool) : Store =
-    { Offline = offline; CatalogPending = not offline; DefaultFace = None
+    { TraceText = None; Offline = offline; CatalogPending = not offline; DefaultFace = None
       Matches = Dictionary(); Faces = Dictionary(); Resolved = Dictionary()
       WebFontKeys = HashSet(); WebFontChains = Dictionary(); WebFontRanks = Dictionary(); SyntheticBoldKeys = HashSet()
       WebFontApplied = HashSet(); Generation = 0; Shaped = Dictionary(); ShapedCount = 0
@@ -564,9 +575,11 @@ let private shapeUnits (store: Store) (face: Face) (weight: int) (rtl: bool) (co
             let fresh = Dictionary<string, UnitRun>()
             store.Shaped.[instanceKey] <- fresh
             fresh
+    match store.TraceText with Some t -> t.Lookups <- t.Lookups + 1 | None -> ()
     match byText.TryGetValue text with
     | true, known -> known
     | _ ->
+        match store.TraceText with Some t -> t.Shapes <- t.Shapes + 1 | None -> ()
         let direction = if rtl then Rbt.Shaper.Shaper.RightToLeft else Rbt.Shaper.Shaper.LeftToRight
         let shaped = Rbt.Shaper.Shaper.shapeCodepoints face.Shaper Rbt.Shaper.Shaper.ShaperConfig.defaults codepoints direction
         let count = shaped.Glyphs.Length
@@ -741,6 +754,7 @@ let private drawWeight (weight: int) (syntheticBold: bool) : int =
 /// over its whole chain, so each glyph's advance comes from the subset that has it.
 let measureTextForStyle (style: Browser.Style.Style) (text: string) : float =
     let store = current
+    match store.TraceText with Some t -> t.Widths <- t.Widths + 1 | None -> ()
     let w = styleWeight style.FontWeight
     let i = styleItalic style.FontStyle
     let fast () =

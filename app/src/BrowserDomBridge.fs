@@ -516,42 +516,30 @@ type ScriptEntry =
     | InlineModule of string * string
     | ExternalModule of string * string
 
-let private getScriptType (attrs: string) =
-    let typeRe = System.Text.RegularExpressions.Regex(
-        @"type\s*=\s*[""']([^""']+)[""']",
-        System.Text.RegularExpressions.RegexOptions.IgnoreCase)
-    let m = typeRe.Match(attrs)
-    if not m.Success then Some false  // no type = classic JS
-    else
-        let t = m.Groups.[1].Value.Trim().ToLowerInvariant()
-        if t = "module" then Some true
-        elif t = "" || t = "text/javascript" || t = "application/javascript" then Some false
-        else None  // non-JS type
-
 let extractScripts (html: string) : ScriptEntry list =
     // A comment is matched as a unit and skipped, so a <script> inside <!-- --> does not run
     // (whichever of the two starts first wins: a "<!--" inside a script's text stays script text).
     let re = System.Text.RegularExpressions.Regex(
-        @"<!--[\s\S]*?-->|<script\b([^>]*)>([\s\S]*?)</script>",
-        System.Text.RegularExpressions.RegexOptions.IgnoreCase)
-    let srcRe = System.Text.RegularExpressions.Regex(
-        @"src\s*=\s*[""']([^""']+)[""']",
+        @"<!--[\s\S]*?-->|<script\b((?:[^>""']|""[^""]*""|'[^']*')*)>([\s\S]*?)</script>",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase)
     re.Matches(html)
     |> Seq.cast<System.Text.RegularExpressions.Match>
     |> Seq.choose (fun m ->
         let attrs = m.Groups.[1].Value
         if m.Value.StartsWith("<!--", StringComparison.Ordinal) then None else
-        match getScriptType attrs with
-        | None -> None  // skip non-JS scripts
-        | Some isModule ->
-        let code = m.Groups.[2].Value
-        let srcMatch = srcRe.Match(attrs)
-        if srcMatch.Success then
-            Some (if isModule then ExternalModule (srcMatch.Groups.[1].Value, attrs)
-                  else ExternalScript (srcMatch.Groups.[1].Value, attrs))
-        elif String.IsNullOrWhiteSpace(code) then None
-        else Some (if isModule then InlineModule (code, attrs) else InlineScript (code, attrs)))
+        let attributes = Browser.HtmlParser.parseTagAttributes attrs
+        let attr key = attributes |> List.tryPick (fun (k,v) -> if k = key then Some v else None)
+        match Browser.HtmlParser.scriptKind (attr "type") ((attr "nomodule").IsSome) with
+        | Browser.HtmlParser.NoModuleClassic | Browser.HtmlParser.DataBlock -> None
+        | kind ->
+            let isModule = kind = Browser.HtmlParser.Module
+            match attr "src" with
+            | Some src when String.IsNullOrWhiteSpace src -> None
+            | Some src -> Some (if isModule then ExternalModule (src, attrs) else ExternalScript (src, attrs))
+            | None ->
+                let code = m.Groups.[2].Value
+                if String.IsNullOrWhiteSpace code then None
+                else Some (if isModule then InlineModule (code, attrs) else InlineScript (code, attrs)))
     |> Seq.toList
 
 let clearDomBridgeHandlers () =
@@ -1319,7 +1307,54 @@ let private isByteBlock (block: nativeint) : bool =
 let private byteBlockLength (block: nativeint) : int =
     System.Runtime.InteropServices.Marshal.ReadInt32(block, int Js.QuoteLang.TypedPtr.Offsets.BlockLength)
 
+/// The Ref stub resolves the VM offset for the duration of this callback. No VM allocation,
+/// collection, re-entry or pointer retention; only the newly owned managed bytes escape.
+let private chainFromVmString (block: nativeint) =
+    if block = 0n || Marshal.ReadByte block <> Js.Value.Tagged.HeapTag.String then -1
+    else
+        let units = int (uint32 (Marshal.ReadInt32 block) >>> 8)
+        if units = 0 then 0
+        else
+            let data = block + nativeint Js.QuoteLang.TypedPtr.Sizes.StringHeader
+            let chars = ReadOnlySpan<char>(data.ToPointer(), units)
+            let encoding = System.Text.Encoding.UTF8
+            let count = encoding.GetByteCount chars
+            if count > maxPendingHostBufferBytes then -1
+            else
+                let bytes = GC.AllocateUninitializedArray<byte> count
+                encoding.GetBytes(chars, bytes.AsSpan()) |> ignore
+                let segment = Browser.SharedMemory.createOwnedImmutableBuffer bytes
+                Browser.SharedMemory.createImmutableBufferChain [ segment ]
+
+let private strictScriptUtf8 = System.Text.UTF8Encoding(false, true)
+
+let private decodeScriptBytes (segment: ArraySegment<byte>) =
+    try strictScriptUtf8.GetString(segment.Array, segment.Offset, segment.Count)
+    with :? System.Text.DecoderFallbackException ->
+        Browser.VmWire.decodeUtf8 segment.Count (fun i -> int segment.Array.[segment.Offset + i])
+
+/// Valid, contiguous source decodes directly to the compiler's string without a VM string or
+/// an intermediate byte array. For views spanning segments, decode across segment boundaries.
+let private takeScriptSource chainId =
+    if chainId < 0 then None
+    elif chainId = 0 then Some ""
+    else
+        try
+            match Browser.SharedMemory.immutableBufferChainLength chainId with
+            | Some n when n <= maxPendingHostBufferBytes ->
+                match Browser.SharedMemory.immutableBufferChainSegments chainId with
+                | Some [segment] -> Some (decodeScriptBytes segment)
+                | Some _ ->
+                    Browser.SharedMemory.readImmutableBufferChain chainId
+                    |> Option.map (fun bytes -> decodeScriptBytes (ArraySegment<byte>(bytes)))
+                | None -> None
+            | _ -> None
+        finally Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
+
 let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
+    Js.Compile.Compile.registerManagedHostBuiltin jit "browser_buffer_from_string"
+        [ Js.Compile.Compile.HostArg.Ref ] Js.Compile.Compile.HostResult.Smi
+        (Js.Compile.Compile.DomUnaryDelegate(fun block -> int64 (chainFromVmString (nativeint block))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_length"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
             let id = int chainId
@@ -1385,14 +1420,7 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_abort"
         (Js.Compile.Compile.DomUnaryDelegate(fun builderId ->
             int64 (bufferBuilderAbortFromPrimitives (int builderId))))
-    Js.Compile.Compile.registerClassicScriptSourceProvider jit (fun chainId ->
-        if chainId <= 0 then None
-        else
-            try
-                Browser.SharedMemory.readImmutableBufferChain chainId
-                |> Option.map System.Text.Encoding.UTF8.GetString
-            finally
-                Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore)
+    Js.Compile.Compile.registerClassicScriptSourceProvider jit takeScriptSource
         (Js.Program.compilePageScriptForNativeExecution jit)
         (fun () -> Js.Program.beginBaselineExecutionTimeout "native-classic-script")
         Js.Program.endBaselineExecutionTimeout
@@ -1401,12 +1429,7 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
         (fun chainId ->
             if chainId <= 0 then None
             else
-                let payload =
-                    try
-                        Browser.SharedMemory.readImmutableBufferChain chainId
-                        |> Option.map System.Text.Encoding.UTF8.GetString
-                    finally Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
-                match payload with
+                match takeScriptSource chainId with
                 | None -> None
                 | Some text ->
                     let split = text.IndexOf('\n')
@@ -4205,9 +4228,21 @@ let private modernDomToggleClass (nodeHandle: int) (classChainId: int) =
     modernDomClassMutation nodeHandle classChainId Browser.NativeBridge.MsgType.ToggleClass |> ignore
     willHaveClass
 
+let private prepareScriptNode (node: Browser.MutableDom.DomNode) =
+    if node.inertScript then false
+    else
+        let attr = Browser.MutableDomService.getAttribute node
+        match Browser.HtmlParser.scriptKind (attr "type") ((attr "nomodule").IsSome) with
+        | Browser.HtmlParser.Classic | Browser.HtmlParser.Module -> true
+        | Browser.HtmlParser.NoModuleClassic ->
+            if (attr "src").IsSome || Browser.MutableDomService.getTextContent node <> "" then
+                node.inertScript <- true
+            false
+        | Browser.HtmlParser.DataBlock -> false
+
 let private queueDynamicScript (ctx: ModernDomContext) (scriptHandle: int) =
     match ctx.Handles.TryGetNode scriptHandle with
-    | Some node when isDomElementTag "script" node ->
+    | Some node when isDomElementTag "script" node && prepareScriptNode node ->
         let alreadyLoaded =
             Browser.MutableDomService.getAttribute node "data-loaded"
             |> Option.exists (fun value -> value.Equals("true", StringComparison.OrdinalIgnoreCase))
@@ -4369,7 +4404,7 @@ let private modernDomContains (parentHandle: int) (childHandle: int) =
     withModernDomContext 0 (fun ctx ->
         match ctx.Handles.TryGetNode(parentHandle), ctx.Handles.TryGetNode(childHandle) with
         | Some parent, Some child ->
-            if parent.id = child.id || Browser.MutableDomService.contains parent child then 1 else 0
+            if Browser.MutableDomService.contains parent child then 1 else 0
         | _ -> 0)
 
 let private modernDomRelatedHandle (handle: int) (related: Browser.MutableDom.DomNode -> Browser.MutableDom.DomNode option) =
@@ -4382,10 +4417,10 @@ let private modernDomParentNode (handle: int) =
     modernDomRelatedHandle handle (fun node -> node.parent)
 
 let private modernDomFirstChild (handle: int) =
-    modernDomRelatedHandle handle (fun node -> node.children |> List.tryHead)
+    modernDomRelatedHandle handle (fun node -> node.firstChild)
 
 let private modernDomLastChild (handle: int) =
-    modernDomRelatedHandle handle (fun node -> node.children |> List.tryLast)
+    modernDomRelatedHandle handle (fun node -> node.lastChild)
 
 let private modernDomNextSibling (handle: int) =
     modernDomRelatedHandle handle Browser.MutableDomService.getNextSibling
@@ -5283,7 +5318,7 @@ let applyInlineScripts
                 let acc = ResizeArray<int>()
                 let rec walk (node: Browser.MutableDom.DomNode) =
                     match node.kind with
-                    | Browser.MutableDom.ElementNode (tag, _, _, _) when tag.Equals("script", StringComparison.OrdinalIgnoreCase) ->
+                    | Browser.MutableDom.ElementNode (tag, _, _, _) when tag.Equals("script", StringComparison.OrdinalIgnoreCase) && prepareScriptNode node ->
                         match handles.TryGetHandle(node) with
                         | Some handle -> acc.Add(handle)
                         | None -> ()

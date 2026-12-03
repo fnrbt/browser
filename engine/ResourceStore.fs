@@ -23,12 +23,19 @@ type IframeDocument = {
     QuirksMode: int
 }
 
+/// The source revision belongs to one delivered image, not its URL or paint size.
+type SvgSourceState =
+    | Markup of string
+    | ParsedSvg of (Dom.Node * Cascade.IndexedStylesheet) option
+
+type SvgSource = { mutable State: SvgSourceState }
+
 type ImageState =
     | ImagePending
     /// A raster image the host decoded: an opaque handle and the intrinsic size.
     | ImageReady of DrawOp.ImageBitmap
-    /// An SVG image: its markup (rendered by Svg.fs) and its intrinsic size, if it has one.
-    | SvgReady of text: string * size: (int * int) option
+    /// The unpainted markup or its parsed source, plus destination-independent intrinsic size.
+    | SvgReady of source: SvgSource * size: (int * int) option
     | ImageFailed of string
 
 /// What the host delivers for an image URL.
@@ -140,6 +147,19 @@ let rec extractStyleText (node: Dom.Node) : string list =
             []
         else
             children |> List.collect extractStyleText
+
+let parsedSvg (source: SvgSource) =
+    match source.State with
+    | ParsedSvg parsed -> parsed
+    | Markup text ->
+        let rec findSvg node =
+            if Dom.Node.tagName node = "svg" then Some node
+            else Dom.Node.children node |> List.tryPick findSvg
+        let parsed =
+            HtmlParser.parse text |> findSvg |> Option.map (fun root ->
+                root, (extractStyleText root |> List.collect CssParser.parse |> Cascade.indexStylesheet))
+        source.State <- ParsedSvg parsed
+        parsed
 
 let private isSpace (c: char) = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\f'
 
@@ -317,7 +337,7 @@ let deliverImage (store: Store) (url: string) (completion: ImageCompletion) =
         match completion with
         | Decoded bitmap -> ImageReady bitmap
         | Undecoded (contentType, text) ->
-            if isSvgResponse contentType text then SvgReady (text, svgIntrinsicSize text)
+            if isSvgResponse contentType text then SvgReady ({ State = Markup text }, svgIntrinsicSize text)
             else ImageFailed "undecodable image"
         | LoadFailed reason -> ImageFailed reason
     store.Images.[url] <- state

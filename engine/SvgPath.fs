@@ -140,26 +140,25 @@ let parse (d: string) : PathCmd list =
             | Some c ->
                 match getParser c with
                 | Some parser ->
-                    currentParser <- Some parser
-                    currentAbs <- isAbs c
-                    match parser currentAbs p with
-                    | Some cmd -> cmds.Add cmd
-                    | None -> ()
-                | None -> ()
+                    match parser (isAbs c) p with
+                    | Some cmd ->
+                        cmds.Add cmd
+                        currentAbs <- isAbs c
+                        currentParser <-
+                            match cmd with
+                            | MoveTo _ -> Some parseLineTo
+                            | Close -> None
+                            | _ -> Some parser
+                    | None -> p.Pos <- p.Input.Length
+                | None -> p.Pos <- p.Input.Length
             | None ->
                 // Repeat previous command with new args
                 match currentParser with
                 | Some parser ->
-                    let effectiveParser =
-                        if cmds.Count > 0 then
-                            match cmds.[cmds.Count - 1] with
-                            | MoveTo _ -> parseLineTo  // M becomes L
-                            | _ -> parser
-                        else parser
-                    match effectiveParser currentAbs p with
+                    match parser currentAbs p with
                     | Some cmd -> cmds.Add cmd
-                    | None -> advance p
-                | None -> advance p
+                    | None -> p.Pos <- p.Input.Length
+                | None -> p.Pos <- p.Input.Length
 
     cmds |> List.ofSeq
 
@@ -175,6 +174,7 @@ let toRenderCommands (cmds: PathCmd list) : SubPath list =
     let mutable curX, curY = 0.0, 0.0
     let mutable startX, startY = 0.0, 0.0
     let mutable lastC2 = None
+    let mutable previousWasQuadratic = false
 
     let abs (pt: Point) isAbs =
         if isAbs then (pt.X, pt.Y) else (curX + pt.X, curY + pt.Y)
@@ -216,7 +216,7 @@ let toRenderCommands (cmds: PathCmd list) : SubPath list =
             curX <- x; curY <- y; lastC2 <- Some (x2, y2)
 
         | SmoothCubicTo (c2, pt, isAbs) ->
-            let (x1, y1) = match lastC2 with Some (lx, ly) -> (2.0*curX - lx, 2.0*curY - ly) | None -> (curX, curY)
+            let (x1, y1) = match lastC2 with Some (lx, ly) when not previousWasQuadratic -> (2.0*curX - lx, 2.0*curY - ly) | _ -> (curX, curY)
             let (x2, y2) = abs c2 isAbs
             let (x, y) = abs pt isAbs
             currentCmds.Add ("C", [x1; y1; x2; y2; x; y])
@@ -229,7 +229,7 @@ let toRenderCommands (cmds: PathCmd list) : SubPath list =
             curX <- x; curY <- y; lastC2 <- Some (cx, cy)
 
         | SmoothQuadTo (pt, isAbs) ->
-            let (cx, cy) = match lastC2 with Some (lx, ly) -> (2.0*curX - lx, 2.0*curY - ly) | None -> (curX, curY)
+            let (cx, cy) = match lastC2 with Some (lx, ly) when previousWasQuadratic -> (2.0*curX - lx, 2.0*curY - ly) | _ -> (curX, curY)
             let (x, y) = abs pt isAbs
             currentCmds.Add ("Q", [cx; cy; x; y])
             curX <- x; curY <- y; lastC2 <- Some (cx, cy)
@@ -243,6 +243,7 @@ let toRenderCommands (cmds: PathCmd list) : SubPath list =
             currentCmds.Add ("Z", [])
             finishSubpath true
             curX <- startX; curY <- startY; lastC2 <- None
+        previousWasQuadratic <- match cmd with QuadTo _ | SmoothQuadTo _ -> true | _ -> false
 
     finishSubpath false
     List.ofSeq subpaths

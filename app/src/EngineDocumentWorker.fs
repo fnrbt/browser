@@ -214,7 +214,9 @@ let run (pipeName: string) (sessionText: string) : int =
                 if commands.Length > 4096 then invalidOp "Too many window commands"
                 let refresh = current |> Option.bind (fun d -> d.Refresh)
                 let delay = if operation = Close then -1 else current |> Option.bind (fun d -> d.NextWakeDelayMs) |> Option.map (fun n -> int (max 0L (min (int64 Int32.MaxValue) n))) |> Option.defaultValue -1
-                let pendingWork = operation <> Close && current.IsSome && App.BrowserDomBridge.hasReadyWork()
+                let pendingWork =
+                    operation <> Close && (current |> Option.exists (fun d ->
+                        d.HasScriptContinuation || App.BrowserDomBridge.hasReadyWork()))
                 let consoleLines, networkEntries =
                     current |> Option.map (fun d -> d.TakeDiagnostics()) |> Option.defaultValue ([], [])
                 let console = consoleLines |> List.map bounded

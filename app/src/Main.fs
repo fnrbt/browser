@@ -564,8 +564,13 @@ let main argv =
         if result = "41:7:9:41:104:undefined:public:88:public-fn" then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--world-checkpoint-test" then
         if App.Sim.JsRuntimeTests.runWorldCheckpointOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--engine-vm-sibling-test" then
+        if App.Sim.EngineVmTests.runSiblingWalks() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--engine-vm-lifecycle-test" then
-        if App.Sim.EngineVmTests.run() then 0 else 1
+        let ok =
+            if argv.Length = 2 && argv.[1] = "location" then App.Sim.EngineVmTests.runLocationComponents()
+            else App.Sim.EngineVmTests.run()
+        if ok then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--engine-vm-replay-test" then
         if App.Sim.EngineVmTests.runReplay() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--call-convention-test" then

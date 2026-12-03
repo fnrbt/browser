@@ -4,6 +4,10 @@ module Browser.Style
 open Browser.DrawOp
 open Browser.BoxModel
 
+/// CSS pixels reserved, painted and hit-tested for a classic scrollbar.
+[<Literal>]
+let ClassicScrollbarWidth = 15.0
+
 // FlowRoot is block-level flow layout that establishes an independent block formatting
 // context (display: flow-root); it lays out like Block but always creates a BFC.
 type Display = Block | Inline | InlineBlock | Flex | InlineFlex | Grid | InlineGrid | Table | InlineTable | TableRow | TableCell | TableRowGroup | TableColumn | TableColumnGroup | TableCaption | ListItem | RunIn | FlowRoot | Contents | DisplayNone
@@ -435,6 +439,7 @@ type Style = {
     OverflowX: Overflow option
     OverflowY: Overflow option
     ScrollbarGutter: ScrollbarGutter option
+    ScrollbarColor: (Color * Color) option
     OverflowClipMargin: float option
     OverflowClipBox: BackgroundClip option
 
@@ -639,6 +644,7 @@ module Style =
         OverflowX = None
         OverflowY = None
         ScrollbarGutter = None
+        ScrollbarColor = None
         OverflowClipMargin = None
         OverflowClipBox = None
         Float = FloatNone

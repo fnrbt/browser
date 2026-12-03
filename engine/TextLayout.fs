@@ -257,6 +257,7 @@ let expandTabs (tabSize: int option) (text: string) : string =
         sb.ToString()
 
 let breakWordsWithBreak (text: string) (whiteSpace: WhiteSpace) (wordBreak: WordBreak) : TextSegment list =
+    match (Browser.Fonts.installed ()).TraceText with Some t -> t.Segments <- t.Segments + 1 | None -> ()
     let breakWordSegments word =
         if wordBreak = KeepAll then [word]
         else breakWithCJK word
@@ -632,24 +633,29 @@ let private breakWordAtChars (style: Style) (text: string) (maxWidth: float) (le
 
 /// Layout segments with word-break and overflow-wrap support
 let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (align: TextAlign) (whiteSpace: WhiteSpace) (wordSpacing: float option) (defaultHeight: float) (wordBreak: WordBreak) (overflowWrap: OverflowWrap) (style: Style option) : TextLine list =
-    let baseSpaceWidth =
-        match style with
-        | Some s ->
-            let measured = Browser.TextMetrics.measureTextForStyle s " "
-            if measured > 0.0 then measured else s.FontSize * 0.25
-        | None ->
-            segments |> List.tryHead |> Option.map (fun s -> if s.Width > 0.0 then s.Width * 0.3 else 5.0) |> Option.defaultValue 5.0
-    let spaceWidth = baseSpaceWidth + (wordSpacing |> Option.defaultValue 0.0)
-
-    // Get char metrics for word breaking (average char width used for break estimation)
-    let charWidth =
-        match style with
-        | Some s ->
-            let sampleWidth = Browser.TextMetrics.measureTextForStyle s "x"
-            if sampleWidth > 0.0 then sampleWidth else s.FontSize * 0.6
-        | None -> 9.6
+    match (Browser.Fonts.installed ()).TraceText with
+    | Some t ->
+        t.LineLayouts <- t.LineLayouts + 1
+        match whiteSpace with
+        | Pre | PreWrap | BreakSpaces -> t.PreservedLineLayouts <- t.PreservedLineLayouts + 1
+        | _ -> ()
+    | None -> ()
+    // A single input segment never needs inter-word spacing (even if wrapping
+    // splits it: pieces of one word are glued). Don't measure a space for it.
+    let spaceWidth =
+        match segments with
+        | _ :: _ :: _ ->
+            let baseWidth =
+                match style with
+                | Some s ->
+                    let measured = Browser.TextMetrics.measureTextForStyle s " "
+                    if measured > 0.0 then measured else s.FontSize * 0.25
+                | None ->
+                    let width = segments.Head.Width
+                    if width > 0.0 then width * 0.3 else 5.0
+            baseWidth + Option.defaultValue 0.0 wordSpacing
+        | _ -> 0.0
     let letterSpacing = style |> Option.bind (fun s -> s.LetterSpacing) |> Option.defaultValue 0.0
-    let fontSize = style |> Option.map (fun s -> s.FontSize) |> Option.defaultValue 16.0
 
     // Should we break long words?
     let shouldBreakWords =

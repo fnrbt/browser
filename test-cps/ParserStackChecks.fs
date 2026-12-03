@@ -107,6 +107,39 @@ let private groupingAndDiagnostic (_depth: int) =
     with
     | ex when ex.Message.Contains("Unexpected token TRParen at line 1 col 14") -> ()
 
+let private identifierNames (_depth: int) =
+    match P.parse "({null:r._A.null, get break(){return 1}, set true(v){}, get(){}, async false(){}, *continue(){}});" with
+    | [A.SExpr(A.EObject [
+          A.PropName "null", A.EProperty(A.EProperty(A.EVar "r", "_A"), "null")
+          A.PropGetter "break", A.EFunction(_, [], _)
+          A.PropSetter "true", A.EFunction(_, ["v"], _)
+          A.PropName "get", A.EFunction(_, [], _)
+          A.PropName "false", A.EAsyncFunction(_, [], _)
+          A.PropName "continue", A.EGeneratorFunction(_, [], _) ])] -> ()
+    | _ -> failwith "property keys, accessors, or method kinds were not preserved"
+    match P.parse "class C { get break(){return 1} set break(x){} static(){} static async(){} }" with
+    | [A.SSeq statements] ->
+        match statements |> List.tryPick (function
+            | A.SExpr(A.ECall(A.EIntrinsic A.ClassDefineMembers, [A.EVar "C"; A.EArray groups])) -> Some groups
+            | _ -> None) with
+        | Some [A.ENumber 0.; A.EString "static"; A.EFunction _; A.EUndefined
+                A.ENumber 2.; A.EString "break"; A.EFunction(_, [], _); A.EFunction(_, ["x"], _)
+                A.ENumber 1.; A.EString "async"; A.EFunction _; A.EUndefined] -> ()
+        | _ -> failwith "class accessor was not installed on the prototype with both halves"
+    | _ -> failwith "expected class definition"
+    match P.parse "const {true:t}=v; new ns.false(); async function f(){return ns?.break(await x).null}" with
+    | [A.SSeq [A.SSyntheticDecl(_, A.EVar "v"); A.SConst("t", A.EProperty(_, "true"))]
+       A.SExpr(A.ENew(A.EProperty(A.EVar "ns", "false"), []))
+       A.SAsyncFunction("f", _, body)]
+        when List.exists (function
+            | A.SReturn(Some(A.ETernary(_, _, A.EProperty(A.ECall(A.EProperty(A.EVar "ns", "break"), _), "null")))) -> true
+            | _ -> false) body -> ()
+    | _ -> failwith "destructuring, constructor or optional-chain property key changed"
+    for invalid in ["({null})"; "const {break}=v"; "({'get' null(){}})"; "({async\nnull(){}})"
+                    "({\\u0067et null(){}})"; "class C { \\u0061sync true(){} }"] do
+        let accepted = try P.parse invalid |> ignore; true with _ -> false
+        if accepted then failwithf "accepted reserved shorthand or invalid modifier: %s" invalid
+
 let private argumentsScan depth =
     // Token filtering is only a negative witness. An escaped reference in a
     // default counts, while a reference inside an ordinary child function does not.
@@ -262,6 +295,7 @@ let cases : (string * (int -> unit)) list =
       "parser-arguments-scan", argumentsScan
       "parser-new-chain", newChain
       "parser-grouping-diagnostic", groupingAndDiagnostic
+      "parser-identifier-names", identifierNames
       "parser-unary-exponent", unaryAndExponent
       "parser-assignment-chain", assignments
       "parser-label-chain", labels

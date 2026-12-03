@@ -92,6 +92,62 @@ let private runInteractions () =
         let fragment = first.Input(Browser.VmWire.PointerUp(50.0, 20.0))
         check "fragment stays in document" None fragment.Navigate
         check "fragment scroll target" (Some 600.0) fragment.ScrollY
+        let scroller = openDocument """<!doctype html><title>geometry</title><style>
+            body{margin:0;height:500px} #scroll{width:100px;height:60px;overflow:auto;transform:translate(7px,5px)}
+            a{display:block;height:60px} #pin{position:fixed;left:180px;top:9px;width:1px;height:1px}
+            </style><div id=scroll><a href=/top>top</a><a id=bottom href=/bottom>bottom</a></div><div id=pin></div>
+            <div><span id=edges style="padding:0 4px"><i style="display:inline-block;width:40px;height:10px"></i></span></div>
+            <script>
+            var bottomLink=document.getElementById('bottom'), samples=[], clipped=-1;
+            function record(entries) { if (entries.length) clipped=entries[entries.length-1].intersectionRect.height; }
+            var observer=new IntersectionObserver(record, {threshold:[0,0.5,1]}); observer.observe(bottomLink);
+            document.addEventListener('keydown', function(e) {
+                record(observer.takeRecords());
+                var r=bottomLink.getBoundingClientRect(), pin=document.getElementById('pin').getBoundingClientRect();
+                var edges=document.getElementById('edges').getBoundingClientRect();
+                samples.push([r.left,r.top,pin.top,edges.width,clipped].join(','));
+                if (e.key==='s') {
+                    bottomLink.style.height='24px';
+                    samples.push(bottomLink.getBoundingClientRect().height);
+                    document.title=samples.join('|');
+                }
+            });</script>"""
+        try
+            scroller.Tick(300.0, 200.0, 1.0, 0.0, 0.0) |> ignore
+            let sample key = scroller.Input(Browser.VmWire.KeyDown(key, false, false)) |> ignore
+            sample "x"
+            check "initial scrollport hit" "https://example.invalid/top"
+                (scroller.Input(Browser.VmWire.LinkAt(20.0, 20.0))).HoveredLink
+            check "wheel scrolls inner scrollport" true
+                (scroller.Input(Browser.VmWire.Wheel(20.0, 20.0, 60.0))).Handled
+            // Script sees the wheel offset before the next frame/observer sample.
+            sample "x"
+            scroller.Tick(300.0, 200.0, 1.0, 0.0, 0.0) |> ignore
+            check "hit follows inner scroll" "https://example.invalid/bottom"
+                (scroller.Input(Browser.VmWire.LinkAt(20.0, 20.0))).HoveredLink
+            check "wheel chains at scroll boundary" false
+                (scroller.Input(Browser.VmWire.Wheel(20.0, 20.0, 60.0))).Handled
+            scroller.Tick(300.0, 200.0, 1.0, 0.0, 30.0) |> ignore
+            sample "s"
+            check "rects and observer clips track both scrolls, fixed boxes, inline fragments and synchronous mutation"
+                "7,65,9,48,0|7,5,9,48,0|7,-25,9,48,35|24" (scroller.Tick(300.0, 200.0, 1.0, 0.0, 30.0)).Title
+        finally scroller.Dispose()
+        let update = openDocument """<title>initial</title><p id="counter">server<!--boundary--></p><script>
+            document.addEventListener('keydown', () => Promise.resolve().then(() => {
+                const p = document.getElementById('counter'), text = p.firstChild, comment = p.lastChild;
+                const before = [text.nodeValue, comment.data, p.nodeValue === null];
+                p.nodeValue = 'ignored';
+                text.nodeValue = 1; comment.data = 'after';
+                document.title = before.concat([p.textContent, text.data, comment.nodeValue]).join('|');
+            }));
+            </script>"""
+        try
+            update.Tick(300.0, 200.0, 1.0, 0.0, 0.0) |> ignore
+            let change = update.Input(Browser.VmWire.KeyDown("x", false, false))
+            check "input microtask schedules its changed frame" true change.LayoutDirty
+            check "hydrated text and comments share underlying character data" "server|boundary|true|1|1|after"
+                (update.Tick(300.0, 200.0, 1.0, 0.0, 0.0)).Title
+        finally update.Dispose()
         printfn "PASS engine-vm interaction: hover, focus order, blur, link release, viewport/fixed hits, fragment scroll, world isolation"
     finally first.Dispose()
 
@@ -278,6 +334,145 @@ let private runDelayedImage () =
     runOrdering false false
     runOrdering true false
     runOrdering true true
+
+/// Measure only synchronous JS walks in the compiled DOM world. Document setup,
+/// warmup, endpoint lookup, result checks and painting are outside the timer.
+let runSiblingWalks () =
+    let widths = [16; 64; 256]
+    let markup width =
+        let nodes = String.replicate (width / 4) "<i></i>t<!--c--><b></b>"
+        sprintf "<div id='w%d'>%s</div>" width nodes
+    let source = "<!doctype html><title>pending</title><body>" + (widths |> List.map markup |> String.concat "") + """
+        <script>
+        var width, first, last, reads;
+        function selectWidth(w) {
+            var parent = document.getElementById('w' + w);
+            width = w; first = parent.firstChild; last = parent.lastChild;
+        }
+        function walk(forward, rounds) {
+            var total = 0;
+            for (var r = 0; r < rounds; ++r) {
+                var n = forward ? first : last, count = 0;
+                while (n !== null && count < width) {
+                    n = forward ? n.nextSibling : n.previousSibling;
+                    ++count;
+                }
+                if (count !== width || n !== null) return -1;
+                total += count;
+            }
+            return total;
+        }
+        function linksOK() {
+            var f = document.createDocumentFragment(), p = document.createElement('div');
+            var a = document.createElement('i'), t = document.createTextNode('a'),
+                c = document.createComment('b'), b = document.createElement('b');
+            f.appendChild(t); f.appendChild(c); p.appendChild(a); p.appendChild(b);
+            p.insertBefore(f, b);
+            var all = p.childNodes, elements = p.children;
+            if (f.firstChild !== null || a.previousSibling !== null || a.nextSibling !== t ||
+                t.previousSibling !== a || t.nextSibling !== c || c.previousSibling !== t ||
+                c.nextSibling !== b || b.previousSibling !== c || b.nextSibling !== null ||
+                a.nextElementSibling !== b || b.previousElementSibling !== a) return false;
+            f.appendChild(t); p.removeChild(c); p.insertBefore(b, a);
+            if (t.previousSibling !== null || t.nextSibling !== null || c.previousSibling !== null ||
+                c.nextSibling !== null || b.previousSibling !== null || b.nextSibling !== a ||
+                a.previousSibling !== b || a.nextSibling !== null) return false;
+            p.textContent = '';
+            return p.firstChild === null && a.previousSibling === null && b.nextSibling === null &&
+                all.length === 4 && all[0] === a && all[1] === t && all[2] === c && all[3] === b &&
+                elements.length === 2 && elements[0] === a && elements[1] === b;
+        }
+        document.title = linksOK() ? 'links-ok' : 'links-failed';
+        </script></body>"""
+    try
+        App.EngineVm.configureVm()
+        let doc =
+            match App.EngineVm.tryOpenDocument("https://example.invalid/sibling-walk", source) with
+            | Ok d -> d
+            | Error why -> failwith why
+        try
+            let title () = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            let run js = doc.NavigateJavascript("javascript:" + js + ";void 0")
+            let require expected =
+                let actual = title ()
+                if actual <> expected then failwithf "expected %s, got %s" expected actual
+            require "links-ok"
+            for width in widths do
+                run (sprintf "selectWidth(%d)" width)
+                for forward, getter in [ "true", "nextSibling"; "false", "previousSibling" ] do
+                    run (sprintf "reads = walk(%s, 1); document.title = String(reads)" forward)
+                    require (string width)
+                    let rounds = 4
+                    let command = sprintf "javascript:reads = walk(%s, %d);void 0" forward rounds
+                    let clock = System.Diagnostics.Stopwatch.StartNew()
+                    doc.NavigateJavascript command
+                    clock.Stop()
+                    run "document.title = String(reads)"
+                    require (string (rounds * width))
+                    printfn "sibling-walk getter=%s width=%d walks=%d reads=%d elapsedMs=%.3f" getter width rounds (rounds * width) clock.Elapsed.TotalMilliseconds
+            true
+        finally doc.Dispose()
+    with ex ->
+        eprintfn "FAIL engine-vm sibling walks: %s" ex.Message
+        false
+
+/// Observe the real tag-17 requests, not JS property access counts. Forward every
+/// request to the production broker; the fixture and both document URLs are local inputs.
+let private checkLocationComponents () =
+    let html = IO.File.ReadAllText(IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..",
+                                                  "tests", "rendering", "location-components.html"))
+    let root = "https://location.invalid/page"
+    let before, after = root + "?a#one", root + "?b#two"
+    let parts url = [ for part in [5; 6; 7; 8] -> url, part ]
+    let sample url query hash = String.concat "|" [url; "/page"; query; hash; ""]
+    let a, b = sample before "?a" "#one", sample after "?b" "#two"
+    let exercise url change expectedSamples expectedKeys =
+        let inputs = App.EngineVmInputs.ReplayInputs(0L, [])
+        use broker = new App.EngineNativeBroker.Session(Some inputs)
+        use client = new App.EngineNativeClient.Session(fun bytes ->
+            broker.HandleAsync(bytes, Threading.CancellationToken.None).GetAwaiter().GetResult())
+        let native = client.Services
+        let requests = ResizeArray<string * int>()
+        let services =
+            { native with
+                Query = fun bytes ->
+                    if bytes.[0] = 17uy then
+                        let r = App.EngineNativeProtocol.reader bytes
+                        r.Byte() |> ignore
+                        let url = Browser.VmWire.readString r
+                        requests.Add(url, Browser.VmWire.readInt r)
+                    native.Query bytes }
+        let doc =
+            match App.EngineVm.Document.TryCreate(url, html, 320., 240., 1., inputs = inputs, nativeServices = services) with
+            | Ok doc -> doc
+            | Error why -> failwith why
+        try
+            doc.NavigateJavascript(if change then "javascript:sampleLocation(true);void 0"
+                                   else "javascript:sampleLocation(false);void 0")
+            let title = (doc.Tick(320., 240., 1., 0., 0.)).Title
+            let expected = String.concat ";" (expectedSamples @ ["1"; "2"])
+            if title <> expected then failwithf "location reads: expected %A, got %A" expected title
+            // Count this fixture's keys (including href, which needs no trip).
+            let actual =
+                requests |> Seq.filter (fun (_, part) -> part = 1 || (part >= 5 && part <= 8))
+                |> Seq.sort |> Seq.toList
+            if actual <> List.sort expectedKeys then
+                failwithf "native location requests: expected %A, got %A" expectedKeys actual
+        finally doc.Dispose()
+    exercise before true [a; a; b; b] (parts before @ parts after)
+    // Even the same URL in a fresh document starts with its own native answers.
+    exercise after false [b; b] (parts after)
+    printfn "PASS engine-vm location: repeated reads, synchronous history, fresh document, user getter; tag 17 once per distinct non-href part and URL"
+
+let runLocationComponents () =
+    try
+        App.EngineVm.configureVm()
+        checkLocationComponents()
+        true
+    with ex ->
+        eprintfn "FAIL engine-vm location: %s" ex.Message
+        false
+
 let run () =
     let check name expected actual =
         if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
@@ -368,10 +563,15 @@ let run () =
                     var computedOK = parseInt(computed.width, 10) === 123 &&
                         parseInt(computed.getPropertyValue('width'), 10) === 123 &&
                         writeRejected && methodRejected;
-                    document.title = [datasetOK, inlineOK, computedOK].join(':');
+                    el.style.paddingTop = '7px';
+                    var fixedPadding = computed.paddingTop === '7px';
+                    var probeParent = document.createElement('div');
+                    el.parentNode.appendChild(probeParent); probeParent.appendChild(el);
+                    probeParent.style.width = '310px'; el.style.paddingTop = '10%';
+                    document.title = [datasetOK, inlineOK, computedOK, fixedPadding, computed.paddingTop].join(':');
                     </script>"""
                 try
-                    check "VM dataset, inline style and read-only computed style" "true:true:true"
+                    check "VM dataset, inline style and live resolved computed style" "true:true:true:true:31px"
                         (wrappers.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
                 finally wrappers.Dispose()
                 let timerDoc = openDocument """<html><head><title>before</title></head><body>
@@ -672,6 +872,7 @@ let run () =
         with :? System.InvalidOperationException -> rejected <- true
         check "disposed document rejects tick" true rejected
         runInteractions()
+        checkLocationComponents()
         runDelayedImage()
         printfn "PASS engine-vm lifecycle: VM/.NET frames, resize, document switching, managed JS preservation, scripts, delayed image, disposal"
         true
@@ -788,6 +989,56 @@ let runReplay () =
             observe "timers exhausted" None parser.NextWakeDelayMs
             observe "no navigation from parser case" [] (parser.TakeWindowCommands())
         finally parser.Dispose()
+        let codeUrl, badUrl, emptyUrl = resource "unicode.js", resource "bad.js", resource "empty.js"
+        let code = response codeUrl ""
+        let bytes =
+            Array.concat [ System.Text.Encoding.UTF8.GetBytes "var sample='水𝄞"
+                           // The resource decoder consumes the entire invalid surrogate sequence as U+FFFD.
+                           [| 0xeduy; 0xa0uy; 0x80uy; 0uy |]
+                           System.Text.Encoding.UTF8.GetBytes "'; seen.push([sample.length,sample.charCodeAt(1),sample.charCodeAt(3),sample.charCodeAt(4)].join(':'));" ]
+        let sourceInputs = App.EngineVmInputs.ReplayInputs(0L, [
+            codeUrl, { code with Bytes = bytes }; badUrl, response badUrl "function {"; emptyUrl, response emptyUrl "" ])
+        let sources = openReplay parserUrl """<!doctype html><title>sources</title><body><script>
+            window.seen=[]; window.reportError=function(e){seen.push(e.name);};
+            var s=document.createElement('script');
+            s.textContent="seen.push('" + String.fromCharCode(55296) + "'.charCodeAt(0));";
+            document.body.appendChild(s);
+            </script><script src="unicode.js"></script><script src="unicode.js"></script>
+            <script src="bad.js"></script><script src="bad.js"></script><script src="empty.js"></script>
+            <script>document.title=seen.join('|');</script>""" sourceInputs
+        try
+            for url in [codeUrl; badUrl; emptyUrl] do
+                completeUrl sourceInputs url
+                sources.Pump()
+            observe "inline, cached successful and failed, and empty script sources"
+                "65533|5:55348:65533:0|5:55348:65533:0|SyntaxError|SyntaxError" (frame sources).Title
+            observe "repeated script entries consume the cached body without a new request" [] (requests sourceInputs)
+        finally sources.Dispose()
+        let fallbackInputs = App.EngineVmInputs.ReplayInputs(0L, [])
+        let fallback =
+            openReplay "https://replay.invalid/nomodule/page.html"
+                """<!doctype html><title>waiting</title>
+                <script>window.ran=[];</script>
+                <script id="legacy" noModule="false" src="parser-fallback.js"></script>
+                <script nomodule>ran.push('parser-fallback');</script>
+                <body><script>
+                  var legacy = document.getElementById('legacy');
+                  if (legacy.noModule && legacy.hasAttribute('nomodule')) ran.push('present');
+                  legacy.noModule = false;
+                  var external = document.createElement('script');
+                  external.noModule = true; external.src = 'dynamic-fallback.js';
+                  document.body.appendChild(external);
+                  var inline = document.createElement('script');
+                  inline.setAttribute('nomodule',''); inline.textContent = "ran.push('dynamic-fallback')";
+                  document.body.appendChild(inline); inline.removeAttribute('nomodule');
+                </script>
+                <script type="module" nomodule>ran.push('module');document.title=ran.join('|');</script>
+                </body>""" fallbackInputs
+        try
+            fallback.Pump()
+            observe "nomodule classics skip execution without suppressing modules" "present|module" (frame fallback).Title
+            observe "parser and dynamic nomodule classics do not fetch" [] (requests fallbackInputs)
+        finally fallback.Dispose()
         let dependencyUrl = "https://replay.invalid/modules/dependency.js"
         let moduleInputs =
             App.EngineVmInputs.ReplayInputs(0L, [
@@ -802,6 +1053,17 @@ let runReplay () =
             moduleDoc.Pump()
             observe "module imports use recorded dependency bytes" "module:41" (frame moduleDoc).Title
         finally moduleDoc.Dispose()
+        let entryUrl = resource "redirect.js"
+        let effectiveEntry = "https://replay.invalid/modules/redirected.js"
+        let redirectedInputs = App.EngineVmInputs.ReplayInputs(0L, [
+            entryUrl, response effectiveEntry "import {value} from './dependency.js'; document.title=value;"
+            dependencyUrl, response dependencyUrl "export const value='redirect:水𝄞';" ])
+        let redirected = openReplay parserUrl """<title>pending</title><script type="module" src="redirect.js"></script>""" redirectedInputs
+        try
+            completeUrl redirectedInputs entryUrl
+            redirected.Pump()
+            observe "transferred module resolves relative to its effective URL" "redirect:水𝄞" (frame redirected).Title
+        finally redirected.Dispose()
         let arrivalInputs = App.EngineVmInputs.ReplayInputs(0L, [])
         let arrival =
             openReplay "https://replay.invalid/arrival/page.html"
@@ -1780,6 +2042,21 @@ let runWorkerTests () =
     let start html =
         App.EngineDocumentSession.Session.StartAsync("https://example.invalid/worker", html, 400.0, 300.0, 1.0)
         |> awaitResult
+    let deferredBurst () =
+        let labels = "abcdefghijklmnop"
+        let scripts = labels |> Seq.map (fun c ->
+            sprintf "<script type=module>queueMicrotask(function(){document.title+='%c';});</script>" c)
+        use session = start ("<!doctype html><title>order:</title>" + String.concat "" scripts)
+        let partial = (frame session).Title
+        let expected = "order:" + labels
+        check "a ready script burst yields a usable prefix" true
+            (partial <> "order:" && partial <> expected && expected.StartsWith(partial, System.StringComparison.Ordinal))
+        let mutable turns = 0
+        while session.HasPendingWork && turns < labels.Length do
+            session.PumpAsync() |> awaitTask
+            turns <- turns + 1
+        check "continuation without timers or network finishes in script and microtask order" expected (frame session).Title
+        check "script continuation does not busy-poll after completion" false session.HasPendingWork
     let stylesheetSiblings () =
         use listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
         listener.Start()
@@ -1865,6 +2142,7 @@ let runWorkerTests () =
             try awaitTask server with _ -> ()
     try
         stylesheetSiblings ()
+        deferredBurst ()
         use first =
             App.EngineDocumentSession.Session.StartAsync(
                 "https://example.invalid/worker", source, 400.0, 300.0, 1.0, inputs = clock)

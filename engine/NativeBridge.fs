@@ -633,7 +633,7 @@ let processMessage
                     MutableDom.appendChild node child
                     register child
             | "afterbegin" ->
-                let firstChild = node.children |> List.tryHead
+                let firstChild = node.firstChild
                 for child in newNodes do
                     match firstChild with
                     | Some refChild -> MutableDom.insertBefore node child refChild

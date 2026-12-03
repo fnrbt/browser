@@ -1410,6 +1410,23 @@ let private testComputedStyleSpecificity () =
         passed, sprintf "color=%s (expect red from #id)" c
     )
 
+let private testLogicalBoxCascade () =
+    test "Logical box properties cascade against physical sides in inherited RTL" (fun () ->
+        let html = """<html><head><style>
+            body { direction: rtl; }
+            #target { margin-right: 3px; margin-inline: 10px auto; margin-left: 7px;
+                padding-inline: var(--spaces); --spaces: 4px 8px;
+                border-top-right-radius: 2px; border-start-start-radius: 11px 6px;
+                border-top-left-radius: 5px; }
+        </style></head><body><div id="target"></div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let props = ["margin-right"; "margin-left"; "padding-right"; "padding-left";
+                     "border-top-right-radius"; "border-top-right-radius-y"; "border-top-left-radius"]
+        let actual = props |> List.map (getStr computed)
+        actual = ["10px"; "7px"; "4px"; "8px"; "11px"; "6px"; "5px"],
+            sprintf "logical cascade: %A" actual
+    )
+
 let private testCascadeOriginTier () =
     test "Cascade origin: author/user/UA normal and important tiers" (fun () ->
         let prevUaCount = Browser.Cascade.documentUaRuleCount
@@ -2014,6 +2031,21 @@ let private testVarCycleUsesFallback () =
         let passed = style.Color = expected
         passed, sprintf "color=%A" style.Color
     )
+
+let private testSiblingTagDefaultsAndInheritance () =
+    test "siblings share inherited variables, not tag margins or parent width" (fun () ->
+        let sheet = Browser.CssParser.parse "section { --indent: 7px; width: 80px } blockquote { --indent: 9px } span, blockquote { padding-left: var(--indent) }"
+        let compute parent tag =
+            Browser.Cascade.computeElementStyle Browser.Units.Context.defaults sheet
+                (Browser.Dom.el tag [] []) parent None None None
+        let parent = compute Map.empty "section"
+        let style tag = compute parent tag |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        let quote, span = style "blockquote", style "span"
+        let margins = quote.BoxModel.Margin.Left, span.BoxModel.Margin.Left
+        let passed =
+            margins = (40.0, 0.0) && quote.BoxModel.Padding.Left = 9.0 && span.BoxModel.Padding.Left = 7.0
+            && span.Width.IsNone && quote.Width.IsNone
+        passed, sprintf "margins=%A widths=(%A,%A) padding=%g" margins quote.Width span.Width span.BoxModel.Padding.Left)
 
 let private testPropertyRuleRegisteredCustomProperties () =
     test "@property: registered custom properties apply initial/inherits/syntax" (fun () ->
@@ -3201,6 +3233,17 @@ let private testInlineTableStaysInlineLevel () =
         sprintf "display=%A redTop=%d greenSameLine=%d greenNextLine=%d" computed.Display redTop greenSameLine greenNextLine
     )
 
+let private testRemainingAutoTrack () =
+    test "Grid auto track fits beside a definite track with a shrinkable item" (fun () ->
+        let html = """<style>body{margin:0}.g{width:200px;display:grid;grid-template-columns:70px auto;gap:10px}
+          .main{min-width:0;height:25px;background:blue;border-right:5px solid red}</style>
+          <div class="g"><div></div><div class="main">A long sentence to wrap inside the remaining space.</div></div>"""
+        let fb = renderOnce html 260 60
+        let rim = countColor fb 195 1 5 20 (Color.rgba 255uy 0uy 0uy 255uy) 10
+        let outside = countColor fb 201 1 40 20 (Color.rgba 255uy 255uy 255uy 255uy) 10
+        rim = 100 && outside = 800, sprintf "right border=%d outside=%d" rim outside
+    )
+
 let private testInlineGridStaysInlineLevel () =
     test "display:inline-grid keeps grid layout but participates inline" (fun () ->
         let computed =
@@ -3881,6 +3924,9 @@ let private testCssCalcPercentageAxisResolution () =
                 ContainingWidth = Some 200.0
                 ContainingHeight = Some 80.0 }
         let style = Browser.Cascade.valueToStyle ctx computed
+        let fontStyle =
+            Browser.Cascade.valueToStyle { ctx with FontSize = 20.0 }
+                (Map.ofList ["font-size", value "calc(1em - 10%)"; "line-height", value "calc(100% + 2px)"])
         let noHeightStyle =
             Browser.Cascade.valueToStyle { ctx with ContainingHeight = None } computed
         let calcNoPercentHeight =
@@ -3897,9 +3943,28 @@ let private testCssCalcPercentageAxisResolution () =
             && noHeightStyle.Height.IsNone
             && noHeightStyle.Top.IsNone
             && close 15.0 calcNoPercentHeight.Height
+            && abs (fontStyle.FontSize - 18.0) < 0.01
+            && (fontStyle.LineHeight |> Option.exists (fun factor -> abs (factor * fontStyle.FontSize - 20.0) < 0.01))
         passed,
         sprintf "width=%A height=%A left=%A right=%A top=%A bottom=%A noHeight=(%A,%A) calcNoPercentHeight=%A"
             style.Width style.Height style.Left style.Right style.Top style.Bottom noHeightStyle.Height noHeightStyle.Top calcNoPercentHeight.Height
+    )
+
+let private testSvgGroupPaint () =
+    test "SVG group paint is inherited by shapes and a local fill wins" (fun () ->
+        let html = """<style>body { margin:0 }</style><svg width="100" height="64" viewBox="0 0 100 64">
+          <g fill="none" stroke="red" stroke-width="4"><ellipse cx="24" cy="32" rx="16" ry="16"/>
+          <polygon points="50,16 90,16 90,48 50,48"/><rect x="60" y="24" width="20" height="16" fill="blue"/></g></svg>"""
+        let fb = renderOnce html 100 64
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let white = Color.rgba 255uy 255uy 255uy 255uy
+        let ring = countColor fb 5 12 38 40 red 32
+        let hollow = countColor fb 19 27 10 10 white 16
+        let outline = countColor fb 49 14 42 6 red 32
+        let overrideFill = countColor fb 64 28 10 8 blue 16
+        ring > 160 && hollow = 100 && outline > 90 && overrideFill = 80,
+            sprintf "ellipse stroke=%d interior=%d polygon stroke=%d local fill=%d" ring hollow outline overrideFill
     )
 
 let private testCssContainerRelativeLengthUnits () =
@@ -5312,6 +5377,9 @@ let private incrementalLayoutAgainstFullLayout (hasRule: string) =
                   let leaf = (byId "leaf").children.Head
                   Browser.MutableDom.setText leaf "a much longer leaf text than before")
               "sibling selector", (fun () -> Browser.MutableDom.addClass (byId "s1") "on")
+              "overlapping sibling invalidations", (fun () ->
+                  Browser.MutableDom.removeClass (byId "s1") "on"
+                  Browser.MutableDom.addClass (byId "s2") "on")
               "class on leaf", (fun () -> Browser.MutableDom.addClass (byId "b") "big")
               "append changes first-child", (fun () ->
                   let list = byId "list"
@@ -5446,25 +5514,32 @@ let private testSvgTitleEndTagCloses () =
         | _ -> false, "title or p not found"
     )
 
-let private testFlexFractionSizesShrinkToFitRow () =
-    test "flex fraction: flex:1 1 0% items in a shrink-to-fit row each get the widest one's width" (fun () ->
-        // react.dev's nav: four flex:1 1 0% slots holding Learn / Reference / Community / Blog.
-        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; }
-            .row { display: inline-flex; } .slot { display: flex; flex: 1 1 0%; } .slot a { padding: 0 8px; white-space: nowrap; }
-            </style></head><body><div class="row"><div class="slot"><a>Learn</a></div><div class="slot"><a>Reference</a></div><div class="slot"><a>Community</a></div><div class="slot"><a>Blog</a></div></div></body></html>"""
+let private testIntrinsicFlexControlGroups () =
+    test "nested flex controls keep their hit areas beside a shrinking percentage item" (fun () ->
+        let html = """<html><head><style>body { margin: 0 } .bar, .group, .icons, .slot { display: flex }
+            .bar { width: 300px; justify-content: space-between } .brand { width: 40px }
+            .group { gap: 6px } .spacer { width: 100% } .control { width: 48px; height: 48px }
+            </style></head><body><div class="bar"><div class="brand"></div><div class="group"><div class="spacer"></div><div class="icons"><div class="slot"><div class="control"></div></div><div class="slot"><div class="control"></div></div></div></div></div></body></html>"""
+        let rec controls x (b: Browser.IncrementalLayout.MLayoutBox) =
+            let left = x + b.x
+            if b.attrs.TryFind "class" = Some "control" then [left, b.width]
+            else b.children |> List.collect (controls left)
+        let geometry = layoutFor html 400.0 |> controls 0.0
+        geometry = [204.0, 48.0; 252.0, 48.0], sprintf "control hit areas: %A" geometry
+    )
+    test "shrink-to-fit flex labels leave the remaining width to the growing field" (fun () ->
+        let html = """<html><head><style>body { margin: 0 } .bar { width: 400px; display: flex; gap: 12px }
+            .field, .slot { flex: 1 1 0% } .links { display: flex; gap: 6px; margin: 0 8px }
+            .short { width: 32px } .long { width: 80px }
+            </style></head><body><div class="bar"><div class="field"></div><div class="links"><div class="slot"><div class="short"></div></div><div class="slot"><div class="long"></div></div></div></div></body></html>"""
         let root = layoutFor html 1000.0
-        let slots = ResizeArray<float * float>()
-        let rec collect (originX: float) (b: Browser.IncrementalLayout.MLayoutBox) =
-            let x = originX + b.x
-            if b.attrs.TryFind "class" = Some "slot" then slots.Add((x, b.width))
-            for c in b.children do collect x c
-        collect 0.0 root
-        let widths = slots |> Seq.map snd |> List.ofSeq
-        let community = Browser.TextMetrics.measureTextForStyle { Browser.Style.Style.defaults with FontSize = 16.0; FontFamily = [ "sans-serif" ] } "Community" + 16.0
-        let equal = widths.Length = 4 && (widths |> List.forall (fun w -> abs (w - widths.Head) < 0.5))
-        let separate = slots |> Seq.pairwise |> Seq.forall (fun ((x1, w1), (x2, _)) -> x2 >= x1 + w1 - 0.01)
-        equal && separate && widths.Head >= community - 0.5,
-        sprintf "slots=%A community=%.1f" (List.ofSeq slots) community
+        let rec bounds x (b: Browser.IncrementalLayout.MLayoutBox) =
+            let left = x + b.x
+            match b.attrs.TryFind "class" with
+            | Some ("short" | "long" | "field") -> [left, b.width]
+            | _ -> b.children |> List.collect (bounds left)
+        let geometry = bounds 0.0 root
+        geometry = [0.0, 254.0; 274.0, 32.0; 312.0, 80.0], sprintf "field and label bounds: %A" geometry
     )
 
 let private testRealTableDeepInsideDoesNotTableTheAncestors () =
@@ -7590,6 +7665,34 @@ let private testMeasurementIndependentOfHistory () =
         sprintf "after 7.3 and 13: %.17g, alone: %.17g" afterOthers alone
     )
 
+let private testStickyOverflowClipsAfterScroll () =
+    test "sticky header keeps its screen-reader label clipped after scrolling" (fun () ->
+        let html = """<html><head><style>
+            body { margin:0; height:180px }
+            header { display:block; position:sticky; top:0; height:32px; background:blue }
+            .label { position:absolute; top:4px; left:4px; width:1px; height:1px;
+                     overflow:hidden; white-space:nowrap; color:red }
+            .visible { position:absolute; top:4px; left:60px; color:red }
+            </style></head><body><header><span class="label">Label</span>
+            <span class="visible">Label</span></header></body></html>"""
+        let viewport = Browser.IncrementalLayout.ContainingBlock.viewport 120.0 64.0
+        let root = Browser.IncrementalLayout.positionAbsoluteElements (layoutFor html 120.0) viewport 0.0 0.0 120.0 64.0
+        let before = Browser.Paint.viewportPaintContext
+        let glyphPixels y =
+            Browser.Paint.setViewportPaintContext 0.0 (float y) 120.0 64.0
+            let raster = Raster.create()
+            raster.Init 120 112
+            raster.Submit(Clear Color.white :: Browser.RendererBackend.translate (Browser.Paint.paint root))
+            let fb = raster.Finish()
+            (countColor fb 0 y 60 32 Color.red 40, countColor fb 60 y 60 32 Color.red 40)
+        try
+            let hidden0, visible0 = glyphPixels 0
+            let hidden1, visible1 = glyphPixels 64
+            hidden0 <= 1 && hidden1 <= 1 && visible0 > 5 && visible1 > 5,
+            sprintf "clipped/visible red pixels at rest=%d/%d scrolled=%d/%d" hidden0 visible0 hidden1 visible1
+        finally Browser.Paint.viewportPaintContext <- before
+    )
+
 let private testStickyElementScrollContainerInsets () =
     test "position: sticky supports element scrollport insets" (fun () ->
         let html = """<html><head><style>
@@ -7847,8 +7950,8 @@ let private testScrollbarGutterStableReservesInlineSpace () =
             let passed =
                 stableStyle.ScrollbarGutter = Some (Browser.Style.ScrollbarGutterStable false) &&
                 bothStyle.ScrollbarGutter = Some (Browser.Style.ScrollbarGutterStable true) &&
-                abs (stableChild.width - 88.0) < 0.001 &&
-                abs (bothChild.width - 76.0) < 0.001
+                abs (stableChild.width - 85.0) < 0.001 &&
+                abs (bothChild.width - 70.0) < 0.001
             passed,
                 sprintf "gutter=(%A,%A) widths=(%.1f,%.1f)"
                     stableStyle.ScrollbarGutter bothStyle.ScrollbarGutter stableChild.width bothChild.width
@@ -8922,6 +9025,8 @@ let runAll () =
     testRedDiv()
     testGreenDiv()
     testBlueDiv()
+    testSvgGroupPaint()
+    testRemainingAutoTrack()
 
     printfn ""
     printfn "--- Layout ---"
@@ -9031,7 +9136,7 @@ let runAll () =
     testBorderShorthandTakesAMathFunctionAsWidth()
     testInlineCustomPropertyReferenceChains()
     testRealTableDeepInsideDoesNotTableTheAncestors()
-    testFlexFractionSizesShrinkToFitRow()
+    testIntrinsicFlexControlGroups()
     testSvgTitleEndTagCloses()
     testPercentWidthInIntrinsicMeasureIsAuto()
     testCssUrlRewriteSkipsStrings()
@@ -9066,6 +9171,7 @@ let runAll () =
     testComputedStyleClassSelector()
     testComputedStyleIdSelector()
     testComputedStyleSpecificity()
+    testLogicalBoxCascade()
     testCascadeOriginTier()
     testComputedStyleInheritance()
     testAdditionalInheritedProperties()
@@ -9101,6 +9207,7 @@ let runAll () =
     testAnimationShorthandResetsOmittedLonghands()
     testAllShorthandResetsKnownLonghands()
     testVarCycleUsesFallback()
+    testSiblingTagDefaultsAndInheritance()
     testPropertyRuleRegisteredCustomProperties()
     testBackgroundShorthandContentBoxClip()
     testBackgroundShorthandMultiLayerLists()
@@ -9189,6 +9296,7 @@ let runAll () =
     testMediaQueryEmUnits()
     testMediaQueryColorSchemePreference()
     testStickyPositionParsed()
+    testStickyOverflowClipsAfterScroll()
     testStickyElementScrollContainerInsets()
     testStickyElementScrollContainerContainingBlockClamp()
     testNegativeBottomMarginCollapseTransfersOut()

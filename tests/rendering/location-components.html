@@ -1,0 +1,22 @@
+<!doctype html><title>waiting</title>
+<script>
+var parts = ['href', 'pathname', 'search', 'hash', 'port'];
+function readPart(receiver, part) { return receiver[part]; }
+function readLocation() {
+    var values = [];
+    for (var i = 0; i < parts.length; i++) values.push(readPart(location, parts[i]));
+    return values.join('|');
+}
+function sampleLocation(change) {
+    var samples = [readLocation(), readLocation()];
+    if (change) {
+        history.replaceState(null, '', '?b#two');
+        samples.push(readLocation(), readLocation());
+    }
+    // The same computed read site must still invoke a shadowing user getter on each access.
+    var calls = 0, view = Object.create(location);
+    Object.defineProperty(view, 'pathname', { get: function () { return ++calls; } });
+    samples.push(readPart(view, parts[1]), readPart(view, parts[1]));
+    document.title = samples.join(';');
+}
+</script>

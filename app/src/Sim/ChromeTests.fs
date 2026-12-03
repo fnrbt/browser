@@ -818,20 +818,21 @@ let private testParserExternalScriptDomOnly () =
         let externalPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-dombridge-parser-external.js")
         let externalUrl = "file://" + externalPath
         System.IO.File.WriteAllText(externalPath, "window.__parserExternalRan='ran';")
-        let html = """<html><head><script id="parser-script" src="__EXTERNAL_URL__"></script></head><body>
+        let html = """<html><head><script noModule>window.__parserFallbackRan = true;</script>
+        <script id="parser-script" data-note="> nomodule" src="__EXTERNAL_URL__"></script></head><body>
         <script>
         try {
           var s = document.getElementById('parser-script');
           var value = [
-            window.__parserExternalRan || 'missing',
+            window.__parserFallbackRan ? 'fallback' : window.__parserExternalRan || 'missing',
             String(!!s),
             String(document.scripts && document.scripts.length),
-            String(document.scripts && document.scripts[0] === s),
+            String(document.scripts && document.scripts[1] === s),
             s ? s.readyState : 'none',
             s ? s.getAttribute('src') : 'none',
             s ? s.src : 'none'
           ].join('|');
-          var expected = 'ran|true|2|true|complete|__EXTERNAL_URL__|__EXTERNAL_URL__';
+          var expected = 'ran|true|3|true|complete|__EXTERNAL_URL__|__EXTERNAL_URL__';
           __browserTestReport(2302, value === expected, 'expected ' + expected + ', got ' + value);
         } catch (e) {
           __browserTestReport(2302, false, 'error=' + (e && e.name) + ':' + (e && e.message));
@@ -4887,20 +4888,26 @@ let private testPostMessageSurfaceOnly () =
         waitForTestReport tab 1204 40
     )
 
+let private withVmObserverPage html run =
+    let inputs = App.EngineVmInputs.ReplayInputs(0L, [])
+    match App.EngineVm.Document.TryCreate("https://observer.invalid/", html, 200.0, 100.0, 1.0, inputs = inputs) with
+    | Error why -> false, why
+    | Ok doc ->
+        try run doc inputs
+        finally doc.Dispose()
+
 let private testVisibilityIntersectionRafOnly () =
     test "visibility intersection and RAF surface works" (fun () ->
-        resetBrowserTestReports()
-        let html = """<html><body><div id="target" style="width:12px;height:7px"></div><script>
+        let expected = "false|visible|12|7|io:1:true:true,raf:true"
+        let html = """<!doctype html><html><head><title>waiting for frame and observer</title></head><body><div id="target" style="width:12px;height:7px"></div><script>
         var target = document.getElementById('target');
         var ioValue = '';
         var rafValue = '';
         var rect = target.getBoundingClientRect();
         function __finishViewportProbe() {
             if (!ioValue || !rafValue) return;
-            var value = String(document.hidden) + '|' + document.visibilityState + '|' +
-                String(typeof rect.width === 'number') + '|' + String(typeof rect.height === 'number') + '|' + ioValue + ',' + rafValue;
-            var expected = 'false|visible|true|true|io:1:true:true,raf:true';
-            __browserTestReport(1205, value === expected, 'expected ' + expected + ', got ' + value);
+            document.title = String(document.hidden) + '|' + document.visibilityState + '|' +
+                rect.width + '|' + rect.height + '|' + ioValue + ',' + rafValue;
         }
         var observer = new IntersectionObserver(function(entries, obs) {
             ioValue = 'io:' + entries.length + ':' + String(entries[0].isIntersecting) + ':' + String(obs === observer);
@@ -4912,67 +4919,147 @@ let private testVisibilityIntersectionRafOnly () =
             __finishViewportProbe();
         });
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/viewport" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1205 80
+        withVmObserverPage html (fun doc clock ->
+            doc.Tick(200.0, 100.0, 1.0, 0.0, 0.0) |> ignore
+            clock.AdvanceTo 20L
+            doc.Pump()
+            let actual = doc.Tick(200.0, 100.0, 1.0, 0.0, 0.0).Title
+            actual = expected, actual)
     )
 
 let private testIntersectionObserverNativeSurfaceOnly () =
-    test "IntersectionObserver native surface prevents polyfill replacement" (fun () ->
-        resetBrowserTestReports()
-        let html = """<html><body><div id="target" style="width:12px;height:7px"></div><script>
-        try {
-          var before = window.IntersectionObserver;
-          var guard = String("IntersectionObserver" in window) + ':' +
-            String("IntersectionObserverEntry" in window) + ':' +
-            String("intersectionRatio" in IntersectionObserverEntry.prototype) + ':' +
-            String("isIntersecting" in IntersectionObserverEntry.prototype);
-          if ("IntersectionObserver" in window &&
-              "IntersectionObserverEntry" in window &&
-              "intersectionRatio" in window.IntersectionObserverEntry.prototype) {
-            if (!("isIntersecting" in window.IntersectionObserverEntry.prototype)) {
-              Object.defineProperty(window.IntersectionObserverEntry.prototype, "isIntersecting", {
-                get: function() { return this.intersectionRatio > 0; }
-              });
-            }
-          } else {
-            window.IntersectionObserver = function ReplacedIntersectionObserver() {};
-          }
-          var target = document.getElementById('target');
-          var callbackValue = 'missing';
-          var observer = new IntersectionObserver(function(entries, obs) {
-            var entry = entries[0];
-            callbackValue = [
-              entries.length,
-              String(obs === observer),
-              String(entry instanceof IntersectionObserverEntry),
-              String(entry.target === target),
-              String(entry.isIntersecting),
-              String(entry.intersectionRatio),
-              String(typeof entry.boundingClientRect.width),
-              String(typeof entry.time)
-            ].join(':');
-          }, { threshold: [].concat([0, 0.5, 1]), root: document.body, rootMargin: '2px' });
-          observer.observe(target);
-          var value = [
-            guard,
-            String(window.IntersectionObserver === before),
-            String(observer.root === document.body),
-            observer.rootMargin,
-            observer.thresholds.length,
-            String(observer.thresholds[1]),
-            callbackValue
-          ].join('|');
-          var expected = 'true:true:true:true|true|true|2px|3|0.5|1:true:true:true:true:1:number:number';
-          __browserTestReport(1218, value === expected, 'expected ' + expected + ', got ' + value);
-        } catch (e) {
-          __browserTestReport(1218, false, 'error=' + (e && e.name) + ':' + (e && e.message));
-        }
-        </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/intersection-observer-native" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1218 80
-    )
+    test "VM IntersectionObserver samples geometry after mount and scroll, then delivers crossings in a task" (fun () ->
+        let html = """<!doctype html><title>before sample</title>
+        <style>body{margin:0;height:600px}#root{position:absolute;left:10px;top:200px;width:20px;height:100px;overflow:hidden}
+        #target{width:20px;height:100px}</style><div id=root></div><script>
+        var root = document.getElementById('root'), target = document.createElement('div');
+        target.id = 'target';
+        var log = [], nativeRoot = '', calls = 0;
+        var explicit = new IntersectionObserver(function(es, obs) {
+          var e = es[0];
+          nativeRoot = [obs.root === root, obs.rootMargin, e.rootBounds.top, e.rootBounds.width,
+                        e.intersectionRatio, e.isIntersecting].join(':');
+          explicit.disconnect();
+        }, {root: root, rootMargin: '2px 10%'});
+        explicit.observe(target);
+        var io = new IntersectionObserver(function(es, obs) {
+          var e = es[0], b = e.boundingClientRect, r = e.intersectionRect;
+          var identity = this === io && obs === io && es.length === 1 && e.target === target &&
+            e instanceof IntersectionObserverEntry && 'intersectionRatio' in IntersectionObserverEntry.prototype &&
+            'isIntersecting' in IntersectionObserverEntry.prototype && typeof e.time === 'number';
+          log.push([identity, e.isIntersecting, e.intersectionRatio, b.top, b.left, b.width, b.height,
+                    r.width, r.height, e.rootBounds.bottom].join(':'));
+          document.title = log.join('|');
+          calls++;
+        }, {threshold:[1, 0, 0.5], rootMargin:'0px 0px 10px'});
+        io.observe(target); io.observe(target); root.appendChild(target);
+        var unused = document.createElement('div');
+        io.observe(unused); io.unobserve(unused);
+        document.title = [calls, io.root === null, io.thresholds.join(','),io.takeRecords().length].join(':');
+        </script>"""
+        withVmObserverPage html (fun doc _ ->
+            let tick scroll = doc.Tick(200.0, 100.0, 1.0, 0.0, scroll).Title
+            let evaluate js = doc.NavigateJavascript("javascript:" + System.Uri.EscapeDataString("void (" + js + ")"))
+            let check label expected actual = if expected <> actual then failwithf "%s: expected %A, got %A" label expected actual
+            check "observe and render never invoke user callbacks inline" "0:true:0,0.5,1:0" (tick 0.0)
+            check "a crossing wakes an otherwise idle document" (Some 0L) doc.NextWakeDelayMs
+            doc.Pump()
+            let initial = "true:false:0:200:10:20:100:0:0:110"
+            check "off-screen initial record" initial (tick 0.0)
+            evaluate "document.title = nativeRoot"
+            check "explicit root is independent of the viewport; percentages use root width"
+                "true:2px 10% 2px 10%:198:24:1:true" (tick 100.0)
+            doc.Pump()
+            let entered = initial + "|true:true:0.1:100:10:20:100:20:10:110"
+            check "enter below first positive threshold" entered (tick 140.0)
+            doc.Pump()
+            let half = entered + "|true:true:0.5:60:10:20:100:20:50:110"
+            check "crossing half while already intersecting" half (tick 145.0)
+            check "no delivery inside the same threshold interval" None doc.NextWakeDelayMs
+            tick 200.0 |> ignore
+            evaluate "document.title = io.takeRecords().map(function(e){return e.intersectionRatio}).join(',')"
+            doc.Pump()
+            check "takeRecords consumes pending entries without calling the observer" "1" (tick 200.0)
+            evaluate "io.unobserve(target)"
+            tick 0.0 |> ignore
+            check "unobserve stops sampling" None doc.NextWakeDelayMs
+            evaluate "io.observe(target)"
+            tick 0.0 |> ignore
+            doc.Pump()
+            check "reobservation samples from scratch" (half + "|" + initial) (tick 0.0)
+            evaluate "io.disconnect()"
+            tick 200.0 |> ignore
+            check "disconnect stops future deliveries" None doc.NextWakeDelayMs
+            true, "initial, enter, threshold, drain, unobserve, reobserve, disconnect"))
+
+let private testThemeClassForEngine () =
+    test "classList compares tokens by content across theme changes" (fun () ->
+        let html = """<html class="platform-win dark-mode"><head><title>waiting</title></head><body><script>
+          var h = document.documentElement, c = h.classList, token = ['da','rk'].join('');
+          c.add(token); c.add('dark');
+          var added = [c.contains('dark'), h.getAttribute('class')];
+          c.remove(['d','ark'].join(''));
+          document.title = window.__themeClass = added.concat([c.contains(token),h.getAttribute('class')]).join('|');
+          </script></body></html>"""
+        let check value = value = "true|platform-win dark-mode dark|false|platform-win dark-mode", value
+        if App.EngineVm.isRequested then
+            withVmObserverPage html (fun doc _ -> check (doc.Tick(320.0, 200.0, 1.0, 0.0, 0.0)).Title)
+        else
+            let state = TestHelpers.createTestBrowser 320 200 html
+            TestHelpers.getActiveTab state |> ignore
+            check (globalString "__themeClass"))
+
+let private testNodeEqualityForEngine () =
+    test "head reconciliation compares attributes and ordered child nodes, not identity" (fun () ->
+        let html = """<title>pending</title><script>
+          var a = document.createElement('meta'), b = document.createElement('meta');
+          a.setAttribute('name','viewport'); a.setAttribute('content','width=device-width');
+          b.setAttribute('content','width=device-width'); b.setAttribute('name','viewport');
+          var checks = [a.isEqualNode(b), !a.isEqualNode(null)];
+          b.setAttribute('name','theme-color'); checks.push(!a.isEqualNode(b));
+          var p = document.createElement('div'), q = document.createElement('div');
+          p.appendChild(document.createTextNode('a')); p.appendChild(document.createTextNode('b'));
+          q.appendChild(document.createTextNode('b')); q.appendChild(document.createTextNode('a'));
+          checks.push(!p.isEqualNode(q), p.isEqualNode(p.cloneNode(true)));
+          try { p.isEqualNode({}); checks.push(false); } catch(e) { checks.push(e instanceof TypeError); }
+          document.title = window.__equality = checks.join('|');
+          </script>"""
+        let check value = value = "true|true|true|true|true|true", value
+        if App.EngineVm.isRequested then
+            withVmObserverPage html (fun doc _ -> check (doc.Tick(320.0, 200.0, 1.0, 0.0, 0.0)).Title)
+        else
+            let state = TestHelpers.createTestBrowser 320 200 html
+            TestHelpers.getActiveTab state |> ignore
+            check (globalString "__equality"))
+
+// The development DOM has timers, but no layout sampler. Run its own contract
+// rather than selecting a different pack after a managed suite has started.
+let private testVisibilityRafForEngine () =
+    if App.EngineVm.isRequested then testVisibilityIntersectionRafOnly()
+    else
+        test "managed visible document delivers animation frames" (fun () ->
+            resetBrowserTestReports()
+            let html = """<script>
+            requestAnimationFrame(function(ts) {
+              var value = [document.hidden, document.visibilityState, typeof ts].join('|');
+              __browserTestReport(1205, value === 'false|visible|number', value);
+            });
+            </script>"""
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://observer.invalid/raf" html
+            waitForTestReport (TestHelpers.getActiveTab state) 1205 80)
+
+let private testIntersectionForEngine () =
+    if App.EngineVm.isRequested then testIntersectionObserverNativeSurfaceOnly()
+    else
+        test "managed page can select a visibility fallback without an observer" (fun () ->
+            resetBrowserTestReports()
+            let html = """<div id=target hidden></div><script>
+            var target = document.getElementById('target');
+            if (!('IntersectionObserver' in window)) target.removeAttribute('hidden');
+            __browserTestReport(1218, !target.hasAttribute('hidden'), 'initial content visibility fallback');
+            </script>"""
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://observer.invalid/fallback" html
+            waitForTestReport (TestHelpers.getActiveTab state) 1218 80)
 
 let private testMediaSourceLifecycleDetachOnly () =
     test "MediaSource bridge lifecycle without source buffers" (fun () ->
@@ -5603,7 +5690,7 @@ let private testYoutubeCallbackVisualBatteryOnly () =
           'timer-arg-7:timer-arg-7',
           'raf-number:raf-number',
           'message-yt-9-true:message-yt-9-true',
-          'io-1-true-true-true:io-1-true-true-true',
+          'io-unavailable:io-unavailable',
           'event-yt-ready-true:event-yt-ready-true',
           'mse-open-false:mse-open-false',
           'nested-raf-number:nested-raf-number'
@@ -5650,11 +5737,10 @@ let private testYoutubeCallbackVisualBatteryOnly () =
           mark('message-box', 'rgb(128,0,128)', 'message-' + ev.data.kind + '-' + ev.data.value + '-' + String(ev.source === window));
         });
         window.postMessage({ kind: 'yt', value: 9 }, '*');
-        var ioTarget = document.getElementById('io-box');
-        var io = new IntersectionObserver(function(entries, obs) {
-          mark('io-box', 'rgb(0,255,255)', 'io-' + entries.length + '-' + String(entries[0].target === ioTarget) + '-' + String(entries[0].isIntersecting) + '-' + String(obs === io));
-        }, { threshold: [0, 0.5, 1] });
-        io.observe(ioTarget);
+        // The development DOM has no layout-sampling operation; feature detection
+        // must let applications select their fallback. The VM case checks actual delivery.
+        if (!('IntersectionObserver' in window))
+          mark('io-box', 'rgb(0,255,255)', 'io-unavailable');
         document.getElementById('event-box').addEventListener('yt-ready', function(ev) {
           mark('event-box', 'rgb(0,255,0)', 'event-' + ev.type + '-' + String(ev.target === this));
         });
@@ -6030,7 +6116,7 @@ let private testYoutubeAsyncOrderingBatteryOnly () =
         let html = """<html><body><script>
         try {
         window.__ytAsyncOrder = [];
-        var __ytOrderRequired = [ 'sync-start', 'sync-end', 'promise-1', 'timer-1', 'promise-in-timer', 'message-one', 'raf-1', 'io-1-true' ];
+        var __ytOrderRequired = [ 'sync-start', 'sync-end', 'promise-1', 'timer-1', 'promise-in-timer', 'message-one', 'raf-1', 'io-unavailable' ];
         var __ytOrderReported = false;
         function index(label) {
           for (var i = 0; i < window.__ytAsyncOrder.length; i = i + 1) {
@@ -6062,11 +6148,7 @@ let private testYoutubeAsyncOrderingBatteryOnly () =
         window.addEventListener('message', function(ev) { push('message-' + ev.data); });
         window.postMessage('one', '*');
         requestAnimationFrame(function() { push('raf-1'); });
-        var target = document.createElement('div');
-        target.id = 'order-target';
-        document.body.appendChild(target);
-        var io = new IntersectionObserver(function(entries) { push('io-' + entries.length + '-' + String(entries[0].target === target)); });
-        io.observe(target);
+        if (!('IntersectionObserver' in window)) push('io-unavailable');
         push('sync-end');
         setTimeout(timeoutReportOrder, 140);
         } catch (e) {
@@ -10443,8 +10525,8 @@ let runYoutubeBootstrapApiSurfaceOnly () =
         testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
         testMediaSourceSourceOpenBeforeFetchReadOnly()
         testPostMessageSurfaceOnly()
-        testVisibilityIntersectionRafOnly()
-        testIntersectionObserverNativeSurfaceOnly()
+        testVisibilityRafForEngine()
+        testIntersectionForEngine()
         testWebAnimationsNativeSurfaceOnly()
         testBigIntCompatibilitySurfaceOnly()
         testOptionalMethodCallReceiverOnly()
@@ -10482,8 +10564,10 @@ let runYoutubeCallbackSurfaceBatteryOnly () =
         testPromiseExecutorArrowThisDeferredOnly()
         testYoutubeAtResolverLargePayloadOnly()
         testPostMessageSurfaceOnly()
-        testVisibilityIntersectionRafOnly()
-        testIntersectionObserverNativeSurfaceOnly()
+        testVisibilityRafForEngine()
+        testIntersectionForEngine()
+        testNodeEqualityForEngine()
+        testThemeClassForEngine()
         testWebAnimationsNativeSurfaceOnly()
         testBigIntCompatibilitySurfaceOnly()
         testOptionalMethodCallReceiverOnly()
@@ -10532,8 +10616,10 @@ let runCallbackSurfaceOnly (name: string) =
         printfn "========================================"
         match name with
         | "post-message" -> testPostMessageSurfaceOnly()
-        | "visibility-raf-io" -> testVisibilityIntersectionRafOnly()
-        | "intersection-observer" -> testIntersectionObserverNativeSurfaceOnly()
+        | "visibility-raf-io" -> testVisibilityRafForEngine()
+        | "intersection-observer" -> testIntersectionForEngine()
+        | "node-equality" -> testNodeEqualityForEngine()
+        | "theme-class" -> testThemeClassForEngine()
         | "element-tagname-localname" -> testElementTagNameLocalNameSurfaceOnly()
         | "web-animations" -> testWebAnimationsNativeSurfaceOnly()
         | "parser-microtask" -> testParserMicrotaskBeforeNextScriptOnly()

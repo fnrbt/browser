@@ -28,6 +28,10 @@ type InteractiveState = {
 type MutationHooks = {
     mutable record: (string -> DomNode -> string option -> string option -> DomNode list -> DomNode list -> DomNode option -> DomNode option -> unit) option
     mutable attributeChanged: (DomNode -> string -> string option -> unit) option
+    /// Synchronous engine invalidation, independent of JS mutation-observer subscriptions.
+    mutable childrenChanged: (DomNode -> DomNode list -> DomNode list -> unit) option
+    /// None for character data, Some name for an attribute.
+    mutable valueChanged: (DomNode -> string option -> unit) option
 }
 
 and [<Browser.SharedJsObject>] DomNode = {
@@ -36,8 +40,17 @@ and [<Browser.SharedJsObject>] DomNode = {
     mutable namespaceKind: Dom.Namespace
     /// Exact DOM namespace URI; namespaceKind only selects the renderer's known dialect.
     mutable namespaceUri: string option
-    mutable children: DomNode list
+    mutable firstChild: DomNode option
+    mutable lastChild: DomNode option
+    mutable childCount: int
+    mutable elementChildCount: int
+    // Nonempty only when an ordered snapshot was requested since the last splice.
+    mutable childSnapshot: DomNode list
     mutable parent: DomNode option
+    // Neighbours in parent.children, not the composed/shadow tree. Mutations
+    // splice these links before notifying observers; detached nodes have none.
+    mutable previousSibling: DomNode option
+    mutable nextSibling: DomNode option
     mutable ownerDocument: DomNode option
     mutable dirty: bool
     mutable subtreeDirty: bool
@@ -53,7 +66,31 @@ and [<Browser.SharedJsObject>] DomNode = {
     mutable imageStatus: int
     mutable inertScript: bool
     hooks: MutationHooks
+    /// First pre-splice order since layout. None on a fully dirty node: direct
+    /// value/state changes must not be downgraded to child-list invalidation.
+    mutable beforeSplice: DomNode list option
 }
+with
+    /// Stable traversal even when a caller reparents children while iterating.
+    member node.children =
+        if node.childSnapshot.IsEmpty && node.childCount > 0 then
+            let mutable children = []
+            let mutable current = node.lastChild
+            while current.IsSome do
+                let child = current.Value
+                children <- child :: children
+                current <- child.previousSibling
+            node.childSnapshot <- children
+        node.childSnapshot
+
+/// DOM nodeType (internal document and fragment containers are not elements).
+let nodeKind (node: DomNode) =
+    match node.kind with
+    | TextNode _ -> 3
+    | CommentNode _ -> 8
+    | ElementNode ("#document", _, _, _) -> 9
+    | ElementNode (("#fragment" | "#shadow-root"), _, _, _) -> 11
+    | ElementNode _ -> 1
 
 // --- Dirty tracking ---
 
@@ -67,14 +104,21 @@ let rec private bubbleUp (node: DomNode) =
 
 /// Mark a node dirty and propagate subtreeDirty to ancestors
 let markDirty (node: DomNode) =
+    node.beforeSplice <- None
     node.dirty <- true
     node.subtreeDirty <- true
     match node.parent with
     | Some p -> bubbleUp p
     | None -> ()
 
+let private markSplice (node: DomNode) =
+    if not node.dirty then node.beforeSplice <- Some node.children
+    node.dirty <- true
+    bubbleUp node
+
 /// Clear dirty flags after layout (only visits dirty subtrees)
 let rec clearFlags (node: DomNode) =
+    node.beforeSplice <- None
     node.dirty <- false
     node.subtreeDirty <- false
     for child in node.children do
@@ -94,7 +138,9 @@ type NodeFactory = {
     hooks: MutationHooks
 }
 
-let createFactory () = { nextId = 1; ownerDocument = None; created = None; hooks = { record = None; attributeChanged = None } }
+let createFactory () =
+    { nextId = 1; ownerDocument = None; created = None
+      hooks = { record = None; attributeChanged = None; childrenChanged = None; valueChanged = None } }
 
 let private allocId (f: NodeFactory) =
     let id = f.nextId
@@ -141,11 +187,15 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       kind = TextNode text
       namespaceKind = Dom.HTML
       namespaceUri = None
-      children = []
+      firstChild = None; lastChild = None; childCount = 0; childSnapshot = []
+      elementChildCount = 0
       parent = None
+      previousSibling = None
+      nextSibling = None
       ownerDocument = f.ownerDocument
       dirty = true
       subtreeDirty = true
+      beforeSplice = None
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
       shadowRoot = None
       shadowStyles = None
@@ -172,11 +222,15 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           kind = ElementNode (tag, attrMap, styles, [])
           namespaceKind = ns
           namespaceUri = namespaceUri
-          children = []
+          firstChild = None; lastChild = None; childCount = 0; childSnapshot = []
+          elementChildCount = 0
           parent = None
+          previousSibling = None
+          nextSibling = None
           ownerDocument = f.ownerDocument
           dirty = true
           subtreeDirty = true
+          beforeSplice = None
           interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
           shadowRoot = None
           shadowStyles = None
@@ -218,11 +272,15 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       kind = CommentNode text
       namespaceKind = Dom.HTML
       namespaceUri = None
-      children = []
+      firstChild = None; lastChild = None; childCount = 0; childSnapshot = []
+      elementChildCount = 0
       parent = None
+      previousSibling = None
+      nextSibling = None
       ownerDocument = f.ownerDocument
       dirty = true
       subtreeDirty = true
+      beforeSplice = None
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
       shadowRoot = None
       shadowStyles = None
@@ -242,11 +300,15 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                kind = ElementNode ("#shadow-root", Map.ofList [("mode", mode)], Map.empty, [])
                namespaceKind = host.namespaceKind
                namespaceUri = None
-               children = []
+               firstChild = None; lastChild = None; childCount = 0; childSnapshot = []
+               elementChildCount = 0
                parent = Some host
+               previousSibling = None
+               nextSibling = None
                ownerDocument = host.ownerDocument
                dirty = true
                subtreeDirty = true
+               beforeSplice = None
                interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
                shadowRoot = None
                shadowStyles = None
@@ -271,28 +333,34 @@ let effectiveChildren (node: DomNode) =
 
 // --- Mutations ---
 
+let private valueChanged (node: DomNode) attribute =
+    match node.hooks.valueChanged with Some changed -> changed node attribute | None -> ()
+
 let private notify (node: DomNode) kind attr oldValue added removed prev next =
     match node.hooks.record with
     | Some record -> record kind node attr oldValue added removed prev next
     | None -> ()
 
-let private siblingsAround (parent: DomNode) (child: DomNode) =
-    let rec walk prev = function
-        | [] -> None, None
-        | x :: rest when obj.ReferenceEquals(x, child) -> prev, List.tryHead rest
-        | x :: rest -> walk (Some x) rest
-    walk None parent.children
+let private notifyChildren (parent: DomNode) added removed prev next =
+    match parent.hooks.childrenChanged with Some changed -> changed parent added removed | None -> ()
+    notify parent "childList" None None added removed prev next
+
+let private link (previous: DomNode option) (next: DomNode option) =
+    match previous with Some n -> n.nextSibling <- next | None -> ()
+    match next with Some n -> n.previousSibling <- previous | None -> ()
 
 let setCharacterData (node: DomNode) (text: string) =
     match node.kind with
     | TextNode previous ->
         node.kind <- TextNode text
         markDirty node
+        valueChanged node None
         if node.hooks.record.IsSome then
             notify node "characterData" None (Some previous) [] [] None None
     | CommentNode previous ->
         node.kind <- CommentNode text
         markDirty node
+        valueChanged node None
         if node.hooks.record.IsSome then
             notify node "characterData" None (Some previous) [] [] None None
     | _ -> ()
@@ -308,6 +376,7 @@ let setAttribute (node: DomNode) (key: string) (value: string) =
             else styles
         node.kind <- ElementNode (tag, Map.add key value attrs, nextStyles, listeners)
         markDirty node
+        valueChanged node (Some key)
         if node.hooks.record.IsSome then
             notify node "attributes" (Some key) (Map.tryFind key attrs) [] [] None None
         match node.hooks.attributeChanged with
@@ -325,6 +394,7 @@ let removeAttribute (node: DomNode) (key: string) =
                 if key.Equals("style", System.StringComparison.OrdinalIgnoreCase) then Map.empty else styles
             node.kind <- ElementNode (tag, Map.remove key attrs, nextStyles, listeners)
             markDirty node
+            valueChanged node (Some key)
             if node.hooks.record.IsSome then
                 notify node "attributes" (Some key) (Some previous) [] [] None None
             match node.hooks.attributeChanged with
@@ -344,6 +414,7 @@ let setStyle (node: DomNode) (prop: string) (value: string) =
         let attrsWithStyle = Map.add "style" styleText attrs
         node.kind <- ElementNode (tag, attrsWithStyle, mergedStyles, listeners)
         markDirty node
+        valueChanged node (Some "style")
         if node.hooks.record.IsSome then
             notify node "attributes" (Some "style") (Map.tryFind "style" attrs) [] [] None None
         match node.hooks.attributeChanged with
@@ -368,6 +439,27 @@ let removeEventListener (node: DomNode) (eventType: string) (callbackId: int) =
 
 let private same (a: DomNode) (b: DomNode) = obj.ReferenceEquals(a, b)
 
+/// A shadow root points to its host internally, but isn't in the host's child list.
+let private linkedChild (parent: DomNode) (child: DomNode) =
+    child.previousSibling.IsSome ||
+    (match parent.firstChild with Some first -> same first child | None -> false)
+
+let isChildOf (parent: DomNode) (child: DomNode) =
+    match child.parent with
+    | Some actual -> same actual parent && linkedChild parent child
+    | None -> false
+
+let tryChildAt (parent: DomNode) index =
+    if index < 0 || index >= parent.childCount then None
+    elif index <= (parent.childCount - 1) / 2 then
+        let mutable child = parent.firstChild
+        for _ in 1 .. index do child <- child.Value.nextSibling
+        child
+    else
+        let mutable child = parent.lastChild
+        for _ in index + 1 .. parent.childCount - 1 do child <- child.Value.previousSibling
+        child
+
 let private isAncestor (ancestor: DomNode) (node: DomNode) =
     let mutable current = Some node
     let mutable found = false
@@ -378,51 +470,58 @@ let private isAncestor (ancestor: DomNode) (node: DomNode) =
     found
 
 let removeChild (parent: DomNode) (child: DomNode) =
-    if not (child.parent |> Option.exists (same parent)) then
+    if not (isChildOf parent child) then
         invalidArg "child" "Node is not a child of this parent"
-    let prev, next =
-        if parent.hooks.record.IsSome then siblingsAround parent child
-        else None, None
-    parent.children <- parent.children |> List.filter (fun n -> not (same n child))
+    let prev, next = child.previousSibling, child.nextSibling
+    markSplice parent
+    link prev next
+    child.previousSibling <- None
+    child.nextSibling <- None
+    if prev.IsNone then parent.firstChild <- next
+    if next.IsNone then parent.lastChild <- prev
+    parent.childCount <- parent.childCount - 1
+    if nodeKind child = 1 then parent.elementChildCount <- parent.elementChildCount - 1
+    parent.childSnapshot <- []
     parent.shadowStyles <- None
     child.parent <- None
-    markDirty parent
-    notify parent "childList" None None [] [child] prev next
+    notifyChildren parent [] [child] prev next
 
 let insertBeforeOption (parent: DomNode) (child: DomNode) (reference: DomNode option) =
     match reference with
-    | Some next when not (next.parent |> Option.exists (same parent)) ->
+    | Some next when not (isChildOf parent next) ->
         invalidArg "reference" "Reference node is not a child of this parent"
     | _ -> ()
     if reference |> Option.exists (same child) then ()
     else
+        if isAncestor child parent then invalidArg "child" "Cannot insert an ancestor into its descendant"
         let toInsert =
             match child.kind with
             | ElementNode ("#fragment", _, _, _) -> child.children
             | _ -> [child]
         for node in toInsert do
-            if isAncestor node parent then invalidArg "child" "Cannot insert an ancestor into its descendant"
-        for node in toInsert do
             match node.parent with
             | Some oldParent -> removeChild oldParent node
             | None -> ()
         if not toInsert.IsEmpty then
-            let rec place previous remaining =
-                match remaining with
-                | [] -> List.rev previous, []
-                | n :: rest when reference |> Option.exists (same n) -> List.rev previous, n :: rest
-                | n :: rest -> place (n :: previous) rest
-            let before, after = place [] parent.children
-            let previousSibling, nextSibling =
-                if parent.hooks.record.IsSome then List.tryLast before, List.tryHead after
-                else None, None
-            parent.children <- before @ toInsert @ after
+            let previousSibling =
+                match reference with Some next -> next.previousSibling | None -> parent.lastChild
+            let nextSibling = reference
+            markSplice parent
+            parent.childSnapshot <- []
             parent.shadowStyles <- None
+            let mutable previous = previousSibling
             for node in toInsert do
+                let current = Some node
+                parent.childCount <- parent.childCount + 1
+                if nodeKind node = 1 then parent.elementChildCount <- parent.elementChildCount + 1
+                link previous current
+                if previous.IsNone then parent.firstChild <- current
+                previous <- current
                 node.parent <- Some parent
                 markDirty node
-            markDirty parent
-            notify parent "childList" None None toInsert [] previousSibling nextSibling
+            link previous nextSibling
+            if nextSibling.IsNone then parent.lastChild <- previous
+            notifyChildren parent toInsert [] previousSibling nextSibling
 
 let appendChild (parent: DomNode) (child: DomNode) =
     insertBeforeOption parent child None
@@ -438,11 +537,18 @@ let replaceChild (parent: DomNode) (newChild: DomNode) (oldChild: DomNode) =
 let clearChildren (node: DomNode) =
     let removed = node.children
     if not removed.IsEmpty then
-        for child in removed do child.parent <- None
-        node.children <- []
+        markSplice node
+        for child in removed do
+            child.parent <- None
+            child.previousSibling <- None
+            child.nextSibling <- None
+        node.firstChild <- None
+        node.lastChild <- None
+        node.childCount <- 0
+        node.elementChildCount <- 0
+        node.childSnapshot <- []
         node.shadowStyles <- None
-        markDirty node
-        notify node "childList" None None [] removed None None
+        notifyChildren node [] removed None None
 
 // --- Query and Event Integration (forward declarations for use from other modules) ---
 
@@ -547,31 +653,21 @@ let rec getTextContent (node: DomNode) : string =
 
 /// Get next sibling of a node
 let getNextSibling (node: DomNode) : DomNode option =
-    match node.parent with
-    | None -> None
-    | Some parent ->
-        let rec findNext = function
-            | [] -> None
-            | [_] -> None
-            | a :: b :: _ when a.id = node.id -> Some b
-            | _ :: rest -> findNext rest
-        findNext parent.children
+    node.nextSibling
 
 /// Get previous sibling of a node
 let getPreviousSibling (node: DomNode) : DomNode option =
-    match node.parent with
-    | None -> None
-    | Some parent ->
-        let rec findPrev prev = function
-            | [] -> None
-            | c :: _ when c.id = node.id -> prev
-            | c :: rest -> findPrev (Some c) rest
-        findPrev None parent.children
+    node.previousSibling
 
-/// Check if ancestor contains descendant
-let rec contains (ancestor: DomNode) (descendant: DomNode) : bool =
-    ancestor.children |> List.exists (fun child ->
-        obj.ReferenceEquals(child, descendant) || contains child descendant)
+/// DOM contains is inclusive and stops at the root of the light or shadow tree.
+let contains (ancestor: DomNode) (descendant: DomNode) : bool =
+    let mutable current = descendant
+    let mutable atRoot = false
+    while not atRoot && not (same current ancestor) do
+        match current.parent with
+        | Some parent when linkedChild parent current -> current <- parent
+        | _ -> atRoot <- true
+    not atRoot
 
 // --- cloneNode ---
 

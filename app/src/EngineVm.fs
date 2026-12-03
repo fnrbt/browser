@@ -109,6 +109,7 @@ type Frame =
       ContentHeight: float
       Title: string
       Background: Browser.DrawOp.Color
+      ScrollbarColor: (Browser.DrawOp.Color * Browser.DrawOp.Color) option
       Ready: bool }
 
 let private readEnvelope (bytes: byte[]) (readSuccess: Browser.VmWire.Reader -> 'T) : Result<'T, bool * string> =
@@ -136,10 +137,16 @@ let decodeFrame (bytes: byte[]) (resolveImage: int -> obj) : Frame =
         let title = Browser.VmWire.readString r
         let color: Browser.DrawOp.Color =
             { R = byte (r.Byte()); G = byte (r.Byte()); B = byte (r.Byte()); A = byte (r.Byte()) }
+        let scrollbarColor =
+            if Browser.VmWire.readBool r then
+                let readColor () : Browser.DrawOp.Color =
+                    { R = byte (r.Byte()); G = byte (r.Byte()); B = byte (r.Byte()); A = byte (r.Byte()) }
+                Some (readColor (), readColor ())
+            else None
         let ready = Browser.VmWire.readBool r
         let ops = Browser.VmWire.readDrawOps r resolveImage
         { Ops = ops; ContentWidth = w; ContentHeight = h
-          Title = title; Background = color; Ready = ready }) with
+          Title = title; Background = color; ScrollbarColor = scrollbarColor; Ready = ready }) with
     | Ok frame -> frame
     | Error (_, why) -> failwithf "VM document tick failed: %s" why
 
@@ -231,6 +238,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         new App.EngineVmHost.Session(state.MediaSession, ?inputs = inputs, ?query = query)
     let mutable session = makeSession bridge
     let mutable refresh: (float * string) option = None
+    let mutable scriptContinuation = false
     let carriedCommands = System.Collections.Generic.Queue<App.BrowserDomBridge.VmWindowCommand>()
     let carriedConsole = System.Collections.Generic.Queue<string>()
     let carriedNetwork = System.Collections.Generic.Queue<App.BrowserDomBridge.NetworkRecord>()
@@ -314,6 +322,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
 
     member private _.Disposed = disposed
     member _.Refresh = refresh
+    member internal _.HasScriptContinuation = scriptContinuation
 
     /// Leave any current VM world and restore the managed script world before
     /// invoking a browser JS callback. Never called inside a native query.
@@ -388,7 +397,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             try
                 App.EngineVmHost.withSession session (fun () ->
                     App.BrowserDomBridge.installVmBrowserRuntime region)
-                this.RequestUnit 5
+                scriptContinuation <- this.Request(5, Browser.VmWire.readBool)
             with _ ->
                 this.Dispose()
                 reraise()
@@ -413,15 +422,15 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             | Ok () -> Ok owner
             | Error why -> Error why
 
-    member private _.RequestUnit(tag: int) =
+    member private _.Request<'T>(tag: int, decode: Browser.VmWire.Reader -> 'T) : 'T =
         let response = Document.Call(this, fun w -> w.Byte tag)
-        match Document.ReadEnvelope(this, response, fun _ -> ()) with
-        | Ok () -> ()
+        match Document.ReadEnvelope(this, response, decode) with
+        | Ok result -> result
         | Error (_, why) -> failwithf "VM document request %d failed: %s" tag why
 
 
     member _.Pump() =
-        this.RequestUnit 6
+        scriptContinuation <- this.Request(6, Browser.VmWire.readBool)
 
     member _.TakeWindowCommands() =
         let current =
@@ -491,7 +500,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             match this.Initialize html with
             | Ok () -> ()
             | Error why -> failwithf "VM javascript URL replacement failed: %s" why
-        | None -> this.RequestUnit 7
+        | None -> this.Request(7, ignore)
 
     member _.Input(input: Browser.VmWire.InputEvent) : Browser.VmWire.InputResult =
         let response =

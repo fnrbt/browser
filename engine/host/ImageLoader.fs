@@ -69,24 +69,13 @@ let private guessExtension (url: string) (contentType: string option) : string =
         elif path.EndsWith(".bmp", System.StringComparison.OrdinalIgnoreCase) then ".bmp"
         else ".png"  // Default to .png so decoder tries to auto-detect
 
-/// Download a URL to a local file via the HTTP cache, returning the file path
-let private downloadToLocal (url: string) : string =
-    HttpFetch.fetchToFile url
-
-let private requestDecodeWhenSlotAvailable (url: string) (filePath: string) =
-    let mutable submitted = false
-    let deadline = DateTime.UtcNow.AddSeconds(30.0)
-    while not submitted && DateTime.UtcNow < deadline do
-        submitted <- Platform.ImageDecode.requestDecode url filePath maxDecodeDim maxDecodeDim 4uy 50uy 50uy
-        if not submitted then
-            System.Threading.Thread.Sleep(20)
-    submitted
-
 let private startHttpLoad (url: string) =
     if httpLoadsInFlight.TryAdd(url, 0uy) then
         cache.[url] <- Error "loading"
         let _ =
-            System.Threading.Tasks.Task.Run(fun () ->
+            backgroundTask {
+                // Cache metadata and data-file lookups must not hold up a readiness query.
+                do! System.Threading.Tasks.Task.Yield()
                 let traceTiming = traceTimingEnabled()
                 let sw = if traceTiming then Some (Diagnostics.Stopwatch.StartNew()) else None
                 let logStage stage =
@@ -95,18 +84,16 @@ let private startHttpLoad (url: string) =
                     | None -> ()
                 try
                     try
-                        let filePath = downloadToLocal url
+                        let! filePath = HttpFetch.fetchToFileAsync url
                         logStage "fetch"
                         if String.IsNullOrEmpty(filePath) then
                             cache.[url] <- Error "download failed"
                             onLoadSettled url
                         else
-                            if requestDecodeWhenSlotAvailable url filePath then
+                            if Platform.ImageDecode.requestDecode url filePath maxDecodeDim maxDecodeDim 4uy 50uy 50uy then
                                 logStage "decodeQueued"
                             else
-                                let mutable removed = Unchecked.defaultof<Result<Framebuffer, string>>
-                                cache.TryRemove(url, &removed) |> ignore
-                                eprintfn "[image-decode] no slot available for %s" (trimUrlForLog url)
+                                // The decoder already cached its initialization error.
                                 onLoadSettled url
                     with ex ->
                         cache.[url] <- Error (sprintf "download failed: %s" ex.Message)
@@ -114,7 +101,8 @@ let private startHttpLoad (url: string) =
                         onLoadSettled url
                 finally
                     let mutable ignored = 0uy
-                    httpLoadsInFlight.TryRemove(url, &ignored) |> ignore)
+                    httpLoadsInFlight.TryRemove(url, &ignored) |> ignore
+            }
         ()
 
 /// Check if a URL points to an SVG file
@@ -190,43 +178,28 @@ let private loadImageLive (url: string) : Result<Framebuffer, string> =
             // First request — start async decode
             printfn "Loading image: %s" url
             let isHttp = url.StartsWith("http://") || url.StartsWith("https://")
-            match HttpFetch.tryGetCachedFile url with
-            | Some filePath when filePath <> "" ->
-                if syncMode then
-                    // Synchronous headless mode may wait for decode, but never for HTTP fetch.
-                    let result = Platform.ImageDecode.decodeToFramebuffer filePath
+            if isHttp && not syncMode then
+                startHttpLoad url
+                Error "loading"
+            elif syncMode then
+                try
+                    let path = HttpFetch.fetchToFile url
+                    let result =
+                        if String.IsNullOrEmpty(path) then Error "download failed"
+                        else Platform.ImageDecode.decodeToFramebuffer path
                     cache.[url] <- result
                     result
-                else
-                    // Async: start decode, return placeholder. Use scale_down so large images fit a slot.
-                    let submitted = Platform.ImageDecode.requestDecode url filePath maxDecodeDim maxDecodeDim 4uy 50uy 50uy
-                    if submitted then
+                with ex ->
+                    let result = Error (sprintf "download failed: %s" ex.Message)
+                    cache.[url] <- result
+                    result
+            else
+                match HttpFetch.tryGetCachedFile url with
+                | Some path when path <> "" ->
+                    if Platform.ImageDecode.requestDecode url path maxDecodeDim maxDecodeDim 4uy 50uy 50uy then
                         cache.[url] <- Error "loading"
                     Error "loading"
-            | _ when isHttp ->
-                if syncMode then
-                    // Headless render: download synchronously so the first
-                    // paint sees the image instead of a placeholder. Without
-                    // this, sites whose images take longer than the --wait
-                    // budget render blank/black where the image should be.
-                    try
-                        let filePath = downloadToLocal url
-                        if System.String.IsNullOrEmpty(filePath) then
-                            cache.[url] <- Error "download failed"
-                            Error "download failed"
-                        else
-                            let result = Platform.ImageDecode.decodeToFramebuffer filePath
-                            cache.[url] <- result
-                            result
-                    with ex ->
-                        let err = Error (sprintf "download failed: %s" ex.Message)
-                        cache.[url] <- err
-                        err
-                else
-                    startHttpLoad url
-                    Error "loading"
-            | _ ->
-                Error "download failed"
+                | _ -> Error "download failed"
 let loadSvgContent url =
     match replayBytes with
     | Some read -> Ok (System.Text.Encoding.UTF8.GetString(read url))
@@ -331,11 +304,19 @@ let private undecodedResource (url: string) : ImageResource option =
         Some (outcome result)
     | _ ->
         if undecodedInFlight.TryAdd(url, 0uy) then
-            System.Threading.Tasks.Task.Run(fun () ->
-                undecoded.[url] <- fetchUndecoded url
+            backgroundTask {
+                do! System.Threading.Tasks.Task.Yield()
+                let! result = task {
+                    try
+                        let! bytes, contentType = HttpFetch.fetchBytesWithContentTypeAsync url
+                        return Ok (defaultArg contentType "", bytes)
+                    with ex -> return Error (sprintf "download failed: %s" ex.Message)
+                }
+                undecoded.[url] <- result
                 let mutable ignored = 0uy
                 undecodedInFlight.TryRemove(url, &ignored) |> ignore
-                onResourceReady ()) |> ignore
+                onResourceReady ()
+            } |> ignore
         None
 
 /// The engine's request for an image resource, without blocking (except in synchronous mode and

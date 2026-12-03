@@ -34,6 +34,7 @@
     <Compile Include="MathLayout.fs" />
     <Compile Include="TextLayout.fs" />
     <Compile Include="IncrementalLayout.fs" />
+    <Compile Include="SvgLayout.fs" />
     <Compile Include="Interactive.fs" />
     <Compile Include="Selection.fs" />
     <Compile Include="DamageTracker.fs" />

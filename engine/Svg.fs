@@ -126,7 +126,7 @@ module Transform =
         | Matrix (a, b, c, d, e, f) -> (a, b, c, d, e, f)
 
     /// Multiply two affine matrices
-    let private mulMatrix (a1, b1, c1, d1, e1, f1) (a2, b2, c2, d2, e2, f2) =
+    let mulMatrix (a1, b1, c1, d1, e1, f1) (a2, b2, c2, d2, e2, f2) =
         (a1*a2 + c1*b2, b1*a2 + d1*b2,
          a1*c2 + c1*d2, b1*c2 + d1*d2,
          a1*e2 + c1*f2 + e1, b1*e2 + d1*f2 + f1)
@@ -431,7 +431,7 @@ type ViewBox = { MinX: float; MinY: float; Width: float; Height: float }
 
 let parseViewBox (s: string) : ViewBox option =
     let parts =
-        s.Split([|' '; ','|], System.StringSplitOptions.RemoveEmptyEntries)
+        s.Split([|' '; ','; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
         |> Array.choose (fun n -> try Some (float n) with _ -> None)
     if parts.Length = 4 then
         Some { MinX = parts.[0]; MinY = parts.[1]; Width = parts.[2]; Height = parts.[3] }
@@ -440,7 +440,7 @@ let parseViewBox (s: string) : ViewBox option =
 /// Calculate transform to map viewBox to viewport
 let viewBoxTransform (viewBox: ViewBox) (width: float) (height: float) (preserveAspectRatio: string option) : Transform list =
     let par = preserveAspectRatio |> Option.defaultValue "xMidYMid meet"
-    let parts = par.Split(' ')
+    let parts = par.Split([|' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
     let align = if parts.Length > 0 then parts.[0] else "xMidYMid"
     let meetOrSlice = if parts.Length > 1 then parts.[1] else "meet"
 
@@ -448,7 +448,7 @@ let viewBoxTransform (viewBox: ViewBox) (width: float) (height: float) (preserve
         // Stretch to fit
         let sx = width / viewBox.Width
         let sy = height / viewBox.Height
-        [Translate (-viewBox.MinX, -viewBox.MinY); Scale (sx, sy)]
+        [Scale (sx, sy); Translate (-viewBox.MinX, -viewBox.MinY)]
     else
         // Uniform scaling
         let sx = width / viewBox.Width
@@ -473,6 +473,335 @@ let viewBoxTransform (viewBox: ViewBox) (width: float) (height: float) (preserve
         // Desired point transform: T(-minX,-minY) → S(scale) → T(tx,ty)
         // So emit in reverse: T(tx,ty) first, S(scale) second, T(-minX,-minY) last.
         [Translate (tx, ty); Scale (scale, scale); Translate (-viewBox.MinX, -viewBox.MinY)]
+
+/// Geometry in SVG user units. The layout boxes of descendants do not establish
+/// coordinate systems; only a viewport or a graphics element's transform does.
+module Geometry =
+    type Affine = float * float * float * float * float * float
+    let translation (x: float) (y: float) : Affine = 1., 0., 0., 1., x, y
+    let identity = translation 0. 0.
+    let invertPoint (a,b,c,d,e,f) (x,y) =
+        let det = a*d - b*c
+        if det = 0. then None else Some ((d*(x-e) - c*(y-f))/det, (a*(y-f) - b*(x-e))/det)
+
+    let scalar (s: string) (basis: float) (fontSize: float) fallback =
+        let text = s.Trim()
+        let number, factor =
+            if text.EndsWith("%") then text.Substring(0,text.Length-1), basis / 100.
+            elif text.EndsWith("px") then text.Substring(0,text.Length-2), 1.
+            elif text.EndsWith("em") then text.Substring(0,text.Length-2), fontSize
+            else text, 1.
+        match System.Double.TryParse number with
+        | true, n when n >= -System.Double.MaxValue && n <= System.Double.MaxValue -> n * factor
+        | _ -> fallback
+
+    let length (attrs: Map<string,string>) name basis fontSize fallback =
+        match attrs.TryFind name with Some s -> scalar s basis fontSize fallback | None -> fallback
+
+    let viewport (attrs: Map<string,string>) width height =
+        match attrs.TryFind "viewBox" |> Option.bind parseViewBox with
+        | Some vb when vb.Width > 0. && vb.Height > 0. ->
+            let ts = viewBoxTransform vb width height (attrs.TryFind "preserveAspectRatio")
+            ts, vb.Width, vb.Height
+        | Some vb when vb.Width = 0. || vb.Height = 0. -> [Scale (0.,0.)], 0., 0.
+        | _ -> [], width, height
+
+    let points (s: string) =
+        let nums = s.Split([|' '; ','; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
+        let mutable i = 0
+        let mutable result = []
+        while i + 1 < nums.Length do
+            match System.Double.TryParse nums.[i], System.Double.TryParse nums.[i+1] with
+            | (true,x),(true,y) -> result <- (x,y) :: result; i <- i + 2
+            | _ -> i <- nums.Length
+        List.rev result
+
+    type Contour = { Points: (float * float) array; Closed: bool }
+    type Shape =
+        | Rectangle of x: float * y: float * width: float * height: float * rx: float * ry: float
+        | Oval of cx: float * cy: float * rx: float * ry: float
+        | Path of Contour list * (float * float * float * float)
+
+    let bounds = function
+        | Rectangle (x,y,w,h,_,_) -> x,y,w,h
+        | Oval (cx,cy,rx,ry) -> cx-rx,cy-ry,2.*rx,2.*ry
+        | Path (_,bbox) -> bbox
+
+    // Subdivide curves to a fraction of a viewport pixel for winding and
+    // stroke tests. Compute the object box at derivative roots, not from the
+    // tessellation (a curve extrema need not be a polygon vertex).
+    let private pathShape tolerance commands =
+        let mutable left, top = infinity, infinity
+        let mutable right, bottom = -infinity, -infinity
+        let extend (x,y) =
+            left <- min left x; right <- max right x
+            top <- min top y; bottom <- max bottom y
+        let mutable contours = []
+        let mutable x, y = 0., 0.
+        for sub in SvgPath.toRenderCommands commands do
+            let pts = ResizeArray<float * float>()
+            let add (px,py) = pts.Add((px,py)); extend (px,py)
+            let curve maxSecondDerivative sample =
+                // Linear interpolation error <= max |f''| / (8*n*n).
+                let count = int (max 1. (min 4096. (ceil (sqrt (maxSecondDerivative / (8. * tolerance))))))
+                for i in 1 .. count do add (sample (float i / float count))
+            let root sample t = if t > 0. && t < 1. then extend (sample t)
+            let extrema sample a b c =
+                if a = 0. then
+                    if b <> 0. then root sample (-c / b)
+                else
+                    let disc = b*b - 4.*a*c
+                    if disc >= 0. then
+                        root sample ((-b + sqrt disc)/(2.*a))
+                        root sample ((-b - sqrt disc)/(2.*a))
+            for cmd,args in sub.Commands do
+                if pts.Count = 0 && cmd <> "M" then add (x,y)
+                match cmd,args with
+                | "M",[px;py] -> pts.Add((px,py)); x <- px; y <- py
+                | "L",[px;py] -> add (px,py); x <- px; y <- py
+                | "Q",[cx;cy;px;py] ->
+                    let ax,ay = x-2.*cx+px, y-2.*cy+py
+                    let bx,by = 2.*(cx-x), 2.*(cy-y)
+                    let sample t = (ax*t+bx)*t+x, (ay*t+by)*t+y
+                    extrema sample 0. (2.*ax) bx; extrema sample 0. (2.*ay) by
+                    curve (2.*(abs ax + abs ay)) sample
+                    x <- px; y <- py
+                | "C",[x1;y1;x2;y2;px;py] ->
+                    let ax,ay = px-x+3.*(x1-x2), py-y+3.*(y1-y2)
+                    let bx,by = 3.*(x-2.*x1+x2), 3.*(y-2.*y1+y2)
+                    let cx,cy = 3.*(x1-x), 3.*(y1-y)
+                    let sample t = ((ax*t+bx)*t+cx)*t+x, ((ay*t+by)*t+cy)*t+y
+                    extrema sample (3.*ax) (2.*bx) cx; extrema sample (3.*ay) (2.*by) cy
+                    curve (max (abs (6.*ax+2.*bx) + abs (6.*ay+2.*by)) (2.*(abs bx + abs by))) sample
+                    x <- px; y <- py
+                | "A",[radiusX;radiusY;degrees;large;sweep;px;py] ->
+                    // SVG endpoint-to-center conversion, including radius correction.
+                    let mutable rx, ry = abs radiusX, abs radiusY
+                    if rx = 0. || ry = 0. then add (px,py)
+                    elif px <> x || py <> y then
+                        let rad = degrees * System.Math.PI / 180.
+                        let c,s = cos rad, sin rad
+                        let dx,dy = (x-px)/2., (y-py)/2.
+                        let u,v = c*dx+s*dy, -s*dx+c*dy
+                        let adjust = max 1. (sqrt ((u/rx)*(u/rx)+(v/ry)*(v/ry)))
+                        rx <- rx*adjust; ry <- ry*adjust
+                        let u1,v1 = u/rx,v/ry
+                        let n = u1*u1+v1*v1
+                        let k = (if large = sweep then -1. else 1.) * sqrt (max 0. ((1.-n)/n))
+                        let cu,cv = k*v1, -k*u1
+                        let cx,cy = c*rx*cu - s*ry*cv + (x+px)/2., s*rx*cu + c*ry*cv + (y+py)/2.
+                        let a = atan2 (v1-cv) (u1-cu)
+                        let tau = 2.*System.Math.PI
+                        let mutable delta = atan2 (-v1-cv) (-u1-cu) - a
+                        if sweep <> 0. && delta < 0. then delta <- delta+tau
+                        if sweep = 0. && delta > 0. then delta <- delta-tau
+                        let point t = cx+c*rx*cos t-s*ry*sin t, cy+s*rx*cos t+c*ry*sin t
+                        let extreme angle =
+                            let dist = if delta > 0. then angle-a else a-angle
+                            let dist = (dist % tau + tau) % tau
+                            if dist < abs delta then extend (point angle)
+                        let ex,ey = atan2 (-s*ry) (c*rx), atan2 (c*ry) (s*rx)
+                        extreme ex; extreme (ex+System.Math.PI); extreme ey; extreme (ey+System.Math.PI)
+                        curve (delta*delta*max rx ry) (fun t -> if t = 1. then px,py else point (a+t*delta))
+                    x <- px; y <- py
+                | "Z",_ when pts.Count > 0 -> let sx,sy = pts.[0] in x <- sx; y <- sy
+                | _ -> ()
+            if pts.Count > 1 then
+                extend pts.[0]
+                contours <- { Points = pts.ToArray(); Closed = sub.Closed } :: contours
+        if contours.IsEmpty then None else Some (Path (contours,(left,top,right-left,bottom-top)))
+
+    let shape tag (attrs: Map<string,string>) width height fontSize tolerance =
+        let x name = length attrs name width fontSize 0.
+        let y name = length attrs name height fontSize 0.
+        let oval rx ry = if rx > 0. && ry > 0. then Some (Oval (x "cx",y "cy",rx,ry)) else None
+        let polygon closed (pts: (float * float) list) =
+            match pts with
+            | [] -> None
+            | first :: tail ->
+                let mutable l,t = first
+                let mutable r,b = first
+                for px,py in tail do
+                    l <- min l px; r <- max r px; t <- min t py; b <- max b py
+                Some (Path ([{Points = Array.ofList pts; Closed = closed}], (l,t,r-l,b-t)))
+        match tag with
+        | "circle" -> let r = length attrs "r" (sqrt ((width*width+height*height)/2.)) fontSize 0. in oval r r
+        | "ellipse" -> oval (length attrs "rx" width fontSize (y "ry")) (length attrs "ry" height fontSize (x "rx"))
+        | "rect" ->
+            let w,h = x "width",y "height"
+            if w <= 0. || h <= 0. then None else
+            let rx = max 0. (min (0.5*w) (length attrs "rx" width fontSize (y "ry")))
+            let ry = max 0. (min (0.5*h) (length attrs "ry" height fontSize (x "rx")))
+            Some (Rectangle (x "x",y "y",w,h,rx,ry))
+        | "line" -> polygon false [(x "x1", y "y1");(x "x2", y "y2")]
+        | "polygon" | "polyline" -> attrs.TryFind "points" |> Option.bind (points >> polygon (tag = "polygon"))
+        | "path" -> attrs.TryFind "d" |> Option.bind (fun d -> pathShape tolerance (SvgPath.parse d))
+        | _ -> None
+
+    type Dashes = { Lengths: float array; Period: float; Offset: float }
+
+    let dashPattern (text: string) basis fontSize offset =
+        if text = "none" then None else
+        let parts = text.Split([|' '; ','; '\t'; '\r'; '\n'|], System.StringSplitOptions.RemoveEmptyEntries)
+        let nums = parts |> Array.map (fun s -> scalar s basis fontSize -1.)
+        let period = Array.sum nums
+        if period <= 0. || Array.exists (fun n -> n < 0.) nums then None else
+        if nums.Length % 2 = 0 then Some { Lengths = nums; Period = period; Offset = offset }
+        else Some { Lengths = Array.append nums nums; Period = period*2.; Offset = offset }
+
+    let private dashAt pattern at =
+        let mutable phase = (at + pattern.Offset) % pattern.Period
+        if phase < 0. then phase <- phase + pattern.Period
+        let mutable i = 0
+        while i+1 < pattern.Lengths.Length && phase >= pattern.Lengths.[i] do
+            phase <- phase - pattern.Lengths.[i]
+            i <- i + 1
+        i % 2 = 0, phase, pattern.Lengths.[i]-phase
+
+    /// Only dashed primitives need a centerline in path order. Ordinary
+    /// circles, ellipses and rectangles keep their analytic hit tests.
+    let strokeOutline tolerance shape =
+        match shape with
+        | Path _ -> shape
+        | _ ->
+            let pts = ResizeArray<float * float>()
+            let quadrant cx cy rx ry quarter =
+                let n = int (max 1. (min 1024. (ceil (sqrt (max rx ry / (8.*tolerance)) * System.Math.PI/2.))))
+                for i in 0 .. n do
+                    let a = (quarter + float i/float n) * System.Math.PI/2.
+                    pts.Add((cx + rx*cos a,cy + ry*sin a))
+            match shape with
+            | Oval (cx,cy,rx,ry) ->
+                for q in 0 .. 3 do quadrant cx cy rx ry (float q)
+            | Rectangle (x,y,w,h,rx,ry) when rx > 0. && ry > 0. ->
+                pts.Add((x+rx,y))
+                quadrant (x+w-rx) (y+ry) rx ry -1.
+                quadrant (x+w-rx) (y+h-ry) rx ry 0.
+                quadrant (x+rx) (y+h-ry) rx ry 1.
+                quadrant (x+rx) (y+ry) rx ry 2.
+            | Rectangle (x,y,w,h,_,_) ->
+                pts.Add((x,y)); pts.Add((x+w,y)); pts.Add((x+w,y+h)); pts.Add((x,y+h))
+            | _ -> ()
+            Path ([{Points = pts.ToArray(); Closed = true}],bounds shape)
+
+    // Distance to the nearest point on the ellipse (reflect into the first
+    // quadrant). Bisect the Lagrange multiplier; the minor-axis singularity
+    // for a point on the major axis has a separate closed form.
+    let private ellipseDistance x y rx ry =
+        let a,b,u,v = if rx >= ry then rx,ry,abs x,abs y else ry,rx,abs y,abs x
+        if a = b then abs (sqrt (u*u+v*v) - a)
+        elif v = 0. then
+            let q = a*u / (a*a-b*b)
+            if q >= 1. then abs (a-u)
+            else let dx = a*q-u in sqrt (dx*dx+b*b*(1.-q*q))
+        else
+            let mutable lo = -b*b
+            let mutable hi = a*u+b*v
+            for _ in 1 .. 48 do
+                let mid = (lo+hi)/2.
+                let nx,ny = a*u/(mid+a*a), b*v/(mid+b*b)
+                if nx*nx+ny*ny > 1. then lo <- mid else hi <- mid
+            let dx,dy = a*a*u/(hi+a*a)-u, b*b*v/(hi+b*b)-v
+            sqrt (dx*dx+dy*dy)
+
+    let contains shape fill strokeWidth evenOdd cap join miterLimit dashes x y =
+        let r = strokeWidth / 2.
+        match shape with
+        | Oval (cx,cy,rx,ry) ->
+            let dx,dy = abs (x-cx),abs (y-cy)
+            dx <= rx+r && dy <= ry+r &&
+                ((fill && (dx/rx)*(dx/rx)+(dy/ry)*(dy/ry) <= 1.) ||
+                 (r > 0. && ellipseDistance dx dy rx ry <= r))
+        | Rectangle (left,top,w,h,rx,ry) ->
+            let dx = abs (x-left-w/2.) - w/2.
+            let dy = abs (y-top-h/2.) - h/2.
+            if dx > r || dy > r then false
+            elif rx > 0. && ry > 0. && dx > -rx && dy > -ry then
+                let ax,ay = dx+rx,dy+ry
+                (fill && (ax/rx)*(ax/rx)+(ay/ry)*(ay/ry) <= 1.) ||
+                    (r > 0. && ellipseDistance ax ay rx ry <= r)
+            elif dx > 0. && dy > 0. then
+                if join = "round" then dx*dx+dy*dy <= r*r
+                elif join = "bevel" || miterLimit < sqrt 2. then dx+dy <= r
+                else true
+            else (fill && dx <= 0. && dy <= 0.) || (r > 0. && max dx dy >= -r)
+        | Path (contours,(l,t,w,h)) ->
+            let expansion = if r > 0. then r * max 2. miterLimit else 0.
+            if x < l-expansion || y < t-expansion || x > l+w+expansion || y > t+h+expansion then false else
+            let mutable winding = 0
+            let mutable hit = false
+            let triangle ax ay bx by cx cy =
+                let a = (bx-ax)*(y-ay)-(by-ay)*(x-ax)
+                let b = (cx-bx)*(y-by)-(cy-by)*(x-bx)
+                let c = (ax-cx)*(y-cy)-(ay-cy)*(x-cx)
+                (a >= 0. && b >= 0. && c >= 0.) || (a <= 0. && b <= 0. && c <= 0.)
+            for contour in contours do
+                let pts = contour.Points
+                let n = pts.Length
+                let mutable distance = 0.
+                for i in 0 .. n-1 do
+                    let j = (i+1) % n
+                    let ax,ay = pts.[i]
+                    let bx,by = pts.[j]
+                    let dx,dy = bx-ax,by-ay
+                    let cross = dx*(y-ay) - dy*(x-ax)
+                    let dot = (x-ax)*dx + (y-ay)*dy
+                    let len2 = dx*dx+dy*dy
+                    if fill && n >= 3 then
+                        if ay <= y && by > y && cross > 0. then winding <- winding+1
+                        elif ay > y && by <= y && cross < 0. then winding <- winding-1
+                        if cross = 0. && len2 > 0. && dot >= 0. && dot <= len2 then hit <- true
+                    if not hit && r > 0. && (j <> 0 || contour.Closed) then
+                        let len = sqrt len2
+                        let capBefore = not contour.Closed && i = 0
+                        let capAfter = not contour.Closed && j = n-1
+                        let before = if capBefore && cap = "square" then -r*len else 0.
+                        let after = if capAfter && cap = "square" then len2+r*len else len2
+                        let mutable painted = true
+                        let mutable joinPainted = true
+                        match dashes with
+                        | Some pattern when len > 0. ->
+                            // Look up the period at the projection, without generating
+                            // potentially millions of dash segments on long paths.
+                            let along = dot/len
+                            let pos = max 0. (min len along)
+                            let on,prev,next = dashAt pattern (distance+pos)
+                            painted <- on
+                            if not on && cap <> "butt" then
+                                let d1 = if pos >= prev then abs (along-pos+prev) else infinity
+                                let d2 = if pos+next <= len then abs (along-pos-next) else infinity
+                                let gap = min d1 d2
+                                let norm = cross/len
+                                if cap = "round" then hit <- gap*gap+norm*norm <= r*r
+                                else hit <- gap <= r && abs norm <= r
+                            if not on && (prev = 0. || next = 0.) then painted <- true
+                            distance <- distance+len
+                            let endOn,inside,_ = dashAt pattern distance
+                            joinPainted <- endOn && inside > 0.
+                        | _ -> ()
+                        if hit then ()
+                        elif painted && len > 0. && dot >= before && dot <= after && abs cross <= r*len then hit <- true
+                        elif painted && cap = "round" && ((capBefore && (x-ax)*(x-ax)+(y-ay)*(y-ay) <= r*r) ||
+                                               (capAfter && (x-bx)*(x-bx)+(y-by)*(y-by) <= r*r)) then hit <- true
+                        elif len = 0. && cap = "square" && capBefore && capAfter then hit <- abs (x-ax) <= r && abs (y-ay) <= r
+                        elif joinPainted && not capAfter && len > 0. then
+                            let cx,cy = pts.[(j+1)%n]
+                            let ex,ey = cx-bx,cy-by
+                            let lenNext = sqrt (ex*ex+ey*ey)
+                            let turn = dx*ey-dy*ex
+                            if turn <> 0. && lenNext > 0. then
+                                let side = if turn > 0. then r else -r
+                                let nx,ny = side*dy/len,-side*dx/len
+                                let mx,my = side*ey/lenNext,-side*ex/lenNext
+                                if join = "round" then hit <- (x-bx)*(x-bx)+(y-by)*(y-by) <= r*r
+                                else
+                                    hit <- triangle bx by (bx+nx) (by+ny) (bx+mx) (by+my)
+                                    if not hit && join = "miter" then
+                                        let k = ((mx-nx)*ey-(my-ny)*ex)/turn
+                                        let ux,uy = nx+k*dx,ny+k*dy
+                                        if ux*ux+uy*uy <= r*r*miterLimit*miterLimit then
+                                            hit <- triangle (bx+nx) (by+ny) (bx+ux) (by+uy) (bx+mx) (by+my)
+            hit || (fill && (if evenOdd then winding % 2 <> 0 else winding <> 0))
 
 // =============================================================================
 // SVG Marker

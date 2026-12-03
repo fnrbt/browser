@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8"><title>SVG use: path paint and click target</title>
+<style>* { margin: 0; padding: 0 } body { background: white } svg { display: block } #event { width: 24px; height: 16px; background: red }</style>
+<svg id="viewport" width="96" height="72">
+  <defs>
+    <path id="triangle" fill="blue" d="M0 0H24L0 24Z"/>
+    <path id="triangle" fill="red" d="M0 0H24V24H0Z"/>
+    <g id="shifted" transform="translate(8 0)"><use href="#triangle"/></g>
+    <symbol id="icon" viewBox="0 0 12 12"><rect x="3" y="3" width="6" height="6" fill="blue"/></symbol>
+    <use id="cycle" href="#back"/><g id="back"><use href="#cycle"/></g>
+  </defs>
+  <use href="#cycle"/>
+  <use id="direct" href="#triangle" x="12" y="12"/>
+  <use href="#shifted" x="40" y="12"/>
+  <use href="#icon" x="12" y="44" width="24" height="24"/>
+</svg>
+<div id="event"></div>
+<script>
+var viewport = document.getElementById('viewport'), direct = document.getElementById('direct');
+var hitInterior = false;
+viewport.addEventListener('click', function (ev) {
+  if (ev.target === direct) hitInterior = true;
+  if (hitInterior && ev.target === viewport) document.getElementById('event').style.backgroundColor = '#00aa44';
+});
+</script>

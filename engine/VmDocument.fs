@@ -4,19 +4,24 @@ module Browser.VmDocument
 open Browser
 open Browser.MutableDom
 open System.Collections.Generic
+/// Text lives in the VM; a network buffer is borrowed from this document's host session.
+type ScriptSource =
+    | ScriptText of string
+    | ScriptBuffer of int
+
 /// Operations on bytes and opaque host resources. None may call back into the VM.
 type Host = {
     Resolve: string -> string -> string
     Fetch: string -> Result<string * string, string>
     /// Start independent stylesheet link requests together; Fetch consumes each result once.
     FetchSheets: string list -> unit
-    FetchScript: string -> Result<(string * string) option, string>
+    FetchScript: string -> Result<(ScriptSource * string) option, string>
     /// A web font's bytes and the host's handle for them (the host keeps them for raster).
     FontFace: string -> (int * byte[]) option
 }
 
 type ScriptStep =
-    | RunScript of isModule: bool * source: string * effectiveUrl: string
+    | RunScript of isModule: bool * source: ScriptSource * effectiveUrl: string
     | WaitingResource
     | ParsingComplete
 
@@ -39,10 +44,41 @@ type LifecycleEvent = {
 }
 
 
+type ClientBox = {
+    Bounds: DamageTracker.Rect
+    RootBounds: DamageTracker.Rect
+    Depth: int
+    Clips: (int * DamageTracker.Rect) list
+}
+
+
+type private ClientFragments = {
+    mutable Bounds: DamageTracker.Rect
+    mutable Fragments: ClientBox list
+}
+
+type private SvgViewport = {
+    Box: IncrementalLayout.MLayoutBox
+    ToClient: Svg.Geometry.Affine
+    Depth: int
+    Clips: (int * DamageTracker.Rect) list
+}
+
+/// All fragments of one final layout in one viewport coordinate system. Inner scroll is
+/// a persistent map: its identity changes on a wheel update, without dirtying layout.
+type ClientBoxIndex = private {
+    ScrollLeft: float
+    ScrollTop: float
+    InnerOffsets: Map<int, float * float>
+    ByNode: Dictionary<int, ClientFragments>
+    PendingSvg: Dictionary<int, SvgViewport list>
+}
 
 type Document = {
     Host: Host
     mutable Url: string
+    /// Native Location components 2..9 for this exact Url. Allocated on first use.
+    mutable LocationParts: string option array option
     Factory: NodeFactory
     DocumentNode: DomNode
     mutable Parser: HtmlParser.MutableParseState option
@@ -62,17 +98,27 @@ type Document = {
     mutable CurrentScript: DomNode option
     mutable ReadyState: string
     mutable Cache: IncrementalLayout.LayoutCache
+    /// Full-width probe preceding the last classic-scrollbar pass, paired with the
+    /// published narrow cache. Never resurrect a probe after external cache eviction.
+    mutable ScrollbarProbe: (IncrementalLayout.LayoutCache * IncrementalLayout.LayoutCache) option
     mutable LayoutPass: int
     mutable LastScale: float
     mutable Layout: IncrementalLayout.MLayoutBox option
+    mutable ClientBoxes: ClientBoxIndex option
+    SvgScenes: Dictionary<int, SvgLayout.Scene>
     /// Actual display:contents callbacks or injected subgrid tracks make selective image
     /// eviction unsafe for this document, including later layouts that hit its cache.
     mutable SelectiveImageUnsafe: bool
     mutable InvalidationVersion: int
+    mutable TraceLayout: (string -> unit) option
+    mutable ProfileSelectors: bool
+    mutable CaptureScrollbar: (IncrementalLayout.MLayoutBox -> IncrementalLayout.MLayoutBox -> Dictionary<int,int> -> unit) option
+    mutable LastLayoutChange: string
     mutable ViewWidth: float
     mutable ViewHeight: float
     mutable ScrollX: float
     mutable ScrollY: float
+    mutable InnerScroll: Map<int, float * float>
     mutable Hovered: DomNode option
     mutable Focused: DomNode option
     mutable Active: DomNode option
@@ -85,6 +131,7 @@ type Document = {
     mutable DownY: float
     mutable Nodes: Map<NodeId, DomNode>
     mutable BaseUrl: string
+    mutable BaseDirty: bool
     mutable ParserFinished: bool
     mutable BlockingScript: ScriptJob option
     mutable RunningScript: ScriptJob option
@@ -93,33 +140,32 @@ type Document = {
     DynamicScripts: ResizeArray<ScriptJob>
     SeenScripts: HashSet<NodeId>
     ScriptStates: Dictionary<NodeId, ScriptCompletion>
-    ScriptSources: Dictionary<string, Result<string * string, string>>
+    ScriptSources: Dictionary<string, Result<ScriptSource * string, string>>
     StyleSources: Dictionary<string, Result<string * string, string>>
     IframeDescendants: Dictionary<string, Map<string, Result<ResourceStore.IframeDocument, string>>>
     /// The keys of the web font faces registered (Cascade.WebFontLoad.Key).
     RegisteredFonts: HashSet<string>
     mutable StyleKeys: (int * string * bool * string option) list
+    mutable FrameSources: string list
     LifecycleEvents: ResizeArray<LifecycleEvent>
     ResourceEvents: ResizeArray<LifecycleEvent>
     mutable ResumeParser: bool
     mutable DomContentLoaded: bool
     mutable PendingImages: DomNode list
+    PendingImageIds: HashSet<NodeId>
     mutable PendingMedia: DomNode list
     mutable ResourcesDirty: bool
     mutable PendingStyles: bool
+    mutable PendingFrames: bool
     mutable CopyBlocked: bool
 }
 
 let private attr name attrs = attrs |> List.tryPick (fun (k, v) -> if k = name then Some v else None)
 
 let private executableScript attrs =
-    let kind = attr "type" attrs |> Option.defaultValue "" |> fun s -> s.Trim().ToLowerInvariant()
-    let kind = (kind.Split([| ';' |])).[0].Trim()
-    kind = "" || kind = "module" || kind = "text/javascript" || kind = "application/javascript"
-    || kind = "application/ecmascript" || kind = "text/ecmascript" || kind = "text/jscript"
-    || kind = "text/livescript" || kind = "text/javascript1.0" || kind = "text/javascript1.1"
-    || kind = "text/javascript1.2" || kind = "text/javascript1.3" || kind = "text/javascript1.4"
-    || kind = "text/javascript1.5" || kind = "application/x-javascript" || kind = "text/x-javascript"
+    match HtmlParser.scriptKind (attr "type" attrs) ((attr "nomodule" attrs).IsSome) with
+    | HtmlParser.Classic | HtmlParser.Module -> true
+    | HtmlParser.NoModuleClassic | HtmlParser.DataBlock -> false
 
 let rec private iframeScriptDependency node =
     match node with
@@ -316,28 +362,162 @@ let private connected (doc: Document) (node: DomNode) =
         else match current.parent with Some parent -> ascend parent | None -> false
     ascend node
 
-/// Refresh metadata by walking connected nodes, never freezing or retaining detached nodes.
-let private refreshResourcesCore (doc: Document) =
-    doc.Root <-
-        doc.DocumentNode.children
-        |> List.tryFind (fun node ->
-            match node.kind with ElementNode ("html", _, _, _) -> true | _ -> false)
-        |> Option.defaultValue doc.DocumentNode
-    let mutable nodes = Map.empty
-    let mutable baseHref = None
+let rememberImage (doc: Document) (node: DomNode) =
+    if doc.PendingImageIds.Add node.id then
+        doc.PendingImages <- node :: doc.PendingImages
+
+let takePendingImages (doc: Document) =
+    let pending = doc.PendingImages
+    doc.PendingImages <- []
+    doc.PendingImageIds.Clear()
+    pending
+
+let imageCreated (doc: Document) (node: DomNode) =
+    match node.kind with
+    | ElementNode ("img", attrs, _, _) when Map.containsKey "src" attrs || Map.containsKey "srcset" attrs ->
+        rememberImage doc node
+    | _ -> ()
+
+/// A URL getter needs only the first light-tree base, never styles, frames or pending loads.
+let documentBaseUrl (doc: Document) =
+    if doc.BaseDirty then
+        let rec first (node: DomNode) =
+            match node.kind with
+            | ElementNode ("template", _, _, _) -> None
+            | ElementNode ("base", attrs, _, _) when Map.containsKey "href" attrs -> Map.tryFind "href" attrs
+            | ElementNode _ -> List.tryPick first node.children
+            | _ -> None
+        doc.BaseUrl <- first doc.DocumentNode |> Option.map (doc.Host.Resolve doc.Url) |> Option.defaultValue doc.Url
+        doc.BaseDirty <- false
+    doc.BaseUrl
+
+let private invalidateBase (doc: Document) =
+    doc.BaseDirty <- true
+    doc.ResourcesDirty <- true
+
+let private affectsMetadataText (node: DomNode) =
+    let rec ascend (n: DomNode) =
+        match n.kind with
+        | ElementNode (("style" | "title"), _, _, _) -> true
+        | _ -> match n.parent with Some p -> ascend p | None -> false
+    ascend node
+
+let invalidateLayout (doc: Document) (node: DomNode) =
+    if connected doc node then
+        doc.InvalidationVersion <- doc.InvalidationVersion + 1
+        doc.Layout <- None
+
+let private pictureChanged doc (parent: DomNode) =
+    match parent.kind with
+    | ElementNode ("picture", _, _, _) ->
+        for child in parent.children do
+            match child.kind with ElementNode ("img", _, _, _) -> rememberImage doc child | _ -> ()
+    | _ -> ()
+
+let private traceNode (node: DomNode) =
+    let tag = match node.kind with ElementNode (t, _, _, _) -> t | TextNode _ -> "#text" | CommentNode _ -> "#comment"
+    tag + "#" + string node.id
+
+let private valueChanged (doc: Document) (node: DomNode) attribute =
+    invalidateLayout doc node
+    if doc.TraceLayout.IsSome && connected doc node then
+        doc.LastLayoutChange <- string node.id + ":" + (attribute |> Option.defaultValue "#text")
+        if doc.LayoutPass > 0 then
+            doc.TraceLayout.Value ("mutate " + traceNode node + " " + (attribute |> Option.defaultValue "#text"))
+    match node.kind, attribute with
+    | ElementNode ("img", _, _, _), Some ("src" | "sizes" | "srcset") -> rememberImage doc node
+    | ElementNode ("source", _, _, _), Some ("srcset" | "sizes" | "media" | "type") ->
+        match node.parent with Some p -> pictureChanged doc p | None -> ()
+    | ElementNode ("base", _, _, _), Some "href" ->
+        if Map.containsKey node.id doc.Nodes then invalidateBase doc
+    | ElementNode ("link", _, _, _), Some ("rel" | "href" | "media" | "disabled")
+    | ElementNode ("style", _, _, _), Some "media"
+    | ElementNode ("meta", _, _, _), Some ("http-equiv" | "content")
+    | ElementNode ("iframe", _, _, _), Some ("src" | "srcdoc") ->
+        if Map.containsKey node.id doc.Nodes then doc.ResourcesDirty <- true
+    | TextNode _, None ->
+        if not doc.ResourcesDirty && Map.containsKey node.id doc.Nodes && affectsMetadataText node then
+            doc.ResourcesDirty <- true
+    | _ -> ()
+
+/// Detaching a subtree evicts its entries at both scrollbar widths. Removing
+/// only from the published map also loses the valid wide entries of its siblings.
+let private evictNode (doc: Document) id =
+    let published = doc.Cache
+    doc.Cache <- Map.remove id published
+    match doc.ScrollbarProbe with
+    | Some (owner, probe) when not doc.SelectiveImageUnsafe && obj.ReferenceEquals(owner, published) ->
+        doc.ScrollbarProbe <- Some (doc.Cache, Map.remove id probe)
+    | _ -> doc.ScrollbarProbe <- None
+
+let rec private evictSubtree (doc: Document) (node: DomNode) =
+    evictNode doc node.id
+    for child in node.children do evictSubtree doc child
+    match node.shadowRoot with Some root -> evictSubtree doc root | None -> ()
+
+/// The mutation primitive reports both sides of moves, including parser changes, in order.
+/// Update membership only for the changed subtrees. Shadow/fragment trees do not contribute
+/// to light-tree metadata, but a connected shadow mutation still invalidates layout.
+let private childrenChanged (doc: Document) (parent: DomNode) added removed =
+    invalidateLayout doc parent
+    if doc.TraceLayout.IsSome && connected doc parent then
+        doc.LastLayoutChange <- string parent.id + ":children"
+        if doc.LayoutPass > 0 then
+            let nodes xs = xs |> List.map traceNode |> String.concat ","
+            doc.TraceLayout.Value ("children " + traceNode parent + " add=" + nodes added + " remove=" + nodes removed)
+    match parent.kind with
+    | ElementNode ("picture", _, _, _) ->
+        let consider sourcesChanged (child: DomNode) =
+            match child.kind with
+            | ElementNode ("img", _, _, _) -> rememberImage doc child; sourcesChanged
+            | ElementNode ("source", _, _, _) -> true
+            | _ -> sourcesChanged
+        if List.fold consider (List.fold consider false removed) added then pictureChanged doc parent
+    | _ -> ()
+    if Map.containsKey parent.id doc.Nodes then
+        match parent.kind with
+        | ElementNode ("template", _, _, _) -> ()
+        | _ ->
+            if not doc.ResourcesDirty && affectsMetadataText parent then doc.ResourcesDirty <- true
+            let rec membership adding (node: DomNode) =
+                if adding then doc.Nodes <- Map.add node.id node doc.Nodes
+                else
+                    doc.Nodes <- Map.remove node.id doc.Nodes
+                    evictNode doc node.id
+                    if not doc.Cache.IsEmpty || doc.ScrollbarProbe.IsSome then
+                        match node.shadowRoot with Some root -> evictSubtree doc root | None -> ()
+                match node.kind with
+                | ElementNode ("template", _, _, _) -> ()
+                | ElementNode (tag, _, _, _) ->
+                    match tag with
+                    | "base" -> invalidateBase doc
+                    | "title" | "style" | "link" | "meta" | "iframe" -> doc.ResourcesDirty <- true
+                    | "img" when adding -> rememberImage doc node
+                    | _ -> ()
+                    for child in node.children do membership adding child
+                | _ -> ()
+            for n in removed do membership false n
+            for n in added do membership true n
+            if obj.ReferenceEquals(parent, doc.DocumentNode) then
+                doc.Root <-
+                    parent.children
+                    |> List.tryFind (fun n -> match n.kind with ElementNode ("html", _, _, _) -> true | _ -> false)
+                    |> Option.defaultValue parent
+    elif not removed.IsEmpty && (not doc.Cache.IsEmpty || doc.ScrollbarProbe.IsSome) && connected doc parent then
+        // Removed from a connected shadow tree: rendered, but never in the light-tree index.
+        for node in removed do evictSubtree doc node
+
+/// Rebuild ordered metadata only when a dependency changes. Polling a pending stylesheet
+/// or frame reuses the discovered sources without walking the DOM again.
+let private discoverResources (doc: Document) baseUrl =
     let mutable title = None
     let mutable refresh = None
     let styles = ResizeArray<int * string * bool * string option>()
     let frames = ResizeArray<string>()
     let rec walk (node: DomNode) =
-        nodes <- Map.add node.id node nodes
         match node.kind with
         | ElementNode ("template", _, _, _) -> ()
         | ElementNode (tag, attrs, _, _) ->
-            if tag = "base" && baseHref.IsNone then baseHref <- Map.tryFind "href" attrs
-            if tag = "img" && not (Map.containsKey node.id doc.Nodes)
-               && not (doc.PendingImages |> List.exists (fun n -> n.id = node.id)) then
-                doc.PendingImages <- node :: doc.PendingImages
             if tag = "title" && title.IsNone then title <- Some (MutableDom.getTextContent node)
             if tag = "style" then styles.Add(node.id, MutableDom.getTextContent node, false, Map.tryFind "media" attrs)
             if tag = "link" then
@@ -372,14 +552,19 @@ let private refreshResourcesCore (doc: Document) =
             for child in node.children do walk child
         | _ -> ()
     walk doc.DocumentNode
-    doc.Nodes <- nodes
-    let baseUrl = baseHref |> Option.map (doc.Host.Resolve doc.Url) |> Option.defaultValue doc.Url
     doc.Title <- title |> Option.defaultValue ""
     doc.Refresh <- refresh |> Option.map (fun (delay, target) -> delay, doc.Host.Resolve baseUrl target)
-    let keys = List.ofSeq styles
+    doc.FrameSources <- List.ofSeq frames
+    List.ofSeq styles
+
+let private refreshResourcesCore (doc: Document) =
+    let baseUrl = documentBaseUrl doc
+    let baseChanged = baseUrl <> doc.Resources.Base
+    let keys = if doc.ResourcesDirty then discoverResources doc baseUrl else doc.StyleKeys
+    let keysChanged = doc.ResourcesDirty && keys <> doc.StyleKeys
     let mutable pendingResources = false
-    if keys <> doc.StyleKeys || baseUrl <> doc.BaseUrl || doc.PendingStyles then
-        doc.PendingStyles <- false
+    if keysChanged || baseChanged || doc.PendingStyles then
+        let mutable pendingStyles = false
         let wrap media rules =
             match media with
             | Some m when m <> "" && m.ToLowerInvariant() <> "all" ->
@@ -388,7 +573,7 @@ let private refreshResourcesCore (doc: Document) =
         let fetchSheet url =
             match fetchCached doc.StyleSources doc.Host url with
             | Error "loading" as pending ->
-                doc.PendingStyles <- true
+                pendingStyles <- true
                 pending
             | result -> result
         // Only already-discovered, uncached sibling links are independent. Keep imports on the
@@ -438,23 +623,23 @@ let private refreshResourcesCore (doc: Document) =
                 else parseSheetWith fetchSheet doc.Host baseUrl [] source |> wrap media)
         doc.Sheet <- userAgentSheet @ sheet
         registerFonts doc doc.Sheet
-        doc.StyleKeys <- keys
+        doc.PendingStyles <- pendingStyles
+        match doc.TraceLayout with Some trace -> trace ("evict stylesheet entries=" + string doc.Cache.Count) | None -> ()
         doc.Cache <- Map.empty
         doc.Layout <- None
+        if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "stylesheet"
     // Layout and JS share authored resource keys; switch their base before either can read them.
-    if baseUrl <> doc.BaseUrl then
-        for KeyValue(_, node) in nodes do
+    if baseChanged then
+        for KeyValue(_, node) in doc.Nodes do
             match node.kind with
             | ElementNode ("img", _, _, _) ->
                 node.imageRequestKey <- None
-                if not (doc.PendingImages |> List.exists (fun n -> n.id = node.id)) then
-                    doc.PendingImages <- node :: doc.PendingImages
+                rememberImage doc node
             | _ -> ()
     ResourceStore.rebase doc.Resources baseUrl
-    doc.BaseUrl <- baseUrl
     let mutable iframeMap = Map.empty
     let liveFrames = HashSet<string>()
-    for src in frames do
+    for src in doc.FrameSources do
         let url = doc.Host.Resolve baseUrl src
         liveFrames.Add url |> ignore
         match Map.tryFind url doc.Iframes with
@@ -504,17 +689,19 @@ let private refreshResourcesCore (doc: Document) =
     for key in doc.IframeDescendants.Keys |> Seq.toArray do
         if not (liveFrames.Contains key) then doc.IframeDescendants.Remove key |> ignore
     doc.Iframes <- iframeMap
-    doc.Cache <- doc.Cache |> Map.filter (fun id _ -> Map.containsKey id nodes)
-    doc.ResourcesDirty <- doc.PendingStyles || pendingResources
+    doc.PendingFrames <- pendingResources
+    doc.StyleKeys <- keys
+    doc.ResourcesDirty <- false
 
 let refreshResources (doc: Document) =
-    if doc.ResourcesDirty then refreshResourcesCore doc
+    if doc.ResourcesDirty || doc.PendingStyles || doc.PendingFrames then refreshResourcesCore doc
 /// History changes the document URL synchronously; a relative <base> and any
 /// future resource URLs must resolve against the new URL in this same JS call.
 let updateUrl (doc: Document) absoluteUrl =
     if doc.Url <> absoluteUrl then
         doc.Url <- absoluteUrl
-        doc.ResourcesDirty <- true
+        doc.LocationParts <- None
+        invalidateBase doc
         refreshResources doc
 
 
@@ -524,24 +711,35 @@ let create (host: Host) url html : Result<Document, string> =
     let factory = MutableDom.createFactory ()
     let parser = HtmlParser.startMutableDocument factory html
     let document = parser.DocumentNode
-    Ok {
+    let doc = {
         Host = host; Url = url; Factory = factory; DocumentNode = document; Parser = Some parser
+        LocationParts = None
         Root = document; Sheet = userAgentSheet; Title = ""; QuirksMode = parser.Quirks
         Refresh = None; Iframes = Map.empty; Resources = ResourceStore.create (); Fonts = Fonts.create (); WebFontFaces = Dictionary(); Operations = None
         CurrentScript = None; ReadyState = "loading"
         Cache = Map.empty; LayoutPass = 0; LastScale = 0.0
+        ScrollbarProbe = None
         Layout = None; InvalidationVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
+        TraceLayout = None; LastLayoutChange = "open"
+        ProfileSelectors = false
+        CaptureScrollbar = None
+        InnerScroll = Map.empty
+        ClientBoxes = None; SvgScenes = Dictionary()
         Hovered = None; Focused = None; Active = None; PressedLink = None; PressedTarget = None
         Selection = None; Selecting = false; Dragged = false; DownX = 0.0; DownY = 0.0
-        Nodes = Map.ofList [document.id, document]; BaseUrl = url
+        Nodes = Map.ofList [document.id, document]; BaseUrl = url; BaseDirty = false
         ParserFinished = false; BlockingScript = None; RunningScript = None
         AsyncScripts = ResizeArray(); DeferredScripts = ResizeArray(); DynamicScripts = ResizeArray()
         SeenScripts = HashSet(); ScriptStates = Dictionary(); ScriptSources = Dictionary(); StyleSources = Dictionary()
         IframeDescendants = Dictionary(); RegisteredFonts = HashSet()
-        StyleKeys = []; LifecycleEvents = ResizeArray(); ResourceEvents = ResizeArray()
+        StyleKeys = []; FrameSources = []; LifecycleEvents = ResizeArray(); ResourceEvents = ResizeArray()
         ResumeParser = false; DomContentLoaded = false
-        PendingImages = []; PendingMedia = []; ResourcesDirty = true; PendingStyles = false; CopyBlocked = false
+        PendingImages = []; PendingImageIds = HashSet(); PendingMedia = []
+        ResourcesDirty = true; PendingStyles = false; PendingFrames = false; CopyBlocked = false
         SelectiveImageUnsafe = false }
+    factory.hooks.childrenChanged <- Some (childrenChanged doc)
+    factory.hooks.valueChanged <- Some (valueChanged doc)
+    Ok doc
 
 let drainLifecycleEvents (doc: Document) =
     let events = List.ofSeq doc.LifecycleEvents
@@ -555,7 +753,9 @@ let drainResourceEvents (doc: Document) =
 let dispose (doc: Document) =
     doc.Factory.created <- None
     doc.Factory.hooks.record <- None
-    doc.PendingImages <- []
+    doc.Factory.hooks.childrenChanged <- None
+    doc.Factory.hooks.valueChanged <- None
+    takePendingImages doc |> ignore
     doc.PendingMedia <- []
     doc.Parser <- None
     doc.CurrentScript <- None
@@ -569,7 +769,10 @@ let dispose (doc: Document) =
     doc.Operations <- None
     doc.Nodes <- Map.empty
     doc.Cache <- Map.empty
+    doc.ScrollbarProbe <- None
     doc.Layout <- None
+    doc.ClientBoxes <- None
+    doc.SvgScenes.Clear()
     doc.Iframes <- Map.empty
     ResourceStore.clear doc.Resources
     doc.IframeDescendants.Clear()
@@ -584,21 +787,10 @@ let private changeReadyState (doc: Document) state =
         doc.ReadyState <- state
         doc.LifecycleEvents.Add { Target = Some doc.DocumentNode; EventType = "readystatechange"; Bubbles = false }
 
-let private scriptModule (script: HtmlParser.PendingScript) =
-    script.Type |> Option.exists (fun t -> t.Trim().Equals("module", System.StringComparison.OrdinalIgnoreCase))
-
-let private makeJob (doc: Document) blocking (script: HtmlParser.PendingScript) =
+let private makeJob (doc: Document) blocking kind (script: HtmlParser.PendingScript) =
     doc.ScriptStates.[script.Node.id] <- ScriptPending
-    { Script = script; Module = scriptModule script; Blocking = blocking
-      SourceUrl = script.Src |> Option.map (doc.Host.Resolve doc.BaseUrl) }
-
-let private scriptFromNode (node: DomNode) : HtmlParser.PendingScript =
-    let property key = MutableDom.getAttribute node key
-    { HtmlParser.PendingScript.Node = node
-      Source = node.children |> List.choose (fun child ->
-          match child.kind with TextNode text -> Some text | _ -> None) |> String.concat ""
-      Src = property "src"; Type = property "type"
-      Async = (property "async").IsSome; Defer = (property "defer").IsSome }
+    { Script = script; Module = (kind = HtmlParser.Module); Blocking = blocking
+      SourceUrl = script.Src |> Option.map (fun url -> doc.Host.Resolve (documentBaseUrl doc) url) }
 
 /// Dynamic classic inline scripts run at their insertion point, before append
 /// returns. External and module scripts still enter the asynchronous scheduler.
@@ -606,11 +798,12 @@ let scriptAttached (doc: Document) (executeInline: string -> bool) (node: DomNod
     if connected doc node && not node.inertScript && not (doc.SeenScripts.Contains node.id) then
         match node.kind with
         | ElementNode ("script", _, _, _) ->
-            let script = scriptFromNode node
-            let kind = script.Type |> Option.defaultValue "" |> fun t -> t.Trim().Split(';').[0].Trim().ToLowerInvariant()
-            if executableScript [ "type", kind ] && (script.Src.IsSome || script.Source <> "") then
+            let script = HtmlParser.pendingScript node
+            let kind = HtmlParser.scriptKind script.Type ((MutableDom.getAttribute node "nomodule").IsSome)
+            if kind <> HtmlParser.DataBlock && (script.Src.IsSome || script.Source <> "") then
                 doc.SeenScripts.Add node.id |> ignore
-                if script.Src.IsNone && kind <> "module" then
+                if kind = HtmlParser.NoModuleClassic then ()
+                elif kind = HtmlParser.Classic && script.Src.IsNone then
                     let enclosing = doc.CurrentScript
                     doc.CurrentScript <- Some node
                     doc.ScriptStates.[node.id] <- ScriptRunning
@@ -622,13 +815,15 @@ let scriptAttached (doc: Document) (executeInline: string -> bool) (node: DomNod
                             doc.ScriptStates.[node.id] <- ScriptFailed
                             reraise ()
                     finally doc.CurrentScript <- enclosing
-                else doc.DynamicScripts.Add(makeJob doc false script)
+                else doc.DynamicScripts.Add(makeJob doc false kind script)
         | _ -> ()
 
 /// A resource result may arrive at a checkpoint before any frame consumes it. Drop both the
 /// rendered layout and its subtree cache so script geometry reads and the next frame see it.
 /// Resource delivery itself does not change the DOM or require another resource refresh.
 let invalidateResourceLayout (doc: Document) =
+    if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "resource"
+    match doc.TraceLayout with Some trace -> trace ("evict resource entries=" + string doc.Cache.Count) | None -> ()
     doc.Layout <- None
     doc.Cache <- Map.empty
 
@@ -639,17 +834,13 @@ let invalidateIntrinsicImageLayout (doc: Document) (ids: HashSet<int>) : bool =
     if not doc.SelectiveImageUnsafe
        && not (doc.Layout |> Option.exists (fun box -> box.style.Display = Style.Contents)) then
         doc.Layout <- None
+        if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "image"
+        match doc.TraceLayout with Some trace -> trace ("evict image ids=" + string ids.Count) | None -> ()
         for id in ids do doc.Cache <- Map.remove id doc.Cache
         true
     else
         invalidateResourceLayout doc
         false
-
-let invalidate (doc: Document) (node: DomNode) =
-    MutableDom.markDirty node
-    doc.InvalidationVersion <- doc.InvalidationVersion + 1
-    doc.Layout <- None
-    doc.ResourcesDirty <- true
 
 let writeDocument (doc: Document) html =
     match doc.RunningScript, doc.Parser with
@@ -659,7 +850,7 @@ let writeDocument (doc: Document) html =
 
 let private scriptSource (doc: Document) (job: ScriptJob) =
     match job.SourceUrl with
-    | None -> Ok (Some (job.Script.Source, doc.Url))
+    | None -> Ok (Some (ScriptText job.Script.Source, doc.Url))
     | Some url ->
         match doc.ScriptSources.TryGetValue url with
         | true, Ok content -> Ok (Some content)
@@ -725,7 +916,6 @@ let private tryQueue (doc: Document) (queue: ResizeArray<ScriptJob>) ordered =
 
 let private handleParserStep (doc: Document) step =
     doc.QuirksMode <- match doc.Parser with Some parser -> parser.Quirks | None -> doc.QuirksMode
-    doc.ResourcesDirty <- true
     refreshResources doc
     match step with
     | HtmlParser.Complete ->
@@ -734,15 +924,15 @@ let private handleParserStep (doc: Document) step =
         changeReadyState doc "interactive"
     | HtmlParser.PausedScript script ->
         doc.SeenScripts.Add script.Node.id |> ignore
-        doc.BlockingScript <- Some (makeJob doc true script)
+        doc.BlockingScript <- Some (makeJob doc true HtmlParser.Classic script)
     | HtmlParser.QueuedScript script ->
         doc.SeenScripts.Add script.Node.id |> ignore
-        let job = makeJob doc false script
+        let job = makeJob doc false HtmlParser.Classic script
         if script.Async then doc.AsyncScripts.Add job else doc.DeferredScripts.Add job
         ignore (scriptSource doc job)
     | HtmlParser.ModuleScript script ->
         doc.SeenScripts.Add script.Node.id |> ignore
-        let job = makeJob doc false script
+        let job = makeJob doc false HtmlParser.Module script
         if script.Async then doc.AsyncScripts.Add job else doc.DeferredScripts.Add job
         ignore (scriptSource doc job)
 /// Called after host resource polling; never advances the tokenizer or runs JS.
@@ -757,7 +947,7 @@ let resourceCheckpoint (doc: Document) =
        && doc.RunningScript.IsNone && doc.AsyncScripts.Count = 0 && doc.DynamicScripts.Count = 0
        && doc.DeferredScripts.Count = 0 && doc.PendingImages.IsEmpty
        && doc.LifecycleEvents.Count = 0 && doc.ResourceEvents.Count = 0
-       && not doc.ResourcesDirty && doc.ReadyState <> "complete" then
+       && not doc.ResourcesDirty && not doc.PendingStyles && not doc.PendingFrames && doc.ReadyState <> "complete" then
         changeReadyState doc "complete"
         doc.LifecycleEvents.Add { Target = None; EventType = "load"; Bubbles = false }
 
@@ -815,19 +1005,171 @@ let advance (doc: Document) : ScriptStep =
                 (doc.AsyncScripts.Count > 0 || doc.DeferredScripts.Count > 0 || doc.DynamicScripts.Count > 0 ||
                  not doc.PendingImages.IsEmpty || not doc.PendingMedia.IsEmpty ||
                  doc.LifecycleEvents.Count > 0 || doc.ResourceEvents.Count > 0 ||
-                 doc.ReadyState <> "complete" || doc.ResourcesDirty) -> WaitingResource
+                 doc.ReadyState <> "complete" || doc.ResourcesDirty || doc.PendingStyles || doc.PendingFrames) -> WaitingResource
     | None -> ParsingComplete
 
-let layout (doc: Document) width height =
+let private layoutForCore reason (doc: Document) width height =
+    doc.ClientBoxes <- None
+    doc.SvgScenes.Clear()
     refreshResources doc
+    // Cached subtrees can contain media-query results and viewport-relative
+    // values even when their own available width has not changed.
+    if width <> doc.ViewWidth || height <> doc.ViewHeight then
+        doc.Cache <- Map.empty
+    let probeCache, paired =
+        match doc.ScrollbarProbe with
+        | Some (published, probe) when obj.ReferenceEquals(doc.Cache, published) -> probe, not doc.SelectiveImageUnsafe
+        | _ -> doc.Cache, false
+    doc.ScrollbarProbe <- None
     let ctx = { Units.Context.defaults with ViewportWidth = width; ViewportHeight = height; QuirksMode = doc.QuirksMode }
     let previousPass = IncrementalLayout.captureLayoutPass()
     IncrementalLayout.restoreLayoutPass doc.LayoutPass
     useUserAgentOrigin ()
     try
-        let box, cache, _, _ =
-            ResourceStore.withLayoutOwner doc.Resources doc.Root (fun () ->
-                IncrementalLayout.layoutRootOptimized doc.Root width height doc.Sheet ctx doc.Cache (IncrementalLayout.createStats ()))
+        let selectors = IncrementalLayout.layoutSelectors ()
+        let wideEvaluations =
+            if doc.ProfileSelectors && reason = "frame" then
+                doc.ProfileSelectors <- false
+                Some (HashSet<int>())
+            else None
+        let runLayout work pass available cache =
+            let stats = IncrementalLayout.createStats ()
+            stats.selectors <- Some selectors
+            let candidateReport =
+                match wideEvaluations, doc.TraceLayout with
+                | Some wide, Some trace ->
+                    let rows = Cascade.CandidateTrace(HashIdentity.Reference)
+                    let counts = Dictionary<string,int>()
+                    let seen = HashSet<int>()
+                    stats.candidateTrace <- Some rows
+                    stats.traceEvaluation <- Some (fun n canonical container ->
+                        let priorWide = available <> width && wide.Contains n.id
+                        if available = width then wide.Add n.id |> ignore
+                        let repeat = not (seen.Add n.id)
+                        let kind = match n.kind with TextNode _ -> "text" | _ -> "element"
+                        let why = if not canonical then "noncanonical" elif container then "container" else "first"
+                        let k = why + "/" + kind + (if priorWide then "/wide" else "/new") + (if repeat then "/repeat" else "/once")
+                        let count = match counts.TryGetValue k with true, v -> v | _ -> 0
+                        counts.[k] <- count + 1)
+                    Some (fun () ->
+                        let sb = System.Text.StringBuilder()
+                        let emit s =
+                            sb.Append(s: string).Append('\n') |> ignore
+                            if sb.Length >= 8192 then
+                                trace (sb.ToString())
+                                sb.Clear() |> ignore
+                        for KeyValue(k, count) in counts do emit ("eval " + k + " " + string count)
+                        for KeyValue(_, row) in rows do
+                            row.Rule.Selectors |> List.iteri (fun i sel ->
+                                let family =
+                                    match Cascade.getKeySelector sel with
+                                    | CssParser.Id _ -> "id" | CssParser.Class _ -> "class"
+                                    | CssParser.Element _ -> "tag" | _ -> "universal"
+                                emit (String.concat "\t" ["arm"; row.Source; string row.Order; string i; family
+                                                          string row.Visits; string row.Hits.[i]; string row.Misses.[i]
+                                                          string row.WrongKey.[i]; CssParser.selectorProfileLabel sel]))
+                        if sb.Length > 0 then trace (sb.ToString()))
+                | _ -> None
+            match doc.TraceLayout with
+            | Some trace ->
+                trace ("begin " + reason + " change=" + doc.LastLayoutChange + " width=" + string available +
+                       " entries=" + string (Map.count cache) + " published=" + string doc.Cache.Count)
+                if reason <> "frame" then
+                    // Emit partial counts before a page-script watchdog can interrupt the pass.
+                    let counts = Dictionary<string, int>()
+                    let describe (node: DomNode) =
+                        let tag = match node.kind with ElementNode (t, _, _, _) -> t | TextNode _ -> "#text" | CommentNode _ -> "#comment"
+                        tag + "#" + string node.id
+                    let record prefix (node: DomNode) why =
+                        let key = prefix + why
+                        let n = match counts.TryGetValue key with true, old -> old + 1 | _ -> 1
+                        counts.[key] <- n
+                        if n <= 4 || (n &&& (n - 1)) = 0 then
+                            trace (key + " count=" + string n + " node=" + describe node +
+                                   " parent=" + (node.parent |> Option.map describe |> Option.defaultValue "-"))
+                    stats.traceMiss <- Some (record "miss:")
+                    stats.traceDependent <- Some (record "mark:")
+            | None -> ()
+            match work with
+            | Some (counts: Dictionary<int,int>) ->
+                let previous = stats.traceMiss
+                stats.traceMiss <- Some (fun n reason ->
+                    let count = match counts.TryGetValue n.id with true, value -> value | _ -> 0
+                    counts.[n.id] <- count + 1
+                    match previous with Some trace -> trace n reason | None -> ())
+            | None -> ()
+            let previousTextTrace = doc.Fonts.TraceText
+            let textTrace : Fonts.TextWork option =
+                doc.TraceLayout |> Option.map (fun _ ->
+                    { Widths = 0; Lookups = 0; Shapes = 0; Segments = 0; LineLayouts = 0; PreservedLineLayouts = 0 })
+            doc.Fonts.TraceText <- textTrace
+            let result =
+                try
+                    ResourceStore.withLayoutOwner doc.Resources doc.Root (fun () ->
+                        IncrementalLayout.layoutViewportPass pass doc.Root available height doc.Sheet ctx cache stats)
+                finally
+                    // A display:contents relayout callback can retain its stats past this flush.
+                    stats.selectors <- None
+                    stats.candidateTrace <- None
+                    stats.traceEvaluation <- None
+                    doc.Fonts.TraceText <- previousTextTrace
+            match candidateReport with Some report -> report () | None -> ()
+            match doc.TraceLayout, textTrace with
+            | Some trace, Some t ->
+                trace ("text widths=" + string t.Widths + " runLookups=" + string t.Lookups +
+                       " shapes=" + string t.Shapes + " segmentations=" + string t.Segments +
+                       " lineLayouts=" + string t.LineLayouts + " preserved=" + string t.PreservedLineLayouts)
+            | _ -> ()
+            match doc.TraceLayout with
+            | Some trace ->
+                let _, _, _, styles = result
+                trace ("end " + reason + " boxes=" + string stats.layoutsComputed + " reused=" + string stats.cacheHits +
+                       " styleHits=" + string styles.Hits + " styleMisses=" + string styles.Misses + " cascadeReuses=" + string stats.matchReuses)
+            | None -> ()
+            result
+        let probePass = if paired then IncrementalLayout.ScrollbarProbe else IncrementalLayout.Standalone
+        let first, firstCache, _, _ = runLayout None probePass width probeCache
+        doc.SelectiveImageUnsafe <- doc.SelectiveImageUnsafe || IncrementalLayout.selectiveImageUnsafeThisLayout ()
+        let html =
+            if first.tag = "html" then first
+            else first.children |> List.tryFind (fun child -> child.tag = "html") |> Option.defaultValue first
+        let rec bottom ay (box: IncrementalLayout.MLayoutBox) =
+            let y = ay + box.y
+            let own = y + box.height
+            let clipped =
+                box.tag <> "html" && box.tag <> "body" &&
+                (match box.style.OverflowY with
+                 | Some Style.Hidden | Some Style.Scroll | Some Style.Auto | Some Style.Clip -> true
+                 | _ -> false)
+            if clipped then own
+            else box.children |> List.fold (fun acc child ->
+                if child.style.Position = Style.Fixed then acc else max acc (bottom y child)) own
+        let rootCanScroll =
+            match html.style.OverflowY with
+            | Some Style.Hidden | Some Style.Clip -> false
+            | _ -> true
+        let stable = match html.style.ScrollbarGutter with Some (Style.ScrollbarGutterStable _) -> true | _ -> false
+        let box, cache =
+            if rootCanScroll && not stable && bottom 0.0 first > height && width > Style.ClassicScrollbarWidth then
+                let work = doc.CaptureScrollbar |> Option.map (fun _ -> Dictionary<int,int>())
+                let b, c, _, _ =
+                    if paired && not doc.SelectiveImageUnsafe then
+                        runLayout work IncrementalLayout.ScrollbarCommit (width - Style.ClassicScrollbarWidth) doc.Cache
+                    else
+                        // New geometry with out-of-cache dependencies (e.g. hoisted
+                        // display:contents callbacks): keep the sequential-width path.
+                        if paired then IncrementalLayout.finishViewportLayout doc.Root
+                        runLayout work IncrementalLayout.Standalone (width - Style.ClassicScrollbarWidth) firstCache
+                match doc.CaptureScrollbar, work with
+                | Some capture, Some counts ->
+                    doc.CaptureScrollbar <- None
+                    capture first b counts
+                | _ -> ()
+                doc.ScrollbarProbe <- Some (c, firstCache)
+                b, c
+            else
+                if paired then IncrementalLayout.finishViewportLayout doc.Root
+                first, firstCache
         doc.SelectiveImageUnsafe <-
             doc.SelectiveImageUnsafe || IncrementalLayout.selectiveImageUnsafeThisLayout ()
         doc.Cache <- cache
@@ -839,50 +1181,155 @@ let layout (doc: Document) width height =
     finally
         IncrementalLayout.restoreLayoutPass previousPass
 
-let private ensureLayout (doc: Document) =
+let private layoutFor reason doc width height =
+    IncrementalLayout.withTextPreparation (fun () -> layoutForCore reason doc width height)
+
+let layout doc width height = layoutFor "frame" doc width height
+
+let private ensureLayout reason (doc: Document) =
     refreshResources doc
     match doc.Layout with
     | Some box when not doc.Root.subtreeDirty -> box
-    | _ -> layout doc (max 1.0 doc.ViewWidth) (max 1.0 doc.ViewHeight)
+    | _ -> layoutFor reason doc (max 1.0 doc.ViewWidth) (max 1.0 doc.ViewHeight)
 
-/// Layout coordinates are viewport-relative, backed by the current rendering boxes.
+
+let private svgScene (doc: Document) (box: IncrementalLayout.MLayoutBox) =
+    match doc.SvgScenes.TryGetValue box.nodeId with
+    | true, scene -> scene
+    | _ ->
+        let scene = SvgLayout.build box
+        doc.SvgScenes.[box.nodeId] <- scene
+        scene
+
+let private boxTransform (box: IncrementalLayout.MLayoutBox) x y =
+    match SvgLayout.outerMatrix box with
+    | Some (a,b,c,d,e,f) -> Some (a,b,c,d,e+x-a*x-c*y,f+y-b*x-d*y)
+    | None -> None
+
+let private asClientRect (x,y,w,h) : DamageTracker.Rect = { x = x; y = y; width = w; height = h }
+
+let private addClientFragment (byNode: Dictionary<int, ClientFragments>) id depth bounds port parents =
+    let fragment = { Bounds = bounds; RootBounds = port; Depth = depth; Clips = parents }
+    match byNode.TryGetValue id with
+    | true, entry ->
+        entry.Bounds <- DamageTracker.unionRect entry.Bounds bounds
+        entry.Fragments <- fragment :: entry.Fragments
+    | _ -> byNode.[id] <- { Bounds = bounds; Fragments = [fragment] }
+
+/// HTML queries need the outer SVG border box, not the shapes inside it.
+let private indexClientBoxes (doc: Document) root =
+    let byNode = Dictionary<int, ClientFragments>()
+    let pending = Dictionary<int, SvgViewport list>()
+    let rect matrix x y width height =
+        match matrix with
+        | None -> asClientRect (x,y,width,height)
+        | Some m -> asClientRect (SvgLayout.transformBounds m (x,y,width,height))
+    let clips = function
+        | Some Style.Hidden | Some Style.Scroll | Some Style.Auto | Some Style.Clip -> true
+        | _ -> false
+    let rec walk ax ay fixedAncestor inherited depth parents (box: IncrementalLayout.MLayoutBox) =
+        if box.style.Display <> Style.DisplayNone then
+            let fixedHere = box.style.Position = Style.Fixed && not fixedAncestor
+            let x = ax + box.x + (if fixedHere then doc.ScrollX else 0.0)
+            let y = ay + box.y + (if fixedHere then doc.ScrollY else 0.0)
+            let matrix =
+                match inherited, boxTransform box x y with
+                | Some m,Some local -> Some (Svg.Transform.mulMatrix m local)
+                | _, Some local -> Some local
+                | _, None -> inherited
+            let clip = clips box.style.OverflowX || clips box.style.OverflowY
+            let bounds = rect matrix x y box.width box.height
+            let port =
+                if clip then
+                    let b = box.style.BoxModel.Border
+                    rect matrix (x + b.Left.Width) (y + b.Top.Width)
+                        (max 0.0 (box.width - b.Left.Width - b.Right.Width))
+                        (max 0.0 (box.height - b.Top.Width - b.Bottom.Width))
+                else bounds
+            addClientFragment byNode box.nodeId depth bounds port parents
+            if box.tag = "svg" then
+                let origin = Svg.Geometry.translation x y
+                let toClient = match matrix with Some m -> Svg.Transform.mulMatrix m origin | None -> origin
+                let viewport = { Box = box; ToClient = toClient; Depth = depth; Clips = parents }
+                let previous = match pending.TryGetValue box.nodeId with true, xs -> xs | _ -> []
+                pending.[box.nodeId] <- viewport :: previous
+            else
+                let childClips =
+                    if clip && box.tag <> "html" && box.tag <> "body" then (depth, port) :: parents else parents
+                let sx, sy = Map.tryFind box.nodeId doc.InnerScroll |> Option.defaultValue (0.0, 0.0)
+                for child in box.children do
+                    walk (x - sx) (y - sy) (fixedAncestor || fixedHere) matrix (depth + 1) childClips child
+    walk -doc.ScrollX -doc.ScrollY false None 0 [] root
+    { ScrollLeft = doc.ScrollX; ScrollTop = doc.ScrollY; InnerOffsets = doc.InnerScroll; ByNode = byNode; PendingSvg = pending }
+
+let private clientBoxes reason (doc: Document) =
+    // Even a cache hit must flush a DOM/style/resource change before returning geometry.
+    let root = ensureLayout reason doc
+    match doc.ClientBoxes with
+    | Some index when index.ScrollLeft = doc.ScrollX && index.ScrollTop = doc.ScrollY &&
+                      obj.ReferenceEquals(index.InnerOffsets, doc.InnerScroll) -> index
+    | _ ->
+        let index = indexClientBoxes doc root
+        doc.ClientBoxes <- Some index
+        index
+
+let private fragmentsFor doc (index: ClientBoxIndex) (node: DomNode) =
+    match index.ByNode.TryGetValue node.id with
+    | true, entry -> true, entry
+    | miss when index.PendingSvg.Count = 0 -> miss
+    | _ ->
+        let rec expandAncestor (parent: DomNode option) =
+            match parent with
+            | Some p ->
+                match index.PendingSvg.TryGetValue p.id with
+                | true, viewports ->
+                    for vp in List.rev viewports do
+                        SvgLayout.boxes (svgScene doc vp.Box) vp.ToClient vp.Depth asClientRect vp.Clips (fun id depth bounds port clips ->
+                            addClientFragment index.ByNode id depth bounds port clips)
+                    index.PendingSvg.Remove p.id |> ignore
+                | _ -> expandAncestor p.parent
+            | None -> ()
+        expandAncestor node.parent
+        index.ByNode.TryGetValue node.id
+
+let intersectionBoxes (doc: Document) (ids: Set<int>) =
+    let indexed = clientBoxes "intersection" doc
+    let mutable boxes = Map.empty
+    for id in ids do
+        match Map.tryFind id doc.Nodes with
+        | Some node ->
+            match fragmentsFor doc indexed node with
+            | true, entry -> boxes <- Map.add id entry.Fragments boxes
+            | _ -> ()
+        | None -> ()
+    boxes
+
+/// getBoundingClientRect and intersection entries use the same viewport space.
 let layoutNode (doc: Document) (node: DomNode) : float * float * float * float =
-    let root = ensureLayout doc
     if not (connected doc node) then 0.0, 0.0, 0.0, 0.0
     else
-        let mutable found = None
-        let rec visit ax ay (box: IncrementalLayout.MLayoutBox) =
-            let x, y = ax + box.x, ay + box.y
-            if box.nodeId = node.id then
-                match found with
-                | None -> found <- Some (x, y, x + box.width, y + box.height)
-                | Some (left, top, right, bottom) ->
-                    found <- Some (min left x, min top y, max right (x + box.width), max bottom (y + box.height))
-            for child in box.children do visit x y child
-        visit 0.0 0.0 root
-        match found with
-        | Some (left, top, right, bottom) ->
-            let fixedPosition =
-                Map.tryFind node.id doc.Cache
-                |> Option.exists (fun entry -> entry.box.style.Position = Style.Fixed)
-            let offsetX, offsetY = if fixedPosition then 0.0, 0.0 else doc.ScrollX, doc.ScrollY
-            left - offsetX, top - offsetY, right - left, bottom - top
-        | None -> 0.0, 0.0, 0.0, 0.0
+        match fragmentsFor doc (clientBoxes "geometry" doc) node with
+        | true, entry -> let b = entry.Bounds in b.x, b.y, b.width, b.height
+        | _ -> 0.0, 0.0, 0.0, 0.0
 
-/// Non-rendered subtrees (head, display:none) have no layout-cache entries.
-/// Evaluate their selectors on demand using the same cascade as layout, without
-/// retaining another DOM tree. Only :has selectors need descendant projections.
-let private hiddenComputedStyle (doc: Document) (target: DomNode) =
-    let includeDescendants = Cascade.stylesheetUsesHas doc.Sheet
-    let rec project descendants (node: DomNode) =
-        match node.kind with
-        | TextNode text -> Dom.Text text
-        | CommentNode text -> Dom.Comment text
-        | ElementNode (tag, attrs, _, _) ->
-            let children =
-                if descendants then MutableDom.effectiveChildren node |> List.map (project true)
-                else []
-            Dom.Element (tag, node.namespaceKind, Map.toList attrs, children)
+/// Resolve styles along the target's ancestry without constructing boxes. Selector
+/// projections are shared within this read, not retained across DOM mutations.
+let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) layoutCurrent (target: DomNode) =
+    let deep = Cascade.stylesheetUsesHas doc.Sheet || Cascade.siblingReadsChildren doc.Sheet
+    let projections = Dictionary<int, Dom.Node>()
+    let rec project (node: DomNode) =
+        match projections.TryGetValue node.id with
+        | true, elem -> elem
+        | _ ->
+            let elem =
+                match node.kind with
+                | TextNode text -> Dom.Text text
+                | CommentNode text -> Dom.Comment text
+                | ElementNode (tag, attrs, _, _) ->
+                    let children = if deep then MutableDom.effectiveChildren node |> List.map project else []
+                    Dom.Element (tag, node.namespaceKind, Map.toList attrs, children)
+            projections.[node.id] <- elem
+            elem
     let tag (node: DomNode) =
         match node.kind with ElementNode (name, _, _, _) -> Some name | _ -> None
     let siblings (node: DomNode) =
@@ -913,37 +1360,18 @@ let private hiddenComputedStyle (doc: Document) (target: DomNode) =
     let rec focusedDescendant (node: DomNode) =
         MutableDom.effectiveChildren node |> List.exists (fun child ->
             child.interactiveState.IsFocused || focusedDescendant child)
-    let rec compute (node: DomNode) =
-        match Map.tryFind node.id doc.Cache with
-        | Some entry -> entry.box.computed
-        | None ->
-            let lineage = ancestors node
-            let parentComputed =
-                match node.parent with
-                | Some parent when not (obj.ReferenceEquals(parent, doc.DocumentNode)) -> compute parent
-                | _ -> Map.empty
-            let fontSize =
-                match Map.tryFind "font-size" parentComputed with
-                | Some (CssParser.Length (px, "px")) -> px
-                | _ -> Units.Context.defaults.FontSize
-            let rootFont =
-                match Map.tryFind doc.Root.id doc.Cache with
-                | Some entry ->
-                    match Map.tryFind "font-size" entry.box.computed with
-                    | Some (CssParser.Length (px, "px")) -> px
-                    | _ -> Units.Context.defaults.RootFontSize
-                | None -> Units.Context.defaults.RootFontSize
-            let ctx =
-                { Units.Context.defaults with
-                    ViewportWidth = doc.ViewWidth; ViewportHeight = doc.ViewHeight
-                    ContainingWidth = Some doc.ViewWidth
-                    QuirksMode = doc.QuirksMode; FontSize = fontSize; RootFontSize = rootFont }
-            let sibling, preceding, following = siblings node
+    let rec compute parentComputed (ctx: Units.Context) lineage ancestorPositions nodes =
+        match nodes with
+        | [] -> parentComputed
+        | node :: rest ->
+            let elem = project node
+            let sibling, preceding, following =
+                if obj.ReferenceEquals(node, doc.Root) then None, [], [] else siblings node
             let context: Cascade.MatchContext =
-                { Ancestors = lineage |> List.map (project includeDescendants)
-                  AncestorSiblingCtxs = lineage |> List.map (fun n -> let sibling, _, _ = siblings n in sibling)
-                  PrecedingSiblings = preceding |> List.map (project includeDescendants)
-                  FollowingSiblings = following |> List.map (project includeDescendants)
+                { Ancestors = lineage
+                  AncestorSiblingCtxs = ancestorPositions
+                  PrecedingSiblings = preceding |> List.map project
+                  FollowingSiblings = following |> List.map project
                   SiblingCtx = sibling
                   ChildCount = MutableDom.effectiveChildren node |> List.filter (fun n ->
                       match n.kind with
@@ -952,17 +1380,47 @@ let private hiddenComputedStyle (doc: Document) (target: DomNode) =
                       | _ -> true) |> List.length
                   IsRoot = obj.ReferenceEquals(node, doc.Root)
                   HasFocusedDescendant = focusedDescendant node }
-            Cascade.computeElementStyle ctx doc.Sheet (project includeDescendants node)
-                parentComputed (Some node.interactiveState) sibling (Some context)
-    compute target
+            let computed =
+                match (if layoutCurrent then Map.tryFind node.id doc.Cache else None) with
+                | Some entry -> entry.box.computed
+                | None -> Cascade.computeElementStyleIndexed ctx indexed elem parentComputed (Some node.interactiveState) sibling (Some context) []
+            if rest.IsEmpty then computed else
+            let style = Cascade.valueToStyle ctx computed
+            let lh = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
+            let next = { ctx with FontSize = style.FontSize; LineHeight = lh }
+            let next = if obj.ReferenceEquals(node, doc.Root) then { next with RootFontSize = style.FontSize; RootLineHeight = lh } else next
+            compute computed next (elem :: lineage) (sibling :: ancestorPositions) rest
+    let ctx = { Units.Context.defaults with ViewportWidth = doc.ViewWidth; ViewportHeight = doc.ViewHeight; QuirksMode = doc.QuirksMode }
+    compute Map.empty ctx [] [] (List.rev (target :: ancestors target))
+
+let private paddingSide = function
+    | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" -> true
+    | _ -> false
+
+// CSSOM exposes used padding for a rendered box. A percentage cannot be
+// serialized from its computed tokens; its basis is the containing block.
+let private readLaidOutStyle name (entry: IncrementalLayout.CacheEntry) =
+    if paddingSide name && entry.box.style.Display <> Style.DisplayNone && entry.box.style.Display <> Style.Contents then
+        let sides = entry.box.style.BoxModel.Padding
+        let px = match name with "padding-top" -> sides.Top | "padding-right" -> sides.Right | "padding-bottom" -> sides.Bottom | _ -> sides.Left
+        Cascade.valueToString (CssParser.Length (px, "px"))
+    else entry.box.computed |> Map.tryFind name |> Option.map Cascade.valueToString |> Option.defaultValue ""
 
 let computedStyle (doc: Document) (node: DomNode) (property: string) =
-    ignore (ensureLayout doc)
+    match doc.TraceLayout with
+    | Some trace ->
+        trace ("read-style " + property + " node=" + traceNode node +
+               " parent=" + (node.parent |> Option.map traceNode |> Option.defaultValue "-") +
+               " class=" + (getAttribute node "class" |> Option.defaultValue "") +
+               " style=" + (getAttribute node "style" |> Option.defaultValue ""))
+    | None -> ()
+    refreshResources doc
     if not (connected doc node) then ""
     else
         let normalized = property.Trim()
         let name =
             if normalized = "cssFloat" then "float"
+            elif normalized.StartsWith("--") then normalized
             elif normalized |> Seq.exists System.Char.IsUpper then
                 let text = System.Text.StringBuilder(normalized.Length + 4)
                 for ch in normalized do
@@ -972,11 +1430,35 @@ let computedStyle (doc: Document) (node: DomNode) (property: string) =
                     else text.Append(ch) |> ignore
                 text.ToString()
             else normalized.ToLowerInvariant()
-        let computed =
+        let layoutCurrent = doc.Layout.IsSome && not doc.Root.subtreeDirty
+        let index () =
+            useUserAgentOrigin ()
+            Cascade.indexStylesheetWithOriginsReused doc.Sheet Cascade.documentUaRuleCount Cascade.documentUserRuleCount
+        let afterLayout () =
             match Map.tryFind node.id doc.Cache with
-            | Some entry -> entry.box.computed
-            | None -> hiddenComputedStyle doc node
-        computed |> Map.tryFind name |> Option.map Cascade.valueToString |> Option.defaultValue ""
+            | Some entry -> readLaidOutStyle name entry
+            | None -> styleForRead doc (index ()) true node |> Map.tryFind name |> Option.map Cascade.valueToString |> Option.defaultValue ""
+        if layoutCurrent then afterLayout () else
+        let flush () =
+            ignore (ensureLayout (if doc.TraceLayout.IsSome then "computedStyle:" + property else "computedStyle") doc)
+            afterLayout ()
+        let paintOrInherited =
+            match name with
+            | "color" | "background-color" | "opacity" | "visibility" | "direction"
+            | "font-family" | "font-weight" | "font-style" | "text-align" -> true
+            | _ -> name.StartsWith("--")
+        if not (paintOrInherited || paddingSide name) then flush () else
+        let indexed = index ()
+        let rec shadowContext (n: DomNode) =
+            n.shadowRoot.IsSome || (match n.parent with Some parent -> shadowContext parent | None -> false)
+        if not indexed.ContainerRules.IsEmpty || shadowContext node then flush () else
+        let computed = styleForRead doc indexed false node
+        let value = Map.tryFind name computed
+        if paintOrInherited then value |> Option.map Cascade.valueToString |> Option.defaultValue "" else
+        match value |> Option.map (Cascade.resolveVar computed) with
+        | Some (CssParser.Length (n, "px")) -> Cascade.valueToString (CssParser.Length (n, "px"))
+        | Some (CssParser.Length (0., "")) -> "0px"
+        | _ -> flush ()
 
 // Layout coordinates are local to the parent, exactly as in Paint.paintBoxWithContext.
 // The traversal follows painter stacking order and visits overflow-visible descendants
@@ -1000,48 +1482,16 @@ let private hit (doc: Document) vx vy =
         if box.style.Display <> Style.DisplayNone then
             let fixedHere = box.style.Position = Style.Fixed && not fixedAncestor
             let x, y = ax + box.x, ay + box.y
-            let mutable hx = px - (if fixedHere then doc.ScrollX else 0.0)
-            let mutable hy = py - (if fixedHere then doc.ScrollY else 0.0)
-            let mutable invertible = true
+            let px = px - (if fixedHere then doc.ScrollX else 0.0)
+            let py = py - (if fixedHere then doc.ScrollY else 0.0)
             let visible = box.style.Visibility <> Some Style.VisibilityHidden && box.style.Visibility <> Some Style.VisibilityCollapse
-            if visible then
-                match box.style.Transform with
-                | Some transforms ->
-                    let oxPct, oyPct = box.style.TransformOrigin |> Option.defaultValue (50.0, 50.0)
-                    let ox, oy = x + box.width * oxPct / 100.0, y + box.height * oyPct / 100.0
-                    hx <- hx - ox; hy <- hy - oy
-                    for transform in transforms do
-                        match transform with
-                        | Style.Translate (tx, ty) | Style.Translate3d (tx, ty, _) -> hx <- hx - tx; hy <- hy - ty
-                        | Style.TranslatePercent (tx, ty) -> hx <- hx - box.width * tx / 100.0; hy <- hy - box.height * ty / 100.0
-                        | Style.Scale (sx, sy) | Style.Scale3d (sx, sy, _) ->
-                            if sx = 0.0 || sy = 0.0 then invertible <- false
-                            else hx <- hx / sx; hy <- hy / sy
-                        | Style.Rotate degrees ->
-                            let angle = degrees * System.Math.PI / 180.0
-                            let c, s = System.Math.Cos angle, System.Math.Sin angle
-                            let nx, ny = c * hx + s * hy, -s * hx + c * hy
-                            hx <- nx; hy <- ny
-                        | Style.Skew (sx, sy) ->
-                            let a = System.Math.Tan (sx * System.Math.PI / 180.0)
-                            let b = System.Math.Tan (sy * System.Math.PI / 180.0)
-                            let det = 1.0 - a * b
-                            if det = 0.0 then invertible <- false
-                            else
-                                let nx, ny = (hx - a * hy) / det, (hy - b * hx) / det
-                                hx <- nx; hy <- ny
-                        | Style.Matrix (a, b, c, d, e, f) ->
-                            let det = a * d - b * c
-                            if det = 0.0 then invertible <- false
-                            else
-                                let tx, ty = hx - e, hy - f
-                                let nx, ny = (d * tx - c * ty) / det, (a * ty - b * tx) / det
-                                hx <- nx; hy <- ny
-                        | Style.Perspective _ -> ()
-                    hx <- hx + ox; hy <- hy + oy
-                | None -> ()
-            let px, py = hx, hy
-            let clipped = clipped || not invertible
+            let px,py,clipped =
+                match boxTransform box x y with
+                | Some matrix ->
+                    match Svg.Geometry.invertPoint matrix (px,py) with
+                    | Some (hx,hy) -> hx,hy,clipped
+                    | None -> px,py,true
+                | None -> px,py,clipped
             let inside = px >= x && px < x + box.width && py >= y && py < y + box.height
             let mutable start = 0
             if box.tag = "text" && box.nodeId > 0 then
@@ -1113,12 +1563,25 @@ let private hit (doc: Document) vx vy =
                 if child.style.Position = Style.Static then 0
                 else
                     match child.style.ZIndex with Some z when z < 0 -> -1 | Some z when z > 0 -> 1 | _ -> 0
-            if box.children |> List.exists (fun child -> bucket child <> 0) then
+            let sx, sy = Map.tryFind box.nodeId doc.InnerScroll |> Option.defaultValue (0.0, 0.0)
+            if box.tag = "svg" then
+                if not childClipped && inside then
+                    match SvgLayout.hit (svgScene doc box) (px-x) (py-y) with
+                    | Some shape ->
+                        match Map.tryFind shape.nodeId doc.Nodes with
+                        | Some node ->
+                            target <- Some node
+                            textHit <- None
+                            localDistance <- System.Double.MaxValue
+                            localText <- None
+                        | None -> ()
+                    | None -> ()
+            elif box.children |> List.exists (fun child -> bucket child <> 0) then
                 let ordered = box.children |> List.mapi (fun i child -> i, child)
                               |> List.sortBy (fun (i, child) -> bucket child, (if bucket child = 0 then 0 else child.style.ZIndex |> Option.defaultValue 0), i)
-                for _, child in ordered do walk x y (fixedAncestor || fixedHere) childClipped px py child
+                for _, child in ordered do walk (x - sx) (y - sy) (fixedAncestor || fixedHere) childClipped px py child
             else
-                for child in box.children do walk x y (fixedAncestor || fixedHere) childClipped px py child
+                for child in box.children do walk (x - sx) (y - sy) (fixedAncestor || fixedHere) childClipped px py child
     match doc.Layout with Some root -> walk 0.0 0.0 false false px py root | None -> ()
     target, (if textHit.IsSome then textHit
              elif doc.Selecting then if localText.IsSome then localText else nearestText
@@ -1198,8 +1661,9 @@ let private fragmentPosition (doc: Document) fragment =
     match doc.Layout with Some root -> walk 0.0 0.0 root | None -> ()
     found
 
-let inputWithEvents (doc: Document) (dispatch: DomNode -> DomNode option -> string -> bool -> bool -> bool) event : VmWire.InputResult =
-    ignore (ensureLayout doc)
+let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (dispatch: DomNode -> DomNode option -> string -> bool -> bool -> bool) event : VmWire.InputResult =
+    ignore (ensureLayout "input" doc)
+    layoutReady ()
     let invalidationVersion = doc.InvalidationVersion
     let mutable handled, layoutDirty, paintDirty = false, false, false
     let mutable hoveredLink = href (link doc.Hovered)
@@ -1218,7 +1682,7 @@ let inputWithEvents (doc: Document) (dispatch: DomNode -> DomNode option -> stri
             if url.StartsWith("#") then
                 if url.Length = 1 then scroll <- Some 0.0
                 else scroll <- fragmentPosition doc (url.Substring(1))
-            else navigate <- Some (doc.Host.Resolve doc.BaseUrl url)
+            else navigate <- Some (doc.Host.Resolve (documentBaseUrl doc) url)
     let rec activeChain value (node: MutableDom.DomNode) =
         MutableDom.setActive node value
         match node.parent with
@@ -1235,6 +1699,26 @@ let inputWithEvents (doc: Document) (dispatch: DomNode -> DomNode option -> stri
             doc.Selection <- Some { selection with Focus = pos }; paintDirty <- true
         | _ -> ()
     match event with
+    | VmWire.Wheel (x, y, dy) ->
+        let node, _ = hit doc x y
+        let rec scrollAncestor current =
+            match current with
+            | None -> false
+            | Some (n: DomNode) ->
+                match Map.tryFind n.id doc.Cache with
+                | Some entry when entry.box.style.OverflowY = Some Style.Auto || entry.box.style.OverflowY = Some Style.Scroll ->
+                    let box = entry.box
+                    let bottom = box.children |> List.fold (fun acc child -> max acc (child.y + child.height)) 0.0
+                    let sx, sy = Map.tryFind n.id doc.InnerScroll |> Option.defaultValue (0.0, 0.0)
+                    let next = max 0.0 (min (max 0.0 (bottom - box.height)) (sy + dy))
+                    if next <> sy then
+                        doc.InnerScroll <- Map.add n.id (sx, next) doc.InnerScroll
+                        true
+                    else scrollAncestor n.parent
+                | _ -> scrollAncestor n.parent
+        if scrollAncestor node then
+            handled <- true
+            paintDirty <- true
     | VmWire.LinkAt (x, y) ->
         let node, _ = hit doc x y
         hoveredLink <- href (link node)
@@ -1355,9 +1839,9 @@ let inputWithEvents (doc: Document) (dispatch: DomNode -> DomNode option -> stri
     // Fragment-only targets stay document-local in the interaction protocol.
     let resolvedHoveredLink =
         if hoveredLink = "" || hoveredLink.StartsWith("#") then hoveredLink
-        else doc.Host.Resolve doc.BaseUrl hoveredLink
+        else doc.Host.Resolve (documentBaseUrl doc) hoveredLink
     { Handled = handled; LayoutDirty = layoutDirty; PaintDirty = paintDirty; HoveredLink = resolvedHoveredLink
       Navigate = navigate; ScrollY = scroll; Clipboard = clipboard }
 
 let input (doc: Document) event =
-    inputWithEvents doc (fun _ _ _ _ _ -> true) event
+    inputWithEvents doc ignore (fun _ _ _ _ _ -> true) event

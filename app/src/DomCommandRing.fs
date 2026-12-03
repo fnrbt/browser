@@ -476,25 +476,27 @@ let parentFlush (nodeId: int64) : int64 =
 let childCountFlush (nodeId: int64) : int64 =
     flushIfDirty ()
     match nodeOf nodeId with
-    | Some n -> int64 n.children.Length
+    | Some n -> int64 n.childCount
     | None -> 0L
+
+let private packNode (node: DomNode) =
+    let kind =
+        match node.kind with
+        | ElementNode _ -> 1L
+        | TextNode _ -> 3L
+        | CommentNode _ -> 8L
+    (kind <<< 32) ||| idForNode node
 
 /// childAt: returns (nodeKind <<< 32) ||| childId so the shell picks the right
 /// prototype without a second crossing. Kinds: 1=element, 3=text, 8=comment.
 let childAtFlush (nodeId: int64) (index: int64) : int64 =
     flushIfDirty ()
     match nodeOf nodeId with
-    | Some n ->
-        if index >= 0L && index < int64 n.children.Length then
-            let child = n.children.[int index]
-            let kind =
-                match child.kind with
-                | ElementNode _ -> 1L
-                | TextNode _ -> 3L
-                | CommentNode _ -> 8L
-            (kind <<< 32) ||| idForNode child
-        else 0L
-    | None -> 0L
+    | Some n when index >= 0L && index <= int64 System.Int32.MaxValue ->
+        match Browser.MutableDom.tryChildAt n (int index) with
+        | Some child -> packNode child
+        | None -> 0L
+    | _ -> 0L
 
 /// Scoped querySelector (root = the given node).
 let queryScopedFlush (nodeId: int64) (selectorChain: int64) : int64 =
@@ -587,47 +589,14 @@ let tagNameFlush (nodeId: int64) : int64 =
         chainOfString text
     | None -> 0L
 
-/// nextSibling: packed (kind <<< 32) ||| id, or 0.
-let nextSiblingFlush (nodeId: int64) : int64 =
+let private siblingFlush adjacent nodeId =
     flushIfDirty ()
-    match nodeOf nodeId with
-    | Some n ->
-        match n.parent with
-        | Some p ->
-            let idx = p.children |> List.tryFindIndex (fun c -> c.id = n.id)
-            match idx with
-            | Some i when i + 1 < p.children.Length ->
-                let sib = p.children.[i + 1]
-                let kind =
-                    match sib.kind with
-                    | ElementNode _ -> 1L
-                    | TextNode _ -> 3L
-                    | CommentNode _ -> 8L
-                (kind <<< 32) ||| idForNode sib
-            | _ -> 0L
-        | None -> 0L
+    match nodeOf nodeId |> Option.bind adjacent with
+    | Some sibling -> packNode sibling
     | None -> 0L
 
-/// previousSibling: packed (kind <<< 32) ||| id, or 0.
-let prevSiblingFlush (nodeId: int64) : int64 =
-    flushIfDirty ()
-    match nodeOf nodeId with
-    | Some n ->
-        match n.parent with
-        | Some p ->
-            let idx = p.children |> List.tryFindIndex (fun c -> c.id = n.id)
-            match idx with
-            | Some i when i > 0 ->
-                let sib = p.children.[i - 1]
-                let kind =
-                    match sib.kind with
-                    | ElementNode _ -> 1L
-                    | TextNode _ -> 3L
-                    | CommentNode _ -> 8L
-                (kind <<< 32) ||| idForNode sib
-            | _ -> 0L
-        | None -> 0L
-    | None -> 0L
+let nextSiblingFlush (nodeId: int64) : int64 = siblingFlush getNextSibling nodeId
+let prevSiblingFlush (nodeId: int64) : int64 = siblingFlush getPreviousSibling nodeId
 
 /// cloneNode: clones the subtree managed-side; returns packed (kind <<< 32) ||| id.
 let cloneNodeFlush (nodeId: int64) (deep: int64) : int64 =
@@ -636,12 +605,7 @@ let cloneNodeFlush (nodeId: int64) (deep: int64) : int64 =
     | Some n, Some factory ->
         let clone = cloneNode factory n (deep <> 0L)
         notifyImagesIn clone
-        let kind =
-            match clone.kind with
-            | ElementNode _ -> 1L
-            | TextNode _ -> 3L
-            | CommentNode _ -> 8L
-        (kind <<< 32) ||| idForNode clone
+        packNode clone
     | _ -> 0L
 
 // template.content: per-template cached fragment. Children the parser/innerHTML
@@ -687,7 +651,7 @@ let hasAttributeFlush (nodeId: int64) (nameChain: int64) : int64 =
 let containsFlush (nodeId: int64) (otherId: int64) : int64 =
     flushIfDirty ()
     match nodeOf nodeId, nodeOf otherId with
-    | Some a, Some b -> if a.id = b.id || contains a b then 1L else 0L
+    | Some a, Some b -> if contains a b then 1L else 0L
     | _ -> 0L
 
 /// isConnected (1/0): attached to the live document tree.

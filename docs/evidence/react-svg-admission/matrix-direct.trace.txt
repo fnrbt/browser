@@ -1,0 +1,25 @@
+heavy: slot 0, 7 GiB available: env JS_FSHARP_LAYOUT_BENCH_TRACE=1 JS_PERFMAP=1 JS_GC_FAULT_LIB=/var/tmp/browser-svg-fixes.60gYhC/fault.so dotnet experiments/fcs-renderer/FSharpLayoutCompiler/bin/Debug/net10.0/FSharpLayoutCompiler.dll --benchmark-fsharp-layout-entry-many matrixAlias 1 engine/DrawOp.fs engine/SvgPath.fs engine/Svg.fs /tmp/MatrixAliasProbe.fs
+[fsharp-layout-bench] parse-start at 19ms
+[fsharp-layout-bench] parse-done at 68ms
+[fsharp-layout-bench] highlang-done lowerMs=10328 at 10398ms
+[snapshot] shared code image: 1 segment(s), 3.9 MB mapped read-only at 0x560000000000 from /home/dave/Dev/browser/experiments/fcs-renderer/FSharpLayoutCompiler/bin/Debug/net10.0/js-runtime-blv4.fsharp+javascript.snap; private code at 0x560000400000; 41 import slots (18 filled at registration)
+[snapshot] loaded /home/dave/Dev/browser/experiments/fcs-renderer/FSharpLayoutCompiler/bin/Debug/net10.0/js-runtime-blv4.fsharp+javascript.snap
+Heap initialized. AllocPtr = 0x5000000005D8, HeapBase = 0x5000000005D0, ContextBase = 0x500000000000
+[jit-region] exec base = 0x560000400000
+  compiled native_microtask_checkpoint_managed (459 bytes) @ 0x560000400000
+  compiled microtask_checkpoint (443 bytes) @ 0x5600004001CB
+[init] heap+jit=234ms builtins=11ms ic=31ms prelude=0ms total=276ms
+[snapshot] restored QuoteLang runtime extension thunks=0
+[perfmap] wrote 692 symbols (704 builtin, 0 batch, 0 js) to /tmp/perf-1009930.map
+[fsharp-layout-bench] jit-init-done at 10800ms
+[compile-ir] stage=cps
+[compile-ir] stage=linearity
+[compile-ir] stage=lower
+[compile-ir] stage=codegen
+[jit-codegen] 14 functions compiled in 347ms
+[jit-codegen] total=539ms (compile=493ms emit=46ms) blocks=3625 codeSize=58190
+[compile-ir] timing: cps=663ms linearity=60ms lower=430ms codegen=546ms total=1699ms code=58190 labels=1667 codeHash=72F3B45307B7F2A1 maskedHash=518DB786E65A3F58
+[perfmap] wrote 2350 symbols (704 builtin, 0 batch, 1658 js) to /tmp/perf-1009930.map
+[fsharp-layout-bench] compile-done compileMs=1733.473 at 12537ms
+[fsharp-layout-bench] run-done runMs=7.954 at 12547ms
+fsharp-layout-entry-benchmark inputs=engine/DrawOp.fs,engine/SvgPath.fs,engine/Svg.fs,/tmp/MatrixAliasProbe.fs entry=matrixAlias wholeProgram=false iterations=1 lowerMs=10328 compileMs=1733.473 elapsedMs=7.954 runsPerSec=125.73 checksum=41

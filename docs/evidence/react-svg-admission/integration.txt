@@ -1,0 +1,18 @@
+PASS SVG client bounds, shape hits, stacking, transforms, fill and stroke cascade
+PASS flex used padding, wheel extents, sibling/grid sizing, viewport transitions and boxless/out-of-flow children
+PASS engine-vm location: repeated reads, synchronous history, fresh document, user getter; tag 17 once per distinct non-href part and URL
+[engine-diff-summary] ok 0 51 51 110.7 15.5
+path interior (0, 0, 255)
+triangle exterior (255, 255, 255)
+group origin (255, 255, 255)
+transformed group (0, 0, 255)
+scaled symbol (0, 0, 255)
+click target (255, 0, 0)
+Click handled: 1
+Click handled: 1
+path interior (0, 0, 255)
+triangle exterior (255, 255, 255)
+group origin (255, 255, 255)
+transformed group (0, 0, 255)
+scaled symbol (0, 0, 255)
+click target (0, 170, 68)

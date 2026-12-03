@@ -1,0 +1,253 @@
+heavy: slot 0, 7 GiB available: env PROBE_APP=/home/dave/Dev/browser/app/bin/Debug/net10.0 dotnet fsi /var/tmp/react-gap.8FBJpw/gap.fsx
+MARK start 3870063219138 0.0017
+MARK html 3870413346475 0.3518
+[fetch] https://www.googletagmanager.com/gtag/js?id=G-B1E83PJ3RT
+MARK session 3873048870080 2.9873
+BUCKET startup parent.worker-start 430.87 1
+BUCKET startup detail.native-parent.dispatch 23.24 125
+BUCKET startup detail.native-parent.handler 609.51 125
+BUCKET startup transport.request 2.24 1
+BUCKET startup transport.worker-handoff 4.55 1
+BUCKET startup worker.parse-request 6.47 1
+BUCKET startup detail.cpu.parse-request 5.81 254
+BUCKET startup worker.pre-vm 26.38 1
+BUCKET startup detail.cpu.pre-vm 25.78 875
+BUCKET startup worker.vm.thread-start 141.34 13
+BUCKET startup detail.cpu.vm.thread-start 125.68 1815
+BUCKET startup worker.vm.thunk-init 22.81 2
+BUCKET startup detail.cpu.vm.thunk-init 18.09 222
+BUCKET startup worker.vm.open 15.74 1
+BUCKET startup detail.cpu.vm.open 19.38 43
+BUCKET startup worker.vm.thread-exit 0.10 2
+BUCKET startup detail.cpu.vm.thread-exit 0.09 0
+BUCKET startup worker.vm-response-read 0.02 2
+BUCKET startup detail.cpu.vm-response-read 0.02 0
+BUCKET startup worker.jit-call-other 7.61 11
+BUCKET startup detail.cpu.jit-call-other 2.86 246
+BUCKET startup worker.between-vm-calls 0.96 1
+BUCKET startup detail.cpu.between-vm-calls 0.97 12
+BUCKET startup worker.vm.drive 1112.70 1
+BUCKET startup detail.cpu.vm.drive 870.11 19196
+BUCKET startup detail.native-during.vm.drive 728.65 125
+BUCKET startup worker.post-vm 0.54 1
+BUCKET startup detail.cpu.post-vm 0.54 2
+BUCKET startup worker.collect-effects 1.15 1
+BUCKET startup detail.cpu.collect-effects 1.15 19
+BUCKET startup worker.encode-response 0.24 1
+BUCKET startup detail.cpu.encode-response 0.25 1
+BUCKET startup worker.hostquery-marshal 107.99 0
+BUCKET startup detail.worker.request-thread-alloc 0.00 1
+BUCKET startup native.query.resolve-url 46.78 51
+BUCKET startup native.query.script-ready 25.74 29
+BUCKET startup native.query.fetch-resource 25.72 1
+BUCKET startup native.query.load-font-face 618.61 38
+BUCKET startup native.query.location 2.46 5
+BUCKET startup native.query.match-media 9.34 1
+BUCKET startup transport.response 2.45 1
+BUCKET startup transport.parent-wakeup 0.22 1
+BUCKET startup parent.decode-snapshot 4.17 1
+BUCKET startup parent.decode-result 0.00 1
+Loading image: https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_child.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_child.png&w=640&q=75
+Loading image: https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_child_clicked.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_child_clicked.png&w=640&q=75
+Loading image: https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_parent.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_parent.png&w=640&q=75
+Loading image: https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_parent_clicked.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_parent_clicked.png&w=640&q=75
+Loading image: https://react.dev/images/brand/react-foundation-light.svg
+[fetch] https://react.dev/images/brand/react-foundation-light.svg
+Loading image: https://react.dev/images/brand/react-foundation-dark.svg
+[fetch] https://react.dev/images/brand/react-foundation-dark.svg
+Loading image: https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_parent_clicked.dark.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_parent_clicked.dark.png&w=640&q=75
+Loading image: https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_parent.dark.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_parent.dark.png&w=640&q=75
+Loading image: https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_child_clicked.dark.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_child_clicked.dark.png&w=640&q=75
+Loading image: https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_child.dark.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_child.dark.png&w=640&q=75
+Loading image: https://react.dev/_next/image?url=%2Fimages%2Fuwu.png&w=64&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fuwu.png&w=64&q=75
+MARK frame0 3877700546639 7.6390
+BUCKET frame0 detail.native-parent.dispatch 10.58 37
+BUCKET frame0 detail.native-parent.handler 282.17 37
+BUCKET frame0 transport.request 0.06 1
+BUCKET frame0 transport.worker-handoff 0.20 1
+BUCKET frame0 worker.parse-request 0.02 1
+BUCKET frame0 detail.cpu.parse-request 0.02 0
+BUCKET frame0 worker.pre-vm 2.61 1
+BUCKET frame0 detail.cpu.pre-vm 1.09 3
+BUCKET frame0 worker.vm.thread-start 0.03 1
+BUCKET frame0 detail.cpu.vm.thread-start 0.03 0
+BUCKET frame0 worker.vm.thunk-init 0.07 1
+BUCKET frame0 detail.cpu.vm.thunk-init 0.07 0
+BUCKET frame0 worker.vm.frame.resources 352.36 2
+BUCKET frame0 detail.cpu.vm.frame.resources 426.77 2803
+BUCKET frame0 detail.native-during.vm.frame.resources 305.76 15
+BUCKET frame0 worker.vm.frame.style-layout 3539.15 1
+BUCKET frame0 detail.cpu.vm.frame.style-layout 3015.74 1727
+BUCKET frame0 worker.vm.frame.paint 191.69 1
+BUCKET frame0 detail.cpu.vm.frame.paint 176.15 55
+BUCKET frame0 worker.vm.frame.settle-check 1.53 1
+BUCKET frame0 detail.cpu.vm.frame.settle-check 3.65 7
+BUCKET frame0 detail.native-during.vm.frame.settle-check 20.65 22
+BUCKET frame0 worker.vm.frame.serialize 43.33 1
+BUCKET frame0 detail.cpu.vm.frame.serialize 36.61 880
+BUCKET frame0 worker.vm.frame.commit 1.45 1
+BUCKET frame0 detail.cpu.vm.frame.commit 1.36 399
+BUCKET frame0 worker.vm.thread-exit 0.03 1
+BUCKET frame0 detail.cpu.vm.thread-exit 0.03 0
+BUCKET frame0 worker.vm-response-read 1.10 1
+BUCKET frame0 detail.cpu.vm-response-read 1.05 399
+BUCKET frame0 worker.post-vm 0.01 1
+BUCKET frame0 detail.cpu.post-vm 0.01 0
+BUCKET frame0 worker.collect-effects 0.12 1
+BUCKET frame0 detail.cpu.collect-effects 0.12 0
+BUCKET frame0 worker.encode-response 3.53 1
+BUCKET frame0 detail.cpu.encode-response 3.40 1282
+BUCKET frame0 worker.hostquery-marshal 104.71 0
+BUCKET frame0 detail.worker.request-thread-alloc 0.00 1
+BUCKET frame0 native.query.font-catalog 10.73 1
+BUCKET frame0 native.query.font-match 252.00 1
+BUCKET frame0 native.query.font-face-bytes 43.03 13
+BUCKET frame0 native.query.resolve-url 8.59 11
+BUCKET frame0 native.query.poll-image 12.06 11
+BUCKET frame0 transport.response 4.20 1
+BUCKET frame0 transport.parent-wakeup 0.06 1
+BUCKET frame0 parent.decode-snapshot 1.48 1
+BUCKET frame0 parent.decode-result 59.73 1
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_child.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_child_clicked.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_parent.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_parent_clicked.png&w=640&q=75
+[fetch] https://react.dev/images/brand/react-foundation-light.svg
+[fetch] https://react.dev/images/brand/react-foundation-dark.svg
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_parent_clicked.dark.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_parent.dark.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_child_clicked.dark.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fdocs%2Fdiagrams%2Fsharing_data_child.dark.png&w=640&q=75
+[fetch] https://react.dev/_next/image?url=%2Fimages%2Fuwu.png&w=64&q=75
+MARK probe0 3878103414232 8.0419
+BUCKET probe0 detail.native-parent.dispatch 7.32 11
+BUCKET probe0 detail.native-parent.handler 2.35 11
+BUCKET probe0 transport.request 0.05 1
+BUCKET probe0 transport.worker-handoff 0.09 1
+BUCKET probe0 worker.parse-request 0.04 1
+BUCKET probe0 detail.cpu.parse-request 0.04 0
+BUCKET probe0 worker.vm.thread-start 345.97 3
+BUCKET probe0 detail.cpu.vm.thread-start 322.22 1451
+BUCKET probe0 worker.jit-call-other 0.67 2
+BUCKET probe0 detail.cpu.jit-call-other 0.66 9
+BUCKET probe0 worker.between-vm-calls 0.27 1
+BUCKET probe0 detail.cpu.between-vm-calls 0.27 0
+BUCKET probe0 worker.vm.thunk-init 0.08 1
+BUCKET probe0 detail.cpu.vm.thunk-init 0.09 0
+BUCKET probe0 worker.vm.checkpoint 1.48 1
+BUCKET probe0 detail.cpu.vm.checkpoint 2.65 0
+BUCKET probe0 detail.native-during.vm.checkpoint 11.21 11
+BUCKET probe0 worker.vm.thread-exit 0.02 1
+BUCKET probe0 detail.cpu.vm.thread-exit 0.01 0
+BUCKET probe0 worker.vm-response-read 0.00 1
+BUCKET probe0 detail.cpu.vm-response-read 0.00 0
+BUCKET probe0 worker.post-vm 0.09 1
+BUCKET probe0 detail.cpu.post-vm 0.09 0
+BUCKET probe0 worker.collect-effects 0.11 1
+BUCKET probe0 detail.cpu.collect-effects 0.11 0
+BUCKET probe0 worker.encode-response 0.01 1
+BUCKET probe0 detail.cpu.encode-response 0.01 0
+BUCKET probe0 worker.hostquery-marshal 0.29 0
+BUCKET probe0 detail.worker.request-thread-alloc 0.00 1
+BUCKET probe0 native.query.poll-image 11.21 11
+BUCKET probe0 transport.response 0.08 1
+BUCKET probe0 transport.parent-wakeup 0.01 1
+BUCKET probe0 parent.decode-snapshot 39.87 1
+BUCKET probe0 parent.decode-result 0.03 1
+MARK frame1 3880647805545 10.5863
+BUCKET frame1 detail.native-parent.dispatch 35.91 255
+BUCKET frame1 detail.native-parent.handler 8.77 255
+BUCKET frame1 transport.request 0.05 1
+BUCKET frame1 transport.worker-handoff 0.41 1
+BUCKET frame1 worker.parse-request 0.05 1
+BUCKET frame1 detail.cpu.parse-request 0.05 1
+BUCKET frame1 worker.pre-vm 0.07 1
+BUCKET frame1 detail.cpu.pre-vm 0.07 0
+BUCKET frame1 worker.vm.thread-start 0.04 2
+BUCKET frame1 detail.cpu.vm.thread-start 0.04 0
+BUCKET frame1 worker.vm.thunk-init 0.14 2
+BUCKET frame1 detail.cpu.vm.thunk-init 0.14 0
+BUCKET frame1 worker.vm.turn 1766.43 1
+BUCKET frame1 detail.cpu.vm.turn 1435.25 16932
+BUCKET frame1 detail.native-during.vm.turn 177.57 255
+BUCKET frame1 worker.vm.thread-exit 0.04 2
+BUCKET frame1 detail.cpu.vm.thread-exit 0.03 0
+BUCKET frame1 worker.vm-response-read 0.22 2
+BUCKET frame1 detail.cpu.vm-response-read 0.22 0
+BUCKET frame1 worker.between-vm-calls 0.09 1
+BUCKET frame1 detail.cpu.between-vm-calls 0.09 0
+BUCKET frame1 worker.vm.frame.resources 0.34 2
+BUCKET frame1 detail.cpu.vm.frame.resources 0.35 0
+BUCKET frame1 worker.vm.frame.style-layout 29.93 1
+BUCKET frame1 detail.cpu.vm.frame.style-layout 27.18 13
+BUCKET frame1 worker.vm.frame.paint 303.52 1
+BUCKET frame1 detail.cpu.vm.frame.paint 275.72 891
+BUCKET frame1 worker.vm.frame.settle-check 0.06 1
+BUCKET frame1 detail.cpu.vm.frame.settle-check 0.09 0
+BUCKET frame1 worker.vm.frame.serialize 73.78 1
+BUCKET frame1 detail.cpu.vm.frame.serialize 72.52 92
+BUCKET frame1 worker.vm.frame.commit 0.41 1
+BUCKET frame1 detail.cpu.vm.frame.commit 0.43 37
+BUCKET frame1 worker.post-vm 0.02 1
+BUCKET frame1 detail.cpu.post-vm 0.02 0
+BUCKET frame1 worker.collect-effects 0.19 1
+BUCKET frame1 detail.cpu.collect-effects 0.19 1
+BUCKET frame1 worker.encode-response 3.11 1
+BUCKET frame1 detail.cpu.encode-response 3.03 1048
+BUCKET frame1 worker.hostquery-marshal 23.94 0
+BUCKET frame1 detail.worker.request-thread-alloc 0.00 1
+BUCKET frame1 native.query.poll-image 13.16 11
+BUCKET frame1 native.query.script-ready 9.32 4
+BUCKET frame1 native.query.location 125.64 205
+BUCKET frame1 native.query.resolve-url 18.37 26
+BUCKET frame1 native.query.match-media 11.08 9
+BUCKET frame1 transport.response 3.59 1
+BUCKET frame1 transport.parent-wakeup 0.06 1
+BUCKET frame1 parent.decode-snapshot 3.59 1
+BUCKET frame1 parent.decode-result 70.30 1
+MARK probe1 3880674318596 10.6128
+BUCKET probe1 transport.request 0.06 1
+BUCKET probe1 transport.worker-handoff 0.05 1
+BUCKET probe1 worker.parse-request 0.05 1
+BUCKET probe1 detail.cpu.parse-request 0.04 0
+BUCKET probe1 worker.vm.thread-start 7.50 3
+BUCKET probe1 detail.cpu.vm.thread-start 2.29 4
+BUCKET probe1 worker.jit-call-other 14.26 2
+BUCKET probe1 detail.cpu.jit-call-other 7.24 59
+BUCKET probe1 worker.between-vm-calls 0.07 1
+BUCKET probe1 detail.cpu.between-vm-calls 0.08 0
+BUCKET probe1 worker.vm.thunk-init 0.08 1
+BUCKET probe1 detail.cpu.vm.thunk-init 0.08 0
+BUCKET probe1 worker.vm.checkpoint 0.56 1
+BUCKET probe1 detail.cpu.vm.checkpoint 0.57 0
+BUCKET probe1 worker.vm.thread-exit 0.01 1
+BUCKET probe1 detail.cpu.vm.thread-exit 0.01 0
+BUCKET probe1 worker.vm-response-read 0.00 1
+BUCKET probe1 detail.cpu.vm-response-read 0.01 0
+BUCKET probe1 worker.post-vm 0.01 1
+BUCKET probe1 detail.cpu.post-vm 0.01 0
+BUCKET probe1 worker.collect-effects 0.03 1
+BUCKET probe1 detail.cpu.collect-effects 0.03 0
+BUCKET probe1 worker.encode-response 0.02 1
+BUCKET probe1 detail.cpu.encode-response 0.02 0
+BUCKET probe1 worker.hostquery-marshal 0.01 0
+BUCKET probe1 detail.worker.request-thread-alloc 0.00 1
+BUCKET probe1 transport.response 0.10 1
+BUCKET probe1 transport.parent-wakeup 0.04 1
+BUCKET probe1 parent.decode-snapshot 0.09 1
+BUCKET probe1 parent.decode-result 0.00 1
+MARK verified 3880676781093 10.6152
+PAGE THEME-CHECK light false 0
+PAGE QUICKSTART-INTERACTIVE false Quick Start  React false
+PAGE THEME-CHECK dark true 1
+PAGE THEME-CHECK light false 0
+PAGE QUICKSTART-INTERACTIVE true Quick Start  React true

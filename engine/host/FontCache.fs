@@ -145,14 +145,12 @@ let private fcMatchOutput (spec: string) : string =
         psi.RedirectStandardOutput <- true
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
-        let p = System.Diagnostics.Process.Start(psi)
+        use p = System.Diagnostics.Process.Start(psi)
         let output = p.StandardOutput.ReadToEnd()
         p.WaitForExit(1000) |> ignore
         output
     with _ -> ""
 
-let private cachedMatch (key: string) =
-    lock registryLock (fun () -> match matches.TryGetValue key with | true, m -> Some m | _ -> None)
 
 /// The answer for a spec from fc-match's output (the face loads here), remembered.
 let private recordMatch (spec: string) (key: string) (output: string) : Browser.Fonts.SystemMatch =
@@ -168,31 +166,30 @@ let private recordMatch (spec: string) (key: string) (output: string) : Browser.
                 (if families = "" then [] else families.Split(',') |> Array.map (fun f -> f.Trim()) |> List.ofArray)
         with _ -> Browser.Fonts.makeSystemMatch None []
     fdbg (sprintf "fc-match %s -> %A" spec answer)
-    lock registryLock (fun () -> matches.[key] <- answer)
+    matches.[key] <- answer
     answer
 
-/// fontconfig's answer for a spec ("family", "family:bold:italic"): the file it picks, when it
-/// exists and loads, and the families of what it picks. fc-match always answers with something,
-/// which is why the families are part of the answer.
-let systemMatch (spec: string) : Browser.Fonts.SystemMatch =
-    let key = spec.ToLowerInvariant()
-    match cachedMatch key with
-    | Some known -> known
-    | None -> recordMatch spec key (fcMatchOutput spec)
-
-/// The answers for several specs: fontconfig asked for all of them at once (one fc-match process
-/// each, about 10-15 ms apiece; a new store's catalog asks for some thirty), then the faces loaded
-/// and the answers recorded in the given order, as one systemMatch after another would.
-let private prefetchSystemMatches (specs: string list) =
-    let missing =
-        specs
-        |> List.map (fun spec -> spec, spec.ToLowerInvariant())
-        |> List.distinctBy snd
-        |> List.filter (fun (_, key) -> (cachedMatch key).IsNone)
-        |> List.toArray
-    if missing.Length > 1 then
-        let outputs = missing |> Array.Parallel.map (fun (spec, _) -> fcMatchOutput spec)
-        Array.iteri (fun i (spec, key) -> if (cachedMatch key).IsNone then recordMatch spec key outputs.[i] |> ignore) missing
+/// Register faces in request order so parallel fontconfig probes cannot reorder
+/// handles. Serialize fills across documents; only this gate owns the match cache.
+let private matchGate = obj ()
+let private probeOptions = System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = min 4 System.Environment.ProcessorCount)
+let systemMatches (specs: string[]) : Browser.Fonts.SystemMatch[] =
+    lock matchGate (fun () ->
+        let keys = specs |> Array.map (fun spec -> spec.ToLowerInvariant())
+        let seen = HashSet<string>()
+        let missing = [| for i = 0 to specs.Length - 1 do
+                             if not (matches.ContainsKey keys.[i]) && seen.Add(keys.[i]) then yield i |]
+        if missing.Length = 1 then
+            let i = missing.[0]
+            recordMatch specs.[i] keys.[i] (fcMatchOutput specs.[i]) |> ignore
+        elif missing.Length > 1 then
+            let outputs = Array.zeroCreate missing.Length
+            System.Threading.Tasks.Parallel.For(0, missing.Length, probeOptions, fun j ->
+                outputs.[j] <- fcMatchOutput specs.[missing.[j]]) |> ignore
+            for j = 0 to missing.Length - 1 do
+                let i = missing.[j]
+                recordMatch specs.[i] keys.[i] outputs.[j] |> ignore
+        keys |> Array.map (fun key -> matches.[key]))
 
 let private webFontQueue = System.Collections.Concurrent.ConcurrentQueue<int * string * int * bool * int>()
 
@@ -220,9 +217,10 @@ let settle (store: Browser.Fonts.Store) : bool =
                 if Browser.Fonts.registerWebFontAt store rank family weight italic handle bytes then delivered <- true
             | None -> ()
         let pending = Browser.Fonts.pendingMatches store
-        prefetchSystemMatches (pending |> List.map snd)
-        for key, spec in pending do
-            Browser.Fonts.deliverMatch store key (systemMatch spec)
+        if not pending.IsEmpty then
+            let requests = List.toArray pending
+            let answers = systemMatches (Array.map snd requests)
+            Array.iteri (fun i (key, _) -> Browser.Fonts.deliverMatch store key answers.[i]) requests
             delivered <- true
         for handle in Browser.Fonts.pendingFaces store do
             match bytesOf handle with

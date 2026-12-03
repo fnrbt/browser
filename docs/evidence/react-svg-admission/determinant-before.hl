@@ -1,0 +1,21 @@
+let __typed_module_values_1 = @fsharp:fsharp_record_new:__FSharpModule:gc=1(0) in
+letrec MatrixAliasDeterminant_detAlias(__typed_n_13) = @fsharp:fsharp_op_float_to_int64(let __stated_6 = fsharp_call(let __stated_5 = fsharp_call(@fsharp:fsharp_compact_field_get(__typed_module_values_1, 0))(@fsharp:fsharp_tuple_new:gc=3(@fsharp:fsharp_float_box_raw(@fsharp:fsharp_op_int_to_float64_w32_s(IShr W64(IShl W64(__typed_n_13, 32), 32))), @fsharp:fsharp_float_box_raw(4611686018427387904))) in
+__stated_5)(@fsharp:fsharp_tuple_new:gc=3(@fsharp:fsharp_float_box_raw(4613937818241073152), @fsharp:fsharp_float_box_raw(4616189618054758400))) in
+__stated_6) in
+@fsharp:fsharp_private_field_set_unchecked(__typed_module_values_1, 0, letrec __typed_lambda_8(__typed_tupledArg_2, __typed_tupledArg_5) = let __typed_a_3 = @fsharp:fsharp_float_unbox_raw(let __stated_1 = @fsharp:fsharp_private_immutable_field_get_unchecked(__typed_tupledArg_2, 0) in
+__stated_1) in
+let __typed_b_4 = @fsharp:fsharp_float_unbox_raw(let __stated_2 = @fsharp:fsharp_private_immutable_field_get_unchecked(__typed_tupledArg_2, 1) in
+__stated_2) in
+let __typed_c_6 = @fsharp:fsharp_float_unbox_raw(let __stated_3 = @fsharp:fsharp_private_immutable_field_get_unchecked(__typed_tupledArg_5, 0) in
+__stated_3) in
+let __typed_d_7 = @fsharp:fsharp_float_unbox_raw(let __stated_4 = @fsharp:fsharp_private_immutable_field_get_unchecked(__typed_tupledArg_5, 1) in
+__stated_4) in
+let __fsharp_raw_float_a_5 = let __fsharp_raw_float_a_1 = __typed_a_3 in
+let __fsharp_raw_float_b_2 = __typed_d_7 in
+@fsharp:fsharp_op_floatmul(__fsharp_raw_float_a_1, __fsharp_raw_float_b_2) in
+let __fsharp_raw_float_b_6 = let __fsharp_raw_float_a_3 = __typed_b_4 in
+let __fsharp_raw_float_b_4 = __typed_c_6 in
+@fsharp:fsharp_op_floatmul(__fsharp_raw_float_a_3, __fsharp_raw_float_b_4) in
+@fsharp:fsharp_op_floatsub(__fsharp_raw_float_a_5, __fsharp_raw_float_b_6) in
+__typed_lambda_8);
+fsharp_call(MatrixAliasDeterminant_detAlias)()

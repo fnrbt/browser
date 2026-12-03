@@ -29,6 +29,9 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     let imageUrls = Dictionary<string, int>(StringComparer.Ordinal)
     let scriptFetches = Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<byte[] * string>>(StringComparer.Ordinal)
     let replayScriptFetches = Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse>>(StringComparer.Ordinal)
+    // Script completion returns a borrowed body, unlike one-shot fetch/image transfers.
+    // Own the reference here even if VM initialization, execution or teardown fails.
+    let mutable scriptBuffers : int list = []
     let replayImages = Dictionary<string, Result<Framebuffer, string>>(StringComparer.Ordinal)
     // Keep one small, fully runnable wave; retaining more completed bodies or queuing
     // blocked tasks could deadlock when a fetched sheet imports a later sibling.
@@ -58,6 +61,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     member _.MaxResourceFetches = maxResourceFetches
     member _.MediaServices = mediaServices
     member _.ReplayScriptFetches = replayScriptFetches
+    member internal _.OwnScriptBuffer(chain) = scriptBuffers <- chain :: scriptBuffers
     member _.PrefetchStylesheets(urls: string list) =
         if urls.Length < 2 || urls.Length > min 8 maxResourceFetches then
             failwith "Invalid stylesheet prefetch count"
@@ -105,6 +109,8 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
             imageUrls.Clear()
             scriptFetches.Clear()
             replayScriptFetches.Clear()
+            for chain in scriptBuffers do Buffers.releaseImmutableBufferChain chain |> ignore
+            scriptBuffers <- []
             stylesheetSlots.Clear()
             replayImages.Clear()
             for resource in media.Values do mediaServices.ReleaseDecoder resource.DecoderSession
@@ -154,6 +160,9 @@ let private loadReplayImage (owner: Session) (inputs: App.EngineVmInputs.ReplayI
         owner.ReplayImages.[url] <- result
         result
 
+let private layoutTracePath = Environment.GetEnvironmentVariable "BROWSER_VM_LAYOUT_TRACE"
+let private scrollbarProfilePath = Environment.GetEnvironmentVariable "BROWSER_VM_SCROLLBAR_PROFILE"
+
 /// Native service execution takes explicit session ownership and returns bytes, never
 /// process-local chain IDs. Only the JIT adapter below materializes child-local chains.
 let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
@@ -175,6 +184,18 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
     let success () = writer.Byte 9
     try
         match reader.Byte() with
+        | 201 ->
+            let trace = if String.IsNullOrEmpty layoutTracePath then 0 else 1
+            let flags = if String.IsNullOrEmpty scrollbarProfilePath then trace else trace ||| 2
+            writer.Byte (if trace <> 0 && Environment.GetEnvironmentVariable "BROWSER_VM_SELECTOR_PROFILE" = "1" then flags ||| 4 else flags)
+        | 203 ->
+            if not (String.IsNullOrEmpty scrollbarProfilePath) then
+                System.IO.File.WriteAllBytes(scrollbarProfilePath, bytes)
+            success ()
+        | 202 ->
+            if not (String.IsNullOrEmpty layoutTracePath) then
+                System.IO.File.AppendAllText(layoutTracePath, sprintf "%d %s\n" (System.Diagnostics.Stopwatch.GetTimestamp()) (Wire.readString reader))
+            success ()
         | 1 ->
             let baseUrl, reference = Wire.readString reader, Wire.readString reader
             text (Browser.UrlService.resolve baseUrl reference)
@@ -206,13 +227,18 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             owner.PrefetchStylesheets urls
             success ()
         | 19 ->
-            // A system font lookup (fontconfig): the face it picks, by handle (0 = none), and the
-            // families of what it picks. The engine selects, measures and shapes (Browser.Fonts).
-            let answer = Browser.FontCache.systemMatch (Wire.readString reader)
+            let count = Wire.readInt reader
+            if count < 1 || count > Wire.maxFontMatchBatch || count > reader.Remaining() / 4 then
+                failwith "Invalid font match batch size"
+            let specs = Array.init count (fun _ -> Wire.readString reader)
+            if offset <> bytes.Length then failwith "Trailing font match request bytes"
+            let answers = Browser.FontCache.systemMatches specs
             writer.Byte 19
-            Wire.writeInt writer (defaultArg answer.Face 0)
-            Wire.writeInt writer answer.Families.Length
-            for family in answer.Families do Wire.writeString writer family
+            Wire.writeInt writer answers.Length
+            for answer in answers do
+                Wire.writeInt writer (defaultArg answer.Face 0)
+                Wire.writeInt writer answer.Families.Length
+                for family in answer.Families do Wire.writeString writer family
         | 20 ->
             // A piece of a face's bytes: the body chain, then the face's total length.
             let handle = Wire.readInt reader
@@ -439,6 +465,7 @@ let private query (requestChain: int) : int =
             // A timing mark from the VM engine (engine/vm/VmEntry.fs); answered locally.
             App.EngineAttribution.Child.mark (int bytes.[1])
             { Payload = [| 9uy |]; Body = None }
+        elif bytes.Length > 0 && bytes.[0] >= 201uy && bytes.[0] <= 203uy then executeQuery owner bytes
         else
             match owner.Query with
             | Some remote ->
@@ -456,7 +483,10 @@ let private query (requestChain: int) : int =
                 response.Payload.[shift + 1] <- byte ((chain >>> (shift * 8)) &&& 255)
             chain
     try
-        try makeChain response.Payload
+        try
+            let reply = makeChain response.Payload
+            if bodyChain > 0 && bytes.[0] = 15uy then owner.OwnScriptBuffer bodyChain
+            reply
         with _ ->
             if bodyChain > 0 then Buffers.releaseImmutableBufferChain bodyChain |> ignore
             reraise()

@@ -3855,8 +3855,8 @@ let rec private parseBaseSelector state =
         cssAdvanceToken state |> ignore
         let (attrName, op, value) = parseAttributeSelector state
         Attribute (attrName, op, value)
-    | TColon ->
-        // Pseudo-class without base selector (e.g., :nth-child) - treat as universal
+    | TColon | TDoubleColon ->
+        // Standalone pseudo-class or pseudo-element: the subject is the universal selector.
         Universal
     | _ -> failwith "Expected selector"
 
@@ -4195,7 +4195,7 @@ and private parseSimpleSelector state =
 
 and private isSelectorStart tok =
     match tok with
-    | TIdent _ | THash (_, true) | TDot | TStar | TLBracket | TColon -> true
+    | TIdent _ | THash (_, true) | TDot | TStar | TLBracket | TColon | TDoubleColon -> true
     | _ -> false
 
 and private parseCompoundSelector state =
@@ -4964,6 +4964,21 @@ and private parseStyleSheetItem state =
 /// parseStyleSheetItem appends; callers (parseStyleSheet, parseBlockItems,
 /// parseMediaRule body, etc.) drain after each item.
 and private pendingNestedItems : ResizeArray<StyleSheetItem> = ResizeArray()
+
+/// Compact diagnostic label, not CSS for reparsing. The rule order and arm
+/// ordinal distinguish labels that omit an attribute value or pseudo argument.
+let rec selectorProfileLabel sel =
+    let group inner name args =
+        selectorProfileLabel inner + ":" + name + "(" + (args |> List.map selectorProfileLabel |> String.concat ",") + ")"
+    match sel with
+    | WithPseudoClass (inner, Where args) -> group inner "where" args
+    | WithPseudoClass (inner, Is args) -> group inner "is" args
+    | WithPseudoClass (inner, Not args) -> group inner "not" args
+    | WithPseudoClass (inner, Root) -> selectorProfileLabel inner + ":root"
+    | WithPseudoElement (inner, Before) -> selectorProfileLabel inner + "::before"
+    | WithPseudoElement (inner, After) -> selectorProfileLabel inner + "::after"
+    | WithPseudoElement (inner, UnknownPseudoElement s) -> selectorProfileLabel inner + "::" + s
+    | _ -> serializeSelector sel
 
 let tryParseSelectorList (selectorText: string) : Selector list option =
     try

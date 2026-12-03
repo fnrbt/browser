@@ -1954,7 +1954,6 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-line-word-texts" -> Browser.FSharpHtmlTextLayoutBench.htmlLineWordTextsBench
         | "direct-mutable-dom-tree-summary" -> Browser.FSharpDirectDomBench.directMutableDomTreeSummaryBench
         | "direct-mutable-dom-list-length" -> Browser.FSharpDirectDomBench.directMutableDomListLengthBench
-        | "direct-mutable-dom-assign-children" -> Browser.FSharpDirectDomBench.directMutableDomAssignChildrenBench
         | "direct-mutable-dom-append-child" -> Browser.FSharpDirectDomBench.directMutableDomAppendChildBench
         | "direct-mutable-dom-append-wrapper" -> Browser.FSharpDirectDomBench.directMutableDomAppendWrapperBench
         | "direct-inline-style-size" -> Browser.FSharpDirectStyleBench.directInlineStyleSizeBench

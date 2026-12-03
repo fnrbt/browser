@@ -30,6 +30,9 @@ type TextMeasurer = {
 
 let mutable private installedMeasurer : TextMeasurer option = None
 
+// An injected measurer may read any style property, not just font metrics.
+let hasCustomMeasurer () = installedMeasurer.IsSome
+
 /// Measure with `measurer` from now on (process-wide).
 let installMeasurer (measurer: TextMeasurer) =
     installedMeasurer <- Some measurer

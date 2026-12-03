@@ -1,0 +1,40 @@
+heavy: slot 0, 8 GiB available: env JS_PERFMAP=1 JS_FSHARP_LAYOUT_BENCH_TRACE=1 JS_GC_FAULT_LIB=/var/tmp/browser-svg-fixes.60gYhC/fault.so dotnet experiments/fcs-renderer/FSharpLayoutCompiler/bin/Debug/net10.0/FSharpLayoutCompiler.dll --benchmark-fsharp-layout-entry-many sceneProbe 1 engine/Engine.fsproj /tmp/SvgShapeProbe.fs
+[fsharp-layout-bench] parse-start at 17ms
+[fsharp-layout-bench] parse-done at 1216ms
+[fsharp-layout-bench] highlang-done lowerMs=48149 at 49367ms
+[snapshot] shared code image: 1 segment(s), 3.9 MB mapped read-only at 0x560000000000 from /home/dave/Dev/browser/experiments/fcs-renderer/FSharpLayoutCompiler/bin/Debug/net10.0/js-runtime-blv4.fsharp+javascript.snap; private code at 0x560000400000; 41 import slots (18 filled at registration)
+[snapshot] loaded /home/dave/Dev/browser/experiments/fcs-renderer/FSharpLayoutCompiler/bin/Debug/net10.0/js-runtime-blv4.fsharp+javascript.snap
+Heap initialized. AllocPtr = 0x5000000005D8, HeapBase = 0x5000000005D0, ContextBase = 0x500000000000
+[jit-region] exec base = 0x560000400000
+  compiled native_microtask_checkpoint_managed (459 bytes) @ 0x560000400000
+  compiled microtask_checkpoint (443 bytes) @ 0x5600004001CB
+[init] heap+jit=158ms builtins=9ms ic=17ms prelude=0ms total=184ms
+[snapshot] restored QuoteLang runtime extension thunks=0
+[perfmap] wrote 692 symbols (704 builtin, 0 batch, 0 js) to /tmp/perf-1014032.map
+[fsharp-layout-bench] jit-init-done at 49638ms
+[compile-ir] stage=cps
+[cps-precfg] hlToCore=346ms coreUniquify=232ms closureConvert=2333ms coreToCfg=616ms total=3527ms functions=516 mainBlocks=253
+[cps-pipeline] cfg-functions=750ms main=20ms total=770ms
+[compile-ir] stage=linearity
+[compile-ir] stage=lower
+[lower] lowering 516 functions...
+[lower] funcs 100/516 (113ms)
+[lower] funcs 200/516 (152ms)
+[lower] funcs 300/516 (196ms)
+[lower] funcs 400/516 (233ms)
+[lower] funcs 500/516 (287ms)
+[lower] lowering main (3 nodes, 0 lifted conts so far)...
+[compile-ir] stage=codegen
+[jit-codegen-funcs] 100/516 (549ms)
+[jit-codegen-funcs] 200/516 (825ms)
+[jit-codegen-funcs] 300/516 (1049ms)
+[jit-codegen-funcs] 400/516 (1189ms)
+[jit-codegen-funcs] 500/516 (1513ms)
+[jit-codegen] 516 functions compiled in 1681ms
+[jit-codegen] main body compiled in 246ms
+[jit-codegen] total=2756ms (compile=2285ms emit=471ms) blocks=115697 codeSize=2880650
+[compile-ir] timing: cps=5562ms linearity=355ms lower=2061ms codegen=2764ms total=10742ms code=2880650 labels=45677 codeHash=69C8C58944A0CA98 maskedHash=5677C3211F8F462D
+[perfmap] wrote 46077 symbols (704 builtin, 0 batch, 45385 js) to /tmp/perf-1014032.map
+[fsharp-layout-bench] compile-done compileMs=10924.190 at 60563ms
+[fsharp-layout-bench] run-done runMs=2.817 at 60567ms
+fsharp-layout-entry-benchmark inputs=engine/Engine.fsproj,/tmp/SvgShapeProbe.fs entry=sceneProbe wholeProgram=false iterations=1 lowerMs=48149 compileMs=10924.190 elapsedMs=2.817 runsPerSec=354.95 checksum=183

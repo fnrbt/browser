@@ -533,7 +533,7 @@ let rec private matchesPseudo (node: DomNode) (pseudo: PseudoClass) : bool =
         | None -> false
 
     | Empty ->
-        node.children.IsEmpty
+        node.firstChild.IsNone
 
     | NthChild n ->
         match node.parent with

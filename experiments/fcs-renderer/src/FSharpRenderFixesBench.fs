@@ -549,7 +549,7 @@ let vmNestedIframeBench (iterations: int) =
         { Resolve = fun _ target -> target
           Fetch = fun url -> Ok (childHtml, url)
           FetchSheets = fun _ -> ()
-          FetchScript = fun url -> Ok (Some (childHtml, url))
+          FetchScript = fun url -> Ok (Some (Browser.VmDocument.ScriptText childHtml, url))
           FontFace = fun _ -> None }
     let rec scoreDom node =
         match node with

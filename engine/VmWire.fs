@@ -5,6 +5,9 @@ module Browser.VmWire
 
 open Browser.DrawOp
 
+/// Max specs per system-font query. Larger pending sets are sent in order in chunks.
+let maxFontMatchBatch = 64
+
 /// A bounded cursor over a reusable chunk. The sink consumes the first count bytes synchronously;
 /// it must not retain the chunk because the next write reuses it.
 type Writer =
@@ -141,6 +144,49 @@ let readString (reader: Reader) =
             units.[i] <- char (lo ||| (hi <<< 8))
         System.String(units)
 
+/// Decode resource bytes, including partial or invalid UTF-8 subsequences, the same way
+/// in the VM and at a host consumer of a transferred buffer. byteAt may page the input.
+let decodeUtf8 (len: int) (byteAt: int -> int) =
+    let pieces = ResizeArray<string>()
+    let chars : char[] = Array.zeroCreate 16384
+    let mutable used = 0
+    let emit c =
+        if used = chars.Length then
+            pieces.Add(System.String(chars))
+            used <- 0
+        chars.[used] <- char c
+        used <- used + 1
+    let mutable i = 0
+    while i < len do
+        let b = byteAt i
+        i <- i + 1
+        let mutable cp = b
+        let mutable n = 0
+        if b >= 240 && b <= 244 then cp <- b &&& 7; n <- 3
+        elif b >= 224 && b <= 239 then cp <- b &&& 15; n <- 2
+        elif b >= 194 && b <= 223 then cp <- b &&& 31; n <- 1
+        elif b >= 128 then cp <- 65533
+        let mutable valid = true
+        let mutable k = 0
+        while k < n && valid do
+            if i >= len then valid <- false
+            else
+                let next = byteAt i
+                if next < 128 || next > 191 then valid <- false
+                else
+                    cp <- (cp <<< 6) ||| (next &&& 63)
+                    i <- i + 1
+            k <- k + 1
+        if not valid || cp > 1114111 || (cp >= 55296 && cp <= 57343)
+           || (n = 1 && cp < 128) || (n = 2 && cp < 2048) || (n = 3 && cp < 65536) then cp <- 65533
+        if cp < 65536 then emit cp
+        else
+            let c = cp - 65536
+            emit (55296 + (c >>> 10))
+            emit (56320 + (c &&& 1023))
+    if used > 0 then pieces.Add(System.String(Array.init used (fun j -> chars.[j])))
+    String.concat "" pieces
+
 let writeBool (writer: Writer) (value: bool) = writer.Byte (if value then 1 else 0)
 let readBool (reader: Reader) =
     match byteFrom reader with
@@ -156,6 +202,7 @@ type InputEvent =
     | KeyDown of string * bool * bool
     | CopySelection
     | LinkAt of float * float
+    | Wheel of float * float * float
 
 type InputResult = {
     Handled: bool
@@ -177,6 +224,7 @@ let writeInputEvent (w: Writer) event =
     | KeyDown (key, shift, ctrl) -> w.Byte 5; writeString w key; writeBool w shift; writeBool w ctrl
     | CopySelection -> w.Byte 6
     | LinkAt (x, y) -> w.Byte 7; writeFloat w x; writeFloat w y
+    | Wheel (x, y, dy) -> w.Byte 8; writeFloat w x; writeFloat w y; writeFloat w dy
 
 let readInputEvent (r: Reader) =
     match byteFrom r with
@@ -188,6 +236,7 @@ let readInputEvent (r: Reader) =
     | 5 -> KeyDown (readString r, readBool r, readBool r)
     | 6 -> CopySelection
     | 7 -> LinkAt (readFloat r, readFloat r)
+    | 8 -> Wheel (readFloat r, readFloat r, readFloat r)
     | _ -> failwith "Invalid input event"
 
 let writeInputResult w (r: InputResult) =

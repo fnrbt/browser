@@ -216,6 +216,7 @@ type TabState = {
     mutable VmNetworkHistory: BrowserDomBridge.NetworkRecord list
     mutable VmTitle: string
     mutable VmBackground: Color
+    mutable VmScrollbarColor: (Color * Color) option
     mutable VmView: (int * int * float * float * float) option
     mutable DomRoot: Browser.MutableDom.DomNode option
     mutable QuirksMode: int
@@ -267,6 +268,7 @@ let private createTabState () : TabState = {
     VmNetworkHistory = []
     VmTitle = ""
     VmBackground = Color.white
+    VmScrollbarColor = None
     VmView = None
     DomRoot = None
     QuirksMode = 0
@@ -689,6 +691,8 @@ let private createBrowserState width height =
         UILayout = None
         LastUiHover = None
         LastMouse = (0.0, 0.0)
+        ContentViewport = None
+        RootScrollDrag = None
         VmPointerDown = false
         ManagedPointerDownTarget = ValueNone
         VmPointerInside = false
@@ -1568,42 +1572,6 @@ let private canvasBackgroundImageOps (root: Browser.IncrementalLayout.MLayoutBox
                 else []
             | _ -> []
 
-/// Apply sticky positioning fixup: adjust sticky elements based on scroll offset.
-/// Sticky elements stick to the viewport edge (scroll + top/bottom) but are
-/// constrained within their containing block.
-let rec private applyStickyFixup (scrollY: float) (viewportH: float) (box: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox =
-    let fixedChildren =
-        box.children |> List.map (fun child ->
-            let child = applyStickyFixup scrollY viewportH child
-            // At rest (not scrolled) a sticky element sits at its natural flow
-            // position — it only "sticks" once scrolling would carry it past the
-            // threshold. Without this, an element whose natural position is above
-            // its top inset (e.g. a sticky sidebar with top:nav-offset) gets pushed
-            // down at scroll 0, breaking alignment with its siblings.
-            if child.style.Position = Browser.Style.Sticky && scrollY > 0.0 then
-                let stickyTop = child.style.Top |> Option.defaultValue 0.0
-                let stickyBottom = child.style.Bottom
-                // The child's normal-flow y is child.y (relative to page root)
-                // It should stick when scrolled past: clamp y >= scrollY + stickyTop
-                // but not below parent bottom - child height
-                let parentBottom = box.y + box.height
-                let maxY = parentBottom - child.height
-                match stickyBottom with
-                | Some botVal ->
-                    // bottom-sticky: stick when element would scroll above viewport bottom
-                    let stickY = scrollY + viewportH - botVal - child.height
-                    let adjustedY = min (max child.y stickY) maxY
-                    if adjustedY <> child.y then { child with y = adjustedY }
-                    else child
-                | None ->
-                    // top-sticky (default): stick when element scrolls above threshold
-                    let stickY = scrollY + stickyTop
-                    let adjustedY = max child.y (min stickY maxY)
-                    if adjustedY <> child.y then { child with y = adjustedY }
-                    else child
-            else child)
-    if fixedChildren <> box.children then { box with children = fixedChildren }
-    else box
 
 /// Scan layout boxes for new CSS animations, adding to the active list
 let private scanAnimations
@@ -1727,20 +1695,14 @@ let private paintExistingLayout (state: BrowserState) (height: int) =
                 match sw with
                 | Some sw -> eprintfn "[browse-timing] repaintContent.%s=%dms" stage sw.ElapsedMilliseconds
                 | None -> ()
-            let scrollY = tab.ContentScrollY.Peek()
-            let viewportH = float height
-            let paintBox =
-                if tab.HasStickyElements then
-                    tab.LastStickyScrollY <- scrollY
-                    applyStickyFixup scrollY viewportH layoutBox
-                else layoutBox
+            if tab.HasStickyElements then tab.LastStickyScrollY <- tab.ContentScrollY.Peek()
             let now = animationNow()
             let overrides = Browser.TransitionService.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
             Browser.RenderService.setStyleOverrides overrides
             updatePaintInputs state tab height
             let paintStart = App.EngineAttribution.now ()
             App.EngineAttribution.parent.Interval("dotnet.repaint-prep", attributionStart, paintStart)
-            let ops = Browser.RenderService.paint paintBox
+            let ops = Browser.RenderService.paint layoutBox
             let paintEnd = App.EngineAttribution.now ()
             App.EngineAttribution.parent.Interval("dotnet.paint", paintStart, paintEnd)
             if measurementInputs.IsSome then measurementOps <- Some ops
@@ -1771,6 +1733,10 @@ let private commitVmFrame (state: BrowserState) (tab: TabState) generation
         tab.ContentWidth <- max (float width / zoom) frame.ContentWidth
         tab.VmBackground <- { R = frame.Background.R; G = frame.Background.G
                               B = frame.Background.B; A = frame.Background.A }
+        tab.VmScrollbarColor <-
+            frame.ScrollbarColor |> Option.map (fun (thumb, track) ->
+                ({ R = thumb.R; G = thumb.G; B = thumb.B; A = thumb.A },
+                 { R = track.R; G = track.G; B = track.B; A = track.A }))
         tab.VmTitle <- frame.Title
         tab.VmFrameReady <- frame.Ready
         tab.VmFrameCurrent <- frame.Ready
@@ -1912,22 +1878,16 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
                 let overrides = Browser.TransitionService.buildStyleOverridesWithScroll tab.ActiveAnimations tab.ActiveTransitions now scrollCtx
                 Browser.RenderService.setStyleOverrides overrides
 
-                // Detect and apply sticky positioning fixup
+                // Sticky translations are applied by paint using the scroll context.
                 tab.HasStickyElements <- hasStickyDescendant layoutBox
                 tab.HasFixedBackgrounds <- hasFixedBackgroundDescendant layoutBox
-                let scrollY = tab.ContentScrollY.Peek()
-                let viewportH = float height
-                let paintBox =
-                    if tab.HasStickyElements then
-                        tab.LastStickyScrollY <- scrollY
-                        applyStickyFixup scrollY viewportH layoutBox
-                    else layoutBox
+                if tab.HasStickyElements then tab.LastStickyScrollY <- tab.ContentScrollY.Peek()
 
                 Browser.SelectionService.setDomRoot domRoot
                 updatePaintInputs state tab height
                 let paintStart = App.EngineAttribution.now ()
                 App.EngineAttribution.parent.Interval("dotnet.post-layout", layoutEnd, paintStart)
-                let ops = Browser.RenderService.paint paintBox
+                let ops = Browser.RenderService.paint layoutBox
                 let paintEnd = App.EngineAttribution.now ()
                 App.EngineAttribution.parent.Interval("dotnet.paint", paintStart, paintEnd)
                 if measurementInputs.IsSome then measurementOps <- Some ops
@@ -3260,12 +3220,23 @@ let private renderSettingsPanel (state: BrowserState) (settings: SettingsState) 
 
     stack [ backdrop; panel ]
 
+let private rootScrollbarGeometry (state: BrowserState) (tab: TabState) =
+    match state.ContentViewport with
+    | Some b when tab.VmDocument.IsSome && b.Height > 0.0 && tab.ContentHeight * state.ZoomLevel > b.Height ->
+        let contentHeight = tab.ContentHeight * state.ZoomLevel
+        let thumbHeight = min b.Height (max 20.0 (b.Height * b.Height / contentHeight))
+        let maxScroll = contentHeight - b.Height
+        let thumbY = b.Y + (b.Height - thumbHeight) * max 0.0 (min 1.0 (tab.ContentScrollY.Peek() / maxScroll))
+        Some (b, thumbY, thumbHeight, maxScroll)
+    | _ -> None
+
 let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     sw.Restart()
     let tab = getActiveTab state
     let chromeH = int Chrome.chromeHeight
+    let contentHeight = if tab.VmDocument.IsSome then vmViewportHeight state else height - chromeH
     if tab.VmDocument.IsSome then
-        let view = width, height - chromeH, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
+        let view = width, contentHeight, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
         if tab.VmView <> Some view then tab.ContentDirty <- true
 
     if tab.HasFixedBackgrounds && not tab.ContentDirty then
@@ -3277,23 +3248,21 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     // Re-render content if dirty
     let wasDirty = tab.ContentDirty || tab.ContentRepaintDirty
     if tab.ContentDirty then
-        updateContent state width (height - chromeH)
+        updateContent state width contentHeight
     elif tab.ContentRepaintDirty then
-        paintExistingLayout state (height - chromeH)
+        paintExistingLayout state contentHeight
     if wasDirty && tab.VmDocument.IsSome then
         state.Chrome.Tabs.Value <- buildChromeTabList state
 
-    // Re-apply sticky fixup if scroll position changed since last render
+    // Repaint sticky elements when the viewport scroll changes.
     if tab.HasStickyElements && not tab.ContentDirty then
         let curScroll = tab.ContentScrollY.Peek()
         if curScroll <> tab.LastStickyScrollY then
             tab.LastStickyScrollY <- curScroll
             match tab.LayoutRoot with
             | Some layoutBox ->
-                let viewportH = float (height - chromeH)
-                let paintBox = applyStickyFixup curScroll viewportH layoutBox
                 updatePaintInputs state tab (height - chromeH)
-                let ops = Browser.RenderService.paint paintBox
+                let ops = Browser.RenderService.paint layoutBox
                 tab.ContentCmds <- Browser.RenderService.translate ops
                 tab.LastFixedBackgroundScrollX <- tab.ContentScrollX.Peek()
                 tab.LastFixedBackgroundScrollY <- tab.ContentScrollY.Peek()
@@ -3475,7 +3444,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
     let hasPdf = tab.PdfViewer.IsSome
 
     let scrollBy (delta: float) =
-        let viewportH = float (state.Height - int Chrome.chromeHeight)
+        let viewportH = float (vmViewportHeight state)
         let maxOffset = max 0.0 (tab.ContentHeight * state.ZoomLevel - viewportH)
         let nextOffset = tab.ContentScrollY.Peek() + delta
         tab.ContentScrollY.Value <- max 0.0 (min maxOffset nextOffset)
@@ -3490,6 +3459,32 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             viewer.ViewportWidth.Value <- float w
             viewer.ViewportHeight.Value <- float (h - int Chrome.chromeHeight)
         | None -> ()
+        window.RequestRedraw()
+
+    | MouseButton(0, true, x, y) when
+        (match rootScrollbarGeometry state tab with
+         | Some (b, _, _, _) -> x >= b.X + b.Width - Browser.Style.ClassicScrollbarWidth && x < b.X + b.Width && y >= b.Y && y < b.Y + b.Height
+         | None -> false) ->
+        match rootScrollbarGeometry state tab with
+        | Some (b, thumbY, thumbHeight, maxScroll) ->
+            let grab = if y >= thumbY && y < thumbY + thumbHeight then y - thumbY else thumbHeight / 2.0
+            state.RootScrollDrag <- Some grab
+            let travel = b.Height - thumbHeight
+            if travel > 0.0 then
+                tab.ContentScrollY.Value <- maxScroll * max 0.0 (min 1.0 ((y - b.Y - grab) / travel))
+            window.RequestRedraw()
+        | None -> ()
+
+    | MouseButton(0, false, _, _) when state.RootScrollDrag.IsSome ->
+        state.RootScrollDrag <- None
+        window.RequestRedraw()
+
+    | MouseMove(x, y) when state.RootScrollDrag.IsSome ->
+        state.LastMouse <- (x, y)
+        match rootScrollbarGeometry state tab, state.RootScrollDrag with
+        | Some (b, _, thumbHeight, maxScroll), Some grab when b.Height > thumbHeight ->
+            tab.ContentScrollY.Value <- maxScroll * max 0.0 (min 1.0 ((y - b.Y - grab) / (b.Height - thumbHeight)))
+        | _ -> ()
         window.RequestRedraw()
 
     | MouseButton(0, true, x, y) ->

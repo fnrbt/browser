@@ -714,6 +714,51 @@ let private testWorldCheckpoints () =
         finally
             Js.Program.newWorldFromRuntimeImage())
         "embedder-A/module-A/native-A|A:11|embedder-B/module-B/native-B|B:46|41|undefined|True"
+    testNativeString "named descriptor misses across GC, mutations and reused world shapes" (fun () ->
+        Js.Program.ensureJitInitialized() |> ignore
+        let previous = Js.Runtime.Builtins.builtinPerfCountersEnabled()
+        let fields = [ for i in 0 .. 52 -> sprintf "p%d:%d" i i ] |> String.concat ","
+        let openWorld lastField =
+            Js.Program.newWorldFromRuntimeImage()
+            Js.Program.runPageScriptForEffects (sprintf """
+                var wide = {%s,q131:42,%s:9}; Object.setPrototypeOf(wide,null);
+                var child = Object.create(wide);
+                function read(o){return o.missing}
+                function countMisses(a,b){var n=0; for(var i=0;i<100;i++){
+                    if(read(a)===undefined)n++; if(read(b)===undefined)n++;
+                } return n}
+            """ fields lastField)
+        try
+            openWorld "other"
+            Js.Runtime.Builtins.resetBuiltinPerfCounters()
+            Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
+            // q131 and missing select the same bucket for this shape, but
+            // q131 is present in the overflow descriptor block.
+            let cold = Js.Program.runPageScriptToString "countMisses(wide,child)+':'+wide.q131"
+            let steps = (Js.Runtime.Builtins.readBuiltinPerfCounters()).IcSlowOrdinaryDescriptorSteps
+            let checkpoint = Js.Program.captureWorldCheckpoint()
+            openWorld "missing"
+            let reused = Js.Program.runPageScriptToString "read(wide)+':'+read(child)"
+            Js.Program.restoreWorldCheckpoint checkpoint
+            Js.Compile.Compile.forceFullCollection() |> ignore
+            let mutated = Js.Program.runPageScriptToString """(function(){
+                var s='', k='miss'+'ing'; function mark(x){s+=(x===undefined?'u':x)+':'}
+                mark(read(child)); child[k]=11; mark(read(child)); delete child[k]; mark(read(child));
+                wide[k]=12; mark(read(child)); delete wide[k]; mark(read(child));
+                var p={}; child.marker=13; Object.setPrototypeOf(child,p); mark(read(child));
+                Object.defineProperty(p,k,{get:function(){return this.marker}}); mark(read(child));
+                var x={missing:4}; delete x.missing; mark(read(x)); x.missing=5; mark(read(x));
+                var calls=0, proxy=new Proxy(x,{get:function(){return ++calls}});
+                mark(read(proxy)); mark(read(proxy)); return s;
+            })()"""
+            // Without memoizing both holders' descriptor scans, 100 reads of
+            // the 55-field shape (directly or as the prototype) exceed 5,000.
+            let work = if steps < 1024L then "bounded" else sprintf "%d descriptor comparisons" steps
+            String.concat "|" [cold; reused; mutated; work]
+        finally
+            Js.Runtime.Builtins.setBuiltinPerfCountersEnabled previous
+            Js.Program.newWorldFromRuntimeImage())
+        "200:42|9:9|u:11:u:12:u:u:13:u:5:1:2:|bounded"
     testNativeString "world switching rejects live managed root scopes" (fun () ->
         let checkpoint = Js.Program.captureWorldCheckpoint()
         Js.Runtime.Roots.withRoots [| 0L |] (fun _ ->
@@ -1643,6 +1688,10 @@ let runAll () =
         "'use strict'; function Iq(name,value){ return name + ':' + value; } function run(name,...args){ return (function(){ return Reflect.apply(Iq, null, [name, ...args]); })(); } var c0=compiledCountNative(); var out=run('ready','a'); var c1=compiledCountNative(); [String(c1>c0), out].join(':')"
         "true:ready:a"
 
+    testStrictBaselineV4DeferredBodies "parent reads the same rest array that its closure mutates"
+        "'use strict'; function f(...items){const first=items[0]; const change=()=>{items[0]='updated';items.push('extra')};change();return [first,items[0],items.length].join(':')} f('original')"
+        "original:updated:2"
+
     testStrictBaselineV4DeferredBodies "deferred v4 rest cleanup array survives forced gc before forEach"
         "'use strict'; var eh=function(a,...b){ __forceMinorGC(); b.forEach(c=>{ delete a.D[c]; a.order.push(c); }); }; var s={D:Object.create(null),order:[]}; s.D.base=true; var c0=compiledCountNative(); eh(s,'base'); var c1=compiledCountNative(); [String(c1>c0), s.order.join('|'), String(s.D.base)].join(':')"
         "true:base:undefined"
@@ -2076,9 +2125,9 @@ let runAll () =
         "var holder = (function(){ var seed = 40; function cold(n){ function nested(m){ return seed + n + m; } return nested(0); } return { cold: cold }; })(); var c0 = compiledCountNative(); var fn = holder.cold; var c1 = compiledCountNative(); var out = fn(2); var c2 = compiledCountNative(); String((c1 - c0) === 0) + ',' + String((c2 - c1) > 0) + ',' + String(out)"
         "true,true,42"
 
-    testStrictBaselineV4DeferredBodiesWithCallbackGc "deferred v4 first call refreshes forwarded frame"
-        "var holder = (function(){ var seed = { v: 5 }; return { x: 10, cold: function(a, b){ return this.x + ':' + a.v + ':' + b.v + ':' + seed.v + ':' + (this === holder) + ':' + (a.keep === holder); } }; })(); var a = { v: 1, keep: holder }; var b = { v: 2 }; holder.cold(a, b)"
-        "10:1:2:5:true:true"
+    testStrictBaselineV4DeferredBodiesWithCallbackGc "deferred v4 callback collection keeps caller and incoming slots live"
+        "var holder = (function(){ var seed = { v: 5 }; return { x: 10, cold: function(a, b){ return this.x + ':' + a.v + ':' + b.v + ':' + seed.v + ':' + (this === holder) + ':' + (a.keep === holder); } }; })(); function join(pair, text){return pair.n+':'+text} function run(){var keep={n:13}; return join({n:17},holder.cold({v:1,keep:holder},{v:2}))+':'+keep.n} run()"
+        "17:10:1:2:5:true:true:13"
 
     // The completion value is held by managed code while the microtasks run; they
     // collect twice and reuse the space the value was in.
@@ -2837,9 +2886,9 @@ let runAll () =
         "var f = Function('return 1'); typeof f + ':' + f() + ':' + (Function.prototype.constructor === Function) + ':' + Function.prototype.call.call(function(){ return 'ok'; }, null)"
         "function:undefined:true:ok"
 
-    testStrictBaselineV4 "strict v4 eval global is inert dynamic source surface"
-        "(function(){ var e = eval; var probe = { toString: function(){ globalThis.__eval_toString = 'called'; return 'globalThis.__eval_ran=1'; } }; return [typeof eval, eval('1+1') === undefined, (0, eval)('globalThis.__eval_ran=1') === undefined, e(probe) === undefined, String(globalThis.__eval_ran), String(globalThis.__eval_toString), e === globalThis.eval].join(':'); })()"
-        "function:true:true:true:undefined:undefined:true"
+    testStrictBaselineV4 "strict v4 direct eval sees caller arguments, indirect eval uses global scope"
+        "(function(x){var alias=eval,probe={toString:function(){throw 'coerced';}};var direct=eval('arguments[0]+x');var indirect=alias('typeof x');return [direct,indirect,alias(probe)===probe,(0,eval)('globalThis.__eval_ran=3'),globalThis.__eval_ran].join(':');})(21)"
+        "42:undefined:true:3:3"
 
     testStrictBaselineV4 "strict v4 bound constructors from bind.apply allocate target receiver"
         "function C(a,b){ this.a = a; this.b = b; } var B = Function.prototype.bind.apply(C, [null, 1]); var o = new B(2); [o instanceof C, Object.getPrototypeOf(o) === C.prototype, o.a, o.b].join(':')"
@@ -3133,7 +3182,11 @@ let runAll () =
 
     testStrictBaselineV4 "strict v4 RegExp expando props use native side table"
         "var proto = Object.create(RegExp.prototype); proto.protoValue = 13; var r = /a/g; r.xregexp = { source: r.source }; r['computed'] = 7; r.__proto__ = proto; r.lastIndex = 1; var m = r.exec('ba'); r.source = 'shadow'; var lit = /b/i; lit['xregexp'] = { source: lit.source }; lit['__proto__'] = proto; Object.prototype.toString.call(r) + ':' + r.source + ':' + r.flags + ':' + r.xregexp.source + ':' + r.computed + ':' + r.protoValue + ':' + (r instanceof RegExp) + ':' + m[0] + ':' + m.index + ':' + r.lastIndex + ':' + Object.prototype.toString.call(lit) + ':' + lit.source + ':' + lit.flags + ':' + lit.xregexp.source + ':' + lit.protoValue"
-        "[object RegExp]:a:g:a:7:13:true:a:undefined:2:[object RegExp]:b:i:b:13"
+        "[object RegExp]:a:g:a:7:13:true:a:1:2:[object RegExp]:b:i:b:13"
+
+    testStrictBaselineV4 "strict v4 RegExp match positions delimit CodeMirror snippet fields"
+        """var s='function ${name}('; var r=/[#$]\{(?:(\d+)(?::([^}]*))?|([^}]*))\}/.exec(s); var tail=r.input.slice(r.index+r[0].length); var p='\uD800\uDC00xx'.match(/x$/); [s.slice(0,r.index)+r[3]+tail,p.index,p.input.length].join('|')"""
+        "function name(|3|4"
 
     testStrictBaselineV4 "strict v4 XRegExp-style RegExp mutation keeps brand"
         "var proto = Object.create(RegExp.prototype); proto.extra = function() { return this.xregexp.source; }; function isRegExp(x) { return Object.prototype.toString.call(x) === '[object RegExp]'; } function tag(k) { if (!isRegExp(k)) throw new TypeError('Type RegExp expected'); k.xregexp = { captureNames: null }; if (k.__proto__) k.__proto__ = proto; k.xregexp.source = k.source; if (!isRegExp(k)) throw new TypeError('Type RegExp expected'); return k; } var r = tag(/ab/g); Object.prototype.toString.call(r) + ':' + r.source + ':' + r.flags + ':' + r.xregexp.source + ':' + r.extra() + ':' + (r instanceof RegExp)"

@@ -1,0 +1,12 @@
+heavy: slot 0, 8 GiB available: dotnet /home/dave/Dev/browser/app/bin/Debug/net10.0/App.dll --engine-diff /var/tmp/browser-svg-fixes.60gYhC/public/index.html 320 200 --summary
+[snapshot] shared code image: 1 segment(s), 81.8 MB mapped read-only at 0x560000000000 from /home/dave/Dev/browser/app/bin/Debug/net10.0/js-runtime-blv4.fsharp+javascript.snap; private code at 0x560005200000; 197 import slots (174 filled at registration)
+[snapshot] loaded /home/dave/Dev/browser/app/bin/Debug/net10.0/js-runtime-blv4.fsharp+javascript.snap
+Heap initialized. AllocPtr = 0x5000000005D8, HeapBase = 0x5000000005D0, ContextBase = 0x500000000000
+[jit-region] exec base = 0x560005200000
+  compiled native_microtask_checkpoint_managed (459 bytes) @ 0x560005200000
+  compiled microtask_checkpoint (443 bytes) @ 0x5600052001CB
+[init] heap+jit=131ms builtins=0ms ic=12ms prelude=0ms total=143ms
+[snapshot] restored QuoteLang runtime extension thunks=18
+[perfmap] wrote 852 symbols (864 builtin, 0 batch, 0 js) to /tmp/perf-1100066.map
+[engine-diff] /var/tmp/browser-svg-fixes.60gYhC/public/index.html: .NET 20 ops in 588.1 ms, VM 20 ops in 32.3 ms, 0 differing
+[engine-diff-summary] ok 0 20 20 588.1 32.3
