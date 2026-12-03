@@ -69,6 +69,8 @@ let letterbox,_ = page "" """<svg width="200" height="100" viewBox="0 0 10 10"><
 check "letterbox percentage basis" (50.,0.,50.,25.) (VmDocument.layoutNode letterbox (node letterbox "p"))
 let dash,_ = page "" """<svg id="v" width="100" height="100"><line id="d" x1="0" y1="10" x2="90" y2="10" stroke="blue" stroke-width="4" stroke-dasharray="10 10"/></svg>"""
 for x,id in [5.,"d";15.,"v";25.,"d"] do hit dash x 10. id
+let oddDash,_ = page "" """<svg id="v" width="100" height="100"><line id="d" x2="90" y1="10" y2="10" stroke="blue" stroke-width="4" stroke-dasharray="10% 4px 6" stroke-dashoffset="-2"/></svg>"""
+for x,id in [1.,"v";6.,"d";14.,"v";19.,"d";26.,"v";34.,"d";39.,"v";46.,"d"] do hit oddDash x 10. id
 let clip,_ = page "" """<svg id="v" width="100" height="100"><svg x="20" y="20" width="30" height="30"><rect id="r" width="60" height="20"/></svg></svg>"""
 hit clip 40. 30. "r"
 hit clip 55. 30. "v"

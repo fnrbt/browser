@@ -74,6 +74,16 @@ let internal clipPathReference box =
     | Some (CssParser.Keyword s) -> Svg.Gradient.parseUrlRef s
     | _ -> None
 
+let internal strokeDashes (box: MLayoutBox) diagonal =
+    match svgProperty box "stroke-dasharray" with
+    | None | Some (CssParser.Keyword "none") -> None
+    | Some pattern ->
+        let offset =
+            match svgProperty box "stroke-dashoffset" with
+            | Some v -> Svg.Geometry.scalar (Cascade.valueToString v) diagonal box.style.FontSize 0.
+            | None -> 0.
+        dashPattern (Cascade.valueToString pattern) diagonal box.style.FontSize offset
+
 type private HitStyle = {
     Box: bool; Fill: bool; Stroke: float; EvenOdd: bool; Cap: string; Join: string; Limit: float
     Dashes: Dashes option
@@ -106,7 +116,7 @@ let private hitStyle (box: MLayoutBox) w h =
     { Box = mode = "bounding-box"; Fill = fill; EvenOdd = get "fill-rule" "nonzero" = "evenodd"
       Stroke = (if stroke then max 0. (scalar "stroke-width" diagonal 1.) else 0.)
       Cap = get "stroke-linecap" "butt"; Join = get "stroke-linejoin" "miter"; Limit = scalar "stroke-miterlimit" 1. 4.
-      Dashes = (if stroke then dashPattern (get "stroke-dasharray" "none") diagonal box.style.FontSize (scalar "stroke-dashoffset" diagonal 0.) else None) }
+      Dashes = (if stroke then strokeDashes box diagonal else None) }
 
 type private Element = {
     Layout: MLayoutBox

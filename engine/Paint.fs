@@ -525,16 +525,6 @@ let emptySvgCtx = {
     ViewportH = 0.0
 }
 
-/// Parse stroke-dasharray (comma/space separated values)
-let parseDasharray (s: string) : float list option =
-    if s.Trim().ToLowerInvariant() = "none" then None
-    else
-        let nums =
-            s.Split([|' '; ','; '\t'|], System.StringSplitOptions.RemoveEmptyEntries)
-            |> Array.choose (fun n -> try Some (float n) with _ -> None)
-            |> Array.toList
-        if nums.IsEmpty then None else Some nums
-
 let private svgOpacity box name =
     match svgProperty box name with
     | Some (CssParser.Length (n, "%")) -> max 0. (min 1. (n / 100.))
@@ -584,12 +574,9 @@ let private beginStroke (ops: ResizeArray<DrawOp>) box (ctx: SvgContext) =
         match svgProperty box "stroke-linejoin" with
         | Some (CssParser.Keyword join) -> ops.Add(SetStrokeJoin join)
         | _ -> ()
-        let dash =
-            match svgProperty box "stroke-dasharray" with
-            | Some (CssParser.Keyword s) -> parseDasharray s |> Option.defaultValue []
-            | Some (CssParser.Length (n, ("" | "px"))) when n > 0. -> [n]
-            | _ -> []
-        ops.Add(SetStrokeDashArray(dash, length "stroke-dashoffset" 0.))
+        match SvgLayout.strokeDashes box basis with
+        | Some dash -> ops.Add(SetStrokeDashArray(Array.toList dash.Lengths, dash.Offset))
+        | None -> ops.Add(SetStrokeDashArray([], 0.))
         true
 
 /// Collect defs from a layout box (gradients, clipPaths, etc.)
@@ -2120,7 +2107,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 if beginStroke ops box svgCtx then
                     let x name = svgLength name svgCtx.ViewportW 0.
                     let y name = svgLength name svgCtx.ViewportH 0.
-                    ops.Add(DrawLine(x "x1", y "y1", x "x2", y "y2", DrawOp.Solid))
+                    ops.Add(StrokePolyline [ (x "x1", y "y1"); (x "x2", y "y2") ])
             | "polyline" | "polygon" ->
                 match box.attrs.TryFind "points" with
                 | Some s ->
