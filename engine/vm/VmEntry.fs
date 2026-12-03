@@ -770,9 +770,17 @@ module private DocumentJs =
             if not terminal && not (containsNode node.id doc.PendingMedia) then
                 doc.PendingMedia <- node :: doc.PendingMedia
 
+    let turnTrace (doc: VmDocument.Document) label =
+        match doc.TraceLayout with
+        | Some trace -> trace label
+        | None -> ()
+
     let microtaskCheckpoint doc =
+        turnTrace doc "turn:microtasks"
         invoke0 doc "drainMicrotasks"
+        turnTrace doc "turn:browser-checkpoint"
         invoke0 doc "checkpoint"
+        turnTrace doc "turn:lifecycle"
         lifecycleEvents doc
 
     let checkpoint doc =
@@ -803,17 +811,27 @@ module private DocumentJs =
                 if not doc.RunningScript.Value.Blocking then backgroundRemaining <- backgroundRemaining - 1
                 let mutable succeeded = false
                 try
+                    match doc.TraceLayout with
+                    | Some trace -> trace ("turn:script " + url)
+                    | None -> ()
                     succeeded <- executePageScript doc source isModule url
                 finally
+                    turnTrace doc "turn:finish-script"
                     VmDocument.finishScript doc succeeded
                     microtaskCheckpoint doc
+                turnTrace doc "turn:advance"
             | VmDocument.WaitingResource | VmDocument.ParsingComplete -> running <- false
         backgroundRemaining = 0
 
     let turn (doc: VmDocument.Document) =
+        turnTrace doc "turn:tasks"
         invoke0 doc "runTurn"
+        turnTrace doc "turn:resources"
         checkpoint doc
-        drive doc
+        turnTrace doc "turn:advance"
+        let more = drive doc
+        turnTrace doc "turn:end"
+        more
 
     let input doc event =
         let dispatch (target: MutableDom.DomNode) (related: MutableDom.DomNode option) eventType bubbles cancelable =

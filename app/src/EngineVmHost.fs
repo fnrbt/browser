@@ -194,7 +194,14 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             success ()
         | 202 ->
             if not (String.IsNullOrEmpty layoutTracePath) then
-                System.IO.File.AppendAllText(layoutTracePath, sprintf "%d %s\n" (System.Diagnostics.Stopwatch.GetTimestamp()) (Wire.readString reader))
+                let msg = Wire.readString reader
+                let at = System.Diagnostics.Stopwatch.GetTimestamp()
+                let line =
+                    if msg.StartsWith("turn:", StringComparison.Ordinal) then
+                        let m = Js.Compile.BaselineV4.readBaselineV4LazyCompileMetrics()
+                        sprintf "%d %s lazyCount=%d lazyTicks=%d nativeMs=%.3f\n" at msg m.Count m.Ticks (App.EngineAttribution.Child.nativeMsSoFar ())
+                    else sprintf "%d %s\n" at msg
+                System.IO.File.AppendAllText(layoutTracePath, line)
             success ()
         | 1 ->
             let baseUrl, reference = Wire.readString reader, Wire.readString reader
