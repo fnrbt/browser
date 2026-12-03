@@ -1,0 +1,22 @@
+Frozen React /learn first 1024px layout, scoped engine d2693477. Reanalysis of the three unmodified captures from indexed-selector-profile.txt, with the PCs that folding discarded. No new benchmark, no runtime change. Recovered the same 63/70/75 indexed-predicate samples using the raw worker stack PCs, exact build map and original begin/end trace marks. All 208 innermost matches frames resolve to JS_Browser_Cascade_matches$107707, not the other matches body at 0x560001b81657.
+
+Disjoint CPU samples (classify the leaf, or helpers BELOW the innermost matches):
+                                           A    B    C   total
+  unconditional capture-slot loads         42   39   51    132
+  other entry setup                         1    1    1      3
+  other matcher self, not subdivided        7    8    3     18
+  hasClassToken / descendants               8   12    4     24
+  htmlAttr or matchesAttribute subtree      1   10   16     27
+  named ancestor/parent walk helper         3    0    0      3
+  other helper                              1    0    0      1
+  TOTAL                                    63   70   75    208
+
+The load block is 63.5% of predicate samples and 6.2% of all 2128 first-layout samples. Not projected savings: some captures are necessary. A tree walk is also a caller: 89 samples have a named ancestor/parent/sibling-context helper somewhere in the stack; 56 of these landed in the preload block of a nested matcher. Do NOT add the inclusive and disjoint counts. Inline sibling work cannot be ruled out or separated from residual self samples. No per-selector execution time follows from a census of failed arms.
+
+Native evidence (x86-64). Snapshot SHA d17e4c8fe2a88b9a40d291d02d785d9022c11716ab3ae43e0bd1179b6fb0f3fa, address base 0x560000000000, segment at file offset 4096; build map SHA 91ac4ae3ca81c8f24ce2cef354289fbaa76df6c730de43f62c447157eadabf84. Hot function entry 0x5600046db58d. Entry +0x04 reserves 0xf00 frame bytes. +0x0b loads the environment argument into r8; remaining arguments follow. +0x23 inclusive to +0x2752 exclusive: 10031 bytes containing 231 tag-checked 32-bit heap reads using r8 as the base, one for each distinct offset 0x14,0x18,...,0x3ac, saving the result to a register or frame slot. The tag fallback produces 3; the branches inside these sequences rejoin and continue to the next slot. +0x2752 starts inspecting the selector argument in rdi; +0x2774 is its first case comparison. This is eager environment materialization, not initialization of an empty stack frame. Instruction attribution uses the leaf PC only; a saved caller return address is not evidence of executing entry code. Sampling skid and truncated chains still apply.
+
+Audit: matcher-pc-samples.tsv.gz has one row per retained sample: run, relative PC in innermost matches, frames below it (leaf first, empty for matches self), and the inclusive named-walk flag. Count the hot range with:
+  python3 -c 'import gzip,csv,collections; r=csv.DictReader(gzip.open("matcher-pc-samples.tsv.gz","rt"),delimiter="\t"); print(collections.Counter(x["run"] for x in r if not x["frames_below_innermost_matcher_leaf_first"] and 0x23<=int(x["matcher_offset_hex"],16)<0x2752))'
+To inspect the original bytes, extract 0x2752 bytes from file offset 4096 + 0x46db58d of the snapshot named above, then objdump -D -b binary -m i386:x86-64 -M intel. SHA256 of the block [+0x23,+0x2752): 9149001b83b5309280d7e3f26bbaa6f433429ba525de4d527bcc92c0712b22c0.
+
+Next experiment: trace that specialization's entry bindings back to closure conversion. compiler/IR/ClosureConvert.fs (full escaping-body path, boxExtractStmts) prepends EEnvGet bindings for every shared environment slot so downstream lambda-lifted siblings can receive transitive captures. LowerToLowIR lowers each LLetEnvGet to a 32-bit heap load at ClosureLayout.captureOffset. This is a concrete candidate origin, not proof that all 231 bindings are redundant. Compare before/after lowering on a small closure with a cheap arm and a capture-heavy sibling; distinguish direct uses, transitive call arguments, and captured mutable boxes. Test eliminating provably unused bindings or moving branch-only loads to their uses without invalidating live GC roots. Verify parity and GC-stressed recursive/mutable sibling closures before timing React. No matcher-name or CSS-specific compiler rule.
