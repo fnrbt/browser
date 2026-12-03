@@ -551,6 +551,12 @@ let private isIdentChar c =
 let private isDigit c =
     c >= '0' && c <= '9'
 
+// CSS Syntax: a sign is optional, and a leading decimal point needs a digit after it.
+let private startsNumber (input: string) pos =
+    let p = if input.[pos] = '+' || input.[pos] = '-' then pos + 1 else pos
+    p < input.Length &&
+        (isDigit input.[p] || (input.[p] = '.' && p + 1 < input.Length && isDigit input.[p + 1]))
+
 let private isHexDigit c =
     (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 
@@ -622,9 +628,10 @@ let private readNumber (state: LexerState) =
     // Handle optional leading sign
     if pos < length && (input.[pos] = '-' || input.[pos] = '+') then
         pos <- pos + 1
-    // Read digits and decimal point
-    while pos < length && (isDigit input.[pos] || input.[pos] = '.') do
-        pos <- pos + 1
+    while pos < length && isDigit input.[pos] do pos <- pos + 1
+    if pos + 1 < length && input.[pos] = '.' && isDigit input.[pos + 1] then
+        pos <- pos + 2
+        while pos < length && isDigit input.[pos] do pos <- pos + 1
     // Scientific notation: e/E, optional sign, one or more digits (CSS Syntax §4.3.12)
     if pos < length && (input.[pos] = 'e' || input.[pos] = 'E') then
         let mutable ep = pos + 1
@@ -633,7 +640,7 @@ let private readNumber (state: LexerState) =
             pos <- ep
             while pos < length && isDigit input.[pos] do pos <- pos + 1
     state.Pos <- pos
-    let numStr = input.Substring(start, pos - start)
+    let numStr = if start = 0 && pos = length then input else input.Substring(start, pos - start)
     match System.Double.TryParse(numStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
     | true, n -> n, numStr
     | false, _ -> 0.0, numStr
@@ -765,8 +772,7 @@ let rec private nextToken (state: LexerState) =
         let pos = state.Pos
         let c = input.[pos]
         match c with
-        | '.' when pos + 1 < length && isDigit input.[pos + 1] ->
-            // .9em style numbers - don't consume the dot, readNumber handles it
+        | ('.' | '+' | '-') when startsNumber input pos ->
             TNumber (readNumber state)
         | '.' -> state.Pos <- pos + 1; TDot
         | '*' ->
@@ -830,14 +836,8 @@ let rec private nextToken (state: LexerState) =
             state.Pos <- pos + 3
             TCDC
         | '+' ->
-            // +5, +.5, +5px start a number; a lone '+' is the adjacent-sibling combinator.
-            if pos + 1 < length &&
-               (isDigit input.[pos + 1] ||
-                (input.[pos + 1] = '.' && pos + 2 < length && isDigit input.[pos + 2])) then
-                TNumber (readNumber state)
-            else
-                advance state |> ignore
-                TPlus
+            advance state |> ignore
+            TPlus
         | '~' ->
             if pos + 1 < length && input.[pos + 1] = '=' then
                 state.Pos <- pos + 2
@@ -848,9 +848,9 @@ let rec private nextToken (state: LexerState) =
         | '%' -> state.Pos <- pos + 1; TPercent
         | '/' -> state.Pos <- pos + 1; TSlash
         | '-' ->
-            // Check if this is a negative number, CSS custom property (--name), or minus operator
+            // CSS custom property (--name), prefixed identifier, or minus operator
             let start = pos
-            let mutable p = pos + 1
+            let p = pos + 1
             if p < length && input.[p] = '-' then
                 // Possible CSS custom property: --name
                 state.Pos <- pos + 2
@@ -862,30 +862,14 @@ let rec private nextToken (state: LexerState) =
                     // Just "--" without identifier, back up and return TMinus for the first -
                     state.Pos <- start + 1
                     TMinus
+            elif p < length && (isIdentStart input.[p] || input.[p] = '\\') then
+                // Use readIdent so backslash escapes inside prefixed identifiers are honored.
+                state.Pos <- p
+                let suffix = readIdent state
+                TIdent ("-" + suffix)
             else
-                let isNegNum =
-                    p < length &&
-                    (isDigit input.[p] ||
-                     (input.[p] = '.' && p + 1 < length && isDigit input.[p + 1]))
-                if isNegNum then
-                    // Negative number - read the digits (including leading dot like -.9)
-                    let numStart = start
-                    while p < length && (isDigit input.[p] || input.[p] = '.') do
-                        p <- p + 1
-                    state.Pos <- p
-                    let numStr = input.Substring(numStart, p - numStart)
-                    match System.Double.TryParse(numStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-                    | true, n -> TNumber(n, numStr)
-                    | false, _ -> TMinus  // Fallback to minus operator
-                elif p < length && (isIdentStart input.[p] || input.[p] = '\\') then
-                    // Vendor-prefixed identifier or `-translate-y-\[...\]`: defer to
-                    // readIdent so backslash escapes inside the identifier are honored.
-                    state.Pos <- pos + 1
-                    let suffix = readIdent state
-                    TIdent ("-" + suffix)
-                else
-                    state.Pos <- start + 1
-                    TMinus
+                state.Pos <- start + 1
+                TMinus
         | ':' ->
             if pos + 1 < length && input.[pos + 1] = ':' then
                 state.Pos <- pos + 2
@@ -3171,20 +3155,17 @@ let rec parseValue (s: string) : Value =
     elif s.Contains(" ") then
         // Multi-value property (like "0 auto" or "10px 20px") - keep as keyword for shorthand expansion
         Keyword s
-    elif s.Length > 0 && (System.Char.IsDigit(s.[0]) || s.[0] = '-') then
-        let mutable i = 0
-        while i < s.Length && (System.Char.IsDigit(s.[i]) || s.[i] = '.' || s.[i] = '-') do
-            i <- i + 1
-        let numStr = if i > 0 then s.Substring(0, i) else s
-        let unit = (if i < s.Length then s.Substring(i) else "").TrimStart()
-        // Compound values, including a number followed by a slash, must remain
-        // whole for property-specific parsing rather than becoming a length.
-        if unit.Contains(" ") || unit.StartsWith("/") then
-            Keyword s
+    elif startsNumber s 0 then
+        // Presentation attributes and inline styles come here as text. Consume the
+        // same number token as a stylesheet, including signed fractions and exponents.
+        let state = { Input = s; Pos = 0 }
+        let n, _ = readNumber state
+        if state.Pos = s.Length then Length (n, "")
         else
-            match System.Double.TryParse(numStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-            | (true, num) -> Length (num, unit)
-            | _ -> Keyword s
+            match nextToken state with
+            | TPercent when state.Pos = s.Length -> Length (n, "%")
+            | TIdent unit when state.Pos = s.Length -> Length (n, unit)
+            | _ -> Keyword s  // compound value: leave intact for property-specific parsing
     else
         // Check for currentColor keyword
         if sLower = "currentcolor" then

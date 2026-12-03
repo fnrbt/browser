@@ -8,7 +8,7 @@
   .uncut { clip-path: none }
   .record { width: 24px; height: 8px; background: red }
 </style>
-<svg id="scene" width="256" height="40" viewBox="0 0 128 20">
+<svg id="scene" width="352" height="40" viewBox="0 0 176 20">
   <defs>
     <clipPath id="Tri"><path d="M0 0H16L0 16Z"/></clipPath>
     <clipPath id="Islands">
@@ -17,12 +17,17 @@
       <path transform="translate(24 0)" d="M0 0h8v12H0Z"/>
     </clipPath>
   </defs>
-  <rect id="under" width="128" height="20" fill="#ffcc00"/>
+  <rect id="under" width="176" height="20" fill="#ffcc00"/>
   <g class="group-cut" transform="translate(2 2)"><path id="groupChild" d="M0 0H16V16H0Z" fill="blue"/></g>
   <path id="trimPath" class="path-cut" transform="translate(26 2)" clip-path="none" d="M0 0H16V16H0Z" fill="green"/>
   <path id="uncut" class="uncut" transform="translate(50 2)" clip-path="url(#Tri)" d="M0 0H16V16H0Z" fill="cyan"/>
-  <path id="islands" transform="translate(74 2)" clip-path="url(#Islands)" d="M0 0h36v12H0Z" fill="#0000ff80"/>
+  <path id="islands" transform="translate(74 2)" clip-path="url(#Islands)" d="M0 0h36v12H0Z" fill="blue" fill-opacity=".5"/>
   <path transform="translate(114 2)" d="M0 0h8v12H0Z" fill="#0000ff80"/>
+  <rect x="128" y="2" width="8" height="12" fill="blue" fill-opacity="0.5"/>
+  <rect x="136" y="2" width="8" height="12" fill="blue" fill-opacity="50%"/>
+  <rect x="144" y="2" width="8" height="12" fill="blue" style="fill-opacity:+.5"/>
+  <rect x="152" y="2" width="8" height="12" fill="#0000ff80" fill-opacity=".5"/>
+  <rect x="160" y="2" width="8" height="12" fill="#0000ff40"/>
 </svg>
 <div id="r0" class="record"></div><div id="r1" class="record"></div><div id="r2" class="record"></div><div id="r3" class="record"></div><div id="r4" class="record"></div>
 <div id="r5" class="record"></div><div id="r6" class="record"></div><div id="r7" class="record"></div><div id="r8" class="record"></div><div id="r9" class="record"></div>
