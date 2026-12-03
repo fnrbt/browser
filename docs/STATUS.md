@@ -20,7 +20,9 @@ Saved [source evidence](evidence/react-svg-admission/): the two original React t
 
 The [first-frame accounting](evidence/react-svg-admission/react-first-frame-accounting.txt) puts style/layout at 2.01–2.10 s in two frozen traces. A separate [per-width trace](evidence/react-svg-admission/react-layout-widths.txt) measured 1.73 s for the initial 1024 px pass and 0.53 s for the 1009 px scrollbar pass. Profile the first pass before changing scheduling.
 
-In the [matched first-width profile](evidence/react-svg-admission/react-first-width-profile.txt), cascade/style accounted for 54–56% of worker samples. A [per-element fingerprint](evidence/react-svg-admission/style-fingerprint-ab.txt) cut key comparisons but regressed shared long CSS values. [Preparing the contribution once](evidence/react-svg-admission/prepared-style-fingerprint.txt) fixed that regression and preserved the entire React display list, but won only three of six untraced first-frame pairs. Production retains the count-based key. Next: attribute the 905 `valueToStyle` conversions on first-pass computed-map misses.
+In the [matched first-width profile](evidence/react-svg-admission/react-first-width-profile.txt), cascade/style accounted for 54–56% of worker samples. A [per-element fingerprint](evidence/react-svg-admission/style-fingerprint-ab.txt) cut key comparisons but regressed shared long CSS values. [Preparing the contribution once](evidence/react-svg-admission/prepared-style-fingerprint.txt) fixed that regression and preserved the entire React display list, but won only three of six untraced first-frame pairs. Production retains the count-based key.
+
+The [conversion profile](evidence/react-svg-admission/style-conversion-profile.txt) puts 66/111 first-width conversion samples in the property getter. Of 191,790 reads, 38,006 repeated a key in the same conversion; only 569 of 108,263 present values could require variable or light/dark substitution. Next test eliminating repeated shorthand and background reads within each conversion, not introducing another persistent cache.
 
 **Original findings and remaining leads:**
 
