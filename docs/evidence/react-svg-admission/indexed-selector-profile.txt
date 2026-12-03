@@ -1,0 +1,22 @@
+Frozen React /learn, d2693477 (scoped selector projections), first 1024 px layout only. Checks inside the selector predicate dominate the indexed matching driver, not identifiable bucket work. No product change and no latency comparison.
+
+Three fresh worker captures (2ms process CPU, same window, sampler and symbolization as react-first-width-profile.txt). Select stacks containing Cascade_matchRulesIndexedUsing; partition descendants once. Reproduce: python3 indexed-selector-profile.py indexed-selector-*.folded.gz from this directory. Candidate preparation includes visible id/class extraction and direct tree/hash calls; group index acquisition includes obtaining/building the grouped index. Not every instruction has an identifiable phase: mixed driver code can inline bucket work and rule callbacks can inline predicate or declaration work. Counts are samples, not calls.
+                                               A      B      C    total
+matches predicate and descendants             63     70     75      208
+candidate key/bucket work                       9      8      5       22
+group index acquisition                        13      8      6       27
+matched declarations / specificity              7      8      7       22
+rule processing, unresolved                    11     13     12       36
+mixed driver / other                           11     12      9       32
+indexed driver total                          114    119    114      347
+all worker samples                            703    705    720     2128
+mapped leaf                                   702    705    675     2082
+Thus the driver was 16.3% of first-pass CPU samples; matches alone was 60% of driver samples (9.8% of all). Even assigning every unresolved sample to gathering would not reverse the ordering. Finite sampling, stack truncation and inlining preclude exact timings. Profile image self-test matched .NET; all three replays returned 2894 glyph ops and verified router/theme on frame 1. The first-width phase was 1373–1432 ms under instrumentation; these times are not first-frame latency.
+
+Exact census separately, on the original d2693477 snapshot using BROWSER_VM_SELECTOR_PROFILE=1 and BROWSER_VM_LAYOUT_TRACE. Restrict to width=1024 entries=0 before end frame. indexed-selector-arms.tsv.gz contains the emitted rows; visits repeat across arms of one rule, so sum visits ONLY on arm=0. All 2061 evaluations were first element evaluations. Flat: 77256 candidate-rule visits, 103030 arm checks, 7255 hits, 95775 misses, 15203 wrong-key misses. Grouped: 4287 visits, 4288 checks, 170 hits, 4118 misses, one wrong-key miss. Wrong-key is the tracer's simple id/class/tag classification, NOT all avoidable misses. No CPU times inferred from these counts.
+
+Five flat rules consisting entirely of unkeyed pseudo-element arms (order 20500000, 22500000, 22700000, 22800000, 30500000) generated 10305 visits and 14427 failed checks: seven arms tested on all 2061 elements. Includes ::before/::after, vendor control pseudos, ::backdrop. A keyed ::before rule had 13 additional misses; not part of the proposed change. Cascade.matches returns false for WithPseudoElement on ordinary elements. The flat index already separates Universal (full rules for consumers including pseudo-element styling) from ElementUniversal (ordinary element cascade), and already hoists a narrow class of unconditional rules.
+
+Next: omit proven pseudo-element-only rules from ElementUniversal, not Universal. Use selector structure rather than diagnostic labels. Preserve mixed real/pseudo selector lists, existing unconditional declaration handling, and pseudo-element rendering. Compare real frame output, bounded work on a mostly ordinary stylesheet, and untraced paired times. The 14427 checks (13.4% of all arm checks) are an opportunity, not a CPU or frame-time prediction. Attribute-subject labels also had many misses, but an attribute bucket is a broader index change and not needed for this experiment.
+
+Images: profile snapshot d17e4c8fe2a88b9a40d291d02d785d9022c11716ab3ae43e0bd1179b6fb0f3fa (built with JS_PERFMAP=1), build map 91ac4ae3ca81c8f24ce2cef354289fbaa76df6c730de43f62c447157eadabf84. Census snapshot 2d81b21fd6a3a1e6ee8acc58ec56fd2d2ff6c4aa2cb93283448bef09151098cc. Same engine source, not claimed byte-identical snapshots.
