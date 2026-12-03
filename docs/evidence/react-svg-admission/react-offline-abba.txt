@@ -1,0 +1,22 @@
+old1
+SSR frame_ms=6505.42 glyph_ops=2894 title=Quick Start – React
+READY interaction_ms=12203.33 frame=1
+new1
+SSR frame_ms=4373.58 glyph_ops=2894 title=Quick Start – React
+READY interaction_ms=5545.75 frame=1
+new2
+SSR frame_ms=4359.01 glyph_ops=2894 title=Quick Start – React
+READY interaction_ms=5549.52 frame=1
+old2
+SSR frame_ms=6232.41 glyph_ops=2894 title=Quick Start – React
+READY interaction_ms=11774.56 frame=1
+Response manifest SHA256 (sorted URL, TAB, body SHA256, LF):
+c3dea5e76ae50c56df9cfe95e84336f8ad4fae5f1776cefb8a4497c990884250
+Archived App.dll, Engine.dll, engine snapshot:
+088b0a3c8a96765e885b1e07473fda0de78982b7eaf3ceb7cbf6d64fdcbbce43  App.dll
+cb20c8b6b08ea7aa3a554d8bc0421165d8c4d0a7b21f9dc1c04eb4c9deff881a  Engine.dll
+70b110394acd70a1b3f0dabcbb8cfbb3a37cbd5489eecb93600ee865a9df047c  js-runtime-blv4.fsharp+javascript.snap
+Current App.dll, Engine.dll, engine snapshot:
+cbcc8bf593db00e5ff7860f7ec22616cdfc4cd0a93c13deba61b713aa033612e  App.dll
+f5deae76c906afadb935decd26c09276e0c89d5fe589d0dbb202cd1c8aca5b8a  Engine.dll
+b5083a59955a952b586be9c6f9e68100131e9b17ce33154ada73d095beb3a6d8  js-runtime-blv4.fsharp+javascript.snap
