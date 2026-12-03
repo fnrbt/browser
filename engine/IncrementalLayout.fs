@@ -1726,7 +1726,14 @@ let private measureFlexChild selectors canonical (bidi: (bool * string option) o
         finally
             if not publish then contentsChildRelayout <- callbacks
 
-let rec private layoutNodeInContext canonical
+type private SelectorProjection = Shallow | SiblingChildren | Deep
+
+let private selectorProjection sheet =
+    if Cascade.stylesheetUsesHas sheet then Deep
+    elif Cascade.siblingReadsChildren sheet then SiblingChildren
+    else Shallow
+
+let rec private layoutNodeInContext canonical projection
     (node: DomNode)
     (availWidth: float)
     (parentComputed: Map<string, Value>)
@@ -1810,7 +1817,7 @@ let rec private layoutNodeInContext canonical
             match node.kind with
             | CommentNode _ -> true
             | _ -> false
-        let includeSelectorDescendants = Cascade.stylesheetUsesHas stylesheet
+        let includeSelectorDescendants = projection = Deep
 
         // Compute style - use indexed/cached path if available
         let elem =
@@ -2196,7 +2203,7 @@ let rec private layoutNodeInContext canonical
 
             // Shadow DOM CSS isolation: if this node has a shadow root,
             // swap to shadow-scoped stylesheet for children
-            let stylesheet, indexed, styleCache =
+            let stylesheet, indexed, styleCache, projection =
                 match node.shadowRoot with
                 | Some sr ->
                     let shadowSheet =
@@ -2226,9 +2233,8 @@ let rec private layoutNodeInContext canonical
                     let shadowIndexed = Cascade.indexStylesheet shadowSheet
                     if stats.traceProfile then
                         stats.shadowIndexTicks <- stats.shadowIndexTicks + elapsedTicks shadowIndexStart
-                    (shadowSheet, Some shadowIndexed, Some (Cascade.createStyleCacheWithTrace stats.styleWork))
-                | None -> (stylesheet, indexed, styleCache)
-            let includeSelectorDescendants = Cascade.stylesheetUsesHas stylesheet
+                    (shadowSheet, Some shadowIndexed, Some (Cascade.createStyleCacheWithTrace stats.styleWork), selectorProjection shadowSheet)
+                | None -> (stylesheet, indexed, styleCache, projection)
 
             // Precompute tag names and type counts for nth-of-type selectors
             let getTagName (n: MutableDom.DomNode) =
@@ -2262,9 +2268,9 @@ let rec private layoutNodeInContext canonical
             // O(n) following-sibling suffixes (shared tails): followingSuffixes.[i] holds the
             // children at indices > i, nearest first, for :has(+ sel)/:has(~ sel).
             let projectSibling =
-                if includeSelectorDescendants then
+                if projection = Deep then
                     match stats.selectors with Some memo -> projectDeep memo | None -> toCascadeElement true
-                elif Cascade.siblingReadsChildren stylesheet then
+                elif projection = SiblingChildren then
                     // :empty on a preceding sibling needs only its own children,
                     // never a deep projection of every sibling subtree.
                     fun n ->
@@ -2329,7 +2335,7 @@ let rec private layoutNodeInContext canonical
 
                 let precedingHere = prevSiblings
                 let layoutAt width c =
-                    layoutIncrementalWithBidi canonicalChild child width computedMap stylesheet childCtx c stats childSiblingCtx indexed styleCache childAncestors precedingHere followingSuffixes.[idx + 1] childAncestorSibCtxs blockifyChildrenAsItems childBidiOverrideContext
+                    layoutIncrementalWithBidi canonicalChild projection child width computedMap stylesheet childCtx c stats childSiblingCtx indexed styleCache childAncestors precedingHere followingSuffixes.[idx + 1] childAncestorSibCtxs blockifyChildrenAsItems childBidiOverrideContext
                 let childBox, newCache =
                     if isFlexRow then
                         measureFlexChild stats.selectors canonicalChild childBidiOverrideContext childCtx computedMap stylesheet child.id measuredRowItem layoutAt cache
@@ -3318,7 +3324,7 @@ let rec private layoutNodeInContext canonical
                                     nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                 let childAncestors = elem :: ancestors
                                 let (reLayouted, newCache') =
-                                    layoutIncrementalWithBidi false childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] (siblingCtx :: ancestorSibCtxs) true childBidiOverrideContext
+                                    layoutIncrementalWithBidi false projection childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] (siblingCtx :: ancestorSibCtxs) true childBidiOverrideContext
                                 cache <- newCache'
                                 parentGridColumns <- prevParentCols
                                 parentGridRows <- prevParentRows
@@ -3590,7 +3596,7 @@ let rec private layoutNodeInContext canonical
                                     parentGridGap <- gap
                                     let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                     let (reLayouted, newCache') =
-                                        layoutIncrementalWithBidi false childNode item.width computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs true childBidiOverrideContext
+                                        layoutIncrementalWithBidi false projection childNode item.width computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs true childBidiOverrideContext
                                     cache <- newCache'
                                     parentGridRows <- prevParentRows
                                     parentGridGap <- prevParentGap
@@ -4617,7 +4623,7 @@ let rec private layoutNodeInContext canonical
                                     match nodeChildren |> List.tryFind (fun c -> c.id = child.nodeId) with
                                     | Some childNode ->
                                         let (reChild, newCache') =
-                                            layoutIncrementalWithBidi false childNode colWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs false childBidiOverrideContext
+                                            layoutIncrementalWithBidi false projection childNode colWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs false childBidiOverrideContext
                                         cache <- newCache'
                                         reChild
                                     | None -> withTextWidth child colWidth)
@@ -5860,7 +5866,7 @@ and private markSelectorDependentsOfChanges (stats: LayoutStats) (siblings: Casc
             | _ -> ()
 
 /// Lay out `node`, marking a changed subtree for the calls below it.
-and private layoutIncrementalWithBidi canonical
+and private layoutIncrementalWithBidi canonical projection
     (node: DomNode)
     (availWidth: float)
     (parentComputed: Map<string, Value>)
@@ -5882,7 +5888,7 @@ and private layoutIncrementalWithBidi canonical
        (node.shadowRoot |> Option.exists (fun sr -> sr.dirty || sr.subtreeDirty)) then
         styleInvalidated <- true
     let result =
-        layoutNodeInContext canonical
+        layoutNodeInContext canonical projection
             node availWidth parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
             ancestors precedingSiblings followingSiblings ancestorSibCtxs blockifyAsFlexGridItem bidiOverrideContext
     styleInvalidated <- outer
@@ -5994,7 +6000,7 @@ let layoutIncremental
     prepareLayoutChanges node stylesheet cache stats
     styleInvalidated <- false
     layoutPass <- layoutPass + 1
-    layoutIncrementalWithBidi false
+    layoutIncrementalWithBidi false (selectorProjection stylesheet)
         node availWidth parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
         ancestors precedingSiblings followingSiblings ancestorSibCtxs false None
 
@@ -6137,7 +6143,7 @@ let layoutViewportPass pass
     styleInvalidated <- false
     layoutPass <- layoutPass + 1
     let (layoutBox, newLayoutCache) =
-        layoutIncrementalWithBidi true root availableWidth Map.empty stylesheet rootCtx layoutCache stats None
+        layoutIncrementalWithBidi true (selectorProjection stylesheet) root availableWidth Map.empty stylesheet rootCtx layoutCache stats None
             (Some indexed) (Some styleCache) [] [] [] [] false None
     let flowMs = phase()
 
