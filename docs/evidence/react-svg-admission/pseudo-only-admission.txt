@@ -1,0 +1,14 @@
+Decision: not merged. B = experiment/pseudo-only-element-bucket (bc586167), A = production scoped selector projection d2693477. When building the flat index, B omits a rule from ElementUniversal when every arm is WithPseudoElement. Full Universal, keyed buckets, nested rules, unconditional declaration hoisting, and mixed selector lists unchanged. The expected work disappeared; elapsed times did not improve.
+
+B's first 1024px census compared row-for-row with indexed-selector-arms.tsv.gz: 682 arm rows identical; seven removed; zero new or changed. All removed arms were misses on all 2061 elements, from the five predicted rules. Candidate visits 81543 -> 71238, arm checks 107318 -> 92891, hits 7425 -> 7425. Fewer checks are not a proxy for latency: matches returns false directly for these pseudo-elements.
+
+Managed build and typed VM snapshot self-test passed. Seven expected ordinary/before/after width checks on both versions: pure list, mixed ordinary/pseudo both orders, universal hoist, unknown pseudos, keyed pseudo, grouped media pseudo. Separate generated-content fixture matched .NET on all 56 draw ops for both VM builds. Control fixture with 200 ordinary keyed rules and 200 matching elements (no author pseudo-element rules) matched all 400 ops on eight runs, AB BA BA AB. VM times ms A 82.2 79.4 102.0 87.8; B 114.2 79.2 90.8 90.6. No consistent improvement. The candidate adds a short-circuit list check at index construction; the timings do not isolate that as the cause.
+
+Frozen React draw-list parity: 13272 ops, 1634834 bytes, SHA256 82dfcd76c5dd02da68a393697ebbbb22cd3b9f2469af4816ac92e7ae8d508cec. All twelve fresh sequential untraced workers returned 2894 glyph ops and verified router/theme on frame 1. Order AB BA BA AB AB BA. Times in ms, A frame / B frame / A interaction / B interaction:
+4023.52 4190.94 5237.11 5402.69
+3988.78 4048.17 5193.25 5250.24
+4088.77 4095.86 5270.22 5321.29
+3999.33 4008.84 5230.11 5287.32
+3932.78 3911.84 5128.62 5240.69
+4054.89 4038.31 5222.12 5271.97
+Median decoded first frame 4011 -> 4043 ms, candidate wins 2/6; interaction 5226 -> 5280 ms, candidate wins 0/6. Same-session results, not a general slowdown estimate. Next: attribute CPU inside matches by selector operation (attribute reads, class token searches, ancestor/sibling walks) rather than optimizing the most frequent rejects.
