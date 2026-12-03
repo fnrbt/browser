@@ -3012,7 +3012,9 @@ module CssScan =
                     else
                         let close = indexOfChar css ')' argStart
                         if close < 0 then ("", -1) else (css.Substring(argStart, close - argStart).Trim(), close + 1)
-                if tokenEnd < 0 || address = "" || address.StartsWith("data:") then
+                // A fragment-only CSS URL references the document tree, not the
+                // stylesheet's base (including when substituted from a custom property).
+                if tokenEnd < 0 || address = "" || address.StartsWith("data:") || address.StartsWith("#") then
                     sb.Append(css.Substring(i, 4)) |> ignore
                     i <- i + 4
                 else

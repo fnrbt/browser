@@ -64,6 +64,16 @@ let private transform (box: MLayoutBox) w h =
         | Some t -> compose (Svg.Transform.parse t)
         | None -> identity
 
+let internal svgProperty (box: MLayoutBox) name =
+    Map.tryFind name box.computed |> Option.map (Cascade.resolveVar box.computed)
+
+/// Presentation attributes participate in the cascade; never fall back to the
+/// attribute when the winning declaration says "none" or names a missing clip.
+let internal clipPathReference box =
+    match svgProperty box "clip-path" with
+    | Some (CssParser.Keyword s) -> Svg.Gradient.parseUrlRef s
+    | _ -> None
+
 type private HitStyle = {
     Box: bool; Fill: bool; Stroke: float; EvenOdd: bool; Cap: string; Join: string; Limit: float
     Dashes: Dashes option
@@ -71,8 +81,8 @@ type private HitStyle = {
 
 let private hitStyle (box: MLayoutBox) w h =
     let get name fallback =
-        match box.computed.TryFind name with
-        | Some v -> Cascade.valueToString (Cascade.resolveVar box.computed v)
+        match svgProperty box name with
+        | Some v -> Cascade.valueToString v
         | None -> fallback
     let mode = box.style.PointerEvents |> Option.defaultValue "auto" |> fun s -> s.ToLowerInvariant()
     let visible = box.style.Visibility <> Some Style.VisibilityHidden && box.style.Visibility <> Some Style.VisibilityCollapse
@@ -89,8 +99,8 @@ let private hitStyle (box: MLayoutBox) w h =
             let enabled = visible || mode = "painted"
             enabled && get "fill" "black" <> "none", enabled && get "stroke" "none" <> "none"
     let scalar name basis fallback =
-        match box.computed.TryFind name with
-        | Some v -> Svg.Geometry.scalar (Cascade.valueToString (Cascade.resolveVar box.computed v)) basis box.style.FontSize fallback
+        match svgProperty box name with
+        | Some v -> Svg.Geometry.scalar (Cascade.valueToString v) basis box.style.FontSize fallback
         | None -> fallback
     let diagonal = sqrt ((w*w+h*h)/2.)
     { Box = mode = "bounding-box"; Fill = fill; EvenOdd = get "fill-rule" "nonzero" = "evenodd"
@@ -225,11 +235,14 @@ let build (root: MLayoutBox) =
         // The renderer clips groups and paths to the first path in the referenced clipPath.
         let clipPath =
             if box.tag <> "g" && box.tag <> "path" then None else
-            box.attrs.TryFind "clip-path"
-            |> Option.bind Svg.Gradient.parseUrlRef |> Option.bind resolve
+            clipPathReference box |> Option.bind resolve
             |> Option.bind (fun def ->
-                def.children |> List.tryPick (fun c ->
-                    if c.tag = "path" then Svg.Geometry.shape c.tag c.attrs w h font (tolerance parent local) else None))
+                if def.tag <> "clipPath" then None else
+                def.children |> List.tryFind (fun c -> c.tag = "path" && Map.containsKey "d" c.attrs))
+            |> Option.map (fun c ->
+                // Paint uses the first path with a d, even if it has no contours.
+                Svg.Geometry.shape c.tag c.attrs w h font (tolerance parent local)
+                |> Option.defaultValue (Path ([], (0.,0.,0.,0.))))
         Some { Layout = box; Matrix = local; Bounds = bbox; Clip = clip; Shape = shape; ClipPath = clipPath
                Style = style; DashedOutline = dashed; Children = children; Instance = instance }
     and siblings w h parent seen boxes =

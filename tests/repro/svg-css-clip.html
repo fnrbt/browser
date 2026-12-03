@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8"><title>SVG CSS clip-path: paint and click targets</title>
+<style>
+  * { margin: 0; padding: 0 }
+  svg { display: block; --cut: url('#Tri') }
+  .group-cut { clip-path: var(--cut) }
+  .path-cut { clip-path: url(#Tri) }
+  .uncut { clip-path: none }
+  .record { width: 24px; height: 8px; background: red }
+</style>
+<svg id="scene" width="144" height="40" viewBox="0 0 72 20">
+  <defs><clipPath id="Tri"><path d="M0 0H16L0 16Z"/></clipPath></defs>
+  <rect id="under" width="72" height="20" fill="#ffcc00"/>
+  <g class="group-cut" transform="translate(2 2)"><path id="groupChild" d="M0 0H16V16H0Z" fill="blue"/></g>
+  <path id="trimPath" class="path-cut" transform="translate(26 2)" clip-path="none" d="M0 0H16V16H0Z" fill="green"/>
+  <path id="uncut" class="uncut" transform="translate(50 2)" clip-path="url(#Tri)" d="M0 0H16V16H0Z" fill="cyan"/>
+</svg>
+<div id="r0" class="record"></div><div id="r1" class="record"></div><div id="r2" class="record"></div><div id="r3" class="record"></div><div id="r4" class="record"></div>
+<script>
+var colors = {groupChild: 'blue', under: '#ffcc00', trimPath: 'green', uncut: 'cyan'};
+var index = 0;
+document.getElementById('scene').addEventListener('click', function (event) {
+  var row = document.getElementById('r' + index);
+  if (row) row.style.backgroundColor = colors[event.target.id] || 'black';
+  index++;
+});
+</script>

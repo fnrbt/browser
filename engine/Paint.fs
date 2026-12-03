@@ -4,6 +4,7 @@ module Browser.Paint
 open System
 open Browser.DrawOp
 open Browser.IncrementalLayout
+open Browser.SvgLayout
 
 // --- Module-level mutable state (single-threaded event loop, matches Selection.fs pattern) ---
 
@@ -534,9 +535,6 @@ let parseDasharray (s: string) : float list option =
             |> Array.toList
         if nums.IsEmpty then None else Some nums
 
-let private svgProperty (box: MLayoutBox) name =
-    Map.tryFind name box.computed |> Option.map (Cascade.resolveVar box.computed)
-
 let private svgOpacity box name =
     match svgProperty box name with
     | Some (CssParser.Length (n, "%")) -> max 0. (min 1. (n / 100.))
@@ -781,20 +779,10 @@ let parseHref (attrs: Map<string, string>) : string option =
 
 /// Apply clip-path if present on element
 let private applyClipPath (ops: ResizeArray<DrawOp>) box (defs: Svg.SvgDefs) : bool =
-    match svgProperty box "clip-path" with
-    | Some (CssParser.Keyword clipPathRef) ->
-        match Svg.Gradient.parseUrlRef clipPathRef with
-        | Some clipId ->
-            match defs.ClipPaths.TryFind clipId with
-            | Some clipPath ->
-                // For multiple paths, combine them (use first one for now)
-                match clipPath.Paths with
-                | pathData :: _ ->
-                    ops.Add(SaveClipPath pathData)
-                    true
-                | [] -> false
-            | None -> false
-        | None -> false
+    match clipPathReference box |> Option.bind (fun id -> defs.ClipPaths.TryFind id) with
+    | Some { Paths = pathData :: _ } ->
+        ops.Add(SaveClipPath pathData)
+        true
     | _ -> false
 
 /// Apply SVG filter if present on element (returns true if filter layer started)

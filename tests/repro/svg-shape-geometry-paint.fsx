@@ -10,11 +10,12 @@ let host : VmDocument.Host =
       FetchSheets = ignore
       FetchScript = fun _ -> Ok None
       FontFace = fun _ -> None }
-let page css body =
+let pageWith host css body =
     let html = "<!doctype html><style>*{margin:0;padding:0}svg{display:block}" + css + "</style>" + body
     let doc = VmDocument.create host "https://example.test/" html |> Result.defaultWith failwith
     while not doc.ParserFinished do VmDocument.advance doc |> ignore
     doc, VmDocument.layout doc 320. 200.
+let page css body = pageWith host css body
 let check label expected actual =
     if expected <> actual then failwithf "%s: expected %A; got %A" label expected actual
 let node (d: VmDocument.Document) id = (getElementById d.DocumentNode id).Value
@@ -71,6 +72,31 @@ for x,id in [5.,"d";15.,"v";25.,"d"] do hit dash x 10. id
 let clip,_ = page "" """<svg id="v" width="100" height="100"><svg x="20" y="20" width="30" height="30"><rect id="r" width="60" height="20"/></svg></svg>"""
 hit clip 40. 30. "r"
 hit clip 55. 30. "v"
+
+// Use a linked sheet with a real base URL: a local fragment stays local,
+// including when tokenized with quotes and inherited via a custom property.
+let clipSheet = "https://example.test/styles/clip.css"
+let clipHost = { host with
+                    Resolve = fun (baseUrl: string) (url: string) -> System.Uri(System.Uri(baseUrl), url).AbsoluteUri
+                    Fetch = fun url ->
+                        if url = clipSheet then
+                            Ok ("svg{--cut:url('#Tri')} .trim{clip-path:var(--cut)} .cancel{clip-path:none}", url)
+                        else Error url }
+let clipped,clippedTree = pageWith clipHost "" """<link rel="stylesheet" href="styles/clip.css"><svg width="160" height="40" viewBox="0 0 80 20">
+  <defs><clipPath id="Tri"><path d="M0 0H12L0 16Z"/></clipPath><g id="notAClip"><path d="M0 0H2V2H0Z"/></g></defs>
+  <rect id="under" width="80" height="20"/>
+  <g class="trim" transform="translate(2 2)"><path id="groupChild" d="M0 0H16V16H0Z"/></g>
+  <path id="trimPath" class="trim" clip-path="none" transform="translate(22 2)" d="M0 0H16V16H0Z"/>
+  <path id="uncut" class="cancel" clip-path="url(#Tri)" transform="translate(42 2)" d="M0 0H16V16H0Z"/>
+  <path id="wrongType" clip-path="url(#notAClip)" transform="translate(62 2)" d="M0 0H16V16H0Z"/></svg>"""
+check "clipping does not shrink client bounds" (4.,4.,32.,32.) (VmDocument.layoutNode clipped (node clipped "groupChild"))
+check "paint uses both winning CSS clips, not the overridden attribute"
+    ["M0 0H12L0 16Z";"M0 0H12L0 16Z"]
+    (Paint.paint clippedTree |> List.choose (function DrawOp.SaveClipPath d -> Some d | _ -> None))
+for x,y,id in [10.,10.,"groupChild";22.,30.,"under";50.,10.,"trimPath";62.,30.,"under";110.,30.,"uncut";150.,30.,"wrongType"] do
+    hit clipped x y id
+    check ("development clip hit " + id) (Some (node clipped id).id) (Interactive.hitTest x y clippedTree 0. 0.)
+printfn "PASS CSS clip-path paint and hits: group, path, none, transformed triangle"
 
 // Implicit coordinate pairs following M are lines, not new subpaths. Invalid
 // numeric data after Z ends the path; the valid prefix still has a fill region.

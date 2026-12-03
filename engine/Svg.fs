@@ -419,8 +419,14 @@ module Gradient =
     /// Extract url(#id) reference
     let parseUrlRef (s: string) : string option =
         let s = s.Trim()
-        if s.StartsWith("url(#") && s.EndsWith(")") then
-            Some (s.Substring(5, s.Length - 6))
+        if s.StartsWith("url(", System.StringComparison.OrdinalIgnoreCase) && s.EndsWith(")") then
+            // CSS tokenization quotes the URL; presentation attributes can be unquoted.
+            let arg = s.Substring(4, s.Length - 5).Trim()
+            let n = arg.Length
+            if n > 1 && arg.[0] = '#' then Some (arg.Substring(1))
+            elif n > 3 && (arg.[0] = '"' || arg.[0] = '\'') && arg.[1] = '#' && arg.[n-1] = arg.[0] then
+                Some (arg.Substring(2, n - 3))
+            else None
         else None
 
 // =============================================================================
