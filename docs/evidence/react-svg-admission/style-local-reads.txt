@@ -1,0 +1,16 @@
+Decision: ship ebb21e92 as a general conversion optimization. It removes repeated reads/parsing without a persistent cache or extra state on elements. No demonstrated improvement to React first-frame latency.
+
+A = 8ada6d2d (engine from 71f7138d); B = ebb21e92. App, runtime, frozen HTTP seed and FCS compiler unchanged. Rebuilt managed Engine and typed engine snapshot; VM self-test matched the .NET oracle. All tests/replays memory-limited, VM timing runs serial.
+
+Focused conversion checks: compare the printed managed style records for empty properties; shorthand-only margin/padding/border-image; longhand override and auto margin; layered URL/gradient with mixed pixel and percentage positions and an invalid first size; custom property and var() fallbacks. Outputs identical. In the five-input managed loop, 1000 conversions allocated 9502632 bytes A vs 6969832 B (-26.7%), same checksum. This is managed allocation, not VM memory. Separate VM CSS fixture covering those property families: both serialized 47 ops, 3549 bytes, digest e04cda94294e8ad7bf25ee316c1a6626a5538e97fc5bdc455d1903f972271c18.
+
+Independent VM micro-workload: 192 sibling divs with distinct inline widths 20..211 px, shared display:block;height:2px;background-color:#abc, viewport 320x200. --engine-diff matched the unchanged .NET oracle on all 384 ops in every run. Order AB BA BA AB. VM render ms A 78.8 77.9 95.3 73.0; B 72.1 77.7 71.5 73.7. Median 78.35 -> 72.90; B faster in three of four pairs.
+
+Frozen React first frame identical: 13272 ops, 1634834 bytes, SHA256 82dfcd76c5dd02da68a393697ebbbb22cd3b9f2469af4816ac92e7ae8d508cec. All twelve untraced runs verified router/theme in frame 1 and returned 2894 glyph ops. Cold decoded first frame, not first presentation. Order AB BA BA AB AB BA. Times in ms (A frame / B frame / A interaction / B interaction):
+4178.50 4284.06 5385.37 5523.84
+4120.02 4292.97 5326.43 5547.26
+4287.35 4201.07 5472.72 5405.72
+4345.80 4291.54 5578.40 5485.47
+4216.45 4151.76 5437.76 5358.91
+4302.09 4269.26 5520.29 5536.09
+Median frame 4251.90 -> 4276.66; median paired change -43.55 ms; four wins in six. Median interaction 5455.24 -> 5504.66; three wins in six. Mixed: do not claim a site latency win. Next examine cascade work outside computed-map miss conversions: these conversions accounted for only 111/1772 first-width CPU samples in style-conversion-profile.txt.

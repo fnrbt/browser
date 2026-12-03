@@ -22,7 +22,7 @@ The [first-frame accounting](evidence/react-svg-admission/react-first-frame-acco
 
 In the [matched first-width profile](evidence/react-svg-admission/react-first-width-profile.txt), cascade/style accounted for 54–56% of worker samples. A [per-element fingerprint](evidence/react-svg-admission/style-fingerprint-ab.txt) cut key comparisons but regressed shared long CSS values. [Preparing the contribution once](evidence/react-svg-admission/prepared-style-fingerprint.txt) fixed that regression and preserved the entire React display list, but won only three of six untraced first-frame pairs. Production retains the count-based key.
 
-The [conversion profile](evidence/react-svg-admission/style-conversion-profile.txt) puts 66/111 first-width conversion samples in the property getter. Of 191,790 reads, 38,006 repeated a key in the same conversion; only 569 of 108,263 present values could require variable or light/dark substitution. Next test eliminating repeated shorthand and background reads within each conversion, not introducing another persistent cache.
+The [conversion profile](evidence/react-svg-admission/style-conversion-profile.txt) found 38,006 repeated keys in 191,790 property reads. Production now [reuses resolved shorthand and background values](evidence/react-svg-admission/style-local-reads.txt) within a conversion: fewer managed allocations and a faster median on 192 distinct VM styles, identical React frame, no consistent React latency win. Next: attribute cascade time outside these 905 conversions.
 
 **Original findings and remaining leads:**
 
