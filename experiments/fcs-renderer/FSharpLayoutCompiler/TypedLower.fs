@@ -5380,10 +5380,28 @@ and private bindSourceValue (env: Env) (v: FSharpMemberOrFunctionOrValue) : Iden
     id
 
 and private shapeOf (env: Env) (e: FSharpExpr) =
+    if isSeqOfNonListCollection env e then shapeOfIn env e.Type else
     let inner = stripWrappers e
-    match e with
-    | _ when isSeqOfNonListCollection env e -> shapeOfIn env e.Type
-    | _ -> shapeOfIn env inner.Type
+    // FCS can label the synthetic inner nodes of `slot a b` with the type of
+    // the NEXT ARGUMENT: both `Call(slot, [])` and `Application(slot, [a])`
+    // may say "float * float" rather than a function. Lowering reads a module
+    // slot, so start with its declared type, dropping one arrow per supplied
+    // argument. Keep the Application stages separate: a unary closure can run
+    // effects before producing the next one. Logical arrows are not arities.
+    let rec moduleFunctionType applied expr =
+        match expr with
+        | Application(fn, _, args) -> moduleFunctionType (applied + args.Length) (stripWrappers fn)
+        | Call(None, v, _, _, []) when env.TopValues.ContainsKey(topKey v) ->
+            let mutable ty = (instantiate env v.FullType).StripAbbreviations()
+            let mutable remaining = applied
+            while remaining > 0 && ty.IsFunctionType do
+                ty <- ty.GenericArguments[1].StripAbbreviations()
+                remaining <- remaining - 1
+            if ty.IsFunctionType then ValueSome ty else ValueNone
+        | _ -> ValueNone
+    match moduleFunctionType 0 inner with
+    | ValueSome ty -> shapeOfFSharpType ty
+    | ValueNone -> shapeOfIn env inner.Type
 
 /// A seq-typed value is represented as a list, but an array-backed collection is not.
 /// Converting it eagerly would also discard subsequent mutations through the original array.
