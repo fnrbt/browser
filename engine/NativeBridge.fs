@@ -781,12 +781,7 @@ let processMessage
         let data = readInt32PairPayload payload
         match handles.TryGetNode(data.First), handles.TryGetNode(data.Second) with
         | Some host, Some shadowRoot ->
-            match host.shadowRoot with
-            | Some oldRoot when oldRoot.id <> shadowRoot.id -> oldRoot.parent <- None
-            | _ -> ()
-            shadowRoot.parent <- Some host
-            host.shadowRoot <- Some shadowRoot
-            MutableDom.markDirty host
+            MutableDom.attachShadowRoot host shadowRoot
             MutableDom.markDirty shadowRoot
         | _ -> ()
 

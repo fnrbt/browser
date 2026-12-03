@@ -41,3 +41,32 @@ eq "2px" (read c "paddingTop")
 setAttribute (get c "parent") "style" "width:320px"
 eq "9px" (read c "paddingTop")
 printfn "PASS style-only fixed padding, fresh ancestor/child/relational selectors and variables, preserved geometry dirtiness, percentage resolution and container-query fallback"
+
+let focusedDoc = doc "main,div,button{padding-top:2px}main:focus-within,div:focus-within,button:focus-within{padding-top:9px}"
+let left = get focusedDoc "parent"
+let branch = get focusedDoc "child"
+let right = createElement focusedDoc.Factory "main" []
+let button = createElement focusedDoc.Factory "button" []
+appendChild (get focusedDoc "body") right
+appendChild branch button
+let checkFocus node expected =
+    eq (if expected then "9px" else "2px") (VmDocument.computedStyle focusedDoc node "paddingTop")
+setFocused button true
+checkFocus button true
+checkFocus left true
+appendChild right branch
+checkFocus left false
+checkFocus right true
+removeChild right branch
+checkFocus right false
+appendChild left branch
+let shadow = createShadowRoot focusedDoc.Factory left "open"
+checkFocus left false
+appendChild shadow branch
+checkFocus left true
+setFocused button false
+checkFocus left false
+setFocused button true
+clearChildren shadow
+checkFocus left false
+printfn "PASS :focus-within on self, reparent, detach, shadow replacement, blur and bulk removal"

@@ -1371,9 +1371,6 @@ let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) la
         match node.parent with
         | Some parent when not (obj.ReferenceEquals(parent, doc.DocumentNode)) -> parent :: ancestors parent
         | _ -> []
-    let rec focusedDescendant (node: DomNode) =
-        MutableDom.effectiveChildren node |> List.exists (fun child ->
-            child.interactiveState.IsFocused || focusedDescendant child)
     let rec compute parentComputed (ctx: Units.Context) lineage ancestorPositions nodes =
         match nodes with
         | [] -> parentComputed
@@ -1393,7 +1390,7 @@ let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) la
                       | TextNode text -> not (System.String.IsNullOrWhiteSpace text)
                       | _ -> true) |> List.length
                   IsRoot = obj.ReferenceEquals(node, doc.Root)
-                  HasFocusedDescendant = focusedDescendant node }
+                  HasFocusedDescendant = node.focusedDescendants <> 0 }
             let computed =
                 match (if layoutCurrent then Map.tryFind node.id doc.Cache else None) with
                 | Some entry -> entry.box.computed

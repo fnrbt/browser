@@ -55,6 +55,8 @@ and [<Browser.SharedJsObject>] DomNode = {
     mutable dirty: bool
     mutable subtreeDirty: bool
     mutable interactiveState: InteractiveState
+    /// Focused nodes reachable through effectiveChildren, excluding this node.
+    mutable focusedDescendants: int
     mutable shadowRoot: DomNode option
     mutable shadowStyles: obj option
     mutable templateContent: DomNode option
@@ -197,6 +199,7 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       subtreeDirty = true
       beforeSplice = None
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
+      focusedDescendants = 0
       shadowRoot = None
       shadowStyles = None
       templateContent = None
@@ -232,6 +235,7 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           subtreeDirty = true
           beforeSplice = None
           interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
+          focusedDescendants = 0
           shadowRoot = None
           shadowStyles = None
           templateContent = None
@@ -282,6 +286,7 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       subtreeDirty = true
       beforeSplice = None
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
+      focusedDescendants = 0
       shadowRoot = None
       shadowStyles = None
       templateContent = None
@@ -294,6 +299,29 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       inertScript = false
       hooks = f.hooks }
     |> finishNode f
+
+let private focusedCount (node: DomNode) =
+    node.focusedDescendants + (if node.interactiveState.IsFocused then 1 else 0)
+
+let rec private adjustFocusedDescendants (node: DomNode) delta =
+    node.focusedDescendants <- node.focusedDescendants + delta
+    match node.parent with
+    | Some parent ->
+        match parent.shadowRoot with
+        | None -> adjustFocusedDescendants parent delta
+        | Some root when obj.ReferenceEquals(root, node) -> adjustFocusedDescendants parent delta
+        | _ -> () // Light children of a shadow host are not effective children.
+    | None -> ()
+
+let attachShadowRoot (host: DomNode) (root: DomNode) =
+    match host.shadowRoot with
+    | Some old when not (obj.ReferenceEquals(old, root)) -> old.parent <- None
+    | _ -> ()
+    root.parent <- Some host
+    host.shadowRoot <- Some root
+    let delta = root.focusedDescendants - host.focusedDescendants
+    if delta <> 0 then adjustFocusedDescendants host delta
+    markDirty host
 
 let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
     let sr = { id = allocId f
@@ -310,6 +338,7 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                subtreeDirty = true
                beforeSplice = None
                interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
+               focusedDescendants = 0
                shadowRoot = None
                shadowStyles = None
                templateContent = None
@@ -321,8 +350,7 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                imageStatus = 0
                inertScript = false
                hooks = f.hooks }
-    host.shadowRoot <- Some sr
-    markDirty host
+    attachShadowRoot host sr
     finishNode f sr
 
 /// Get effective children for layout (shadow root children if shadow DOM attached)
@@ -484,6 +512,9 @@ let removeChild (parent: DomNode) (child: DomNode) =
     parent.childSnapshot <- []
     parent.shadowStyles <- None
     child.parent <- None
+    if parent.shadowRoot.IsNone then
+        let count = focusedCount child
+        if count <> 0 then adjustFocusedDescendants parent -count
     notifyChildren parent [] [child] prev next
 
 let insertBeforeOption (parent: DomNode) (child: DomNode) (reference: DomNode option) =
@@ -518,6 +549,9 @@ let insertBeforeOption (parent: DomNode) (child: DomNode) (reference: DomNode op
                 if previous.IsNone then parent.firstChild <- current
                 previous <- current
                 node.parent <- Some parent
+                if parent.shadowRoot.IsNone then
+                    let count = focusedCount node
+                    if count <> 0 then adjustFocusedDescendants parent count
                 markDirty node
             link previous nextSibling
             if nextSibling.IsNone then parent.lastChild <- previous
@@ -548,6 +582,8 @@ let clearChildren (node: DomNode) =
         node.elementChildCount <- 0
         node.childSnapshot <- []
         node.shadowStyles <- None
+        if node.shadowRoot.IsNone && node.focusedDescendants <> 0 then
+            adjustFocusedDescendants node -node.focusedDescendants
         notifyChildren node [] removed None None
 
 // --- Query and Event Integration (forward declarations for use from other modules) ---
@@ -597,6 +633,10 @@ let setHovered (node: DomNode) (hovered: bool) =
 let setFocused (node: DomNode) (focused: bool) =
     if node.interactiveState.IsFocused <> focused then
         node.interactiveState.IsFocused <- focused
+        match node.parent with
+        | Some parent when parent.shadowRoot.IsNone ->
+            adjustFocusedDescendants parent (if focused then 1 else -1)
+        | _ -> ()
         markDirty node
 
 /// Set active state on a node (marks as dirty if changed)

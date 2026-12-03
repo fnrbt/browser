@@ -1838,8 +1838,6 @@ let rec private layoutNodeInContext canonical projection
                 | MutableDom.CommentNode _ -> false
                 | MutableDom.TextNode t -> not (System.String.IsNullOrWhiteSpace t)
                 | _ -> true
-            let rec focused n =
-                n.interactiveState.IsFocused || (MutableDom.effectiveChildren n |> List.exists focused)
             Some {
                 Cascade.Ancestors = ancestors
                 Cascade.AncestorSiblingCtxs = ancestorSibCtxs
@@ -1848,7 +1846,7 @@ let rec private layoutNodeInContext canonical projection
                 Cascade.SiblingCtx = siblingCtx
                 Cascade.ChildCount = if children |> List.exists significant then 1 else 0
                 Cascade.IsRoot = isRoot
-                Cascade.HasFocusedDescendant = children |> List.exists focused
+                Cascade.HasFocusedDescendant = node.focusedDescendants <> 0
             }
         // Update context with containing width for percentage resolution and the
         // nearest eligible query-container sizes for cq* units.
@@ -5897,8 +5895,7 @@ and private layoutIncrementalWithBidi canonical projection
 /// A child-list edit changes layout, but is not an attribute/state edit on the
 /// parent. Compare pre-batch and current sibling inputs before consulting caches.
 let private prepareSplices root stylesheet (siblings: Cascade.SiblingDependency list) =
-    let rec focused (n: DomNode) =
-        n.interactiveState.IsFocused || (MutableDom.effectiveChildren n |> List.exists focused)
+    let focused (n: DomNode) = n.interactiveState.IsFocused || n.focusedDescendants <> 0
     let significant (n: DomNode) =
         match n.kind with
         | CommentNode _ -> false
