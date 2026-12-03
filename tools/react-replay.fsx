@@ -18,6 +18,14 @@ let run () =
     let clock = Stopwatch.StartNew()
     let html = File.ReadAllText(Environment.GetEnvironmentVariable "FROZEN_HTML")
     use doc = session.GetMethod("StartAsync").Invoke(null,[|box "https://react.dev/learn";html;1024.;720.;1.;null;null;null|]) |> awaitResult :?> IDisposable
+    // Read the document worker, not the FSI/shell process or its children combined.
+    let memory =
+        if Environment.GetEnvironmentVariable "REACT_REPLAY_MEMORY" = "1" then
+            let pid = unbox<int>(session.GetProperty("ProcessId").GetValue(doc))
+            fun phase ->
+                use worker = Process.GetProcessById(pid)
+                printfn "MEMORY %s rss_KiB=%d peak_RSS_KiB=%d" phase (worker.WorkingSet64/1024L) (worker.PeakWorkingSet64/1024L)
+        else ignore
     let trace = Environment.GetEnvironmentVariable "REACT_REPLAY_TRACE" = "1"
     let attr = session.Assembly.GetType("App.EngineAttribution",true)
     let buckets phase =
@@ -45,6 +53,7 @@ let run () =
             let title = string (get "Title")
             if not (title.Contains "Quick Start") || glyphs=0 then failwithf "not a useful SSR frame: %s, %d glyph ops" title glyphs
             printfn "SSR frame_ms=%.2f glyph_ops=%d title=%s" frameMs glyphs title
+            memory "first-frame"
             if trace then
                 let prop name = session.GetProperty(name).GetValue(doc)
                 printfn "FIRST pending=%O wake=%O ready=%O" (prop "HasPendingWork") (prop "NextWakeDelayMs") (get "Ready")
@@ -60,7 +69,9 @@ let run () =
         if messages |> Seq.exists(fun s -> s.Contains("client-side exception")) then
             failwithf "frame %d page diagnostics:\n%s" i (String.concat "\n" messages)
         done_ <- messages |> Seq.exists(fun s -> s.Contains("QUICKSTART-INTERACTIVE true Quick Start") && s.EndsWith("true"))
-        if done_ then printfn "READY interaction_ms=%.2f frame=%d" clock.Elapsed.TotalMilliseconds i
+        if done_ then
+            printfn "READY interaction_ms=%.2f frame=%d" clock.Elapsed.TotalMilliseconds i
+            memory "interaction"
         else
             mark "sleep.begin"
             Threading.Thread.Sleep 80
