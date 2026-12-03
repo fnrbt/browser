@@ -20,6 +20,8 @@ Saved [source evidence](evidence/react-svg-admission/): the two original React t
 
 The [first-frame accounting](evidence/react-svg-admission/react-first-frame-accounting.txt) puts style/layout at 2.01–2.10 s in two frozen traces. A separate [per-width trace](evidence/react-svg-admission/react-layout-widths.txt) measured 1.73 s for the initial 1024 px pass and 0.53 s for the 1009 px scrollbar pass. Profile the first pass before changing scheduling.
 
+In the [matched first-width profile](evidence/react-svg-admission/react-first-width-profile.txt), cascade/style accounted for 54–56% of worker samples. [Per-width cache counts](evidence/react-svg-admission/react-style-cache-work.txt) show 91.8% input-cache hits on the wide pass, but 19,196 comparisons of distinct cascaded-map objects. Test whether a cached content discriminator reduces equality work enough to pay for itself. Do not drop value equality or change invalidation to improve the hit rate.
+
 **Original findings and remaining leads:**
 
 1. **Admission (wrapper fixed):** previously two 6 GiB jobs could both start at 8 GiB available before either allocated. This does not identify the cause of past swap activity. `tools/heavy.sh` now admits under one lock, charging full caps against available memory with 2 GiB headroom. It counts named scopes with surviving children, even without a launcher lease. This may queue early when a job is already resident. `gc-trap.sh` now goes through admission. Ordinary document workers inherit the launcher scope; the cold-Wasm `EngineProcessSupervisor.prepare` still creates a separate 4 GiB scope. Next investigate that launcher's cancellation and cgroup ownership before changing it.

@@ -403,6 +403,7 @@ type LayoutStats = {
     mutable selectors: LayoutSelectors option
     mutable matchReuses: int
     mutable candidateTrace: Cascade.CandidateTrace option
+    mutable styleWork: Cascade.StyleCacheWork option
     mutable traceEvaluation: (DomNode -> bool -> bool -> unit) option
     mutable traceMiss: (DomNode -> string -> unit) option
     mutable traceDependent: (DomNode -> string -> unit) option
@@ -419,6 +420,7 @@ let createStats () =
         selectors = None
         matchReuses = 0
         candidateTrace = None
+        styleWork = None
         traceEvaluation = None
         traceMiss = None
         traceDependent = None
@@ -2224,7 +2226,7 @@ let rec private layoutNodeInContext canonical
                     let shadowIndexed = Cascade.indexStylesheet shadowSheet
                     if stats.traceProfile then
                         stats.shadowIndexTicks <- stats.shadowIndexTicks + elapsedTicks shadowIndexStart
-                    (shadowSheet, Some shadowIndexed, Some (Cascade.createStyleCache ()))
+                    (shadowSheet, Some shadowIndexed, Some (Cascade.createStyleCacheWithTrace stats.styleWork))
                 | None -> (stylesheet, indexed, styleCache)
             let includeSelectorDescendants = Cascade.stylesheetUsesHas stylesheet
 
@@ -6106,7 +6108,7 @@ let layoutViewportPass pass
             Cascade.documentUserRuleCount
     docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
     let indexMs = phase()
-    let styleCache = Cascade.createStyleCache ()
+    let styleCache = Cascade.createStyleCacheWithTrace stats.styleWork
     Cascade.resetInheritedBaseCache ()
     let cacheCreateMs = phase()
 

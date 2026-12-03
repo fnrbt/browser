@@ -799,6 +799,29 @@ let extractKeyframes (stylesheet: CssParser.StyleSheet) : Map<string, (float * C
 // Style Sharing - Cache identical styles to reduce memory
 // ============================================================================
 
+/// One VM layout pass, shared by its document and shadow-scope caches. No keys or maps retained.
+type StyleCacheWork = {
+    mutable InputHits: int
+    mutable InputMisses: int
+    mutable PresentationalBypasses: int
+    mutable KeyHashes: int
+    mutable HashMapEntries: int
+    mutable KeyEquals: int
+    mutable MapEquals: int
+    mutable SameMap: int
+    mutable DistinctMapLeftEntries: int
+    mutable InternHits: int
+    mutable InternMisses: int
+    mutable HitComputedEntries: int
+    mutable MissComputedEntries: int
+    mutable Conversions: int
+}
+
+let createStyleCacheWork () =
+    { InputHits = 0; InputMisses = 0; PresentationalBypasses = 0; KeyHashes = 0; HashMapEntries = 0
+      KeyEquals = 0; MapEquals = 0; SameMap = 0; DistinctMapLeftEntries = 0
+      InternHits = 0; InternMisses = 0; HitComputedEntries = 0; MissComputedEntries = 0; Conversions = 0 }
+
 /// Style cache for sharing identical Style records
 /// What an element's computed style is a function of, when it has no presentational attributes:
 /// its parent's computed style (by identity: equal ones are one object), its tag, its cascaded
@@ -810,21 +833,54 @@ type ComputedStyleKey =
       Tag: string
       Cascaded: Map<string, Value>
       Context: Units.Context }
+    member this.SameScope(o: ComputedStyleKey) =
+        obj.ReferenceEquals(this.Parent, o.Parent)
+        && obj.ReferenceEquals(this.Registrations, o.Registrations)
+        && this.Tag = o.Tag
+        && this.Context = o.Context
     override this.Equals(other: obj) =
         match other with
-        | :? ComputedStyleKey as o ->
-            obj.ReferenceEquals(this.Parent, o.Parent)
-            && obj.ReferenceEquals(this.Registrations, o.Registrations)
-            && this.Tag = o.Tag
-            && this.Context = o.Context
-            && this.Cascaded = o.Cascaded
+        | :? ComputedStyleKey as o -> this.SameScope(o) && this.Cascaded = o.Cascaded
         | _ -> false
-    override this.GetHashCode() =
+    member this.HashWithCount(count: int) =
         System.HashCode.Combine(
             System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode this.Parent,
             this.Tag,
-            this.Cascaded.Count,
+            count,
             hash this.Context)
+    override this.GetHashCode() = this.HashWithCount(this.Cascaded.Count)
+
+/// Only the traced dictionary uses this wrapper. Count the actual dictionary operations
+/// (including insertion), without replaying a lookup or retaining keys in a profiling table.
+[<CustomEquality; NoComparison>]
+type TracedStyleKey =
+    { Key: ComputedStyleKey; Work: StyleCacheWork }
+    override this.GetHashCode() =
+        let width = this.Key.Cascaded.Count
+        this.Work.KeyHashes <- this.Work.KeyHashes + 1
+        this.Work.HashMapEntries <- this.Work.HashMapEntries + width
+        this.Key.HashWithCount(width)
+    override this.Equals(other: obj) =
+        match other with
+        | :? TracedStyleKey as o ->
+            let w = this.Work
+            w.KeyEquals <- w.KeyEquals + 1
+            if this.Key.SameScope(o.Key) then
+                w.MapEquals <- w.MapEquals + 1
+                let left = this.Key.Cascaded
+                let right = o.Key.Cascaded
+                if obj.ReferenceEquals(left, right) then w.SameMap <- w.SameMap + 1
+                else w.DistinctMapLeftEntries <- w.DistinctMapLeftEntries + left.Count
+                left = right
+            else false
+        | _ -> false
+
+type StyleInputTable<'key when 'key: equality> =
+    System.Collections.Generic.Dictionary<'key, Map<string, Value> * Style.Style>
+
+type InputCache =
+    | PlainInputs of StyleInputTable<ComputedStyleKey>
+    | TracedInputs of StyleCacheWork * StyleInputTable<TracedStyleKey>
 
 /// Identical computed styles are one object: the first Map seen with a given content is kept and
 /// handed back for every later equal one, with its Style. Boxes and the layout cache hold computed
@@ -833,18 +889,23 @@ type StyleCache = {
     Cache: System.Collections.Generic.Dictionary<Map<string, Value> * Units.Context, Map<string, Value> * Style.Style>
     /// Computed style and Style by what they are computed from, so an element whose inputs were
     /// seen before skips inheritance and the lookup by its whole computed Map.
-    ByInputs: System.Collections.Generic.Dictionary<ComputedStyleKey, Map<string, Value> * Style.Style>
+    ByInputs: InputCache
     mutable Hits: int
     mutable Misses: int
 }
 
-let createStyleCache () : StyleCache =
+let createStyleCacheWithTrace trace : StyleCache =
     {
         Cache = System.Collections.Generic.Dictionary<Map<string, Value> * Units.Context, Map<string, Value> * Style.Style>()
-        ByInputs = System.Collections.Generic.Dictionary<ComputedStyleKey, Map<string, Value> * Style.Style>()
+        ByInputs =
+            match trace with
+            | None -> PlainInputs (System.Collections.Generic.Dictionary())
+            | Some w -> TracedInputs (w, System.Collections.Generic.Dictionary())
         Hits = 0
         Misses = 0
     }
+
+let createStyleCache () = createStyleCacheWithTrace None
 
 /// The shared computed Map equal to `computed`, and its Style (computed on a miss).
 let styleCacheIntern (cache: StyleCache) (ctx: Units.Context) (computed: Map<string, Value>) (compute: unit -> Style.Style) : Map<string, Value> * Style.Style =
@@ -852,9 +913,19 @@ let styleCacheIntern (cache: StyleCache) (ctx: Units.Context) (computed: Map<str
     match cache.Cache.TryGetValue(key) with
     | true, shared ->
         cache.Hits <- cache.Hits + 1
+        match cache.ByInputs with
+        | TracedInputs (w, _) ->
+            w.InternHits <- w.InternHits + 1
+            w.HitComputedEntries <- w.HitComputedEntries + computed.Count
+        | PlainInputs _ -> ()
         shared
     | false, _ ->
         cache.Misses <- cache.Misses + 1
+        match cache.ByInputs with
+        | TracedInputs (w, _) ->
+            w.InternMisses <- w.InternMisses + 1
+            w.MissComputedEntries <- w.MissComputedEntries + computed.Count
+        | PlainInputs _ -> ()
         let shared = (computed, compute ())
         cache.Cache.[key] <- shared
         shared
@@ -870,7 +941,9 @@ let styleCacheStats (cache: StyleCache) =
 /// Clear the cache
 let styleCacheClear (cache: StyleCache) =
     cache.Cache.Clear()
-    cache.ByInputs.Clear()
+    match cache.ByInputs with
+    | PlainInputs inputs -> inputs.Clear()
+    | TracedInputs (_, inputs) -> inputs.Clear()
     cache.Hits <- 0
     cache.Misses <- 0
 
@@ -7425,10 +7498,17 @@ let computeElementStyleResolved (ctx: Units.Context) (stylesheet: StyleSheet) (e
     let style = valueToStyle ctx computed
     (style, computed)
 
+let private internComputedStyle cache ctx computed =
+    styleCacheIntern cache ctx computed (fun () ->
+        match cache.ByInputs with
+        | TracedInputs (w, _) -> w.Conversions <- w.Conversions + 1
+        | PlainInputs _ -> ()
+        valueToStyle ctx computed)
+
 /// Compute style with caching for style sharing (reduces memory by deduplicating identical styles)
 let computeElementStyleCached (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (cache: StyleCache) : Style.Style * Map<string, Value> =
     let computed = computeElementStyle ctx stylesheet elem parentComputed interactiveState siblingCtx matchCtx
-    let (shared, style) = styleCacheIntern cache ctx computed (fun () -> valueToStyle ctx computed)
+    let (shared, style) = internComputedStyle cache ctx computed
     (style, shared)
 
 /// Compute style with dirty tracking (only recomputes if element changed)
@@ -7452,7 +7532,7 @@ let computeElementStyleOptimized (ctx: Units.Context) (stylesheet: StyleSheet) (
         (style, Map.empty)
     | None ->
         let computed = computeElementStyle ctx stylesheet elem parentComputed interactiveState siblingCtx matchCtx
-        let (shared, style) = styleCacheIntern cache ctx computed (fun () -> valueToStyle ctx computed)
+        let (shared, style) = internComputedStyle cache ctx computed
         state.Update(key, style)
         (style, shared)
 
@@ -7706,20 +7786,37 @@ let resolveCascadedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (ele
         let computed =
             computeStyleWithRegistrations ctx indexed.CustomProperties cascaded parentComputed tagName (Some elem)
             |> resolvePendingShorthands parentComputed |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
-        styleCacheIntern cache ctx computed (fun () -> valueToStyle ctx computed)
+        internComputedStyle cache ctx computed
     let (shared, style) =
         // Presentational attributes are also an input; such elements are computed every time.
-        if presentationalAttributeNames |> List.exists (fun name -> (htmlAttr name elem).IsSome) then computeShared ()
+        if presentationalAttributeNames |> List.exists (fun name -> (htmlAttr name elem).IsSome) then
+            match cache.ByInputs with
+            | TracedInputs (w, _) -> w.PresentationalBypasses <- w.PresentationalBypasses + 1
+            | PlainInputs _ -> ()
+            computeShared ()
         else
             let key =
                 { Parent = parentComputed; Registrations = indexed.CustomProperties; Tag = tagName
                   Cascaded = cascaded; Context = ctx }
-            match cache.ByInputs.TryGetValue key with
-            | true, result -> result
-            | _ ->
-                let result = computeShared ()
-                cache.ByInputs.[key] <- result
-                result
+            match cache.ByInputs with
+            | PlainInputs table ->
+                match table.TryGetValue key with
+                | true, result -> result
+                | _ ->
+                    let result = computeShared ()
+                    table.[key] <- result
+                    result
+            | TracedInputs (w, table) ->
+                let traced = { Key = key; Work = w }
+                match table.TryGetValue traced with
+                | true, result ->
+                    w.InputHits <- w.InputHits + 1
+                    result
+                | _ ->
+                    w.InputMisses <- w.InputMisses + 1
+                    let result = computeShared ()
+                    table.[traced] <- result
+                    result
     (style, shared)
 
 let computeElementStyleIndexedCached ctx indexed elem parentComputed interactiveState siblingCtx matchCtx cache containers =

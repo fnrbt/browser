@@ -1072,6 +1072,7 @@ let private layoutForCore reason (doc: Document) width height =
                 | _ -> None
             match doc.TraceLayout with
             | Some trace ->
+                stats.styleWork <- Some (Cascade.createStyleCacheWork ())
                 trace ("begin " + reason + " change=" + doc.LastLayoutChange + " width=" + string available +
                        " entries=" + string (Map.count cache) + " published=" + string doc.Cache.Count)
                 if reason <> "frame" then
@@ -1103,6 +1104,7 @@ let private layoutForCore reason (doc: Document) width height =
                 doc.TraceLayout |> Option.map (fun _ ->
                     { Widths = 0; Lookups = 0; Shapes = 0; Segments = 0; LineLayouts = 0; PreservedLineLayouts = 0 })
             doc.Fonts.TraceText <- textTrace
+            let styleWork = stats.styleWork
             let result =
                 try
                     ResourceStore.withLayoutOwner doc.Resources doc.Root (fun () ->
@@ -1111,6 +1113,7 @@ let private layoutForCore reason (doc: Document) width height =
                     // A display:contents relayout callback can retain its stats past this flush.
                     stats.selectors <- None
                     stats.candidateTrace <- None
+                    stats.styleWork <- None
                     stats.traceEvaluation <- None
                     doc.Fonts.TraceText <- previousTextTrace
             match candidateReport with Some report -> report () | None -> ()
@@ -1119,6 +1122,17 @@ let private layoutForCore reason (doc: Document) width height =
                 trace ("text widths=" + string t.Widths + " runLookups=" + string t.Lookups +
                        " shapes=" + string t.Shapes + " segmentations=" + string t.Segments +
                        " lineLayouts=" + string t.LineLayouts + " preserved=" + string t.PreservedLineLayouts)
+            | _ -> ()
+            match doc.TraceLayout, styleWork with
+            | Some trace, Some w ->
+                trace ("styleInputs width=" + string available + " hits=" + string w.InputHits +
+                       " misses=" + string w.InputMisses + " presentationalBypasses=" + string w.PresentationalBypasses +
+                       " keyHashes=" + string w.KeyHashes + " hashMapEntries=" + string w.HashMapEntries +
+                       " keyEquals=" + string w.KeyEquals + " mapEquals=" + string w.MapEquals +
+                       " sameMap=" + string w.SameMap + " distinctMapLeftEntries=" + string w.DistinctMapLeftEntries)
+                trace ("styleIntern width=" + string available + " hits=" + string w.InternHits +
+                       " misses=" + string w.InternMisses + " hitComputedEntries=" + string w.HitComputedEntries +
+                       " missComputedEntries=" + string w.MissComputedEntries + " conversions=" + string w.Conversions)
             | _ -> ()
             match doc.TraceLayout with
             | Some trace ->

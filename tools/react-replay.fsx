@@ -32,7 +32,8 @@ let run () =
             printfn "SSR frame_ms=%.2f glyph_ops=%d title=%s" frameMs glyphs title
         (session.GetMethod("NavigateJavascriptAsync").Invoke(doc,[|box ("javascript:void("+probe+")")|]) :?> Task).GetAwaiter().GetResult()
         let messages = session.GetProperty("ConsoleDiagnostics").GetValue(doc) :?> System.Collections.IEnumerable |> Seq.cast<string>
-        if messages |> Seq.exists(fun s -> s.Contains("client-side exception")) then failwith "client-side exception"
+        if messages |> Seq.exists(fun s -> s.Contains("client-side exception")) then
+            failwithf "frame %d page diagnostics:\n%s" i (String.concat "\n" messages)
         done_ <- messages |> Seq.exists(fun s -> s.Contains("QUICKSTART-INTERACTIVE true Quick Start") && s.EndsWith("true"))
         if done_ then printfn "READY interaction_ms=%.2f frame=%d" clock.Elapsed.TotalMilliseconds i
         else Threading.Thread.Sleep 80
