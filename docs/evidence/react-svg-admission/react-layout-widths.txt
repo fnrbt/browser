@@ -1,0 +1,8 @@
+13462250689618 begin frame change=resource width=1024 entries=0 published=0
+13463980911432 text widths=16852 runLookups=16829 shapes=823 segmentations=4567 lineLayouts=6902 preserved=5864
+13463981063047 end frame boxes=12718 reused=115 styleHits=347 styleMisses=905 cascadeReuses=4610
+13463981267652 begin frame change=resource width=1009 entries=3894 published=0
+13464512140398 text widths=6843 runLookups=6837 shapes=0 segmentations=1835 lineLayouts=3181 preserved=2784
+13464512261145 end frame boxes=4878 reused=338 styleHits=29 styleMisses=251 cascadeReuses=2393
+SSR frame_ms=5207.14 glyph_ops=2894 title=Quick Start – React
+READY interaction_ms=6908.25 frame=1

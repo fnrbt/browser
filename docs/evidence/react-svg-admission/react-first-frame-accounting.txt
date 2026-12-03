@@ -1,0 +1,72 @@
+React Quick Start | frozen replay | time to first decoded FrameAsync result, not presentation
+
+Two attributed runs of the newer build (offline-new1 / offline-new2). Same frozen
+page as react-offline-abba.txt, 1024×706, scale 1. Separate milestone-only runs
+(final-new1 / final-new2) returned at 4373.58 / 4359.01 ms. They have no bucket
+measurements: do not subtract or apportion these buckets against those times.
+
+Exclusive wall time (ms)                                    new1       new2
+Clock start through local HTML read                         3.80       3.30
+HTML read complete → session ready                       2099.30    1938.40
+    parent worker start                                   269.42     279.52
+    VM thread-start segments (13)                         103.00     101.05
+    VM drive                                             1170.97    1052.91
+    worker host-query marshalling                          73.45      69.20
+    native font-load round trips (38)                     332.95     285.99
+    other native round trips (73)                          78.06      80.86
+    other measured worker, transport and parent            60.76      59.89
+    outside measured buckets                               10.69       8.98
+Session ready → frame 0 returned                         2744.20    2623.20
+    VM style/layout (one marked segment)                 2101.99    2013.89
+    VM resources (two marked segments)                    173.46     155.92
+    VM paint                                              114.84     115.84
+    VM serialize                                           21.37      26.95
+    worker host-query marshalling                          75.82      56.23
+    native font-match round trip (1)                      148.72     136.88
+    native font-face-bytes round trips (13)                29.32      17.69
+    other native round trips (23)                          22.70      18.21
+    parent result decode                                   37.11      59.72
+    other measured worker, transport and parent            12.29      11.53
+    outside measured buckets                                6.58      10.34
+Clock start → frame 0 returned                           4847.30    4564.90
+
+Accounting: each indented row belongs to the interval above it. EngineAttribution.Child.take
+subtracts native round trips AND local host-query marshalling from the worker segment;
+EngineDocumentSession.attribute adds transport and decode. Sum BUCKET startup/frame0
+excluding detail.* = 4826.23 / 4542.28 ms. Remainder from clock start = 21.07 / 22.62
+ms, including the initial HTML milestone and gaps outside the timed calls (e.g. the
+startup bucket dump before FrameAsync). Figures use rounded MARK elapsed times and
+bucket values. Post-frame image fetches, JS readiness probes and frame 1 are excluded.
+
+Nested diagnostics, NOT additional wall time: all 111 startup native round trips were
+during drive (411.01 / 366.86 ms); the 37 frame queries were during resources (15,
+183.70 / 160.15 ms) and settle-check (22, 17.03 / 12.62 ms). Native parent handler and
+dispatch are inside those round trips. detail.cpu is process CPU across threads, not
+wall time; style/layout used 2058.45 / 1993.14 ms CPU, with no native round trips.
+
+Next lead: split VmDocument.layoutForCore's full-width probe and conditional scrollbar-
+width commit/fallback on the frozen page. VmEntry.render marks 8→2 around the entire
+layout call: 76.6 / 76.8% of session→frame and 43.4 / 44.1% of total wall time. Count
+boxes computed/reused, style misses and text shaping/line layouts per width before
+choosing an optimization. This capture does not time cascade vs box/text layout or
+prove which pass dominates. Second lead is startup VM drive, not frame paint. The
+282.4 ms spread in total includes 118.06 ms in exclusive drive, 88.10 ms in layout
+and 46.96 ms in startup font loads; parent decode went the other way (22.61 ms).
+Two observations show variation, not an identified cause or predicted savings.
+
+Input log SHA256 (offline-new1 / offline-new2, browser-checkpoint.99khaP):
+3f60b8bc688e56376093d15c2ef7037c69f1763d2f1abc1cf52b67561432001e
+318e90fe40a60c0eef2421c8a8e0c0beaa878ff339f2aacd042e3e2e92e8c176
+
+Width split, separately instrumented run: react-layout-widths.txt. Same frozen
+response seed and viewport; current engine with BROWSER_VM_LAYOUT_TRACE enabled.
+The full-width (1024) and scrollbar-width (1009) begin/end pairs span 1730.37
+and 530.99 ms respectively (Linux Stopwatch ticks, 1 ns each). The first pass
+computed 12,718 boxes, performed 6,902 line layouts and shaped 823 runs. The
+second computed 4,878 boxes and performed 3,181 line layouts but shaped zero
+new runs. 5,864 and 2,784 of the line-layout calls used whitespace-preserving
+modes (pre/pre-wrap/break-spaces); these counters are calls, not cache hits.
+Next: sample where the first pass spends CPU, distinguishing intrinsic text
+measurement from final line layout. Counts alone don't show those calls dominate.
+This traced run returned 2,894 glyph ops and verified interaction. Don't add
+its times to the untraced first-frame or exclusive-bucket runs above.
