@@ -11,7 +11,7 @@ heavy_available_gib() { awk '/^MemAvailable:/ { print int($2 / 1048576) }' /proc
 heavy_reserve() {
     local f i cap units unit rest total=0 available
     local -A held=()
-    flock -x 8 || return 2
+    if [[ -n ${1:-} ]]; then flock -nx 8 || return 1; else flock -x 8 || return 2; fi
     # Inspect leases BEFORE scopes: a launcher can exit during the scan, leaving
     # its job running. The reverse order could miss that job in both snapshots.
     for f in "$lockDir"/slot[0-9]*; do
@@ -26,7 +26,7 @@ heavy_reserve() {
         fi
         exec 9>&-
     done
-    units=$(heavy_live_scopes) || return 2
+    units=$(heavy_live_scopes 8>&-) || return 2
     while read -r unit rest; do
         [[ -n $unit ]] || continue
         [[ $unit =~ ^browser-heavy-([0-9]+)-([1-9][0-9]*)g\.scope$ ]] || return 2

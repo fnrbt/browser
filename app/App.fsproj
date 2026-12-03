@@ -66,6 +66,7 @@
     <!-- Image fixtures of the <img> load / error tests (ChromeTests, SimTests). -->
     <Content Include="assets/test-images/*" Link="test-images/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../tests/compat/test_wasm_*.html" Link="test-pages/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../tools/heavy.sh;../tools/heavy-admission.sh;../tools/heavy-owned.py" Link="tools/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="src/WebAssembly.js" LogicalName="Browser.WebAssembly.js" />
   </ItemGroup>
   <ItemGroup>

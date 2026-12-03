@@ -199,37 +199,42 @@ module ColdWasm =
             reraise()
 
     let prepare (sourcePath: string) =
-        // Same Linux user cgroup facility as tools/heavy.sh. RuntimeMaxSec
-        // and MemoryMax cover the entire compiler job even if this parent dies.
+        // The packaged launcher reuses the caller's admitted cgroup or acquires
+        // a machine-wide 4 GiB slot. The owner PID and deadline cover admission
+        // and compilation, even if this browser is killed.
         let dir = Directory.CreateTempSubdirectory("browser-checked-wasm-")
         try
             let path = Path.Combine(dir.FullName, "units")
-            let info = ProcessStartInfo("systemd-run", UseShellExecute = false, RedirectStandardOutput = true)
-            for arg in [ "--user"; "--scope"; "--quiet"; "--property=MemoryMax=4G"; "--property=MemorySwapMax=0"
-                         "--property=RuntimeMaxSec=720"; "--"; "dotnet"; Assembly.GetExecutingAssembly().Location
+            let info = ProcessStartInfo("bash", UseShellExecute = false, RedirectStandardOutput = true)
+            let seconds = 720
+            let app = Assembly.GetExecutingAssembly().Location
+            for arg in [ Path.Combine(Path.GetDirectoryName(app), "tools", "heavy.sh"); "--owned"
+                         string Environment.ProcessId; string seconds; "-m"; "4"; "--"; "env"
+                         "DOTNET_gcServer=1"; sprintf "DOTNET_GCHeapCount=%x" (WasmEngine.Compile.compileWorkerCount true)
+                         "DOTNET_TieredCompilation=0"; "dotnet"; app
                          "--engine-compile-cold-wasm"; Path.GetFullPath(sourcePath); path ] do
                 info.ArgumentList.Add(arg)
-            // Server GC, one heap per compile worker: the compiler allocates about
-            // 10 GB per AVIF decoder module, and workstation collections (one GC
-            // thread, every worker stopped) took 9 to 12 s of a 20 to 28 s compile;
-            // server GC about 2 s. The heap count is hexadecimal.
-            info.Environment.["DOTNET_gcServer"] <- "1"
-            info.Environment.["DOTNET_GCHeapCount"] <- sprintf "%x" (WasmEngine.Compile.compileWorkerCount true)
-            // The job is one short compile: everything it runs is hot at once, and
-            // tiered compilation spent about a third of its CPU time in unoptimized
-            // and instrumented code (33 s of CPU against 21 s fully optimized).
-            info.Environment.["DOTNET_TieredCompilation"] <- "0"
             eprintfn "[engine-vm] preparing checked Wasm in bounded compiler job"
             use child = Process.Start(info)
             try
-                if not (child.WaitForExit(735000)) then raise (TimeoutException("Cold Wasm compiler deadline exceeded"))
-                if child.ExitCode <> 0 then failwithf "Cold Wasm compiler failed: exit %d" child.ExitCode
-                let digest = child.StandardOutput.ReadLine()
-                if isNull digest || digest.Length <> 64 || not (Seq.forall Uri.IsHexDigit digest) ||
-                   child.StandardOutput.Read() <> -1 then invalidOp "Invalid cold Wasm compiler reply"
+                // Bound the *whole* reply, not just WaitForExit. A launcher
+                // failure or an inherited pipe must not block a read forever.
+                use deadline = new CancellationTokenSource(TimeSpan.FromSeconds(float (seconds + 5)))
+                let reply = Array.zeroCreate<byte> 66 // 64 hex digits, LF, then EOF
+                let n =
+                    child.StandardOutput.BaseStream.ReadAtLeastAsync(reply.AsMemory(), reply.Length, false, deadline.Token)
+                        .AsTask().GetAwaiter().GetResult()
+                if n = reply.Length then invalidOp "Oversized cold Wasm compiler reply"
+                child.WaitForExitAsync(deadline.Token).GetAwaiter().GetResult()
+                if child.ExitCode <> 0 then failwithf "Cold Wasm admission or compile failed: exit %d" child.ExitCode
+                let digest = Encoding.ASCII.GetString(reply, 0, 64)
+                if n <> 65 || reply[64] <> 10uy || not (Seq.forall Uri.IsHexDigit digest) then
+                    invalidOp "Invalid cold Wasm compiler reply"
                 preparedLine path
                 new Prepared(dir, path, digest)
-            finally terminate child
+            finally
+                terminate child
+                reap(child).GetAwaiter().GetResult()
         with _ ->
             dir.Delete(true)
             reraise()

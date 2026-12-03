@@ -22,5 +22,8 @@ expect 1  # launcher gone, scope still alive
 free=14; expect 0  # exact headroom, second slot fits
 free=7; fakeUnits=''; expect 1  # external load alone prevents admission
 free=8; (exec 9>"$lockDir/slot0"; flock 9; expect 1)  # unknown legacy lease
+# A browser caller does not queue behind a stalled admission scan.
+(exec 7>>"$lockDir/admission"; flock -x 7
+ rc=0; (heavy_reserve 1) || rc=$?; [[ $rc == 1 ]])
 heavy_live_scopes() { return 1; }; expect 2  # refuse to launch on accounting failure
 echo 'PASS aggregate admission, release, surviving scope, headroom, legacy lease, accounting failure'
