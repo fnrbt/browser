@@ -11,7 +11,7 @@ let private directivePrefix depth =
     let mutable rest = program
     for i = 1 to depth do
         match rest with
-        | A.SExpr(A.EString "use strict") :: tail -> rest <- tail
+        | A.SUseStrict :: tail -> rest <- tail
         | _ -> fail "directive-prefix" i
     match rest with
     | [A.SSyntheticDecl("%importMeta", _); A.SExpr(A.EComma [A.EVar "%importMeta"])] -> ()
@@ -157,7 +157,7 @@ let private argumentsScan depth =
         let mutable aliasSeen = false
         for statement in body do
             match statement with
-            | A.SExpr(A.EString "use strict") -> directiveSeen <- true
+            | A.SUseStrict -> directiveSeen <- true
             | A.SVar("x", Some(A.EIndex(A.EVar "arguments", A.ENumber 0.))) ->
                 if not directiveSeen then failwith "argument alias hid the strict directive"
                 aliasSeen <- true

@@ -65,7 +65,6 @@ let private sequences depth =
 // Use a skewed receiver in both calls. Method calls share their receiver IR;
 // the spread call must evaluate receiver, key, then the argument runs once.
 let private receiverSpread depth =
-    Lower.resetProcessLocalStateForTesting()
     let mutable obj = A.EVar "obj"
     for i = 1 to depth do obj <- A.EProperty(obj,string i)
     let plain = A.ECall(A.EProperty(obj,"m"),[])
@@ -248,7 +247,7 @@ let private preludeMemberOrder depth =
         A.PropExpr(fn "firstKey" (A.EString "key")),fn "firstValue" spine
         A.PropSpread,A.EVar "middle"
         A.PropExpr(fn "lastKey" (A.EString "key")),fn "lastValue" (A.EString "value") ]
-    let program = [A.SExportDefault obj] |> A.rewriteBuiltins |> Lower.compileProgram
+    let program = [A.SExportDefault obj] |> A.rewriteBuiltins Js.Lang.Parser.parseDeferredBody |> Lower.compileProgram
     match program.Body with
     | [J.SExportDefault(J.ECall(J.EIntrinsic A.DefineData,Some(J.ELiteral J.LUndefined),
                                 [J.EBuiltinCall("js_object_assign",[
