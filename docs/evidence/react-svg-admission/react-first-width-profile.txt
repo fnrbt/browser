@@ -1,0 +1,91 @@
+React Quick Start | frozen /learn | first empty-cache 1024 px pass only | two fresh VM workers
+
+Cascade/style was the largest sampled area: 624/1152 (54.2%) and 505/908
+(55.6%). The strongest single subtree was resolveCascadedCached, not flex
+mainLimits or the greedy line breaker. Percentages are shares of CPU samples,
+not measured wall milliseconds or projected savings.
+
+Disjoint stack classification (first matching class; see first-width-profile.py):
+                                                    run 1     run 2
+  flex mainLimits or min-content subtree                26        13
+  other text width / font / text metrics               120        84
+  other line preparation, layout or inline context     174       123
+  selector matching                                    177       136
+  remaining cascade / style cache                      447       369
+  other layout subtree                                 184       180
+  other / unknown                                       24         3
+  TOTAL                                               1152       908
+  named leaf                                          1128       905
+
+Cascade partition: resolveCascadedCached 269/203 (23.4/22.4% of ALL samples),
+selector matching 177/136, other cascade 178/166. Inside resolveCascadedCached,
+separately partitioned: valueToStyle 80/61, styleCacheIntern excluding that
+conversion 20/18, ComputedStyleKey.Equals 39/25, GetHashCode 30/20,
+computeStyleWithRegistrations 46/40, htmlAttr 5/5, residual 49/34.
+valueToStyle is called by the computed-map intern cache on a miss; ByInputs
+is a separate lookup. Next measure ByInputs hits/misses vs presentational-
+attribute bypasses, key comparisons and map equality/hash work per lookup,
+and conversion on actual intern misses. The trace's 347 style hits / 905
+misses are from the intern cache, not ByInputs. No change to caching or
+invalidation follows just from these samples.
+
+Inclusive text/flex ancestry (overlaps; do NOT sum):
+  flex mainLimits                                       26        11
+    also minContentInlineSize/BlockSize                 26        11
+    also text-width measurement                         18        10
+  min-content (whether or not mainLimits visible)       26        13
+    also text-width measurement                         18        11
+  text-width measurement outside either subtree         94        59
+  prepareSegments                                       52        31
+  layoutSegmentsWithBreak                               76        49
+  inline formatting context                            127        99
+  width measurement under either preceding wrapper      47        30
+  breakIntoLines (shared greedy wrap decision)          15         9
+    under layoutSegmentsWithBreak                        5         4
+    under inline formatting context                     10         5
+
+The flex automatic minimum descends min-content boxes and measures text/words;
+that is not itself line wrapping. No observed line-layout wrapper was under
+min-content/mainLimits. The line wrappers also prepare, place and finalize
+lines (including hard breaks); a sample there is not necessarily a wrap
+decision or the layout that ultimately gets painted. The first-pass counters
+were identical: 12,718 boxes computed, 115 reused; 16,852 width calls, 823
+new shapes, 6,902 line layouts of which 5,864 preserved whitespace. Counts
+describe activity; no time here was inferred from them.
+
+Window/checks: first begin frame width=1024 entries=0 to matching end frame,
+not the following width=1009 or startup. Clock spans 2756.71/1855.79 ms.
+Both returned a 2,894-glyph-op Quick Start frame and verified the router/theme
+interaction on frame 1. Instrumented runs, with competing machine work possible;
+not an A/B latency result. ITIMER_PROF samples every 2 ms of worker process CPU;
+Linux monotonic timestamps align them to native trace marks. At most 48 frame-
+pointer callers; truncated chains, inlining, thread delivery and sampling noise
+limit attribution. Named subtree samples are not function self time.
+
+Reproduction (Linux x86-64, repo root, dotnet already installed; no dotnet builds):
+  E=$PWD/docs/evidence/react-svg-admission; CK=$(cat /tmp/browser-current-checkpoint)
+  B=/var/tmp/react-width-frozen.KpLrWI/matched-bin
+  M=/var/tmp/browser-clip-union.SVmbKC/fcs.map
+  D=$(mktemp -d); mkdir -p "$D/home/.cache"; cp -a "$CK/seed" "$D/home/.cache/browser-browser"
+  cc -O1 -shared -fPIC "$E/first-width-stack.c" -o "$D/stack.so"
+  tools/heavy.sh -m 3 -t 90 env HOME="$D/home" DOTNET_CLI_HOME="$D/home" DOTNET_NOLOGO=1 \
+    DOTNET_PROCESSOR_COUNT=4 HTTP_PROXY=http://127.0.0.1:1 HTTPS_PROXY=http://127.0.0.1:1 \
+    ALL_PROXY=http://127.0.0.1:1 NO_PROXY= BROWSER_HTTP_CACHE_MODE=offline PROBE_APP="$B" \
+    FROZEN_HTML="$CK/seed/8234962172f4a6ef735d8c4bea2725acd19f0bc9d524239082fccc8455ce75fb.data" \
+    TEXT_SAMPLE_DIR="$D" LD_PRELOAD="$D/stack.so" JS_PERFMAP=1 JS_PERFMAP_INTERVAL_MS=1800 \
+    BROWSER_VM_LAYOUT_TRACE="$D/trace" dotnet fsi tools/react-replay.fsx >"$D/log" 2>&1 & job=$!
+  wait "$job"; S=$(echo "$D"/*.samples); PID=$(basename "$S" .samples)
+  python3 "$E/first-width-profile.py" "$M" "/tmp/perf-$PID.map" "$S" "$D/trace" "$D/folded.gz"
+Repeat serially with a fresh D and cache copy. B may be a different private
+copy of the same binaries. Use the FCS map from *building that exact snapshot*
+(JS_PERFMAP=1), not just the worker's small runtime map or an older FCS map.
+The two included .folded.gz captures are root-to-leaf symbol stacks and CPU
+sample multiplicities, not call counts. Example without any build or replay:
+  zcat "$E/react-first-width-m1.folded.gz" | awk '/typed_mainLimits_/{i+=$NF} END{print i}'
+
+SHA-256:
+  c3dea5e76ae50c56df9cfe95e84336f8ad4fae5f1776cefb8a4497c990884250  seed.tsv
+  dae1f7771bffabd2ab153cb26737a805ea73b95bee6fe96e93922130e43ef685  App.dll
+  fff084263a01cdeedef70bab6bf2a3e81ddcd0034932a64284b6d677d14f9231  Engine.dll
+  27569d0c967f2a6e4cc19bedb37f71df9a9c52d60508b90bad4972bffa1653cb  js-runtime-blv4.fsharp+javascript.snap
+  0e6ea8d5bf7328f771a50393adcfb93c18bb38110eb6b5e9013829affbc051cd  fcs.map
