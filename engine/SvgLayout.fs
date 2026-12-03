@@ -69,9 +69,24 @@ let internal svgProperty (box: MLayoutBox) name =
 
 /// Presentation attributes participate in the cascade; never fall back to the
 /// attribute when the winning declaration says "none" or names a missing clip.
-let internal clipPathReference box =
+let internal clipFigures box (resolve: string -> MLayoutBox option) w h : DrawOp.ClipFigure list option =
     match svgProperty box "clip-path" with
-    | Some (CssParser.Keyword s) -> Svg.Gradient.parseUrlRef s
+    | Some (CssParser.Keyword s) ->
+        match Svg.Gradient.parseUrlRef s |> Option.bind resolve with
+        | Some def when def.tag = "clipPath" ->
+            let outer = transform def w h
+            def.children |> List.choose (fun child ->
+                if child.tag <> "path" || child.style.Display = Style.DisplayNone ||
+                   child.style.Visibility = Some Style.VisibilityHidden || child.style.Visibility = Some Style.VisibilityCollapse then None
+                else
+                    child.attrs.TryFind "d" |> Option.map (fun data ->
+                        let rule =
+                            match svgProperty child "clip-rule" with
+                            | Some (CssParser.Keyword "evenodd") -> DrawOp.EvenOdd
+                            | _ -> DrawOp.NonZero
+                        ({ PathData = data; Matrix = mul outer (transform child w h); Rule = rule } : DrawOp.ClipFigure)))
+            |> Some // A real but empty clip excludes everything; an unresolved URL does not.
+        | _ -> None
     | _ -> None
 
 let internal strokeDashes (box: MLayoutBox) diagonal =
@@ -125,7 +140,7 @@ type private Element = {
     Clip: Bounds option           // nested viewport, in this element's user space
     Shape: Shape option
     DashedOutline: Shape option
-    ClipPath: Shape option
+    ClipPath: (Affine * Shape * bool) list option
     Style: HitStyle
     Children: Element list
     Instance: bool                // a use element: do not publish instances as DOM nodes
@@ -242,17 +257,14 @@ let build (root: MLayoutBox) =
             match shape,style.Dashes with
             | Some s,Some _ when style.Stroke > 0. -> Some (strokeOutline (tolerance parent local) s)
             | _ -> None
-        // The renderer clips groups and paths to the first path in the referenced clipPath.
+        // Keep each child's winding test in its own coordinate system. Oppositely
+        // oriented siblings can overlap without subtracting from one another.
         let clipPath =
             if box.tag <> "g" && box.tag <> "path" then None else
-            clipPathReference box |> Option.bind resolve
-            |> Option.bind (fun def ->
-                if def.tag <> "clipPath" then None else
-                def.children |> List.tryFind (fun c -> c.tag = "path" && Map.containsKey "d" c.attrs))
-            |> Option.map (fun c ->
-                // Paint uses the first path with a d, even if it has no contours.
-                Svg.Geometry.shape c.tag c.attrs w h font (tolerance parent local)
-                |> Option.defaultValue (Path ([], (0.,0.,0.,0.))))
+            clipFigures box resolve w h |> Option.map (List.choose (fun figure ->
+                let tol = tolerance parent (mul local figure.Matrix)
+                pathDataShape tol figure.PathData
+                |> Option.map (fun s -> figure.Matrix, s, figure.Rule = DrawOp.EvenOdd)))
         Some { Layout = box; Matrix = local; Bounds = bbox; Clip = clip; Shape = shape; ClipPath = clipPath
                Style = style; DashedOutline = dashed; Children = children; Instance = instance }
     and siblings w h parent seen boxes =
@@ -288,7 +300,10 @@ let hit scene x y =
     let rec test px py el =
         match invertPoint el.Matrix (px,py) with
         | Some (x,y) when (el.Clip |> Option.forall (fun r -> rectContains r x y)) &&
-                          (el.ClipPath |> Option.forall (fun s -> contains s true 0. false "butt" "miter" 4. None x y)) ->
+                          (el.ClipPath |> Option.forall (List.exists (fun (matrix,s,evenOdd) ->
+                              match invertPoint matrix (x,y) with
+                              | Some (cx,cy) -> contains s true 0. evenOdd "butt" "miter" 4. None cx cy
+                              | None -> false))) ->
             match el.Children |> List.tryPick (test x y) with
             | Some child -> if el.Instance then Some el.Layout else Some child
             | None ->

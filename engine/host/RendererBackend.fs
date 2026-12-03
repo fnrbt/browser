@@ -211,6 +211,7 @@ type private CommandScope =
     | SavedState of RenderState
     | TransformGroup of R.Matrix3x2 * ResizeArray<Rbt.Renderer.Cmd>
     | ClipGroup of R.PathSeg list * RenderState * ResizeArray<Rbt.Renderer.Cmd>
+    | MaskGroup of Rbt.Renderer.Cmd list * RenderState * ResizeArray<Rbt.Renderer.Cmd>
     | FilterGroup of R.Filter list * ResizeArray<Rbt.Renderer.Cmd>
 
 /// Translate a list of DrawOps into a Rbt.Renderer.Cmd list
@@ -261,6 +262,12 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
                 scopes <- rest
             | ClipGroup (path, saved, parent) :: rest ->
                 parent.Add(Rbt.Renderer.Cmd.Clip(path, R.NonZero, List.ofSeq cmds))
+                cmds <- parent
+                state <- saved
+                scopes <- rest
+            | MaskGroup (mask, saved, parent) :: rest ->
+                if not mask.IsEmpty && cmds.Count > 0 then
+                    parent.Add(Rbt.Renderer.Cmd.Mask(mask, List.ofSeq cmds))
                 cmds <- parent
                 state <- saved
                 scopes <- rest
@@ -315,6 +322,16 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
 
         | SaveClipPath pathData ->
             push (ClipGroup (parseSvgPath pathData, copyState state, cmds))
+
+        | SaveClipPathUnion paths ->
+            // Mask the content once. These fills contribute only coverage; neither
+            // their winding nor the target's opacity crosses between siblings.
+            let mask = paths |> List.map (fun p ->
+                let fill = Rbt.Renderer.Cmd.FillPath(parseSvgPath p.PathData, R.Solid R.Color.white, toFillRule p.Rule)
+                let a,b,c,d,e,f = p.Matrix
+                let m: R.Matrix3x2 = { M11 = a; M12 = b; M21 = c; M22 = d; DX = e; DY = f }
+                if m = R.Matrix3x2.identity then fill else Rbt.Renderer.Cmd.Group(m, 1., [fill]))
+            push (MaskGroup (mask, copyState state, cmds))
 
         | DrawOp.FillRect(x, y, w, h) ->
             let color = applyOpacity state.Opacity state.FillColor

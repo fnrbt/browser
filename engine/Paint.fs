@@ -579,7 +579,7 @@ let private beginStroke (ops: ResizeArray<DrawOp>) box (ctx: SvgContext) =
         | None -> ops.Add(SetStrokeDashArray([], 0.))
         true
 
-/// Collect defs from a layout box (gradients, clipPaths, etc.)
+/// Collect paint servers from a layout box.
 let rec collectDefs (box: MLayoutBox) : Svg.SvgDefs =
     match box.tag with
     | "linearGradient" ->
@@ -598,14 +598,7 @@ let rec collectDefs (box: MLayoutBox) : Svg.SvgDefs =
             let grad = Svg.Gradient.parseRadial box.attrs stops
             { Svg.SvgDefs.empty with Gradients = Map.add gradId grad Map.empty }
         | None -> Svg.SvgDefs.empty
-    | "clipPath" ->
-        match box.attrs.TryFind "id" with
-        | Some clipId ->
-            // Collect path data from child path elements
-            let paths = box.children |> List.choose (fun c ->
-                if c.tag = "path" then c.attrs.TryFind "d" else None)
-            { Svg.SvgDefs.empty with ClipPaths = Map.add clipId { Svg.Paths = paths } Map.empty }
-        | None -> Svg.SvgDefs.empty
+    | "clipPath" -> Svg.SvgDefs.empty // Clip geometry is resolved in the referencing viewport.
     | "style" ->
         // Collect CSS text from style element
         let cssText = box.children |> List.choose (fun c -> c.text) |> String.concat "\n"
@@ -644,7 +637,6 @@ let rec collectDefs (box: MLayoutBox) : Svg.SvgDefs =
                 let childDefs = collectDefs child
                 { acc with
                     Gradients = Map.fold (fun m k v -> Map.add k v m) acc.Gradients childDefs.Gradients
-                    ClipPaths = Map.fold (fun m k v -> Map.add k v m) acc.ClipPaths childDefs.ClipPaths
                     Stylesheets = acc.Stylesheets @ childDefs.Stylesheets
                     Markers = Map.fold (fun m k v -> Map.add k v m) acc.Markers childDefs.Markers
                     Patterns = Map.fold (fun m k v -> Map.add k v m) acc.Patterns childDefs.Patterns
@@ -700,7 +692,6 @@ let rec collectDefs (box: MLayoutBox) : Svg.SvgDefs =
             let childDefs = collectDefs child
             { acc with
                 Gradients = Map.fold (fun m k v -> Map.add k v m) acc.Gradients childDefs.Gradients
-                ClipPaths = Map.fold (fun m k v -> Map.add k v m) acc.ClipPaths childDefs.ClipPaths
                 Stylesheets = acc.Stylesheets @ childDefs.Stylesheets
                 Markers = Map.fold (fun m k v -> Map.add k v m) acc.Markers childDefs.Markers
                 Patterns = Map.fold (fun m k v -> Map.add k v m) acc.Patterns childDefs.Patterns
@@ -708,10 +699,8 @@ let rec collectDefs (box: MLayoutBox) : Svg.SvgDefs =
                 Filters = Map.fold (fun m k v -> Map.add k v m) acc.Filters childDefs.Filters }
         ) Svg.SvgDefs.empty
 
-/// Index SVG IDs in tree order, only if this paint actually encounters a use.
-/// The outer SVG is the hit scene's lookup scope. Keep the document fallback
-/// for inline icons that reference a symbol library in a sibling SVG.
-let rec private resolveUse id scope =
+/// Build the SVG resource index lazily, in tree order.
+let private lookupSvgId id (s: SvgUseScope) =
     let rec collect inSvg acc (box: MLayoutBox) =
         let inSvg = inSvg || box.tag = "svg"
         let acc =
@@ -721,17 +710,21 @@ let rec private resolveUse id scope =
             | _ -> acc
         let childSvg = inSvg && box.tag <> "foreignObject"
         List.fold (fun m child -> collect childSvg m child) acc box.children
+    let map =
+        match s.ById with
+        | Some m -> m
+        | None ->
+            let m = collect false Map.empty s.Root
+            s.ById <- Some m
+            m
+    Map.tryFind id map
+
+/// Keep the document fallback for use elements referencing a sibling symbol library.
+let rec private resolveUse id scope =
     match scope with
     | None -> None
     | Some s ->
-        let map =
-            match s.ById with
-            | Some m -> m
-            | None ->
-                let m = collect false Map.empty s.Root
-                s.ById <- Some m
-                m
-        match Map.tryFind id map with
+        match lookupSvgId id s with
         | Some box -> Some box
         | None -> resolveUse id s.Parent
 
@@ -765,12 +758,16 @@ let parseHref (attrs: Map<string, string>) : string option =
         else None)
 
 /// Apply clip-path if present on element
-let private applyClipPath (ops: ResizeArray<DrawOp>) box (defs: Svg.SvgDefs) : bool =
-    match clipPathReference box |> Option.bind (fun id -> defs.ClipPaths.TryFind id) with
-    | Some { Paths = pathData :: _ } ->
-        ops.Add(SaveClipPath pathData)
+let private applyClipPath (ops: ResizeArray<DrawOp>) box (ctx: SvgContext) : bool =
+    let resolve id = ctx.UseScope |> Option.bind (lookupSvgId id)
+    match clipFigures box resolve ctx.ViewportW ctx.ViewportH with
+    | Some [p] when p.Matrix = Svg.Geometry.identity && p.Rule = NonZero ->
+        ops.Add(SaveClipPath p.PathData)
         true
-    | _ -> false
+    | Some paths ->
+        ops.Add(SaveClipPathUnion paths)
+        true
+    | None -> false
 
 /// Apply SVG filter if present on element (returns true if filter layer started)
 let private applyFilter (ops: ResizeArray<DrawOp>) box (defs: Svg.SvgDefs) : bool =
@@ -2156,7 +2153,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 // Apply filter if present (must be before clip-path)
                 let hasFilter = applyFilter ops box svgCtx.Defs
                 // Apply clip-path if present
-                let hasClipPath = applyClipPath ops box svgCtx.Defs
+                let hasClipPath = applyClipPath ops box svgCtx
                 if not (isNoPaint fill) && fillOpacity > 0.0 then
                     let refId = match fill with CssParser.Keyword s -> Svg.Gradient.parseUrlRef s | _ -> None
                     match refId with
@@ -2646,7 +2643,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
                 if outer then ops.Add(Translate(-cx, -cy))
             | None -> ()
-        if box.tag = "g" then appliedSvgGroupClip <- applyClipPath ops box svgCtx.Defs
+        if box.tag = "g" then appliedSvgGroupClip <- applyClipPath ops box svgCtx
         else
             let vpW, vpH =
                 if svgCtx.InViewport then
@@ -2754,7 +2751,6 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 Defs =
                     { svgCtx.Defs with
                         Gradients = Map.fold (fun m k v -> Map.add k v m) svgCtx.Defs.Gradients defs.Gradients
-                        ClipPaths = Map.fold (fun m k v -> Map.add k v m) svgCtx.Defs.ClipPaths defs.ClipPaths
                         Stylesheets = svgCtx.Defs.Stylesheets @ defs.Stylesheets
                         Markers = Map.fold (fun m k v -> Map.add k v m) svgCtx.Defs.Markers defs.Markers
                         Patterns = Map.fold (fun m k v -> Map.add k v m) svgCtx.Defs.Patterns defs.Patterns

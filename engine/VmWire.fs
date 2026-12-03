@@ -438,6 +438,11 @@ let rec private writeOp (writer: Writer) imageHandle op =
     | FillPathWithPattern(path, rule, ops, width, height) ->
         tag 49; s path; writeRule writer rule; writeList writer (writeOp writer imageHandle) ops; f width; f height
     | RestoreLayer -> tag 50
+    | SaveClipPathUnion paths ->
+        tag 51
+        writeList writer (fun (p: ClipFigure) ->
+            let a,b,c,d,e,g = p.Matrix
+            s p.PathData; writeRule writer p.Rule; f a; f b; f c; f d; f e; f g) paths
 
 let rec private readOp reader resolveImage depth =
     let f () = readFloat reader
@@ -507,6 +512,11 @@ let rec private readOp reader resolveImage depth =
         if depth >= 128 then failwith "Wire pattern nesting limit exceeded"
         FillPathWithPattern(s (), rule (), readList reader 1 (fun () -> readOp reader resolveImage (depth + 1)), f (), f ())
     | 50 -> RestoreLayer
+    | 51 ->
+        SaveClipPathUnion (readList reader 53 (fun () ->
+            let data = s ()
+            let fill = rule ()
+            { PathData = data; Rule = fill; Matrix = f (), f (), f (), f (), f (), f () }))
     | _ -> failwith "Invalid draw operation tag"
 
 let writeDrawOps (writer: Writer) (imageHandle: obj -> int) (ops: DrawOp list) =

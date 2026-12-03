@@ -1637,7 +1637,7 @@ and specificity (selector: Selector) : Specificity =
 // every author stylesheet. Keep them in the cascade (including its indexed cache),
 // rather than consulting the DOM after a declaration has already won.
 let private svgPaintProperties =
-    [ "fill"; "fill-rule"; "fill-opacity"; "stroke"; "stroke-width"; "stroke-opacity"
+    [ "fill"; "fill-rule"; "clip-rule"; "fill-opacity"; "stroke"; "stroke-width"; "stroke-opacity"
       "stroke-linecap"; "stroke-linejoin"; "stroke-miterlimit"; "stroke-dasharray"; "stroke-dashoffset" ]
 
 let private svgPresentationProperties =
@@ -4238,6 +4238,7 @@ let initialValues = Map.ofList [
     "visibility", Keyword "visible"
     "fill", Color (0uy, 0uy, 0uy, 255uy)
     "fill-rule", Keyword "nonzero"
+    "clip-rule", Keyword "nonzero"
     "fill-opacity", Length (1.0, "")
     "stroke", Keyword "none"
     "stroke-width", Length (1.0, "")

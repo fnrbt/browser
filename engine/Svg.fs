@@ -270,13 +270,6 @@ type SvgGradient =
     | LinearGradient of x1: float * y1: float * x2: float * y2: float * stops: GradientStop list * units: GradientUnits
     | RadialGradient of cx: float * cy: float * r: float * fx: float * fy: float * stops: GradientStop list * units: GradientUnits
 
-/// ClipPath definition (stores path data to clip with)
-type SvgClipPath = {
-    Paths: string list  // SVG path d attributes
-}
-
-/// SVG definitions (gradients, clipPaths, etc.) - forward declaration placeholder
-/// Markers are defined after ViewBox is available
 
 module Gradient =
     open Browser.DrawOp
@@ -617,6 +610,8 @@ module Geometry =
                 contours <- { Points = pts.ToArray(); Closed = sub.Closed } :: contours
         if contours.IsEmpty then None else Some (Path (contours,(left,top,right-left,bottom-top)))
 
+    let pathDataShape tolerance data = pathShape tolerance (SvgPath.parse data)
+
     let shape tag (attrs: Map<string,string>) width height fontSize tolerance =
         let x name = length attrs name width fontSize 0.
         let y name = length attrs name height fontSize 0.
@@ -641,7 +636,7 @@ module Geometry =
             Some (Rectangle (x "x",y "y",w,h,rx,ry))
         | "line" -> polygon false [(x "x1", y "y1");(x "x2", y "y2")]
         | "polygon" | "polyline" -> attrs.TryFind "points" |> Option.bind (points >> polygon (tag = "polygon"))
-        | "path" -> attrs.TryFind "d" |> Option.bind (fun d -> pathShape tolerance (SvgPath.parse d))
+        | "path" -> attrs.TryFind "d" |> Option.bind (pathDataShape tolerance)
         | _ -> None
 
     type Dashes = { Lengths: float array; Period: float; Offset: float }
@@ -868,7 +863,6 @@ type SvgMarker = {
 /// SVG definitions (gradients, clipPaths, etc.)
 type SvgDefs = {
     Gradients: Map<string, SvgGradient>
-    ClipPaths: Map<string, SvgClipPath>
     Stylesheets: string list
     Markers: Map<string, SvgMarker>
     Patterns: Map<string, SvgPattern>
@@ -877,7 +871,7 @@ type SvgDefs = {
 }
 
 module SvgDefs =
-    let empty = { Gradients = Map.empty; ClipPaths = Map.empty; Stylesheets = []; Markers = Map.empty; Patterns = Map.empty; Masks = Map.empty; Filters = Map.empty }
+    let empty = { Gradients = Map.empty; Stylesheets = []; Markers = Map.empty; Patterns = Map.empty; Masks = Map.empty; Filters = Map.empty }
 
 module Filter =
     /// Parse a filter primitive from attributes and tag

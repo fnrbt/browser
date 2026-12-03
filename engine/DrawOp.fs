@@ -21,6 +21,13 @@ type FillRule =
     | NonZero   // default winding rule
     | EvenOdd   // alternating fill
 
+/// One independently filled silhouette, in the clipped element's user space.
+type ClipFigure = {
+    PathData: string
+    Matrix: float * float * float * float * float * float
+    Rule: FillRule
+}
+
 /// Filter effects for CSS filter property
 type Filter =
     | FilterGrayscale of float   // 0.0 to 1.0
@@ -102,3 +109,4 @@ type DrawOp =
     | SaveLayerWithBlur of blurRadius: float  // feGaussianBlur
     | FillPathWithPattern of pathData: string * fillRule: FillRule * patternOps: DrawOp list * patternWidth: float * patternHeight: float
     | RestoreLayer
+    | SaveClipPathUnion of ClipFigure list
