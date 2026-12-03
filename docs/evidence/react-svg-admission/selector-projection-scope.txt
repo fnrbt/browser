@@ -1,0 +1,13 @@
+A=c54fa3d9 B=d2693477. Recursive layout previously queried the sheet dependency dictionaries at each node. Both entry points now choose deep (:has), sibling children (e.g. :empty + target), or shallow, and pass this through recursive layouts and remeasurements. The host is styled with its incoming mode; at the shadow-sheet switch the host's child projections and layout use the shadow mode. No new cache, identity key, or invalidation mechanism.
+
+Managed build passed. Compared explicit expected dimensions on the same mutable DOM and shadow root, replacing both sheets between layouts (fresh layout caches). For both indexed and unindexed document paths: deep document/shallow-sibling shadow; reversed; ordinary rules in both; first configuration again. Checked adjacent/general-sibling :has, a nested .leaf in the following sibling, :empty + target with an empty vs populated preceding sibling. All eight dimension checks passed on A and B. Both typed snapshot self-tests matched .NET; engine-diff matched .NET 22/22 ops on the separate sibling selector page. On 160 sibling groups (each a div with empty b and target b children; :empty+.target), all 640 ops matched in each of eight runs. VM ms in AB BA BA AB order: 72.4 59.4 / 78.7 64.4 / 61.0 78.1 / 99.2 71.2. Medians A=75.25 B=66.10, three pair wins in four. No cold shadow mutation latency measurement.
+
+Frozen React Quick Start. Independently rebuilt engine snapshots, same compiler binary, app DLLs and HTTP cache seed, fresh worker/cache per replay. Sequential, untraced. Same wire first frame: 13272 ops, 1634834 bytes, SHA256 82dfcd76c5dd02da68a393697ebbbb22cd3b9f2469af4816ac92e7ae8d508cec. Every timed run had 2894 glyph ops and verified router/theme on frame 1.
+Order  A frame   B frame    A interaction   B interaction (ms)
+AB     5165.80   5279.47    6531.28         6790.96
+BA     5166.55   4988.68    6472.67         6520.92
+BA     5269.98   4409.10    6724.47         5669.95
+AB     5195.46   4892.65    6594.57         6214.88
+AB     5090.53   4084.55    6401.06         5339.46
+BA     4773.22   4090.53    6145.40         5348.71
+Decoded first-frame median 5166 -> 4651 ms (5/6 wins; median paired change -493 ms); interaction median 6502 -> 5942 ms (4/6 wins). Wide spread: same-session comparison, not a universal 10% speedup or time to screen presentation. See cascade-outside-conversion.txt for independent pre-change CPU attribution. Next: profile indexed selector matching on the new baseline; separate candidate gathering from actual selector checks before changing the index.
