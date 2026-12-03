@@ -20,7 +20,7 @@ Saved [source evidence](evidence/react-svg-admission/): the two original React t
 
 The [first-frame accounting](evidence/react-svg-admission/react-first-frame-accounting.txt) puts style/layout at 2.01–2.10 s in two frozen traces. A separate [per-width trace](evidence/react-svg-admission/react-layout-widths.txt) measured 1.73 s for the initial 1024 px pass and 0.53 s for the 1009 px scrollbar pass. Profile the first pass before changing scheduling.
 
-In the [matched first-width profile](evidence/react-svg-admission/react-first-width-profile.txt), cascade/style accounted for 54–56% of worker samples. The [whole-value fingerprint experiment](evidence/react-svg-admission/style-fingerprint-ab.txt) cut first-pass key comparisons from 25,108 to 11,341 and preserved every draw op. It stays off production: a shared 16 KiB CSS value made the candidate render 58% slower than the count-based key on a 384-element page. Next test computing a reusable stylesheet declaration's contribution once rather than for every matching element; keep structural equality.
+In the [matched first-width profile](evidence/react-svg-admission/react-first-width-profile.txt), cascade/style accounted for 54–56% of worker samples. A [per-element fingerprint](evidence/react-svg-admission/style-fingerprint-ab.txt) cut key comparisons but regressed shared long CSS values. [Preparing the contribution once](evidence/react-svg-admission/prepared-style-fingerprint.txt) fixed that regression and preserved the entire React display list, but won only three of six untraced first-frame pairs. Production retains the count-based key. Next: attribute the 905 `valueToStyle` conversions on first-pass computed-map misses.
 
 **Original findings and remaining leads:**
 

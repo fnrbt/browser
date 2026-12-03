@@ -1,0 +1,30 @@
+Decision: the prepared hash removes the shared-long-value regression, but did not give a repeatable end-to-end React improvement. Keep the production key. Candidate retained on experiment/prepared-declaration-fingerprint for reproduction, not merged.
+
+A = production count key (71f7138d), B = per-element contribution (35d73f97), C = prepared contribution (f7d9a3ae). C stores an optional integer on the expanded declaration when the stylesheet index is built; assigning origin, order or specificity retains it. Logical-property projection replaces just the name contribution. Inline and SVG presentation declarations contribute their actual values. The dictionary still compares full declarations. Preparation is eager even for unused rules; the new field and cached option have a memory cost. This is not a site-specific optimization.
+
+Procedure: same privately copied app DLLs, FCS compiler, frozen HTTP seed and offline settings as style-fingerprint-ab.txt. All measured runs sequential after the managed compiler build and typed VM snapshot self-test passed. --engine-diff uses the unmodified managed oracle. Time is decoded frame, not onscreen presentation.
+
+Shared CSS value, 384 alternating siblings as in style-fingerprint-ab.txt. Fresh engine-diff process, 320×200. A/B/C order per size: A C B, C B A, B A C, B C A, C A B, A B C. All 36 renders matched .NET on all 768 operations. VM render times in ms, per implementation in run order:
+                     A                                 B                                C
+8 bytes      157.3 53.7 76.8 80.6 72.3 56.4   101.5 60.7 68.2 68.3 64.2 73.4   74.9 59.9 71.3 68.5 61.5 69.4
+16 KiB        85.4 57.1 68.9 69.6 63.3 52.9    98.2 74.4 76.0 77.9 69.4 71.0   69.7 63.1 60.2 57.8 53.7 50.2
+Medians A/B/C: short 74.55/68.25/68.95; long 66.10/75.20/59.00. A small unused-rule guard (128 never-matched rules with 2 KiB values plus one matched p) produced four matching ops, A/C/C/A 64.8/42.6/46.8/40.6 ms. Too few observations to infer an indexing speedup. Independent parity cases: 56/56 ops for equal maps, precedence and RTL; 71/71 for reordered shorthands, logical variables, inline, SVG presentation and important overrides.
+
+Frozen React first frame (VmWire.writeDrawOps) identical to A: 13,272 ops, 1,634,834 bytes, SHA256 82dfcd76c5dd02da68a393697ebbbb22cd3b9f2469af4816ac92e7ae8d508cec. At width 1024, 11,341 input hits, 1,015 misses, 237 bypasses, 905 conversions. C needed 11,341 key comparisons vs A's 25,108, like B. At width 1009, 4,500 vs 10,391. This is less lookup work, not a first-frame speedup by itself.
+
+Untraced six pairs in one session. Order, first frame ms, router/theme verified ms:
+A 4495.51 5740.29
+C 4386.88 5700.90
+C 4474.96 5825.35
+A 4474.83 5751.96
+C 4492.57 5832.86
+A 4402.32 5650.15
+A 4307.67 5577.45
+C 4288.81 5519.98
+A 4376.18 5647.41
+C 4260.47 5590.75
+C 4316.55 5616.48
+A 4263.08 5522.44
+All returned 2,894 glyph ops and verified interaction on frame 1. Medians A/C: first frame 4389.25/4351.72 ms; interactive 5648.78/5658.69 ms. First-frame pair wins 3 of 6, interaction 3 of 6. Time-command max RSS medians 334928/337692 KiB (not isolated worker memory). Do not compare absolute wall time between this and the earlier experiment's sessions.
+
+Next lead: valueToStyle on computed-map intern misses (905 first-pass conversions). Use the matched CPU stacks in react-first-width-profile.txt and separate conversion subpaths before altering cache invalidation or adding another cache.
