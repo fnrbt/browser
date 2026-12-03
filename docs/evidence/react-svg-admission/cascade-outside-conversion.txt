@@ -1,0 +1,18 @@
+Frozen React /learn, first empty-cache 1024px layout. Reanalysis of style-conversion-a/b.folded.gz from the 71f7138d control (before ebb21e92), NOT a fresh post-change timing. Multiplicities are 2 ms worker CPU samples, not method calls. Same cascade eligibility and selector pattern as first-width-profile.py: exclude higher-priority intrinsic, text and inline subtrees. Partition eligible stacks by selector first, then resolveCascadedCached (split out valueToStyle), otherwise first Cascade function in root-to-leaf order.
+
+Disjoint samples                                    A      B
+Indexed selector matching subtree                  131    154
+resolveCascadedCached excluding valueToStyle       125    125
+Stylesheet :has dependency query                    45     38
+Stylesheet sibling-reads-children query             44     24
+Pseudo-element style                                41     52
+Other cascadeIndexedElementTraced                   29     26
+Stylesheet indexing                                 16     10
+Other                                                1      0
+Intern miss conversion (excluded from next lead)    56     55
+All selected cascade                               488    484
+All sampled worker CPU                             874    898
+
+Selector matching is the largest remaining group, but not a single identified redundant operation: 56/74 samples landed in matches itself. The two sheet queries together are a narrower lead: 151/1772 = 8.5% of ALL first-width samples. For all 151 the direct caller of the query was IncrementalLayout.layoutNodeInContext. Of those samples 83 landed in hash_find / hash_find_hashed / physical_hash leaves (47/36); the rest in the query or structuralDependencies. This is NOT evidence that rescanning selector ASTs, hash collisions, or locking caused the cost. Both APIs consult identity-keyed dictionaries; siblingReadsChildren additionally applies List.exists to the cached dependency list. Independent older react-first-width-m1/m2 captures give 84/1152 and 80/908 for the same two queries. To reproduce the core numerator without classification code: zcat style-conversion-{a,b}.folded.gz | awk '/IncrementalLayout_layoutNodeInContext;JS_Browser_Cascade_(stylesheetUsesHas|siblingReadsChildren)(;| )/{s+=$NF} END{print s}'
+
+Next experiment: make UsesHas and SiblingReadsChildren available as resolved booleans for the active stylesheet at layout entry and on changes of stylesheet scope, and reuse them through recursion. Do not introduce a document-global flag. IncrementalLayout.fs queries stylesheetUsesHas before projecting the current node and again while preparing child/sibling views; it selects the shadow sheet separately. Preserve the distinction between the sheet used to project siblings and the sheet used to style shadow children, plus the unindexed layout path. Check :has(+/~), :empty on a preceding sibling, conflicting document/shadow selectors, and sheet replacement that turns flags on and off. Verify full draw-list parity and use balanced untraced pairs for first-frame latency. The sampled share is not a projected speedup.
