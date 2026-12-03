@@ -32,6 +32,8 @@ type MutationHooks = {
     mutable childrenChanged: (DomNode -> DomNode list -> DomNode list -> unit) option
     /// None for character data, Some name for an attribute.
     mutable valueChanged: (DomNode -> string option -> unit) option
+    /// Selector inputs that can change without an attribute or child-list mutation.
+    mutable selectorStateVersion: int
 }
 
 and [<Browser.SharedJsObject>] DomNode = {
@@ -142,7 +144,7 @@ type NodeFactory = {
 
 let createFactory () =
     { nextId = 1; ownerDocument = None; created = None
-      hooks = { record = None; attributeChanged = None; childrenChanged = None; valueChanged = None } }
+      hooks = { record = None; attributeChanged = None; childrenChanged = None; valueChanged = None; selectorStateVersion = 0 } }
 
 let private allocId (f: NodeFactory) =
     let id = f.nextId
@@ -319,6 +321,7 @@ let attachShadowRoot (host: DomNode) (root: DomNode) =
     | _ -> ()
     root.parent <- Some host
     host.shadowRoot <- Some root
+    host.hooks.selectorStateVersion <- host.hooks.selectorStateVersion + 1
     let delta = root.focusedDescendants - host.focusedDescendants
     if delta <> 0 then adjustFocusedDescendants host delta
     markDirty host
@@ -627,12 +630,14 @@ let getEventListeners (node: DomNode) (eventType: string) : int list =
 let setHovered (node: DomNode) (hovered: bool) =
     if node.interactiveState.IsHovered <> hovered then
         node.interactiveState.IsHovered <- hovered
+        node.hooks.selectorStateVersion <- node.hooks.selectorStateVersion + 1
         markDirty node
 
 /// Set focus state on a node (marks as dirty if changed)
 let setFocused (node: DomNode) (focused: bool) =
     if node.interactiveState.IsFocused <> focused then
         node.interactiveState.IsFocused <- focused
+        node.hooks.selectorStateVersion <- node.hooks.selectorStateVersion + 1
         match node.parent with
         | Some parent when parent.shadowRoot.IsNone ->
             adjustFocusedDescendants parent (if focused then 1 else -1)
@@ -643,6 +648,7 @@ let setFocused (node: DomNode) (focused: bool) =
 let setActive (node: DomNode) (active: bool) =
     if node.interactiveState.IsActive <> active then
         node.interactiveState.IsActive <- active
+        node.hooks.selectorStateVersion <- node.hooks.selectorStateVersion + 1
         markDirty node
 
 /// Clear all hover states in the tree

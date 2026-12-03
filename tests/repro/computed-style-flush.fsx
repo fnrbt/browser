@@ -70,3 +70,18 @@ setFocused button true
 clearChildren shadow
 checkFocus left false
 printfn "PASS :focus-within on self, reparent, detach, shadow replacement, blur and bulk removal"
+
+let live = doc "#child{padding-top:1px;padding-bottom:10%}#child:hover{padding-top:2px}#child:active{padding-top:3px}@media(min-width:900px){#child{padding-top:4px}}"
+let target = get live "child"
+setAttribute target "class" "dirty"
+eq "1px" (read live "paddingTop")
+setHovered target true
+eq "2px" (read live "paddingTop")
+setActive target true
+eq "3px" (read live "paddingTop")
+setActive target false
+setHovered target false
+live.ViewWidth <- 1000.
+eq "4px" (read live "paddingTop")
+eq "24px" (read live "paddingBottom")
+printfn "PASS live style reads across hover, active, viewport changes and percentage padding on the same element"

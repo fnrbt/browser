@@ -74,6 +74,18 @@ type ClientBoxIndex = private {
     PendingSvg: Dictionary<int, SvgViewport list>
 }
 
+/// Only the style-only CSSOM path may reuse this map; never a source of used geometry.
+type StyleReadEntry = private {
+    Target: DomNode
+    Index: Cascade.IndexedStylesheet
+    Media: Cascade.MediaEnvironment
+    Width: float
+    Height: float
+    Quirks: int
+    SelectorVersion: int
+    Values: Map<string, CssParser.Value>
+}
+
 type Document = {
     Host: Host
     mutable Url: string
@@ -110,6 +122,7 @@ type Document = {
     /// eviction unsafe for this document, including later layouts that hit its cache.
     mutable SelectiveImageUnsafe: bool
     mutable InvalidationVersion: int
+    mutable LastStyleRead: StyleReadEntry option
     mutable TraceLayout: (string -> unit) option
     mutable ProfileSelectors: bool
     mutable CaptureScrollbar: (IncrementalLayout.MLayoutBox -> IncrementalLayout.MLayoutBox -> Dictionary<int,int> -> unit) option
@@ -405,6 +418,7 @@ let private affectsMetadataText (node: DomNode) =
 let invalidateLayout (doc: Document) (node: DomNode) =
     if connected doc node then
         doc.InvalidationVersion <- doc.InvalidationVersion + 1
+        doc.LastStyleRead <- None
         doc.Layout <- None
 
 let private pictureChanged doc (parent: DomNode) =
@@ -719,6 +733,7 @@ let create (host: Host) url html : Result<Document, string> =
         CurrentScript = None; ReadyState = "loading"
         Cache = Map.empty; LayoutPass = 0; LastScale = 0.0
         ScrollbarProbe = None
+        LastStyleRead = None
         Layout = None; InvalidationVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
         TraceLayout = None; LastLayoutChange = "open"
         ProfileSelectors = false
@@ -769,6 +784,7 @@ let dispose (doc: Document) =
     doc.Operations <- None
     doc.Nodes <- Map.empty
     doc.Cache <- Map.empty
+    doc.LastStyleRead <- None
     doc.ScrollbarProbe <- None
     doc.Layout <- None
     doc.ClientBoxes <- None
@@ -1009,6 +1025,7 @@ let advance (doc: Document) : ScriptStep =
     | None -> ParsingComplete
 
 let private layoutForCore reason (doc: Document) width height =
+    doc.LastStyleRead <- None
     doc.ClientBoxes <- None
     doc.SvgScenes.Clear()
     refreshResources doc
@@ -1471,7 +1488,20 @@ let computedStyle (doc: Document) (node: DomNode) (property: string) =
         let rec shadowContext (n: DomNode) =
             n.shadowRoot.IsSome || (match n.parent with Some parent -> shadowContext parent | None -> false)
         if not indexed.ContainerRules.IsEmpty || shadowContext node then flush () else
-        let computed = styleForRead doc indexed false node
+        let media = Cascade.getMediaEnvironment ()
+        let state = doc.Factory.hooks.selectorStateVersion
+        let computed =
+            match doc.LastStyleRead with
+            | Some entry when obj.ReferenceEquals(entry.Target, node) && obj.ReferenceEquals(entry.Index, indexed)
+                              && entry.SelectorVersion = state && obj.ReferenceEquals(entry.Media, media)
+                              && entry.Width = doc.ViewWidth && entry.Height = doc.ViewHeight && entry.Quirks = doc.QuirksMode ->
+                entry.Values
+            | _ ->
+                let values = styleForRead doc indexed false node
+                doc.LastStyleRead <- Some { Target = node; Index = indexed; Media = media
+                                            Width = doc.ViewWidth; Height = doc.ViewHeight; Quirks = doc.QuirksMode
+                                            SelectorVersion = state; Values = values }
+                values
         let value = Map.tryFind name computed
         if paintOrInherited then value |> Option.map Cascade.valueToString |> Option.defaultValue "" else
         match value |> Option.map (Cascade.resolveVar computed) with
