@@ -21,7 +21,7 @@ INTERVAL="${1:?usage: tools/gc-trap.sh <interval> <app args...>}"; shift
 OUT="${GC_TRAP_OUT:-$(mktemp -d)}"
 LIB="$OUT/libgcfault.so"
 gcc -O1 -shared -fPIC -o "$LIB" tools/gcfault/gcfault.c || exit 2
-run() { systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 timeout "$@"; }
+run() { local seconds=$1; shift; tools/heavy.sh -t "$seconds" -m 8 timeout "$seconds" "$@"; }
 if [ "${GC_TRAP_SKIP_WARM:-0}" != 1 ]; then
   SUSPEND_PROBE= SUSPEND_FILTER=__no_case__ run 900 dotnet run --no-build --project app/App.fsproj -- --suspend-conformance-test > "$OUT/warm.log" 2>&1 || { echo "warm-up failed, see $OUT/warm.log"; exit 2; }
 fi
