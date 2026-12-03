@@ -680,7 +680,7 @@ let immutableBufferChainSegments (id: int) : ArraySegment<byte> list option =
     | Some (segments, _) -> Some (segments |> Array.toList)
     | None -> None
 
-/// The buffer chain the engine's VM entry points read their input from (engine/vm/VmEntry.fs):
+/// The buffer chain the engine's VM dispatcher reads its input from (engine/vm/VmEntry.fs):
 /// a fixed id, outside the range chain ids are allocated from (they count up from 1), that the
 /// host replaces before each call. It crosses into the VM as a small integer (28 bits).
 [<Literal>]

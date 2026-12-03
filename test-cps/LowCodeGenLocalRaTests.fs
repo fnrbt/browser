@@ -72,7 +72,7 @@ let private require condition message =
 
 let private requireEq name expected actual =
     if actual <> expected then
-        failwithf "%s: expected %d, got %d" name expected actual
+        failwithf "%s: expected %A, got %A" name expected actual
 
 let private containsBytes (needle: byte[]) (haystack: byte[]) =
     haystack
@@ -408,6 +408,62 @@ let private testUnreferencedMultiLabelEntryInlines () =
         disabled.CodeBytes
         onLabels.Count
         offLabels.Count
+
+let private testParallelJumpMoves () =
+    let v i = Vreg (ri i)
+    let refReg i = VReg.stated i ValueKind.Ref
+    let cases =
+        [ "identities", [ri 0; ri 1], [v 0; v 1], 0
+          "chain-and-fanout", List.init 5 ri, [Lit 13L; v 0; v 1; v 1; v 5], 5
+          "cycle-with-reader", List.init 3 ri, [v 1; v 0; v 1], 3
+          "identity-and-swap", List.init 3 ri, [v 0; v 2; v 1], 3
+          "disjoint-typed-cycles", [ra 0; ra 1; ra 2; refReg 3; refReg 4],
+              [Vreg (ra 2); Vreg (ra 0); Vreg (ra 1); Vreg (refReg 4); Vreg (refReg 3)], 7 ]
+    for name, dests, args, expectedMoves in cases do
+        // Include a parameter absent from the swapped operands; scratch ids must not
+        // collide with the caller's registers even when the body doesn't mention them.
+        let pars = dests @ [ri dests.Length]
+        let fn =
+            { Name = name; Params = pars; ThisParam = false; EnvParam = false; DirectCallAbi = false
+              Body = MultiLabel ["entry", [], GotoArgs("join", args); "join", dests, Return(Lit 0L)] }
+        let body = (lowerProgramGotoArgsToAssignments { Functions = [fn]; Main = Return(Lit 0L) }).Functions.Head.Body
+        requireEq name [] (verifyKinds name pars body)
+        let initial = pars |> List.map (fun r -> r, 100L + int64 r.Id) |> Map.ofList
+        let value state = function Lit n -> n | Vreg r -> Map.find r state
+        let rec execute state copies = function
+            | LetAtom(dst, src, rest) ->
+                if not (List.contains dst dests) then
+                    require (not (List.contains dst pars)) (name + ": clobbers unused function parameter")
+                    match src with
+                    | Vreg v -> requireEq name (v.Kind, v.Source) (dst.Kind, dst.Source)
+                    | Lit _ -> failwith (name + ": unexpected literal temporary")
+                execute (Map.add dst (value state src) state) (copies + 1) rest
+            | Goto "join" ->
+                requireEq name (List.map (value initial) args) (dests |> List.map (fun r -> Map.find r state))
+                requireEq name expectedMoves copies
+            | other -> failwithf "%s: unexpected transfer %A" name other
+        match body with
+        | MultiLabel (("entry", [], edge) :: _) -> execute initial 0 edge
+        | _ -> failwithf "%s: missing entry" name
+
+    // Exercise the actual post-allocation code as well: a swap must work in the
+    // presence of an untouched parameter on the same edge.
+    let fixture edge =
+        let result =
+            LetPrim(ri 7, LowOp(IMul W64), [v 0; Lit 100L],
+                LetPrim(ri 8, LowOp(IMul W64), [v 1; Lit 10L],
+                    LetPrim(ri 9, LowOp(IAdd W64), [v 7; v 8],
+                        LetPrim(ri 10, LowOp(IAdd W64), [v 9; v 2], Return(v 10)))))
+        LetAtom(ri 0, Lit 1L, LetAtom(ri 1, Lit 2L, LetAtom(ri 2, Lit 3L,
+            MultiLabel ["entry", [], edge; "join", List.init 3 ri, result])))
+    let staged =
+        LetAtom(ri 11, v 0, LetAtom(ri 12, v 2, LetAtom(ri 13, v 1,
+            LetAtom(ri 0, v 11, LetAtom(ri 1, v 12, LetAtom(ri 2, v 13, Goto "join"))))))
+    let compact = runLow "phi-swap" true (fixture (GotoArgs("join", [v 0; v 2; v 1])))
+    let control = runLow "phi-swap-staged" true (fixture staged)
+    requireEq "phi-swap" 132L compact.Result
+    requireEq "phi-swap-staged" 132L control.Result
+    printfn "  [local-ra] phi-swap code bytes: compact=%d staged=%d" compact.CodeBytes control.CodeBytes
 
 let private directHelperProgram () =
     { Functions =
@@ -880,6 +936,7 @@ let runAll () =
         testW32LiteralArithmetic ()
         testInt32DivRemUsesSigned32BitSequence ()
         testUnreferencedMultiLabelEntryInlines ()
+        testParallelJumpMoves ()
         testExnChainSlotPrunedForNoCatchHelpers ()
         testDirectCallRegisterArgsOptIn ()
         testDirectCallRegisterArgsMultiArgMove ()

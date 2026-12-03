@@ -4,7 +4,7 @@
 ///
 /// The VM engine lives in its own snapshot, under both language packs (JS and F#), next to the
 /// binaries: `js-runtime-blv4.fsharp+javascript.snap`. It holds the JS runtime, the browser's
-/// QuoteLang installers and the engine's entry points (engine/vm/VmEntry.fs). The default
+/// QuoteLang installers and the engine's entry point (engine/vm/VmEntry.fs). The default
 /// launch, JS only, keeps its own snapshot. The F# compiler (FCS) only runs in the build step,
 /// loaded from its own directory; the app never references it.
 module App.EngineVm
@@ -14,11 +14,46 @@ open System.IO
 open System.Reflection
 open System.Runtime.InteropServices
 
-/// The snapshot thunk label of the oracle's static render (VmEntry.renderStaticOracle).
-let private renderStaticOracleLabel = "engine-render-static-oracle"
 let private documentDispatchLabel = "engine-document-dispatch"
 
-/// The VM engine's sources, relative to the repository: the corpus, then its entry points.
+let private requiredThunkLabels () =
+    Array.append App.BrowserDomBridge.browserRuntimeThunkLabels [| documentDispatchLabel |]
+
+let private encodeRequest (writeRequest: Browser.VmWire.Writer -> unit) =
+    use stream = new MemoryStream()
+    let writer =
+        Browser.VmWire.createWriter 4096 Int32.MaxValue (fun buffer count -> stream.Write(buffer, 0, count))
+    writeRequest writer
+    Browser.VmWire.flushWriter writer
+    stream.ToArray()
+
+/// The caller supplies a fresh renderer world. The build step exercises the same
+/// operation after capture, before the staged image is published.
+let private runStaticOracle thunk html css width height =
+    let request =
+        encodeRequest (fun w ->
+            w.Byte Browser.VmWire.StaticOracleRequest
+            Browser.VmWire.writeInt w width
+            Browser.VmWire.writeInt w height
+            Browser.VmWire.writeString w html
+            Browser.VmWire.writeString w css)
+    Browser.SharedMemory.setEngineInput request
+    let sw = Diagnostics.Stopwatch.StartNew()
+    let chain =
+        try Js.Compile.Compile.runWithHeapNamed documentDispatchLabel thunk
+        finally Browser.SharedMemory.setEngineInput [||]
+    let ms = sw.Elapsed.TotalMilliseconds
+    if chain < 0L then Error "the VM engine threw an exception that nothing caught"
+    // An empty display list has no chain.
+    elif chain = 0L then Ok ("", ms)
+    else
+        match Browser.SharedMemory.readImmutableBufferChain (int chain) with
+        | Some bytes ->
+            Browser.SharedMemory.releaseImmutableBufferChain (int chain) |> ignore
+            Ok (Text.Encoding.UTF8.GetString bytes, ms)
+        | None -> Error (sprintf "the VM engine's display list (chain %d) is missing" chain)
+
+/// The VM engine's sources, relative to the repository: the corpus, then its entry point.
 let private engineSources (repoRoot: string) =
     [| Path.Combine(repoRoot, "engine", "Engine.fsproj")
        Path.Combine(repoRoot, "engine", "vm", "VmDom.fs")
@@ -31,7 +66,7 @@ let private installPacks () =
     Js.IR.Backend.install Js.JavaScriptBackend.Pack.pack
 
 /// Build step (app/App.fsproj, target EngineSnapshot): the runtime and the browser installers under
-/// both packs, then the engine's entry points compiled by the FCS front-end loaded from
+/// both packs, then the engine's entry point compiled by the FCS front-end loaded from
 /// `compilerDll`, all saved in the VM engine's snapshot.
 let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
     let sw = Diagnostics.Stopwatch.StartNew()
@@ -41,11 +76,8 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
                  "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE"; "JS_SNAPSHOT_REQUIRED" ] do
         Environment.SetEnvironmentVariable(var, null)
     installPacks ()
-    let requiredLabels =
-        Array.append App.BrowserDomBridge.browserRuntimeThunkLabels
-            [| renderStaticOracleLabel; documentDispatchLabel |]
     let snapPath, (installerThunks, addr, tRuntime, tEngine) =
-        Js.Program.buildRuntimeSnapshotAtomically requiredLabels (fun () ->
+        Js.Program.buildRuntimeSnapshotAtomically (requiredThunkLabels ()) (fun () ->
             let _, installerThunks = App.BrowserDomBridge.prepareRuntimeSnapshot ()
             App.EngineVmHost.install ()
             Js.Compile.Compile.compileCurriedCallbackExport (Js.Program.ensureJitInitialized()) "fsharp_js_export"
@@ -61,44 +93,33 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
                 if File.Exists candidate then Assembly.LoadFrom candidate else null))
             let compiler = Assembly.LoadFrom(Path.GetFullPath compilerDll)
             let compileEntry = compiler.GetType("FSharpLayoutCompiler.Program").GetMethod("compileEntryForSnapshot")
-            let oracleAddr = compileEntry.Invoke(null, [| box (engineSources repoRoot); box "renderStaticOracle" |]) :?> int64
             let documentAddr = compileEntry.Invoke(null, [| box (engineSources repoRoot); box "documentMain" |]) :?> int64
             let tEngine = sw.ElapsedMilliseconds - tRuntime
             Js.Program.recaptureRuntimeImageForCurrentWorld ()
             let thunks =
                 let existing = Js.Program.tryGetLoadedRuntimeThunkAddresses () |> Option.defaultValue [||]
-                let labels = [| renderStaticOracleLabel; documentDispatchLabel |]
-                let prior = existing |> Array.filter (fun (label, _) -> not (Array.contains label labels))
-                Array.append prior [| renderStaticOracleLabel, oracleAddr; documentDispatchLabel, documentAddr |]
+                Array.append existing [| documentDispatchLabel, documentAddr |]
             let jit = Js.Program.ensureJitInitialized ()
             // Save before running the entry: the self-test must not change the image being published.
             Js.Program.saveRuntimeSnapshotWithQuoteLangExtension jit thunks
             let html = "<p>self test</p>"
+            let css = "p { color: red; margin: 10vh 10vw }"
             Browser.StaticRender.installOracleHost ()
-            let expected = Browser.StaticRender.toText (Browser.StaticRender.renderDocument html "" 200.0 100.0)
+            let expected = Browser.StaticRender.toText (Browser.StaticRender.renderDocument html css 200.0 100.0)
             if String.IsNullOrWhiteSpace expected || expected.StartsWith("!exception", StringComparison.Ordinal) then
                 failwithf "engine snapshot self-test: invalid .NET oracle output: %s" expected
-            Browser.SharedMemory.setEngineInput (Text.Encoding.Unicode.GetBytes(String [| char 200; char 100; char html.Length; char 0 |] + html))
-            let chain =
-                try
-                    let thunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint oracleAddr)
-                    Js.Compile.Compile.runWithHeapNamed renderStaticOracleLabel thunk
-                finally
-                    Browser.SharedMemory.setEngineInput [||]
-            if chain <= 0L then failwithf "engine snapshot self-test: entry returned %d" chain
+            let thunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint documentAddr)
             let text =
-                match Browser.SharedMemory.readImmutableBufferChain (int chain) with
-                | Some bytes ->
-                    Browser.SharedMemory.releaseImmutableBufferChain (int chain) |> ignore
-                    Text.Encoding.UTF8.GetString bytes
-                | None -> failwithf "engine snapshot self-test: chain %d missing" chain
+                match runStaticOracle thunk html css 200 100 with
+                | Ok (displayList, _) -> displayList
+                | Error why -> failwithf "engine snapshot self-test: %s" why
             if String.IsNullOrWhiteSpace text || text.StartsWith("!exception", StringComparison.Ordinal) then
                 failwithf "engine snapshot self-test: invalid VM output: %s" text
             if text <> expected then
                 failwithf "engine snapshot self-test: VM output differs from .NET oracle\nVM: %s\n.NET: %s" text expected
             printfn "[engine-snapshot] self-test matched .NET oracle (%d ops)" (text.Split('\n').Length)
-            installerThunks, oracleAddr, tRuntime, tEngine)
-    printfn "[engine-snapshot] ready %s: %d installer thunks, engine oracle 0x%X; runtime+installers %d ms, engine (FCS) %d ms"
+            installerThunks, documentAddr, tRuntime, tEngine)
+    printfn "[engine-snapshot] ready %s: %d installer thunks, engine dispatch 0x%X; runtime+installers %d ms, engine (FCS) %d ms"
         snapPath installerThunks addr tRuntime tEngine
     0
 // A VM document owns a full, checkpointed JIT world. Native callbacks see only
@@ -192,8 +213,7 @@ let private configure (validate: bool) =
             try
                 if validate then
                     Js.Runtime.Snapshot.validateForPublication configuredPath
-                        (Array.append App.BrowserDomBridge.browserRuntimeThunkLabels
-                            [| renderStaticOracleLabel; documentDispatchLabel |])
+                        (requiredThunkLabels ())
                 None
             with ex ->
                 // A cold .NET fallback may compile browser installers, but must not
@@ -261,7 +281,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             let loaded =
                 Js.Program.tryGetLoadedRuntimeThunkAddresses()
                 |> Option.defaultWith (fun () -> failwith "Validated engine image has no runtime bindings")
-            for label in Array.append App.BrowserDomBridge.browserRuntimeThunkLabels [| renderStaticOracleLabel; documentDispatchLabel |] do
+            for label in requiredThunkLabels () do
                 if not (loaded |> Array.exists (fun (name, address) -> name = label && address <> 0L)) then
                     failwithf "Validated engine image lacks binding %s" label
             App.BrowserDomBridge.registerSharedBufferPrimitiveBuiltins jit
@@ -271,8 +291,8 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             Js.Compile.Compile.compileCurriedCallbackExport jit "fsharp_js_export"
             App.EngineAttribution.StartLog.mark "vm" "callback-export"
             let addr =
-                Js.Program.tryGetLoadedRuntimeThunkAddresses()
-                |> Option.bind (Array.tryFind (fun (label, _) -> label = documentDispatchLabel))
+                loaded
+                |> Array.tryFind (fun (label, _) -> label = documentDispatchLabel)
                 |> Option.map snd
                 |> Option.defaultWith (fun () -> failwith "Validated engine image lacks document entry")
             let thunk =
@@ -346,14 +366,10 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     static member private Call(owner: Document, writeRequest: Browser.VmWire.Writer -> unit) =
         let thunk = Document.EnsureEntry()
         Document.Activate owner
-        use bytes = new System.IO.MemoryStream()
-        let writer = Browser.VmWire.createWriter 4096 System.Int32.MaxValue
-                         (fun buffer count -> bytes.Write(buffer, 0, count))
-        writeRequest writer
-        Browser.VmWire.flushWriter writer
-        App.EngineAttribution.Child.mark (App.EngineAttribution.Child.VmEntry + (if bytes.Length > 0L then int (bytes.GetBuffer().[0]) else 0))
+        let request = encodeRequest writeRequest
+        App.EngineAttribution.Child.mark (App.EngineAttribution.Child.VmEntry + int request.[0])
         App.EngineVmHost.withSession owner.Session (fun () ->
-            Browser.SharedMemory.setEngineInput (bytes.ToArray())
+            Browser.SharedMemory.setEngineInput request
             let chain =
                 try Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint documentDispatchLabel thunk
                 finally Browser.SharedMemory.setEngineInput [||]
@@ -592,29 +608,14 @@ let private renderVm (case: Case) : Result<string * float, string> =
         // The host primitives the entry calls (and the browser installers, from the snapshot).
         App.BrowserDomBridge.prepareRuntimeSnapshot () |> ignore
         vmReady <- true
-    match Js.Program.tryGetLoadedRuntimeThunkAddresses () |> Option.bind (Array.tryFind (fun (l, _) -> l = renderStaticOracleLabel)) with
+    match Js.Program.tryGetLoadedRuntimeThunkAddresses () |> Option.bind (Array.tryFind (fun (l, _) -> l = documentDispatchLabel)) with
     | None ->
         Error (sprintf "the VM engine's snapshot (%s) has no %s entry: build the app with -p:EngineSnapshot=true"
-                   (Js.Program.runtimeSnapshotPath ()) renderStaticOracleLabel)
+                   (Js.Program.runtimeSnapshotPath ()) documentDispatchLabel)
     | Some (_, addr) ->
         Js.Program.newWorldFromRuntimeImage ()
-        let header =
-            String [| char case.Width; char case.Height; char (case.Html.Length &&& 0xFFFF); char (case.Html.Length >>> 16) |]
-        Browser.SharedMemory.setEngineInput (Text.Encoding.Unicode.GetBytes(header + case.Html + case.Css))
         let thunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
-        let sw = Diagnostics.Stopwatch.StartNew()
-        let chain = Js.Compile.Compile.runWithHeapNamed renderStaticOracleLabel thunk
-        let ms = sw.Elapsed.TotalMilliseconds
-        Browser.SharedMemory.setEngineInput [||]
-        if chain < 0L then Error "the VM engine threw an exception that nothing caught"
-        // An empty display list: the host buffer of no bytes is no chain.
-        elif chain = 0L then Ok ("", ms)
-        else
-            match Browser.SharedMemory.readImmutableBufferChain (int chain) with
-            | Some bytes ->
-                Browser.SharedMemory.releaseImmutableBufferChain (int chain) |> ignore
-                Ok (Text.Encoding.UTF8.GetString bytes, ms)
-            | None -> Error (sprintf "the VM engine's display list (chain %d) is missing" chain)
+        runStaticOracle thunk case.Html case.Css case.Width case.Height
 
 type private Outcome =
     { Name: string

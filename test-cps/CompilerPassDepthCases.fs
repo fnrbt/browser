@@ -94,8 +94,8 @@ let private closedUnit depth =
     let unit : C.Module = { Main = C.TLetRec([fn], C.TReturn [C.ECall(C.EFuncAddr sum, [C.ELit 31L])]) }
     expect "closed singleton failed the direct-unit proof" (obj.ReferenceEquals(unit, ClosureConvert.convert unit))
 
-// Both siblings escape AND call each other directly. They must agree on a
-// single slot layout, with each direct call passing the CURRENT environment.
+// Mutual direct calls pass the callee's canonical closure. A sibling must
+// neither copy the callee's captures nor use its own closure for the call.
 let private siblingClosures depth =
     let x, y = genStated "alpha" ValueKind.Value, genStated "beta" ValueKind.Value
     let a, b = genStated "a" ValueKind.Value, genStated "b" ValueKind.Value
@@ -112,23 +112,141 @@ let private siblingClosures depth =
         main.Stmts |> List.choose (function G.SLet([v], G.EMakeClosure(target, caps)) -> Some(target, (v, caps)) | _ -> None) |> Map.ofList
     let ca, layoutA = captures.[a]
     let cb, layoutB = captures.[b]
-    match layoutA with
-    | G.AVar ax :: G.AVar by :: _ when ax = x && by = y && layoutA = layoutB -> ()
-    | _ -> failwith "escaping siblings disagree about capture slots"
+    let boxOf closure =
+        main.Stmts |> List.pick (function G.SStoreBox(box, G.AVar v) when v = closure -> Some box | _ -> None)
+    let boxA, boxB = boxOf ca, boxOf cb
+    expect "mutual callers captured more than their own value and the callee box"
+        (layoutA.Length = 2 && Set.ofList layoutA = Set.ofList [G.AVar x; boxB]
+         && layoutB.Length = 2 && Set.ofList layoutB = Set.ofList [G.AVar y; boxA])
     expect "returned sibling closures are out of order" (main.Stmts |> List.exists (function G.SLet([_], G.EJsNewArray [G.AVar v; G.AVar w]) -> v = cb && w = ca | _ -> false))
     expect "lost a sibling" (cfg.Functions.Length = 2)
     for f in cfg.Functions do
-        let env = FunConv.envParam f.Conv f.Params |> Option.get
         let entry = f.Blocks |> List.find (fun blk -> blk.Id = f.Entry)
         let stores = entry.Stmts |> List.choose (function G.SStore(W8, G.AVar dest, G.AInt n) when dest = ptr -> Some n | _ -> None)
         expect "lost or reordered stores in a sibling" (stores.Length = depth && (stores |> List.indexed |> List.forall (fun (i, v) -> v = int64 (i+1))))
         match entry.Term with
         | G.TIfRawBool(G.AVar flag, thn, els) when flag = stop ->
             let arm id = (f.Blocks |> List.find (fun blk -> blk.Id = id)).Stmts
-            let slot, target = if f.Name = a then 0, b else 1, a
+            let layout, capture, target, targetBox =
+                if f.Name = a then layoutA, x, b, boxB else layoutB, y, a, boxA
+            let slot = List.findIndex ((=) (G.AVar capture)) layout
             expect "sibling read wrong slot" (arm thn |> List.exists (function G.SLet([_], G.EEnvGet s) -> s = slot | _ -> false))
-            expect "sibling call lost environment or arguments" (arm els |> List.exists (function G.SCall(_, t, [G.AVar e; G.AInt 1L; G.AVar dest]) -> t = target && e = env && dest = ptr | _ -> false))
+            let boxSlot = List.findIndex ((=) targetBox) layout
+            let boxValue =
+                arm els |> List.pick (function G.SLet([v], G.EEnvGet s) when s = boxSlot -> Some v | _ -> None)
+            let callee =
+                arm els |> List.pick (function G.SLet([v], G.ELoadBox(G.AVar p)) when p = boxValue -> Some v | _ -> None)
+            expect "direct sibling call lost the callee's closure or arguments"
+                (arm els |> List.exists (function G.SCall(_, t, [G.AVar e; G.AInt 1L; G.AVar dest]) -> t = target && e = callee && dest = ptr | _ -> false))
         | _ -> failwith "wrong branch in sibling"
+
+// One nested reference to a first-class sibling must not cause the other
+// matcher-sized siblings to capture its closure box or each other's locals.
+let private compactSiblingLayouts _ =
+    let common = genStated "common" ValueKind.Value
+    let carrier, child = genStated "carrier" ValueKind.Ref, genStated "child" ValueKind.Ref
+    let fn name body : C.FunDef = { Name = name; Params = []; Conv = FunConv.plain; Rest = None; Body = body }
+    let workers =
+        [ for i = 1 to 230 do
+            let own = make "workerValue" i |> withKind ValueKind.Value
+            let name = make "worker" i |> withKind ValueKind.Ref
+            yield own, fn name (C.THalt(C.EJsNewArray [C.EVar common; C.EVar own])) ]
+    let _, target = workers.Head
+    let nested = fn child (C.THalt(C.EJsNewArray [C.EVar target.Name; C.EFuncAddr carrier]))
+    let factory = fn carrier (C.TLetRec([nested], C.THalt(C.EFuncAddr child)))
+    let exposed = C.EFuncAddr carrier :: (workers |> List.map (fun (_, f) -> C.EFuncAddr f.Name))
+    let defs = C.SLet(common, C.ELit 9L) :: (workers |> List.map (fun (v, f) -> C.SLet(v, C.ELit(int64 f.Name.Ns))))
+    let body = C.TSeq([C.SSet(common, C.ELit 25L)], C.THalt(C.EJsNewArray exposed))
+    let group = C.TLetRec(factory :: List.map snd workers, body)
+    let cfg = ClosureConvert.convert { C.Main = C.TSeq(defs, group) } |> CoreToCFG.convert
+    let stmts = (cfg.MainBlocks |> List.find (fun b -> b.Id = cfg.MainEntry)).Stmts
+    let allocations =
+        stmts |> List.choose (function G.SLet([v], G.EMakeClosure(name, caps)) -> Some(name, (v, caps)) | _ -> None)
+        |> Map.ofList
+    let commonBox = stmts |> List.pick (function G.SStoreBox(box, G.AInt 25L) -> Some box | _ -> None)
+    for own, worker in workers do
+        let _, fields = allocations.[worker.Name]
+        expect "worker lost its shared mutable box or captured an unrelated field"
+            (fields.Length = 2 && Set.ofList fields = Set.ofList [commonBox; G.AVar own])
+    let targetClosure, _ = allocations.[target.Name]
+    let targetBox =
+        stmts |> List.pick (function G.SStoreBox(box, G.AVar v) when v = targetClosure -> Some box | _ -> None)
+    expect "factory did not capture exactly the target identity" (snd allocations.[carrier] = [targetBox])
+    let factoryFn = cfg.Functions |> List.find (fun f -> f.Name = carrier)
+    let factoryStmts = (factoryFn.Blocks |> List.find (fun b -> b.Id = factoryFn.Entry)).Stmts
+    let factoryEnv = FunConv.envParam factoryFn.Conv factoryFn.Params |> Option.get
+    let self = factoryStmts |> List.pick (function G.SLet([v], G.EAtom(G.AVar e)) when e = factoryEnv -> Some v | _ -> None)
+    let sibling = factoryStmts |> List.pick (function G.SLet([v], G.ELoadBox _) -> Some v | _ -> None)
+    expect "nested child did not capture the exact enclosing closure values"
+        (factoryStmts |> List.exists (function
+            | G.SLet([_], G.EMakeClosure(name, caps)) when name = child ->
+                caps.Length = 2 && Set.ofList caps = Set.ofList [G.AVar self; G.AVar sibling]
+            | _ -> false))
+
+// Feed already closure-converted Core directly so CFG, not ClosureConvert,
+// discovers the late requirement through two named, lambda-lifted helpers.
+let private lateSiblingCapture _ =
+    let x, y, z, late = genStated "x" ValueKind.Value, genStated "y" ValueKind.Value, genStated "z" ValueKind.Value, genStated "late" ValueKind.Value
+    let a, b = genStated "caller" ValueKind.Value, genStated "unrelated" ValueKind.Value
+    let middle, leaf = genStated "middle" ValueKind.Value, genStated "leaf" ValueKind.Value
+    let def name conv pars body : C.FunDef = { Name = name; Params = pars; Conv = conv; Rest = None; Body = body }
+    let envConv, envParams = FunConv.addEnv Ident.closureEnv FunConv.plain []
+    let funcs =
+        [ def a envConv envParams (C.THalt(C.EJsNewArray [C.EEnvGet 0; C.ECall(C.EFuncAddr middle, [])]))
+          def b envConv envParams (C.THalt(C.EJsNewArray [C.EEnvGet 0; C.EEnvGet 1]))
+          def middle FunConv.plain [] (C.THalt(C.ECall(C.EFuncAddr leaf, [])))
+          def leaf FunConv.plain [] (C.THalt(C.EVar late)) ]
+    let constructors = C.THalt(C.EJsNewArray [C.EMakeClosure(a, [C.EVar x]); C.EMakeClosure(b, [C.EVar y; C.EVar z])])
+    let vars = [x; y; z; late] |> List.mapi (fun i v -> C.SLet(v, C.ELit(int64 i)))
+    let cfg = CoreToCFG.convert { C.Main = C.TSeq(vars, C.TLetRec(funcs, constructors)) }
+    let stmts = (cfg.MainBlocks |> List.find (fun block -> block.Id = cfg.MainEntry)).Stmts
+    let layouts =
+        stmts |> List.choose (function G.SLet([_], G.EMakeClosure(name, caps)) -> Some(name, caps) | _ -> None)
+        |> Map.ofList
+    expect "CFG appended the late capture to the wrong layout"
+        (layouts.[a] = [G.AVar x; G.AVar late] && layouts.[b] = [G.AVar y; G.AVar z])
+    let entry name =
+        let f = cfg.Functions |> List.find (fun f -> f.Name = name)
+        (f.Blocks |> List.find (fun b -> b.Id = f.Entry))
+    expect "caller did not load and forward the late argument from its own base offset"
+        (((entry a).Stmts |> List.exists (function G.SLet([v], G.EEnvGet 1) when v = late -> true | _ -> false))
+         && ((entry a).Stmts |> List.exists (function G.SCall(_, t, [G.AVar v]) -> t = middle && v = late | _ -> false)))
+    expect "lifted helpers lost the transitive late argument"
+        (((entry middle).Stmts |> List.exists (function G.SCall(_, t, [G.AVar v]) -> t = leaf && v = late | _ -> false))
+         && (entry leaf).Term = G.THalt(G.AVar late))
+
+// The value does not exist when the closure is allocated. A capture reached
+// only through sibling calls must still see the box populated by the body.
+let private transitiveLateBox _ =
+    let late = genStated "late" ValueKind.Value
+    let caller, middle, leaf = genStated "caller" ValueKind.Value, genStated "middle" ValueKind.Value, genStated "leaf" ValueKind.Value
+    let def name expr : C.FunDef =
+        { Name = name; Params = []; Conv = FunConv.plain; Rest = None; Body = C.THalt expr }
+    let call name = C.ECall(C.EFuncAddr name, [])
+    let funcs = [def caller (call middle); def middle (call leaf); def leaf (C.EVar late)]
+    let body = C.TSeq([C.SLet(late, C.ELit 42L)], C.THalt(C.EFuncAddr caller))
+    let cfg = ClosureConvert.convert { C.Main = C.TLetRec(funcs, body) } |> CoreToCFG.convert
+    let stmts = (cfg.MainBlocks |> List.find (fun b -> b.Id = cfg.MainEntry)).Stmts
+    let lateBox = stmts |> List.pick (function G.SStoreBox(box, G.AInt 42L) -> Some box | _ -> None)
+    let leafClosure, leafCapture =
+        stmts |> List.pick (function G.SLet([v], G.EMakeClosure(name, [cap])) when name = leaf -> Some(v, cap) | _ -> None)
+    let leafBox = stmts |> List.pick (function G.SStoreBox(box, G.AVar v) when v = leafClosure -> Some box | _ -> None)
+    expect "transitive capture did not retain the value's late-initialized box" (leafCapture = lateBox)
+    expect "caller did not retain the closure that supplies the transitive value"
+        (stmts |> List.exists (function
+            | G.SLet([_], G.EMakeClosure(name, [cap])) -> name = caller && cap = leafBox
+            | _ -> false))
+    let instructions name =
+        let f = cfg.Functions |> List.find (fun f -> f.Name = name)
+        (f.Blocks |> List.find (fun b -> b.Id = f.Entry)).Stmts
+    let callerBox =
+        instructions caller |> List.pick (function G.SLet([v], G.EEnvGet 0) -> Some v | _ -> None)
+    let middleBody = instructions middle
+    let forwarded =
+        middleBody |> List.pick (function G.SLet([v], G.ELoadBox p) when p = leafBox -> Some v | _ -> None)
+    expect "direct calls did not forward the closure box and then the canonical environment"
+        ((instructions caller |> List.exists (function G.SCall(_, t, [G.AVar v]) -> t = middle && v = callerBox | _ -> false))
+         && (middleBody |> List.exists (function G.SCall(_, t, [G.AVar v]) -> t = leaf && v = forwarded | _ -> false)))
 
 // Feed CoreToCFG directly: ClosureConvert normally supplies the missing env.
 // A real capture and a direct caller select lambda lifting. The unexpected
@@ -424,6 +542,8 @@ let cases : (string * (int -> unit)) list =
     [ "core-captured-box", coreBox; "cfg-consecutive-groups", coreGroups
       "cfg-lambda-lifted-env-diagnostic", lambdaLiftedEnvDiagnostic
       "core-closed-singleton", closedUnit; "core-sibling-environments", siblingClosures
+      "core-compact-sibling-layouts", compactSiblingLayouts; "cfg-late-sibling-capture", lateSiblingCapture
+      "core-transitive-late-box", transitiveLateBox
       "cps-call-returns", callReturns; "linear-escaping-slots", escapingSlots
       "low-inline-effect-order", smallInliner; "asm-forwarder-path-cycle", forwarders
       "asm-deep-scopes", asmScopes; "native-ordered-root-maps", orderedRootMaps

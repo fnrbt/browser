@@ -1,4 +1,4 @@
-/// The engine's entry points in the VM. Not part of engine/Engine.fsproj: the FCS front-end
+/// The engine's entry point in the VM. Not part of engine/Engine.fsproj: the FCS front-end
 /// compiles this file after the corpus, at build time, into the VM engine's runtime snapshot
 /// (app/App.fsproj, target EngineSnapshot; app/src/EngineVm.fs). Inputs and outputs are host
 /// buffer chains, the VM boundary's bytes-by-handle: the `Native` functions below are compiler
@@ -31,46 +31,25 @@ module Native =
     let loadDocumentState<'a> () : 'a option = failwith "offline compiler intrinsic"
     let storeDocumentState<'a> (state: 'a option) : unit = failwith "offline compiler intrinsic"
 
-/// `count` code units (UTF-16, little-endian) of the input chain from code unit `start`, as a
-/// string.
-let private inputText (start: int) (count: int) : string =
-    let bytes = Native.hostBufferBytes Browser.SharedMemory.EngineInputChainId (2 * start) (2 * count)
-    let units : char[] = Array.zeroCreate count
-    for i in 0 .. count - 1 do
-        units.[i] <- char (int bytes.[2 * i] ||| (int bytes.[2 * i + 1] <<< 8))
-    System.String(units)
+/// `--engine-diff` runs this operation in a fresh world, since it installs its own
+/// offline font and resource hosts. The request is viewport width, height, HTML and
+/// linked CSS; the result is a host chain containing the canonical display-list text.
+let private renderStaticOracle (input: Browser.VmWire.Reader) : int =
+    let text =
+        try
+            Browser.StaticRender.installOracleHost ()
+            let width = float (Browser.VmWire.readInt input)
+            let height = float (Browser.VmWire.readInt input)
+            let html = Browser.VmWire.readString input
+            let css = Browser.VmWire.readString input
+            Browser.StaticRender.toText (Browser.StaticRender.renderDocument html css width height)
+        with ex -> "!exception " + ex.Message
+    let builder = Native.hostBuilderBegin ()
+    for c in text do
+        Native.hostBuilderCodeUnit builder (int c) |> ignore
+    Native.hostBuilderCommit builder
 
-/// The number of code units in the input chain.
-let private inputLength () : int = Native.hostBufferLength Browser.SharedMemory.EngineInputChainId / 2
-
-/// The oracle's static render (`App --engine-diff`). Input chain: the viewport's width and height,
-/// the HTML's length in code units (low 16 bits, then high), then the HTML, then the text of its
-/// linked stylesheets. The document is rendered under the
-/// oracle's host and its canonical display-list text written to a new host buffer, whose chain
-/// is the result. `iterations` is the compiler's entry argument (1).
-let renderStaticOracle (iterations: int) : int64 =
-    let mutable chain = 0
-    for _ in 1 .. iterations do
-        // An exception is the result: the oracle reports it as the VM side's display list.
-        let text =
-            try
-                Browser.StaticRender.installOracleHost ()
-                let header = inputText 0 4
-                let width = float (int header.[0])
-                let height = float (int header.[1])
-                let htmlLength = int header.[2] ||| (int header.[3] <<< 16)
-                let html = inputText 4 htmlLength
-                let css = inputText (4 + htmlLength) (inputLength () - 4 - htmlLength)
-                Browser.StaticRender.toText (Browser.StaticRender.renderDocument html css width height)
-            with ex -> "!exception " + ex.Message
-        let builder = Native.hostBuilderBegin ()
-        for c in text do
-            Native.hostBuilderCodeUnit builder (int c) |> ignore
-        chain <- Native.hostBuilderCommit builder
-    int64 chain
-
-// Production document protocol. The entry is intentionally a single dispatcher: the runtime
-// image contains one compiled corpus, and the document itself lives in the traced world root.
+// Production document protocol. The document lives in the traced world root.
 module private DocumentRuntime =
     open Browser
     open Browser.VmWire
@@ -875,9 +854,9 @@ module private DocumentJs =
             VmDom.detach (context doc)
             VmDocument.dispose doc
 
+/// Single snapshot entry for all document and oracle requests. The compiler supplies one iteration.
 let documentMain (iterations: int) : int64 =
-    let mutable result = 0
-    for _ in 1 .. iterations do
+    let dispatchDocument operation (input: Browser.VmWire.Reader) =
         DocumentRuntime.mark 7
         let mutable builder = Native.hostBuilderBegin ()
         if builder <= 0 then failwith "VM output buffer unavailable"
@@ -889,8 +868,7 @@ let documentMain (iterations: int) : int64 =
         let mutable output = initialOutput
         let mutable flushOutput = initialFlush
         try
-            let input = DocumentRuntime.reader Browser.SharedMemory.EngineInputChainId
-            match input.Byte () with
+            match operation with
             | 1 ->
                 let url = Browser.VmWire.readString input
                 let html = Browser.VmWire.readString input
@@ -1034,8 +1012,15 @@ let documentMain (iterations: int) : int64 =
                 reraise ()
         try
             flushOutput ()
-            result <- Native.hostBuilderCommit builder
+            Native.hostBuilderCommit builder
         with _ ->
             Native.hostBuilderAbort builder |> ignore
             reraise ()
+    let mutable result = 0
+    for _ in 1 .. iterations do
+        let input = DocumentRuntime.reader Browser.SharedMemory.EngineInputChainId
+        let operation = input.Byte ()
+        result <-
+            if operation = Browser.VmWire.StaticOracleRequest then renderStaticOracle input
+            else dispatchDocument operation input
     int64 result

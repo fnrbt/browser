@@ -5,6 +5,10 @@ module Browser.VmWire
 
 open Browser.DrawOp
 
+/// The static oracle operation on the VM document dispatcher, in a fresh world.
+[<Literal>]
+let StaticOracleRequest = 0
+
 /// Max specs per system-font query. Larger pending sets are sent in order in chunks.
 let maxFontMatchBatch = 64
 

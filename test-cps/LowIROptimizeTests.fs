@@ -1,5 +1,6 @@
 module TestCps.LowIROptimizeTests
 
+open System.Runtime.InteropServices
 open Js.IR.LowIR
 open Js.IR.LowIROptimize
 open Js.IR.Types
@@ -1602,25 +1603,6 @@ let private testSeveralConstantLabelParams () =
             | Some(_, [], Call(_, "sink", [Lit 23L; Lit 17L; Lit 23L], _)) -> true
             | _ -> false)
 
-let private testGotoArgsLoweringPreservesParallelCopy () =
-    let body =
-        MultiLabel [
-            ("entry", [], GotoArgs("join", [Vreg (r 2); Vreg (r 1)]))
-            ("join", rs [1; 2], Return(Vreg (r 1)))
-        ]
-
-    let lowered = lowerGotoArgsToAssignments body
-    let preservesSwap =
-        match tryFindMultiLabelBlock "entry" lowered with
-        | Some(_, [], LetAtom(a, Vreg b, LetAtom(c, Vreg d, LetAtom(e, Vreg f, LetAtom(g, Vreg h, Goto "join"))))) ->
-            a.Id = 3 && b.Id = 2 && c.Id = 4 && d.Id = 1 && e.Id = 1 && f.Id = 3 && g.Id = 2 && h.Id = 4
-        | _ ->
-            false
-
-    expect
-        "LowIR GotoArgs lowering stages parallel copies before assigning join params"
-        preservesSwap
-
 let private testGotoArgsLoweringRejectsOutOfScopeNestedLabel () =
     let mutable bad = GotoArgs("inner", [Lit 7L])
     for i = 2 to 30001 do bad <- LetAtom(r i, Lit 0L, bad)
@@ -2011,6 +1993,47 @@ let private testSimpleDirectCallInlinesInOpenWorld () =
          && countCall "advanceState" optimized.Main = 0
          && countPrim (LowBuiltin "fsharp_private_field_add_smi_unchecked") optimized.Main = 1)
 
+let private testBranchingDirectCallsShareSuffix () =
+    let cell = Marshal.AllocHGlobal(24)
+    try
+        let slot offset = Lit(int64 cell + offset)
+        let choose name flag branch delta : FunDef =
+            let x = ri 7 // positional arguments, not register indices
+            { Name = name; Params = [flag; x]; ThisParam = false; EnvParam = false; DirectCallAbi = true
+              Body = branch (Vreg flag,
+                         LetPrim(x, LowOp(IAdd W64), [Vreg x; Lit delta], Return(Vreg x)),
+                         Return(Vreg x)) }
+        let sink : FunDef =
+            { Name = "accumulate"; Params = [ri 0]; ThisParam = false; EnvParam = false; DirectCallAbi = true
+              Body = LetLoad(ri 1, W64, slot 16L,
+                         LetPrim(ri 2, LowOp(IAdd W64), [Vreg (ri 0); Vreg (ri 1)],
+                             Store(W64, slot 16L, Vreg (ri 2), Return(Vreg (ri 2))))) }
+        let calls =
+            Call(ri 2, "rawChoice", [Vreg (ri 0); Lit 10L],
+                Call(ri 3, "taggedChoice", [Vreg (r 1); Vreg (ri 2)],
+                    Call(ri 4, sink.Name, [Vreg (ri 3)], GotoArgs("$inline0", [Vreg (ri 4)]))))
+        let program =
+            { Functions = [choose "rawChoice" (ri 3) CaseRawBool 5L; choose "taggedChoice" (r 3) CaseTaggedBool 7L; sink]
+              Main = MultiLabel [
+                  "entry", [], LetLoad(ri 0, W64, slot 0L, LetLoad(r 1, W64, slot 8L, calls))
+                  "$inline0", [ri 5], Return(Vreg (ri 5)) ] }
+        let optimized, stats =
+            withEnv "JS_LOWIR_INLINE_SIMPLE_DIRECT" "1" (fun () ->
+                withEnv "JS_LOWIR_INLINE_DIRECT" "1" (fun () -> optimizeProgramWithStats program))
+        let shapeOk = stats.DirectCallsInlined = 2L && countCall sink.Name optimized.Main = 1
+        let code, _ = Js.Compile.Compile.compileLowProgramForTesting (Js.Program.ensureJitInitialized()) optimized
+        let outcomesOk =
+            [0L, Tag.False, 11L; 0L, Tag.True, 18L; 1L, Tag.False, 16L; 1L, Tag.True, 23L]
+            |> List.forall (fun (raw, tagged, expected) ->
+                Marshal.WriteInt64(cell, 0, raw)
+                Marshal.WriteInt64(cell, 8, tagged)
+                Marshal.WriteInt64(cell, 16, 1L)
+                Js.Compile.Compile.runWithHeapNamed "inline-branch-join" code = expected
+                && Marshal.ReadInt64(cell, 16) = expected)
+        expect "Chained branching direct calls emit one suffix and pass each selected value to it" (shapeOk && outcomesOk)
+    finally
+        Marshal.FreeHGlobal(cell)
+
 let private testSimpleDirectCallInlineOptOut () =
     let program = simpleEffectDirectCallProgram "advanceState"
     let optimized, stats =
@@ -2155,7 +2178,6 @@ let runAll () =
       testDeepGenericLabelOptimization
       testConstantLabelParamSpecialized
       testSeveralConstantLabelParams
-      testGotoArgsLoweringPreservesParallelCopy
       testGotoArgsLoweringRejectsOutOfScopeNestedLabel
       testPrunedMultiLabelParamsDropGotoArgs
       testConstantLabelParamKeepsMixedIncomingValues
@@ -2173,6 +2195,7 @@ let runAll () =
       testCompareBranchSubstitutionOptOut
       testDefaultOptimizerDoesNotUseEnvAsWholeProgramContract
       testSimpleDirectCallInlinesInOpenWorld
+      testBranchingDirectCallsShareSuffix
       testSimpleDirectCallInlineOptOut
       testSimpleDirectCallDoesNotInlineAllocation
       testExplicitWholeProgramContractInlinesPrivateDirectCall

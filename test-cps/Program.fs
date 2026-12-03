@@ -32,6 +32,9 @@ let main args =
     elif args.Length = 2 && args.[0] = "--compiler-stack-test" then
         TestCps.CompilerStackTests.runIsolated (int args.[1])
         0
+    elif args = [| "--lowir-optimize-test" |] then
+        Js.Runtime.FSharpRuntimeBuiltins.install ()
+        TestCps.LowIROptimizeTests.runAll ()
     elif args |> Array.contains "--cfg-assembly-bench" then
         TestCps.CfgAssemblyTests.bench ()
         0
