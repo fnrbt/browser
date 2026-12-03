@@ -586,6 +586,8 @@ let searchEnginePresets = [
     ("Brave", "https://search.brave.com/search?q=%s")
 ]
 
+type ContentBounds = { X: float; Y: float; Width: float; Height: float }
+
 type SettingsState = {
     IsOpen: Signal<bool>
     SearchEngine: Signal<string>
@@ -634,6 +636,8 @@ type BrowserState = {
     mutable UILayout: LayoutNode option
     mutable LastUiHover: (bool -> unit) option
     mutable LastMouse: float * float
+    mutable ContentViewport: ContentBounds option
+    mutable RootScrollDrag: float option
     mutable VmPointerDown: bool
     mutable ManagedPointerDownTarget: Browser.MutableDom.DomNode voption
     mutable VmPointerInside: bool
