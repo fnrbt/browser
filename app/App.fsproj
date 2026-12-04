@@ -178,7 +178,7 @@
       <EngineCompilerDir>$([System.IO.Path]::GetDirectoryName('$(EngineCompilerDll)'))</EngineCompilerDir>
     </PropertyGroup>
     <ItemGroup>
-      <EngineSnapshotInputs Include="$(OutDir)*.dll;$(EngineCompilerDir)/*.dll;$(MSBuildProjectDirectory)/../engine/vm/*.fs" />
+      <EngineSnapshotInputs Include="$(OutDir)*.dll;$(EngineCompilerDir)/*.dll;$(MSBuildProjectDirectory)/../engine/vm/*.fs;$(MSBuildProjectDirectory)/../engine/dom/**/*.fs;$(MSBuildProjectDirectory)/../engine/dom/Generated/sources.txt" />
     </ItemGroup>
   </Target>
   <Target Name="EngineSnapshot" AfterTargets="RuntimeSnapshot"

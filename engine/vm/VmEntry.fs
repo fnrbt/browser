@@ -667,7 +667,9 @@ module private DocumentJs =
         JsInterop.set (JsInterop.globalThis()) "__browserVmDomOperations" operations
 
     let finishInstall doc =
-        VmDom.finishInstall (context doc) (table doc)
+        let ctx = context doc
+        VmDom.finishInstall ctx (table doc)
+        Browser.DomBindings.Install.install ctx
         JsInterop.delete (JsInterop.globalThis()) "__browserVmDomOperations" |> ignore
 
     let lifecycleEvents (doc: VmDocument.Document) =

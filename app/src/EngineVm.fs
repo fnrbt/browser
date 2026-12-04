@@ -53,11 +53,19 @@ let private runStaticOracle thunk html css width height =
             Ok (Text.Encoding.UTF8.GetString bytes, ms)
         | None -> Error (sprintf "the VM engine's display list (chain %d) is missing" chain)
 
-/// The VM engine's sources, relative to the repository: the corpus, then its entry point.
+/// The VM engine's sources, relative to the repository: the corpus, the DOM world, the DOM
+/// bindings (engine/dom, in the order tools/dom-bindgen lists them), then the entry point.
 let private engineSources (repoRoot: string) =
-    [| Path.Combine(repoRoot, "engine", "Engine.fsproj")
-       Path.Combine(repoRoot, "engine", "vm", "VmDom.fs")
-       Path.Combine(repoRoot, "engine", "vm", "VmEntry.fs") |]
+    let domDir = Path.Combine(repoRoot, "engine", "dom")
+    let domSources =
+        File.ReadAllLines(Path.Combine(domDir, "Generated", "sources.txt"))
+        |> Array.filter (fun line -> line.Trim() <> "")
+        |> Array.map (fun line -> Path.Combine(domDir, line.Trim()))
+    Array.concat [
+        [| Path.Combine(repoRoot, "engine", "Engine.fsproj")
+           Path.Combine(repoRoot, "engine", "vm", "VmDom.fs") |]
+        domSources
+        [| Path.Combine(repoRoot, "engine", "vm", "VmEntry.fs") |] ]
 
 /// Both packs, before the runtime is initialized: the VM engine's snapshot is keyed on them (the
 /// JS pack is otherwise installed by the runtime's initialization, after the snapshot is chosen).

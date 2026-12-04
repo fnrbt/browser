@@ -47,7 +47,7 @@ let private htmlNamespace = "http://www.w3.org/1999/xhtml"
 let private attributeName (node: DomNode) (name: string) =
     if node.namespaceUri = Some htmlNamespace then name.ToLowerInvariant() else name
 
-let private isHtmlTag (tag: string) (node: DomNode) =
+let isHtmlTag (tag: string) (node: DomNode) =
     node.namespaceUri = Some htmlNamespace
     && (match node.kind with ElementNode (name, _, _, _) -> name = tag | _ -> false)
 
@@ -85,7 +85,7 @@ let private isAncestor (ancestor: DomNode) (node: DomNode) =
         current <- n.parent
     found
 
-let private checkedParent (parent: DomNode) (child: DomNode) =
+let checkedParent (parent: DomNode) (child: DomNode) =
     if nodeKind parent <> 1 && nodeKind parent <> 9 && nodeKind parent <> 11 then
         JsInterop.typeError<unit> "This node cannot contain children"
     if nodeKind child = 9 || (match child.kind with ElementNode ("#shadow-root", _, _, _) -> true | _ -> false) then
@@ -106,13 +106,13 @@ let private checkedParent (parent: DomNode) (child: DomNode) =
         if parent.elementChildCount + additionalElements > 1 then
             JsInterop.typeError<unit> "Document already has a document element"
 
-let private withOwner (ctx: Context) (owner: DomNode) (create: unit -> 'T) : 'T =
+let withOwner (ctx: Context) (owner: DomNode) (create: unit -> 'T) : 'T =
     let previous = ctx.Factory.ownerDocument
     ctx.Factory.ownerDocument <- Some owner
     try create ()
     finally ctx.Factory.ownerDocument <- previous
 
-let rec private adopt (owner: DomNode) (child: DomNode) =
+let rec adopt (owner: DomNode) (child: DomNode) =
     child.ownerDocument <- Some owner
     for descendant in child.children do adopt owner descendant
     match child.shadowRoot with Some shadow -> adopt owner shadow | None -> ()
@@ -127,18 +127,18 @@ let private isConnectedTree (node: DomNode) =
         current <- n.parent
     document
 
-let private isInLiveDocument (ctx: Context) (node: DomNode) =
+let isInLiveDocument (ctx: Context) (node: DomNode) =
     let mutable current = node
     while current.parent.IsSome do current <- current.parent.Value
     obj.ReferenceEquals(current, ctx.Document)
 
-let rec private notifyScripts (ctx: Context) (node: DomNode) =
+let rec notifyScripts (ctx: Context) (node: DomNode) =
     if isHtmlTag "template" node then ()
     elif isHtmlTag "script" node then
         if not node.inertScript then ctx.ScriptAttached node
     else for child in node.children do notifyScripts ctx child
 
-let private notifyScriptMutation (ctx: Context) (node: DomNode) =
+let notifyScriptMutation (ctx: Context) (node: DomNode) =
     // ScriptAttached itself checks live-document membership. Ordinary attribute writes
     // shouldn't walk ancestors just to decide this isn't a script mutation.
     if isHtmlTag "script" node then
@@ -149,7 +149,7 @@ let private notifyScriptMutation (ctx: Context) (node: DomNode) =
             ctx.ScriptAttached script
         | _ -> ()
 
-let private insertionContainer (node: DomNode) =
+let insertionContainer (node: DomNode) =
     node.templateContent |> Option.defaultValue node
 
 let private append ctx parent child =

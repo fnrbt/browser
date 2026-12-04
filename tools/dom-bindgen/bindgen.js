@@ -1,0 +1,317 @@
+// Generates the F# DOM bindings from WebIDL (docs/DOM-BINDINGS-DESIGN.md).
+//
+//   node tools/dom-bindgen/bindgen.js        (after `npm ci` in tools/dom-bindgen)
+//
+// Input: every Window-exposed definition of @webref/idl (pinned in package.json) and the
+// hand-written implementation modules engine/dom/<Name>.fs (module Browser.DomImpl.<Name>,
+// one per interface or mixin). A member is bound only when its implementation module defines
+// it, at the top level and not private (a writable attribute needs both accessors):
+//   attribute x    get_x / set_x
+//   operation f    f
+//   constructor    construct
+//   receiver       is : DomNode -> bool  (inherited from the nearest ancestor that has one)
+// A function whose first parameter is named `ctx` receives the world's VmDom.Context.
+// Members of a mixin come from the interface's module first, then the mixin's.
+//
+// Output (never edited by hand): engine/dom/Generated/<spec>.g.fs, and
+// engine/dom/Generated/sources.txt, the ordered F# sources the engine image compiles.
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { parse } = require('webidl2');
+
+const repo = path.resolve(__dirname, '..', '..');
+const domDir = path.join(repo, 'engine', 'dom');
+const outDir = path.join(domDir, 'Generated');
+const idlDir = path.join(__dirname, 'node_modules', '@webref', 'idl');
+
+// ---- IDL -------------------------------------------------------------------------------------
+
+const exposedOn = (def) => {
+  const ext = (def.extAttrs || []).find(a => a.name === 'Exposed');
+  if (!ext || !ext.rhs) return null;
+  return Array.isArray(ext.rhs.value) ? ext.rhs.value.map(v => v.value) : [ext.rhs.value];
+};
+const onWindow = (list) => !list || list.includes('Window') || list.includes('*');
+const hasExt = (def, name) => (def.extAttrs || []).some(a => a.name === name);
+
+const interfaces = new Map();  // name -> { name, spec, inherit, members: [], ctors: [], mixin: false }
+const mixins = new Map();
+const includes = [];
+
+function entry(map, name, spec, mixin) {
+  let e = map.get(name);
+  if (!e) { e = { name, spec, inherit: null, members: [], ctors: [], mixin, exposed: null }; map.set(name, e); }
+  return e;
+}
+
+for (const file of fs.readdirSync(idlDir).filter(f => f.endsWith('.idl')).sort()) {
+  const spec = file.slice(0, -4);
+  let ast;
+  try { ast = parse(fs.readFileSync(path.join(idlDir, file), 'utf8')); } catch (e) { continue; }
+  for (const def of ast) {
+    if (def.type === 'includes') { includes.push([def.target, def.includes]); continue; }
+    const isMixin = def.type === 'interface mixin';
+    if (!isMixin && def.type !== 'interface') continue;
+    if (def.partial && !onWindow(exposedOn(def))) continue;
+    const e = entry(isMixin ? mixins : interfaces, def.name, spec, isMixin);
+    if (!def.partial) { e.spec = spec; e.inherit = def.inheritance || null; e.exposed = exposedOn(def); }
+    for (const m of def.members) {
+      if (!onWindow(exposedOn(m))) continue;
+      if (m.type === 'constructor') { e.ctors.push(m); continue; }
+      e.members.push(Object.assign(m, { from: def.name }));
+    }
+  }
+}
+for (const [target, mixin] of includes) {
+  const t = interfaces.get(target), m = mixins.get(mixin);
+  if (t && m) t.includes = (t.includes || []).concat([mixin]);
+}
+
+// ---- implementation modules -------------------------------------------------------------------
+
+const impls = new Map();  // module name -> Map(function name -> { ctx })
+for (const file of fs.existsSync(domDir) ? fs.readdirSync(domDir) : []) {
+  if (!file.endsWith('.fs')) continue;
+  const text = fs.readFileSync(path.join(domDir, file), 'utf8');
+  const mod = /^module\s+Browser\.DomImpl\.(\w+)/m.exec(text);
+  if (!mod) continue;
+  const fns = new Map();
+  const re = /^let\s+(?:rec\s+|inline\s+)?(?!private\b)([A-Za-z_]\w*)\s*(\(\s*ctx\b)?/gm;
+  let m;
+  while ((m = re.exec(text))) fns.set(m[1], { ctx: !!m[2] });
+  impls.set(mod[1], { file, fns });
+}
+
+function inheritanceChain(name) {
+  const chain = [];
+  for (let n = name; n; n = interfaces.get(n) && interfaces.get(n).inherit) chain.push(n);
+  return chain;
+}
+const isNodeInterface = (name) => interfaces.has(name) && inheritanceChain(name).includes('Node');
+
+// The receiver / argument predicate of a node interface: the nearest `is` up the chain.
+function predicateOf(name) {
+  for (const n of inheritanceChain(name)) {
+    const impl = impls.get(n);
+    if (impl && impl.fns.has('is')) return `Browser.DomImpl.${n}.is`;
+  }
+  return 'Binding.anyNode';
+}
+
+function implFor(iface, member, fnName) {
+  const own = impls.get(iface.name);
+  if (own && own.fns.has(fnName)) return { mod: iface.name, ...own.fns.get(fnName) };
+  if (member.from !== iface.name) {
+    const mixin = impls.get(member.from);
+    if (mixin && mixin.fns.has(fnName)) return { mod: member.from, ...mixin.fns.get(fnName) };
+  }
+  return null;
+}
+
+// ---- types ---------------------------------------------------------------------------------
+
+const stringTypes = new Set(['DOMString', 'USVString', 'ByteString', 'CSSOMString']);
+const integerTypes = {  // name -> F# conversion; unsigned long and long long need int64
+  'boolean': null,
+  'byte': 'Binding.toByte', 'octet': 'Binding.toOctet',
+  'short': 'Binding.toShort', 'unsigned short': 'Binding.toUnsignedShort',
+  'long': 'Binding.toLong', 'unsigned long': 'Binding.toUnsignedLong',
+  'long long': 'Binding.toLongLong', 'unsigned long long': 'Binding.toUnsignedLongLong',
+};
+
+// What an IDL type becomes: { fs: F# type, from: JsValue -> F# expression, to: F# -> JsValue }.
+function typeOf(t, extAttrs) {
+  const legacyNull = (extAttrs || []).some(a => a.name === 'LegacyNullToEmptyString') ||
+    (t.extAttrs || []).some(a => a.name === 'LegacyNullToEmptyString');
+  if (t.union || t.generic || t.idlType === 'any' || t.idlType === 'object') return jsValue();
+  const name = t.idlType;
+  let base;
+  if (stringTypes.has(name)) {
+    base = { fs: 'string', from: legacyNull ? 'Binding.toDOMStringLegacyNull' : 'Binding.toDOMString', to: 'JsInterop.ofString' };
+  } else if (name === 'boolean') {
+    base = { fs: 'bool', from: 'JsInterop.toBoolean', to: 'JsInterop.ofBoolean' };
+  } else if (name in integerTypes) {
+    const wide = /long( long)?$/.test(name) && name !== 'long';
+    base = wide ? { fs: 'int64', from: integerTypes[name], to: 'Binding.ofInt64' }
+                : { fs: 'int', from: integerTypes[name], to: 'JsInterop.ofInt' };
+  } else if (name === 'double' || name === 'float') {
+    base = { fs: 'float', from: 'Binding.toFiniteDouble', to: 'JsInterop.ofNumber' };
+  } else if (name === 'unrestricted double' || name === 'unrestricted float') {
+    base = { fs: 'float', from: 'JsInterop.toNumber', to: 'JsInterop.ofNumber' };
+  } else if (name === 'undefined') {
+    base = { fs: 'unit', from: null, to: null };
+  } else if (isNodeInterface(name)) {
+    base = { fs: 'DomNode', from: `Binding.toNode "${name}" ${predicateOf(name)}`, to: 'JsInterop.ofShared' };
+  } else {
+    return jsValue();
+  }
+  if (!t.nullable) return base;
+  if (base.fs === 'DomNode') return { fs: 'DomNode option', from: `Binding.toNullableNode "${name}" ${predicateOf(name)}`, to: 'Binding.ofNodeOption' };
+  if (base.fs === 'string') return { fs: 'string option', from: 'Binding.toNullableString', to: 'Binding.ofStringOption' };
+  return { fs: `${base.fs} option`, from: `Binding.nullable (${base.from})`, to: `Binding.ofOption (${base.to})` };
+}
+const jsValue = () => ({ fs: 'JsValue', from: '', to: '' });
+
+function defaultLiteral(arg, ty) {
+  const d = arg.default;
+  if (!d) return null;
+  if (d.type === 'string') return JSON.stringify(d.value);
+  if (d.type === 'boolean') return d.value ? 'true' : 'false';
+  if (d.type === 'number') return ty.fs === 'float' ? (String(d.value).includes('.') ? d.value : d.value + '.0') : ty.fs === 'int64' ? d.value + 'L' : String(d.value);
+  if (d.type === 'null') return 'None';
+  return null;  // {} and [] defaults: the argument stays a JsValue
+}
+
+// The F# expression for argument i of an operation.
+function argument(op, arg, i) {
+  const at = `(Binding.arg args ${i})`;
+  if (arg.variadic) {
+    const ty = typeOf(arg.idlType, arg.extAttrs);
+    return ty.from ? `(Binding.rest args ${i} |> List.map (${ty.from}))` : `(Binding.rest args ${i})`;
+  }
+  const ty = typeOf(arg.idlType, arg.extAttrs);
+  const convert = (v) => ty.from ? `(${ty.from} ${v})` : v;
+  if (!arg.optional) return convert(at);
+  const lit = defaultLiteral(arg, ty);
+  if (lit !== null) return `(let v = ${at} in if Binding.isUndefined v then ${lit} else ${convert('v')})`;
+  if (ty.fs === 'JsValue') return at;
+  return `(let v = ${at} in if Binding.isUndefined v then None else Some ${convert('v')})`;
+}
+
+// ---- emit ----------------------------------------------------------------------------------
+
+const fsString = (s) => JSON.stringify(s);
+const ident = (n) => /^(type|class|module|namespace|open|function|default|base|member|override|abstract|end|done|to|of|in|do|as|val|use|new|null|select|global|const|fixed|include|process|pure|sealed|trait|virtual|params|parallel|component|atomic|break|checked|constraint|constructor|continue|eager|event|external|functor|method|mixin|object|protected|tailcall|elif|let|match|when|with|yield|rec|mutable|inline|assert|lazy|exception|extern|finally|fun|if|then|else|interface|internal|private|public|static|struct|upcast|downcast|void|while|for|try|and|or|not|begin)$/.test(n) ? '``' + n + '``' : n;
+
+function emitInterface(iface) {
+  const name = iface.name;
+  const out = [];
+  const is = predicateOf(name);
+  const recv = `Binding.receiver ${fsString(name)} ${is} this`;
+  const call = (impl, fnName, args) =>
+    `Browser.DomImpl.${impl.mod}.${ident(fnName)} ${impl.ctx ? 'ctx ' : ''}${args.join(' ')}`;
+  const ctorImpl = impls.get(name) && impls.get(name).fns.get('construct');
+  const ctor = ctorImpl && iface.ctors[0];
+  let ctorExpr = 'None';
+  if (ctor) {
+    const argExprs = ctor.arguments.map((a, i) => argument(ctor, a, i));
+    ctorExpr = `Some (fun args -> JsInterop.ofShared (${call({ mod: name, ...ctorImpl }, 'construct', argExprs.length ? argExprs : ['()'])}))`;
+  }
+  const ctorLength = ctor ? ctor.arguments.filter(a => !a.optional && !a.variadic).length : 0;
+  out.push(`let install${name} (realm: Binding.Realm) (ctx: VmDom.Context) =`);
+  out.push(`    let target = Binding.defineInterface realm ${fsString(name)} ${iface.inherit ? `(Some ${fsString(iface.inherit)})` : 'None'} ${ctorLength} (${ctorExpr})`);
+  out.push(`    ctx |> ignore`);
+  const members = iface.members.concat(...(iface.includes || []).map(m => mixins.get(m).members));
+  const seen = new Set();
+  let bound = 0;
+  for (const m of members) {
+    if (m.type === 'const') {
+      const v = m.value.type === 'number' ? m.value.value : null;
+      if (v === null) continue;
+      out.push(`    Binding.constant realm target ${fsString(m.name)} (JsInterop.ofNumber ${Number(v).toFixed(1)})`);
+      continue;
+    }
+    if (!m.name || m.special === 'static' || seen.has(m.type + ' ' + m.name)) continue;
+    if (m.type === 'attribute') {
+      const getter = implFor(iface, m, 'get_' + m.name);
+      const setter = m.readonly ? null : implFor(iface, m, 'set_' + m.name);
+      // A writable attribute is bound only whole: a getter alone would make assignments no-ops.
+      if (!getter || (!m.readonly && !setter)) continue;
+      seen.add(m.type + ' ' + m.name);
+      const ty = typeOf(m.idlType, m.extAttrs);
+      const value = call(getter, 'get_' + m.name, ['(' + recv + ')']);
+      out.push(`    Binding.attribute realm target ${fsString(m.name)}`);
+      out.push(`        (fun this -> ${ty.to ? `${ty.to} (${value})` : value})`);
+      if (setter) {
+        const conv = ty.from ? `(${ty.from} value)` : 'value';
+        out.push(`        (Some (fun this value -> ${call(setter, 'set_' + m.name, ['(' + recv + ')', conv])}))`);
+      } else {
+        out.push(`        None`);
+      }
+      bound++;
+    } else if (m.type === 'operation') {
+      const impl = implFor(iface, m, m.name);
+      if (!impl) continue;
+      seen.add(m.type + ' ' + m.name);
+      const ops = members.filter(o => o.type === 'operation' && o.name === m.name);
+      if (ops.length > 1) throw new Error(`${name}.${m.name}: overloads are not generated yet`);
+      const required = m.arguments.filter(a => !a.optional && !a.variadic).length;
+      const ret = typeOf(m.idlType, m.extAttrs);
+      const argExprs = m.arguments.map((a, i) => argument(m, a, i));
+      const value = call(impl, m.name, ['(' + recv + ')'].concat(argExprs));
+      out.push(`    Binding.operation realm target ${fsString(m.name)} ${required} (fun this args ->`);
+      if (required > 0) out.push(`        Binding.requireArguments ${fsString(name)} ${fsString(m.name)} ${required} args`);
+      if (ret.fs === 'unit') out.push(`        ${value}`, `        JsInterop.undefined ())`);
+      else out.push(`        ${ret.to ? `${ret.to} (${value})` : value})`);
+      bound++;
+    }
+  }
+  return { text: out.join('\n'), bound };
+}
+
+// Interfaces with an implementation module, parents first.
+const emitted = [...interfaces.values()].filter(i => impls.has(i.name) && onWindow(i.exposed));
+const depth = (i) => inheritanceChain(i.name).length;
+emitted.sort((a, b) => depth(a) - depth(b) || a.name.localeCompare(b.name));
+
+for (const [mod] of impls) {
+  if (!interfaces.has(mod) && !mixins.has(mod)) console.warn(`warning: engine/dom module ${mod} names no interface or mixin`);
+}
+
+const bySpec = new Map();
+for (const i of emitted) (bySpec.get(i.spec) || bySpec.set(i.spec, []).get(i.spec)).push(i);
+
+fs.mkdirSync(outDir, { recursive: true });
+for (const f of fs.readdirSync(outDir)) if (f.endsWith('.g.fs')) fs.unlinkSync(path.join(outDir, f));
+const specModule = (spec) => spec.split(/[-_]/).map(s => s[0].toUpperCase() + s.slice(1)).join('');
+const generated = [];
+let total = 0;
+// One install order across specs: a spec file may only use interfaces installed before it.
+const specOrder = [...bySpec.keys()].sort((a, b) =>
+  Math.min(...bySpec.get(a).map(depth)) - Math.min(...bySpec.get(b).map(depth)) || a.localeCompare(b));
+for (const spec of specOrder) {
+  const list = bySpec.get(spec);
+  const parts = list.map(emitInterface);
+  total += parts.reduce((n, p) => n + p.bound, 0);
+  const text = [
+    `// Generated by tools/dom-bindgen/bindgen.js from @webref/idl ${spec}.idl. Do not edit.`,
+    `module Browser.DomBindings.${specModule(spec)}`,
+    '',
+    'open Browser',
+    'open Browser.MutableDom',
+    'open Browser.DomBindings',
+    '',
+    ...parts.map(p => p.text + '\n'),
+    '/// Installs the interfaces of this specification, parents first.',
+    'let install (realm: Binding.Realm) (ctx: VmDom.Context) =',
+    ...list.map(i => `    install${i.name} realm ctx`),
+    '',
+  ].join('\n');
+  const file = `${specModule(spec)}.g.fs`;
+  fs.writeFileSync(path.join(outDir, file), text);
+  generated.push({ file, module: specModule(spec) });
+}
+
+// Sources in compile order: helpers, implementation modules (mixins, then interfaces parents
+// first), the generated bindings, the installer.
+const mixinImpls = [...impls.keys()].filter(m => mixins.has(m)).sort();
+const ifaceImpls = emitted.map(i => i.name);
+const order = ['Binding.fs']
+  .concat(mixinImpls.map(m => impls.get(m).file))
+  .concat(ifaceImpls.map(m => impls.get(m).file))
+  .concat(generated.map(g => 'Generated/' + g.file))
+  .concat(['Generated/All.g.fs', 'Install.fs']);
+fs.writeFileSync(path.join(outDir, 'All.g.fs'), [
+  '// Generated by tools/dom-bindgen/bindgen.js. Do not edit.',
+  'module Browser.DomBindings.All',
+  '',
+  'open Browser',
+  'open Browser.DomBindings',
+  '',
+  '/// Every generated interface, parents first.',
+  'let install (realm: Binding.Realm) (ctx: VmDom.Context) =',
+  ...(generated.length ? generated.map(g => `    ${g.module}.install realm ctx`) : ['    ()']),
+  ''].join('\n'));
+fs.writeFileSync(path.join(outDir, 'sources.txt'), order.join('\n') + '\n');
+console.log(`${emitted.length} interfaces, ${total} members bound: ${emitted.map(i => i.name).join(', ')}`);

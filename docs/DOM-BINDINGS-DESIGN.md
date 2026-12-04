@@ -49,10 +49,23 @@ engine/dom/Install.fs                runs every install at world creation
 ```
 
 - The generator emits a binding for a member only when the implementation module
-  defines it (the generator reads a list of implemented members, or the
-  implementation modules export a table). Unimplemented members stay absent: pages
-  feature-detect with `'x' in obj`, and a present member that throws breaks their
-  fallback. The audit (`tools/dom-audit`) reports what is still absent.
+  defines it. Unimplemented members stay absent: pages feature-detect with
+  `'x' in obj`, and a present member that throws breaks their fallback. The audit
+  reports what is still absent.
+- Implementation modules: `engine/dom/<Name>.fs`, `module Browser.DomImpl.<Name>`, one
+  per interface or mixin. The generator reads their top-level, non-private `let`s:
+  `get_x` / `set_x` for attribute `x` (a writable attribute is bound only with both),
+  `f` for operation `f`, `construct` for the constructor, `is : DomNode -> bool` for
+  the receiver check (inherited from the nearest ancestor that has one). A function
+  whose first parameter is named `ctx` gets the world's `VmDom.Context`. Mixin members
+  come from the interface's module first, then the mixin's. Types: strings `string`,
+  `boolean` `bool`, `unsigned long` and the 64-bit types `int64`, the shorter integers
+  `int`, doubles `float`, node interfaces `DomNode`, nullable ones `option`, variadic
+  arguments a list, everything else `JsValue`.
+- `engine/dom/Generated/sources.txt` lists the sources in compile order for the
+  engine image (`app/src/EngineVm.fs`): `Binding.fs`, mixins, interfaces parents first,
+  the generated files, `Install.fs`.
+- Regenerate: `cd tools/dom-bindgen && npm ci && node bindgen.js`.
 - `this` checks: every method and accessor converts its receiver with
   `JsInterop.tryShared<DomNode>` (or the interface's record type) and throws
   `TypeError: Illegal invocation` otherwise.
@@ -88,7 +101,12 @@ engine/dom/Install.fs                runs every install at world creation
 ## Plan
 
 1. Prototype: `Node`, `CharacterData`, `Text`, `Comment` generated and implemented
-   in F#, installed in place of the QuoteLang versions on the VM path. Measures the
+   in F#, installed in place of the QuoteLang versions on the VM path. While the two
+   coexist, an interface the QuoteLang surface defines keeps its interface object and
+   prototype and F# replaces the members it implements; F# creates `CharacterData`,
+   `Text` and `Comment` itself and assigns their prototypes to text and comment nodes.
+   F# members that insert or remove nodes call the node methods still in QuoteLang
+   (custom element reactions live there). Measures the
    binding shape and the cost of a call through `JsInterop.export` against the
    current path (`appendChild` / `setAttribute` / `textContent` in a loop).
 2. The rest of DOM (`Element`, `Document`, `DocumentFragment`, `Attr`,

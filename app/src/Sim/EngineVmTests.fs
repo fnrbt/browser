@@ -416,6 +416,87 @@ let runSiblingWalks () =
         eprintfn "FAIL engine-vm sibling walks: %s" ex.Message
         false
 
+/// The DOM members bound from WebIDL in F# (engine/dom, docs/DOM-BINDINGS-DESIGN.md), each
+/// against the value a browser gives. The page puts the mismatches in its title.
+let runDomBindings () =
+    let source = """<!doctype html><title>pending</title><body><div id=host><p id=a>A</p><!--c--><p id=b>B</p></div>
+        <script>
+        var failures = [];
+        function t(name, expected, f) {
+            var r;
+            try { r = String(f()); } catch (e) { r = 'THROW ' + (e && e.name); }
+            if (r !== expected) failures.push(name + ': got ' + r + ' expected ' + expected);
+        }
+        var host = document.getElementById('host'), a = document.getElementById('a'), b = document.getElementById('b');
+        t('prototypes', 'function,function,function,true,true', function () { return [typeof Text, typeof CharacterData, typeof Comment,
+            Object.getPrototypeOf(Text.prototype) === CharacterData.prototype, Object.getPrototypeOf(CharacterData.prototype) === Node.prototype].join(); });
+        t('instanceof', 'true,true,true,true,false,[object Text],[object Comment]', function () {
+            var x = document.createTextNode('x'), c = document.createComment('y');
+            return [x instanceof Text, x instanceof CharacterData, x instanceof Node, c instanceof Comment, c instanceof Text, String(x), String(c)].join(); });
+        t('constructors', 'hi,3,8,true,true', function () { var x = new Text('hi'), c = new Comment();
+            return [x.data, x.nodeType, c.nodeType, c.data === '', x.ownerDocument === document].join(); });
+        t('illegal constructor', 'THROW TypeError', function () { return new CharacterData(); });
+        t('illegal invocation', 'THROW TypeError', function () { return Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get.call({}); });
+        t('constants', '1,8,4,3', function () { return [Node.ELEMENT_NODE, Node.prototype.COMMENT_NODE, a.DOCUMENT_POSITION_FOLLOWING, Text.TEXT_NODE].join(); });
+        t('nodeName', 'P,#document-fragment,#document,#text,#comment', function () {
+            return [a.nodeName, document.createDocumentFragment().nodeName, document.nodeName, a.firstChild.nodeName, host.childNodes[1].nodeName].join(); });
+        t('CharacterData', '<ello world|11|ell|llo world', function () { var x = new Text('hello');
+            x.appendData(' world'); x.insertData(0, '>'); x.deleteData(1, 1); x.replaceData(0, 1, '<');
+            return [x.data, x.length, x.substringData(1, 3), x.substringData(2, 100)].join('|'); });
+        t('offset past the end', 'THROW IndexSizeError', function () { return new Text('ab').substringData(5, 1); });
+        t('negative offset wraps', 'THROW IndexSizeError', function () { return new Text('ab').deleteData(-1, 1); });
+        t('data = null', '""', function () { var x = new Text('q'); x.data = null; return JSON.stringify(x.data); });
+        t('splitText', '2,ab,cdef,true,abcdef', function () { var p = document.createElement('p'); p.textContent = 'abcdef';
+            var r = p.firstChild.splitText(2); return [p.childNodes.length, p.firstChild.data, r.data, r.previousSibling === p.firstChild, p.firstChild.wholeText].join(); });
+        t('before/after', '<p id="a">A</p><!--c-->x<i></i><p id="b">B</p>y', function () { b.before('x', document.createElement('i')); b.after('y'); return host.innerHTML; });
+        t('replaceWith', '<p id="a">A</p><!--c-->xZW<p id="b">B</p>y', function () { host.querySelector('i').replaceWith('Z', 'W'); return host.innerHTML; });
+        t('remove', '<p id="a">A</p>xZW<p id="b">B</p>y', function () { host.childNodes[1].remove(); return host.innerHTML; });
+        t('append/prepend', '01<br>2|1|BR', function () { var d = document.createElement('div');
+            d.append('1', document.createElement('br'), '2'); d.prepend('0'); return [d.innerHTML, d.childElementCount, d.firstElementChild.nodeName].join('|'); });
+        t('replaceChildren', 'only', function () { var d = document.createElement('div'); d.innerHTML = '<a></a><b></b>'; d.replaceChildren('only'); return d.innerHTML; });
+        t('toggleAttribute', 'true,true,false,false,true,true,<div x=""></div>', function () { var d = document.createElement('div');
+            return [d.toggleAttribute('hidden'), d.hasAttribute('hidden'), d.toggleAttribute('hidden'), d.hasAttribute('hidden'),
+                    d.toggleAttribute('x', true), d.toggleAttribute('x', true), d.outerHTML].join(); });
+        t('insertAdjacent', 'T<span></span><em></em>', function () { var d = document.createElement('div'); d.innerHTML = '<span></span>';
+            var s = d.firstChild; s.insertAdjacentText('beforebegin', 'T'); s.insertAdjacentElement('afterend', document.createElement('em')); return d.innerHTML; });
+        t('element siblings', 'P,a,true,true,', function () { return [a.nextElementSibling && a.nextElementSibling.nodeName,
+            b.previousElementSibling && b.previousElementSibling.id, a.parentElement === host, document.documentElement.parentNode === document,
+            document.documentElement.parentElement].join(); });
+        t('compareDocumentPosition', '4,2,20,10,0,1', function () { return [a.compareDocumentPosition(b), b.compareDocumentPosition(a),
+            host.compareDocumentPosition(a), a.compareDocumentPosition(host), a.compareDocumentPosition(a),
+            a.compareDocumentPosition(document.createElement('x')) & 1].join(); });
+        t('normalize', '2,ab,1', function () { var d = document.createElement('div'); d.append('a', 'b', '');
+            d.appendChild(document.createElement('i')).append('c', 'd'); d.normalize(); return [d.childNodes.length, d.firstChild.data, d.lastChild.childNodes.length].join(); });
+        t('namespaces', 'http://www.w3.org/1999/xhtml,true,,true,true,string', function () { return [document.documentElement.lookupNamespaceURI(null),
+            a.isDefaultNamespace('http://www.w3.org/1999/xhtml'), a.lookupPrefix('x'), a.isSameNode(a), a.hasChildNodes(), typeof a.baseURI].join(); });
+        t('feature detection', 'true,true,true,true,false', function () { return ['before' in a, 'after' in new Text(''), 'replaceChildren' in document,
+            'toggleAttribute' in a, 'moveBefore' in a].join(); });
+        t('template anchor', '8,4,U', function () { var tp = document.createElement('template'); tp.innerHTML = '<!> <i>x</i>';
+            var f = tp.content.cloneNode(true), anchor = f.firstChild; anchor.before(document.createElement('u'));
+            return [anchor.nodeType, f.childNodes.length, f.firstChild.nodeName].join(); });
+        t('DOMException', 'IndexSizeError,1,true,true,IndexSizeError: m', function () { var e = new DOMException('m', 'IndexSizeError');
+            return [e.name, e.code, e instanceof DOMException, e instanceof Error, String(e)].join(); });
+        document.title = failures.length ? failures.join(' || ') : 'ok';
+        </script></body>"""
+    try
+        App.EngineVm.configureVm()
+        let doc =
+            match App.EngineVm.tryOpenDocument("https://example.invalid/dom-bindings", source) with
+            | Ok d -> d
+            | Error why -> failwith why
+        try
+            let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            if title = "ok" then
+                printfn "PASS engine-vm dom bindings"
+                true
+            else
+                for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom bindings: %s" failure
+                false
+        finally doc.Dispose()
+    with ex ->
+        eprintfn "FAIL engine-vm dom bindings: %s" ex.Message
+        false
+
 /// Observe the real tag-17 requests, not JS property access counts. Forward every
 /// request to the production broker; the fixture and both document URLs are local inputs.
 let private checkLocationComponents () =

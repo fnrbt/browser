@@ -1,0 +1,10 @@
+{
+  "name": "dom-bindgen",
+  "private": true,
+  "description": "Generates the F# DOM bindings (engine/dom/Generated) from WebIDL",
+  "dependencies": {
+    "@mdn/browser-compat-data": "8.1.12",
+    "@webref/idl": "3.88.1",
+    "webidl2": "24.5.0"
+  }
+}

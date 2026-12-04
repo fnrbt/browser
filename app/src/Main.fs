@@ -564,6 +564,8 @@ let main argv =
         if result = "41:7:9:41:104:undefined:public:88:public-fn" then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--world-checkpoint-test" then
         if App.Sim.JsRuntimeTests.runWorldCheckpointOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--engine-vm-dom-test" then
+        if App.Sim.EngineVmTests.runDomBindings() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--engine-vm-sibling-test" then
         if App.Sim.EngineVmTests.runSiblingWalks() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--engine-vm-lifecycle-test" then
