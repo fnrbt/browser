@@ -38,7 +38,8 @@ let installNode (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "parentElement"
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.Node.get_parentElement (Binding.receiver "Node" Binding.anyNode this)))
         None
-    Binding.operation realm target "hasChildNodes" 0 (fun this args ->
+    Binding.operation0 realm target "hasChildNodes" 0 (fun this argc ->
+        argc |> ignore
         JsInterop.ofBoolean (Browser.DomImpl.Node.hasChildNodes (Binding.receiver "Node" Binding.anyNode this)))
     Binding.attribute realm target "firstChild"
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.Node.get_firstChild (Binding.receiver "Node" Binding.anyNode this)))
@@ -52,30 +53,31 @@ let installNode (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "nextSibling"
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.Node.get_nextSibling (Binding.receiver "Node" Binding.anyNode this)))
         None
-    Binding.operation realm target "normalize" 0 (fun this args ->
+    Binding.operation0 realm target "normalize" 0 (fun this argc ->
+        argc |> ignore
         Browser.DomImpl.Node.normalize ctx (Binding.receiver "Node" Binding.anyNode this)
         JsInterop.undefined ())
-    Binding.operation realm target "isSameNode" 1 (fun this args ->
-        Binding.requireArguments "Node" "isSameNode" 1 args
-        JsInterop.ofBoolean (Browser.DomImpl.Node.isSameNode (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableNode "Node" Binding.anyNode (Binding.arg args 0))))
+    Binding.operation1 realm target "isSameNode" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Node" "isSameNode" 1 argc
+        JsInterop.ofBoolean (Browser.DomImpl.Node.isSameNode (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableNode "Node" Binding.anyNode a0)))
     Binding.constant realm target "DOCUMENT_POSITION_DISCONNECTED" (JsInterop.ofNumber 1.0)
     Binding.constant realm target "DOCUMENT_POSITION_PRECEDING" (JsInterop.ofNumber 2.0)
     Binding.constant realm target "DOCUMENT_POSITION_FOLLOWING" (JsInterop.ofNumber 4.0)
     Binding.constant realm target "DOCUMENT_POSITION_CONTAINS" (JsInterop.ofNumber 8.0)
     Binding.constant realm target "DOCUMENT_POSITION_CONTAINED_BY" (JsInterop.ofNumber 16.0)
     Binding.constant realm target "DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC" (JsInterop.ofNumber 32.0)
-    Binding.operation realm target "compareDocumentPosition" 1 (fun this args ->
-        Binding.requireArguments "Node" "compareDocumentPosition" 1 args
-        JsInterop.ofInt (Browser.DomImpl.Node.compareDocumentPosition (Binding.receiver "Node" Binding.anyNode this) (Binding.toNode "Node" Binding.anyNode (Binding.arg args 0))))
-    Binding.operation realm target "lookupPrefix" 1 (fun this args ->
-        Binding.requireArguments "Node" "lookupPrefix" 1 args
-        Binding.ofStringOption (Browser.DomImpl.Node.lookupPrefix (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableString (Binding.arg args 0))))
-    Binding.operation realm target "lookupNamespaceURI" 1 (fun this args ->
-        Binding.requireArguments "Node" "lookupNamespaceURI" 1 args
-        Binding.ofStringOption (Browser.DomImpl.Node.lookupNamespaceURI (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableString (Binding.arg args 0))))
-    Binding.operation realm target "isDefaultNamespace" 1 (fun this args ->
-        Binding.requireArguments "Node" "isDefaultNamespace" 1 args
-        JsInterop.ofBoolean (Browser.DomImpl.Node.isDefaultNamespace (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableString (Binding.arg args 0))))
+    Binding.operation1 realm target "compareDocumentPosition" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Node" "compareDocumentPosition" 1 argc
+        JsInterop.ofInt (Browser.DomImpl.Node.compareDocumentPosition (Binding.receiver "Node" Binding.anyNode this) (Binding.toNode "Node" Binding.anyNode a0)))
+    Binding.operation1 realm target "lookupPrefix" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Node" "lookupPrefix" 1 argc
+        Binding.ofStringOption (Browser.DomImpl.Node.lookupPrefix (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableString a0)))
+    Binding.operation1 realm target "lookupNamespaceURI" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Node" "lookupNamespaceURI" 1 argc
+        Binding.ofStringOption (Browser.DomImpl.Node.lookupNamespaceURI (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableString a0)))
+    Binding.operation1 realm target "isDefaultNamespace" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Node" "isDefaultNamespace" 1 argc
+        JsInterop.ofBoolean (Browser.DomImpl.Node.isDefaultNamespace (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableString a0)))
 
 let installCharacterData (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "CharacterData" (Some "Node") 0 (None)
@@ -86,24 +88,24 @@ let installCharacterData (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "length"
         (fun this -> Binding.ofInt64 (Browser.DomImpl.CharacterData.get_length (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this)))
         None
-    Binding.operation realm target "substringData" 2 (fun this args ->
-        Binding.requireArguments "CharacterData" "substringData" 2 args
-        JsInterop.ofString (Browser.DomImpl.CharacterData.substringData (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong (Binding.arg args 0)) (Binding.toUnsignedLong (Binding.arg args 1))))
-    Binding.operation realm target "appendData" 1 (fun this args ->
-        Binding.requireArguments "CharacterData" "appendData" 1 args
-        Browser.DomImpl.CharacterData.appendData ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toDOMString (Binding.arg args 0))
+    Binding.operation2 realm target "substringData" 2 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "CharacterData" "substringData" 2 argc
+        JsInterop.ofString (Browser.DomImpl.CharacterData.substringData (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong a0) (Binding.toUnsignedLong a1)))
+    Binding.operation1 realm target "appendData" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "CharacterData" "appendData" 1 argc
+        Browser.DomImpl.CharacterData.appendData ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toDOMString a0)
         JsInterop.undefined ())
-    Binding.operation realm target "insertData" 2 (fun this args ->
-        Binding.requireArguments "CharacterData" "insertData" 2 args
-        Browser.DomImpl.CharacterData.insertData ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong (Binding.arg args 0)) (Binding.toDOMString (Binding.arg args 1))
+    Binding.operation2 realm target "insertData" 2 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "CharacterData" "insertData" 2 argc
+        Browser.DomImpl.CharacterData.insertData ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong a0) (Binding.toDOMString a1)
         JsInterop.undefined ())
-    Binding.operation realm target "deleteData" 2 (fun this args ->
-        Binding.requireArguments "CharacterData" "deleteData" 2 args
-        Browser.DomImpl.CharacterData.deleteData ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong (Binding.arg args 0)) (Binding.toUnsignedLong (Binding.arg args 1))
+    Binding.operation2 realm target "deleteData" 2 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "CharacterData" "deleteData" 2 argc
+        Browser.DomImpl.CharacterData.deleteData ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong a0) (Binding.toUnsignedLong a1)
         JsInterop.undefined ())
-    Binding.operation realm target "replaceData" 3 (fun this args ->
-        Binding.requireArguments "CharacterData" "replaceData" 3 args
-        Browser.DomImpl.CharacterData.replaceData ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong (Binding.arg args 0)) (Binding.toUnsignedLong (Binding.arg args 1)) (Binding.toDOMString (Binding.arg args 2))
+    Binding.operation3 realm target "replaceData" 3 (fun this argc a0 a1 a2 ->
+        Binding.requireArgumentCount "CharacterData" "replaceData" 3 argc
+        Browser.DomImpl.CharacterData.replaceData ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong a0) (Binding.toUnsignedLong a1) (Binding.toDOMString a2)
         JsInterop.undefined ())
     Binding.attribute realm target "previousElementSibling"
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.NonDocumentTypeChildNode.get_previousElementSibling (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this)))
@@ -120,7 +122,8 @@ let installCharacterData (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.operation realm target "replaceWith" 0 (fun this args ->
         Browser.DomImpl.ChildNode.replaceWith ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.rest args 0)
         JsInterop.undefined ())
-    Binding.operation realm target "remove" 0 (fun this args ->
+    Binding.operation0 realm target "remove" 0 (fun this argc ->
+        argc |> ignore
         Browser.DomImpl.ChildNode.remove (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this)
         JsInterop.undefined ())
 
@@ -171,15 +174,15 @@ let installDocumentFragment (realm: Binding.Realm) (ctx: VmDom.Context) =
 let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "Element" (Some "Node") 0 (None)
     ctx |> ignore
-    Binding.operation realm target "toggleAttribute" 1 (fun this args ->
-        Binding.requireArguments "Element" "toggleAttribute" 1 args
-        JsInterop.ofBoolean (Browser.DomImpl.Element.toggleAttribute (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString (Binding.arg args 0)) (let v = (Binding.arg args 1) in if Binding.isUndefined v then None else Some (JsInterop.toBoolean v))))
-    Binding.operation realm target "insertAdjacentElement" 2 (fun this args ->
-        Binding.requireArguments "Element" "insertAdjacentElement" 2 args
-        Binding.ofNodeOption (Browser.DomImpl.Element.insertAdjacentElement (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString (Binding.arg args 0)) (Binding.toNode "Element" Browser.DomImpl.Element.is (Binding.arg args 1))))
-    Binding.operation realm target "insertAdjacentText" 2 (fun this args ->
-        Binding.requireArguments "Element" "insertAdjacentText" 2 args
-        Browser.DomImpl.Element.insertAdjacentText ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString (Binding.arg args 0)) (Binding.toDOMString (Binding.arg args 1))
+    Binding.operation2 realm target "toggleAttribute" 1 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "Element" "toggleAttribute" 1 argc
+        JsInterop.ofBoolean (Browser.DomImpl.Element.toggleAttribute (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) (let v = a1 in if Binding.isUndefined v then None else Some (JsInterop.toBoolean v))))
+    Binding.operation2 realm target "insertAdjacentElement" 2 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "Element" "insertAdjacentElement" 2 argc
+        Binding.ofNodeOption (Browser.DomImpl.Element.insertAdjacentElement (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) (Binding.toNode "Element" Browser.DomImpl.Element.is a1)))
+    Binding.operation2 realm target "insertAdjacentText" 2 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "Element" "insertAdjacentText" 2 argc
+        Browser.DomImpl.Element.insertAdjacentText ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) (Binding.toDOMString a1)
         JsInterop.undefined ())
     Binding.attribute realm target "firstElementChild"
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.ParentNode.get_firstElementChild (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
@@ -214,7 +217,8 @@ let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.operation realm target "replaceWith" 0 (fun this args ->
         Browser.DomImpl.ChildNode.replaceWith ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.rest args 0)
         JsInterop.undefined ())
-    Binding.operation realm target "remove" 0 (fun this args ->
+    Binding.operation0 realm target "remove" 0 (fun this argc ->
+        argc |> ignore
         Browser.DomImpl.ChildNode.remove (Binding.receiver "Element" Browser.DomImpl.Element.is this)
         JsInterop.undefined ())
 
@@ -225,9 +229,9 @@ let installComment (realm: Binding.Realm) (ctx: VmDom.Context) =
 let installText (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "Text" (Some "CharacterData") 0 (Some (fun args -> JsInterop.ofShared (Browser.DomImpl.Text.construct ctx (let v = (Binding.arg args 0) in if Binding.isUndefined v then "" else (Binding.toDOMString v)))))
     ctx |> ignore
-    Binding.operation realm target "splitText" 1 (fun this args ->
-        Binding.requireArguments "Text" "splitText" 1 args
-        JsInterop.ofShared (Browser.DomImpl.Text.splitText ctx (Binding.receiver "Text" Browser.DomImpl.Text.is this) (Binding.toUnsignedLong (Binding.arg args 0))))
+    Binding.operation1 realm target "splitText" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Text" "splitText" 1 argc
+        JsInterop.ofShared (Browser.DomImpl.Text.splitText ctx (Binding.receiver "Text" Browser.DomImpl.Text.is this) (Binding.toUnsignedLong a0)))
     Binding.attribute realm target "wholeText"
         (fun this -> JsInterop.ofString (Browser.DomImpl.Text.get_wholeText (Binding.receiver "Text" Browser.DomImpl.Text.is this)))
         None

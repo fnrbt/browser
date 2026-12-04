@@ -164,8 +164,8 @@ function defaultLiteral(arg, ty) {
 }
 
 // The F# expression for argument i of an operation.
-function argument(op, arg, i) {
-  const at = `(Binding.arg args ${i})`;
+function argument(op, arg, i, fixed) {
+  const at = fixed ? `a${i}` : `(Binding.arg args ${i})`;
   if (arg.variadic) {
     const ty = typeOf(arg.idlType, arg.extAttrs);
     return ty.from ? `(Binding.rest args ${i} |> List.map (${ty.from}))` : `(Binding.rest args ${i})`;
@@ -238,10 +238,19 @@ function emitInterface(iface) {
       if (ops.length > 1) throw new Error(`${name}.${m.name}: overloads are not generated yet`);
       const required = m.arguments.filter(a => !a.optional && !a.variadic).length;
       const ret = typeOf(m.idlType, m.extAttrs);
-      const argExprs = m.arguments.map((a, i) => argument(m, a, i));
+      // Without a variadic argument the callback takes the arguments themselves (no array).
+      const fixed = !m.arguments.some(a => a.variadic) && m.arguments.length <= 6;
+      const argExprs = m.arguments.map((a, i) => argument(m, a, i, fixed));
       const value = call(impl, m.name, ['(' + recv + ')'].concat(argExprs));
-      out.push(`    Binding.operation realm target ${fsString(m.name)} ${required} (fun this args ->`);
-      if (required > 0) out.push(`        Binding.requireArguments ${fsString(name)} ${fsString(m.name)} ${required} args`);
+      if (fixed) {
+        const params = m.arguments.map((_, i) => `a${i}`).join(' ');
+        out.push(`    Binding.operation${m.arguments.length} realm target ${fsString(m.name)} ${required} (fun this argc ${params}${params ? ' ' : ''}->`);
+        if (required > 0) out.push(`        Binding.requireArgumentCount ${fsString(name)} ${fsString(m.name)} ${required} argc`);
+        else out.push(`        argc |> ignore`);
+      } else {
+        out.push(`    Binding.operation realm target ${fsString(m.name)} ${required} (fun this args ->`);
+        if (required > 0) out.push(`        Binding.requireArguments ${fsString(name)} ${fsString(m.name)} ${required} args`);
+      }
       if (ret.fs === 'unit') out.push(`        ${value}`, `        JsInterop.undefined ())`);
       else out.push(`        ${ret.to ? `${ret.to} (${value})` : value})`);
       bound++;

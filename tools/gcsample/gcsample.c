@@ -3,8 +3,8 @@
 // interrupted instruction pointer; at exit the histogram goes to $GCSAMPLE_OUT.rips ("rip count") and the
 // pages around the hottest instruction pointers to $GCSAMPLE_OUT.mem ("addr hex..." per 4 KiB page), so
 // tools/gcsample/report.py can name the function (JS_PERFMAP=1) and annotate its disassembly.
-// <out>.maps is /proc/self/maps at exit. GCSAMPLE_PID=1 appends the process id to the output prefix (child processes inherit LD_PRELOAD).
-// Build: gcc -O1 -shared -fPIC -o libgcsample.so gcsample.c -ldl
+// <out>.maps is /proc/self/maps at exit. GCSAMPLE_FLUSH_MS=n rewrites .rips and .maps every n ms (a killed process keeps its profile; .mem only at exit). GCSAMPLE_PID=1 appends the process id to the output prefix (child processes inherit LD_PRELOAD).
+// Build: gcc -O1 -shared -fPIC -o libgcsample.so gcsample.c -ldl -lpthread
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>
@@ -15,6 +15,7 @@
 #include <ucontext.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #define MAXS 4000000
 static uint64_t *samples; static volatile uint64_t nsamples;
@@ -29,6 +30,8 @@ static void on_prof(int sig, siginfo_t *info, void *uctx) {
     uint64_t n = nsamples;
     if (n < MAXS) { samples[n] = (uint64_t)uc->uc_mcontext.gregs[REG_RIP]; nsamples = n + 1; }
 }
+static void dump(int final);
+static void *flusher(void *arg);
 static int cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 __attribute__((constructor)) static void start(void) {
     const char *us = getenv("GCSAMPLE_US"); if (!getenv("GCSAMPLE_OUT")) return;
@@ -40,16 +43,34 @@ __attribute__((constructor)) static void start(void) {
     struct itimerval it; long u = us ? atol(us) : 500;
     it.it_interval.tv_sec = 0; it.it_interval.tv_usec = u; it.it_value = it.it_interval;
     setitimer(ITIMER_PROF, &it, NULL);
+    const char *flush = getenv("GCSAMPLE_FLUSH_MS");
+    if (flush) {
+        // the flusher's own CPU time is sampled too; it is outside JIT code and reported apart
+        pthread_t t; pthread_create(&t, NULL, flusher, (void *)atol(flush)); pthread_detach(t);
+    }
 }
-__attribute__((destructor)) static void finish(void) {
+// GCSAMPLE_FLUSH_MS=n: rewrite the profile every n ms from a thread, for a process that is killed
+// (SIGKILL) and never runs its destructor, such as the browser's document worker.
+static void *flusher(void *arg) {
+    long ms = (long)arg;
+    for (;;) { usleep(ms * 1000); dump(0); }
+    return NULL;
+}
+__attribute__((destructor)) static void finish(void) { dump(1); }
+static void dump(int final) {
     const char *out = getenv("GCSAMPLE_OUT"); if (!out || !samples) return;
     // GCSAMPLE_PID=1: one profile per process (<out>.<pid>.rips), for runs that start child processes.
     static char outPid[1000];
     if (getenv("GCSAMPLE_PID")) { snprintf(outPid, sizeof outPid, "%s.%d", out, (int)getpid()); out = outPid; }
-    struct itimerval off; memset(&off, 0, sizeof off); setitimer(ITIMER_PROF, &off, NULL);
-    uint64_t n = nsamples; qsort(samples, n, sizeof(uint64_t), cmp);
+    if (final) { struct itimerval off; memset(&off, 0, sizeof off); setitimer(ITIMER_PROF, &off, NULL); }
+    // A copy: the signal handler keeps appending while a flush sorts.
+    uint64_t n = nsamples;
+    uint64_t *copy = malloc(sizeof(uint64_t) * (n ? n : 1)); if (!copy) return;
+    memcpy(copy, samples, sizeof(uint64_t) * n);
+    qsort(copy, n, sizeof(uint64_t), cmp);
+    uint64_t *samples = copy;
     char path[1024]; snprintf(path, sizeof path, "%s.rips", out);
-    FILE *f = fopen(path, "w"); if (!f) return;
+    FILE *f = fopen(path, "w"); if (!f) { free(copy); return; }
     uint64_t *pages = malloc(sizeof(uint64_t) * 4096); size_t np = 0;
     for (uint64_t i = 0; i < n;) {
         uint64_t j = i; while (j < n && samples[j] == samples[i]) j++;
@@ -67,8 +88,10 @@ __attribute__((destructor)) static void finish(void) {
     if (src && dst) { char line[4096]; while (fgets(line, sizeof line, src)) fputs(line, dst); }
     if (src) fclose(src);
     if (dst) fclose(dst);
+    // a periodic flush stops here: the page dump is large; the final one writes it
+    if (!final) { free(copy); free(pages); return; }
     snprintf(path, sizeof path, "%s.mem", out);
-    f = fopen(path, "w"); if (!f) return;
+    f = fopen(path, "w"); if (!f) { free(copy); free(pages); return; }
     // every sampled page and the 15 before and after it (functions are tens of KB), where readable
     // (pread on /proc/self/mem fails with EIO on a page that is not mapped, where a plain read would fault)
     int mem = open("/proc/self/mem", O_RDONLY); static unsigned char buf[4096];
@@ -80,5 +103,6 @@ __attribute__((destructor)) static void finish(void) {
         fputc('\n', f);
     }
     fclose(f);
+    free(copy); free(pages);
     fprintf(stderr, "[gcsample] %llu samples to %s.rips / .mem\n", (unsigned long long)n, out);
 }

@@ -474,6 +474,15 @@ let runDomBindings () =
         t('template anchor', '8,4,U', function () { var tp = document.createElement('template'); tp.innerHTML = '<!> <i>x</i>';
             var f = tp.content.cloneNode(true), anchor = f.firstChild; anchor.before(document.createElement('u'));
             return [anchor.nodeType, f.childNodes.length, f.firstChild.nodeName].join(); });
+        t('too few arguments', 'THROW TypeError,THROW TypeError,THROW TypeError', function () {
+            var r = [];
+            try { a.compareDocumentPosition(); r.push('none'); } catch (e) { r.push('THROW ' + e.name); }
+            try { new Text('ab').substringData(0); r.push('none'); } catch (e) { r.push('THROW ' + e.name); }
+            try { a.compareDocumentPosition(undefined); r.push('none'); } catch (e) { r.push('THROW ' + e.name); }
+            return r.join(); });
+        t('extra arguments and lengths', 'ab,true,1,2,0,1', function () { var x = new Text('abc');
+            return [x.substringData(0, 2, 'extra', 4, 5, 6, 7, 8), a.isSameNode(a, 1, 2), Node.prototype.compareDocumentPosition.length,
+                    CharacterData.prototype.substringData.length, Node.prototype.hasChildNodes.length, Element.prototype.toggleAttribute.length].join(); });
         t('DOMException', 'IndexSizeError,1,true,true,IndexSizeError: m', function () { var e = new DOMException('m', 'IndexSizeError');
             return [e.name, e.code, e instanceof DOMException, e instanceof Error, String(e)].join(); });
         document.title = failures.length ? failures.join(' || ') : 'ok';

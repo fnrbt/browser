@@ -121,19 +121,35 @@ let constant (realm: Realm) (prototype: JsValue) (name: string) (value: JsValue)
         if not (JsInterop.has target name) then
             defineValue realm target name value false true false
 
+/// An operation with a variadic argument: the callback gets the receiver and the arguments array.
 let operation (realm: Realm) (prototype: JsValue) (name: string) (length: int) (body: JsValue -> JsValue -> JsValue) =
     defineValue realm prototype name (JsInterop.export name length body) true true true
+
+// Operations of 0 to 6 arguments: the callback gets the receiver, the number of arguments
+// given and the arguments themselves (undefined when absent); no arguments array.
+let operation0 (realm: Realm) prototype name length (body: JsValue -> JsValue -> JsValue) =
+    defineValue realm prototype name (JsInterop.export0 name length body) true true true
+let operation1 (realm: Realm) prototype name length (body: JsValue -> JsValue -> JsValue -> JsValue) =
+    defineValue realm prototype name (JsInterop.export1 name length body) true true true
+let operation2 (realm: Realm) prototype name length (body: JsValue -> JsValue -> JsValue -> JsValue -> JsValue) =
+    defineValue realm prototype name (JsInterop.export2 name length body) true true true
+let operation3 (realm: Realm) prototype name length (body: JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue) =
+    defineValue realm prototype name (JsInterop.export3 name length body) true true true
+let operation4 (realm: Realm) prototype name length (body: JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue) =
+    defineValue realm prototype name (JsInterop.export4 name length body) true true true
+let operation5 (realm: Realm) prototype name length (body: JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue) =
+    defineValue realm prototype name (JsInterop.export5 name length body) true true true
+let operation6 (realm: Realm) prototype name length (body: JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue) =
+    defineValue realm prototype name (JsInterop.export6 name length body) true true true
 
 let attribute (realm: Realm) (prototype: JsValue) (name: string)
               (getter: JsValue -> JsValue) (setter: (JsValue -> JsValue -> unit) option) =
     let descriptor = JsInterop.newObject ()
-    JsInterop.set descriptor "get" (JsInterop.export ("get " + name) 0 (fun this _ -> getter this))
+    JsInterop.set descriptor "get" (JsInterop.export0 ("get " + name) 0 (fun this _ -> getter this))
     match setter with
     | Some set ->
         JsInterop.set descriptor "set"
-            (JsInterop.export ("set " + name) 1 (fun this args ->
-                let value =
-                    if JsInterop.arrayLength args > 0 then JsInterop.getIndex args 0 else JsInterop.undefined ()
+            (JsInterop.export1 ("set " + name) 1 (fun this _ value ->
                 set this value
                 JsInterop.undefined ()))
     | None -> ()
@@ -158,13 +174,21 @@ let rest (args: JsValue) (index: int) : JsValue list =
 
 let isUndefined (value: JsValue) = JsInterop.strictEquals value (JsInterop.undefined ())
 
+let private tooFewArguments (iface: string) (operation: string) (required: int) (present: int) =
+    typeError<unit> (
+        "Failed to execute '" + operation + "' on '" + iface + "': " + string required
+        + (if required = 1 then " argument" else " arguments") + " required, but only "
+        + string present + " present.")
+
+/// WebIDL: fewer arguments than the operation requires is a TypeError. `args` is the array.
 let requireArguments (iface: string) (operation: string) (required: int) (args: JsValue) =
     let present = JsInterop.arrayLength args
-    if present < required then
-        typeError<unit> (
-            "Failed to execute '" + operation + "' on '" + iface + "': " + string required
-            + (if required = 1 then " argument" else " arguments") + " required, but only "
-            + string present + " present.")
+    if present < required then tooFewArguments iface operation required present
+
+/// The same for a fixed-arity operation, from the count its callback receives.
+let requireArgumentCount (iface: string) (operation: string) (required: int) (given: JsValue) =
+    let present = JsInterop.toInt given
+    if present < required then tooFewArguments iface operation required present
 
 // ---- receivers and node arguments ---------------------------------------------------------
 

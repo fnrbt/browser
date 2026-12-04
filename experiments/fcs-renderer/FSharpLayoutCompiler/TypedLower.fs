@@ -610,6 +610,21 @@ let private sharedRecordTypeSlot = 0x400000000L
 let private sharedRecordTypeKey (ty: FSharpType) =
     typeKey (ty.StripAbbreviations())
 
+/// The type mark of a shared record: a Smi from the type key (one compare in tryShared, where a
+/// string mark needed a string comparison). Two record types with one mark fail the compile.
+let private sharedRecordMarks = System.Collections.Generic.Dictionary<int64, string>()
+let private sharedRecordTypeMark (ty: FSharpType) : int64 =
+    let key = sharedRecordTypeKey ty
+    let mutable hash = 2166136261u
+    for c in key do hash <- (hash ^^^ uint32 c) * 16777619u
+    let mark = int64 (hash &&& 0xFFFFFFu) + 1L
+    lock sharedRecordMarks (fun () ->
+        match sharedRecordMarks.TryGetValue mark with
+        | true, other when other <> key ->
+            failwithf "typed-lower: shared record types %s and %s have the same type mark" other key
+        | _ -> sharedRecordMarks[mark] <- key)
+    smi mark
+
 let private sharedRecordSlot (ty: FSharpType) (field: FSharpField) =
     let name = ty.TypeDefinition.FullName
     let slot = DomSchema.recordFieldSlot name field.Name
@@ -5025,7 +5040,7 @@ and private lowerNewRecord env (e: FSharpExpr) (ty: FSharpType) (args: FSharpExp
             let stores =
                 values |> List.map (fun (field, shape, id, _) ->
                     sharedRecordStore ty field shape (HL.Var objId) (HL.Var id))
-            let marker = hiddenSlotSet (HL.Var objId) sharedRecordTypeSlot (stringLit (sharedRecordTypeKey ty))
+            let marker = hiddenSlotSet (HL.Var objId) sharedRecordTypeSlot (intLit (sharedRecordTypeMark ty))
             let body = HL.Let([ objId ], sharedAbiBuiltin "obj_alloc_default" [ intLit 0L ], emitIgnored marker (List.foldBack emitIgnored stores (HL.Var objId)))
             return List.foldBack (fun (_, _, id, value) acc -> HL.Let([ id ], value, acc)) values body
     elif ty.HasTypeDefinition && ty.TypeDefinition.IsFSharpExceptionDeclaration then
@@ -5641,7 +5656,7 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
             let! lowered = lower env value
             let valueId, markerId = freshIdent "shared_checked_value", freshIdent "shared_type_marker"
             let candidate, marker = HL.Var valueId, HL.Var markerId
-            let sameType = jsTrue (strEq marker (stringLit (sharedRecordTypeKey ty)))
+            let sameType = rawEq marker (intLit (sharedRecordTypeMark ty))
             return HL.Let([ valueId ], lowered,
                 HL.Let([ markerId ], hiddenSlotGet candidate sharedRecordTypeSlot,
                     HL.IfRawBool(rawEq marker (intLit (int64 Js.Value.Tagged.jsUndefined)), lowerOptionNone (),
@@ -5726,7 +5741,8 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
         | "invoke", [ fn; receiver; arguments ] ->
             let! operands = Lowering.mapList (lower env) [ fn; receiver; arguments ]
             return js "fn_apply" operands
-        | "export", [ name; arity; callback ] ->
+        | ("export" | "export0" | "export1" | "export2" | "export3" | "export4" | "export5" | "export6"), [ name; arity; callback ] ->
+            let builtin = if mfv.CompiledName = "export" then "fsharp_js_export" else "fsharp_js_" + mfv.CompiledName
             let! loweredName = lower env name
             let! loweredArity = intBits arity
             let! loweredCallback = lower env callback
@@ -5735,7 +5751,7 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
             let invalid = HL.Op(IOr W64, [ rawLt n (intLit 0L); HL.Op(ICmp(W64, Gt), [ n; intLit 134217726L ]) ])
             return HL.Let([ nameId ], loweredName, HL.Let([ arityId ], loweredArity, HL.Let([ callbackId ], loweredCallback,
                 HL.IfRawBool(invalid, jsValue "js_throw_range_error" [],
-                    fsharpBuiltin "fsharp_js_export" [ HL.Var nameId; dwTaggedInt n; HL.Var callbackId ]))))
+                    fsharpBuiltin builtin [ HL.Var nameId; dwTaggedInt n; HL.Var callbackId ]))))
         | _ -> return unsupported (sprintf "JsInterop.%s with %d argument(s)" mfv.CompiledName args.Length) e
     }
 

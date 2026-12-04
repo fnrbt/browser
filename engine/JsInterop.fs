@@ -16,6 +16,16 @@ module JsInterop =
 
     /// Callback arguments are a JS array, not a copied F# array.
     let export (_name: string) (_arity: int) (_callback: JsValue -> JsValue -> JsValue) : JsValue = outsideVm ()
+    /// A JS function whose callback receives the receiver, the number of arguments given (an
+    /// integer JsValue) and exactly N arguments (undefined when absent, extras dropped): no
+    /// argument array. `arity` is the function's `length`.
+    let export0 (_name: string) (_arity: int) (_callback: JsValue -> JsValue -> JsValue) : JsValue = outsideVm ()
+    let export1 (_name: string) (_arity: int) (_callback: JsValue -> JsValue -> JsValue -> JsValue) : JsValue = outsideVm ()
+    let export2 (_name: string) (_arity: int) (_callback: JsValue -> JsValue -> JsValue -> JsValue -> JsValue) : JsValue = outsideVm ()
+    let export3 (_name: string) (_arity: int) (_callback: JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue) : JsValue = outsideVm ()
+    let export4 (_name: string) (_arity: int) (_callback: JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue) : JsValue = outsideVm ()
+    let export5 (_name: string) (_arity: int) (_callback: JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue) : JsValue = outsideVm ()
+    let export6 (_name: string) (_arity: int) (_callback: JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue -> JsValue) : JsValue = outsideVm ()
     let invoke (_callee: JsValue) (_receiver: JsValue) (_arguments: JsValue) : JsValue = outsideVm ()
 
     let undefined () : JsValue = outsideVm ()

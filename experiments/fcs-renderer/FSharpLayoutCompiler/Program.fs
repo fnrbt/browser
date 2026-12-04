@@ -3017,6 +3017,8 @@ let private benchmarkFSharpRuntime input iterations =
 let private runWithRealJsRuntime (label: string) (m: HL.Module) =
     let jit = Js.Program.ensureJitInitialized()
     Js.Compile.Compile.compileCurriedCallbackExport jit "fsharp_js_export"
+    for count in 0 .. 6 do
+        Js.Compile.Compile.compileFixedArityCallbackExport jit (sprintf "fsharp_js_export%d" count) count
     let backend = X64Backend() :> IBackend
     let addr = Js.Compile.Compile.compileIRToMachineCode backend jit m.Main
     let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)

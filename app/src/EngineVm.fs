@@ -89,6 +89,8 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
             let _, installerThunks = App.BrowserDomBridge.prepareRuntimeSnapshot ()
             App.EngineVmHost.install ()
             Js.Compile.Compile.compileCurriedCallbackExport (Js.Program.ensureJitInitialized()) "fsharp_js_export"
+            for count in 0 .. 6 do
+                Js.Compile.Compile.compileFixedArityCallbackExport (Js.Program.ensureJitInitialized()) (sprintf "fsharp_js_export%d" count) count
             // The VM uses the same immutable-chain builder as the browser's runtime,
             // but never creates a managed DOM to service document queries.
             App.BrowserDomBridge.registerSharedBufferPrimitiveBuiltins (Js.Program.ensureJitInitialized())
@@ -301,6 +303,8 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             App.EngineVmHost.install()
             App.EngineAttribution.StartLog.mark "vm" "vm-host"
             Js.Compile.Compile.compileCurriedCallbackExport jit "fsharp_js_export"
+            for count in 0 .. 6 do
+                Js.Compile.Compile.compileFixedArityCallbackExport jit (sprintf "fsharp_js_export%d" count) count
             App.EngineAttribution.StartLog.mark "vm" "callback-export"
             let addr =
                 loaded
