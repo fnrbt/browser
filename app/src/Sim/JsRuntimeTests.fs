@@ -1834,6 +1834,19 @@ let runAll () =
         (Some 64L)
         (Some 64L)
 
+    testStrictBaselineV4PerfMaxGet "strict v4 named read IC caches prototype getters"
+        "(function(){function A(v){this.v=v;} Object.defineProperty(A.prototype,'x',{get:function(){return this.v;},configurable:true}); function B(v){A.call(this,v);} B.prototype=Object.create(A.prototype); var os=[new B(1),new B(2)]; function r(o){return o.x;} var s=0; for(var i=0;i<2000;i=i+1){s=s+r(os[i&1]);} return s;})()"
+        "3000"
+        (Some 16L)
+        (Some 16L)
+
+    testStrictBaselineV4PerfMaxGet "strict v4 named read IC caches inherited data two prototypes up"
+        "(function(){var P2={x:2}; var P1=Object.create(P2); var o=Object.create(P1); function r(o){return o.x;} var s=0; for(var i=0;i<2000;i=i+1){s=s+r(o);} return s;})()"
+        "4000"
+        (Some 16L)
+        (Some 16L)
+
+    testStrictBaselineV4PerfMax "strict v4 named write IC slots are site-local"
     testStrictBaselineV4PerfMax "strict v4 named write IC slots are site-local"
         "(function(){var a={x:0,a:1}; var b={y:1,x:0}; function wa(v){a.x=v;} function wb(v){b.x=v;} for(var i=0;i<200;i=i+1){wa(i); wb(i+1);} return a.x + ':' + b.x;})()"
         "199:200"
