@@ -1794,7 +1794,7 @@ let rec parseColorValue (s: string) : (byte * byte * byte * byte) option =
     let s = s.Trim().ToLowerInvariant()
     // A '#' that is not all hex digits is an invalid color, not an exception (svelte.dev's gradient
     // stops reached Convert.ToByte with one and the whole page failed to render).
-    if s.StartsWith("#") && not (s.Substring(1) |> Seq.forall System.Uri.IsHexDigit) then None
+    if s.StartsWith("#") && not (s.Substring(1) |> Seq.forall (fun c -> (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) then None
     elif s.StartsWith("#") then
         let hex = s.Substring(1)
         match hex.Length with
