@@ -3592,6 +3592,28 @@ let private defaultModernDomLocation = {
     Origin = ""
 }
 
+/// The page's location for an absolute URL (a relative or invalid one keeps only Href).
+let private locationOfUrl (url: string) : ModernDomLocation =
+    try
+        let uri = System.Uri(url)
+        let host = if uri.IsDefaultPort then uri.Host else sprintf "%s:%d" uri.Host uri.Port
+        { Href = url; Protocol = uri.Scheme + ":"; Host = host; Hostname = uri.Host
+          Port = (if uri.IsDefaultPort then "" else string uri.Port)
+          Pathname = uri.AbsolutePath; Search = uri.Query; Hash = uri.Fragment
+          Origin = sprintf "%s://%s" uri.Scheme host }
+    with _ -> { defaultModernDomLocation with Href = url }
+
+/// The document's URL changed without a load (pushState, replaceState, a fragment
+/// navigation): location.* reads it from here, so it must follow.
+let private setModernDomUrl (url: string) =
+    match modernDomContext with
+    | Some ctx when not (System.String.IsNullOrEmpty url) ->
+        let resolved =
+            try System.Uri(System.Uri(ctx.Location.Href), url).ToString()
+            with _ -> url
+        modernDomContext <- Some { ctx with Location = locationOfUrl resolved }
+    | _ -> ()
+
 let private traceModernDom (message: string) =
     recordModernDomTrace message
     if envFlag "JS_TRACE_MODERN_DOM" then
@@ -3811,10 +3833,12 @@ let private modernDomHistory (mode: int) (delta: int) (urlChainId: int) =
     | None ->
         match mode with
         | 1 ->
+            setModernDomUrl url
             match pushStateCallback with
             | Some cb when not (String.IsNullOrEmpty url) -> cb url
             | _ -> ()
         | 2 ->
+            setModernDomUrl url
             match replaceStateCallback with
             | Some cb when not (String.IsNullOrEmpty url) -> cb url
             | _ -> ()
@@ -5879,6 +5903,20 @@ let dispatchFocusChangeToJs (bridge: PageJsBridge) (prevHandle: int option) (nex
         runTick()
         onMutated ()
     nextHandle
+
+/// Same-document navigation to `url` (only the fragment differs): location follows, then
+/// popstate and hashchange fire at the window (HTML "navigate to a fragment"), so hash routers
+/// (TodoMVC's filters) update instead of the page being loaded again.
+let navigateFragmentInJs (bridge: PageJsBridge) (url: string) (onMutated: unit -> unit) =
+    setModernDomUrl url
+    try
+        for eventType in [ "popstate"; "hashchange" ] do
+            Browser.NativeBridge.sendCustomEvent bridge.Region 0 0 0 false false eventType "" |> ignore
+            runTick()
+            Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
+        onMutated ()
+    with ex ->
+        eprintfn "[js-bridge] fragment navigation dispatch error: %s" ex.Message
 
 let dispatchHostEventToJs
     (bridge: PageJsBridge)

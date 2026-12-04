@@ -2711,6 +2711,20 @@ let rec private navigateWith (state: BrowserState) (url: string) (redirectsRemai
         elif tab.History.Current <> "" then
             Browser.UrlService.resolve tab.History.Current url
         else url
+    // Only the fragment differs from the current document's URL: same-document navigation.
+    let fragmentOnly =
+        let current = tab.History.Current
+        let strip (u: string) = match u.IndexOf '#' with -1 -> u | i -> u.Substring(0, i)
+        current <> "" && resolvedUrl.Contains "#" && strip resolvedUrl = strip current && resolvedUrl <> current
+    match tab.PageJsBridge with
+    | Some bridge when fragmentOnly && tab.VmDocument.IsNone ->
+        tab.History <- NavigationHistory.push resolvedUrl tab.History
+        state.Chrome.Url.Value <- resolvedUrl
+        state.Chrome.UrlInput.Value <- resolvedUrl
+        state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack tab.History
+        state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History
+        BrowserDomBridge.navigateFragmentInJs bridge resolvedUrl (fun () -> markBridgeMutation state)
+    | _ ->
     try
         state.Chrome.IsLoading.Value <- true
         tab.VmRedirectsRemaining <- redirectsRemaining
