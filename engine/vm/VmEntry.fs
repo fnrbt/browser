@@ -448,10 +448,13 @@ module private DocumentRuntime =
         doc.ViewWidth <- width; doc.ViewHeight <- height
         doc.ScrollX <- scrollX; doc.ScrollY <- scrollY
         let html, body = canvasBox root
+        // CSS 2.1 §14.2: a root with no background (a transparent colour is none) takes the
+        // body's. TodoMVC's body #f5f5f5 was left on the 850px body box over a white canvas.
+        let opaqueBg (c: DrawOp.Color option) = c |> Option.filter (fun c -> c.A > 0uy)
         let background =
-            match html.style.BackgroundColor with
+            match opaqueBg html.style.BackgroundColor with
             | Some c -> c
-            | None -> body |> Option.bind (fun b -> b.style.BackgroundColor) |> Option.defaultValue DrawOp.Color.white
+            | None -> body |> Option.bind (fun b -> opaqueBg b.style.BackgroundColor) |> Option.defaultValue DrawOp.Color.white
         let imageUrl =
             match html.style.BackgroundImage with
             | Some url -> Some url

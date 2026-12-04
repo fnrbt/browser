@@ -1606,6 +1606,34 @@ let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBloc
         | None, Some bottom -> (cbY + cbHeight - child.height - bottom - marginB, None)
         | None, None -> (staticAbsY, None)
 
+    // A percentage height of an absolutely positioned box resolves against its containing
+    // block, whose height is known only now (CSS 2.1 §10.5): during layout an auto-height
+    // parent left it unresolved, and a replaced element fell back to its default size
+    // (lobste.rs' logo: an <svg> at height:100% of an 18px h1 was drawn 150px tall).
+    let newHeight =
+        match newHeight, style.Height with
+        | None, None ->
+            let pct =
+                match child.computed |> Map.tryFind "height" with
+                | Some (Length (pct, "%")) -> Some pct
+                | _ -> None
+            match pct with
+            | Some pct ->
+                let frame =
+                    match style.BoxModel.BoxSizing with
+                    | BorderBox -> 0.0
+                    | ContentBox ->
+                        style.BoxModel.Padding.Top + style.BoxModel.Padding.Bottom
+                        + style.BoxModel.Border.Top.Width + style.BoxModel.Border.Bottom.Width
+                Some (max 0.0 (cbHeight * pct / 100.0) + frame)
+            | None -> None
+        | h, _ -> h
+    // `bottom` placed the box by its old height: place it by the resolved one.
+    let y =
+        match style.Top, style.Bottom, newHeight with
+        | None, Some bottom, Some h when style.Height.IsNone -> cbY + cbHeight - h - bottom - marginB
+        | _ -> y
+
     (x, y, newWidth, newHeight)
 
 /// Recursively position absolute/fixed elements in a layout tree.

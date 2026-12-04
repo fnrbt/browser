@@ -1535,7 +1535,9 @@ let private findCanvasBackground (root: Browser.IncrementalLayout.MLayoutBox) : 
     let isTag t (b: Browser.IncrementalLayout.MLayoutBox) =
         System.String.Equals(b.tag, t, System.StringComparison.OrdinalIgnoreCase)
     let toRendererColor (c: Browser.DrawOp.Color) : Color = { R = c.R; G = c.G; B = c.B; A = c.A }
-    let pickBg (b: Browser.IncrementalLayout.MLayoutBox) = b.style.BackgroundColor |> Option.map toRendererColor
+    // A transparent colour is no background: it does not stop the body's from propagating.
+    let pickBg (b: Browser.IncrementalLayout.MLayoutBox) =
+        b.style.BackgroundColor |> Option.filter (fun c -> c.A > 0uy) |> Option.map toRendererColor
     let htmlBox = if isTag "html" root then Some root else root.children |> List.tryFind (isTag "html")
     match htmlBox with
     | Some html ->
@@ -3303,14 +3305,24 @@ let private renderPage (state: BrowserState) x y w h =
                   FillRect(rect (trackX + 2.0) (thumbY + 2.0) (width - 4.0) (max 0.0 (thumbHeight - 4.0)), thumbColor) ]
             | None -> []
         FillRect(rect x y w h, tab.VmBackground) :: page :: scrollbar
-    elif tab.ContentHeight * zoom > h then
+    else
+    // The managed page paints the canvas too: the root's background, or the body's when the
+    // root has none (TodoMVC's grey page was white outside the body box), and its image layer.
+    let canvas =
+        let bg = tab.LayoutRoot |> Option.bind findCanvasBackground |> Option.defaultValue Color.white
+        FillRect(rect x y w h, bg)
+        :: (match canvasBackgroundImageOps tab.LayoutRoot w h with
+            | [] -> []
+            | ops -> [ Cmd.Clip(clip, NonZero, [ Group(Matrix3x2.translate x y, 1.0, ops) ]) ])
+    if tab.ContentHeight * zoom > h then
         let thumbHeight = min h (max 20.0 (h * h / (tab.ContentHeight * zoom)))
         let trackX = x + w - 8.0
         let thumbY = y + (h - thumbHeight) * sy / (tab.ContentHeight * zoom - h)
+        canvas @
         [ page
           FillRoundedRect(rect trackX y 8.0 h, 4.0<px>, Color.rgba 0uy 0uy 0uy 20uy)
           FillRoundedRect(rect trackX thumbY 8.0 thumbHeight, 4.0<px>, Color.rgba 0uy 0uy 0uy 80uy) ]
-    else [ page ]
+    else canvas @ [ page ]
 
 let private makeFrame (state: BrowserState) =
     createRoot (fun _ ->
