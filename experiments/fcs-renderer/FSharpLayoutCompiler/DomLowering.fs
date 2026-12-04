@@ -13,7 +13,39 @@ module HL = Js.IR.HighLang
 
 let dwSmiLit value = intLit (smi value)
 
-let dwHiddenSet obj slot value = sharedAbiValue "hidden_slot_set" [ obj; intLit slot; value ]
+/// A plain JS object (object tag) that has no hidden storage yet: one JS created.
+let private isFreshPlainObject (obj: HL.Expr) =
+    let objectTag = 2L
+    HL.IfRawBool(
+        HL.Op(IAnd W64, [ HL.Op(ICmp(W64, Eq), [ HL.Op(IAnd W64, [ obj; intLit 7L ]); intLit 0L ])
+                          HL.Op(ICmp(W64, Ne), [ obj; intLit 0L ]) ]),
+        HL.IfRawBool(
+            HL.Op(ICmp(W64, Eq), [ HL.Load(W8, LoadKind.stated ValueKind.Int, HL.Op(IAdd W64, [ HL.HeapBase; obj ])); intLit objectTag ]),
+            HL.Op(ICmp(W64, Eq),
+                [ HL.Load(W32, LoadKind.stated ValueKind.Value,
+                    HL.Op(IAdd W64, [ HL.Op(IAdd W64, [ HL.HeapBase; obj ]); intLit Js.QuoteLang.TypedPtr.Offsets.ObjHiddenRef ]))
+                  intLit 0L ]),
+            intLit 0L),
+        intLit 0L)
+
+/// Give a node JS created the fixed layout of the fixture's shared record (TypedLower: SHARED
+/// RECORDS) before its first hidden slot is set: its fields' slots, in declaration order, all
+/// undefined - what an unset hidden slot reads anyway. The F# code reads the fields at their
+/// dense indices.
+let reserveFixedLayout (obj: HL.Expr) =
+    let undefinedLit = intLit (int64 Js.Value.Tagged.jsUndefined)
+    HL.IfRawBool(
+        isFreshPlainObject obj,
+        List.foldBack
+            (fun slot acc -> emitIgnored (sharedAbiValue "hidden_slot_set" [ obj; intLit slot; undefinedLit ]) acc)
+            DomSchema.DomNode.fieldSlotsInOrder
+            (intLit 0L),
+        intLit 0L)
+
+let dwHiddenSet obj slot value =
+    let objId = freshIdent "document_world_hidden_target" |> Js.IR.Ident.withKind ValueKind.Value
+    HL.Let([ objId ], obj,
+        emitIgnored (reserveFixedLayout (HL.Var objId)) (sharedAbiValue "hidden_slot_set" [ HL.Var objId; intLit slot; value ]))
 
 let dwObjectSet obj (name: string) value = javaScriptInteropBuiltin "obj_set_by_val" [ obj; stringLit name; value ]
 

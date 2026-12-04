@@ -603,46 +603,143 @@ let private isSharedJsObjectRecord (ty: FSharpType) =
         |> Seq.exists (fun a ->
             (try a.AttributeType.FullName with _ -> "") = "Browser.SharedJsObjectAttribute"))
 
-// Outside the hashed field-slot range. The string is a closed nominal type key, not a
-// property, and is inaccessible to JavaScript enumeration or expando writes.
-let private sharedRecordTypeSlot = 0x400000000L
+// ---------------------------------------------------------------------------
+// SHARED RECORDS. A record marked [<SharedJsObject>] is a JS object, so that JS sees the record
+// itself. Its fields live in the object's hidden storage (the fifth header word points at it, a
+// private JS object whose property array holds the hidden slots) in a FIXED LAYOUT: field i (in
+// declaration order) is hidden slot i, and slot N (N fields) holds the type mark. Every hidden
+// slot still has an id - field i the id `DomSchema.recordFieldSlot`, the mark the type's mark
+// slot id - and the hidden shape of the storage maps the ids to the indices, so a slot set or
+// read by id (the QuoteLang runtime's own slots, which it appends after N) resolves as before.
+// The runtime side (js/Runtime/Builtins.fs "THE FIXED LAYOUT OF A SHARED RECORD") builds the
+// storage with that shape.
+//
+// So a field read is three loads - the hidden word, the storage's property array, the slot -
+// with no shape check (the F# type guarantees the layout), and a field write is the store into
+// the slot (the code generator adds the write barrier). Both go through the current hidden word
+// and property array every time: the collector moves objects, and the property array grows
+// (by copying the slots in order) when the runtime appends hidden slots.
+//
+// Each slot holds what `scannedFieldStoredValue` makes of the field (the collector traces
+// every slot as a JS value): an integer as a scanned-slot integer, a float boxed, a reference
+// as it is.
+//
+// THE TYPE NUMBER. The shared record types of a compilation are numbered 1.. in the order of
+// their entities' full names (`setSharedRecordTypes`, from every entity the checked sources
+// declare), so the number of a type does not depend on the order in which code is lowered.
+// The number gives the mark slot id (`sharedRecordTypeSlotBase` + n, out of the hashed
+// field-slot range), the mark (a Smi `sharedRecordMarkBase` + n, a value no runtime slot
+// holds by chance) and the hidden-slot cache entry that keeps the type's hidden shape (counted
+// down from the top of the table; the call-site caches count up from 0).
+// ---------------------------------------------------------------------------
 
-let private sharedRecordTypeKey (ty: FSharpType) =
-    typeKey (ty.StripAbbreviations())
+let private sharedRecordTypeSlotBase = 0x400000000L
+let private sharedRecordMarkBase = 0x0A5A0000L
 
-/// The type mark of a shared record: a Smi from the type key (one compare in tryShared, where a
-/// string mark needed a string comparison). Two record types with one mark fail the compile.
-let private sharedRecordMarks = System.Collections.Generic.Dictionary<int64, string>()
-let private sharedRecordTypeMark (ty: FSharpType) : int64 =
-    let key = sharedRecordTypeKey ty
-    let mutable hash = 2166136261u
-    for c in key do hash <- (hash ^^^ uint32 c) * 16777619u
-    let mark = int64 (hash &&& 0xFFFFFFu) + 1L
-    lock sharedRecordMarks (fun () ->
-        match sharedRecordMarks.TryGetValue mark with
-        | true, other when other <> key ->
-            failwithf "typed-lower: shared record types %s and %s have the same type mark" other key
-        | _ -> sharedRecordMarks[mark] <- key)
-    smi mark
+/// The shared record types of the current compilation: entity full name -> type number.
+let mutable private sharedRecordNumbers : IReadOnlyDictionary<string, int> = Dictionary<string, int>()
 
-let private sharedRecordSlot (ty: FSharpType) (field: FSharpField) =
-    let name = ty.TypeDefinition.FullName
-    let slot = DomSchema.recordFieldSlot name field.Name
-    let collisions =
-        ty.TypeDefinition.FSharpFields
-        |> Seq.filter (fun f -> not f.IsStatic && DomSchema.recordFieldSlot name f.Name = slot)
-        |> Seq.length
-    if collisions <> 1 then
-        failwithf "typed-lower: hidden-slot collision for shared record field '%s.%s'" name field.Name
-    slot
+let private sharedRecordEntityKey (ent: FSharpEntity) =
+    try ent.FullName with _ -> ent.CompiledName
+
+let private isSharedJsObjectEntity (ent: FSharpEntity) =
+    ent.IsFSharpRecord
+    && (ent.Attributes
+        |> Seq.exists (fun a -> (try a.AttributeType.FullName with _ -> "") = "Browser.SharedJsObjectAttribute"))
+
+/// Number every shared record type the checked sources declare (see SHARED RECORDS).
+let private setSharedRecordTypes (results: FSharp.Compiler.CodeAnalysis.FSharpCheckProjectResults) =
+    let found = HashSet<string>(StringComparer.Ordinal)
+    let pending = Stack<FSharpImplementationFileDeclaration>()
+    for file in results.AssemblyContents.ImplementationFiles do
+        for d in file.Declarations do pending.Push d
+    let rec visitEntity (ent: FSharpEntity) =
+        if isSharedJsObjectEntity ent then found.Add(sharedRecordEntityKey ent) |> ignore
+        for nested in ent.NestedEntities do visitEntity nested
+    while pending.Count <> 0 do
+        match pending.Pop() with
+        | FSharpImplementationFileDeclaration.Entity(ent, children) ->
+            visitEntity ent
+            for child in children do pending.Push child
+        | _ -> ()
+    let numbers = Dictionary<string, int>(StringComparer.Ordinal)
+    found |> Seq.sortWith (fun a b -> String.CompareOrdinal(a, b)) |> Seq.iteri (fun i key -> numbers[key] <- i + 1)
+    sharedRecordNumbers <- numbers
+
+/// The layout facts of one shared record type.
+type private SharedRecordLayout =
+    { Fields: FSharpField list
+      /// The hidden slot id of each field, in declaration order.
+      FieldSlotIds: int64 list
+      MarkSlotId: int64
+      /// The mark, as the slot holds it (a Smi).
+      Mark: int64
+      CacheIndex: int64 }
+
+let private sharedRecordLayout (ty: FSharpType) : SharedRecordLayout =
+    let ent = ty.StripAbbreviations().TypeDefinition
+    let key = sharedRecordEntityKey ent
+    if ent.GenericParameters.Count <> 0 then
+        failwithf "typed-lower: shared record type %s is generic (its type mark could not tell instantiations apart)" key
+    let number =
+        match sharedRecordNumbers.TryGetValue key with
+        | true, n -> int64 n
+        | _ -> failwithf "typed-lower: shared record type %s is not declared in the compiled sources" key
+    let capacity = int64 Js.QuoteLang.TypedPtr.HiddenSlotICLayout.EntryCapacity
+    if number >= capacity / 2L then
+        failwithf "typed-lower: %d shared record types: their cache entries would meet the call-site caches" number
+    let fields = ent.FSharpFields |> Seq.filter (fun f -> not f.IsStatic) |> List.ofSeq
+    let name = ent.FullName
+    let ids = fields |> List.map (fun f -> DomSchema.recordFieldSlot name f.Name)
+    if (List.distinct ids).Length <> ids.Length then
+        failwithf "typed-lower: hidden-slot collision between fields of shared record %s" name
+    { Fields = fields
+      FieldSlotIds = ids
+      MarkSlotId = sharedRecordTypeSlotBase + number
+      Mark = smi (sharedRecordMarkBase + number)
+      CacheIndex = capacity - 1L - number }
+
+let private sharedRecordFieldIndex (layout: SharedRecordLayout) (field: FSharpField) =
+    match layout.Fields |> List.tryFindIndex (fun f -> f.Name = field.Name) with
+    | Some i -> i
+    | None -> failwithf "typed-lower: shared record has no field '%s'" field.Name
+
+/// The 32-bit word at `offset` of the heap object `reference`, a JS value.
+let private sharedHeapWord (reference: HL.Expr) (offset: int64) =
+    HL.Load(W32, LoadKind.stated ValueKind.Value, HL.Op(IAdd W64, [ HL.Op(IAdd W64, [ HL.HeapBase; reference ]); intLit offset ]))
+
+/// The property array of a shared record's hidden storage (`record` read once).
+let private sharedRecordSlots (record: HL.Expr) =
+    sharedHeapWord (sharedHeapWord record Js.QuoteLang.TypedPtr.Offsets.ObjHiddenRef) Js.QuoteLang.TypedPtr.Offsets.ObjPropsRef
+
+let private sharedSlotOffset (index: int) =
+    Js.QuoteLang.TypedPtr.Offsets.PropsArrayData + 4L * int64 index
+
+/// Hidden slot `index` of a shared record.
+let private sharedRecordSlotGet (record: HL.Expr) (index: int) =
+    sharedHeapWord (sharedRecordSlots record) (sharedSlotOffset index)
+
+/// Store `stored` (a variable or literal: nothing that can collect) in hidden slot `index` of
+/// `record` (a variable). The address is computed after both are evaluated and used at once.
+let private sharedRecordSlotSet (record: HL.Expr) (index: int) (stored: HL.Expr) =
+    HL.Seq(
+        HL.Store(W32, HL.Op(IAdd W64, [ HL.Op(IAdd W64, [ HL.HeapBase; sharedRecordSlots record ]); intLit (sharedSlotOffset index) ]), stored),
+        intLit 0L)
+
+let private sharedValueIdent (prefix: string) = freshIdent prefix |> Ident.withKind ValueKind.Value
 
 let private sharedRecordLoad (ty: FSharpType) (field: FSharpField) shape receiver =
-    let word = hiddenSlotGet receiver (sharedRecordSlot ty field)
+    let layout = sharedRecordLayout ty
+    let word = sharedRecordSlotGet receiver (sharedRecordFieldIndex layout field)
     if isRawIntegerShape shape then scannedSlotIntLoad shape word
     else compactRecordFieldLoadedValue shape word
 
 let private sharedRecordStore (ty: FSharpType) (field: FSharpField) shape receiver value =
-    hiddenSlotSet receiver (sharedRecordSlot ty field) (scannedFieldStoredValue shape shape value)
+    let layout = sharedRecordLayout ty
+    let recordId, storedId = sharedValueIdent "shared_record", sharedValueIdent "shared_stored"
+    HL.Let([ recordId ], receiver,
+        HL.Let([ storedId ], scannedFieldStoredValue shape shape value,
+            sharedRecordSlotSet (HL.Var recordId) (sharedRecordFieldIndex layout field) (HL.Var storedId)))
 
 /// The instance fields of a record / class type with their slots and per-slot GC flags.
 /// This is computed per monomorphisation, because field shapes can differ by type arguments.
@@ -5029,20 +5126,47 @@ and private lowerNewRecord env (e: FSharpExpr) (ty: FSharpType) (args: FSharpExp
         if fields.Length <> args.Length then
             return unsupported (sprintf "shared record has %d fields but %d args" fields.Length args.Length) e
         else
-            // A JS object.
-            let objId = freshOfShape "shared_record" UnknownValue
+            // A JS object whose hidden storage has the record's fixed layout (SHARED RECORDS).
+            // The field values, as their slots hold them, are computed first: nothing between
+            // the allocation and the stores can collect.
+            let layout = sharedRecordLayout ty
+            let slotCount = int64 fields.Length + 1L
+            let objId = sharedValueIdent "shared_record"
+            let obj = HL.Var objId
             let! values =
                 Lowering.map2List (fun (field: FSharpField) arg -> lowering {
                     let shape = shapeOfFSharpType (instantiatedFieldType ty field.FieldType)
                     let id = freshIdent "shared_field"
+                    let storedId = sharedValueIdent "shared_field_stored"
                     let! value = lower env arg
-                    return field, shape, id, value }) fields args
+                    return id, value, storedId, scannedFieldStoredValue shape shape (HL.Var id) }) fields args
+            // The first record of the type in this world: set the slots by id, in order, which
+            // makes the hidden shape, and keep the shape for the next ones.
+            let firstOfType =
+                let undefinedLit = intLit (int64 Js.Value.Tagged.jsUndefined)
+                let byId =
+                    (layout.FieldSlotIds |> List.map (fun id -> hiddenSlotSet obj id undefinedLit))
+                    @ [ hiddenSlotSet obj layout.MarkSlotId (intLit layout.Mark) ]
+                let remembered =
+                    HL.IfRawBool(
+                        rawEq (sharedAbiBuiltin "shared_record_layout_remember" [ obj; intLit layout.CacheIndex; intLit layout.MarkSlotId ]) (intLit 0L),
+                        throwExn InvalidOperationExceptionChain
+                            (stringLit (sprintf "The hidden storage of a %s record could not be given its layout." (sharedRecordEntityKey ty.TypeDefinition))),
+                        intLit 0L)
+                List.foldBack emitIgnored byId remembered
             let stores =
-                values |> List.map (fun (field, shape, id, _) ->
-                    sharedRecordStore ty field shape (HL.Var objId) (HL.Var id))
-            let marker = hiddenSlotSet (HL.Var objId) sharedRecordTypeSlot (intLit (sharedRecordTypeMark ty))
-            let body = HL.Let([ objId ], sharedAbiBuiltin "obj_alloc_default" [ intLit 0L ], emitIgnored marker (List.foldBack emitIgnored stores (HL.Var objId)))
-            return List.foldBack (fun (_, _, id, value) acc -> HL.Let([ id ], value, acc)) values body
+                (values |> List.mapi (fun i (_, _, storedId, _) -> sharedRecordSlotSet obj i (HL.Var storedId)))
+                @ [ sharedRecordSlotSet obj fields.Length (intLit layout.Mark) ]
+            let body =
+                HL.Let(
+                    [ objId ], sharedAbiBuiltin "shared_record_alloc" [ intLit layout.CacheIndex; intLit slotCount; intLit layout.MarkSlotId ],
+                    emitIgnored
+                        (HL.IfRawBool(rawEq (sharedHeapWord obj Js.QuoteLang.TypedPtr.Offsets.ObjHiddenRef) (intLit 0L), firstOfType, intLit 0L))
+                        (List.foldBack emitIgnored stores obj))
+            return
+                List.foldBack
+                    (fun (id, value, storedId, stored) acc -> HL.Let([ id ], value, HL.Let([ storedId ], stored, acc)))
+                    values body
     elif ty.HasTypeDefinition && ty.TypeDefinition.IsFSharpExceptionDeclaration then
         return! lowerNewFSharpException env e ty args
     else
@@ -5652,15 +5776,47 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
             genericType () |> ignore
             return! lower env value
         | "tryShared", [ value ] ->
+            // A plain JS object with hidden storage whose slot N is the type's mark (SHARED
+            // RECORDS): a heap reference, object tag, hidden word set, storage with room for
+            // slot N.
             let ty = genericType ()
+            let layout = sharedRecordLayout ty
+            let markIndex = layout.Fields.Length
             let! lowered = lower env value
-            let valueId, markerId = freshIdent "shared_checked_value", freshIdent "shared_type_marker"
-            let candidate, marker = HL.Var valueId, HL.Var markerId
-            let sameType = rawEq marker (intLit (sharedRecordTypeMark ty))
+            let valueId, storageId, slotsId = sharedValueIdent "shared_checked_value", sharedValueIdent "shared_storage", sharedValueIdent "shared_slots"
+            let candidate, storage, slots = HL.Var valueId, HL.Var storageId, HL.Var slotsId
+            let none = lowerOptionNone ()
+            let isHeapReference (v: HL.Expr) =
+                HL.Op(IAnd W64, [ rawEq (HL.Op(IAnd W64, [ v; intLit 7L ])) (intLit 0L); rawNe v (intLit 0L) ])
+            let tagOf (v: HL.Expr) =
+                HL.Load(W8, LoadKind.stated ValueKind.Int, HL.Op(IAdd W64, [ HL.HeapBase; v ]))
+            let objectTag = 2L
+            let capacity =
+                HL.Op(IAnd W64,
+                    [ HL.Op(IShrU W64, [ HL.Load(W32, LoadKind.stated ValueKind.Int, HL.Op(IAdd W64, [ HL.HeapBase; slots ]))
+                                         intLit Js.QuoteLang.TypedPtr.Offsets.PropsArrayCapShift ])
+                      intLit 0xFFFFL ])
+            let markMatches =
+                HL.IfRawBool(
+                    HL.Op(ICmpU(W64, Gt), [ capacity; intLit (int64 markIndex) ]),
+                    HL.IfRawBool(
+                        rawEq (sharedHeapWord slots (sharedSlotOffset markIndex)) (intLit layout.Mark),
+                        lowerOptionSome (shapeOfFSharpType ty) candidate,
+                        none),
+                    none)
             return HL.Let([ valueId ], lowered,
-                HL.Let([ markerId ], hiddenSlotGet candidate sharedRecordTypeSlot,
-                    HL.IfRawBool(rawEq marker (intLit (int64 Js.Value.Tagged.jsUndefined)), lowerOptionNone (),
-                        HL.IfRawBool(sameType, lowerOptionSome (shapeOfFSharpType ty) candidate, lowerOptionNone ()))))
+                HL.IfRawBool(
+                    isHeapReference candidate,
+                    HL.IfRawBool(
+                        rawEq (tagOf candidate) (intLit objectTag),
+                        HL.Let([ storageId ], sharedHeapWord candidate Js.QuoteLang.TypedPtr.Offsets.ObjHiddenRef,
+                            HL.IfRawBool(
+                                isHeapReference storage,
+                                HL.Let([ slotsId ], sharedHeapWord storage Js.QuoteLang.TypedPtr.Offsets.ObjPropsRef,
+                                    HL.IfRawBool(isHeapReference slots, markMatches, none)),
+                                none)),
+                        none),
+                    none))
         | "undefined", _ -> return! unitArg (intLit (int64 Js.Value.Tagged.jsUndefined))
         | "nullValue", _ -> return! unitArg dwJsNullLit
         | "globalThis", _ -> return! unitArg (jsValue "load_global_this" [])
@@ -8122,6 +8278,7 @@ let internal checkComposedApplier (depth: int) first second =
 
 let private buildEntryMainCore (persistentModule: bool) (entryName: string) (args: HL.Expr list) : HL.Expr =
     let results = TypedFrontend.parseAndCheckFSharpMany (getSourcePaths ())
+    setSharedRecordTypes results
     // Entry-local shape metadata and generated functions are owned by buildEntryMain.
     let env = newEntryEnv ()
     // USER-DEFINED EQUALITY: the type's own Equals / GetHashCode, called as corpus members. In the

@@ -97,6 +97,18 @@ module DomNode =
     let pendingScriptSlot = recordFieldSlot typeName pendingScriptField
     let inputDispatchCountSlot = recordFieldSlot typeName inputDispatchCountField
     let fetchDispatchCountSlot = recordFieldSlot typeName fetchDispatchCountField
+    /// The hidden slot of every field of the fixture record, in declaration order: the fixed
+    /// layout of a shared record (TypedLower: SHARED RECORDS) is these slots at dense indices
+    /// 0.., so a node JS creates reserves them in this order (DomLowering.reserveFixedLayout)
+    /// before it sets any of them.
+    let fieldSlotsInOrder =
+        [ recordFieldSlot typeName kindField
+          parentSlot; firstChildSlot; lastChildSlot; nextSiblingSlot; textSlot; classNameSlot
+          xSlot; ySlot; widthSlot; heightSlot
+          styleWidthSlot; styleHeightSlot; styleRSlot; styleGSlot; styleBSlot
+          inlineStyleWidthSlot; inlineStyleHeightSlot; inlineStyleRSlot; inlineStyleGSlot; inlineStyleBSlot
+          dirtySlot; pendingInputSlot; pendingFetchSlot; pendingScriptSlot
+          inputDispatchCountSlot; fetchDispatchCountSlot ]
     /// Initial values of every numeric field of the fixture record, in its shared
     /// scanned-slot representation. Both F#- and JS-created fixture nodes use this.
     let numericDefaults =

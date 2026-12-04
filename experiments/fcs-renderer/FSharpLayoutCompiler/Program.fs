@@ -3068,7 +3068,7 @@ let private compileDomHiddenSlotSetterMethod jit builtinName slot =
     compileDomMethod1
         jit
         builtinName
-        (sharedAbiValue "hidden_slot_set" [HL.Var thisIdent; intLit slot; HL.Var valueIdent])
+        (DomLowering.dwHiddenSet (HL.Var thisIdent) slot (HL.Var valueIdent))
 
 let private generatedIdent name =
     Js.IR.Ident.gen name
@@ -3126,8 +3126,9 @@ let private installDomApiMethods jit rootBits =
         "fsharp_dom_get_fetch_dispatch_count"
         DomSchema.DomNode.fetchDispatchCountSlot
 
+/// A node JS created gets the fixture record's fixed layout before its first hidden slot.
 let private hiddenSet obj slot value =
-    sharedAbiValue "hidden_slot_set" [obj; intLit slot; value]
+    DomLowering.dwHiddenSet obj slot value
 
 let private hiddenGet obj slot =
     hiddenSlotGet obj slot
