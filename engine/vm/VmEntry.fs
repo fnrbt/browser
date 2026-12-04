@@ -860,6 +860,14 @@ module private DocumentJs =
             invoke doc "dispatchInput" arguments |> JsInterop.toBoolean
         prepareLayout doc
         let result = VmDocument.inputWithEvents doc (fun () -> DocumentRuntime.mark 5) dispatch event
+        if doc.HashChanged then
+            doc.HashChanged <- false
+            for eventType in [ "popstate"; "hashchange" ] do
+                let arguments = JsInterop.newArray 3
+                JsInterop.setIndex arguments 0 (JsInterop.globalThis())
+                JsInterop.setIndex arguments 1 (JsInterop.ofString eventType)
+                JsInterop.setIndex arguments 2 (JsInterop.ofBoolean false)
+                invoke doc "dispatchLifecycle" arguments |> ignore
         DocumentRuntime.mark 6
         let version = doc.InvalidationVersion
         microtaskCheckpoint doc

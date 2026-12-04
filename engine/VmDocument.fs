@@ -91,6 +91,8 @@ type Document = {
     mutable Url: string
     /// Native Location components 2..9 for this exact Url. Allocated on first use.
     mutable LocationParts: string option array option
+    /// A fragment link changed Url during input: the window gets popstate and hashchange.
+    mutable HashChanged: bool
     Factory: NodeFactory
     DocumentNode: DomNode
     mutable Parser: HtmlParser.MutableParseState option
@@ -728,6 +730,7 @@ let create (host: Host) url html : Result<Document, string> =
     let doc = {
         Host = host; Url = url; Factory = factory; DocumentNode = document; Parser = Some parser
         LocationParts = None
+        HashChanged = false
         Root = document; Sheet = userAgentSheet; Title = ""; QuirksMode = parser.Quirks
         Refresh = None; Iframes = Map.empty; Resources = ResourceStore.create (); Fonts = Fonts.create (); WebFontFaces = Dictionary(); Operations = None
         CurrentScript = None; ReadyState = "loading"
@@ -1608,10 +1611,13 @@ let private hit (doc: Document) vx vy =
             let inClip = px >= x + left - margin && px < x + box.width - right + margin
                          && py >= y + top - margin && py < y + box.height - bottom + margin
             let childClipped = clipped || (clip && not inClip)
+            // Paint order: negative z-index, in-flow content, positioned boxes with z-index
+            // auto / 0, then positive z-index (TodoMVC's transparent .toggle checkbox is
+            // absolutely positioned before the label it covers).
             let bucket (child: IncrementalLayout.MLayoutBox) =
                 if child.style.Position = Style.Static then 0
                 else
-                    match child.style.ZIndex with Some z when z < 0 -> -1 | Some z when z > 0 -> 1 | _ -> 0
+                    match child.style.ZIndex with Some z when z < 0 -> -1 | Some z when z > 0 -> 2 | _ -> 1
             let sx, sy = Map.tryFind box.nodeId doc.InnerScroll |> Option.defaultValue (0.0, 0.0)
             if box.tag = "svg" then
                 if not childClipped && inside then
@@ -1627,7 +1633,7 @@ let private hit (doc: Document) vx vy =
                     | None -> ()
             elif box.children |> List.exists (fun child -> bucket child <> 0) then
                 let ordered = box.children |> List.mapi (fun i child -> i, child)
-                              |> List.sortBy (fun (i, child) -> bucket child, (if bucket child = 0 then 0 else child.style.ZIndex |> Option.defaultValue 0), i)
+                              |> List.sortBy (fun (i, child) -> bucket child, (if bucket child = 0 || bucket child = 1 then 0 else child.style.ZIndex |> Option.defaultValue 0), i)
                 for _, child in ordered do walk (x - sx) (y - sy) (fixedAncestor || fixedHere) childClipped px py child
             else
                 for child in box.children do walk (x - sx) (y - sy) (fixedAncestor || fixedHere) childClipped px py child
@@ -1662,6 +1668,18 @@ let private focusable (node: MutableDom.DomNode) =
                 || tag = "button" || tag = "select" || tag = "textarea"
                 || (tag = "input" && (Map.tryFind "type" attrs |> Option.defaultValue "" |> fun t -> t.ToLowerInvariant()) <> "hidden")
     | _ -> false
+
+/// A focused <input> that takes typed text (not a button, checkbox, range, ...).
+let private isTextInput (node: MutableDom.DomNode option) =
+    match node with
+    | Some n ->
+        match n.kind with
+        | MutableDom.ElementNode (tag, attrs, _, _) when tag = "input" && not (Map.containsKey "disabled" attrs) && not (Map.containsKey "readonly" attrs) ->
+            match (Map.tryFind "type" attrs |> Option.defaultValue "text").ToLowerInvariant() with
+            | "" | "text" | "search" | "email" | "url" | "tel" | "password" | "number" -> true
+            | _ -> false
+        | _ -> false
+    | None -> false
 
 let private focusTarget node =
     let rec find n =
@@ -1731,6 +1749,14 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (dispatch: DomNo
             if url.StartsWith("#") then
                 if url.Length = 1 then scroll <- Some 0.0
                 else scroll <- fragmentPosition doc (url.Substring(1))
+                // Same-document navigation: the URL takes the new fragment (hash routers
+                // such as TodoMVC's read location.hash on hashchange).
+                let hashAt = doc.Url.IndexOf('#')
+                let absolute = (if hashAt >= 0 then doc.Url.Substring(0, hashAt) else doc.Url) + url
+                if absolute <> doc.Url then
+                    doc.Url <- absolute
+                    doc.LocationParts <- None
+                    doc.HashChanged <- true
             else navigate <- Some (doc.Host.Resolve (documentBaseUrl doc) url)
     let rec activeChain value (node: MutableDom.DomNode) =
         MutableDom.setActive node value
@@ -1820,8 +1846,32 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (dispatch: DomNo
         if not doc.Dragged && doc.PressedTarget.IsSome &&
            (sameNode doc.PressedTarget (Some eventTarget) || (doc.PressedLink.IsSome && sameNode doc.PressedLink linkTarget)) then
             let clickNode = if sameNode doc.PressedTarget (Some eventTarget) then eventTarget else doc.PressedLink.Value
-            if dispatch clickNode None "click" true true &&
-               doc.PressedLink.IsSome && sameNode doc.PressedLink linkTarget then
+            // A checkbox or radio button toggles before its click is dispatched (the
+            // listener sees the new state) and back if the click is cancelled.
+            let toggled =
+                match clickNode.kind with
+                | MutableDom.ElementNode ("input", attrs, _, _) when not (Map.containsKey "disabled" attrs) ->
+                    let kind = (Map.tryFind "type" attrs |> Option.defaultValue "").ToLowerInvariant()
+                    let was = Map.containsKey "checked" attrs
+                    if kind = "checkbox" then
+                        (if was then MutableDom.removeAttribute clickNode "checked" else MutableDom.setAttribute clickNode "checked" "")
+                        Some was
+                    elif kind = "radio" && not was then
+                        MutableDom.setAttribute clickNode "checked" ""
+                        Some was
+                    else None
+                | _ -> None
+            let allowed = dispatch clickNode None "click" true true
+            match toggled with
+            | Some was ->
+                if not allowed then
+                    (if was then MutableDom.setAttribute clickNode "checked" "" else MutableDom.removeAttribute clickNode "checked")
+                else
+                    ignore (dispatch clickNode None "input" true false)
+                    ignore (dispatch clickNode None "change" true false)
+                changed true
+            | None -> ()
+            if allowed && doc.PressedLink.IsSome && sameNode doc.PressedLink linkTarget then
                 activate linkTarget
         doc.PressedTarget <- None
         doc.PressedLink <- None
@@ -1877,6 +1927,35 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (dispatch: DomNo
                     | Some i -> if shift then (i + count - 1) % count else (i + 1) % count
                 changed (setFocus doc dispatch (Some (List.item next nodes)))
                 handled <- true
+        elif allowDefault && not ctrl && isTextInput doc.Focused then
+            // Text entry: the VM DOM has no separate form state, the value attribute is the
+            // value (what the page's input.value reads and writes). The caret is at the end.
+            let node = doc.Focused.Value
+            let current = MutableDom.getAttribute node "value" |> Option.defaultValue ""
+            let edited =
+                if key = "Backspace" then
+                    if current.Length = 0 then None
+                    elif current.Length >= 2 && System.Char.IsLowSurrogate current.[current.Length - 1] then Some (current.Substring(0, current.Length - 2))
+                    else Some (current.Substring(0, current.Length - 1))
+                elif key.Length = 1 || (key.Length = 2 && System.Char.IsHighSurrogate key.[0]) then Some (current + key)
+                else None
+            match edited with
+            | Some value ->
+                MutableDom.setAttribute node "value" value
+                ignore (dispatch node None "input" true false)
+                changed true
+                handled <- true
+            | None ->
+                if key = "Enter" then
+                    // Implicit submission: the input's form gets a cancelable submit.
+                    let rec form (n: MutableDom.DomNode option) =
+                        match n with
+                        | Some v when (match v.kind with MutableDom.ElementNode (tag, _, _, _) -> tag = "form" | _ -> false) -> Some v
+                        | Some v -> form v.parent
+                        | None -> None
+                    match form node.parent with
+                    | Some f -> ignore (dispatch f None "submit" true true); handled <- true
+                    | None -> ()
         elif allowDefault && key = "Enter" then
             let target = link doc.Focused
             match target with
