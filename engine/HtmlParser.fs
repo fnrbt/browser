@@ -262,34 +262,6 @@ let private parseAttrs (state: LexerState) =
 /// Parse the attributes between a start tag's name and its closing delimiter.
 let parseTagAttributes source = parseAttrs { Input = source; Pos = 0 }
 
-let private skipComment (state: LexerState) =
-    // Skip past "<!--" ... "-->" or "<!DOCTYPE ...>" etc.
-    // We've already consumed '<', now at '!'
-    let input = state.Input
-    let length = input.Length
-    state.Pos <- min length (state.Pos + 1)  // skip '!'
-    if state.Pos < length && input.[state.Pos] = '-' then
-        state.Pos <- state.Pos + 1  // skip first '-'
-        if state.Pos < length && input.[state.Pos] = '-' then
-            state.Pos <- state.Pos + 1  // skip second '-', now inside comment body
-            let endIndex = input.IndexOf("-->", state.Pos)
-            state.Pos <- if endIndex >= 0 then endIndex + 3 else length
-        else
-            // "<! -" but not "<!--", skip to next '>'
-            let endIndex = input.IndexOf(">", state.Pos)
-            state.Pos <- if endIndex >= 0 then endIndex + 1 else length
-    elif state.Pos + 7 <= length && input.Substring(state.Pos, 7) = "[CDATA[" then
-        // CDATA section (<![CDATA[ ... ]]>). Its body may contain '>' (common in
-        // foreign/SVG content), so end at "]]>" rather than the first '>', which would
-        // truncate the document. `parseTag` preserves well-formed CDATA bodies; this
-        // fallback still skips malformed declaration paths safely.
-        let endIndex = input.IndexOf("]]>", state.Pos)
-        state.Pos <- if endIndex >= 0 then endIndex + 3 else length
-    else
-        // "<!" followed by non-dash (e.g. <!DOCTYPE>), skip to next '>'
-        let endIndex = input.IndexOf(">", state.Pos)
-        state.Pos <- if endIndex >= 0 then endIndex + 1 else length
-
 /// Pull the quoted strings ('...' or "...") out of a doctype tail, in order.
 let private extractQuotedStrings (s: string) : string list =
     let result = ResizeArray<string>()
@@ -361,8 +333,14 @@ let private parseTag (state: LexerState) =
             state.Pos <- if endIndex >= 0 then endIndex + 1 else length
             parseDoctypeTail inner
         else
-            skipComment state
-            TText ""  // other "<!...", CDATA — skip
+            // Any other "<!...>" is a bogus comment: its text up to the first '>' ("<!>"
+            // is an empty comment; Svelte marks its anchors with them).
+            state.Pos <- state.Pos + 1  // skip '!'
+            let bodyStart = state.Pos
+            let endIndex = input.IndexOf(">", state.Pos)
+            let body = if endIndex >= 0 then input.Substring(bodyStart, endIndex - bodyStart) else input.Substring(bodyStart)
+            state.Pos <- if endIndex >= 0 then endIndex + 1 else length
+            TComment body
     elif state.Pos < length && input.[state.Pos] = '/' then
         state.Pos <- state.Pos + 1
         let name = readIdent state
