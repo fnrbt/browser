@@ -65,6 +65,7 @@
     <Content Include="../tools/heavy.sh;../tools/heavy-admission.sh;../tools/heavy-owned.py" Link="tools/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="src/WebAssembly.js" LogicalName="Browser.WebAssembly.js" />
     <EmbeddedResource Include="src/IntersectionObserver.js" LogicalName="Browser.IntersectionObserver.js" />
+    <EmbeddedResource Include="src/TextCoding.js" LogicalName="Browser.TextCoding.js" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Rbt.Renderer" Version="0.1.17" />

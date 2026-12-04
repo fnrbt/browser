@@ -41,6 +41,9 @@ let cases : Case list =
     c "ordinary-js" "script-lexical-closure-and-global-object"
         """let __lexicalCapture=2; function __readLexical(){return __lexicalCapture} __lexicalCapture=5; log(__readLexical()); log(Object.prototype.hasOwnProperty.call(globalThis,'__lexicalCapture'))"""
         "5,false"
+    c "ordinary-js" "primitive-wrapper-objects"
+        """var n=new Number(5), s=new String('ab'), b=new Boolean(false); log(typeof n); log(n+1); log(n.toFixed(1)); log(String(n)); log(s.length); log(s+'!'); log(s.toUpperCase()); log(JSON.stringify([s,n,b])); log(b.valueOf()); log(b?'t':'f'); log((''.constructor===String)&&(true.constructor===Boolean)); try{String.prototype.toString.call({})}catch(e){log(e instanceof TypeError)} try{Number.prototype.valueOf.call({})}catch(e){log(e instanceof TypeError)}"""
+        "object,6,5.0,5,2,ab!,AB,[\"ab\",5,false],false,t,true,true,true"
 
     // ---- generators, basic ----
     c "gen-basic" "yield-sequence" """function* g(){yield 1;yield 2;yield 3} log(all(g()))""" "1+2+3"

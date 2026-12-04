@@ -1526,8 +1526,7 @@ let private getQuoteLangThunk
             thunk, true
 
 let private allBrowserQuoteLangRuntimeThunks =
-    [| "quotelang-core-install", (fun () -> Js.QuoteLang.BrowserCoreRuntime.coreGlobalsQuotation)
-       "quotelang-fetch-xhr-install", (fun () -> Js.QuoteLang.BrowserNetworkRuntime.fetchXhrGlobalsQuotation)
+    [| "quotelang-fetch-xhr-install", (fun () -> Js.QuoteLang.BrowserNetworkRuntime.fetchXhrGlobalsQuotation)
        "quotelang-fetch-transport-install", (fun () -> Js.QuoteLang.BrowserNetworkRuntime.fetchTransportGlobalsQuotation)
        "quotelang-websocket-install", (fun () -> Js.QuoteLang.BrowserNetworkRuntime.webSocketGlobalsQuotation)
        "quotelang-timer-install", (fun () -> Js.QuoteLang.BrowserTimerRuntime.timerGlobalsQuotation)
@@ -1579,9 +1578,6 @@ let private runQuoteLangInstaller
     let thunk, _ = getQuoteLangThunk jit label quotation
     Js.Compile.Compile.runWithHeapNamed label thunk |> ignore
     Js.Compile.BridgeClass.syncAllocPtr()
-
-let private installCoreQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
-    runQuoteLangInstaller jit "quotelang-core-install" (fun () -> Js.QuoteLang.BrowserCoreRuntime.coreGlobalsQuotation)
 
 let private installFetchQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
     let compileAndRun name (quotation: unit -> Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>) =
@@ -5080,6 +5076,15 @@ let vmWindowHasNavigation () =
     | None -> false
 
 /// Install shared browser surfaces in the active VM document world.
+/// Runtime scripts for surface neither DOM implements natively (IntersectionObserver is
+/// native in the VM document); each installs a global only when the name is free.
+let private surfaceScripts = lazy (
+    [ "Browser.IntersectionObserver.js"; "Browser.TextCoding.js" ]
+    |> List.map (fun name ->
+        use stream = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream(name)
+        use reader = new IO.StreamReader(stream)
+        reader.ReadToEnd()))
+
 let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) =
     let jit = Js.Program.ensureJitInitialized()
     setCurrentRegion region
@@ -5101,7 +5106,6 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) =
         (Js.Compile.Compile.DomUnaryDelegate(fun id -> int64 (mediaMseEndFromPrimitive (int id))))
     installEventLoopQuoteLangRuntimeGlobals jit
     registerRingEventBuiltins jit
-    installCoreQuoteLangRuntimeGlobals jit
     runQuoteLangInstaller jit "quotelang-vm-dom-install" (fun () -> Js.QuoteLang.ThinDomRuntime.vmDomGlobalsQuotation)
     runQuoteLangInstaller jit "quotelang-vm-turn-install" (fun () -> Js.QuoteLang.BrowserVmTurnRuntime.globalsQuotation)
     runQuoteLangInstaller jit "quotelang-element-interfaces-install" (fun () -> Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation)
@@ -5109,13 +5113,10 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) =
     installWebSocketQuoteLangRuntimeGlobals jit
     installWebRtcQuoteLangRuntimeGlobals jit
     App.BrowserWasm.install jit
+    for source in surfaceScripts.Value do
+        Js.Program.runPageScriptForEffects source
     Js.Compile.Compile.dynamicImportFetcher <- Some fetchDocumentString
     Js.Compile.BaselineV4.invalidateAllICSlots()
-
-let private intersectionObserverSource = lazy (
-    use stream = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("Browser.IntersectionObserver.js")
-    use reader = new IO.StreamReader(stream)
-    reader.ReadToEnd())
 
 let installModernDomCore
     (region: Browser.SharedMemory.SharedRegion)
@@ -5130,12 +5131,13 @@ let installModernDomCore
     prepareAllBrowserQuoteLangRuntimeThunks jit
     installEventLoopQuoteLangRuntimeGlobals jit
     registerRingEventBuiltins jit
-    installCoreQuoteLangRuntimeGlobals jit
     installThinDomSurfaceWithRegisteredBuiltins root handles.Factory
     App.BrowserWasm.install jit
     // The ring surface has no IntersectionObserver (the VM document's samples layout):
-    // Next.js needs one (react.dev failed with "IntersectionObserver is not defined").
-    Js.Program.runPageScriptForEffects intersectionObserverSource.Value
+    // Next.js needs one (react.dev failed with "IntersectionObserver is not defined");
+    // TextEncoder / TextDecoder (play2048.co's bundle encodes at start-up).
+    for source in surfaceScripts.Value do
+        Js.Program.runPageScriptForEffects source
     Js.Compile.BaselineV4.invalidateAllICSlots()
 
 let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridge =
@@ -5164,7 +5166,6 @@ let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridg
     prepareAllBrowserQuoteLangRuntimeThunks jit
     installEventLoopQuoteLangRuntimeGlobals jit
     registerRingEventBuiltins jit
-    installCoreQuoteLangRuntimeGlobals jit
     installThinDomSurfaceWithRegisteredBuiltins root handles.Factory
     installTestReportRuntimeSurface jit
     Js.Compile.BaselineV4.invalidateAllICSlots()
