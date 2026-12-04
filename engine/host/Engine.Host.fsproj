@@ -47,7 +47,7 @@
     <ProjectReference Include="..\..\js\Js.fsproj" />
     <ProjectReference Include="..\..\platform\Platform.fsproj" />
     <ProjectReference Include="..\..\storage\Storage.fsproj" />
-    <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
+    <PackageReference Include="Rbt.Renderer" Version="0.1.17" />
     <PackageReference Include="XParsec" Version="0.3.1" />
   </ItemGroup>
 </Project>

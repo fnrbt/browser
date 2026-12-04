@@ -428,6 +428,27 @@ type private PendingTokens = {
     mutable Second: Token
 }
 
+let private classicScriptType (kind: string option) =
+    match kind with
+    | None -> true
+    | Some value ->
+        let mime = value.Trim().Split(';').[0].Trim().ToLowerInvariant()
+        List.contains mime [
+            ""; "text/javascript"; "application/javascript"; "text/ecmascript";
+            "application/ecmascript"; "application/x-javascript"; "text/x-javascript";
+            "text/jscript"; "text/livescript";
+            "text/javascript1.0"; "text/javascript1.1"; "text/javascript1.2";
+            "text/javascript1.3"; "text/javascript1.4"; "text/javascript1.5"
+        ]
+
+type ScriptKind = Classic | Module | NoModuleClassic | DataBlock
+
+let scriptKind (kind: string option) noModule =
+    match kind with
+    | Some value when value.Trim().Equals("module", System.StringComparison.OrdinalIgnoreCase) -> Module
+    | _ when classicScriptType kind -> if noModule then NoModuleClassic else Classic
+    | _ -> DataBlock
+
 /// Pull one tree-construction token, buffering raw-text content and its closing
 /// tag. In particular, the lexer does not inspect anything after a script close
 /// until the caller resumes it.
@@ -456,7 +477,16 @@ let private nextTreeToken keepScript (state: LexerState) (pending: PendingTokens
                         else rawContent
                     else rawContent
                 if content.Length > 0 then pending.First <- TText (decodeEntities content)
-            elif lname <> "noscript" && (lname <> "script" || keepScript) && rawContent.Length > 0 then
+            // Without keepScript the page's scripts run from their own list, so executable script
+            // text is left out; a data block (type="application/json", "isodata", ...) never runs and
+            // pages read it through the DOM (preactjs.com's prerender-data).
+            elif lname <> "noscript" && rawContent.Length > 0
+                 && (lname <> "script" || keepScript
+                     || (match tok with
+                         | TOpenTag (_, attrs, _) ->
+                             let attr k = attrs |> List.tryPick (fun (n: string, v) -> if n.ToLowerInvariant() = k then Some v else None)
+                             scriptKind (attr "type") false = DataBlock
+                         | _ -> false)) then
                 pending.First <- TText rawContent
             match pending.First with
             | TEof -> pending.First <- TCloseTag name
@@ -2351,27 +2381,6 @@ let pendingScript (node: Browser.MutableDom.DomNode) =
           Async = Map.containsKey "async" attrs
           Defer = Map.containsKey "defer" attrs }
     | _ -> invalidOp "Parser script is not an element"
-
-let private classicScriptType (kind: string option) =
-    match kind with
-    | None -> true
-    | Some value ->
-        let mime = value.Trim().Split(';').[0].Trim().ToLowerInvariant()
-        List.contains mime [
-            ""; "text/javascript"; "application/javascript"; "text/ecmascript";
-            "application/ecmascript"; "application/x-javascript"; "text/x-javascript";
-            "text/jscript"; "text/livescript";
-            "text/javascript1.0"; "text/javascript1.1"; "text/javascript1.2";
-            "text/javascript1.3"; "text/javascript1.4"; "text/javascript1.5"
-        ]
-
-type ScriptKind = Classic | Module | NoModuleClassic | DataBlock
-
-let scriptKind (kind: string option) noModule =
-    match kind with
-    | Some value when value.Trim().Equals("module", System.StringComparison.OrdinalIgnoreCase) -> Module
-    | _ when classicScriptType kind -> if noModule then NoModuleClassic else Classic
-    | _ -> DataBlock
 
 /// Advance until the next executable script boundary or the end of input.
 /// Non-blocking external scripts are reported in encounter order without

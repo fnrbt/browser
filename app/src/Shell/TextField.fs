@@ -2,6 +2,8 @@
 /// Wisp's own `textInput` is append-only; the URL bar needs a caret, selection and clipboard.
 module App.Shell.TextField
 
+open System
+open System.Collections.Generic
 open Rbt.Renderer
 open Wisp.Reactive
 open Wisp.Layout
@@ -11,9 +13,6 @@ let mutable private localClipboard = ""
 let mutable clipboardGet : unit -> string option =
     fun () -> if localClipboard = "" then None else Some localClipboard
 let mutable clipboardSet : string -> unit = fun s -> localClipboard <- s
-
-/// Called whenever a field takes focus, so the host can release focus held elsewhere.
-let mutable onFocusTaken : unit -> unit = ignore
 
 type TextFieldStyle = {
     FontSize: float
@@ -31,6 +30,9 @@ type TextField(value: Signal<string>, placeholder: string, style: TextFieldStyle
     let mutable scrollX = 0.0
     let mutable dragging = false
     let mutable onSubmit : string -> unit = ignore
+    let undo = LinkedList<struct (string * int * int)>()
+    let redo = LinkedList<struct (string * int * int)>()
+    let mutable lastText = value.Peek()
 
     let font () = Font.regular ()
     let lineHeight () = let f = font () in Text.ascender f style.FontSize - Text.descender f style.FontSize
@@ -39,6 +41,10 @@ type TextField(value: Signal<string>, placeholder: string, style: TextFieldStyle
     /// The signal can be rewritten from outside (navigation), so re-clamp before every use.
     let current () =
         let t = value.Peek()
+        if t <> lastText then
+            undo.Clear()
+            redo.Clear()
+            lastText <- t
         cursor <- max 0 (min cursor t.Length)
         anchor <- max 0 (min anchor t.Length)
         t
@@ -46,16 +52,55 @@ type TextField(value: Signal<string>, placeholder: string, style: TextFieldStyle
     let selection () = min cursor anchor, max cursor anchor
     let hasSelection () = cursor <> anchor
 
-    let replaceSelection (insert: string) =
-        let t = current ()
-        let s, e = selection ()
-        value.Value <- t.Substring(0, s) + insert + t.Substring(e)
-        cursor <- s + insert.Length
+    let push (history: LinkedList<struct (string * int * int)>) text =
+        if history.Count = 64 then history.RemoveLast()
+        history.AddFirst(struct (text, cursor, anchor)) |> ignore
+
+    let write text =
+        lastText <- text
+        value.Value <- text
+
+    let replaceRange (text: string) start finish (insert: string) =
+        let next = text.Substring(0, start) + insert + text.Substring(finish)
+        if next <> text then
+            push undo text
+            redo.Clear()
+            write next
+        cursor <- start + insert.Length
         anchor <- cursor
+
+    let replaceSelection insert =
+        let text = current ()
+        let start, finish = selection ()
+        replaceRange text start finish insert
+
+    let restore (source: LinkedList<struct (string * int * int)>) target text =
+        if source.Count > 0 then
+            let struct (previous, position, selectionStart) = source.First.Value
+            source.RemoveFirst()
+            push target text
+            write previous
+            cursor <- position
+            anchor <- selectionStart
+        true
 
     let moveTo (pos: int) (extend: bool) =
         cursor <- pos
         if not extend then anchor <- pos
+
+    let isWord c = Char.IsLetterOrDigit c || c = '_'
+
+    let previousWord (text: string) =
+        let mutable i = cursor
+        while i > 0 && not (isWord text.[i - 1]) do i <- i - 1
+        while i > 0 && isWord text.[i - 1] do i <- i - 1
+        i
+
+    let nextWord (text: string) =
+        let mutable i = cursor
+        while i < text.Length && isWord text.[i] do i <- i + 1
+        while i < text.Length && not (isWord text.[i]) do i <- i + 1
+        i
 
     /// Character index nearest to a local x coordinate.
     let indexAt (lx: float) =
@@ -71,9 +116,7 @@ type TextField(value: Signal<string>, placeholder: string, style: TextFieldStyle
         best
 
     let takeFocus () =
-        if not (this.IsFocused) then
-            onFocusTaken ()
-            Focus.focusRaw id (this :> IRawInputSink)
+        if not (this.IsFocused) then Focus.focusRaw id (this :> IRawInputSink)
 
     do
         element.LayoutFn <- fun e c ->
@@ -118,6 +161,7 @@ type TextField(value: Signal<string>, placeholder: string, style: TextFieldStyle
     member _.FocusId = id
     member _.IsFocused = Focus.currentId.Peek() = id
     member _.OnSubmit with get () = onSubmit and set f = onSubmit <- f
+    member _.MoveToEnd() = moveTo (current ()).Length false
 
     /// Focus programmatically (keyboard shortcut): selects the whole value, ready to overtype.
     member _.Focus() =
@@ -139,6 +183,8 @@ type TextField(value: Signal<string>, placeholder: string, style: TextFieldStyle
         match key with
         | "Enter" -> onSubmit t; true
         | "Escape" -> Focus.blur (); true
+        | "ArrowLeft" when ctrl -> moveTo (previousWord t) shift; true
+        | "ArrowRight" when ctrl -> moveTo (nextWord t) shift; true
         | "ArrowLeft" ->
             if hasSelection () && not shift then moveTo (fst (selection ())) false
             else moveTo (max 0 (cursor - 1)) shift
@@ -151,19 +197,18 @@ type TextField(value: Signal<string>, placeholder: string, style: TextFieldStyle
         | "End" -> moveTo t.Length shift; true
         | "Backspace" ->
             if hasSelection () then replaceSelection ""
-            elif cursor > 0 then
-                anchor <- cursor - 1
-                replaceSelection ""
+            elif cursor > 0 then replaceRange t (if ctrl then previousWord t else cursor - 1) cursor ""
             true
         | "Delete" ->
             if hasSelection () then replaceSelection ""
-            elif cursor < t.Length then
-                anchor <- cursor + 1
-                replaceSelection ""
+            elif cursor < t.Length then replaceRange t cursor (if ctrl then nextWord t else cursor + 1) ""
             true
         | k when ctrl ->
             match k.ToLowerInvariant() with
             | "a" -> anchor <- 0; cursor <- t.Length; true
+            | "z" when shift -> restore redo undo t
+            | "z" -> restore undo redo t
+            | "y" -> restore redo undo t
             | "c" ->
                 if hasSelection () then (let s, e = selection () in clipboardSet (t.Substring(s, e - s)))
                 true

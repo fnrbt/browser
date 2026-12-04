@@ -2,11 +2,12 @@ module X11App.Main
 
 open System
 open Rbt.Renderer
-open Platform
-open Rbt.Widgets.Platform
-open Rbt.Widgets.Composit.Ui.Reactive
-open Rbt.Widgets.Composit.Ui.Widget
-open Rbt.Widgets.Composit.Ui.Layout
+open Rbt.Platform
+open Wisp.Reactive
+open Wisp.Layout
+open App.Shell.TextField
+open App.Shell.Pointer
+open App
 
 // =============================================================================
 // Colors (Chrome-like browser chrome)
@@ -73,7 +74,7 @@ type BrowserState = {
     CanGoForward: Signal<bool>
     Title: Signal<string>
     // URL text input state
-    UrlInput: TextInputState
+    UrlInput: TextField
     // Content pipeline
     mutable DomRoot: Browser.MutableDom.DomNode option
     mutable Stylesheet: Browser.CssParser.StyleSheet
@@ -85,32 +86,29 @@ type BrowserState = {
     mutable ContentDirty: bool
     // Navigation
     mutable History: NavigationHistory
-    // Chrome widget layout for hit testing
-    mutable ChromeLayout: LayoutNode option
+    ChromePointer: Pointer
     mutable Width: int
     mutable Height: int
     // Modifier key tracking
     mutable ShiftDown: bool
     mutable CtrlDown: bool
-    mutable AltDown: bool
 }
 
 let private createState width height =
     let urlSignal = signal ""
-    let focusId = Focus.allocId()
+    let urlInput =
+        TextField(urlSignal, "Enter URL...",
+                  { FontSize = 13.0
+                    Text = C.urlText
+                    Placeholder = C.navIcon
+                    Selection = Color.rgb 175uy 208uy 255uy
+                    Caret = C.urlText })
     {
         Url = urlSignal
         CanGoBack = signal false
         CanGoForward = signal false
         Title = signal "New Tab"
-        UrlInput = {
-            Text = urlSignal
-            CursorPos = signal 0
-            SelectionStart = signal -1
-            FocusId = focusId
-            Placeholder = "Enter URL..."
-            FontSize = 13.0
-        }
+        UrlInput = urlInput
         DomRoot = None
         Stylesheet = Browser.CssParser.parse ""
         LayoutRoot = None
@@ -120,12 +118,11 @@ let private createState width height =
         ScrollY = 0.0
         ContentDirty = true
         History = NavigationHistory.empty
-        ChromeLayout = None
+        ChromePointer = Pointer()
         Width = width
         Height = height
         ShiftDown = false
         CtrlDown = false
-        AltDown = false
     }
 
 // =============================================================================
@@ -139,19 +136,20 @@ let private mkStroke w color : StrokeStyle =
       DashArray = []; DashOffset = 0.0<px>; MiterLimit = 4.0 }
 
 let private arrowLeftIcon color =
-    canvas 16.0 16.0 (fun _ _ ->
+    canvasAt 16.0 16.0 (fun () ->
         [ Cmd.StrokePath(
             [ MoveTo(vec2 10.0 3.0); LineTo(vec2 4.0 8.0); LineTo(vec2 10.0 13.0) ],
-            mkStroke 1.8 color) ])
+            mkStroke 1.8 (color ())) ])
 
 let private arrowRightIcon color =
-    canvas 16.0 16.0 (fun _ _ ->
+    canvasAt 16.0 16.0 (fun () ->
         [ Cmd.StrokePath(
             [ MoveTo(vec2 6.0 3.0); LineTo(vec2 12.0 8.0); LineTo(vec2 6.0 13.0) ],
-            mkStroke 1.8 color) ])
+            mkStroke 1.8 (color ())) ])
 
 let private reloadIcon color =
-    canvas 16.0 16.0 (fun _ _ ->
+    canvasAt 16.0 16.0 (fun () ->
+        let color = color ()
         [ Cmd.StrokePath(
             [ MoveTo(vec2 12.0 4.5)
               ArcTo(px' 4.5, px' 4.5, 0.0, true, false, vec2 4.0 10.0) ],
@@ -353,7 +351,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             state.ContentDirty <- false
         with ex ->
             eprintfn "HTML render error: %s" ex.Message
-            let f = font()
+            let f = Font.regular ()
             state.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout f 16.0 (sprintf "Render error: %s" ex.Message), Solid Color.red) ]
             state.ContentDirty <- false
 
@@ -379,7 +377,7 @@ let private navigate (state: BrowserState) (window: IWindow) (url: string) =
         state.History <- NavigationHistory.push resolvedUrl state.History
         // Update the URL bar text to the resolved URL
         state.Url.Value <- resolvedUrl
-        state.UrlInput.CursorPos.Value <- resolvedUrl.Length
+        state.UrlInput.MoveToEnd()
         updateChromeSignals state resolvedUrl html
         loadContent state resolvedUrl html
         window.RequestRedraw()
@@ -393,7 +391,7 @@ let private goBack (state: BrowserState) (window: IWindow) () =
         try
             let html = Browser.HttpFetch.fetchString newHistory.Current
             state.Url.Value <- newHistory.Current
-            state.UrlInput.CursorPos.Value <- newHistory.Current.Length
+            state.UrlInput.MoveToEnd()
             updateChromeSignals state newHistory.Current html
             loadContent state newHistory.Current html
             window.RequestRedraw()
@@ -408,7 +406,7 @@ let private goForward (state: BrowserState) (window: IWindow) () =
         try
             let html = Browser.HttpFetch.fetchString newHistory.Current
             state.Url.Value <- newHistory.Current
-            state.UrlInput.CursorPos.Value <- newHistory.Current.Length
+            state.UrlInput.MoveToEnd()
             updateChromeSignals state newHistory.Current html
             loadContent state newHistory.Current html
             window.RequestRedraw()
@@ -454,60 +452,53 @@ let private drawScrollbar (state: BrowserState) (width: int) (contentY: int) (vi
           FillRoundedRect(thumbRect, 4.0<px>, thumbColor) ]
 
 // =============================================================================
-// Chrome widget tree (using Rbt.Widgets.Composit.Ui.Widget DSL)
+// Browser chrome
 // =============================================================================
 
 let private chromeWidget (state: BrowserState) (onBack: unit -> unit) (onForward: unit -> unit)
-                         (onReload: unit -> unit) (onNavigate: string -> unit) : Widget =
+                         (onReload: unit -> unit) (onNavigate: string -> unit) : Element =
     let tabH = 28.0
     let navH = chromeHeight - tabH
 
     // Tab bar
+    let tabLabel =
+        let font = Font.regular ()
+        let ascent = Text.ascender font 11.0
+        let height = ascent - Text.descender font 11.0
+        canvas 200.0 height (fun x y _ _ ->
+            let title = state.Title.Peek()
+            let title = if title.Length > 30 then title.Substring(0, 27) + "..." else title
+            [ DrawGlyphs(vec2 x (y + ascent), Text.layout font 11.0 title, Solid C.activeTabText) ])
     let tabBar =
-        sizedH tabH (
-            box C.tabBarBg (
-                padding (EdgeInsets.ltrb 8.0 4.0 8.0 0.0) (
-                    dynamic (fun () ->
-                        let title = state.Title.Value
-                        let tabTitle = if title.Length > 30 then title.Substring(0, 27) + "..." else title
-                        rounded 6.0 C.activeTabBg (
-                            padding (EdgeInsets.ltrb 12.0 4.0 12.0 4.0) (
-                                sizedW 200.0 (
-                                    textStyled 11.0 C.activeTabText tabTitle)))))))
+        background C.tabBarBg (
+            heightBox tabH (
+                padXY 8.0 2.0 (
+                    roundedBackground 6.0 C.activeTabBg (
+                        fixedWidth 200.0 (padXY 12.0 4.0 tabLabel)))))
 
     // Navigation buttons
     let navButton iconFn enabled action =
-        dynamic (fun () ->
-            let isEnabled = enabled ()
-            let color = if isEnabled then C.navIcon else C.navIconDim
-            let icon = iconFn color
-            if isEnabled then
-                clickable action (pad 4.0 icon)
-            else
-                pad 4.0 icon)
+        let color () = if enabled () then C.navIcon else C.navIconDim
+        clickable (fun () -> if enabled () then action ()) (padding 4.0 (iconFn color))
 
-    let backBtn = navButton arrowLeftIcon (fun () -> state.CanGoBack.Value) onBack
-    let fwdBtn = navButton arrowRightIcon (fun () -> state.CanGoForward.Value) onForward
+    let backBtn = navButton arrowLeftIcon state.CanGoBack.Peek onBack
+    let fwdBtn = navButton arrowRightIcon state.CanGoForward.Peek onForward
     let reloadBtn = navButton reloadIcon (fun () -> true) onReload
 
-    // URL bar with Enter-to-navigate
+    state.UrlInput.OnSubmit <- fun url -> if url <> "" then onNavigate url
     let urlBar =
-        expanded (
-            sizedH 28.0 (
-                onKey (fun ev ->
-                    if ev.Key = "Enter" then
-                        let url = state.Url.Peek()
-                        if url <> "" then onNavigate url
-                        true
-                    else false)
-                    (TextInput state.UrlInput)))
+        expanded 1 (
+            roundedBackground 4.0 C.urlBorder (
+                padding 1.0 (
+                    roundedBackground 3.0 C.urlBg (
+                        padXY 8.0 4.0 state.UrlInput.Element))))
 
     // Toolbar row
     let toolbar =
-        sizedH navH (
-            box C.navBg (
-                padding (EdgeInsets.ltrb 8.0 2.0 8.0 2.0) (
-                    rowAlign MStart CCenter 4.0 [
+        background C.navBg (
+            heightBox navH (
+                padXY 8.0 2.0 (
+                    rowA MStart CCenter 4.0 [
                         backBtn
                         fwdBtn
                         reloadBtn
@@ -515,7 +506,7 @@ let private chromeWidget (state: BrowserState) (onBack: unit -> unit) (onForward
                     ])))
 
     // Full chrome
-    column [ tabBar; toolbar ]
+    columnA MStart CStretch 0.0 [ tabBar; toolbar ]
 
 // =============================================================================
 // Main render loop
@@ -525,19 +516,14 @@ let private sw = Diagnostics.Stopwatch()
 let mutable private frameCount = 0
 let mutable private lastFrameLog = 0L
 
-let private render (state: BrowserState) (onBack: unit -> unit) (onForward: unit -> unit)
-                   (onReload: unit -> unit) (onNavigate: string -> unit)
+let private render (state: BrowserState) (chrome: Element)
                    (width: int) (height: int) : Cmd list =
     sw.Restart()
     let chromeH = int chromeHeight
 
-    // Chrome: build widget, layout, paint
-    let widget = chromeWidget state onBack onForward onReload onNavigate
-    let chromeBounds : Rect = { X = 0.0; Y = 0.0; Width = float width; Height = float chromeH }
-    clearOverlays()
-    let chromeLayoutNode = layout widget chromeBounds
-    state.ChromeLayout <- Some chromeLayoutNode
-    let chromeCmds = paint chromeLayoutNode
+    chrome.Layout(BoxConstraints.tightWH (float width) chromeHeight)
+    flushLayout ()
+    let chromeCmds = chrome.Paint(0.0, 0.0)
     let chromeMs = sw.Elapsed.TotalMilliseconds
 
     // Content area
@@ -586,7 +572,7 @@ let private render (state: BrowserState) (onBack: unit -> unit) (onForward: unit
 // Input handling
 // =============================================================================
 
-let private handleInput (state: BrowserState) (window: IWindow)
+let private handleInput (state: BrowserState) (window: IWindow) (chrome: Element)
                         (onNavigate: string -> unit)
                         (ev: InputEvent) =
     let chromeH = chromeHeight
@@ -601,6 +587,7 @@ let private handleInput (state: BrowserState) (window: IWindow)
 
     | MouseButton(0, true, x, y) ->
         if inContent x y then
+            state.UrlInput.Blur()
             // Content click - hit test for links
             match state.LayoutRoot with
             | Some layoutRoot ->
@@ -614,18 +601,15 @@ let private handleInput (state: BrowserState) (window: IWindow)
                 | None -> ()
             | None -> ()
         else
-            // Chrome click - hit test widget tree
-            match state.ChromeLayout with
-            | Some layoutNode ->
-                let (click, hover) = hitTest layoutNode x y
-                match click with
-                | Some action -> action()
-                | None -> ()
-                ignore hover
-            | None -> ()
+            if not (state.ChromePointer.Down(chrome, x, y)) then state.UrlInput.Blur()
+        window.RequestRedraw()
+
+    | MouseButton(0, false, x, y) ->
+        state.ChromePointer.Up(x, y)
         window.RequestRedraw()
 
     | MouseMove(x, y) ->
+        state.ChromePointer.Move(chrome, x, y)
         if inContent x y then
             match state.LayoutRoot, state.DomRoot with
             | Some layoutRoot, Some domRoot ->
@@ -644,17 +628,10 @@ let private handleInput (state: BrowserState) (window: IWindow)
                 if changed then
                     state.ContentDirty <- true
             | _ -> ()
-            // Chrome hover
-            match state.ChromeLayout with
-            | Some layoutNode ->
-                let (_, hover) = hitTest layoutNode x y
-                match hover with
-                | Some action -> action true
-                | None -> ()
-            | None -> ()
         window.RequestRedraw()
 
     | MouseLeave ->
+        state.ChromePointer.Leave()
         match state.LayoutRoot, state.DomRoot with
         | Some layoutRoot, Some domRoot ->
             let changed = Browser.Interactive.updateHoverState -1.0 -1.0 layoutRoot domRoot
@@ -676,31 +653,28 @@ let private handleInput (state: BrowserState) (window: IWindow)
         match keycode with
         | 50 | 62 -> state.ShiftDown <- true
         | 37 | 105 -> state.CtrlDown <- true
-        | 64 | 108 -> state.AltDown <- true
         | _ -> ()
 
         if keycode = 9 then // Escape
             window.Close()
         elif not (KeyMap.isModifier keycode) then
             match KeyMap.translate keycode state.ShiftDown with
-            | Some key ->
-                let ev : KeyEvent = { Key = key; Shift = state.ShiftDown; Ctrl = state.CtrlDown; Alt = state.AltDown }
-                // Try to dispatch to focused widget (URL bar)
-                match state.ChromeLayout with
-                | Some chromeLayout ->
-                    let _handled = dispatchKey chromeLayout ev
-                    ()
-                | None -> ()
-            | None -> ()
+            | Some key when state.UrlInput.IsFocused ->
+                state.UrlInput.HandleKey(key, state.ShiftDown, state.CtrlDown) |> ignore
+            | _ -> ()
         window.RequestRedraw()
 
     | KeyUp(keycode, _keysym) ->
         match keycode with
         | 50 | 62 -> state.ShiftDown <- false
         | 37 | 105 -> state.CtrlDown <- false
-        | 64 | 108 -> state.AltDown <- false
         | _ -> ()
 
+    | ModifiersChanged(shift, ctrl, _) ->
+        state.ShiftDown <- shift
+        state.CtrlDown <- ctrl
+    | FocusChange false -> state.UrlInput.Blur()
+    | Close -> window.Close()
     | _ -> ()
 
 // =============================================================================
@@ -804,7 +778,7 @@ let private startControlThread (state: BrowserState) (window: IWindow) (onNaviga
                             // Use the main navigate function which updates history, chrome, and content
                             state.History <- NavigationHistory.push url state.History
                             state.Url.Value <- url
-                            state.UrlInput.CursorPos.Value <- url.Length
+                            state.UrlInput.MoveToEnd()
                             let title = pageTitle html url
                             state.Title.Value <- title
                             state.CanGoBack.Value <- NavigationHistory.canGoBack state.History
@@ -924,7 +898,8 @@ let main argv =
     let onReload = reload state window
 
     // Focus the URL bar by default
-    Focus.request state.UrlInput.FocusId
+    state.UrlInput.Focus()
+    let chrome = createRoot (fun _ -> chromeWidget state onBack onForward onReload onNavigate)
 
     // Load initial URL or default page
     let initialUrl =
@@ -937,7 +912,7 @@ let main argv =
             let html = Browser.HttpFetch.fetchString initialUrl
             state.History <- NavigationHistory.push initialUrl state.History
             state.Url.Value <- initialUrl
-            state.UrlInput.CursorPos.Value <- initialUrl.Length
+            state.UrlInput.MoveToEnd()
             updateChromeSignals state initialUrl html
             loadContent state initialUrl html
         with ex ->
@@ -961,10 +936,10 @@ let main argv =
     // Run
     printfn "Starting browser (%dx%d)%s" width height (if controlMode then " [control]" else "")
     window.Run(
-        (fun ev -> handleInput state window onNavigate ev),
+        (fun ev -> handleInput state window chrome onNavigate ev),
         (fun w h ->
             state.Width <- w
             state.Height <- h
-            render state onBack onForward onReload onNavigate w h))
+            render state chrome w h))
 
     0

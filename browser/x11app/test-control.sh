@@ -2,7 +2,7 @@
 # Test the control protocol by piping commands to the browser
 set -e
 
-PROJ="/home/dave/Dev/browser/browser/browser/x11app/X11App.fsproj"
+PROJ="$(dirname "${BASH_SOURCE[0]}")/X11App.fsproj"
 OUT_DIR="/tmp/browser-control-test"
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"

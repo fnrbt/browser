@@ -10,6 +10,7 @@ open Rbt.Renderer
 open Wisp.Reactive
 open Wisp.Layout
 open App.Shell.TextField
+open App.Shell.Pointer
 
 module ChromeColors =
     let toolbar = Color.rgb 38uy 38uy 48uy
@@ -53,8 +54,7 @@ type ChromeState = {
     mutable SeenTabs: TabInfo list
     mutable SeenActiveTab: int
     mutable SeenBookmarks: (string * string) list
-    mutable Captured: Element option
-    mutable LastHover: (bool -> unit) option
+    Pointer: Pointer
 }
 
 let defaultSearchEngine = "https://www.google.com/search?q=%s"
@@ -84,8 +84,7 @@ let createChromeState () =
       SeenTabs = []
       SeenActiveTab = 0
       SeenBookmarks = []
-      Captured = None
-      LastHover = None }
+      Pointer = Pointer() }
 
 type ChromeCallbacks = {
     OnNavigate: string -> unit
@@ -222,8 +221,8 @@ let private toolbar (state: ChromeState) (callbacks: unit -> ChromeCallbacks) =
 /// Bookmark bar data: list of (title, url) pairs for display
 let mutable bookmarkBarItems : (string * string) list = []
 
-let chromeHeight =
-    if bookmarkBarItems.IsEmpty then 62.0 else 82.0
+let chromeHeight = tabBarHeight + toolbarHeight
+let currentHeight () = if bookmarkBarItems.IsEmpty then chromeHeight else chromeHeight + bookmarkBarHeight
 
 let private bookmarkBar (state: ChromeState) (callbacks: unit -> ChromeCallbacks) =
     dyn (fun () -> state.Structure.Value) (fun () ->
@@ -272,8 +271,7 @@ let render (state: ChromeState) (callbacks: unit -> ChromeCallbacks) (width: flo
         state.SeenTabs <- tabs
         state.SeenActiveTab <- active
         state.SeenBookmarks <- bookmarkBarItems
-        state.Captured <- None
-        state.LastHover <- None
+        state.Pointer.Cancel()
         state.Structure.Value <- state.Structure.Peek() + 1
     // Labels are read at layout time rather than subscribed to, so measure the (small) tree afresh.
     invalidate root
@@ -282,65 +280,18 @@ let render (state: ChromeState) (callbacks: unit -> ChromeCallbacks) (width: flo
 
 // -- input ------------------------------------------------------------------
 
-let rec private absPos (e: Element) : float * float =
-    match e.Parent with
-    | Some p -> let px, py = absPos p in px + e.X, py + e.Y
-    | None -> e.X, e.Y
-
-/// True when the point is inside the laid-out chrome.
-let contains (state: ChromeState) (x: float) (y: float) =
-    match state.Root with
-    | Some root -> x >= 0.0 && x < root.Size.W && y >= 0.0 && y < root.Size.H
-    | None -> false
 
 /// Left button pressed. Returns true when a chrome control took the press.
 let pointerDown (state: ChromeState) (x: float) (y: float) : bool =
     state.UrlField.Blur()
-    match state.Root with
-    | Some root ->
-        match hitTest root x y with
-        | Some(e, lx, ly) ->
-            state.Captured <- Some e
-            e.OnPointer |> Option.iter (fun handler -> handler Down lx ly)
-            true
-        | None ->
-            state.Captured <- None
-            false
-    | None -> false
+    match state.Root with Some root -> state.Pointer.Down(root, x, y) | None -> false
 
 /// Pointer moved: drives drags on the captured control and hover highlights.
 let pointerMove (state: ChromeState) (x: float) (y: float) =
-    match state.Root with
-    | Some root ->
-        match state.Captured with
-        | Some e ->
-            let ax, ay = absPos e
-            e.OnPointer |> Option.iter (fun handler -> handler Move (x - ax) (y - ay))
-        | None -> ()
-        let hover = hoverTest root x y
-        let same =
-            match hover, state.LastHover with
-            | Some a, Some b -> obj.ReferenceEquals(a, b)
-            | None, None -> true
-            | _ -> false
-        if not same then
-            state.LastHover |> Option.iter (fun f -> f false)
-            hover |> Option.iter (fun f -> f true)
-            state.LastHover <- hover
-    | None -> ()
+    state.Root |> Option.iter (fun root -> state.Pointer.Move(root, x, y))
 
 let pointerUp (state: ChromeState) (x: float) (y: float) =
-    match state.Captured with
-    | Some e ->
-        let ax, ay = absPos e
-        e.OnPointer |> Option.iter (fun handler -> handler Up (x - ax) (y - ay))
-        state.Captured <- None
-    | None -> ()
+    state.Pointer.Up(x, y)
 
-let urlBarFocused (state: ChromeState) = state.UrlField.IsFocused
 let focusUrlBar (state: ChromeState) = state.UrlField.Focus()
 let blur (state: ChromeState) = state.UrlField.Blur()
-
-/// Route a named key to the focused chrome control. Returns true when consumed.
-let handleKey (state: ChromeState) (key: string) (shift: bool) (ctrl: bool) : bool =
-    state.UrlField.IsFocused && state.UrlField.HandleKey(key, shift, ctrl)

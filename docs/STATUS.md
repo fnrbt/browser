@@ -40,6 +40,93 @@ One renderer dispatch now serves both document commands and the differential ora
 
 **Verified SVG baseline:** Chrome and the headed production VM agree: circle rect `(50,50,40,40)`, `(70,70)` targets the circle, `(51,51)` the viewport, inline blue overrides a red presentation attribute. VM/.NET: 20/20 witness ops identical. Four focused managed regressions passed. This is correctness evidence, not a timing claim.
 
+## State, 2026-11-21
+
+Handoff: GC roots are explicit in LowIR (merged); paint now reuses layout's lines (`38fd8fdaee`).
+The long-session catch-frame GC fix (`eb444cea85`) and buffered frame writer (`89f8a54aa5`) are merged locally.
+
+Merged to master (local, not pushed; each verified as a test merge in browser-verify with the full gate set - build,
+lang-name, conformance, HL, --test, stress 4096 / 16384 / 16384 no-verify / 16384 full-every-4, test-cps, --browse,
+engine snapshot + oracle, measure, FCS sweep, repr, small-heap - all at the baselines below):
+- Precise GC roots, `typed-lowir-2` .. `typed-lowir-7` (last merge 615b561a). Every LowIR register states its kind
+  (Value / Ref / Int / RawAddr / Float) where it is made, and above LowIR the binder does (`Ident.Kind`); a root is a
+  Value / Ref register live at a safepoint. The usage inference (computeKnownRefVRegs, computeRawIntegerVRegs, the
+  reference-parameter marks, the writeBarrier hint, JS_GC_ROOTS_BY_USE, KindSource.Assumed) is deleted; an unstated
+  register is a compile error. QuoteLang has a distinct `Val`; layouts state field kinds (`[<TaggedValue>]`);
+  ClosureConvert carries a callee's result kind on closure calls. Stack-map roots are checked under JS_GC_VERIFY
+  (reason 10; a root may already hold a forwarding marker: `gc-root-3e98`). Root slots 46026 -> 46314 (Smis now
+  rooted). Bugs found on the way, fixed: loose_eq held its first operand unrooted across valueOf;
+  chainToTextAndRelease's code-unit count was traced as a reference; a captured raw int64 was truncated in a 32-bit
+  box (now a compile error). Design: CLAUDE.md "What keeps code safe", docs/GC-RENDERING-MEASUREMENT.md.
+- `host-arg-kinds` (c5834d51): one host-builtin stub generator (`registerManagedHostBuiltin`, a kind per argument:
+  Smi / Ref / Raw, and per result); the buffer copy / append-bytes and timer callbacks do no tag arithmetic.
+
+Baselines on master c5834d51: conformance 891 pass=850 xfail=41; HL pass=436 xfail=448 fail=2 skipped=5; --test sim
+333/333, chrome 58/58, dom-fixture 9/13, storage 44/44, jsruntime 440/443; stress (all four) conformance identical,
+jsruntime only the 3 IC-counter tests (right values; the gate script exits 1 because its allow-list lacks "named read
+IC caches prototype dynamic-map fields"); small-heap 16/16; test-cps 0 FAIL; oracle 0 failing; sweep 237 rows
+WRONG=0; repr 304 ok; lang-name TOTAL 1621 (exits 1 on master: BuiltinMetadata, LowerToLowIR).
+
+VM vs .NET (interactive measure): relayout ~5 / ~5 ms, input 5-6 / 5 ms, timer turn 4-6 / 4 ms, cached repaint
+0.02 / 0.3 ms, paint 0.21 / 0.15 ms, open at launch 1.13 / 1.20 s.
+
+Next, in order:
+1. Investigate React's two first-frame layouts before broader stylesheet scheduling. Scanning class tokens without
+   allocation saved 797 ms across both passes in offline replay. Identify the post-paint resource delivery before
+   narrowing invalidation; recorded stylesheet/import transport was under 1 ms.
+2. Browser correctness: wider Proxy and Encoding API conformance remains open.
+3. First open: App.dll-only ReadyToRun improved the five-pair launch repeat (−111 ms paired VM median, +82% App.dll).
+   No packaging change. Residual paint and dirty-only shape roots still need attributable evidence.
+4. GC areas still exact by convention, not construction: hand-assembled adapters (a lint), managed `withRoots` (a
+   verify-mode check); baseline root frames. Optional: type `[<TaggedValue>]` layout fields as `Val`. Fix the stress
+   gate's allow-list (third IC-counter test).
+
+## State, 2026-11-18
+
+The VM boundary is closed: no host queries mid-frame. Merged to master (local, each verified as a test merge in
+browser-verify with build, lang-name gate, conformance, HL, --test, stress 16384, test-cps, --browse, engine snapshot,
+oracle gate, interactive measure, FCS sweep, repr): `shared-code-image` (452924dc: snapshot code pages mapped shared
+at a fixed address across VM workers), `heap-slots` (2b77c449: slots/bytes storage blocks, F# arrays on them, 32-bit
+lengths), `boundary-resources` (f7148580: images, SVG, iframes, canvas, video cross as completions), `vm-text`
+(011bc2fe: font selection, measurement, metrics, shaping in engine/Fonts.fs; PaintHost deleted; font catalog, family
+answers and face bytes cross as queries 19-21), `vm-module-init` (80a69646: FCS front-end runs module `do`s and
+effectful values as .NET does; SVG draws in the VM), `text-fixes` (097a6376: caret pens, bidi reordered once,
+variable-font weights, shared web-font order, size-independent shaping), `vm-oracle-diffs` (876259d8: UA rule origin
+in the VM cascade, per-iteration closure cells in ClosureConvert, HtmlDecode as .NET).
+Master gates: --test sim 333/333 chrome 58/58 dom-fixture 9/13 storage 44/44 jsruntime 438/441; conformance
+891/849/42; HL 435/449/2 fail/5 skipped; stress 16384/4096 status 1 (IC counter tests only); oracle gate sim 82 and
+corpus 7 with 0 failing and no allowlist; sweep 232 rows 0 WRONG (regex-replace refused); repr 304 ok. The lang-name
+gate fails on master (BuiltinMetadata, LowerToLowIR, LowCodeGen over baseline) and did before these merges.
+Then perf, same verification (plus stress 4096, unverified 16384, small-heap; GC_STRESS_FULL=4 for the last):
+`vm-cost-attribution` (4ee14b86: interactive measure attributes VM cost by bucket), `fcs-string-concat` (cf259613:
+linear String.concat/Join/replicate/filter; python-docs VM leg ~1200 s -> 4.2 s, .NET 3.2 s), `vm-entry-cost`
+(1e368bfb: module values live in the world, event-driven drivers, no frame before input, bulk host-buffer copy replacing
+the per-byte hostBufferByte, persistent JIT thread; relayout 15.3 -> 10.7 ms, input 25.0 -> 12.6, cached repaint 9.3 ->
+4.0, open 4.5 -> 3.5 s, against .NET 5.7 / 4.9 / 0.2 / 1.9), `gc-param-reload` (b6e2c200: root homes reloaded after
+`gc_old_alloc` - an allocation larger than the nursery clobbered roots held in registers; also fixed superlinear
+ResizeArray growth; `GC_STRESS_FULL`). Under GC_STRESS_FULL=4 jsruntime adds "high-offset heap refs work after minor GC"
+(crossed=false). `ref-assembly-refresh` (de35e6d6: Directory.Build.targets copies the F# reference assembly by
+timestamp; CopyRefAssembly kept a stale ref/ when the MVID did not change, e.g. FS0039 on `EmbedderModuleRoot`). A tree
+built before it may need compiler/obj/Debug/net10.0/ref and refint deleted once.
+`js-large-string-bugs` (899c4dd6: the evacuated old space is released only in whole pages inside it - the release
+zeroed the start of the next space and lost every global; string/JSON builders in one allocation or one join -
+toUpperCase 150k 2.5 s -> 1 ms, small-heap replace and JSON.stringify >300 s -> 25 / 13 ms; large-array length no
+longer a GC root; the high-offset test holds under GC_STRESS_FULL). `vm-world-perf` (748471a2: weak identity table
+via WeakKeyRecord, stylesheet index reused across layouts, closure group kept in the world, no VM call for a current
+repaint, no idle network poll; VM / .NET relayout 7.05/5.50 ms, input 7.02/5.59, cached repaint 0.02/0.31, timer
+6.96/5.74, open 3.3-3.5/1.8 s). Master gates now: jsruntime 439/442, small-heap 16/16, sweep 237 rows 0 WRONG.
+`string-limits` (one RangeError per cause; 2^24-1 string length checked in Str.create/Str.sub; integer GC roots
+masked; unset regex capture is undefined, so conformance is now 891/850/41 and HL 436/448/2/5; jsruntime 440/443).
+The 4 MB small-heap init no-collection scope has ~470 bytes to spare: any init growth breaks that gate.
+`vm-turn-cost` (2ffc7126: spare document worker ahead of navigation, synchronous pipe transport, one call per
+input/turn with its frame; transport per call 0.64/0.93/1.38 -> 0.31/0.29/0.49 ms, open with a ready spare ~1 s;
+at launch the spare overlaps only configureVm). Small-heap gate: per-case timer raised (e54ce1f8), it covered the
+cold runtime build and failed under load.
+`vm-paint-perf` (merged after it: one-copy frame bytes, strided root scan 650 -> 164 us per nursery collection,
+font resolution cached, integer shaping key; paint 0.21 vs 0.15 ms - still 1.4x, the font cache sped up .NET too;
+left: paint re-breaks lines layout already broke (both engines), the writer's per-byte closure, dirty-only root scan).
+`vm-open-cost` (merged: spare at process entry, worker start 2140 -> 328 ms, open at launch VM 3.05 -> 1.13 s vs .NET 1.20 s; left: ~600 .NET methods JIT-compiled in the worker during the first open, ReadyToRun untried). Nothing running.
+
 ## State, 2026-11-11
 
 Merged since the 2026-11-04 handoff (each verified in a clean worktree with the recipe below): `fcs-js-sep-3`
@@ -348,7 +435,8 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 
 ## Where each area stands
 
-- **GC** (CLAUDE.md, GC section). Gaps 3 (unchecked allocation builders) and 4 (the dyn-prop side table, deleted) are
+- **GC** (CLAUDE.md, GC section). Roots are precise by construction in LowIR-compiled code (stated value kinds,
+  2026-11-21; see State). Gaps 3 (unchecked allocation builders) and 4 (the dyn-prop side table, deleted) are
   closed; symbol keys already used an id, not an address (the 2048 note about them was stale). Managed code holding JS
   values across JIT calls has one helper, `Js.Runtime.Roots.withRoots`; trap mode at 4096 (cold start) on the DOM fixture
   and surface suites and on a lobste.rs browse finds no other site. Stress gate green at 4096, 16384, 65536; DOM leg green
@@ -364,18 +452,25 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
   sweep never counted them. `environment-default` is fixed (`fcs-text-speed`). Dictionary, HashSet and PhysicalHash are
   hash tables, Set and Map balanced trees; unicode-mini 79%, full-stack 28%, shaper parse rows 65%. Below target:
   bidi 28%, opentype-binary-reader 24%, opentype-font-load 17%.
-- **Packages.** Rbt.EventLoop 0.2.0 (modules `Rbt.EventLoop.EventLoop` / `Rbt.EventLoop.WlCore`), Rbt.Widgets.Platform 0.2.0
-  (assembly `Rbt.Widgets.Platform.dll`, so the browser no longer excludes its assets) and Rbt.Wisp 0.1.1 (package id Rbt.Wisp,
-  namespace Wisp) come from Forge. The browser stays on Rbt.Widgets 0.1.1: a rbt-widgets v0.2.0 tag was pushed but its
-  Rbt.Widgets publish did not appear on the feed (Rbt.Widgets.Platform 0.2.0 did); nothing here depends on it.
-- **Shell port to Wisp.** The chrome strip is ported (f4e04252). Defaults taken: new widgets go into Wisp; the PDF
-  viewer stays on Rbt.Widgets for now.
+- **Shell.** The browser applications use the standalone Platform and Wisp packages from Forge.
+  The main shell uses Wisp for the chrome, menus, settings, DevTools and the embedded PDF viewer.
 
 ## Queue (known bugs and next work, roughly by priority)
 
+0a. VM engine, found and not fixed (2026-11-18):
    - Discovered sibling stylesheet fetches now overlap in bounded groups. The first frame and parser-blocking
      scripts still see sheets in source order. Imports remain on the existing dependency path. See
      `ENGINE-CONTINUATION-PLAN.md`, "Stylesheet critical path in the document worker".
+   - Paint code embeds the shape table base 0x540000000000 (12 sites in Browser_Paint_paintBoxWithContext).
+   - Hash-table bucket cap 2^15 can be raised now that arrays have 32-bit lengths (measure first).
+   - In the VM, JS reads of `img.complete` see "loading" until the next checkpoint; a new font family resolves at the
+     next settle point, so a measure in between uses the stand-in face.
+   - The SVG renderer turns any non-OOM exception into an empty draw; top-level pattern `let`s are not lowered by the
+     typed front-end (none in the engine today).
+   - Text: synthetic bold over a variable face stays at wght 400; MVAR/GPOS variations not applied; form values are
+     measured in logical order; variable instances are filled as outline paths on the host (Rbt.Renderer has no
+     variation coordinates).
+
 0. Finish the branches in the handoff table above. After stress-2048: the heap-layout audit and unification
    (docs/HEAP-LAYOUTS.md, one layout per purpose), which also lifts the 65,534-element array limit the VM engine hits on
    docs.python.org. Engine-in-VM continues per docs/ARCHITECTURE-BOUNDARY.md (agreed: script-free pages first; cutover

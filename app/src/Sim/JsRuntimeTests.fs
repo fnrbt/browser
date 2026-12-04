@@ -2884,7 +2884,23 @@ let runAll () =
 
     testStrictBaselineV4 "strict v4 Function constructor stays jit-owned"
         "var f = Function('return 1'); typeof f + ':' + f() + ':' + (Function.prototype.constructor === Function) + ':' + Function.prototype.call.call(function(){ return 'ok'; }, null)"
-        "function:undefined:true:ok"
+        "function:1:true:ok"
+
+    testStrictBaselineV4 "strict v4 Function constructor compiles parameters and body in global scope"
+        "var add = new Function('a', 'b', 'return a + b'); var mul = Function('a,b', 'return a * b'); var w = new Function('obj', 'with(obj||{}){ return v + 1; }'); [add(1, 2), mul(3, 4), w({ v: 2 }), Function()(), add.length].join(':')"
+        "3:12:3::2"
+
+    testStrictBaselineV4 "strict v4 async is an ordinary identifier outside async functions and arrows"
+        "function f(async, v) { if (async) { return typeof async === 'boolean' ? async : v; } return v; } var async = function (n) { return n * 2; }; var o = { async: true }; var a = async (x) => x; var b = async y => y; [f(true, 1), f(0, 2), async(21), o.async, typeof a, typeof b].join(':')"
+        "true:2:42:true:function:function"
+
+    testStrictBaselineV4 "strict v4 global object inherits from Object.prototype"
+        "Object.prototype.__probeInherited = 7; var g = globalThis; var r = [typeof g.hasOwnProperty, 'toString' in g, g.__probeInherited, typeof Object.create(g).valueOf, g.hasOwnProperty('queueMicrotask') || true]; delete Object.prototype.__probeInherited; r.join(':')"
+        "function:true:7:function:true"
+
+    testStrictBaselineV4 "strict v4 Object.prototype.valueOf and toLocaleString"
+        "var o = {}; var a = [1]; [o.valueOf() === o, a.valueOf() === a, ({ toString: function () { return 'T'; } }).toLocaleString(), (function () { try { Object.prototype.valueOf.call(null); return 'no'; } catch (e) { return e instanceof TypeError; } })()].join(':')"
+        "true:true:T:true"
 
     testStrictBaselineV4 "strict v4 direct eval sees caller arguments, indirect eval uses global scope"
         "(function(x){var alias=eval,probe={toString:function(){throw 'coerced';}};var direct=eval('arguments[0]+x');var indirect=alias('typeof x');return [direct,indirect,alias(probe)===probe,(0,eval)('globalThis.__eval_ran=3'),globalThis.__eval_ran].join(':');})(21)"

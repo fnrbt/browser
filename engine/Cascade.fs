@@ -5695,6 +5695,10 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     let positionValues =
         match get "background-position" with
         | Some (Keyword s) -> parseBackgroundPositionValues s
+        // A single length ("background-position: 0", TodoMVC's toggle circle) parses as a Length,
+        // not a Keyword: it is the x offset with y centered, not the initial value.
+        | Some (Length (v, unit)) ->
+            parseBackgroundPositionValues (v.ToString(System.Globalization.CultureInfo.InvariantCulture) + (if unit = "" && v = 0.0 then "" else unit))
         | _ -> []
     let positions = percentPositions positionValues
     {

@@ -105,9 +105,21 @@ let private testMargin () =
         passed, sprintf "Margin white=%d, inside red=%d" marginWhite insideRed
     )
 
+let private testFirstChildMarginCollapsesThroughBody () =
+    test "first child margin-top collapses through body, not lost at the root" (fun () ->
+        // CSS 2.1 8.3.1: the root's margins do not collapse with its children. Collapsing body's
+        // (and its first child's) margin out onto <html> dropped it: TodoMVC's 130px header gap.
+        let html = """<html><body style="background:white"><div style="margin-top:50px;height:20px;background:red"></div></body></html>"""
+        let fb = renderOnce html 200 200
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let above = countColor fb 10 0 50 50 red 30
+        let band = countColor fb 10 50 50 20 red 30
+        (above = 0 && band > 500), sprintf "red above y=50: %d, red in 50..69: %d" above band
+    )
+
 let private testPadding () =
     test "Div with padding" (fun () ->
-        let html = """<html><body style="background:white"><div style="padding:10px;background:green"><div style="width:40px;height:40px;background:red"></div></div></body></html>"""
+        let html = """<html><body style="background:white;margin:0"><div style="padding:10px;background:green"><div style="width:40px;height:40px;background:red"></div></div></body></html>"""
         let fb = renderOnce html 200 200
         let green = Color.rgba 0uy 128uy 0uy 255uy
         let red = Color.rgba 255uy 0uy 0uy 255uy
@@ -223,43 +235,6 @@ let private testSimWindowDirect () =
         let greenCount = countColor fb 10 10 30 30 green 10
         let passed = redCount > 10 && greenCount > 10
         passed, sprintf "Red=%d, Green=%d" redCount greenCount
-    )
-
-// =============================================================================
-// 8. Scrollable widget tests
-// =============================================================================
-
-let private testScrollableClipAndScrollbar () =
-    test "Scrollable clips content and shows scrollbar" (fun () ->
-        // Create a scrollable with a tall column (50 items * ~18px each = ~900px) in 200px viewport
-        let scrollState = App.Ui.Widget.createScrollState ()
-        let items = [ for i in 1..50 -> App.Ui.Widget.text (sprintf "Item %d" i) ]
-        let widget =
-            App.Ui.Widget.sizedH 200.0f (
-                App.Ui.Widget.scrollable scrollState (
-                    App.Ui.Widget.column items
-                )
-            )
-
-        // Layout and render
-        let bounds : App.Ui.Widget.WRect = { X = 0.0f; Y = 0.0f; Width = 300.0f; Height = 200.0f }
-        let layoutNode = App.Ui.Layout.layout widget bounds
-        let cmds = App.Ui.Render.paint layoutNode
-
-        // Verify content height was set (should be > viewport height)
-        let contentH = scrollState.ContentHeight.Peek()
-        let viewportH = scrollState.ViewportHeight.Peek()
-        let hasOverflow = contentH > viewportH
-
-        // Verify clip command is present
-        let hasClip = cmds |> List.exists (function Clip _ -> true | _ -> false)
-
-        // Verify scrollbar (FillRoundedRect) is present - should have track + thumb = 2
-        let roundedRectCount = cmds |> List.filter (function FillRoundedRect _ -> true | _ -> false) |> List.length
-        let hasScrollbar = roundedRectCount >= 2
-
-        let passed = hasOverflow && hasClip && hasScrollbar
-        passed, sprintf "contentH=%.0f viewportH=%.0f overflow=%b clip=%b scrollbar=%b (roundedRects=%d)" contentH viewportH hasOverflow hasClip hasScrollbar roundedRectCount
     )
 
 // =============================================================================
@@ -9033,6 +9008,7 @@ let runAll () =
     testDivSize()
     testMargin()
     testPadding()
+    testFirstChildMarginCollapsesThroughBody()
     testMultipleDivs()
     testBorder()
 
@@ -9044,10 +9020,6 @@ let runAll () =
     printfn ""
     printfn "--- Output ---"
     testPpmOutput()
-
-    printfn ""
-    printfn "--- Scrollable ---"
-    testScrollableClipAndScrollbar()
 
     printfn ""
     printfn "--- Interactive ---"

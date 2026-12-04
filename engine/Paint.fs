@@ -1226,38 +1226,48 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let layerSizeValue = layerSizeValueFor layerIdx
             let layerRepeat = layerRepeatFor layerIdx
             let layerOrigin = layerOriginFor layerIdx
+            // background-size / -position / -repeat for an image of intrinsic size imgW x imgH:
+            // calls drawTile for each tile. They resolve against the background-origin box
+            // (default padding-box), except fixed backgrounds, whose positioning area is the viewport.
+            let placeTiles (imgW: float) (imgH: float) (drawTile: float -> float -> float -> float -> unit) =
+                let (ox, oy, ow, oh) =
+                    match style.BackgroundAttachment with
+                    | Some Style.AttachFixed when viewportPaintContext.ViewportWidth > 0.0 && viewportPaintContext.ViewportHeight > 0.0 ->
+                        (viewportPaintContext.ScrollX,
+                         viewportPaintContext.ScrollY,
+                         viewportPaintContext.ViewportWidth,
+                         viewportPaintContext.ViewportHeight)
+                    | _ -> getBackgroundOriginBoundsForOrigin layerOrigin x bgY box.width bgH style
+                let (finalW, finalH) =
+                    match layerSizeValue with
+                    | Some _ -> calculateBackgroundSizeValue layerSizeValue ow oh imgW imgH
+                    | None -> calculateBackgroundSize layerSize ow oh imgW imgH
+                if finalW > 0.0 && finalH > 0.0 then
+                    let (posX, posY) =
+                        match layerPositionValue with
+                        | Some _ -> calculateBackgroundPositionValue layerPositionValue ox oy ow oh finalW finalH
+                        | None -> calculateBackgroundPosition layerPosition ox oy ow oh finalW finalH
+                    let tiles = planBackgroundTiles layerRepeat ox oy ow oh posX posY finalW finalH
+                    for tileY in tiles.Ys do
+                        for tileX in tiles.Xs do
+                            drawTile tileX tileY tiles.TileWidth tiles.TileHeight
             match Browser.ResourceStore.image url with
+            | Browser.ResourceStore.SvgReady (source, Some (w, h)) when w > 0 && h > 0 ->
+                // An SVG with an intrinsic size is sized, positioned and tiled like a bitmap
+                // (TodoMVC's 40x40 toggle circle at the left of each item, not stretched to the
+                // whole label). Each tile renders the vector source again.
+                // At most 1024 tiles: each is a full vector render, and a tiny repeated pattern over
+                // a long page would otherwise emit hundreds of thousands of ops.
+                let drawn = ref 0
+                placeTiles (float w) (float h) (fun tx ty tw th ->
+                    if drawn.Value < 1024 then
+                        drawn.Value <- drawn.Value + 1
+                        ops.AddRange(renderSvgSource source tx ty tw th))
             | Browser.ResourceStore.SvgReady (source, _) ->
+                // No intrinsic size: the image fills the background area.
                 ops.AddRange(renderSvgSource source x bgY box.width bgH)
             | Browser.ResourceStore.ImageReady bitmap ->
-                begin
-                    let imgW = float bitmap.W
-                    let imgH = float bitmap.H
-                    // background-position / background-size resolve against the
-                    // background-origin box (default padding-box), except fixed
-                    // backgrounds, whose positioning area is the viewport.
-                    let (ox, oy, ow, oh) =
-                        match style.BackgroundAttachment with
-                        | Some Style.AttachFixed when viewportPaintContext.ViewportWidth > 0.0 && viewportPaintContext.ViewportHeight > 0.0 ->
-                            (viewportPaintContext.ScrollX,
-                             viewportPaintContext.ScrollY,
-                             viewportPaintContext.ViewportWidth,
-                             viewportPaintContext.ViewportHeight)
-                        | _ -> getBackgroundOriginBoundsForOrigin layerOrigin x bgY box.width bgH style
-                    let (finalW, finalH) =
-                        match layerSizeValue with
-                        | Some _ -> calculateBackgroundSizeValue layerSizeValue ow oh imgW imgH
-                        | None -> calculateBackgroundSize layerSize ow oh imgW imgH
-                    if finalW > 0.0 && finalH > 0.0 then
-                        let (posX, posY) =
-                            match layerPositionValue with
-                            | Some _ -> calculateBackgroundPositionValue layerPositionValue ox oy ow oh finalW finalH
-                            | None -> calculateBackgroundPosition layerPosition ox oy ow oh finalW finalH
-                        let tiles = planBackgroundTiles layerRepeat ox oy ow oh posX posY finalW finalH
-                        for tileY in tiles.Ys do
-                            for tileX in tiles.Xs do
-                                ops.Add(DrawImage(tileX, tileY, tiles.TileWidth, tiles.TileHeight, bitmap))
-                end
+                placeTiles (float bitmap.W) (float bitmap.H) (fun tx ty tw th -> ops.Add(DrawImage(tx, ty, tw, th, bitmap)))
             | Browser.ResourceStore.ImagePending | Browser.ResourceStore.ImageFailed _ -> ()
         let emitGradientLayer gradient =
             match gradient with

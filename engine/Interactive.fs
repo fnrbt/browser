@@ -14,21 +14,41 @@ let mutable private currentHoveredNodeId: NodeId option = None
 // box, not its node ID: a new layout can change its viewport, style or paths.
 let mutable private lastSvgScene: (MLayoutBox * SvgLayout.Scene) option = None
 
-/// Register a node in the registry
-let rec registerNode (node: DomNode) : unit =
+/// The root last registered whole: a lookup that misses re-registers from it.
+let mutable private registryRoot: DomNode option = None
+
+let rec private registerTree (node: DomNode) : unit =
     nodeRegistry <- Map.add node.id node nodeRegistry
     for child in node.children do
-        registerNode child
+        registerTree child
+
+/// Register a node in the registry
+let registerNode (node: DomNode) : unit =
+    // The first parentless node after clearRegistry is the page root; later parentless ones are
+    // fragments registered before their insertion (NativeBridge InsertAdjacentHTML).
+    if node.parent.IsNone && registryRoot.IsNone then registryRoot <- Some node
+    registerTree node
 
 /// Clear the registry (call before re-registering)
 let clearRegistry () =
     nodeRegistry <- Map.empty
+    registryRoot <- None
     currentHoveredNodeId <- None
     lastSvgScene <- None
 
-/// Get a node by ID from the registry
+/// Get a node by ID from the registry. Nodes a script inserted after the page was registered
+/// (every element React renders) are not in it: a miss registers the tree again and retries,
+/// or hit testing found the box and clicks, focus and hover silently did nothing.
 let getNodeById (nodeId: NodeId) : DomNode option =
-    Map.tryFind nodeId nodeRegistry
+    match Map.tryFind nodeId nodeRegistry with
+    | Some node -> Some node
+    | None ->
+        match registryRoot with
+        | Some root ->
+            nodeRegistry <- Map.empty
+            registerTree root
+            Map.tryFind nodeId nodeRegistry
+        | None -> None
 
 /// Match the painter's overflow clipping; visible overflow remains hittable.
 let private permitsChildHit x y boxX boxY (box: MLayoutBox) =
@@ -85,12 +105,31 @@ and private hitInBox x y (box: MLayoutBox) boxX boxY =
                         scene
                 SvgLayout.hit scene (x - boxX) (y - boxY) |> Option.map (fun shape -> shape.nodeId)
         elif permitsChildHit x y boxX boxY box then
-            // Children paint in source order; retain the last hit without
-            // allocating a reversed child list at every visited box.
-            box.children |> List.fold (fun found child ->
+            // The topmost hit in paint order: positioned children paint above in-flow ones
+            // (negative z-index below them, positive above z-index auto/0), and within a layer
+            // later siblings above earlier ones. Source order alone let TodoMVC's label take the
+            // click meant for the transparent absolutely positioned checkbox under the circle.
+            let layer (child: MLayoutBox) =
+                match child.style.Position with
+                | Browser.Style.Static -> struct (0, 0)
+                | _ ->
+                    match child.style.ZIndex with
+                    | Some z when z < 0 -> struct (-1, z)
+                    | Some z when z > 0 -> struct (2, z)
+                    | _ -> struct (1, 0)
+            let mutable best = None
+            let mutable bestLayer = struct (System.Int32.MinValue, 0)
+            for child in box.children do
                 match hitTest x y child boxX boxY with
-                | Some nodeId when nodeId > 0 -> Some nodeId
-                | _ -> found) None
+                | Some nodeId when nodeId > 0 ->
+                    let l = layer child
+                    let struct (r, z) = l
+                    let struct (br, bz) = bestLayer
+                    if r > br || (r = br && z >= bz) then
+                        best <- Some nodeId
+                        bestLayer <- l
+                | _ -> ()
+            best
         else None
     match hitChild with
     | Some _ -> hitChild

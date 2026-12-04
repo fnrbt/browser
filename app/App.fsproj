@@ -2,17 +2,13 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
+    <FSharpCoreImplicitPackageVersion>10.1.403</FSharpCoreImplicitPackageVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
-    <!-- UI framework (ported from widgets) -->
-    <Compile Include="src/Ui/Reactive.fs" />
-    <Compile Include="src/Ui/Widget.fs" />
-    <Compile Include="src/Ui/Menu.fs" />
-    <Compile Include="src/Ui/Layout.fs" />
-    <Compile Include="src/Ui/Render.fs" />
     <!-- Key mapping -->
     <Compile Include="src/KeyMap.fs" />
+    <Compile Include="src/Shell/Pointer.fs" />
     <!-- Browser chrome -->
     <Compile Include="src/Shell/TextField.fs" />
     <Compile Include="src/Chrome.fs" />
@@ -61,7 +57,7 @@
     <Compile Include="src/Main.fs" />
   </ItemGroup>
   <ItemGroup>
-    <!-- Rbt.Widgets and the engine look for the UI font next to the binary. -->
+    <!-- The browser engine looks for the UI font next to the binary. -->
     <Content Include="assets/NotoSans-Regular.ttf" Link="NotoSans-Regular.ttf" CopyToOutputDirectory="PreserveNewest" />
     <!-- Image fixtures of the <img> load / error tests (ChromeTests, SimTests). -->
     <Content Include="assets/test-images/*" Link="test-images/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
@@ -70,9 +66,10 @@
     <EmbeddedResource Include="src/WebAssembly.js" LogicalName="Browser.WebAssembly.js" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Rbt.Widgets" Version="0.2.5" />
-    <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
-    <PackageReference Include="Rbt.Wisp" Version="0.1.1" />
+    <PackageReference Include="Rbt.Renderer" Version="0.1.17" />
+    <PackageReference Include="Rbt.Platform" Version="0.1.0" />
+    <PackageReference Include="Rbt.Wisp" Version="0.2.6-tk86.2" />
+    <PackageReference Include="Rbt.Wisp.PdfView" Version="0.2.6-tk86.2" />
     <ProjectReference Include="../platform/Platform.fsproj" />
     <ProjectReference Include="../engine/Engine.fsproj" />
     <ProjectReference Include="../engine/host/Engine.Host.fsproj" />

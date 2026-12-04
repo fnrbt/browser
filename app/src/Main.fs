@@ -595,6 +595,8 @@ let main argv =
         let chromePassed = App.Sim.ChromeTests.runChromeRenderSmokeOnly()
         let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
         if chromePassed && jsRtPassed then 0 else 1
+    elif argv.Length = 1 && argv.[0] = "--chrome-shell-test" then
+        if App.Sim.ChromeTests.runChromeShellOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--webfont-async-test" then
         if App.Sim.ChromeTests.runWebFontAsyncOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-jsruntime-test" then

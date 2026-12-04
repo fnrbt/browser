@@ -4903,6 +4903,10 @@ let private registerThinDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : uni
         (Js.Compile.Compile.DomTernaryDelegate(fun node mode chain -> Browser.DomCommandRing.queryAllCountFlush node mode chain))
     Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_query_all_nth"
         (Js.Compile.Compile.DomUnaryDelegate(fun idx -> Browser.DomCommandRing.queryAllNthFlush idx))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_form_value_get"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.formValueGetFlush node))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_form_value_set"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node chain -> Browser.DomCommandRing.formValueSetFlush node chain))
     Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_inner_html_get"
         (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.innerHtmlGetFlush node))
     Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_inner_html_set"
@@ -5829,7 +5833,9 @@ let dispatchClickToJs
         eprintfn "[js-bridge] host click dispatch error: %s" ex.Message
         Some true
 
-let dispatchKeyToJs (eventType: string) (key: string) (ctrlDown: bool) (shiftDown: bool) (onMutated: unit -> unit) : bool option =
+/// A key event targets the focused element (`focused`, its handle), or the document (0) when
+/// nothing is focused: listeners on an input saw no keydown at all (React's onKeyDown).
+let dispatchKeyToJs (focused: int option) (eventType: string) (key: string) (ctrlDown: bool) (shiftDown: bool) (onMutated: unit -> unit) : bool option =
     match currentRegion with
     | None -> None
     | Some region ->
@@ -5844,7 +5850,8 @@ let dispatchKeyToJs (eventType: string) (key: string) (ctrlDown: bool) (shiftDow
         let mods =
             (if ctrlDown then Browser.NativeBridge.ModifierFlags.Ctrl else 0us)
             ||| (if shiftDown then Browser.NativeBridge.ModifierFlags.Shift else 0us)
-        Browser.NativeBridge.sendKeyboardEvent region subType 0 0 0 0us mods key |> ignore
+        let target = defaultArg focused 0
+        Browser.NativeBridge.sendKeyboardEvent region subType 0 target target 0us mods key |> ignore
         runTick()
         onMutated ()
         Some (not lastEventDefaultPrevented)

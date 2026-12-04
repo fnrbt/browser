@@ -3,7 +3,7 @@ module App.Sim.ChromeTests
 
 open Rbt.Renderer
 open Platform
-open Rbt.Widgets.Platform
+open Rbt.Platform
 open App.Sim.SimWindow
 open App.Sim.ImageCompare
 open App.BrowserApp
@@ -9591,6 +9591,18 @@ let private testUrlBarTypingNavigates () =
         for keycode in [ 38; 60; 56; 57; 22 ] do
             TestHelpers.sendInput state (KeyDown(keycode, 0u)) |> ignore
             TestHelpers.sendInput state (KeyUp(keycode, 0u)) |> ignore
+        let input ev = TestHelpers.sendInput state ev |> ignore
+        let press key = input (KeyDown(key, 0u)); input (KeyUp(key, 0u))
+        input (KeyDown(37, 0u))
+        press 22
+        let deleted = state.Chrome.UrlInput.Peek()
+        press 52
+        input (KeyDown(50, 0u))
+        press 52
+        input (KeyUp(50, 0u))
+        let redone = state.Chrome.UrlInput.Peek()
+        press 52
+        input (KeyUp(37, 0u))
         let typed = state.Chrome.UrlInput.Peek()
         TestHelpers.sendInput state (KeyDown(36, 0u)) |> ignore
         TestHelpers.sendInput state (KeyUp(36, 0u)) |> ignore
@@ -9599,8 +9611,8 @@ let private testUrlBarTypingNavigates () =
         TestHelpers.sendInput state (MouseButton(0, true, 200.0, 200.0)) |> ignore
         let blurred = Wisp.Layout.Focus.currentId.Peek() <> state.Chrome.UrlInputFocusId
 
-        let passed = focused && typed = "a.b" && navigated.Value = "https://a.b" && blurred
-        passed, sprintf "focused=%b typed=%s navigated=%s blurred=%b" focused typed navigated.Value blurred
+        let passed = focused && deleted = "a." && redone = deleted && typed = "a.b" && navigated.Value = "https://a.b" && blurred
+        passed, sprintf "focused=%b deleted=%s redone=%s typed=%s navigated=%s blurred=%b" focused deleted redone typed navigated.Value blurred
     )
 
 let private testTabStripButtons () =
@@ -9699,6 +9711,29 @@ let private testDevToolsConsoleEntries () =
         passed, sprintf "panel=%d" panelPx
     )
 
+let private testDevToolsConsoleScroll () =
+    test "DevTools clips overflowing console rows and reveals them on wheel scroll" (fun () ->
+        let state = TestHelpers.createTestBrowser 600 500 "<html><body>Page</body></html>"
+        let dt = state.DevTools.Value
+        dt.IsOpen.Value <- true
+        dt.ConsoleEntries.Value <-
+            [ for i in 1 .. 40 ->
+                { Level = if i > 34 then "error" else "log"
+                  Message = "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"; Timestamp = float i } ]
+        let color = Color.rgb 255uy 100uy 100uy
+        let before = TestHelpers.renderToFb state
+        TestHelpers.sendInput state (MouseMove(80.0, 400.0)) |> ignore
+        TestHelpers.sendInput state (MouseScroll(0.0, 60.0)) |> ignore
+        let after = TestHelpers.renderToFb state
+        let hidden = countColor before 0 0 600 500 color 15
+        let revealed = countColor after 0 300 600 200 color 15
+        let leaked = countColor after 0 62 600 200 color 15
+        TestHelpers.sendInput state (MouseScroll(0.0, -2.0)) |> ignore
+        let back = TestHelpers.renderToFb state
+        let remaining = countColor back 0 300 600 200 color 15
+        hidden = 0 && revealed > 50 && leaked = 0 && remaining = 0,
+        sprintf "red pixels before=%d, at bottom=%d, above the panel=%d, after scrolling back=%d" hidden revealed leaked remaining)
+
 let private testDevToolsNetworkEntries () =
     test "DevTools network tab shows entries" (fun () ->
         let html = "<html><body>Hello</body></html>"
@@ -9732,24 +9767,20 @@ let private testContextMenuRightClick () =
     test "Right-click opens context menu" (fun () ->
         let html = "<html><body style='background:white;margin:0'><div style='width:100%;height:300px;background:white'>Content</div></body></html>"
         let state = TestHelpers.createTestBrowser 400 400 html
-        let beforeMenu = state.ContextMenu.IsSome
+        let beforeMenu = state.ContextMenu.Peek().IsSome
 
         // Right-click in content area (below chrome at y=62)
         TestHelpers.sendInput state (MouseButton(2, true, 200.0, 200.0)) |> ignore
 
-        let afterMenu = state.ContextMenu.IsSome
-        let menuOpen =
-            match state.ContextMenu with
-            | Some ctx -> ctx.MenuState.IsOpen.Value
-            | None -> false
+        let afterMenu = state.ContextMenu.Peek().IsSome
 
         // Render with context menu
         let fb = TestHelpers.renderToFb state
         writePng "/tmp/sim-context-menu.png" fb
 
-        eprintfn "  before=%b after=%b menuOpen=%b" beforeMenu afterMenu menuOpen
-        let passed = not beforeMenu && afterMenu && menuOpen
-        passed, sprintf "before=%b after=%b open=%b" beforeMenu afterMenu menuOpen
+        let menuColor = Color.rgb 35uy 35uy 45uy
+        let painted = countColor fb 200 200 200 150 menuColor 6
+        not beforeMenu && afterMenu && painted > 100, sprintf "before=%b after=%b menu pixels=%d" beforeMenu afterMenu painted
     )
 
 let private testContextMenuDismissOnClick () =
@@ -9759,15 +9790,33 @@ let private testContextMenuDismissOnClick () =
 
         // Open context menu
         TestHelpers.sendInput state (MouseButton(2, true, 200.0, 200.0)) |> ignore
-        let menuAfterOpen = state.ContextMenu.IsSome
+        let menuAfterOpen = state.ContextMenu.Peek().IsSome
 
         // Left-click to dismiss
         TestHelpers.sendInput state (MouseButton(0, true, 50.0, 50.0)) |> ignore
-        let menuAfterClick = state.ContextMenu.IsSome
+        let menuAfterClick = state.ContextMenu.Peek().IsSome
 
         let passed = menuAfterOpen && not menuAfterClick
         passed, sprintf "open=%b dismissed=%b" menuAfterOpen (not menuAfterClick)
     )
+
+let private testContextMenuActions () =
+    test "Disabled context row does not run; Reload runs and dismisses the menu" (fun () ->
+        let state = TestHelpers.createTestBrowser 480 360 "<html><body>Page</body></html>"
+        let mutable reloaded = false
+        let mutable wentBack = false
+        state.Callbacks <-
+            { state.Callbacks with OnBack = (fun () -> wentBack <- true); OnReload = (fun () -> reloaded <- true) }
+        let input ev = TestHelpers.sendInput state ev |> ignore
+        input (MouseButton(2, true, 150.0, 100.0))
+        input (MouseButton(2, false, 150.0, 100.0))
+        TestHelpers.renderFull state |> ignore
+        input (MouseButton(0, true, 170.0, 112.0))
+        input (MouseButton(0, false, 170.0, 112.0))
+        let stayedOpen = state.ContextMenu.Peek().IsSome
+        input (MouseButton(0, true, 170.0, 154.0))
+        not wentBack && stayedOpen && reloaded && state.ContextMenu.Peek().IsNone,
+        sprintf "back called=%b, disabled row stayed open=%b, reload called=%b" wentBack stayedOpen reloaded)
 
 let private testContextMenuDismissOnEscape () =
     test "Escape dismisses context menu" (fun () ->
@@ -9776,12 +9825,12 @@ let private testContextMenuDismissOnEscape () =
 
         // Open context menu
         TestHelpers.sendInput state (MouseButton(2, true, 200.0, 200.0)) |> ignore
-        let menuAfterOpen = state.ContextMenu.IsSome
+        let menuAfterOpen = state.ContextMenu.Peek().IsSome
 
         // Press Escape (keycode 9)
         TestHelpers.sendInput state (KeyDown(9, 0u)) |> ignore
         TestHelpers.sendInput state (KeyUp(9, 0u)) |> ignore
-        let menuAfterEsc = state.ContextMenu.IsSome
+        let menuAfterEsc = state.ContextMenu.Peek().IsSome
 
         let passed = menuAfterOpen && not menuAfterEsc
         passed, sprintf "open=%b dismissed=%b" menuAfterOpen (not menuAfterEsc)
@@ -10242,6 +10291,29 @@ let private testBookmarkBarPopulates () =
         passed, sprintf "items=%d titles=%A" items.Length titles
     )
 
+let private testEmbeddedPdfPageNavigation () =
+    test "Embedded PDF paints both pages and preserves page navigation" (fun () ->
+        let path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), System.Guid.NewGuid().ToString("N") + ".pdf")
+        try
+            let pdf = Rbt.Pdf.Doc.create ()
+            for color in [ "1 0 0"; "0 0 1" ] do
+                Rbt.Pdf.Doc.addPage pdf (100.0, 100.0) [] [] [ Rbt.Pdf.Draw.Raw(color + " rg 0 0 100 100 re f") ]
+                |> ignore
+            Rbt.Pdf.Doc.save pdf path
+            let state = TestHelpers.createTestBrowser 600 500 "<html><body>Page</body></html>"
+            state.Callbacks.OnNavigate(System.Uri(path).AbsoluteUri)
+            let count fb color = countColor fb 0 140 600 360 color 8
+            let first = TestHelpers.renderToFb state
+            TestHelpers.sendInput state (KeyDown(114, 0u)) |> ignore
+            TestHelpers.sendInput state (KeyUp(114, 0u)) |> ignore
+            let second = TestHelpers.renderToFb state
+            let red1, blue1 = count first Color.red, count first Color.blue
+            let red2, blue2 = count second Color.red, count second Color.blue
+            red1 > 1000 && blue1 = 0 && red2 = 0 && blue2 > 1000,
+            sprintf "page one (red=%d blue=%d), page two (red=%d blue=%d)" red1 blue1 red2 blue2
+        finally
+            System.IO.File.Delete(path))
+
 // =============================================================================
 // Runner
 // =============================================================================
@@ -10294,12 +10366,14 @@ let runAll () =
     printfn "--- DevTools Panel ---"
     testDevToolsPanelRender()
     testDevToolsConsoleEntries()
+    testDevToolsConsoleScroll()
     testDevToolsNetworkEntries()
 
     printfn ""
     printfn "--- Context Menus ---"
     testContextMenuRightClick()
     testContextMenuDismissOnClick()
+    testContextMenuActions()
     testContextMenuDismissOnEscape()
 
     printfn ""
@@ -10334,6 +10408,10 @@ let runAll () =
     testSettingsPersistence()
     testProxyConfig()
     testSettingsRender()
+
+    printfn ""
+    printfn "--- PDF Viewer ---"
+    testEmbeddedPdfPageNavigation()
 
     printfn ""
     printfn "--- Adblock ---"
@@ -10373,6 +10451,28 @@ let runChromeRenderSmokeOnly () =
     testChromeRendersWithContent()
     testViewportHeightRootClipping()
     testStyleBlocksAreFaultIsolated()
+    results |> List.forall (fun r -> r.Passed)
+
+let runChromeShellOnly () =
+    results <- []
+    testChromeRendersWithContent()
+    testKeyboardCtrlL()
+    testUrlBarTypingNavigates()
+    testTabStripButtons()
+    testDevToolsPanelRender()
+    testDevToolsConsoleEntries()
+    testDevToolsConsoleScroll()
+    testDevToolsNetworkEntries()
+    testContextMenuRightClick()
+    testContextMenuDismissOnClick()
+    testContextMenuActions()
+    testContextMenuDismissOnEscape()
+    testStatusBarLoading()
+    testStatusBarHoverLink()
+    testBookmarkBarPopulates()
+    testSettingsCtrlComma()
+    testSettingsRender()
+    testEmbeddedPdfPageNavigation()
     results |> List.forall (fun r -> r.Passed)
 
 let runWebFontAsyncOnly () =

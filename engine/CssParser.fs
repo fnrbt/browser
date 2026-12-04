@@ -1792,7 +1792,10 @@ let private parseColorMixWith (parseColor: string -> (byte * byte * byte * byte)
 /// Parse a color from string (hex, named, rgb/rgba, hsl/hsla, hwb, oklab/oklch, lab/lch, color(), color-mix())
 let rec parseColorValue (s: string) : (byte * byte * byte * byte) option =
     let s = s.Trim().ToLowerInvariant()
-    if s.StartsWith("#") then
+    // A '#' that is not all hex digits is an invalid color, not an exception (svelte.dev's gradient
+    // stops reached Convert.ToByte with one and the whole page failed to render).
+    if s.StartsWith("#") && not (s.Substring(1) |> Seq.forall System.Uri.IsHexDigit) then None
+    elif s.StartsWith("#") then
         let hex = s.Substring(1)
         match hex.Length with
         | 3 ->

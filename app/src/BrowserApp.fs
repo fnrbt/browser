@@ -4,20 +4,13 @@ module App.BrowserApp
 open System
 open Rbt.Pdf
 open Rbt.Renderer
-open Platform
-open Rbt.Widgets.Platform
-open Rbt.Widgets.Composit.Ui.Reactive
-open Rbt.Widgets.Composit.Ui.Widget
-open Rbt.Widgets.Composit.Ui.Layout
-open Rbt.Widgets.Composit.Ui.Render
-open Rbt.Widgets.Composit.Ui.Menu
+open Rbt.Platform
+open Wisp.Reactive
+open Wisp.Layout
+open App.Shell.Pointer
+open App.Shell.TextField
 open App.Chrome
 open App.BrowserDomBridge
-
-module PdfViewer = Rbt.Widgets.PdfViewer
-
-// The Wisp chrome and the remaining Composit widgets each track focus; keep them exclusive.
-do App.Shell.TextField.onFocusTaken <- fun () -> Focus.clear()
 
 
 let private asyncDebugEnabled = Environment.GetEnvironmentVariable("JS_ASYNC_DEBUG") = "1"
@@ -143,7 +136,40 @@ let private createX11Window title width height : IWindow =
         member _.RequestRedraw() = window.RequestRedraw()
         member _.SetTimeout(delay, callback) = window.SetTimeout(delay, callback)
         member _.ClearTimeout(id) = window.ClearTimeout(id)
-        member _.Close() = window.Close() }
+        member _.Close() = window.Close()
+        member _.SetCursor(name) = window.SetCursor(name)
+        member _.HasServerDecorations = window.HasServerDecorations
+        member _.InteractiveMove() = window.InteractiveMove()
+        member _.SetMinimized() = window.SetMinimized()
+        member _.ToggleMaximize() = window.ToggleMaximize()
+        member _.SetTitle(title) = window.SetTitle(title) }
+
+let mutable private waylandBackend = false
+
+// WaylandWindow.RequestRedraw renders on the calling thread when no frame is in flight (Rbt.Platform
+// 0.1.0). The browser asks for redraws from other threads (control pump, WakeDriver from timers and
+// tasks) - that ran the render handler, paint and the JS VM concurrently with the event loop (paint's
+// shared stacks broke: "Stack empty"; the VM segfaulted) - and from inside its own render handler,
+// which recursed until the stack overflowed. Every request is posted through SetTimeout (thread-safe,
+// runs on the loop) and rendered from there; at most one is outstanding.
+let private loopThreadRedraws (window: IWindow) : IWindow =
+    let mutable posted = 0
+    { new IWindow with
+        member _.Run(onInput, onRender) = window.Run(onInput, onRender)
+        member _.RequestRedraw() =
+            if Threading.Interlocked.Exchange(&posted, 1) = 0 then
+                window.SetTimeout(0, fun () ->
+                    Threading.Volatile.Write(&posted, 0)
+                    window.RequestRedraw()) |> ignore
+        member _.SetTimeout(delay, callback) = window.SetTimeout(delay, callback)
+        member _.ClearTimeout(id) = window.ClearTimeout(id)
+        member _.Close() = window.Close()
+        member _.SetCursor(name) = window.SetCursor(name)
+        member _.HasServerDecorations = window.HasServerDecorations
+        member _.InteractiveMove() = window.InteractiveMove()
+        member _.SetMinimized() = window.SetMinimized()
+        member _.ToggleMaximize() = window.ToggleMaximize()
+        member _.SetTitle(title) = window.SetTitle(title) }
 
 let private createWindow (title: string) (width: int) (height: int) : IWindow =
     // Try Wayland first
@@ -152,7 +178,8 @@ let private createWindow (title: string) (width: int) (height: int) : IWindow =
         try
             let w = WaylandWindow.WaylandWindow.Create(title, width, height)
             eprintfn "[backend] Wayland (WAYLAND_DISPLAY=%s)" waylandDisplay
-            w
+            waylandBackend <- true
+            loopThreadRedraws w
         with ex ->
             eprintfn "[backend] Wayland failed (%s), falling back to X11" ex.Message
             createX11Window title width height
@@ -419,12 +446,14 @@ let private tryFindBodyProbe (rootOpt: Browser.MutableDom.DomNode option) =
 // Context menu state
 // =============================================================================
 
+type MenuEntry =
+    | MenuAction of label: string * shortcut: string * action: (unit -> unit) option
+    | MenuSeparator
+
 type ContextMenuState = {
-    MenuState: Rbt.Widgets.Composit.Ui.Menu.PulldownMenuState
-    Items: Rbt.Widgets.Composit.Ui.Menu.MenuItem list
+    Items: MenuEntry list
     X: float
     Y: float
-    HitLink: string option
 }
 
 // =============================================================================
@@ -481,94 +510,93 @@ module DevToolsColors =
     let statusOk = Color.rgb 100uy 200uy 100uy
     let statusErr = Color.rgb 255uy 100uy 100uy
 
-let renderDevToolsPanel (dt: DevToolsState) : Widget =
+let private renderDevToolsPanel (dt: DevToolsState) : Element =
+    let scrollPanel (offset: Signal<float>) (rows: Element) =
+        let viewport = scrollView offset rows
+        viewport.OnScroll <- Some(fun dy ->
+            let limit = max 0.0 (rows.Size.H - viewport.Size.H)
+            offset.Value <- max 0.0 (min limit (offset.Peek() - dy)))
+        viewport
+
     let tabButton label tab =
-        let hovered = signal false
-        dynamic (fun () ->
-            let isActive = dt.ActiveTab.Value = tab
-            let bg = if isActive then DevToolsColors.tabActive elif hovered.Value then DevToolsColors.tabBg else DevToolsColors.panelBg
-            let tc = if isActive then DevToolsColors.tabText else DevToolsColors.tabTextDim
-            hoverable (fun h -> hovered.Value <- h)
-                (clickable (fun () -> dt.ActiveTab.Value <- tab)
-                    (box bg (padXY 12.0 6.0 (textStyled 12.0 tc label)))))
+        let hovered = ref false
+        let bg () =
+            if dt.ActiveTab.Peek() = tab then DevToolsColors.tabActive
+            elif hovered.Value then DevToolsColors.tabBg else DevToolsColors.panelBg
+        let label =
+            dyn (fun () -> dt.ActiveTab.Value) (fun () ->
+                let color = if dt.ActiveTab.Peek() = tab then DevToolsColors.tabText else DevToolsColors.tabTextDim
+                text 12.0 color label)
+        hoverable (fun h -> hovered.Value <- h)
+            (clickable (fun () -> dt.ActiveTab.Value <- tab)
+                (backgroundf bg (padXY 12.0 6.0 label)))
     let closeButton =
         let hovered = signal false
-        dynamic (fun () ->
-            let tc = if hovered.Value then DevToolsColors.tabText else DevToolsColors.tabTextDim
-            hoverable (fun h -> hovered.Value <- h)
-                (clickable (fun () -> dt.IsOpen.Value <- false)
-                    (padXY 8.0 6.0 (textStyled 12.0 tc "\u2715"))))
+        hoverable (fun h -> hovered.Value <- h)
+            (clickable (fun () -> dt.IsOpen.Value <- false)
+                (padXY 8.0 6.0 (
+                    dyn (fun () -> hovered.Value) (fun () ->
+                        let color = if hovered.Peek() then DevToolsColors.tabText else DevToolsColors.tabTextDim
+                        text 12.0 color "\u2715"))))
     let tabBar =
-        box DevToolsColors.tabBg (
-            rowAlign MStart CCenter 0.0 [
+        background DevToolsColors.tabBg (
+            rowA MStart CCenter 0.0 [
                 tabButton "Console" ConsoleTab
                 tabButton "Network" NetworkTab
-                expanded empty
+                expanded 1 (Element())
                 closeButton
             ])
     let content =
-        dynamic (fun () ->
-            match dt.ActiveTab.Value with
+        dyn (fun () -> dt.ActiveTab.Value) (fun () ->
+            match dt.ActiveTab.Peek() with
             | ConsoleTab ->
-                let entries = dt.ConsoleEntries.Value
-                if entries.IsEmpty then
-                    pad 8.0 (textStyled 12.0 DevToolsColors.tabTextDim "No console output")
-                else
-                    let scrollY = dt.ConsoleScrollY
-                    scrollWith false true (signal 0.0) scrollY (
-                        column [
-                            for entry in entries ->
-                                let color =
-                                    match entry.Level with
-                                    | "warn" -> DevToolsColors.warnText
-                                    | "error" -> DevToolsColors.errorText
-                                    | _ -> DevToolsColors.logText
-                                padXY 8.0 2.0 (textStyled 11.0 color entry.Message)
-                        ])
+                scrollPanel dt.ConsoleScrollY (
+                    dyn (fun () -> dt.ConsoleEntries.Value) (fun () ->
+                        match dt.ConsoleEntries.Peek() with
+                        | [] -> padding 8.0 (text 12.0 DevToolsColors.tabTextDim "No console output")
+                        | entries ->
+                            column [
+                                for entry in entries ->
+                                    let color =
+                                        match entry.Level with
+                                        | "warn" -> DevToolsColors.warnText
+                                        | "error" -> DevToolsColors.errorText
+                                        | _ -> DevToolsColors.logText
+                                    padXY 8.0 2.0 (text 11.0 color entry.Message)
+                            ]))
             | NetworkTab ->
-                let entries = dt.NetworkEntries.Value
-                if entries.IsEmpty then
-                    pad 8.0 (textStyled 12.0 DevToolsColors.tabTextDim "No network requests")
-                else
-                    let scrollY = dt.NetworkScrollY
-                    scrollWith false true (signal 0.0) scrollY (
-                        column [
-                            // Header row
-                            yield box DevToolsColors.tabBg (
-                                padXY 8.0 4.0 (
-                                    rowAlign MStart CCenter 0.0 [
-                                        sizedW 48.0 (textStyled 11.0 DevToolsColors.tabTextDim "Status")
-                                        sizedW 50.0 (textStyled 11.0 DevToolsColors.tabTextDim "Method")
-                                        expanded (textStyled 11.0 DevToolsColors.tabTextDim "URL")
-                                        sizedW 70.0 (textStyled 11.0 DevToolsColors.tabTextDim "Size")
-                                        sizedW 60.0 (textStyled 11.0 DevToolsColors.tabTextDim "Time")
-                                    ]))
-                            for entry in entries ->
-                                let statusColor = if entry.Status >= 200 && entry.Status < 400 then DevToolsColors.statusOk else DevToolsColors.statusErr
-                                let sizeStr =
-                                    if entry.Size >= 1024 then sprintf "%.1f KB" (float entry.Size / 1024.0)
-                                    else sprintf "%d B" entry.Size
-                                let timeStr =
-                                    match entry.EndTime with
-                                    | Some endT -> sprintf "%.0f ms" (endT - entry.StartTime)
-                                    | None -> "..."
-                                padXY 8.0 3.0 (
-                                    rowAlign MStart CCenter 0.0 [
-                                        sizedW 48.0 (textStyled 11.0 statusColor (string entry.Status))
-                                        sizedW 50.0 (textStyled 11.0 DevToolsColors.logText entry.Method)
-                                        expanded (textStyled 11.0 DevToolsColors.urlText (
-                                            if entry.Url.Length > 80 then entry.Url.Substring(0, 77) + "..." else entry.Url))
-                                        sizedW 70.0 (textStyled 11.0 DevToolsColors.logText sizeStr)
-                                        sizedW 60.0 (textStyled 11.0 DevToolsColors.logText timeStr)
-                                    ])
-                        ]))
-
-    box DevToolsColors.panelBg (
-        column [
-            sizedH 1.0 (box DevToolsColors.border empty)
+                scrollPanel dt.NetworkScrollY (
+                    dyn (fun () -> dt.NetworkEntries.Value) (fun () ->
+                        match dt.NetworkEntries.Peek() with
+                        | [] -> padding 8.0 (text 12.0 DevToolsColors.tabTextDim "No network requests")
+                        | entries ->
+                            let row statusColor status methodName url size time =
+                                rowA MStart CCenter 0.0 [
+                                    fixedWidth 48.0 (text 11.0 statusColor status)
+                                    fixedWidth 50.0 (text 11.0 DevToolsColors.logText methodName)
+                                    expanded 1 (text 11.0 DevToolsColors.urlText url)
+                                    fixedWidth 70.0 (text 11.0 DevToolsColors.logText size)
+                                    fixedWidth 60.0 (text 11.0 DevToolsColors.logText time)
+                                ]
+                            columnA MStart CStretch 0.0 [
+                                yield background DevToolsColors.tabBg (
+                                    padXY 8.0 4.0 (row DevToolsColors.tabTextDim "Status" "Method" "URL" "Size" "Time"))
+                                for entry in entries ->
+                                    let statusColor = if entry.Status >= 200 && entry.Status < 400 then DevToolsColors.statusOk else DevToolsColors.statusErr
+                                    let size = if entry.Size >= 1024 then sprintf "%.1f KB" (float entry.Size / 1024.0) else sprintf "%d B" entry.Size
+                                    let time =
+                                        match entry.EndTime with
+                                        | Some endT -> sprintf "%.0f ms" (endT - entry.StartTime)
+                                        | None -> "..."
+                                    let url = if entry.Url.Length > 80 then entry.Url.Substring(0, 77) + "..." else entry.Url
+                                    padXY 8.0 3.0 (row statusColor (string entry.Status) entry.Method url size time)
+                            ])))
+    background DevToolsColors.panelBg (
+        columnA MStart CStretch 0.0 [
+            hrule 1.0 DevToolsColors.border
             tabBar
-            sizedH 1.0 (box DevToolsColors.border empty)
-            sizedH 200.0 (expanded content)
+            hrule 1.0 DevToolsColors.border
+            heightBox 200.0 content
         ])
 
 // =============================================================================
@@ -596,9 +624,6 @@ type SettingsState = {
     ProxyHost: Signal<string>
     ProxyPort: Signal<string>
     AdblockEnabled: Signal<bool>
-    // Focus IDs for text inputs
-    ProxyHostFocusId: int
-    ProxyPortFocusId: int
 }
 
 let createSettingsState () : SettingsState = {
@@ -609,8 +634,6 @@ let createSettingsState () : SettingsState = {
     ProxyHost = signal ""
     ProxyPort = signal ""
     AdblockEnabled = signal true
-    ProxyHostFocusId = Focus.allocId()
-    ProxyPortFocusId = Focus.allocId()
 }
 
 module SettingsColors =
@@ -626,6 +649,14 @@ module SettingsColors =
     let checkboxOn = Color.rgb 100uy 180uy 100uy
     let checkboxOff = Color.rgb 80uy 80uy 90uy
 
+type BrowserFrame = {
+    Root: Element
+    ChromeSlot: Element
+    PageArea: Element
+    Status: Signal<bool * string>
+    Pdf: RefSignal<(PdfViewer.ViewerState * string) option>
+}
+
 type BrowserState = {
     Chrome: ChromeState
     mutable Width: int
@@ -633,8 +664,8 @@ type BrowserState = {
     mutable VmContentHeightOverride: int option
     mutable LongWasmTestOnNextDocument: bool
     mutable ColdWasmOnNextDocument: (string * string) option
-    mutable UILayout: LayoutNode option
-    mutable LastUiHover: (bool -> unit) option
+    mutable Frame: BrowserFrame option
+    ShellPointer: Pointer
     mutable LastMouse: float * float
     mutable ContentViewport: ContentBounds option
     mutable RootScrollDrag: float option
@@ -661,7 +692,7 @@ type BrowserState = {
     mutable ActiveTabId: int
     mutable NextTabId: int
     // Context menu
-    mutable ContextMenu: ContextMenuState option
+    ContextMenu: RefSignal<ContextMenuState option>
     // DevTools
     mutable DevTools: DevToolsState option
     // Settings
@@ -681,7 +712,8 @@ let inline private getActiveTab (state: BrowserState) : TabState =
     state.Tabs.[state.ActiveTabId]
 
 let private vmViewportHeight (state: BrowserState) =
-    defaultArg state.VmContentHeightOverride (state.Height - int Chrome.chromeHeight)
+    defaultArg state.VmContentHeightOverride
+        (match state.ContentViewport with Some b -> int b.Height | None -> state.Height - int (Chrome.currentHeight ()))
 
 let private createBrowserState width height =
     let tab0 = createTabState()
@@ -692,8 +724,8 @@ let private createBrowserState width height =
         VmContentHeightOverride = None
         LongWasmTestOnNextDocument = false
         ColdWasmOnNextDocument = None
-        UILayout = None
-        LastUiHover = None
+        Frame = None
+        ShellPointer = Pointer()
         LastMouse = (0.0, 0.0)
         ContentViewport = None
         RootScrollDrag = None
@@ -713,7 +745,7 @@ let private createBrowserState width height =
         Tabs = Map.ofList [ (0, tab0) ]
         ActiveTabId = 0
         NextTabId = 1
-        ContextMenu = None
+        ContextMenu = refSignal None
         DevTools = Some (createDevToolsState())
         Settings = Some (createSettingsState())
         EnableBrowserTestRuntime = false
@@ -1181,12 +1213,12 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             // Wire scroll callbacks
             BrowserDomBridge.scrollToCallback <- Some (fun _x y ->
                 recordMeasurementEffect (sprintf "scroll:false:%g:%g" _x y)
-                let viewportH = float (state.Height - int Chrome.chromeHeight)
+                let viewportH = float (state.Height - int (Chrome.currentHeight ()))
                 let maxOffset = max 0.0 (tab.ContentHeight * state.ZoomLevel - viewportH)
                 tab.ContentScrollY.Value <- max 0.0 (min maxOffset y))
             BrowserDomBridge.scrollByCallback <- Some (fun _x dy ->
                 recordMeasurementEffect (sprintf "scroll:true:%g:%g" _x dy)
-                let viewportH = float (state.Height - int Chrome.chromeHeight)
+                let viewportH = float (state.Height - int (Chrome.currentHeight ()))
                 let maxOffset = max 0.0 (tab.ContentHeight * state.ZoomLevel - viewportH)
                 tab.ContentScrollY.Value <- max 0.0 (min maxOffset (tab.ContentScrollY.Peek() + dy)))
             BrowserDomBridge.scrollIntoViewCallback <- Some (fun handle ->
@@ -1235,7 +1267,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                 goForwardRef state ())
             // Wire viewport size callbacks
             BrowserDomBridge.getViewportWidthCallback <- Some (fun () -> state.Width)
-            BrowserDomBridge.getViewportHeightCallback <- Some (fun () -> state.Height - int Chrome.chromeHeight)
+            BrowserDomBridge.getViewportHeightCallback <- Some (fun () -> state.Height - int (Chrome.currentHeight ()))
             let debugBrowser =
                 match System.Environment.GetEnvironmentVariable("JS_BROWSER_DEBUG") with
                 | null
@@ -1418,7 +1450,7 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
                 state.WakeDriver()
         let onFailure (ex: exn) =
             if tab.VmGeneration = generation then
-                let font = font()
+                let font = Font.regular ()
                 tab.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 ("Document failed: " + ex.Message), Solid Color.red) ]
                 tab.VmTitle <- "Document failed: " + ex.Message
                 tab.VmFrameReady <- false
@@ -1470,7 +1502,7 @@ let private loadPdfIntoTab (state: BrowserState) (tab: TabState) (url: string) (
         tab.ContentDirty <- false
     with ex ->
         eprintfn "PDF load error: %s" ex.Message
-        let font = font()
+        let font = Font.regular ()
         tab.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 ("Failed to load PDF: " + ex.Message), Solid Color.red) ]
         tab.ContentDirty <- false
 
@@ -1905,7 +1937,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
         with ex ->
             eprintfn "HTML render error: %O" ex
             if measurementInputs.IsSome then reraise()
-            let font = font()
+            let font = Font.regular ()
             tab.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 (sprintf "Render error: %s" ex.Message), Solid Color.red) ]
 
 let private showVmDiagnostics (state: BrowserState) (tab: TabState) =
@@ -2174,7 +2206,7 @@ let private dispatchKeyToJs (state: BrowserState) (eventType: string) (key: stri
     | None -> None
     | Some _ ->
         App.EngineAttribution.time "dotnet.js" (fun () ->
-            BrowserDomBridge.dispatchKeyToJs eventType key ctrlDown shiftDown (fun () ->
+            BrowserDomBridge.dispatchKeyToJs tab.FocusedHandle eventType key ctrlDown shiftDown (fun () ->
                 tab.ContentDirty <- true))
 
 let private dispatchSimpleEventToJs (state: BrowserState) (targetNode: Browser.MutableDom.DomNode) (eventType: string) =
@@ -2390,7 +2422,8 @@ let private sendVmInput (state: BrowserState) tab input =
     pending
 
 let private vmContentPoint (state: BrowserState) (x: float) (y: float) =
-    x / state.ZoomLevel, (y - Chrome.chromeHeight) / state.ZoomLevel
+    let top = match state.ContentViewport with Some b -> b.Y | None -> Chrome.currentHeight ()
+    x / state.ZoomLevel, (y - top) / state.ZoomLevel
 
 /// A synthetic content click uses the same VM down/up lifecycle as the window.
 let private vmClickContentAt (state: BrowserState) (x: float) (y: float) =
@@ -3009,7 +3042,7 @@ let private closeTab (state: BrowserState) (tabId: int) =
 /// Open settings panel
 let private openSettings (state: BrowserState) () =
     match state.Settings with
-    | Some settings -> settings.IsOpen.Value <- true
+    | Some settings -> Focus.blur (); settings.IsOpen.Value <- true
     | None -> ()
 
 /// Create ChromeCallbacks wired to navigation functions
@@ -3058,125 +3091,124 @@ let private applyProxySettings (state: BrowserState) =
         Browser.NetworkService.resetHttpClient()
     | None -> ()
 
-/// Render the settings panel overlay
-let private renderSettingsPanel (state: BrowserState) (settings: SettingsState) : Widget =
-    let closeButton =
-        let hovered = signal false
-        dynamic (fun () ->
-            let tc = if hovered.Value then SettingsColors.text else SettingsColors.textDim
+let private menuPanel width onDismiss items =
+    fixedWidth width (
+        roundedBackground 4.0 SettingsColors.border (
+            padding 1.0 (
+                roundedBackground 3.0 SettingsColors.panelBg (
+                    padXY 0.0 3.0 (
+                        columnA MStart CStretch 0.0 [
+                            for item in items ->
+                                match item with
+                                | MenuSeparator -> padXY 6.0 3.0 (hrule 1.0 SettingsColors.border)
+                                | MenuAction(label, shortcut, action) ->
+                                    let fg = if action.IsSome then SettingsColors.text else SettingsColors.textDim
+                                    let row =
+                                        padXY 10.0 4.0 (
+                                            rowA MStart CCenter 8.0 [
+                                                text 12.0 fg label
+                                                expanded 1 (Element())
+                                                if shortcut <> "" then text 11.0 SettingsColors.textDim shortcut
+                                            ])
+                                    match action with
+                                    | Some invoke ->
+                                        let hovered = ref false
+                                        hoverable (fun h -> hovered.Value <- h)
+                                            (clickable (fun () -> onDismiss (); invoke ())
+                                                (backgroundf (fun () ->
+                                                    if hovered.Value then SettingsColors.buttonHover else SettingsColors.panelBg) row))
+                                    | None -> pointerRegion (fun _ _ _ -> ()) row
+                        ])))))
+
+/// Render the settings panel overlay.
+let private renderSettingsPanel (state: BrowserState) (settings: SettingsState) (popups: AnchoredOverlays) : Element =
+    let close () = settings.IsOpen.Value <- false
+    let closeButton = clickable close (padXY 8.0 6.0 (text 14.0 SettingsColors.textDim "\u2715"))
+    let sectionHeader label = padXY 0.0 4.0 (text 13.0 SettingsColors.accent label)
+
+    let settingsCheckbox label (value: Signal<bool>) onToggle =
+        let check =
+            dyn (fun () -> value.Value) (fun () ->
+                if value.Peek() then text 14.0 SettingsColors.checkboxOn "\u2611"
+                else text 14.0 SettingsColors.checkboxOff "\u2610")
+        clickable (fun () -> value.Value <- not (value.Peek()); onToggle (value.Peek()))
+            (padXY 0.0 4.0 (rowA MStart CCenter 6.0 [ check; text 12.0 SettingsColors.textDim label ]))
+
+    let selectButton (options: (string * string) list) (currentValue: Signal<string>) onSelect =
+        let hovered = ref false
+        let currentLabel () =
+            options |> List.tryFind (fun (_, value) -> value = currentValue.Value)
+            |> Option.map fst |> Option.defaultValue "Custom"
+        let anchor =
             hoverable (fun h -> hovered.Value <- h)
-                (clickable (fun () -> settings.IsOpen.Value <- false)
-                    (padXY 8.0 6.0 (textStyled 14.0 tc "\u2715"))))
+                (roundedBackgroundf 3.0 (fun () -> if hovered.Value then SettingsColors.buttonHover else SettingsColors.buttonBg)
+                    (padXY 10.0 6.0 (rowA MStart CCenter 4.0 [
+                        textf 12.0 SettingsColors.text false currentLabel
+                        text 10.0 SettingsColors.textDim "\u25BC"
+                    ])))
+        let dismiss () = popups.Dismiss anchor
+        anchor.OnPointer <- Some(fun kind _ _ ->
+            if kind = Down then
+                let items =
+                    options |> List.map (fun (label, value) ->
+                        MenuAction(label, "", Some(fun () -> currentValue.Value <- value; onSelect value)))
+                popups.Post anchor (menuPanel 200.0 dismiss items) (fun size _ -> struct (0.0, size.H)) ignore)
+        onCleanup dismiss
+        anchor
 
-    let sectionHeader label =
-        padXY 0.0 4.0 (textStyled 13.0 SettingsColors.accent label)
+    let proxyInput value placeholder key width =
+        let field =
+            TextField(value, placeholder,
+                      { FontSize = 12.0; Text = SettingsColors.text; Placeholder = SettingsColors.textDim
+                        Selection = ChromeColors.urlSelection; Caret = SettingsColors.text })
+        field.OnSubmit <- fun value ->
+            saveSetting state key value
+            applyProxySettings state
+        onCleanup field.Blur
+        fixedWidth width (
+            roundedBackground 3.0 SettingsColors.border (
+                padding 1.0 (
+                    roundedBackground 2.0 SettingsColors.panelBg (
+                        padXY 6.0 3.0 field.Element))))
 
-    let settingsCheckbox (label: string) (sig': Signal<bool>) (onToggle: bool -> unit) =
-        let hovered = signal false
-        dynamic (fun () ->
-            let isOn = sig'.Value
-            let boxColor = if isOn then SettingsColors.checkboxOn else SettingsColors.checkboxOff
-            let icon = if isOn then "\u2611" else "\u2610"
-            hoverable (fun h -> hovered.Value <- h)
-                (clickable (fun () ->
-                    let newVal = not isOn
-                    sig'.Value <- newVal
-                    onToggle newVal)
-                    (padXY 0.0 4.0 (rowAlign MStart CCenter 6.0 [
-                        textStyled 14.0 boxColor icon
-                        textStyled 12.0 (if hovered.Value then SettingsColors.text else SettingsColors.textDim) label
-                    ]))))
-
-    let selectButton (options: (string * string) list) (currentValue: Signal<string>) (onSelect: string -> unit) =
-        let menuState = createPulldownMenuState()
-        let hovered = signal false
-        dynamic (fun () ->
-            let currentLabel =
-                options |> List.tryFind (fun (_, v) -> v = currentValue.Value)
-                |> Option.map fst |> Option.defaultValue "Custom"
-            stack [
-                hoverable (fun h -> hovered.Value <- h)
-                    (clickable (fun () -> menuState.IsOpen.Value <- not (menuState.IsOpen.Peek()))
-                        (rounded 3.0 (if hovered.Value then SettingsColors.buttonHover else SettingsColors.buttonBg)
-                            (padXY 10.0 6.0 (rowAlign MStart CCenter 4.0 [
-                                textStyled 12.0 SettingsColors.text currentLabel
-                                textStyled 10.0 SettingsColors.textDim " \u25BC"
-                            ]))))
-                if menuState.IsOpen.Value then
-                    let items =
-                        options |> List.map (fun (lbl, value) ->
-                            menuItem lbl (fun () ->
-                                currentValue.Value <- value
-                                onSelect value
-                                menuState.IsOpen.Value <- false))
-                    pulldownMenuOverlay menuState (fun () -> items) 0.0 24.0 200.0
-            ])
-
-    let proxyHostInput =
-        let tis = createTextInputState settings.ProxyHost settings.ProxyHostFocusId "hostname" 12.0
-        let tisWithSubmit =
-            { tis with
-                OnSubmit = Some (fun host ->
-                    saveSetting state "proxy.host" host
-                    applyProxySettings state) }
-        border SettingsColors.border 1.0 3.0
-            (padXY 6.0 3.0 (Focusable(settings.ProxyHostFocusId, TextInput(tisWithSubmit))))
-
-    let proxyPortInput =
-        let tis = createTextInputState settings.ProxyPort settings.ProxyPortFocusId "8080" 12.0
-        let tisWithSubmit =
-            { tis with
-                OnSubmit = Some (fun port ->
-                    saveSetting state "proxy.port" port
-                    applyProxySettings state) }
-        border SettingsColors.border 1.0 3.0
-            (padXY 6.0 3.0 (Focusable(settings.ProxyPortFocusId, TextInput(tisWithSubmit))))
-
-    let panelWidth = 400.0
-    let px = (float state.Width - panelWidth) / 2.0
-    let py = (float state.Height - 420.0) / 2.0
-
-    let backdrop =
-        clickable (fun () -> settings.IsOpen.Value <- false)
-            (box (Color.rgba 0uy 0uy 0uy 128uy) (sized (float state.Width) (float state.Height) empty))
+    let backdrop = clickable close (fill (Color.rgba 0uy 0uy 0uy 128uy))
+    backdrop.OnScroll <- Some ignore
 
     let header =
-        box SettingsColors.headerBg (
+        background SettingsColors.headerBg (
             padXY 16.0 8.0 (
-                rowAlign MStart CCenter 0.0 [
-                    textStyled 15.0 SettingsColors.text "Settings"
-                    expanded empty
+                rowA MStart CCenter 0.0 [
+                    text 15.0 SettingsColors.text "Settings"
+                    expanded 1 (Element())
                     closeButton
                 ]))
 
     let proxyDetails =
-        dynamic (fun () ->
-            if settings.ProxyEnabled.Value then
-                padXY 0.0 4.0 (column [
-                    selectButton
-                        [("HTTP", "http"); ("SOCKS5", "socks5")]
-                        settings.ProxyType
-                        (fun value ->
-                            saveSetting state "proxy.type" value
-                            applyProxySettings state)
-                    padXY 0.0 4.0 (
-                        rowAlign MStart CCenter 8.0 [
-                            textStyled 12.0 SettingsColors.textDim "Host:"
-                            sizedW 180.0 proxyHostInput
-                            textStyled 12.0 SettingsColors.textDim "Port:"
-                            sizedW 60.0 proxyPortInput
-                        ])
-                ])
-            else empty)
+        show (fun () -> settings.ProxyEnabled.Value) (fun () ->
+            padXY 0.0 4.0 (column [
+                selectButton
+                    [("HTTP", "http"); ("SOCKS5", "socks5")]
+                    settings.ProxyType
+                    (fun value ->
+                        saveSetting state "proxy.type" value
+                        applyProxySettings state)
+                padXY 0.0 4.0 (
+                    rowA MStart CCenter 8.0 [
+                        text 12.0 SettingsColors.textDim "Host:"
+                        proxyInput settings.ProxyHost "hostname" "proxy.host" 180.0
+                        text 12.0 SettingsColors.textDim "Port:"
+                        proxyInput settings.ProxyPort "8080" "proxy.port" 60.0
+                    ])
+            ]))
 
     let adblockStats =
-        dynamic (fun () ->
-            match state.Adblock with
-            | Some ab ->
-                padXY 0.0 4.0 (textStyled 11.0 SettingsColors.textDim
-                    (sprintf "Checked: %d requests, Blocked: %d" ab.RequestsChecked ab.RequestsBlocked))
-            | None ->
-                padXY 0.0 4.0 (textStyled 11.0 SettingsColors.textDim "Not loaded"))
+        let font = Font.regular ()
+        canvas 280.0 22.0 (fun x y _ _ ->
+            let label =
+                match state.Adblock with
+                | Some ab -> sprintf "Checked: %d requests, Blocked: %d" ab.RequestsChecked ab.RequestsBlocked
+                | None -> "Not loaded"
+            [ DrawGlyphs(vec2 x (y + 4.0 + Text.ascender font 11.0), Text.layout font 11.0 label, Solid SettingsColors.textDim) ])
 
     let body =
         padXY 16.0 12.0 (column [
@@ -3185,7 +3217,7 @@ let private renderSettingsPanel (state: BrowserState) (settings: SettingsState) 
                 state.Chrome.SearchEngine.Value <- value
                 saveSetting state "search.engine" value)
 
-            padXY 0.0 8.0 empty
+            fixedHeight 16.0 (Element())
 
             sectionHeader "Proxy"
             settingsCheckbox "Enable proxy" settings.ProxyEnabled (fun enabled ->
@@ -3193,7 +3225,7 @@ let private renderSettingsPanel (state: BrowserState) (settings: SettingsState) 
                 applyProxySettings state)
             proxyDetails
 
-            padXY 0.0 8.0 empty
+            fixedHeight 16.0 (Element())
 
             sectionHeader "Ad Blocking"
             settingsCheckbox "Enable ad blocker" settings.AdblockEnabled (fun enabled ->
@@ -3206,6 +3238,7 @@ let private renderSettingsPanel (state: BrowserState) (settings: SettingsState) 
                             try
                                 let ab = Browser.AdblockService.loadDefault()
                                 state.Adblock <- Some ab
+                                state.WakeDriver()
                             with _ -> ())
                         thread.IsBackground <- true
                         thread.Start())
@@ -3213,14 +3246,11 @@ let private renderSettingsPanel (state: BrowserState) (settings: SettingsState) 
         ])
 
     let panel =
-        offset px py (
-            sizedW panelWidth (
-                rounded 6.0 SettingsColors.panelBg (
-                    column [
-                        header
-                        sizedH 1.0 (box SettingsColors.border empty)
-                        body
-                    ])))
+        center (
+            fixedWidth 400.0 (
+                pointerRegion (fun _ _ _ -> ()) (
+                    roundedBackground 6.0 SettingsColors.panelBg (
+                        columnA MStart CStretch 0.0 [ header; hrule 1.0 SettingsColors.border; body ]))))
 
     stack [ backdrop; panel ]
 
@@ -3234,10 +3264,101 @@ let private rootScrollbarGeometry (state: BrowserState) (tab: TabState) =
         Some (b, thumbY, thumbHeight, maxScroll)
     | _ -> None
 
+let private closeContextMenu (state: BrowserState) =
+    state.ContextMenu.Value <- None
+
+let private renderPage (state: BrowserState) x y w h =
+    if w <= 0.0 || h <= 0.0 then [] else
+    let tab = getActiveTab state
+    let zoom = state.ZoomLevel
+    let vm = tab.VmDocument.IsSome
+    let sx = max 0.0 (min (max 0.0 (tab.ContentWidth * zoom - w)) (tab.ContentScrollX.Peek()))
+    let sy = max 0.0 (min (max 0.0 (tab.ContentHeight * zoom - h)) (tab.ContentScrollY.Peek()))
+    let transform = Matrix3x2.scale zoom zoom |> fun scale -> Matrix3x2.multiply scale (Matrix3x2.translate (x - sx) (y - sy))
+    let clip = [ MoveTo(vec2 x y); LineTo(vec2 (x + w) y); LineTo(vec2 (x + w) (y + h))
+                 LineTo(vec2 x (y + h)); PathSeg.Close ]
+    let page = Cmd.Clip(clip, NonZero, [ Group(transform, 1.0, tab.ContentCmds) ])
+    if vm then
+        let scrollbar =
+            match rootScrollbarGeometry state tab with
+            | Some (b, thumbY, thumbHeight, _) ->
+                let width = Browser.Style.ClassicScrollbarWidth
+                let trackX = b.X + b.Width - width
+                let thumbColor, trackColor = tab.VmScrollbarColor |> Option.defaultValue (Color.rgb 180uy 180uy 180uy, Color.rgb 240uy 240uy 240uy)
+                [ FillRect(rect trackX b.Y width b.Height, trackColor)
+                  FillRect(rect (trackX + 2.0) (thumbY + 2.0) (width - 4.0) (max 0.0 (thumbHeight - 4.0)), thumbColor) ]
+            | None -> []
+        FillRect(rect x y w h, tab.VmBackground) :: page :: scrollbar
+    elif tab.ContentHeight * zoom > h then
+        let thumbHeight = min h (max 20.0 (h * h / (tab.ContentHeight * zoom)))
+        let trackX = x + w - 8.0
+        let thumbY = y + (h - thumbHeight) * sy / (tab.ContentHeight * zoom - h)
+        [ page
+          FillRoundedRect(rect trackX y 8.0 h, 4.0<px>, Color.rgba 0uy 0uy 0uy 20uy)
+          FillRoundedRect(rect trackX thumbY 8.0 thumbHeight, 4.0<px>, Color.rgba 0uy 0uy 0uy 80uy) ]
+    else [ page ]
+
+let private makeFrame (state: BrowserState) =
+    createRoot (fun _ ->
+        let pdf = refSignal None
+        // Loading can be set by background work. Only the renderer publishes to the Wisp tree.
+        let status = signal (false, "")
+        let pageArea =
+            expanded 1 (
+                dyn (fun () -> pdf.Value) (fun () ->
+                    match pdf.Peek() with
+                    | Some (viewer, filename) -> PdfViewer.viewWithState viewer filename
+                    | None -> canvasFill (renderPage state)))
+        let chromeSlot = Element()
+        chromeSlot.LayoutFn <- fun e c -> e.Size <- BoxConstraints.constrain c { W = c.MaxW; H = Chrome.currentHeight () }
+        chromeSlot.PaintFn <- fun e _ _ -> fst (Chrome.render state.Chrome (fun () -> state.Callbacks) e.Size.W)
+        let devToolsPanel =
+            match state.DevTools with
+            | Some dt -> show (fun () -> dt.IsOpen.Value) (fun () -> renderDevToolsPanel dt)
+            | None -> Element()
+        let statusBar =
+            dyn (fun () -> status.Value) (fun () ->
+                let loading, link = status.Peek()
+                if not loading && link = "" then Element()
+                else
+                    let color, label =
+                        if loading then Color.rgb 80uy 80uy 160uy, "Loading..."
+                        else Color.rgb 80uy 80uy 80uy, link
+                    background (Color.rgb 240uy 240uy 240uy) (padXY 8.0 3.0 (text 12.0 color label)))
+        let root =
+            anchoredOverlayHost (fun popups ->
+                let contextMenu =
+                    dyn (fun () -> state.ContextMenu.Value) (fun () ->
+                        match state.ContextMenu.Peek() with
+                        | None -> Element()
+                        | Some ctx ->
+                            let dismiss () = closeContextMenu state
+                            let backdrop = clickable dismiss (canvasFill (fun _ _ _ _ -> []))
+                            backdrop.OnScroll <- Some ignore
+                            let menu = pointerRegion (fun _ _ _ -> ()) (menuPanel 220.0 dismiss ctx.Items)
+                            let overlay = stack [ backdrop; menu ]
+                            let layout = overlay.LayoutFn
+                            overlay.LayoutFn <- fun e c ->
+                                layout e c
+                                menu.X <- max 0.0 (min ctx.X (e.Size.W - menu.Size.W))
+                                menu.Y <- max 0.0 (min ctx.Y (e.Size.H - menu.Size.H))
+                            overlay)
+                let settingsPanel =
+                    match state.Settings with
+                    | Some settings ->
+                        show (fun () -> settings.IsOpen.Value) (fun () -> renderSettingsPanel state settings popups)
+                    | None -> Element()
+                stack [
+                    columnA MStart CStretch 0.0 [ chromeSlot; pageArea; devToolsPanel; statusBar ]
+                    contextMenu
+                    settingsPanel
+                ])
+        { Root = root; ChromeSlot = chromeSlot; PageArea = pageArea; Status = status; Pdf = pdf })
+
 let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     sw.Restart()
     let tab = getActiveTab state
-    let chromeH = int Chrome.chromeHeight
+    let chromeH = int (Chrome.currentHeight ())
     let contentHeight = if tab.VmDocument.IsSome then vmViewportHeight state else height - chromeH
     if tab.VmDocument.IsSome then
         let view = width, contentHeight, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
@@ -3272,86 +3393,32 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
                 tab.LastFixedBackgroundScrollY <- tab.ContentScrollY.Peek()
             | None -> ()
 
-    let zoom = state.ZoomLevel
-    let contentWidget =
-        match tab.PdfViewer with
-        | Some viewer ->
-            viewer.ViewportWidth.Value <- float width
-            viewer.ViewportHeight.Value <- float (height - chromeH)
-            PdfViewer.viewWithState viewer (defaultArg tab.PdfFilename "PDF")
+    let frame =
+        match state.Frame with
+        | Some frame -> frame
         | None ->
-            let zoomedCmds =
-                if zoom <> 1.0 then
-                    [ Group(Matrix3x2.scale zoom zoom, 1.0, tab.ContentCmds) ]
-                else tab.ContentCmds
-            let canvasWidth =
-                if tab.VmDocument.IsSome then max (float width) (tab.ContentWidth * zoom)
-                else float width
-            let canvasWidget = canvas canvasWidth (tab.ContentHeight * zoom) (fun _ _ -> zoomedCmds)
-            let scrolling = scrollWith false true tab.ContentScrollX tab.ContentScrollY canvasWidget
-            if tab.VmDocument.IsSome then box tab.VmBackground scrolling else scrolling
-
-    let statusBar =
-        dynamic (fun () ->
-            let isLoading = state.Chrome.IsLoading.Value
-            let hovUrl = state.HoveredLink.Value
-            if isLoading then
-                box (Color.rgb 240uy 240uy 240uy) (
-                    padding (EdgeInsets.xy 8.0 3.0)
-                        (textStyled 12.0 (Color.rgb 80uy 80uy 160uy) "Loading..."))
-            elif hovUrl <> "" then
-                box (Color.rgb 240uy 240uy 240uy) (
-                    padding (EdgeInsets.xy 8.0 3.0)
-                        (textStyled 12.0 (Color.rgb 80uy 80uy 80uy) hovUrl))
-            else empty)
-
-    // DevTools panel (bottom panel when open)
-    let devToolsPanel =
-        match state.DevTools with
-        | Some dt ->
-            dynamic (fun () ->
-                if dt.IsOpen.Value then
-                    renderDevToolsPanel dt
-                else empty)
-        | None -> empty
-
-    // Context menu overlay
-    let contextMenuOverlay =
-        match state.ContextMenu with
-        | Some ctx ->
-            let ctxItems = ctx.Items
-            pulldownMenuOverlay ctx.MenuState (fun () -> ctxItems) ctx.X ctx.Y 220.0
-        | None -> empty
-
-    let settingsOverlay =
-        match state.Settings with
-        | Some settings ->
-            dynamic (fun () ->
-                if settings.IsOpen.Value then
-                    renderSettingsPanel state settings
-                else empty)
-        | None -> empty
-
-    // The chrome is a retained Wisp tree; it occupies a canvas slot in the frame.
-    let chromeCmds, chromeUiH = Chrome.render state.Chrome (fun () -> state.Callbacks) (float width)
-
-    let ui =
-        stack [
-            column [
-                canvas (float width) chromeUiH (fun _ _ -> chromeCmds)
-                expanded contentWidget
-                devToolsPanel
-                statusBar
-            ]
-            contextMenuOverlay
-            settingsOverlay
-        ]
-    let bounds : Rect = { X = 0.0; Y = 0.0; Width = float width; Height = float height }
-    clearOverlays()
-    initOverlayBounds bounds
-    let uiLayout = layout ui bounds
-    state.UILayout <- Some uiLayout
-    let result = [ Clear Color.white ] @ paint uiLayout @ (getOverlays() |> List.collect paint)
+            let frame = makeFrame state
+            state.Frame <- Some frame
+            frame
+    match frame.Pdf.Peek(), tab.PdfViewer with
+    | Some (current, _), Some viewer when Object.ReferenceEquals(current, viewer) -> ()
+    | None, None -> ()
+    | previous, viewer ->
+        if previous.IsSome then
+            state.ShellPointer.Cancel()
+            match Focus.binding with Some(TextBinding _) -> Focus.blur () | _ -> ()
+        frame.Pdf.Value <- viewer |> Option.map (fun pdf -> pdf, defaultArg tab.PdfFilename "PDF")
+    frame.Status.Value <- state.Chrome.IsLoading.Peek(), state.HoveredLink.Peek()
+    if frame.ChromeSlot.Size.H <> float chromeH then markNeedsLayout frame.ChromeSlot
+    frame.Root.Layout(BoxConstraints.tightWH (float width) (float height))
+    flushLayout ()
+    let previousViewportHeight = vmViewportHeight state
+    let area = frame.PageArea
+    state.ContentViewport <- Some { X = area.X; Y = area.Y; Width = area.Size.W; Height = area.Size.H }
+    if tab.VmDocument.IsSome && vmViewportHeight state <> previousViewportHeight then
+        tab.ContentDirty <- true
+        state.WakeDriver()
+    let result = Clear Color.white :: frame.Root.Paint(0.0, 0.0)
     traceCmdStats "browser-frame" result
     let totalMs = sw.Elapsed.TotalMilliseconds
 
@@ -3380,62 +3447,31 @@ let private domKeyName (keycode: int) (shift: bool) : string option =
 // Context menu
 // =============================================================================
 
-let private buildContextMenuItems (state: BrowserState) (linkHref: string option) : Rbt.Widgets.Composit.Ui.Menu.MenuItem list =
+let private openContextMenu (state: BrowserState) x y linkHref =
     let tab = getActiveTab state
-    let items = ResizeArray<Rbt.Widgets.Composit.Ui.Menu.MenuItem>()
-
-    // Link-specific items
-    match linkHref with
-    | Some href ->
-        items.Add(menuItemShortcut "Open Link in New Tab" "" (fun () ->
-            state.Callbacks.OnNewTab()
-            navigate state href))
-        items.Add(menuSeparator)
-    | None -> ()
-
-    // Navigation
-    let canBack = NavigationHistory.canGoBack tab.History
-    let canFwd = NavigationHistory.canGoForward tab.History
-    let backItem = menuItemShortcut "Back" "Alt+\u2190" (fun () -> state.Callbacks.OnBack())
-    let fwdItem = menuItemShortcut "Forward" "Alt+\u2192" (fun () -> state.Callbacks.OnForward())
-    items.Add(if canBack then backItem else disabled backItem)
-    items.Add(if canFwd then fwdItem else disabled fwdItem)
-    items.Add(menuItemShortcut "Reload" "F5" (fun () -> state.Callbacks.OnReload()))
-    items.Add(menuSeparator)
-
-    // View source
-    items.Add(menuItem "View Page Source" (fun () ->
-        let html = tab.CurrentHtml
-        let escaped = html.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;")
-        let sourceHtml = sprintf "<html><body><pre style='white-space:pre-wrap;font-family:monospace;font-size:12px'>%s</pre></body></html>" escaped
-        loadDocumentContent state "" sourceHtml))
-
-    // DevTools
-    items.Add(menuItemShortcut "Inspect" "F12" (fun () ->
-        match state.DevTools with
-        | Some dt -> dt.IsOpen.Value <- true
-        | None -> ()))
-
-    items |> Seq.toList
-
-let private openContextMenu (state: BrowserState) (x: float) (y: float) (linkHref: string option) =
-    let items = buildContextMenuItems state linkHref
-    let menuState = createPulldownMenuState()
-    menuState.IsOpen.Value <- true
-    state.ContextMenu <- Some {
-        MenuState = menuState
-        Items = items
-        X = x
-        Y = y
-        HitLink = linkHref
-    }
-
-let private closeContextMenu (state: BrowserState) =
-    match state.ContextMenu with
-    | Some ctx ->
-        ctx.MenuState.IsOpen.Value <- false
-        state.ContextMenu <- None
-    | None -> ()
+    let action label shortcut callback = MenuAction(label, shortcut, Some callback)
+    let items = [
+        match linkHref with
+        | Some href ->
+            yield action "Open Link in New Tab" "" (fun () ->
+                state.Callbacks.OnNewTab()
+                navigate state href)
+            yield MenuSeparator
+        | None -> ()
+        yield MenuAction("Back", "Alt+\u2190",
+                         if NavigationHistory.canGoBack tab.History then Some state.Callbacks.OnBack else None)
+        yield MenuAction("Forward", "Alt+\u2192",
+                         if NavigationHistory.canGoForward tab.History then Some state.Callbacks.OnForward else None)
+        yield action "Reload" "F5" state.Callbacks.OnReload
+        yield MenuSeparator
+        yield action "View Page Source" "" (fun () ->
+            let escaped = tab.CurrentHtml.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;")
+            let sourceHtml = sprintf "<html><body><pre style='white-space:pre-wrap;font-family:monospace;font-size:12px'>%s</pre></body></html>" escaped
+            loadDocumentContent state "" sourceHtml)
+        yield action "Inspect" "F12" (fun () ->
+            state.DevTools |> Option.iter (fun dt -> dt.IsOpen.Value <- true))
+    ]
+    state.ContextMenu.Value <- Some { Items = items; X = x; Y = y }
 
 // =============================================================================
 // Input handling
@@ -3443,8 +3479,14 @@ let private closeContextMenu (state: BrowserState) =
 
 let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent) =
     let tab = getActiveTab state
-    let chromeH = float Chrome.chromeHeight
-    let inContent (_x: float) (y: float) = y > chromeH
+    let chromeH = match state.ContentViewport with Some b -> b.Y | None -> Chrome.currentHeight ()
+    let settingsOpen () = state.Settings |> Option.exists (fun settings -> settings.IsOpen.Peek())
+    let modalOpen () = state.ContextMenu.Peek().IsSome || settingsOpen ()
+    let inContent x y =
+        match state.ContentViewport with
+        | Some b -> x >= b.X && x < b.X + b.Width && y >= b.Y && y < b.Y + b.Height
+        | None -> y >= chromeH
+    let secondaryButton = if waylandBackend then 1 else 2
     let hasPdf = tab.PdfViewer.IsSome
 
     let scrollBy (delta: float) =
@@ -3458,14 +3500,10 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         state.Width <- w
         state.Height <- h
         tab.ContentDirty <- true
-        match tab.PdfViewer with
-        | Some viewer ->
-            viewer.ViewportWidth.Value <- float w
-            viewer.ViewportHeight.Value <- float (h - int Chrome.chromeHeight)
-        | None -> ()
         window.RequestRedraw()
 
     | MouseButton(0, true, x, y) when
+        not (modalOpen ()) &&
         (match rootScrollbarGeometry state tab with
          | Some (b, _, _, _) -> x >= b.X + b.Width - Browser.Style.ClassicScrollbarWidth && x < b.X + b.Width && y >= b.Y && y < b.Y + b.Height
          | None -> false) ->
@@ -3494,28 +3532,15 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
     | MouseButton(0, true, x, y) ->
         state.LastMouse <- (x, y)
         state.ManagedPointerDownTarget <- ValueNone
-        // Close context menu on left-click
-        closeContextMenu state
-        let mutable uiHandled = false
-        match state.UILayout with
-        | Some root ->
-            let (onClick, onHover) = hitTestAll root x y
-            state.LastUiHover |> Option.iter (fun f -> f false)
-            onHover |> Option.iter (fun f -> f true)
-            state.LastUiHover <- onHover
-            uiHandled <- onClick.IsSome
-            onClick |> Option.iter (fun f -> f())
-            match pointerHitTestAll root x y with
-            | Some (handler, lx, ly) ->
-                uiHandled <- true
-                handler (PointerDown(lx, ly))
-            | None -> ()
-        | None -> ()
-        // Overlays (settings, menus) win; otherwise the press goes to the chrome.
-        if uiHandled then Chrome.blur state.Chrome
-        elif Chrome.pointerDown state.Chrome x y then uiHandled <- true
+        let menuWasOpen = state.ContextMenu.Peek().IsSome
+        Focus.blur ()
+        let uiHandled =
+            match state.Frame with
+            | Some frame when state.ShellPointer.Down(frame.Root, x, y) -> true
+            | _ when menuWasOpen -> closeContextMenu state; true
+            | _ when settingsOpen () -> true
+            | _ -> Chrome.pointerDown state.Chrome x y
         if inContent x y && not hasPdf then
-            Focus.clear()
             let currentTab = getActiveTab state
             if uiHandled then
                 if currentTab.VmDocument.IsSome then
@@ -3545,7 +3570,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         window.RequestRedraw()
 
     // Right-click — context menu
-    | MouseButton(2, true, x, y) ->
+    | MouseButton(button, true, x, y) when button = secondaryButton && not (settingsOpen ()) ->
         state.LastMouse <- (x, y)
         if inContent x y && not hasPdf then
             match tab.VmDocument with
@@ -3573,12 +3598,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
 
     | MouseButton(0, false, x, y) ->
         state.LastMouse <- (x, y)
-        match state.UILayout with
-        | Some root ->
-            match pointerHitTestAll root x y with
-            | Some (handler, lx, ly) -> handler (PointerUp(lx, ly))
-            | None -> ()
-        | None -> ()
+        state.ShellPointer.Up(x, y)
         Chrome.pointerUp state.Chrome x y
         if state.VmPointerDown then
             state.VmPointerDown <- false
@@ -3603,19 +3623,13 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
 
     | MouseMove(x, y) ->
         state.LastMouse <- (x, y)
-        match state.UILayout with
-        | Some root ->
-            state.LastUiHover |> Option.iter (fun f -> f false)
-            let (_, onHover) = hitTestAll root x y
-            onHover |> Option.iter (fun f -> f true)
-            state.LastUiHover <- onHover
-            match pointerHitTestAll root x y with
-            | Some (handler, lx, ly) -> handler (PointerMove(lx, ly))
-            | None -> ()
+        match state.Frame with
+        | Some frame -> state.ShellPointer.Move(frame.Root, x, y)
         | None -> ()
-        Chrome.pointerMove state.Chrome x y
+        if not (modalOpen ()) then Chrome.pointerMove state.Chrome x y
+        else Chrome.pointerMove state.Chrome -1.0 -1.0
         if tab.VmDocument.IsSome then
-            if inContent x y && not hasPdf then
+            if inContent x y && not hasPdf && not (modalOpen ()) then
                 let px, py = vmContentPoint state x y
                 state.VmPointerInside <- true
                 ignore (sendVmInput state tab (Browser.VmWire.PointerMove(px, py)))
@@ -3626,7 +3640,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             elif state.VmPointerInside then
                 state.VmPointerInside <- false
                 ignore (sendVmInput state tab Browser.VmWire.PointerLeave)
-        elif inContent x y && not hasPdf then
+        elif inContent x y && not hasPdf && not (modalOpen ()) then
             let scrollY = tab.ContentScrollY.Peek()
             match tab.LayoutRoot, tab.DomRoot with
             | Some layoutRoot, Some domRoot ->
@@ -3660,8 +3674,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
 
     | MouseLeave ->
         state.ManagedPointerDownTarget <- ValueNone
-        state.LastUiHover |> Option.iter (fun f -> f false)
-        state.LastUiHover <- None
+        state.ShellPointer.Leave()
         Chrome.pointerMove state.Chrome -1.0 -1.0
         state.HoveredLink.Value <- ""
         if tab.VmDocument.IsSome then
@@ -3682,24 +3695,32 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
 
     | MouseScroll(_dx, dy) ->
         let (mx, my) = state.LastMouse
-        let oldScroll = tab.ContentScrollY.Peek()
-        match state.UILayout with
-        | Some root ->
-            match scrollHitTestAll root mx my with
-            | Some (_sx, sy) -> sy.Value <- sy.Peek() + dy * 60.0
-            | None when not hasPdf -> scrollBy (dy * 60.0)
-            | None -> ()
-        | None when not hasPdf -> scrollBy (dy * 60.0)
-        | None -> ()
-        if tab.VmDocument.IsSome && tab.ContentScrollY.Peek() <> oldScroll && inContent mx my then
-            let px, py = vmContentPoint state mx my
-            ignore (sendVmInput state tab (Browser.VmWire.PointerMove(px, py)))
+        let scrollContent () =
+            if tab.VmDocument.IsSome && inContent mx my then
+                let px, py = vmContentPoint state mx my
+                let pending =
+                    sendVmInputWith state tab (Browser.VmWire.Wheel(px, py, dy * 60.0 / state.ZoomLevel)) (fun result ->
+                        if not result.Handled then
+                            scrollBy (dy * 60.0)
+                        window.RequestRedraw())
+                state.LastVmInput <- Some (pending :> System.Threading.Tasks.Task)
+            elif not hasPdf then scrollBy (dy * 60.0)
+        let scrolled =
+            match state.Frame with
+            | Some frame ->
+                match scrollHitTest frame.Root mx my with
+                | Some element ->
+                    element.OnScroll |> Option.iter (fun scroll -> scroll (-dy * 60.0))
+                    true
+                | None -> false
+            | None -> false
+        if not scrolled && not (modalOpen ()) then scrollContent ()
         window.RequestRedraw()
 
     | Close ->
         window.Close()
 
-    | KeyDown(keycode, _keysym) ->
+    | KeyDown(keycode, keysym) ->
         // Track modifier state
         match keycode with
         | 50 | 62 -> state.ShiftDown <- true
@@ -3710,18 +3731,17 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         // ── Global shortcuts (always active, before widget dispatch) ──
         let mutable globalHandled = false
 
-        // Close context menu on Escape
-        if keycode = 9 (* Escape *) then
-            match state.ContextMenu with
-            | Some ctx ->
-                ctx.MenuState.IsOpen.Value <- false
-                state.ContextMenu <- None
+        if keycode = 9 then
+            if state.ContextMenu.Peek().IsSome then
+                closeContextMenu state
                 globalHandled <- true
-            | None -> ()
+            elif settingsOpen () && Focus.binding.IsNone then
+                state.Settings |> Option.iter (fun settings -> settings.IsOpen.Value <- false)
+                globalHandled <- true
 
         // Ctrl+L — focus URL bar
         if state.CtrlDown && keycode = 46 (* l *) then
-            Focus.clear()
+            state.Settings |> Option.iter (fun settings -> settings.IsOpen.Value <- false)
             if tab.VmDocument.IsSome then
                 ignore (sendVmInput state tab Browser.VmWire.Blur)
                 state.VmPointerDown <- false
@@ -3781,22 +3801,24 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         let widgetHandled =
             if App.KeyMap.isModifier keycode then false
             else
-                match App.KeyMap.translate keycode state.ShiftDown with
-                | Some key when Chrome.urlBarFocused state.Chrome ->
-                    Chrome.handleKey state.Chrome key state.ShiftDown state.CtrlDown
-                | Some key ->
-                    match state.UILayout with
-                    | Some root -> dispatchKey root { Key = key; Shift = state.ShiftDown; Ctrl = state.CtrlDown; Alt = state.AltDown }
-                    | None -> false
-                | None -> false
+                match Focus.binding with
+                | Some(RawBinding sink) -> sink.KeyDown(keycode, keysym, state.ShiftDown, state.CtrlDown, state.AltDown)
+                | Some(TextBinding(value, onKey)) when not state.CtrlDown ->
+                    match App.KeyMap.translate keycode state.ShiftDown with
+                    | Some key when onKey key state.ShiftDown -> true
+                    | Some "Escape" -> Focus.blur (); true
+                    | Some "Backspace" ->
+                        let text = value.Peek()
+                        if text.Length > 0 then value.Value <- text.Substring(0, text.Length - 1)
+                        true
+                    | Some text when text.Length = 1 -> value.Value <- value.Peek() + text; true
+                    | _ -> false
+                | _ -> false
 
-        let shellFocused =
-            Chrome.urlBarFocused state.Chrome
-            || state.ContextMenu.IsSome
-            || (state.Settings |> Option.exists (fun settings -> settings.IsOpen.Peek()))
-        if widgetHandled || (tab.VmDocument.IsSome && shellFocused) then
+        if widgetHandled || Focus.binding.IsSome || modalOpen () then
             window.RequestRedraw()
         elif hasPdf then
+            tab.PdfViewer |> Option.iter (fun viewer -> PdfViewer.keyHandler viewer keycode state.ShiftDown state.CtrlDown state.AltDown)
             window.RequestRedraw()
         elif tab.VmDocument.IsSome && not (state.CtrlDown && (keycode = 21 || keycode = 20 || keycode = 19)) then
             let ctrl, shift = state.CtrlDown, state.ShiftDown
@@ -3899,7 +3921,18 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         | 64 | 108 -> state.AltDown <- false
         | _ -> ()
 
-    | _ -> ()
+    | ModifiersChanged(shift, ctrl, alt) ->
+        state.ShiftDown <- shift
+        state.CtrlDown <- ctrl
+        state.AltDown <- alt
+    | FocusChange false ->
+        Focus.blur ()
+        state.ShiftDown <- false
+        state.CtrlDown <- false
+        state.AltDown <- false
+        window.RequestRedraw()
+    | FocusChange true
+    | MouseButton _ -> ()
 
 /// Run one recorded workload through the browser's document, input and paint paths.
 let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.Scenario) : App.EngineMeasurement.RunResult =
@@ -3914,7 +3947,7 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
         match measurementResourceError with
         | Some ex -> raise (InvalidOperationException("Recorded resource unavailable", ex))
         | None -> ()
-    let viewportHeight (browser: BrowserState) = browser.Height - int Chrome.chromeHeight
+    let viewportHeight (browser: BrowserState) = browser.Height - int (Chrome.currentHeight ())
     let completeParserResources () =
         let pending =
             inputs.PendingResources
@@ -4086,7 +4119,7 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
                     handleInput browser window.Value (Resize(width, height))
                 | App.EngineMeasurement.Key (_, key) -> pressKeyInPageAsync browser key |> waitFor browser
                 | App.EngineMeasurement.Pointer (_, action, x, y) ->
-                    let wy = y + Chrome.chromeHeight
+                    let wy = y + Chrome.currentHeight ()
                     let event =
                         match action with
                         | App.EngineMeasurement.Move -> MouseMove(x, wy)
@@ -4162,7 +4195,7 @@ module TestHelpers =
 
     /// Render only the page content viewport to a framebuffer, without browser chrome.
     let renderContentToFb (state: BrowserState) =
-        let chromeH = int Chrome.chromeHeight
+        let chromeH = int (Chrome.currentHeight ())
         let contentH = max 1 (state.Height - chromeH)
         let tab = getActiveTab state
         if tab.ContentDirty then
@@ -4185,7 +4218,13 @@ module TestHelpers =
                 member _.RequestRedraw() = redrawRequested <- true
                 member _.SetTimeout(_, _) = 0
                 member _.ClearTimeout(_) = ()
-                member _.Close() = () }
+                member _.Close() = ()
+                member _.SetCursor(_) = ()
+                member _.HasServerDecorations = false
+                member _.InteractiveMove() = ()
+                member _.SetMinimized() = ()
+                member _.ToggleMaximize() = ()
+                member _.SetTitle(_) = () }
         handleInput state mockWindow ev
         redrawRequested
 
@@ -4877,6 +4916,12 @@ let run (argv: string array) longWasmTest coldWasm =
     // Create window
     let window = createWindow "Browser" width height
     state.WakeDriver <- fun () -> window.RequestRedraw()
+    // Scripts read and write form control state (`input.value`, `checked`) through the DOM ring.
+    Browser.DomCommandRing.formValueReader <- fun node ->
+        Map.tryFind node.id (getActiveTab state).FormValues
+    Browser.DomCommandRing.formValueWriter <- fun node value ->
+        if Browser.FormDomService.isCheckboxNode node || Browser.FormDomService.isRadioNode node then setCheckboxValue state node (value = "true")
+        else setFormValue state node.id value
 
     // Wire up chrome callbacks now that we have the state
     state.Callbacks <- makeChromeCallbacks state
@@ -4990,7 +5035,7 @@ let run (argv: string array) longWasmTest coldWasm =
             let tab = getActiveTab state
             if viewportOnly && tab.PdfViewer.IsNone then
                 // Content only, no chrome
-                let contentH = state.Height - int Chrome.chromeHeight
+                let contentH = state.Height - int (Chrome.currentHeight ())
                 if tab.VmDocument.IsSome then
                     let view = state.Width, contentH, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
                     if tab.VmView <> Some view then tab.ContentDirty <- true
@@ -5020,7 +5065,7 @@ let run (argv: string array) longWasmTest coldWasm =
                             System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
         let rec schedule () =
             let tab = getActiveTab state
-            let width, height = state.Width, state.Height - int Chrome.chromeHeight
+            let width, height = state.Width, state.Height - int (Chrome.currentHeight ())
             let barrier = ensureVmFrameAsync state width height
             barrier.ContinueWith(Action<System.Threading.Tasks.Task>(fun finished ->
                 state.DriverCompletions.Enqueue(fun () ->
@@ -5031,7 +5076,7 @@ let run (argv: string array) longWasmTest coldWasm =
                     elif finished.IsFaulted then
                         completion.TrySetException(finished.Exception.GetBaseException()) |> ignore
                     else
-                        let view = state.Width, state.Height - int Chrome.chromeHeight, state.ZoomLevel,
+                        let view = state.Width, state.Height - int (Chrome.currentHeight ()), state.ZoomLevel,
                                    tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
                         match tab.VmDocument with
                         | Some owner when tab.VmView <> Some view || not tab.VmFrameReady || owner.IsBusy -> schedule()
@@ -5064,7 +5109,7 @@ let run (argv: string array) longWasmTest coldWasm =
         (getActiveTab state).ContentScrollY.Value <- offset)
     controlServer.GetScrollHandler <- Some (fun () -> (getActiveTab state).ContentScrollY.Peek())
     controlServer.GetViewportHandler <- Some (fun () ->
-        let contentH = state.Height - int Chrome.chromeHeight
+        let contentH = state.Height - int (Chrome.currentHeight ())
         (state.Width, contentH))
     controlServer.ClickHandler <- Some (fun (x, y) ->
         clickContentAtAsync state x y)

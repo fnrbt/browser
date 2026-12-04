@@ -543,6 +543,29 @@ let queryAllNthFlush (index: int64) : int64 =
         idForNode lastQueryResult.[int index]
     else 0L
 
+/// Form control state (what the user typed, a checkbox's checked state) lives with the tab
+/// (BrowserApp FormValues), not in the DOM; the browser installs these.
+let mutable formValueReader : DomNode -> string option = fun _ -> None
+let mutable formValueWriter : DomNode -> string -> unit = fun _ _ -> ()
+
+/// Form value of a control: a fresh chain, or -1 when the control has none yet (the script
+/// then falls back to the content attribute).
+let formValueGetFlush (nodeId: int64) : int64 =
+    flushIfDirty ()
+    match nodeOf nodeId with
+    | Some n ->
+        match formValueReader n with
+        | Some v -> chainOfString v
+        | None -> -1L
+    | None -> -1L
+
+let formValueSetFlush (nodeId: int64) (valueChain: int64) : int64 =
+    flushIfDirty ()
+    let value = takeChainString valueChain
+    match nodeOf nodeId with
+    | Some n -> formValueWriter n value; 1L
+    | None -> 0L
+
 /// innerHTML getter: serialize the node's children to a fresh chain (0 = empty).
 let innerHtmlGetFlush (nodeId: int64) : int64 =
     flushIfDirty ()

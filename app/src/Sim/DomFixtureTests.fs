@@ -1367,7 +1367,7 @@ root.setAttribute('data-modern-surface-check', surfaceCheck);
                   Browser.NativeBridge.sendResizeEvent bridge.Region 0 333 222 |> ignore
                   App.BrowserDomBridge.runTick()
                   Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
-                  match App.BrowserDomBridge.dispatchKeyToJs "keydown" "K" true false ignore with
+                  match App.BrowserDomBridge.dispatchKeyToJs None "keydown" "K" true false ignore with
                   | Some false -> ()
                   | other -> failwithf "host key expected preventDefault false result, got %A" other
                   match App.BrowserDomBridge.dispatchFocusChangeToJs bridge None (Some target) ignore with

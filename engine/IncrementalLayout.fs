@@ -1650,6 +1650,25 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
                     match child.textPaint with
                     | MeasuredText _ -> withTextWidth child w
                     | _ -> child
+                // Its lines were laid out at the shrink-to-fit width; left + right widen the box
+                // here without laying it out again. Inline content aligned center / right moves
+                // by the share of the extra width that alignment gives it (every line was
+                // aligned within the old width, so this is exact): TodoMVC's centered filters
+                // (position:absolute; left:0; right:0) sat at the left over the item count.
+                let resized =
+                    let extra = w - child.width
+                    let shift =
+                        match child.style.TextAlign with
+                        | Some ("center" | "-webkit-center") -> extra / 2.0
+                        | Some ("right" | "end" | "-webkit-right") -> extra
+                        | _ -> 0.0
+                    let inFlow c = c.style.Position <> Absolute && c.style.Position <> Fixed
+                    let flowChildren = resized.children |> List.filter inFlow
+                    if newWidth.IsSome && shift > 0.0 && not flowChildren.IsEmpty
+                       && flowChildren |> List.forall isInlineLevel then
+                        { resized with
+                            children = resized.children |> List.map (fun c -> if inFlow c then { c with x = c.x + shift } else c) }
+                    else resized
                 let positioned = { resized with x = localX; y = localY; width = w
                                                 height = if newHeight.IsSome then h else resized.height }
                 // The positioned element's absolute position is now (desiredAbsX, desiredAbsY)
@@ -5180,8 +5199,13 @@ let rec private layoutNodeInContext canonical projection
                             | FloatNone ->
                                 // Normal block element with margin collapse
                                 // Check if parent can collapse margins with first/last child
-                                let parentCollapsesTop = canCollapseTopMargin padding border style
-                                let parentCollapsesBottom = canCollapseBottomMargin padding border style
+                                // The root element's margins never collapse with its children
+                                // (CSS 2.1 §8.3.1): the child's margin stays inside it. Collapsing it
+                                // out onto the root lost it (the viewport places the root at 0), so
+                                // body > first-child margin-top vanished.
+                                let isRootElement = ancestors.IsEmpty && siblingCtx.IsNone
+                                let parentCollapsesTop = not isRootElement && canCollapseTopMargin padding border style
+                                let parentCollapsesBottom = not isRootElement && canCollapseBottomMargin padding border style
                                 let childSelfCollapses = canSelfCollapseEmptyBlockMargins childBox
                                 let childTopMargin =
                                     if childSelfCollapses then collapseMargins childMargin.Top childMargin.Bottom
@@ -5331,7 +5355,8 @@ let rec private layoutNodeInContext canonical projection
                         // remove the last child's bottom margin from container height. This must
                         // transfer both positive and negative margins out; leaving a negative
                         // bottom margin inside the height makes following siblings overlap too far.
-                        let parentCollapsesBottom = canCollapseBottomMargin padding border style
+                        let parentCollapsesBottom =
+                            not (ancestors.IsEmpty && siblingCtx.IsNone) && canCollapseBottomMargin padding border style
                         let adjustedY =
                             if parentCollapsesBottom then
                                 y - prevMarginBottom  // Last child's margin collapses with parent

@@ -70,3 +70,8 @@ Next: sample where the first pass spends CPU, distinguishing intrinsic text
 measurement from final line layout. Counts alone don't show those calls dominate.
 This traced run returned 2,894 glyph ops and verified interaction. Don't add
 its times to the untraced first-frame or exclusive-bucket runs above.
+
+First-width CPU follow-up: react-first-width-profile.txt and its folded stacks.
+Two frozen 1024 px captures put 54–56% of sampled worker stacks in cascade/style,
+including 22–23% under resolveCascadedCached. The flex limits and shared greedy
+line breaker had much smaller shares; these are CPU samples, not wall-time buckets.

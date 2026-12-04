@@ -2,8 +2,7 @@
 module App.Sim.SimWindow
 
 open Rbt.Renderer
-open Platform
-open Rbt.Widgets.Platform
+open Rbt.Platform
 
 /// A headless window that renders to a framebuffer without a display server
 type SimWindow(width: int, height: int) =
@@ -108,3 +107,9 @@ type SimWindow(width: int, height: int) =
             timers.Remove(id) |> ignore
 
         member _.Close() = running <- false
+        member _.SetCursor(_) = ()
+        member _.HasServerDecorations = false
+        member _.InteractiveMove() = ()
+        member _.SetMinimized() = ()
+        member _.ToggleMaximize() = ()
+        member _.SetTitle(_) = ()
