@@ -262,9 +262,13 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     let carriedCommands = System.Collections.Generic.Queue<App.BrowserDomBridge.VmWindowCommand>()
     let carriedConsole = System.Collections.Generic.Queue<string>()
     let carriedNetwork = System.Collections.Generic.Queue<App.BrowserDomBridge.NetworkRecord>()
+    /// BROWSER_PAGE_CONSOLE=1: the page's console output also goes to stderr.
+    let pageConsoleTrace = Environment.GetEnvironmentVariable "BROWSER_PAGE_CONSOLE" = "1"
     let captureDiagnostics () =
         App.BrowserDomBridge.flushAndCollectConsole() |> ignore
         for line in App.BrowserDomBridge.takeConsoleOutput() do
+            Js.Compile.Compile.traceTypeErrorDiag line
+            if pageConsoleTrace then eprintfn "[page-console] %s" line
             if carriedConsole.Count = 128 then carriedConsole.Dequeue() |> ignore
             carriedConsole.Enqueue(if line.Length > 1024 then line.Substring(0, 1024) else line)
         for entry in App.BrowserDomBridge.takeNetworkLogUpdates() do
