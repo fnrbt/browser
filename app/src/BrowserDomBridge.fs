@@ -5112,6 +5112,11 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) =
     Js.Compile.Compile.dynamicImportFetcher <- Some fetchDocumentString
     Js.Compile.BaselineV4.invalidateAllICSlots()
 
+let private intersectionObserverSource = lazy (
+    use stream = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("Browser.IntersectionObserver.js")
+    use reader = new IO.StreamReader(stream)
+    reader.ReadToEnd())
+
 let installModernDomCore
     (region: Browser.SharedMemory.SharedRegion)
     (handles: Browser.NativeBridge.HandleTable)
@@ -5128,6 +5133,9 @@ let installModernDomCore
     installCoreQuoteLangRuntimeGlobals jit
     installThinDomSurfaceWithRegisteredBuiltins root handles.Factory
     App.BrowserWasm.install jit
+    // The ring surface has no IntersectionObserver (the VM document's samples layout):
+    // Next.js needs one (react.dev failed with "IntersectionObserver is not defined").
+    Js.Program.runPageScriptForEffects intersectionObserverSource.Value
     Js.Compile.BaselineV4.invalidateAllICSlots()
 
 let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridge =

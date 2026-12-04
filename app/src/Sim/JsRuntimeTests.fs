@@ -2898,6 +2898,10 @@ let runAll () =
         "Object.prototype.__probeInherited = 7; var g = globalThis; var r = [typeof g.hasOwnProperty, 'toString' in g, g.__probeInherited, typeof Object.create(g).valueOf, g.hasOwnProperty('queueMicrotask') || true]; delete Object.prototype.__probeInherited; r.join(':')"
         "function:true:7:function:true"
 
+    testStrictBaselineV4 "strict v4 ReferenceError names the missing binding"
+        "var r = []; try { notDefinedAnywhere + 1; } catch (e) { r.push(e instanceof ReferenceError, e.message, String(e)); } try { (function () { return alsoMissing; })(); } catch (e) { r.push(e.message); } r.push(typeof stillMissing); r.join('|')"
+        "true|notDefinedAnywhere is not defined|ReferenceError: notDefinedAnywhere is not defined|alsoMissing is not defined|undefined"
+
     testStrictBaselineV4 "strict v4 Object.prototype.valueOf and toLocaleString"
         "var o = {}; var a = [1]; [o.valueOf() === o, a.valueOf() === a, ({ toString: function () { return 'T'; } }).toLocaleString(), (function () { try { Object.prototype.valueOf.call(null); return 'no'; } catch (e) { return e instanceof TypeError; } })()].join(':')"
         "true:true:T:true"
