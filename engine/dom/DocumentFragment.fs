@@ -1,4 +1,4 @@
-/// DocumentFragment (DOM §4.7). Most members are still in the QuoteLang surface.
+/// DocumentFragment (DOM §4.7).
 module Browser.DomImpl.DocumentFragment
 
 open Browser

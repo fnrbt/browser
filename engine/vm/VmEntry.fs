@@ -557,6 +557,9 @@ module private DocumentJs =
             | VmDocument.ScriptBuffer chain -> JsInterop.ofInt chain
         JsInterop.setIndex arguments 0 value
         if isModule then JsInterop.setIndex arguments 1 (JsInterop.ofString url)
+        // Custom element reactions waiting in the backup element queue run before a script
+        // (HTML "execute the script element": the parser's "perform a microtask checkpoint").
+        Browser.DomBindings.Reactions.flushBackup ()
         invoke doc (if isModule then "executeModuleScript" else "executePageScript") arguments
         |> JsInterop.toBoolean
 

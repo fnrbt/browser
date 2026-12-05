@@ -85,27 +85,6 @@ let private isAncestor (ancestor: DomNode) (node: DomNode) =
         current <- n.parent
     found
 
-let checkedParent (parent: DomNode) (child: DomNode) =
-    if nodeKind parent <> 1 && nodeKind parent <> 9 && nodeKind parent <> 11 then
-        JsInterop.typeError<unit> "This node cannot contain children"
-    if nodeKind child = 9 || (match child.kind with ElementNode ("#shadow-root", _, _, _) -> true | _ -> false) then
-        JsInterop.typeError<unit> "Cannot insert a Document or ShadowRoot"
-    if obj.ReferenceEquals(parent, child) then
-        JsInterop.typeError<unit> "A node cannot contain itself"
-    if isAncestor child parent then
-        JsInterop.typeError<unit> "Cannot insert a node into its own descendant"
-    if nodeKind parent = 9 then
-        let additionalElements =
-            match child.kind with
-            | ElementNode ("#fragment", _, _, _) ->
-                if child.children |> List.exists (fun n -> nodeKind n = 3) then
-                    JsInterop.typeError<unit> "Document cannot contain a text child"
-                child.elementChildCount
-            | TextNode _ -> JsInterop.typeError<int> "Document cannot contain a text child"
-            | _ -> if nodeKind child = 1 && not (MutableDom.isChildOf parent child) then 1 else 0
-        if parent.elementChildCount + additionalElements > 1 then
-            JsInterop.typeError<unit> "Document already has a document element"
-
 let withOwner (ctx: Context) (owner: DomNode) (create: unit -> 'T) : 'T =
     let previous = ctx.Factory.ownerDocument
     ctx.Factory.ownerDocument <- Some owner
@@ -149,21 +128,6 @@ let notifyScriptMutation (ctx: Context) (node: DomNode) =
             ctx.ScriptAttached script
         | _ -> ()
 
-let insertionContainer (node: DomNode) =
-    node.templateContent |> Option.defaultValue node
-
-let private append ctx parent child =
-    let container = insertionContainer parent
-    checkedParent container child
-    let inserted = match child.kind with ElementNode ("#fragment", _, _, _) -> child.children | _ -> [child]
-    MutableDom.appendChild container child
-    let owner = if nodeKind container = 9 then container else container.ownerDocument.Value
-    for n in inserted do adopt owner n
-    if isInLiveDocument ctx container then
-        for n in inserted do notifyScripts ctx n
-        notifyScriptMutation ctx container
-    child
-
 let rec private markScriptsInert (node: DomNode) =
     if isHtmlTag "script" node then node.inertScript <- true
     for child in node.children do markScriptsInert child
@@ -171,23 +135,14 @@ let rec private markScriptsInert (node: DomNode) =
     | Some content -> for child in content.children do markScriptsInert child
     | None -> ()
 
-let private parseFragment (ctx: Context) (owner: DomNode) (html: string) =
+/// The nodes of `html` parsed as a fragment, owned by `owner`; their scripts never run.
+let parseFragment (ctx: Context) (owner: DomNode) (html: string) =
     let parsed = HtmlParser.parseFragmentPreservingScripts html
     withOwner ctx owner (fun () ->
         parsed |> List.map (fun tree ->
             let node = MutableDom.fromDomNode ctx.Factory tree
             markScriptsInert node
             node))
-
-let private replaceContent (ctx: Context) (target: DomNode) (html: string) =
-    let owner = if nodeKind target = 9 then target else target.ownerDocument.Value
-    let children =
-        match target.kind with
-        | ElementNode (("script" | "style"), _, _, _) ->
-            if html = "" then [] else [withOwner ctx owner (fun () -> MutableDom.createText ctx.Factory html)]
-        | _ -> parseFragment ctx owner html
-    MutableDom.clearChildren target
-    children |> List.iter (fun child -> MutableDom.appendChild target child)
 
 let private parseDocument (ctx: Context) (html: string) =
     // DOMParser owns a distinct, inert document; never graft its nodes into the live document.
@@ -198,26 +153,6 @@ let private parseDocument (ctx: Context) (html: string) =
         markScriptsInert element
         MutableDom.appendChild parsed element
         parsed)
-
-let private insertAdjacent (ctx: Context) (target: DomNode) (position: string) (html: string) =
-    let owner = target.ownerDocument.Value
-    let parent, reference =
-        match position.ToLowerInvariant() with
-        | "beforebegin" ->
-            match target.parent with
-            | Some parent -> parent, Some target
-            | None -> JsInterop.typeError<DomNode * DomNode option> "The element has no parent"
-        | "afterbegin" ->
-            let container = insertionContainer target
-            container, container.firstChild
-        | "beforeend" -> insertionContainer target, None
-        | "afterend" ->
-            match target.parent with
-            | Some parent -> parent, MutableDom.getNextSibling target
-            | None -> JsInterop.typeError<DomNode * DomNode option> "The element has no parent"
-        | _ -> JsInterop.typeError<DomNode * DomNode option> "Invalid insertAdjacentHTML position"
-    let children = parseFragment ctx owner html
-    children |> List.iter (fun child -> MutableDom.insertBeforeOption parent child reference)
 
 let private jsRect (r: DamageTracker.Rect) =
     let result = JsInterop.newObject ()
@@ -448,30 +383,6 @@ let createOperations (ctx: Context) : JsValue =
         JsInterop.set data "rootBounds" (if JsInterop.isNullOrUndefined root then JsInterop.nullValue () else rect root)
         data)
     JsInterop.set table "document" (jsNode ctx.Document)
-    add "createElement" 3 (fun args ->
-        let owner = document ctx args 0
-        let tag = str args 1
-        if tag = "" || tag.[0] = '#' ||
-           (tag |> Seq.exists (fun c ->
-               System.Char.IsWhiteSpace c || c = '<' || c = '>' || c = '/' || c = '\000')) then
-            JsInterop.typeError<unit> "Invalid element name"
-        let nsArg = arg args 2
-        let namespaceUri =
-            if JsInterop.isNullOrUndefined nsArg then None
-            else
-                let uri = JsInterop.toString nsArg
-                if uri = "" then None else Some uri
-        if namespaceUri.IsNone && tag.Contains ":" then
-            JsInterop.typeError<unit> "An element prefix requires a namespace"
-        let ns = match namespaceUri with
-                 | Some "http://www.w3.org/2000/svg" -> Dom.SVG
-                 | Some "http://www.w3.org/1998/Math/MathML" -> Dom.MathML
-                 | _ -> Dom.HTML
-        let name = if namespaceUri = Some htmlNamespace then tag.ToLowerInvariant() else tag
-        jsNode (withOwner ctx owner (fun () -> MutableDom.createElementWithNamespace ctx.Factory name ns namespaceUri [])))
-    add "createTextNode" 2 (fun args -> jsNode (withOwner ctx (document ctx args 0) (fun () -> MutableDom.createText ctx.Factory (str args 1))))
-    add "createComment" 2 (fun args -> jsNode (withOwner ctx (document ctx args 0) (fun () -> MutableDom.createComment ctx.Factory (str args 1))))
-    add "createFragment" 1 (fun args -> jsNode (withOwner ctx (document ctx args 0) (fun () -> MutableDom.createElement ctx.Factory "#fragment" [])))
     add "parent" 1 (fun args ->
         let n = node ctx args 0
         match n.kind with
@@ -506,7 +417,6 @@ let createOperations (ctx: Context) : JsValue =
         let n = node ctx args 0
         let name = match n.kind with TextNode _ -> "#text" | CommentNode _ -> "#comment" | ElementNode (tag, _, _, _) -> tag
         JsInterop.ofString (if nodeKind n = 1 && n.namespaceUri = Some htmlNamespace then name.ToUpperInvariant() else name))
-    add "ownerDocument" 1 (fun args -> jsOptional (node ctx args 0).ownerDocument)
     add "namespace" 1 (fun args ->
         let n = node ctx args 0
         jsStringOption (if nodeKind n = 1 then n.namespaceUri else None))
@@ -539,59 +449,12 @@ let createOperations (ctx: Context) : JsValue =
         | TextNode _ | CommentNode _ -> MutableDom.setCharacterData n value
         | _ when nodeKind n = 9 -> ()
         | _ ->
-            let target = n.templateContent |> Option.defaultValue n
-            MutableDom.clearChildren target
+            MutableDom.clearChildren n
             if value <> "" then
                 let owner = n.ownerDocument.Value
-                MutableDom.appendChild target (withOwner ctx owner (fun () -> MutableDom.createText ctx.Factory value))
+                MutableDom.appendChild n (withOwner ctx owner (fun () -> MutableDom.createText ctx.Factory value))
         notifyScriptMutation ctx n
         doneValue ())
-    add "appendChild" 2 (fun args -> jsNode (append ctx (node ctx args 0) (node ctx args 1)))
-    add "insertBefore" 3 (fun args ->
-        let parent = node ctx args 0
-        let container = insertionContainer parent
-        let child = node ctx args 1
-        checkedParent container child
-        let refValue = arg args 2
-        let reference = if JsInterop.isNullOrUndefined refValue then None else Some (requireNode ctx refValue)
-        if reference |> Option.exists (fun n -> not (MutableDom.isChildOf container n)) then
-            JsInterop.typeError<unit> "Reference node is not a child of this parent"
-        let inserted = match child.kind with ElementNode ("#fragment", _, _, _) -> child.children | _ -> [child]
-        MutableDom.insertBeforeOption container child reference
-        let owner = if nodeKind container = 9 then container else container.ownerDocument.Value
-        for n in inserted do adopt owner n
-        if isInLiveDocument ctx container then
-            for n in inserted do notifyScripts ctx n
-            notifyScriptMutation ctx container
-        jsNode child)
-    add "removeChild" 2 (fun args ->
-        let parent = node ctx args 0
-        let child = node ctx args 1
-        if not (MutableDom.isChildOf parent child) then
-            JsInterop.typeError<unit> "Node is not a child of this parent"
-        MutableDom.removeChild parent child
-        jsNode child)
-    add "cloneNode" 2 (fun args ->
-        let n = node ctx args 0
-        let deep = JsInterop.toBoolean (arg args 1)
-        if nodeKind n = 9 then
-            let copied = MutableDom.createDocument ctx.Factory
-            if deep then
-                withOwner ctx copied (fun () ->
-                    for child in n.children do
-                        MutableDom.appendChild copied (MutableDom.cloneNode ctx.Factory child true)
-                    copied) |> ignore
-            jsNode copied
-        else
-            match n.kind with
-            | ElementNode ("#shadow-root", _, _, _) -> JsInterop.typeError<JsValue> "ShadowRoot cannot be cloned"
-            | _ ->
-                let owner = n.ownerDocument.Value
-                jsNode (withOwner ctx owner (fun () -> MutableDom.cloneNode ctx.Factory n deep)))
-    add "getElementById" 2 (fun args ->
-        let root = node ctx args 0
-        let id = str args 1
-        jsOptional (if id = "" then None else MutableDom.getElementById root id))
     add "querySelector" 2 (fun args ->
         let root = node ctx args 0
         let selectors = Query.parseList (str args 1)
@@ -608,17 +471,6 @@ let createOperations (ctx: Context) : JsValue =
             | _ -> results
         jsArray descendants)
     add "matches" 2 (fun args -> JsInterop.ofBoolean (Query.matches (element ctx args 0) (str args 1)))
-    add "innerHTML" 1 (fun args ->
-        let n = node ctx args 0
-        JsInterop.ofString (MutableDom.serializeInnerHTML (n.templateContent |> Option.defaultValue n)))
-    add "setInnerHTML" 2 (fun args ->
-        let n = node ctx args 0
-        replaceContent ctx (n.templateContent |> Option.defaultValue n) (str args 1)
-        notifyScriptMutation ctx n
-        doneValue ())
-    add "insertAdjacentHTML" 3 (fun args ->
-        insertAdjacent ctx (element ctx args 0) (str args 1) (str args 2)
-        doneValue ())
     add "styleGet" 2 (fun args -> JsInterop.ofString (MutableDom.getStyle (element ctx args 0) (str args 1) |> Option.defaultValue ""))
     add "styleSet" 3 (fun args ->
         let n = element ctx args 0

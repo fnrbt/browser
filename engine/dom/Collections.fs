@@ -1,0 +1,370 @@
+/// NodeList, HTMLCollection, NamedNodeMap and DOMTokenList objects (DOM §4.2.10, §4.2.10.2,
+/// §4.9.1, §7.1). Each is a Proxy whose handler is the collection's state: the traps answer
+/// indices, `length` and (HTMLCollection, NamedNodeMap) supported names from the items, which
+/// are recomputed when the tree changed since they were last computed (`Types.changed` advances
+/// a world counter on every tree, attribute and text change). Everything else reaches the
+/// target, an empty object whose prototype is the interface's, so the prototype's members and
+/// `instanceof` work as usual. A static NodeList (querySelectorAll) has fixed items.
+module Browser.DomBindings.Collections
+
+open Browser
+open Browser.MutableDom
+open Browser.DomBindings.Types
+
+[<RequireQualifiedAccess>]
+module Kind =
+    let staticList = 0
+    let childNodes = 1
+    let children = 2
+    let byTagName = 3
+    let byTagNameNS = 4
+    let byClassName = 5
+    let byName = 6
+    let attributes = 7
+    let tokens = 8
+
+[<SharedJsObject>]
+type CollectionState = {
+    Kind: int
+    Root: DomNode
+    /// The tag, class names, name or (DOMTokenList) attribute the collection is about.
+    Key: string
+    Namespace: string option
+    mutable Version: int
+    mutable Items: ResizeArray<DomNode>
+    /// DOMTokenList: the token set.
+    mutable Tokens: ResizeArray<string>
+    mutable Proxy: JsValue
+}
+
+let private isElement (node: DomNode) = nodeKind node = 1
+
+/// Descendant elements of `root` in tree order that satisfy `test`.
+let private descendants (root: DomNode) (test: DomNode -> bool) (into: ResizeArray<DomNode>) =
+    let rec walk (node: DomNode) =
+        let mutable child = node.firstChild
+        while child.IsSome do
+            let c = child.Value
+            if isElement c then
+                if test c then into.Add c
+                walk c
+            elif nodeKind c = 11 then walk c
+            child <- c.nextSibling
+    walk root
+
+let private isAsciiWhitespace (c: char) = c = ' ' || c = '\t' || c = '\n' || c = '\012' || c = '\r'
+
+/// The ordered set parser (DOM §2.3, "ordered set parser").
+let orderedSet (value: string) : ResizeArray<string> =
+    let tokens = ResizeArray<string>()
+    let mutable i = 0
+    while i < value.Length do
+        while i < value.Length && isAsciiWhitespace value.[i] do i <- i + 1
+        let start = i
+        while i < value.Length && not (isAsciiWhitespace value.[i]) do i <- i + 1
+        if i > start then
+            let token = value.Substring(start, i - start)
+            if not (tokens.Contains token) then tokens.Add token
+    tokens
+
+let private attributeOf (element: DomNode) (name: string) = getAttribute element name
+
+let private refresh (state: CollectionState) =
+    let w = world ()
+    if state.Version <> w.Version && state.Kind <> Kind.staticList then
+        state.Version <- w.Version
+        let items = ResizeArray<DomNode>()
+        let root = state.Root
+        let kind = state.Kind
+        if kind = Kind.childNodes then
+            let mutable child = root.firstChild
+            while child.IsSome do
+                items.Add child.Value
+                child <- child.Value.nextSibling
+        elif kind = Kind.children then
+            let mutable child = root.firstChild
+            while child.IsSome do
+                if isElement child.Value then items.Add child.Value
+                child <- child.Value.nextSibling
+        elif kind = Kind.byTagName then
+            let key = state.Key
+            if key = "*" then descendants root (fun _ -> true) items
+            else
+                let lower = key.ToLowerInvariant()
+                descendants root (fun e ->
+                    if isHtmlElement e then qualifiedNameOf e = lower else qualifiedNameOf e = key) items
+        elif kind = Kind.byTagNameNS then
+            let key = state.Key
+            descendants root (fun e ->
+                (state.Namespace = Some "*" || e.namespaceUri = state.Namespace)
+                && (key = "*" || localNameOf e = key)) items
+        elif kind = Kind.byClassName then
+            let classes = orderedSet state.Key
+            if classes.Count > 0 then
+                descendants root (fun e ->
+                    match attributeOf e "class" with
+                    | Some value ->
+                        let own = orderedSet value
+                        classes |> Seq.forall (fun c -> own.Contains c)
+                    | None -> false) items
+        elif kind = Kind.byName then
+            let key = state.Key
+            descendants root (fun e -> isHtmlElement e && attributeOf e "name" = Some key) items
+        elif kind = Kind.tokens then
+            state.Tokens <- orderedSet (attributeOf root state.Key |> Option.defaultValue "")
+        state.Items <- items
+
+let length (state: CollectionState) =
+    refresh state
+    if state.Kind = Kind.attributes then (Attributes.names state.Root).Length
+    elif state.Kind = Kind.tokens then state.Tokens.Count
+    else state.Items.Count
+
+let itemAt (state: CollectionState) (index: int) : DomNode option =
+    refresh state
+    if index >= 0 && index < state.Items.Count then Some state.Items.[index] else None
+
+let tokenAt (state: CollectionState) (index: int) : string option =
+    refresh state
+    if index >= 0 && index < state.Tokens.Count then Some state.Tokens.[index] else None
+
+/// HTMLCollection's named items: the first element whose id is `name`, or, for an HTML
+/// element, whose name attribute is.
+let namedItem (state: CollectionState) (name: string) : DomNode option =
+    if name = "" then None
+    else
+        refresh state
+        state.Items |> Seq.tryFind (fun e ->
+            attributeOf e "id" = Some name || (isHtmlElement e && attributeOf e "name" = Some name))
+
+/// The supported property names of an HTMLCollection, in order.
+let private supportedNames (state: CollectionState) : string list =
+    refresh state
+    let names = ResizeArray<string>()
+    for e in state.Items do
+        match attributeOf e "id" with
+        | Some id when id <> "" && not (names.Contains id) -> names.Add id
+        | _ -> ()
+        if isHtmlElement e then
+            match attributeOf e "name" with
+            | Some n when n <> "" && not (names.Contains n) -> names.Add n
+            | _ -> ()
+    List.ofSeq names
+
+// ---- the traps ---------------------------------------------------------------------------------
+
+/// The array index a property key stands for, or -1.
+let private indexOfKey (key: JsValue) : int =
+    let kind = JsInterop.valueKind key
+    if kind = 4 then
+        let n = JsInterop.toNumber key
+        if n >= 0.0 && n < 2147483647.0 && n = float (int n) then int n else -1
+    elif kind = 5 then
+        let s = JsInterop.toString key
+        if s.Length = 0 || s.Length > 10 || (s.Length > 1 && s.[0] = '0') then -1
+        elif s |> Seq.forall (fun c -> c >= '0' && c <= '9') then
+            let mutable n = 0L
+            for c in s do n <- n * 10L + int64 (int c - int '0')
+            if n < 2147483647L then int n else -1
+        else -1
+    else -1
+
+/// The value an index of the collection has, or undefined.
+let private indexed (state: CollectionState) (index: int) : JsValue =
+    if state.Kind = Kind.attributes then
+        let names = Attributes.names state.Root
+        if index < names.Length then Attributes.attrNode state.Root (List.item index names) else JsInterop.undefined ()
+    elif state.Kind = Kind.tokens then
+        match tokenAt state index with
+        | Some token -> JsInterop.ofString token
+        | None -> JsInterop.undefined ()
+    else
+        match itemAt state index with
+        | Some node -> JsInterop.ofShared node
+        | None -> JsInterop.undefined ()
+
+/// The value a (non-index) name of the collection has, or undefined: HTMLCollection's named
+/// items, NamedNodeMap's attributes by qualified name.
+let private named (state: CollectionState) (target: JsValue) (key: JsValue) : JsValue =
+    if JsInterop.valueKind key <> 5 then JsInterop.undefined ()
+    elif state.Kind = Kind.attributes then
+        let name = JsInterop.toString key
+        if List.contains name (Attributes.names state.Root) && not (JsInterop.has target name) then
+            Attributes.attrNode state.Root name
+        else JsInterop.undefined ()
+    elif state.Kind = Kind.children || state.Kind = Kind.byTagName || state.Kind = Kind.byTagNameNS
+         || state.Kind = Kind.byClassName then
+        let name = JsInterop.toString key
+        if JsInterop.has target name then JsInterop.undefined ()
+        else
+            match namedItem state name with
+            | Some node -> JsInterop.ofShared node
+            | None -> JsInterop.undefined ()
+    else JsInterop.undefined ()
+
+let private reflect name = JsInterop.get (JsInterop.get (world ()).Realm.Global "Reflect") name
+
+let private stateOfHandler (handler: JsValue) =
+    match JsInterop.tryShared<CollectionState> handler with
+    | Some state -> state
+    | None -> Binding.typeError<CollectionState> "Illegal invocation"
+
+let private descriptor (value: JsValue) (enumerable: bool) =
+    let d = JsInterop.newObject ()
+    JsInterop.set d "value" value
+    JsInterop.set d "writable" (JsInterop.ofBoolean false)
+    JsInterop.set d "enumerable" (JsInterop.ofBoolean enumerable)
+    JsInterop.set d "configurable" (JsInterop.ofBoolean true)
+    d
+
+/// The handler prototype: get, has, ownKeys, getOwnPropertyDescriptor, set, defineProperty,
+/// deleteProperty.
+let createTraps () : JsValue =
+    let traps = JsInterop.newObject ()
+    JsInterop.set traps "get" (JsInterop.export3 "get" 3 (fun handler _ target key receiver ->
+        let state = stateOfHandler handler
+        if JsInterop.strictEquals key (world ()).CollectionKey then handler
+        else
+            let index = indexOfKey key
+            if index >= 0 then indexed state index
+            elif JsInterop.valueKind key = 5 && JsInterop.toString key = "length" then JsInterop.ofInt (length state)
+            else
+                let value = named state target key
+                if Binding.isUndefined value then
+                    Binding.callWith (reflect "get") (JsInterop.undefined ()) [ target; key; receiver ]
+                else value))
+    JsInterop.set traps "has" (JsInterop.export2 "has" 2 (fun handler _ target key ->
+        let state = stateOfHandler handler
+        let index = indexOfKey key
+        if index >= 0 then JsInterop.ofBoolean (index < length state)
+        elif not (Binding.isUndefined (named state target key)) then JsInterop.ofBoolean true
+        else Binding.callWith (reflect "has") (JsInterop.undefined ()) [ target; key ]))
+    JsInterop.set traps "getOwnPropertyDescriptor" (JsInterop.export2 "getOwnPropertyDescriptor" 2 (fun handler _ target key ->
+        let state = stateOfHandler handler
+        let index = indexOfKey key
+        if index >= 0 then
+            let value = indexed state index
+            if Binding.isUndefined value then JsInterop.undefined () else descriptor value true
+        else
+            let value = named state target key
+            if Binding.isUndefined value then
+                Binding.callWith (reflect "getOwnPropertyDescriptor") (JsInterop.undefined ()) [ target; key ]
+            else descriptor value false))
+    JsInterop.set traps "ownKeys" (JsInterop.export1 "ownKeys" 1 (fun handler _ target ->
+        let state = stateOfHandler handler
+        let count = length state
+        let names =
+            if state.Kind = Kind.attributes then Attributes.names state.Root
+            elif state.Kind = Kind.children || state.Kind = Kind.byTagName || state.Kind = Kind.byTagNameNS
+                 || state.Kind = Kind.byClassName then supportedNames state
+            else []
+        let own = Binding.callWith (reflect "ownKeys") (JsInterop.undefined ()) [ target ]
+        let ownCount = JsInterop.arrayLength own
+        let keys = JsInterop.newArray (count + names.Length + ownCount)
+        let mutable n = 0
+        for i in 0 .. count - 1 do
+            JsInterop.setIndex keys n (JsInterop.ofString (string i))
+            n <- n + 1
+        for name in names do
+            JsInterop.setIndex keys n (JsInterop.ofString name)
+            n <- n + 1
+        for i in 0 .. ownCount - 1 do
+            JsInterop.setIndex keys n (JsInterop.getIndex own i)
+            n <- n + 1
+        keys))
+    // Indices and names are read-only: assigning one does nothing (a TypeError in strict code).
+    JsInterop.set traps "set" (JsInterop.export4 "set" 4 (fun handler _ target key value receiver ->
+        let state = stateOfHandler handler
+        if indexOfKey key >= 0 || not (Binding.isUndefined (named state target key)) then JsInterop.ofBoolean false
+        else Binding.callWith (reflect "set") (JsInterop.undefined ()) [ target; key; value; receiver ]))
+    JsInterop.set traps "defineProperty" (JsInterop.export3 "defineProperty" 3 (fun handler _ target key desc ->
+        let state = stateOfHandler handler
+        if indexOfKey key >= 0 then JsInterop.ofBoolean false
+        else
+            ignore state
+            Binding.callWith (reflect "defineProperty") (JsInterop.undefined ()) [ target; key; desc ]))
+    JsInterop.set traps "deleteProperty" (JsInterop.export2 "deleteProperty" 2 (fun handler _ target key ->
+        let state = stateOfHandler handler
+        let index = indexOfKey key
+        if index >= 0 then JsInterop.ofBoolean (index >= length state)
+        else Binding.callWith (reflect "deleteProperty") (JsInterop.undefined ()) [ target; key ]))
+    traps
+
+/// A new collection object of the interface `iface`.
+let private create (iface: string) (kind: int) (root: DomNode) (key: string) (ns: string option) (items: ResizeArray<DomNode>) =
+    let w = world ()
+    let state =
+        { Kind = kind; Root = root; Key = key; Namespace = ns; Version = -1; Items = items
+          Tokens = ResizeArray<string>(); Proxy = JsInterop.undefined () }
+    let handler = JsInterop.ofShared state
+    Binding.setPrototype w.Realm handler w.CollectionTraps
+    let target =
+        Binding.callWith (JsInterop.get w.Realm.ObjectCtor "create") w.Realm.ObjectCtor [ prototypeNamed iface ]
+    let proxy = Binding.construct w.Realm (JsInterop.get w.Realm.Global "Proxy") [ target; handler ]
+    state.Proxy <- proxy
+    proxy
+
+/// The collection's state behind a collection object, if it is one.
+let stateOf (value: JsValue) : CollectionState option =
+    if JsInterop.valueKind value < 6 then None
+    else
+        let w = world ()
+        let found = Binding.callWith (reflect "get") (JsInterop.undefined ()) [ value; w.CollectionKey ]
+        JsInterop.tryShared<CollectionState> found
+
+let staticNodeList (nodes: DomNode list) : JsValue =
+    let items = ResizeArray<DomNode>()
+    for n in nodes do items.Add n
+    create "NodeList" Kind.staticList (world ()).Ctx.Document "" None items
+
+/// childNodes ([SameObject]).
+let childNodes (node: DomNode) : JsValue =
+    let state = nodeState node
+    match state.ChildNodes with
+    | Some list -> list
+    | None ->
+        let list = create "NodeList" Kind.childNodes node "" None (ResizeArray<DomNode>())
+        state.ChildNodes <- Some list
+        list
+
+/// children ([SameObject]).
+let children (node: DomNode) : JsValue =
+    let state = nodeState node
+    match state.Children with
+    | Some list -> list
+    | None ->
+        let list = create "HTMLCollection" Kind.children node "" None (ResizeArray<DomNode>())
+        state.Children <- Some list
+        list
+
+let byTagName (root: DomNode) (qualifiedName: string) =
+    create "HTMLCollection" Kind.byTagName root qualifiedName None (ResizeArray<DomNode>())
+
+let byTagNameNS (root: DomNode) (ns: string option) (localName: string) =
+    create "HTMLCollection" Kind.byTagNameNS root localName ns (ResizeArray<DomNode>())
+
+let byClassName (root: DomNode) (classNames: string) =
+    create "HTMLCollection" Kind.byClassName root classNames None (ResizeArray<DomNode>())
+
+let byName (root: DomNode) (name: string) =
+    create "NodeList" Kind.byName root name None (ResizeArray<DomNode>())
+
+/// attributes ([SameObject]).
+let attributes (element: DomNode) : JsValue =
+    let state = nodeState element
+    match state.Attributes with
+    | Some map -> map
+    | None ->
+        let map = create "NamedNodeMap" Kind.attributes element "" None (ResizeArray<DomNode>())
+        state.Attributes <- Some map
+        map
+
+/// classList ([SameObject]) and other DOMTokenLists of an attribute.
+let tokenList (element: DomNode) (attribute: string) : JsValue =
+    let state = nodeState element
+    match state.ClassList with
+    | Some list when attribute = "class" -> list
+    | _ ->
+        let list = create "DOMTokenList" Kind.tokens element attribute None (ResizeArray<DomNode>())
+        if attribute = "class" then state.ClassList <- Some list
+        list

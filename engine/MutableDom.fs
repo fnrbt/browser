@@ -73,6 +73,8 @@ and [<Browser.SharedJsObject>] DomNode = {
     /// First pre-splice order since layout. None on a fully dirty node: direct
     /// value/state changes must not be downgraded to child-list invalidation.
     mutable beforeSplice: DomNode list option
+    /// What the DOM bindings keep for the node in the VM (engine/dom/Types.fs NodeState).
+    mutable bindingState: obj option
 }
 with
     /// Stable traversal even when a caller reparents children while iterating.
@@ -200,6 +202,7 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       dirty = true
       subtreeDirty = true
       beforeSplice = None
+      bindingState = None
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
       focusedDescendants = 0
       shadowRoot = None
@@ -236,6 +239,7 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           dirty = true
           subtreeDirty = true
           beforeSplice = None
+          bindingState = None
           interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
           focusedDescendants = 0
           shadowRoot = None
@@ -287,6 +291,7 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       dirty = true
       subtreeDirty = true
       beforeSplice = None
+      bindingState = None
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
       focusedDescendants = 0
       shadowRoot = None
@@ -340,6 +345,7 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                dirty = true
                subtreeDirty = true
                beforeSplice = None
+               bindingState = None
                interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
                focusedDescendants = 0
                shadowRoot = None

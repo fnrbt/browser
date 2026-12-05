@@ -9,7 +9,11 @@
 //   attribute x    get_x / set_x
 //   operation f    f
 //   constructor    construct
-//   receiver       is : DomNode -> bool  (inherited from the nearest ancestor that has one)
+//   receiver       is : DomNode -> bool  (inherited from the nearest ancestor that has one), or,
+//                  for an interface whose objects are not nodes, receiver : JsValue -> T option
+//                  (its members take the T; arguments and results of the interface are JsValue)
+// A member marked [CEReactions] runs in Reactions.scope (an element queue pushed and its
+// reactions run when the member returns).
 // A function whose first parameter is named `ctx` receives the world's VmDom.Context.
 // Members of a mixin come from the interface's module first, then the mixin's.
 //
@@ -88,7 +92,8 @@ function inheritanceChain(name) {
   for (let n = name; n; n = interfaces.get(n) && interfaces.get(n).inherit) chain.push(n);
   return chain;
 }
-const isNodeInterface = (name) => interfaces.has(name) && inheritanceChain(name).includes('Node');
+const hasReceiver = (name) => impls.has(name) && impls.get(name).fns.has('receiver');
+const isNodeInterface = (name) => interfaces.has(name) && !hasReceiver(name) && inheritanceChain(name).includes('Node');
 
 // The receiver / argument predicate of a node interface: the nearest `is` up the chain.
 function predicateOf(name) {
@@ -173,6 +178,7 @@ function argument(op, arg, i, fixed) {
   const ty = typeOf(arg.idlType, arg.extAttrs);
   const convert = (v) => ty.from ? `(${ty.from} ${v})` : v;
   if (!arg.optional) return convert(at);
+  if (ty.fs === 'JsValue') return at;  // a union or dictionary: the implementation reads undefined itself
   const lit = defaultLiteral(arg, ty);
   if (lit !== null) return `(let v = ${at} in if Binding.isUndefined v then ${lit} else ${convert('v')})`;
   if (ty.fs === 'JsValue') return at;
@@ -188,7 +194,10 @@ function emitInterface(iface) {
   const name = iface.name;
   const out = [];
   const is = predicateOf(name);
-  const recv = `Binding.receiver ${fsString(name)} ${is} this`;
+  const recv = hasReceiver(name)
+    ? `Binding.receiverOf ${fsString(name)} Browser.DomImpl.${name}.receiver this`
+    : `Binding.receiver ${fsString(name)} ${is} this`;
+  const ceReactions = (m, expr) => hasExt(m, 'CEReactions') ? `Reactions.scope (fun () -> ${expr})` : expr;
   const call = (impl, fnName, args) =>
     `Browser.DomImpl.${impl.mod}.${ident(fnName)} ${impl.ctx ? 'ctx ' : ''}${args.join(' ')}`;
   const ctorImpl = impls.get(name) && impls.get(name).fns.get('construct');
@@ -225,7 +234,7 @@ function emitInterface(iface) {
       out.push(`        (fun this -> ${ty.to ? `${ty.to} (${value})` : value})`);
       if (setter) {
         const conv = ty.from ? `(${ty.from} value)` : 'value';
-        out.push(`        (Some (fun this value -> ${call(setter, 'set_' + m.name, ['(' + recv + ')', conv])}))`);
+        out.push(`        (Some (fun this value -> ${ceReactions(m, call(setter, 'set_' + m.name, ['(' + recv + ')', conv]))}))`);
       } else {
         out.push(`        None`);
       }
@@ -241,7 +250,7 @@ function emitInterface(iface) {
       // Without a variadic argument the callback takes the arguments themselves (no array).
       const fixed = !m.arguments.some(a => a.variadic) && m.arguments.length <= 6;
       const argExprs = m.arguments.map((a, i) => argument(m, a, i, fixed));
-      const value = call(impl, m.name, ['(' + recv + ')'].concat(argExprs));
+      const value = ceReactions(m, call(impl, m.name, ['(' + recv + ')'].concat(argExprs)));
       if (fixed) {
         const params = m.arguments.map((_, i) => `a${i}`).join(' ');
         out.push(`    Binding.operation${m.arguments.length} realm target ${fsString(m.name)} ${required} (fun this argc ${params}${params ? ' ' : ''}->`);
@@ -306,7 +315,9 @@ for (const spec of specOrder) {
 // first), the generated bindings, the installer.
 const mixinImpls = [...impls.keys()].filter(m => mixins.has(m)).sort();
 const ifaceImpls = emitted.map(i => i.name);
-const order = ['Binding.fs']
+// Support modules (not interfaces): what the implementation modules share, in dependency order.
+const support = ['Types.fs', 'Attributes.fs', 'Observers.fs', 'Reactions.fs', 'Tree.fs', 'Collections.fs'];
+const order = ['Binding.fs'].concat(support)
   .concat(mixinImpls.map(m => impls.get(m).file))
   .concat(ifaceImpls.map(m => impls.get(m).file))
   .concat(generated.map(g => 'Generated/' + g.file))
