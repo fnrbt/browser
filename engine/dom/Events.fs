@@ -270,8 +270,8 @@ let private formOwner (element: DomNode) : JsValue =
             current <- c.parent
         match form with
         | Some f -> JsInterop.ofShared f
-        | None -> JsInterop.newObject ()
-    else JsInterop.newObject ()
+        | None -> JsInterop.nullValue ()
+    else JsInterop.nullValue ()
 
 /// Compiles the body of an event handler content attribute (HTML §8.1.8.1, "getting the current
 /// value of the event handler"): a function named for the handler, with the element, its form
@@ -284,14 +284,24 @@ let private compile (target: Target) (name: string) (body: string) : JsValue =
     let fn =
         match target with
         | NodeTarget element when nodeKind element = 1 ->
+            // Each `with` has a block body (the parser takes no other); the form owner's scope
+            // only when there is one (`with (null)` throws). The scope chain is element, form,
+            // document (innermost first). The JS front-end's `with` desugaring
+            // (Ast.desugarWithBody) tests nested objects OUTERMOST first, so the element is the
+            // outermost `with` here; the dom events test "content attribute scope" pins it.
+            let form = formOwner element
+            let hasForm = not (isNull form)
+            let scoped =
+                if hasForm then "with (element) { with (form) { with (document) { " + text + " } } }"
+                else "with (element) { with (document) { " + text + " } }"
             let maker =
                 callReporting w.FunctionConstructor (JsInterop.undefined ())
                     [ JsInterop.ofString "document"; JsInterop.ofString "form"; JsInterop.ofString "element"
-                      JsInterop.ofString ("with (document) with (form) with (element) { " + text + " }") ]
+                      JsInterop.ofString scoped ]
             if failed maker then maker
             else
                 callReporting maker (JsInterop.undefined ())
-                    [ JsInterop.ofShared (documentOf element); formOwner element; JsInterop.ofShared element ]
+                    [ JsInterop.ofShared (documentOf element); form; JsInterop.ofShared element ]
         | _ ->
             let maker = callReporting w.FunctionConstructor (JsInterop.undefined ()) [ JsInterop.ofString text ]
             if failed maker then maker else callReporting maker (JsInterop.undefined ()) []

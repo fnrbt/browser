@@ -764,7 +764,7 @@ let runDomEvents () =
                 new MouseEvent('x') instanceof UIEvent, new UIEvent('x') instanceof Event, window instanceof EventTarget,
                 document instanceof EventTarget, Event.AT_TARGET].join(); });
         t('event defaults', 'x,false,false,false,false,0,null,null,true,false,number,false', function () { var e = new Event('x');
-            return [e.type, e.bubbles, e.cancelable, e.composed, e.defaultPrevented, e.eventPhase, e.target, e.currentTarget,
+            return [e.type, e.bubbles, e.cancelable, e.composed, e.defaultPrevented, e.eventPhase, String(e.target), String(e.currentTarget),
                 e.returnValue, e.isTrusted, typeof e.timeStamp, e.cancelBubble].join(); });
         t('event init', 'true,true,true', function () { var e = new Event('x', { bubbles: 1, cancelable: 'y', composed: {} });
             return [e.bubbles, e.cancelable, e.composed].join(); });
@@ -863,7 +863,7 @@ let runDomEvents () =
             var kind = typeof g.onclick, name = g.onclick.name, e = new Event('click', { cancelable: true }), result = g.dispatchEvent(e);
             g.removeAttribute('onclick'); var removed = g.onclick;
             g.onclick = 'x';
-            return [kind, name, r.join(), result, e.defaultPrevented, removed, g.onclick].join(); });
+            return [kind, name, r.join(), result, e.defaultPrevented, String(removed), String(g.onclick)].join(); });
         t('content attribute is lazy and ordered', 'L1,A,L2|L1,L2', function () { var g = document.createElement('div'), r = [];
             window.__r2 = r;
             g.addEventListener('x', function () { r.push('L1'); });
@@ -920,7 +920,7 @@ let runDomEvents () =
         t('MouseEvent init', '5,6,2,true,null,MouseEvent,13,0', function () {
             var e = new MouseEvent('click', { clientX: 5, clientY: 6, button: 2, ctrlKey: true });
             var k = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13 });
-            return [e.clientX, e.y, e.button, e.getModifierState('Control'), e.relatedTarget, e.constructor.name, k.keyCode, k.location].join(); });
+            return [e.clientX, e.y, e.button, e.getModifierState('Control'), String(e.relatedTarget), e.constructor.name, k.keyCode, k.location].join(); });
         document.addEventListener('mousedown', function (e) {
             clicks.push('down:' + e.isTrusted + ':' + (e instanceof MouseEvent) + ':' + e.clientX + ':' + (e.target === btn) + ':' + e.composed); }, true);
         btn.addEventListener('click', function (e) { clicks.push('click:' + e.isTrusted + ':' + e.eventPhase + ':' + e.button); });
@@ -939,6 +939,10 @@ let runDomEvents () =
             | Ok d -> d
             | Error why -> failwith why
         try
+            // Parsing, then the resource checkpoints that fire DOMContentLoaded and load.
+            for _ in 1 .. 3 do
+                doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                doc.Pump()
             doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
             doc.Input(Browser.VmWire.PointerDown(30.0, 20.0)) |> ignore
             doc.Input(Browser.VmWire.PointerUp(30.0, 20.0)) |> ignore
