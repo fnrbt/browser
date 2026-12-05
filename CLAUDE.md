@@ -258,6 +258,11 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   `compiler/CodeGen` references a pack or a file's count of language names rises (`--update` lowers `tools/lang-names.baseline`,
   never raises it). `tools/heavy.sh ... tools/output-hash.sh <dir>` then `tools/output-hash.sh --compare <a> <b>`: code hashes
   of the runtime, the HL tier (all conformance cases) and six FCS rows, about 12 minutes; a mechanical commit must be identical.
+- VM engine: `--engine-vm-dom-test` and `--browse <url> --engine=vm` need the engine image, which only
+  `dotnet build app/App.fsproj -p:EngineSnapshot=true` builds (target EngineSnapshot; a fresh checkout first needs
+  `dotnet restore experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj`). Without it `--engine=vm`
+  prints `[engine-vm] WARNING ... using .NET engine` and runs .NET. `BROWSER_PAGE_CONSOLE=1` puts the VM page's
+  console on stderr (react.dev and lobste.rs print nothing there on master b1784b2f).
 - Run browser headed: `dotnet run --project app/App.fsproj -- <url>`
 - Headless browse: `dotnet run --project app/App.fsproj -- --browse <url>`
 
