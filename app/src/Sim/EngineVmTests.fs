@@ -570,6 +570,25 @@ let runDomBindings () =
             d.innerHTML = '<x-a></x-a>'; return ce.concat([d.firstChild instanceof XA]).join(); });
         t('CE innerHTML disconnects', 'ctor:null,connected|disconnected', function () { var d = document.createElement('div'); document.body.appendChild(d);
             ce = []; d.innerHTML = '<x-a></x-a>'; var r = [ce.join()]; ce = []; d.innerHTML = ''; r.push(ce.join()); d.remove(); return r.join('|'); });
+        // Members whose QuoteLang VM implementation was removed: what a node, an element and the
+        // document reach must be the F# binding, which rejects a foreign receiver with "Illegal
+        // invocation" (the QuoteLang members answer otherwise: matchesSelector is the control).
+        t('F# owns the members QuoteLang no longer implements on the VM', 'control ok|', function () {
+            var probe = function (o, n) {
+                var d; while (o && !(d = Object.getOwnPropertyDescriptor(o, n))) o = Object.getPrototypeOf(o);
+                if (!d) return 'missing';
+                var f = d.get || d.value;
+                try { f.call({}, document.createElement('i'), document.createElement('i'), 'v'); return 'no throw'; }
+                catch (e) { return e && e.message === 'Illegal invocation' ? 'F#' : 'other: ' + (e && e.message); } };
+            var bad = [], div = document.createElement('div'), text = new Text('x');
+            [['appendChild', div], ['insertBefore', div], ['removeChild', div], ['replaceChild', div], ['cloneNode', div], ['contains', div],
+             ['isEqualNode', div], ['ownerDocument', div], ['getRootNode', div], ['nodeName', text], ['setAttributeNS', div], ['remove', div],
+             ['closest', div], ['insertAdjacentHTML', div], ['innerHTML', div], ['outerHTML', div], ['classList', div], ['tagName', div],
+             ['localName', div], ['namespaceURI', div], ['prefix', div], ['createElement', document], ['createElementNS', document],
+             ['createTextNode', document], ['createComment', document], ['createDocumentFragment', document], ['getElementById', document],
+             ['querySelector', document], ['querySelectorAll', document], ['getElementsByTagName', document], ['getElementsByClassName', document],
+             ['head', document], ['importNode', document]].forEach(function (m) { var r = probe(m[1], m[0]); if (r !== 'F#') bad.push(m[0] + ': ' + r); });
+            return [probe(div, 'matchesSelector') === 'F#' ? 'control failed' : 'control ok'].concat(bad).join('|') + (bad.length ? '' : '|'); });
         // Markup members (innerHTML, outerHTML, insertAdjacentHTML) in F#.
         t('innerHTML null and template', ',<b>t</b>,1,B', function () { var d = document.createElement('div'); d.innerHTML = '<i></i>'; d.innerHTML = null;
             var tp = document.createElement('template'); tp.innerHTML = '<b>t</b>';
