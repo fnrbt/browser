@@ -179,3 +179,77 @@ let insertAdjacentElement (ctx: VmDom.Context) (self: DomNode) (where: string) (
 let insertAdjacentText (ctx: VmDom.Context) (self: DomNode) (where: string) (data: string) =
     let text = VmDom.withOwner ctx (documentOf self) (fun () -> createText ctx.Factory data)
     insertAdjacent ctx self where text |> ignore
+
+// ---- markup (HTML §8.5: innerHTML, outerHTML, insertAdjacentHTML) ---------------------------------
+
+/// The fragment parsing algorithm with `context`: the parsed nodes in a new DocumentFragment of
+/// the context's node document (their scripts never run). A script or style context takes the
+/// markup as its text.
+let private parseFragment (ctx: VmDom.Context) (context: DomNode) (markup: string) : DomNode =
+    let document = documentOf context
+    let nodes =
+        match context.kind with
+        | ElementNode (("script" | "style"), _, _, _) ->
+            if markup = "" then [] else [ VmDom.withOwner ctx document (fun () -> createText ctx.Factory markup) ]
+        | _ -> VmDom.parseFragment ctx document markup
+    let fragment = VmDom.withOwner ctx document (fun () -> createElement ctx.Factory "#fragment" [])
+    suppressed (fun () -> for n in nodes do appendChild fragment n)
+    fragment
+
+/// Elements the markup members put into a tree that is not connected are upgraded too (as
+/// customElements.upgrade would): connected ones are upgraded by insertion.
+let private upgradeDisconnected (roots: DomNode list) =
+    for root in roots do
+        if not (isConnected root) then Reactions.tryUpgradeTree root
+
+/// innerHTML: the children serialized (a template's content).
+let get_innerHTML (self: DomNode) : JsValue = JsInterop.ofString (serializeInnerHTML self)
+
+/// innerHTML = value: the fragment parsed with this element as the context replaces all children
+/// (of a template, its content): one childList record with every removed and added node.
+let set_innerHTML (ctx: VmDom.Context) (self: DomNode) (value: JsValue) =
+    let target = Tree.container self
+    let fragment = parseFragment ctx target (Binding.toDOMStringLegacyNull value)
+    Tree.replaceAll ctx (Some fragment) target
+    upgradeDisconnected [ self ]
+
+let get_outerHTML (self: DomNode) : JsValue = JsInterop.ofString (serializeOuterHTML self)
+
+/// outerHTML = value: the fragment parsed with the parent as the context replaces this element
+/// (one record); nothing without a parent, NoModificationAllowedError under the document.
+let set_outerHTML (ctx: VmDom.Context) (self: DomNode) (value: JsValue) =
+    match treeParent self with
+    | None -> ()
+    | Some parent when nodeKind parent = 9 ->
+        Binding.throwDomException<unit> "NoModificationAllowedError"
+            "Failed to set the 'outerHTML' property on 'Element': This element's parent is of type '#document'."
+    | Some parent ->
+        let fragment = parseFragment ctx parent (Binding.toDOMStringLegacyNull value)
+        let nodes = fragment.children
+        Tree.replace ctx self fragment parent |> ignore
+        upgradeDisconnected nodes
+
+/// insertAdjacentHTML: the fragment parsed with the element (afterbegin, beforeend) or its parent
+/// (beforebegin, afterend) as the context, inserted there (one record).
+let insertAdjacentHTML (ctx: VmDom.Context) (self: DomNode) (position: string) (markup: JsValue) =
+    let markup = JsInterop.toString markup
+    let outside () =
+        match treeParent self with
+        | Some parent when nodeKind parent <> 9 -> parent
+        | _ ->
+            Binding.throwDomException<DomNode> "NoModificationAllowedError"
+                "Failed to execute 'insertAdjacentHTML' on 'Element': The element has no parent."
+    let context, parent, reference =
+        match position.ToLowerInvariant() with
+        | "beforebegin" -> let p = outside () in p, p, Some self
+        | "afterbegin" -> let c = Tree.container self in self, c, c.firstChild
+        | "beforeend" -> self, Tree.container self, None
+        | "afterend" -> let p = outside () in p, p, self.nextSibling
+        | _ ->
+            Binding.throwDomException<DomNode * DomNode * DomNode option> "SyntaxError"
+                ("Failed to execute 'insertAdjacentHTML' on 'Element': The value provided ('" + position
+                 + "') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.")
+    let fragment = parseFragment ctx context markup
+    let nodes = fragment.children
+    Tree.preInsert ctx "insertAdjacentHTML" fragment parent reference |> ignore
+    upgradeDisconnected nodes

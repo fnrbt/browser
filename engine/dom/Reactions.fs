@@ -223,6 +223,11 @@ let rec private eachShadowIncluding (node: DomNode) (visit: DomNode -> unit) =
     | None -> ()
     for child in node.children do eachShadowIncluding child visit
 
+/// Tries to upgrade `root` and its shadow-including descendant elements (what
+/// customElements.upgrade does).
+let tryUpgradeTree (root: DomNode) =
+    if active () then eachShadowIncluding root (fun n -> if nodeKind n = 1 then tryUpgrade n)
+
 /// Nodes inserted into `parent` (insert, step 7.7).
 let inserted (parent: DomNode) (added: DomNode list) =
     if active () && isConnected parent then

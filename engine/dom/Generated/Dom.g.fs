@@ -536,6 +536,16 @@ let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         Binding.requireArgumentCount "Element" "insertAdjacentText" 2 argc
         Browser.DomImpl.Element.insertAdjacentText ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) (Binding.toDOMString a1)
         JsInterop.undefined ())
+    Binding.attribute realm target "innerHTML"
+        (fun this -> Browser.DomImpl.Element.get_innerHTML (Binding.receiver "Element" Browser.DomImpl.Element.is this))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Element.set_innerHTML ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) value)))
+    Binding.attribute realm target "outerHTML"
+        (fun this -> Browser.DomImpl.Element.get_outerHTML (Binding.receiver "Element" Browser.DomImpl.Element.is this))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Element.set_outerHTML ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) value)))
+    Binding.operation2 realm target "insertAdjacentHTML" 2 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "Element" "insertAdjacentHTML" 2 argc
+        Reactions.scope (fun () -> Browser.DomImpl.Element.insertAdjacentHTML ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) a1)
+        JsInterop.undefined ())
     Binding.attribute realm target "children"
         (fun this -> Browser.DomImpl.ParentNode.get_children (Binding.receiver "Element" Browser.DomImpl.Element.is this))
         None

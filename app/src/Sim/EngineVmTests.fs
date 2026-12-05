@@ -568,6 +568,43 @@ let runDomBindings () =
             customElements.upgrade(early); return [before].concat(ce, [early.firstChild instanceof XA]).join(); });
         t('CE innerHTML of a detached element upgrades', 'ctor:null,true', function () { var d = document.createElement('div'); ce = [];
             d.innerHTML = '<x-a></x-a>'; return ce.concat([d.firstChild instanceof XA]).join(); });
+        t('CE innerHTML disconnects', 'ctor:null,connected|disconnected', function () { var d = document.createElement('div'); document.body.appendChild(d);
+            ce = []; d.innerHTML = '<x-a></x-a>'; var r = [ce.join()]; ce = []; d.innerHTML = ''; r.push(ce.join()); d.remove(); return r.join('|'); });
+        // Markup members (innerHTML, outerHTML, insertAdjacentHTML) in F#.
+        t('innerHTML null and template', ',<b>t</b>,1,B', function () { var d = document.createElement('div'); d.innerHTML = '<i></i>'; d.innerHTML = null;
+            var tp = document.createElement('template'); tp.innerHTML = '<b>t</b>';
+            return [d.innerHTML, tp.innerHTML, tp.content.childNodes.length, tp.content.firstChild.nodeName].join(); });
+        t('innerHTML of a script is text', '1,3,<b>x</b>', function () { var s = document.createElement('script'); s.innerHTML = '<b>x</b>';
+            return [s.childNodes.length, s.firstChild.nodeType, s.innerHTML].join(); });
+        t('outerHTML', '<p id="q"><i>x</i></p>|<u>1</u><u>2</u>t|true', function () { var d = document.createElement('div'); d.innerHTML = '<p id=q><i>x</i></p>t';
+            var p = d.firstChild, before = p.outerHTML; p.outerHTML = '<u>1</u><u>2</u>'; return [before, d.innerHTML, p.parentNode === null].join('|'); });
+        t('outerHTML without parent', '<p></p>', function () { var p = document.createElement('p'); p.outerHTML = '<b></b>'; return p.outerHTML; });
+        t('outerHTML under the document', 'THROW NoModificationAllowedError', function () { document.documentElement.outerHTML = '<html></html>'; });
+        t('insertAdjacentHTML', '<s></s>s<p>1z<em></em>0</p>e<!--a-->', function () { var d = document.createElement('div'); d.innerHTML = '<p>0</p>';
+            var p = d.firstChild; p.insertAdjacentHTML('beforebegin', '<s></s>s'); p.insertAdjacentHTML('afterbegin', '1z<em></em>');
+            p.insertAdjacentHTML('afterend', '<!--a-->'); p.insertAdjacentHTML('afterEnd', 'e'); return d.innerHTML; });
+        t('insertAdjacentHTML errors', 'THROW SyntaxError,THROW NoModificationAllowedError', function () { var p = document.createElement('p'), r = [];
+            try { p.insertAdjacentHTML('inside', 'x'); r.push('none'); } catch (e) { r.push('THROW ' + e.name); }
+            try { p.insertAdjacentHTML('afterend', 'x'); r.push('none'); } catch (e) { r.push('THROW ' + e.name); }
+            return r.join(); });
+        var html = [], htmlContent = [], htmlTarget = document.createElement('div'); document.body.appendChild(htmlTarget);
+        try {
+        htmlTarget.innerHTML = '<p>1</p><p>2</p>';
+        var htmlObserver = new MutationObserver(function (records) {
+            records.forEach(function (r) {
+                var names = function (list) { return Array.prototype.map.call(list, function (n) { return n.nodeName; }).join(','); };
+                html.push(r.type + ':' + (r.target === htmlTarget ? 'T' : r.target.nodeName) + ':' + r.addedNodes.length + '+' + names(r.addedNodes)
+                          + ':' + r.removedNodes.length + '-' + names(r.removedNodes)); }); });
+        htmlObserver.observe(htmlTarget, { childList: true, subtree: true });
+        htmlTarget.innerHTML = '<i>x</i>t<b>y</b><!--c-->';
+        htmlContent.push(htmlTarget.innerHTML);
+        htmlTarget.firstChild.outerHTML = '<u>1</u><u>2</u>';
+        htmlTarget.querySelector('b').insertAdjacentHTML('afterend', '<s></s>s');
+        htmlTarget.firstChild.insertAdjacentHTML('beforeend', 'z<em></em>');
+        htmlContent.push(htmlTarget.innerHTML);
+        htmlTarget.innerHTML = '';
+        htmlContent.push(htmlTarget.innerHTML, htmlTarget.childNodes.length);
+        } catch (e) { failures.push('markup setup: ' + (e && e.name) + ': ' + (e && e.message) + ' step ' + htmlContent.length + ' ' + html.length); }
         // Mutation observers, checked after their microtask.
         var mo = [], target = document.createElement('div'); document.body.appendChild(target);
         var observer = new MutationObserver(function (records, self) {
@@ -610,6 +647,9 @@ let runDomBindings () =
                 t('MO transient observer', 'DIV:childList,SPAN:y,DIV:o', function () { return transient.join(); });
                 t('MO microtask order', 'mo,promise', function () { return order.join(); });
                 t('CE innerHTML upgrade', 'ctor:5,attr:foo:null:5,connected', function () { return ceInner.join(); });
+                t('markup MO records', ['childList:T:4+I,#text,B,#comment:2-P,P', 'childList:T:2+U,U:1-I', 'childList:T:2+S,#text:0-',
+                    'childList:U:2+#text,EM:0-', 'childList:T:0+:7-U,U,#text,B,S,#text,#comment'].join('/'), function () { return html.join('/'); });
+                t('markup content', '<i>x</i>t<b>y</b><!--c-->|<u>1z<em></em></u><u>2</u>t<b>y</b><s></s>s<!--c-->||0', function () { return htmlContent.join('|'); });
                 document.title = failures.length ? failures.join(' || ') : 'ok';
             });
         });

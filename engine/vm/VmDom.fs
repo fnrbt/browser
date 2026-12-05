@@ -171,7 +171,8 @@ let rec private markScriptsInert (node: DomNode) =
     | Some content -> for child in content.children do markScriptsInert child
     | None -> ()
 
-let private parseFragment (ctx: Context) (owner: DomNode) (html: string) =
+/// The nodes of `html` parsed as a fragment, owned by `owner`; their scripts never run.
+let parseFragment (ctx: Context) (owner: DomNode) (html: string) =
     let parsed = HtmlParser.parseFragmentPreservingScripts html
     withOwner ctx owner (fun () ->
         parsed |> List.map (fun tree ->
