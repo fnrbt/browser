@@ -1,55 +1,181 @@
-/// Element (DOM §4.9). Most members are still in the QuoteLang surface.
+/// Element (DOM §4.9): names, attributes (Attributes.fs keeps their order and namespaces),
+/// the token list of `class`, selectors and the getElementsBy* collections.
 module Browser.DomImpl.Element
 
 open Browser
 open Browser.MutableDom
 open Browser.DomBindings
+open Browser.DomBindings.Types
 
 let is (node: DomNode) = nodeKind node = 1
 
-let private validName (name: string) =
-    name <> ""
-    && not (name |> Seq.exists (fun c ->
-        System.Char.IsWhiteSpace c || c = '<' || c = '>' || c = '/' || c = '=' || c = '"' || c = '\'' || c = '\000'))
+// ---- names --------------------------------------------------------------------------------------
 
-let toggleAttribute (self: DomNode) (qualifiedName: string) (force: bool option) =
-    if not (validName qualifiedName) then
-        Binding.throwDomException<unit> "InvalidCharacterError" ("'" + qualifiedName + "' is not a valid attribute name.")
-    let name =
-        if self.namespaceUri = Some "http://www.w3.org/1999/xhtml" then qualifiedName.ToLowerInvariant() else qualifiedName
-    let target = JsInterop.ofShared self
+let get_namespaceURI (self: DomNode) = self.namespaceUri
+
+let get_prefix (self: DomNode) =
+    let tag = qualifiedNameOf self
+    let colon = tag.IndexOf ':'
+    if colon > 0 && self.namespaceUri.IsSome then Some (tag.Substring(0, colon)) else None
+
+let get_localName (self: DomNode) = localNameOf self
+
+let get_tagName (self: DomNode) =
+    let tag = qualifiedNameOf self
+    if isHtmlElement self then tag.ToUpperInvariant() else tag
+
+// ---- attributes ---------------------------------------------------------------------------------
+
+/// The name an attribute method looks for: lowercased on an HTML element.
+let private attributeKey (self: DomNode) (qualifiedName: string) =
+    if isHtmlElement self then qualifiedName.ToLowerInvariant() else qualifiedName
+
+let hasAttributes (self: DomNode) = not (Attributes.names self).IsEmpty
+
+let get_attributes (self: DomNode) = Collections.attributes self
+
+let getAttributeNames (self: DomNode) : JsValue =
+    let names = Attributes.names self
+    let array = JsInterop.newArray names.Length
+    names |> List.iteri (fun i n -> JsInterop.setIndex array i (JsInterop.ofString n))
+    array
+
+let getAttribute (self: DomNode) (qualifiedName: string) =
+    Attributes.value self (attributeKey self qualifiedName)
+
+let private nsOf (ns: string option) = match ns with Some "" -> None | other -> other
+
+let getAttributeNS (self: DomNode) (ns: string option) (localName: string) =
+    match Attributes.findNS self (nsOf ns) localName with
+    | Some qualified -> Attributes.value self qualified
+    | None -> None
+
+/// `value` is a (TrustedType or DOMString): its string.
+let setAttribute (ctx: VmDom.Context) (self: DomNode) (qualifiedName: string) (value: JsValue) =
+    let value = JsInterop.toString value
+    if not (validName false qualifiedName) then invalidName<unit> qualifiedName
+    Attributes.set ctx self (attributeKey self qualifiedName) value None
+
+let setAttributeNS (ctx: VmDom.Context) (self: DomNode) (ns: string option) (qualifiedName: string) (value: JsValue) =
+    let value = JsInterop.toString value
+    let ns, prefix, local = validateAndExtract ns qualifiedName false
+    match Attributes.findNS self ns local with
+    | Some existing -> Attributes.set ctx self existing value None
+    | None ->
+        let name = { Qualified = qualifiedName; Namespace = ns; Prefix = prefix; Local = local }
+        Attributes.set ctx self qualifiedName value (if ns.IsSome then Some name else None)
+
+let removeAttribute (ctx: VmDom.Context) (self: DomNode) (qualifiedName: string) =
+    Attributes.remove ctx self (attributeKey self qualifiedName)
+
+let removeAttributeNS (ctx: VmDom.Context) (self: DomNode) (ns: string option) (localName: string) =
+    match Attributes.findNS self (nsOf ns) localName with
+    | Some qualified -> Attributes.remove ctx self qualified
+    | None -> ()
+
+let toggleAttribute (ctx: VmDom.Context) (self: DomNode) (qualifiedName: string) (force: bool option) =
+    if not (validName false qualifiedName) then invalidName<unit> qualifiedName
+    let name = attributeKey self qualifiedName
     let present = (getAttribute self name).IsSome
     if not present then
         if force <> Some false then
-            Binding.callMethod target "setAttribute" [ JsInterop.ofString name; JsInterop.ofString "" ] |> ignore
+            Attributes.set ctx self name "" None
             true
         else false
     elif force <> Some true then
-        Binding.callMethod target "removeAttribute" [ JsInterop.ofString name ] |> ignore
+        Attributes.remove ctx self name
         false
     else true
 
+let hasAttribute (self: DomNode) (qualifiedName: string) = (getAttribute self qualifiedName).IsSome
+
+let hasAttributeNS (self: DomNode) (ns: string option) (localName: string) =
+    (Attributes.findNS self (nsOf ns) localName).IsSome
+
+let getAttributeNode (self: DomNode) (qualifiedName: string) : JsValue =
+    let name = attributeKey self qualifiedName
+    if (Attributes.value self name).IsSome then Attributes.attrNode self name else JsInterop.nullValue ()
+
+let getAttributeNodeNS (self: DomNode) (ns: string option) (localName: string) : JsValue =
+    match Attributes.findNS self (nsOf ns) localName with
+    | Some qualified -> Attributes.attrNode self qualified
+    | None -> JsInterop.nullValue ()
+
+let setAttributeNode (ctx: VmDom.Context) (self: DomNode) (attr: JsValue) : JsValue = Attributes.setNode ctx self attr
+
+let setAttributeNodeNS (ctx: VmDom.Context) (self: DomNode) (attr: JsValue) = setAttributeNode ctx self attr
+
+let removeAttributeNode (ctx: VmDom.Context) (self: DomNode) (attr: JsValue) : JsValue =
+    let a = Attributes.toAttr attr
+    match a.Element with
+    | Some element when obj.ReferenceEquals(element, self) ->
+        Attributes.remove ctx self a.Name.Qualified
+        attr
+    | _ -> Binding.throwDomException<JsValue> "NotFoundError" "The attribute is not an attribute of this element."
+
+// ---- reflected attributes -----------------------------------------------------------------------
+
+let get_id (self: DomNode) = Attributes.value self "id" |> Option.defaultValue ""
+let set_id (ctx: VmDom.Context) (self: DomNode) (value: string) = Attributes.set ctx self "id" value None
+let get_className (self: DomNode) = Attributes.value self "class" |> Option.defaultValue ""
+let set_className (ctx: VmDom.Context) (self: DomNode) (value: string) = Attributes.set ctx self "class" value None
+let get_classList (self: DomNode) = Collections.tokenList self "class"
+
+// ---- selectors and collections ------------------------------------------------------------------
+
+let private selectorList (operation: string) (selectors: string) =
+    let parsed = Query.parseList selectors
+    if parsed.IsEmpty then
+        Binding.throwDomException<Query.Selector list> "SyntaxError"
+            ("Failed to execute '" + operation + "' on 'Element': '" + selectors + "' is not a valid selector.")
+    else parsed
+
+let matches (self: DomNode) (selectors: string) =
+    Query.matchesSelectorList self (selectorList "matches" selectors)
+
+let webkitMatchesSelector (self: DomNode) (selectors: string) =
+    Query.matchesSelectorList self (selectorList "webkitMatchesSelector" selectors)
+
+let closest (self: DomNode) (selectors: string) : DomNode option =
+    let parsed = selectorList "closest" selectors
+    let mutable current = Some self
+    let mutable found = None
+    while found.IsNone && current.IsSome do
+        let n = current.Value
+        if nodeKind n = 1 && Query.matchesSelectorList n parsed then found <- Some n
+        current <- match treeParent n with Some p when nodeKind p = 1 -> Some p | _ -> None
+    found
+
+let getElementsByTagName (self: DomNode) (qualifiedName: string) = Collections.byTagName self qualifiedName
+
+let getElementsByTagNameNS (self: DomNode) (ns: string option) (localName: string) =
+    Collections.byTagNameNS self (nsOf ns) localName
+
+let getElementsByClassName (self: DomNode) (classNames: string) = Collections.byClassName self classNames
+
+// ---- insertAdjacent -----------------------------------------------------------------------------
+
 /// "Insert adjacent" (DOM §4.9): the node inserted, or None for a missing parent.
-let private insertAdjacent (self: DomNode) (position: string) (node: DomNode) : DomNode option =
+let private insertAdjacent (ctx: VmDom.Context) (self: DomNode) (position: string) (node: DomNode) : DomNode option =
     let insert (parent: DomNode) (reference: DomNode option) =
-        Binding.callMethod (JsInterop.ofShared parent) "insertBefore"
-            [ JsInterop.ofShared node; Binding.ofNodeOption reference ] |> ignore
+        Tree.preInsert ctx "insertAdjacentElement" node parent reference |> ignore
         Some node
     match position.ToLowerInvariant() with
     | "beforebegin" ->
-        match self.parent with
+        match treeParent self with
         | Some parent -> insert parent (Some self)
         | None -> None
-    | "afterbegin" -> insert self self.firstChild
+    | "afterbegin" -> insert self (Tree.container self).firstChild
     | "beforeend" -> insert self None
     | "afterend" ->
-        match self.parent with
+        match treeParent self with
         | Some parent -> insert parent self.nextSibling
         | None -> None
     | _ -> Binding.throwDomException<DomNode option> "SyntaxError" ("'" + position + "' is not a valid position.")
 
-let insertAdjacentElement (self: DomNode) (where: string) (element: DomNode) = insertAdjacent self where element
+let insertAdjacentElement (ctx: VmDom.Context) (self: DomNode) (where: string) (element: DomNode) =
+    insertAdjacent ctx self where element
 
 let insertAdjacentText (ctx: VmDom.Context) (self: DomNode) (where: string) (data: string) =
-    let text = VmDom.withOwner ctx (Binding.ownerOf self) (fun () -> createText ctx.Factory data)
-    insertAdjacent self where text |> ignore
+    let text = VmDom.withOwner ctx (documentOf self) (fun () -> createText ctx.Factory data)
+    insertAdjacent ctx self where text |> ignore

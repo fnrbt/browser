@@ -70,7 +70,7 @@ let createRealm (owned: string list) : Realm =
 let setPrototype (realm: Realm) (target: JsValue) (prototype: JsValue) =
     call realm.SetPrototypeOf realm.ObjectCtor [ target; prototype ] |> ignore
 
-let private defineValueKey (realm: Realm) (target: JsValue) (key: JsValue) (value: JsValue) writable enumerable configurable =
+let defineValueKey (realm: Realm) (target: JsValue) (key: JsValue) (value: JsValue) writable enumerable configurable =
     let descriptor = JsInterop.newObject ()
     JsInterop.set descriptor "value" value
     JsInterop.set descriptor "writable" (JsInterop.ofBoolean writable)
@@ -199,6 +199,13 @@ let receiver (_iface: string) (is: DomNode -> bool) (this: JsValue) : DomNode =
     | Some node when is node -> node
     | _ -> typeError<DomNode> "Illegal invocation"
 
+/// The receiver of a member of an interface whose objects are not nodes: `self` gives the
+/// implementation's value for a JS value of the interface, if it is one.
+let receiverOf (_iface: string) (self: JsValue -> 'T option) (this: JsValue) : 'T =
+    match self this with
+    | Some value -> value
+    | None -> typeError<'T> "Illegal invocation"
+
 let toNode (iface: string) (is: DomNode -> bool) (value: JsValue) : DomNode =
     match JsInterop.tryShared<DomNode> value with
     | Some node when is node -> node
@@ -273,24 +280,18 @@ let toFiniteDouble (value: JsValue) : float =
 /// Calls a method of a node through its prototype chain. For members that still live in the
 /// QuoteLang surface (insertion and removal, which run custom element reactions there); goes
 /// away as those members move here.
+/// Calls `fn` with `this` and the arguments.
+let callWith (fn: JsValue) (thisArg: JsValue) (values: JsValue list) : JsValue = call fn thisArg values
+
+/// `Reflect.construct(ctor, values)`.
+let construct (realm: Realm) (ctor: JsValue) (values: JsValue list) : JsValue =
+    let reflect = JsInterop.get realm.Global "Reflect"
+    let array = JsInterop.newArray values.Length
+    values |> List.iteri (fun i v -> JsInterop.setIndex array i v)
+    call (JsInterop.get reflect "construct") reflect [ ctor; array ]
+
 let callMethod (target: JsValue) (name: string) (values: JsValue list) : JsValue =
     call (JsInterop.get target name) target values
-
-/// The node a `(Node or DOMString)...` argument stands for (DOM §4.2.6, "convert nodes into a
-/// node"): a node as it is, a string as a new Text node, several as one DocumentFragment.
-let nodesIntoNode (ctx: VmDom.Context) (owner: DomNode) (values: JsValue list) : DomNode =
-    let single (value: JsValue) =
-        match JsInterop.tryShared<DomNode> value with
-        | Some node -> node
-        | None -> VmDom.withOwner ctx owner (fun () -> createText ctx.Factory (JsInterop.toString value))
-    match values with
-    | [ value ] -> single value
-    | _ ->
-        let fragment = VmDom.withOwner ctx owner (fun () -> createElement ctx.Factory "#fragment" [])
-        let target = JsInterop.ofShared fragment
-        for value in values do
-            callMethod target "appendChild" [ JsInterop.ofShared (single value) ] |> ignore
-        fragment
 
 /// Whether a `(Node or DOMString)...` argument list contains the node.
 let nodesContain (values: JsValue list) (node: DomNode) =

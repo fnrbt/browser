@@ -5897,6 +5897,22 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
         | "invoke", [ fn; receiver; arguments ] ->
             let! operands = Lowering.mapList (lower env) [ fn; receiver; arguments ]
             return js "fn_apply" operands
+        | "invokeCatching", [ fn; receiver; arguments; onThrow ] ->
+            // `fn` called; what it throws is passed, as thrown, to `onThrow`, whose result is
+            // the call's.
+            let! operands = Lowering.mapList (lower env) [ fn; receiver; arguments; onThrow ]
+            let handlerId = freshIdent "js_catching_handler" |> Ident.withKind ValueKind.Value
+            let caughtId = freshOfShape "js_catching_caught" UnknownValue
+            let argsId = freshIdent "js_catching_args" |> Ident.withKind ValueKind.Value
+            let handler =
+                HL.Let([ argsId ], fsharpBuiltin "fsharp_js_new_array" [ intLit 1L ],
+                    emitIgnored (HL.JsPropSetDyn(HL.Var argsId, intLit (smi 0L), HL.Var caughtId))
+                        (js "fn_apply" [ HL.Var handlerId; intLit (int64 Js.Value.Tagged.jsUndefined); HL.Var argsId ]))
+            return HL.Let([ handlerId ], operands[3],
+                tryValue UnknownValue (js "fn_apply" [ operands[0]; operands[1]; operands[2] ]) caughtId handler)
+        | "valueKind", [ value ] ->
+            let! lowered = lower env value
+            return js "js_value_kind" [ lowered ]
         | ("export" | "export0" | "export1" | "export2" | "export3" | "export4" | "export5" | "export6"), [ name; arity; callback ] ->
             let builtin = if mfv.CompiledName = "export" then "fsharp_js_export" else "fsharp_js_" + mfv.CompiledName
             let! loweredName = lower env name

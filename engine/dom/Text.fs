@@ -16,10 +16,8 @@ let splitText (ctx: VmDom.Context) (self: DomNode) (offset: int64) =
         Binding.throwDomException<unit> "IndexSizeError" "The offset is larger than the Text node's length."
     let o = int offset
     let created = VmDom.withOwner ctx (Binding.ownerOf self) (fun () -> createText ctx.Factory (data.Substring o))
-    match self.parent with
-    | Some parent ->
-        Binding.callMethod (JsInterop.ofShared parent) "insertBefore"
-            [ JsInterop.ofShared created; Binding.ofNodeOption self.nextSibling ] |> ignore
+    match Types.treeParent self with
+    | Some parent -> Tree.insert ctx created parent self.nextSibling false
     | None -> ()
     CharacterData.set_data ctx self (data.Substring(0, o))
     created

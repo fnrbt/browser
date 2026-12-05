@@ -485,7 +485,138 @@ let runDomBindings () =
                     CharacterData.prototype.substringData.length, Node.prototype.hasChildNodes.length, Element.prototype.toggleAttribute.length].join(); });
         t('DOMException', 'IndexSizeError,1,true,true,IndexSizeError: m', function () { var e = new DOMException('m', 'IndexSizeError');
             return [e.name, e.code, e instanceof DOMException, e instanceof Error, String(e)].join(); });
-        document.title = failures.length ? failures.join(' || ') : 'ok';
+        // Tree mutation validity (DOM 4.2.3).
+        t('pre-insert: second document element', 'THROW HierarchyRequestError', function () { return document.appendChild(document.createElement('x')); });
+        t('pre-insert: text into document', 'THROW HierarchyRequestError', function () { return document.appendChild(new Text('t')); });
+        t('pre-insert: ancestor', 'THROW HierarchyRequestError', function () { return a.appendChild(host); });
+        t('pre-insert: into a Text', 'THROW HierarchyRequestError', function () { return new Text('a').appendChild(new Text('b')); });
+        t('pre-insert: a document', 'THROW HierarchyRequestError', function () { return host.appendChild(document); });
+        t('pre-insert: child not a child', 'THROW NotFoundError', function () { return host.insertBefore(new Text('x'), document.createElement('q')); });
+        t('pre-remove: not a child', 'THROW NotFoundError', function () { return host.removeChild(document.createElement('q')); });
+        t('replace: not a child', 'THROW NotFoundError', function () { return host.replaceChild(new Text('n'), document.createElement('q')); });
+        t('replace: two elements in document', 'THROW HierarchyRequestError', function () {
+            var f = document.createDocumentFragment(); f.append(document.createElement('a'), document.createElement('b'));
+            return document.replaceChild(f, document.documentElement); });
+        t('fragment insertion empties it', '0,2,I', function () { var f = document.createDocumentFragment(), d = document.createElement('div');
+            f.append(document.createElement('i'), 'x'); d.appendChild(f); return [f.childNodes.length, d.childNodes.length, d.firstChild.nodeName].join(); });
+        t('textContent replaces', '1,abc,0', function () { var d = document.createElement('div'); d.innerHTML = '<i>x</i><b>y</b>';
+            var i = d.firstChild; d.textContent = 'abc'; return [d.childNodes.length, d.textContent, i.parentNode === null ? 0 : 1].join(); });
+        t('adoptNode/importNode', 'true,true,false,P,1', function () { var other = new DOMParser().parseFromString('<p>q</p>', 'text/html');
+            var p = other.querySelector('p'), imported = document.importNode(p, true), adopted = document.adoptNode(p);
+            return [imported.ownerDocument === document, adopted.ownerDocument === document, imported === p, imported.nodeName, imported.childNodes.length].join(); });
+        // Live collections, NamedNodeMap, DOMTokenList. (The engine's `instanceof` does not
+        // consult Symbol.hasInstance, nor its Proxy the target's prototype: checked directly.)
+        t('childNodes/children', '3,2,true,true,true,3,SPAN,true', function () { var d = document.createElement('div'), kids = d.childNodes, ch = d.children;
+            d.innerHTML = '<p class="a b"></p>t<span class="a"></span>';
+            return [kids.length, ch.length, kids === d.childNodes, NodeList[Symbol.hasInstance](kids), HTMLCollection[Symbol.hasInstance](ch), kids[1].nodeType, ch.item(1).nodeName, ch[5] === undefined].join(); });
+        t('live getElementsBy*', '2,3,1,2,P/SPAN/P,1,1,true', function () { var d = document.createElement('div');
+            d.innerHTML = '<p class="a b" id=one></p>t<span class="a" name=two></span>';
+            var byClass = d.getElementsByClassName('a'), byTag = d.getElementsByTagName('p'), r = [byClass.length];
+            d.appendChild(document.createElement('p')).className = 'a';
+            r.push(byClass.length, d.getElementsByClassName('a b').length, byTag.length, Array.prototype.map.call(byClass, function (e) { return e.nodeName; }).join('/'));
+            r.push(d.children.namedItem('one') === d.firstChild ? 1 : 0, 'one' in d.children ? 1 : 0);
+            r.push(d.children.one === d.firstChild);
+            return r.join(); });
+        t('static querySelectorAll', '2,2,true', function () { var d = document.createElement('div'); d.innerHTML = '<i></i><i></i>';
+            var all = d.querySelectorAll('i'); d.removeChild(d.firstChild); return [all.length, [...all].length, NodeList[Symbol.hasInstance](all)].join(); });
+        t('querySelector syntax error', 'THROW SyntaxError', function () { return document.querySelector(''); });
+        t('iteration', 'P|I|x-y|2', function () { var d = document.createElement('div'); d.innerHTML = '<p></p><i></i>'; var names = [];
+            for (var n of d.childNodes) names.push(n.nodeName); d.childNodes.forEach(function () {});
+            var e = document.createElement('i'); e.className = 'x y';
+            return [names.join('|'), Array.from(e.classList).join('-'), d.children.length].join('|'); });
+        t('attributes', '2,b,1,c:2,true,b|a', function () { var e = document.createElement('i'); e.setAttribute('b', '1'); e.setAttribute('a', '2');
+            var map = e.attributes, attr = map.getNamedItem('b'), r = [map.length, map[0].name, map.b.value];
+            e.setAttribute('c', '3'); attr.value = '9';
+            var c = map.removeNamedItem('c'); r.push(c.name + ':' + map.length, e.getAttribute('b') === '9', e.getAttributeNames().join('|'));
+            return r.join(); });
+        t('attribute order and NS', 'z,y,x|svg:fill|http://n|q', function () { var e = document.createElement('i');
+            e.setAttribute('z', '1'); e.setAttribute('y', '1'); e.setAttribute('x', '1');
+            e.setAttributeNS('http://n', 'svg:fill', 'q');
+            return [e.getAttributeNames().slice(0, 3).join(), e.getAttributeNames()[3], e.attributes[3].namespaceURI, e.getAttributeNS('http://n', 'fill')].join('|'); });
+        t('classList', 'q r|true|q|false|r s|2|s|r s', function () { var e = document.createElement('i'), c = e.classList;
+            c.add('q', 'r'); var r = [e.className, c.contains('r')]; c.remove('r'); r.push(c.value); r.push(c.toggle('q')); c.value = 'r s';
+            r.push(String(c), c.length, c.item(1), e.getAttribute('class')); return r.join('|'); });
+        t('classList errors', 'THROW SyntaxError', function () { return document.createElement('i').classList.add(''); });
+        t('closest/matches', 'DIV,true,', function () { var d = document.createElement('div'); d.innerHTML = '<p><i></i></p>'; var i = d.querySelector('i');
+            return [i.closest('div').nodeName, i.matches('p > i'), i.closest('span')].join(); });
+        t('setAttribute name', 'THROW InvalidCharacterError', function () { return document.createElement('i').setAttribute('a b', '1'); });
+        t('createElementNS', 'http://www.w3.org/2000/svg,svg,circle,svg:circle', function () { var c = document.createElementNS('http://www.w3.org/2000/svg', 'svg:circle');
+            return [c.namespaceURI, c.prefix, c.localName, c.tagName].join(); });
+        // Custom elements.
+        var ce = [];
+        class XA extends HTMLElement {
+            static get observedAttributes() { return ['foo']; }
+            constructor() { super(); ce.push('ctor:' + this.getAttribute('foo')); }
+            connectedCallback() { ce.push('connected'); }
+            disconnectedCallback() { ce.push('disconnected'); }
+            adoptedCallback() { ce.push('adopted'); }
+            attributeChangedCallback(n, o, v) { ce.push('attr:' + n + ':' + o + ':' + v); }
+        }
+        var early = document.createElement('div'); early.innerHTML = '<x-a></x-a>';
+        var pre = document.createElement('x-a'); pre.setAttribute('foo', '1'); pre.setAttribute('bar', '2'); document.body.appendChild(pre);
+        t('CE upgrade on define', 'ctor:1,attr:foo:null:1,connected,true', function () { ce = []; customElements.define('x-a', XA); return ce.concat([pre instanceof XA]).join(); });
+        t('CE attributeChanged observed only', 'attr:foo:1:3', function () { ce = []; pre.setAttribute('foo', '3'); pre.setAttribute('bar', '3'); return ce.join(); });
+        t('CE disconnect/connect', 'disconnected,connected', function () { ce = []; pre.remove(); document.body.appendChild(pre); return ce.join(); });
+        t('CE createElement', 'ctor:null,true,X-A', function () { ce = []; var c = document.createElement('x-a'); return ce.concat([c instanceof XA, c.tagName]).join(); });
+        t('CE cloneNode', 'ctor:3,attr:foo:null:3,true,true', function () { ce = []; var c = pre.cloneNode(true); return ce.concat([c instanceof XA, c !== pre]).join(); });
+        t('CE adopt', 'adopted', function () { var c = document.createElement('x-a'), other = new DOMParser().parseFromString('', 'text/html'); ce = []; other.adoptNode(c); return ce.join(); });
+        t('CE registry', 'true,x-a,,', function () { return [customElements.get('x-a') === XA, customElements.getName(XA), customElements.get('x-z'), customElements.getName(function () {})].join(); });
+        t('CE define twice', 'THROW NotSupportedError', function () { customElements.define('x-a', class extends HTMLElement {}); });
+        t('CE invalid name', 'THROW SyntaxError', function () { customElements.define('nodash', class extends HTMLElement {}); });
+        t('CE illegal constructor', 'THROW TypeError', function () { return new HTMLElement(); });
+        t('CE upgrade()', 'false,ctor:null,true', function () { var before = early.firstChild instanceof XA; ce = [];
+            customElements.upgrade(early); return [before].concat(ce, [early.firstChild instanceof XA]).join(); });
+        t('CE innerHTML of a detached element upgrades', 'ctor:null,true', function () { var d = document.createElement('div'); ce = [];
+            d.innerHTML = '<x-a></x-a>'; return ce.concat([d.firstChild instanceof XA]).join(); });
+        // Mutation observers, checked after their microtask.
+        var mo = [], target = document.createElement('div'); document.body.appendChild(target);
+        var observer = new MutationObserver(function (records, self) {
+            records.forEach(function (r) {
+                var names = function (list) { return Array.prototype.map.call(list, function (n) { return n.nodeName; }).join(','); };
+                mo.push(r.type + ':' + (r.attributeName || '') + ':' + r.oldValue + ':+' + names(r.addedNodes) + '-' + names(r.removedNodes)
+                        + ':' + (r.previousSibling && r.previousSibling.nodeName) + ':' + (r.nextSibling && r.nextSibling.nodeName) + ':' + (self === observer));
+            }); });
+        observer.observe(target, { childList: true, attributeOldValue: true, characterDataOldValue: true, subtree: true });
+        target.setAttribute('x', '1');
+        target.setAttribute('x', '2');
+        var t1 = target.appendChild(new Text('hi'));
+        t1.data = 'ho';
+        var frag = document.createDocumentFragment(); frag.append(document.createElement('i'), document.createElement('b'));
+        target.appendChild(frag);
+        target.replaceChild(document.createElement('u'), t1);
+        target.textContent = '';
+        var taken = new MutationObserver(function () { mo.push('taken observer called'); });
+        taken.observe(target, { attributes: true, attributeFilter: ['keep'] });
+        target.setAttribute('drop', '1'); target.setAttribute('keep', '1');
+        var takenRecords = taken.takeRecords();
+        var outer = document.createElement('div'), inner = outer.appendChild(document.createElement('span')), transient = [];
+        new MutationObserver(function (records) { records.forEach(function (r) { transient.push(r.target.nodeName + ':' + (r.attributeName || r.type)); }); })
+            .observe(outer, { subtree: true, attributes: true, childList: true });
+        outer.removeChild(inner); inner.setAttribute('y', '1');
+        var order = [];
+        Promise.resolve().then(function () { order.push('promise'); });
+        new MutationObserver(function () { order.push('mo'); }).observe(outer, { attributes: true });
+        outer.setAttribute('o', '1');
+        // After the mutation observer microtask (queued with the first record above).
+        queueMicrotask(function () {
+            inner.setAttribute('z', '1');
+            queueMicrotask(function () {
+                t('MO records', [
+                    'attributes:x:null:+-:null:null:true', 'attributes:x:1:+-:null:null:true', 'childList::null:+#text-:null:null:true',
+                    'characterData::hi:+-:null:null:true', 'childList::null:+I,B-:#text:null:true', 'childList::null:+U-#text:null:I:true',
+                    'childList::null:+-U,I,B:null:null:true', 'attributes:drop:null:+-:null:null:true',
+                    'attributes:keep:null:+-:null:null:true'].join('/'), function () { return mo.join('/'); });
+                t('MO takeRecords and attributeFilter', '1,keep', function () { return [takenRecords.length, takenRecords[0] && takenRecords[0].attributeName].join(); });
+                t('MO transient observer', 'DIV:childList,SPAN:y,DIV:o', function () { return transient.join(); });
+                t('MO microtask order', 'mo,promise', function () { return order.join(); });
+                t('CE innerHTML upgrade', 'ctor:5,attr:foo:null:5,connected', function () { return ceInner.join(); });
+                document.title = failures.length ? failures.join(' || ') : 'ok';
+            });
+        });
+        var ceInner = [];
+        (function () { var holder = document.createElement('div'); document.body.appendChild(holder); var saved = ce; ce = ceInner;
+            holder.innerHTML = '<x-a foo=5></x-a>';
+            Promise.resolve().then(function () { ce = saved; }); })();
         </script></body>"""
     try
         App.EngineVm.configureVm()

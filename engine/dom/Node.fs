@@ -1,9 +1,10 @@
-/// Node (DOM §4.4). Insertion, removal, textContent / nodeValue writes and cloneNode stay in
-/// the QuoteLang surface until custom element reactions move here.
+/// Node (DOM §4.4). The tree mutation algorithms are engine/dom/Tree.fs.
 module Browser.DomImpl.Node
 
 open Browser
 open Browser.MutableDom
+open Browser.DomBindings
+open Browser.DomBindings.Types
 
 let private isShadowRoot (node: DomNode) =
     match node.kind with
@@ -188,3 +189,89 @@ let lookupPrefix (self: DomNode) (namespaceUri: string option) =
 let isDefaultNamespace (self: DomNode) (namespaceUri: string option) =
     let ns = match namespaceUri with Some "" -> None | n -> n
     lookupNamespaceURI self None = ns
+
+// ---- tree ----------------------------------------------------------------------------------------
+
+let get_isConnected (self: DomNode) = isConnected self
+
+let get_childNodes (self: DomNode) = Collections.childNodes self
+
+let set_nodeValue (ctx: VmDom.Context) (self: DomNode) (value: string option) =
+    match self.kind with
+    | TextNode _ | CommentNode _ ->
+        setCharacterData self (Option.defaultValue "" value)
+        VmDom.notifyScriptMutation ctx self
+    | _ -> ()
+
+let set_textContent (ctx: VmDom.Context) (self: DomNode) (value: string option) =
+    let value = Option.defaultValue "" value
+    match self.kind with
+    | TextNode _ | CommentNode _ ->
+        setCharacterData self value
+        VmDom.notifyScriptMutation ctx self
+    | _ when nodeKind self = 9 -> ()
+    | _ -> Tree.stringReplaceAll ctx value self
+
+let insertBefore (ctx: VmDom.Context) (self: DomNode) (node: DomNode) (child: DomNode option) =
+    Tree.preInsert ctx "insertBefore" node self child
+
+let appendChild (ctx: VmDom.Context) (self: DomNode) (node: DomNode) = Tree.append ctx node self
+
+let replaceChild (ctx: VmDom.Context) (self: DomNode) (node: DomNode) (child: DomNode) = Tree.replace ctx child node self
+
+let removeChild (self: DomNode) (child: DomNode) = Tree.preRemove child self
+
+let cloneNode (ctx: VmDom.Context) (self: DomNode) (deep: bool) =
+    Tree.clone ctx self (documentOf self) deep
+
+/// Inclusive descendant.
+let contains (self: DomNode) (other: DomNode option) =
+    match other with
+    | None -> false
+    | Some node ->
+        let mutable current = Some node
+        let mutable found = false
+        while current.IsSome && not found do
+            found <- obj.ReferenceEquals(current.Value, self)
+            current <- treeParent current.Value
+        found
+
+/// "Equals" (DOM §4.4).
+let rec private equals (a: DomNode) (b: DomNode) =
+    nodeKind a = nodeKind b
+    && (match a.kind, b.kind with
+        | TextNode x, TextNode y -> x = y
+        | CommentNode x, CommentNode y -> x = y
+        | ElementNode (ta, _, _, _), ElementNode (tb, _, _, _) ->
+            ta = tb && a.namespaceUri = b.namespaceUri
+            && (let ea = Attributes.entries a
+                let eb = Attributes.entries b
+                ea.Length = eb.Length
+                && ea |> List.forall (fun (name, value, ns) ->
+                    eb |> List.exists (fun (n, v, s) -> n = name && v = value && s = ns)))
+        | _ -> false)
+    && a.childCount = b.childCount
+    && childrenEqual a.firstChild b.firstChild
+
+and private childrenEqual (a: DomNode option) (b: DomNode option) =
+    match a, b with
+    | Some x, Some y -> equals x y && childrenEqual x.nextSibling y.nextSibling
+    | None, None -> true
+    | _ -> false
+
+let isEqualNode (self: DomNode) (other: DomNode option) =
+    match other with
+    | Some o -> equals self o
+    | None -> false
+
+/// The root, or with `composed` the shadow-including root.
+let getRootNode (self: DomNode) (options: JsValue) =
+    let composed =
+        not (JsInterop.isNullOrUndefined options) && JsInterop.valueKind options >= 6
+        && JsInterop.toBoolean (JsInterop.get options "composed")
+    let mutable current = self
+    let mutable next = if composed then self.parent else treeParent self
+    while next.IsSome do
+        current <- next.Value
+        next <- if composed then current.parent else treeParent current
+    current
