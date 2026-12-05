@@ -31,13 +31,14 @@ heavy_reserve() {
     while read -r unit rest; do
         [[ -n $unit ]] || continue
         [[ $unit =~ ^browser-heavy-([0-9]+)-([1-9][0-9]*)g\.scope$ ]] || return 2
-        held[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+        local idx=${BASH_REMATCH[1]} ucap=${BASH_REMATCH[2]}
+        held[$idx]=$ucap
         # A running job's resident memory is already out of MemAvailable: charge only
         # the room it may still grow into (its cap minus what it uses now).
         local used
         used=$(systemctl --user show "$unit" -p MemoryCurrent --value 2>/dev/null)
         if [[ $used =~ ^[0-9]+$ ]]; then
-            growth[${BASH_REMATCH[1]}]=$(( ${BASH_REMATCH[2]} - used / 1073741824 ))
+            growth[$idx]=$(( ucap - used / 1073741824 ))
         fi
     done <<< "$units"
     for i in "${!held[@]}"; do
