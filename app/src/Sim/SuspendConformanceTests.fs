@@ -1333,7 +1333,7 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     // a class extending Error is made by `new` and initialized by Error as a function; it does
     // not get Error's brand (Object.prototype.toString gives [object Object]). Array: `new L()`
     // for `class L extends Array` throws "Cannot read properties of undefined".
-    x "class-super" "class-super-fields-on-returned-object" """var ret={}; class A{constructor(){return ret}} class B extends A{f=1; g=this.f+1; #p=3; getP(){return this.#p}} var o=new B(); log((o===ret)+','+ret.f+','+ret.g+','+Object.keys(ret).join()+','+(B.prototype.getP.call(ret)))""" "true,1,2,f,g,3"
+    c "class-super" "class-super-fields-on-returned-object" """var ret={}; class A{constructor(){return ret}} class B extends A{f=1; g=this.f+1; #p=3; getP(){return this.#p}} var o=new B(); log((o===ret)+','+ret.f+','+ret.g+','+Object.keys(ret).join()+','+(B.prototype.getP.call(ret)))""" "true,1,2,f,g,3"
     c "class-super" "class-super-fields-after-super" """var seen; class A{constructor(){seen=this.f}} class B extends A{f=7; constructor(){super(); this.h=this.f}} var o=new B(); log(seen+','+o.f+','+o.h)""" "undefined,7,7"
     c "class-super" "class-super-twice-throws" """class A{constructor(){A.n=(A.n||0)+1}} class B extends A{constructor(){super(); try{super()}catch(e){this.e=(e instanceof ReferenceError)}}} var o=new B(); log(o.e+','+A.n)""" "true,2"
     c "class-super" "class-super-missing-throws" """class A{} class B extends A{constructor(){}} try{new B(); log('no')}catch(e){log(e instanceof ReferenceError)}""" "true"
@@ -1349,6 +1349,19 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     x "class-super" "class-super-extends-error" """class E extends Error{constructor(m){super(m); this.extra=1}} var e=new E('boom'); log(e.message+','+e.extra+','+(e instanceof E)+','+(e instanceof Error)+','+Object.prototype.toString.call(e))""" "boom,1,true,true,[object Error]"
     x "class-super" "class-super-extends-array" """class L extends Array{sum(){var s=0; for(var x of this)s+=x; return s}} var l=new L(); l.push(1,2,3); log(l.length+','+l.sum()+','+Array.isArray(l)+','+(l instanceof L))""" "3,6,true,true"
     c "class-super" "class-super-extends-map" """class M extends Map{constructor(){super(); this.set('a',1)}} var m=new M(); log(m.get('a')+','+m.size+','+(m instanceof M))""" "1,1,true"
+    c "class-private" "private-invisible-to-reflection" """class A{#x=1; #m(){return 2} y=3; get(){return this.#x+this.#m()}} var a=new A(); var k=[]; for(var p in a)k.push(p); log(Object.keys(a).join()+'|'+k.join()+'|'+JSON.stringify(a)+'|'+Object.getOwnPropertyNames(a).join()+'|'+Reflect.ownKeys(a).length+'|'+Object.keys(Object.assign({},a)).join()+'|'+Object.keys({...a}).join()+'|'+a.get())""" """y|y|{"y":3}|y|1|y|y|3"""
+    c "class-private" "private-numeric-key-no-collision" """class A{#x='p'; read(){return this.#x}} var a=new A(); a[1]='n'; a['1']='s'; log(a.read()+','+a[1]+','+('1' in a)+','+Object.keys(a).join())""" "p,s,true,1"
+    c "class-private" "private-brand-check-throws" """class A{#x=1; static read(o){return o.#x} static write(o){o.#x=2}} var r=[]; try{A.read({})}catch(e){r.push(e instanceof TypeError)} try{A.write({})}catch(e){r.push(e instanceof TypeError)} r.push(A.read(new A())); log(r.join())""" "true,true,1"
+    c "class-private" "private-in-brand" """class A{#x; static has(o){return #x in o}} var r=[A.has(new A()),A.has({})]; try{A.has(1)}catch(e){r.push(e instanceof TypeError)} log(r.join())""" "true,false,true"
+    c "class-private" "private-undefined-field" """class A{#x; #y=undefined; get(){return [this.#x,this.#y,#x in this].join(':')} set(){this.#x=undefined; return this.#x}} var a=new A(); log(a.get()+','+a.set())""" "::true,undefined"
+    c "class-private" "private-compound-update" """class A{#n=1; run(){this.#n+=4; this.#n++; ++this.#n; this.#n*=2; var o=this.#n--; return o+':'+this.#n}} log(new A().run())""" "14:13"
+    c "class-private" "private-accessors" """class A{#v=1; get #x(){return this.#v*10} set #x(n){this.#v=n} run(){this.#x=5; var r=this.#x; this.#x+=1; return r+':'+this.#x+':'+(#x in this)}} log(new A().run())""" "50:510:true"
+    c "class-private" "private-static" """class A{static #count=3; static #inc(){return ++A.#count} static run(){A.#inc(); return A.#count+':'+(#count in A)+':'+Object.keys(A).length}} log(A.run())""" "4:true:0"
+    c "class-private" "private-method-call-receiver" """var n=0; class A{#v=7; #m(a,b){return this.#v+a+b} run(){return this.#m(1,2)+':'+this.#m(...[3,4])} static get(){n++; return a}} var a=new A(); log(a.run()+':'+A.get().run().length+':'+n)""" "10:14:5:1"
+    c "class-private" "private-optional-chain" """class A{#x=9; static f(o){return o?.#x}} log(A.f(new A())+','+A.f(null))""" "9,undefined"
+    c "class-private" "private-distinct-classes" """class A{#x='a'; ax(){return this.#x}} class B extends A{#x='b'; bx(){return this.#x}} var b=new B(); log(b.ax()+b.bx()+','+Object.keys(b).length)""" "ab,0"
+    c "class-private" "private-on-function-and-derived-return" """class A{constructor(o){return o}} class B extends A{#t=1; static has(o){return #t in o}} var f=function(){}; new B(f); log(B.has(f)+','+Object.keys(f).length+','+B.has({}))""" "true,0,false"
+    c "class-private" "private-define-twice-throws" """class A{constructor(o){return o}} class B extends A{#t=1} var o={}; new B(o); try{new B(o); log('no')}catch(e){log(e instanceof TypeError)}""" "true"
   ]
 
 /// Expectations of the HL/CPS tier (`SUSPEND_TIER=hl`), kept apart from the case table: the
