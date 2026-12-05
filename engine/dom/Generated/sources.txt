@@ -35,8 +35,10 @@ KeyboardEvent.fs
 MouseEvent.fs
 Comment.fs
 HTMLElement.fs
+SVGElement.fs
 Text.fs
 HTMLBodyElement.fs
+HTMLFrameSetElement.fs
 Generated/Dom.g.fs
 Generated/Html.g.fs
 Generated/CssAnimations.g.fs
@@ -45,5 +47,6 @@ Generated/Uievents.g.fs
 Generated/Websockets.g.fs
 Generated/Xhr.g.fs
 Generated/Pointerevents.g.fs
+Generated/SVG.g.fs
 Generated/All.g.fs
 Install.fs

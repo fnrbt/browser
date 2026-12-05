@@ -747,6 +747,8 @@ let runDomEvents () =
         <body onload="lifecycle.push('body-onload:' + (event.target === document) + ':' + (this === window))">
         <div id=outer><div id=inner><button id=btn style="position:absolute;left:10px;top:10px;width:100px;height:40px"
             onclick="clicks.push('attr:' + event.type + ':' + event.isTrusted + ':' + (this === btn))">B</button></div></div>
+        <a id=lnk href="https://example.invalid/next" style="position:absolute;left:10px;top:100px;width:100px;height:30px;display:block">L</a>
+        <a id=lnk2 href="https://example.invalid/blocked" onclick="return false" style="position:absolute;left:10px;top:150px;width:100px;height:30px;display:block">M</a>
         <script>
         var failures = [], lifecycle = [], clicks = [];
         function t(name, expected, f) {
@@ -878,6 +880,69 @@ let runDomEvents () =
             return r.join().replace(',|,', '|'); });
         t('content attribute scope', 'DIV,x', function () { var g = document.createElement('div'); g.id = 'x'; window.__s = [];
             g.setAttribute('onclick', '__s.push(nodeName, id)'); g.dispatchEvent(new Event('click')); return __s.join(); });
+        t('window.event', 'undefined,true,true,true,undefined,undefined', function () {
+            var d = document.createElement('div'), seen = [];
+            d.addEventListener('x', function (e) {
+                seen.push(window.event === e);
+                d.addEventListener('y', function (f) { seen.push(window.event === f); });
+                d.dispatchEvent(new Event('y'));
+                seen.push(window.event === e); });
+            seen.push(String(window.event)); d.dispatchEvent(new Event('x')); seen.push(String(window.event));
+            var host = document.createElement('div'), sr = host.attachShadow({ mode: 'open' }), sp = sr.appendChild(document.createElement('span'));
+            sp.addEventListener('z', function () { seen.push(String(window.event)); });
+            sp.dispatchEvent(new Event('z'));
+            return seen.join(); });
+        t('slots in the event path', 'slot:true,root:true,host:true|SPAN>SLOT>#document-fragment>DIV>BODY>HTML>#document>window|true,true', function () {
+            var host = document.createElement('div'); document.body.appendChild(host);
+            var sr = host.attachShadow({ mode: 'open' }), slot = sr.appendChild(document.createElement('slot')), other = sr.appendChild(document.createElement('slot'));
+            slot.setAttribute('name', 'a');
+            var child = host.appendChild(document.createElement('span')); child.setAttribute('slot', 'a');
+            var r = [], path;
+            slot.addEventListener('e', function (e) { r.push('slot:' + (e.target === child)); });
+            sr.addEventListener('e', function (e) { r.push('root:' + (e.target === child)); });
+            host.addEventListener('e', function (e) { r.push('host:' + (e.target === child)); });
+            child.addEventListener('e', function (e) { path = e.composedPath().map(function (n) { return n.nodeName || 'window'; }).join('>'); });
+            child.dispatchEvent(new Event('e', { bubbles: true }));
+            var assigned = child.assignedSlot === slot, text = host.appendChild(document.createTextNode('t')).assignedSlot === other;
+            host.remove();
+            return r.join() + '|' + path + '|' + assigned + ',' + text; });
+        t('isTrusted unforgeable', 'true,false,false,true,true,boolean,false:boolean', function () {
+            var e = new Event('x'), d = Object.getOwnPropertyDescriptor(e, 'isTrusted'), c = new CustomEvent('y');
+            var threw = (delete e.isTrusted) + ':' + typeof e.isTrusted;
+            return [!!d && typeof d.get === 'function', d.configurable, 'isTrusted' in Event.prototype, d.enumerable,
+                Object.getOwnPropertyDescriptor(c, 'isTrusted').get === d.get, typeof c.isTrusted, threw].join(); });
+        t('no microtask checkpoint inside script dispatch', 'first,second', function () {
+            var d = document.createElement('div'), r = [];
+            d.addEventListener('m', function () { Promise.resolve().then(function () { r.push('micro'); }); r.push('first'); });
+            d.addEventListener('m', function () { r.push('second'); });
+            d.dispatchEvent(new Event('m'));
+            return r.join(); });
+        t('checkbox activation', 'true,input+change|false,true,', function () {
+            var cb = document.createElement('input'), ev = [], r = [];
+            cb.setAttribute('type', 'checkbox'); document.body.appendChild(cb);
+            cb.addEventListener('input', function (e) { ev.push(e.type); });
+            cb.addEventListener('change', function (e) { ev.push(e.type); });
+            cb.click(); r.push(cb.hasAttribute('checked'), ev.join('+')); ev = [];
+            var seen;
+            cb.addEventListener('click', function (e) { seen = cb.hasAttribute('checked'); e.preventDefault(); });
+            cb.click(); cb.remove();
+            return r.join() + '|' + [seen, cb.hasAttribute('checked'), ev.join('+')].join(); });
+        t('submit button activation', 'submit:true:true,|', function () {
+            var f = document.createElement('form'), b = f.appendChild(document.createElement('button')), r = [];
+            document.body.appendChild(f);
+            f.addEventListener('submit', function (e) { r.push('submit:' + (e.submitter === b) + ':' + e.isTrusted); e.preventDefault(); });
+            b.click(); r.push('|');
+            b.addEventListener('click', function (e) { e.preventDefault(); }); b.click();
+            f.remove(); return r.join(); });
+        t('svg and frameset handlers', 'function,true,true,true,true,true,true', function () {
+            var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), hit = 0;
+            svg.onclick = function () { hit++; }; svg.dispatchEvent(new Event('click'));
+            var r = [typeof svg.onclick, hit === 1, svg instanceof SVGElement, !(document.createElement('div') instanceof SVGElement)];
+            svg.setAttribute('onclick', 'window.__svgThis = this'); svg.dispatchEvent(new Event('click'));
+            var fs = document.createElement('frameset'), f = function () {};
+            fs.onhashchange = f; var same = window.onhashchange === f; window.onhashchange = null;
+            r.push(fs instanceof HTMLFrameSetElement, same, window.__svgThis === svg);
+            return r.join(); });
         t('handler body cannot break out', 'null,0,null,0,null,0', function () { var g = document.createElement('div'), r = [];
             window.__inj = 0;
             var quiet = function (e) { e.preventDefault(); }; window.addEventListener('error', quiet);
@@ -949,9 +1014,13 @@ let runDomEvents () =
         document.addEventListener('mousedown', function (e) {
             clicks.push('down:' + e.isTrusted + ':' + (e instanceof MouseEvent) + ':' + e.clientX + ':' + (e.target === btn) + ':' + e.composed); }, true);
         btn.addEventListener('click', function (e) { clicks.push('click:' + e.isTrusted + ':' + e.eventPhase + ':' + e.button); });
+        var order = [];
+        btn.addEventListener('click', function () { Promise.resolve().then(function () { order.push('micro'); }); order.push('first'); });
+        btn.addEventListener('click', function () { order.push('second'); });
         document.addEventListener('keydown', function (e) {
-            t('host click', 'down:true:true:30:true:true,attr:click:true:true,click:true:2:0', function () { return clicks.join(); });
+            t('host click', 'down:true:true:30:true:true,attr:click:true:true,click:true:2:0', function () { return clicks.slice(0, 3).join(); });
             t('host key', 'true,q,81,true', function () { return [e instanceof KeyboardEvent, e.key, e.keyCode, e.isTrusted].join(); });
+            t('microtask checkpoint after a host listener', 'first,micro,second', function () { return order.join(); });
             t('lifecycle', 'dcl:true:true,rs:complete,body-onload:true:true,load:true:true:2', function () {
                 return lifecycle.filter(function (x) { return x !== 'rs:interactive'; }).join(); });
             document.title = failures.length ? failures.join(' || ') : 'ok';
@@ -971,13 +1040,24 @@ let runDomEvents () =
             doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
             doc.Input(Browser.VmWire.PointerDown(30.0, 20.0)) |> ignore
             doc.Input(Browser.VmWire.PointerUp(30.0, 20.0)) |> ignore
+            // A link's activation behaviour (followed in the input's result), and a canceled one.
+            let clickAt y =
+                doc.Input(Browser.VmWire.PointerDown(30.0, y)) |> ignore
+                (doc.Input(Browser.VmWire.PointerUp(30.0, y))).Navigate
+            let followed = clickAt 110.0
+            let blocked = clickAt 160.0
             doc.Input(Browser.VmWire.KeyDown("q", false, false)) |> ignore
             let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
-            if title = "ok" then
+            let linkFailures =
+                [ if followed <> Some "https://example.invalid/next" then sprintf "link activation: got %A" followed
+                  if blocked.IsSome then sprintf "canceled link activation: got %A" blocked ]
+            for failure in linkFailures do eprintfn "FAIL engine-vm dom events: %s" failure
+            if title = "ok" && linkFailures.IsEmpty then
                 printfn "PASS engine-vm dom events"
                 true
             else
-                for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom events: %s" failure
+                if title <> "ok" then
+                    for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom events: %s" failure
                 false
         finally doc.Dispose()
     with ex ->

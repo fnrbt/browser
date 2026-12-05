@@ -112,9 +112,8 @@ let installEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "composed"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.Event.get_composed (Binding.receiverOf "Event" Browser.DomImpl.Event.receiver this)))
         None
-    Binding.attribute realm target "isTrusted"
+    Binding.unforgeableAttribute realm "Event" "isTrusted"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.Event.get_isTrusted (Binding.receiverOf "Event" Browser.DomImpl.Event.receiver this)))
-        None
     Binding.attribute realm target "timeStamp"
         (fun this -> Browser.DomImpl.Event.get_timeStamp (Binding.receiverOf "Event" Browser.DomImpl.Event.receiver this))
         None
@@ -1058,6 +1057,9 @@ let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         argc |> ignore
         Reactions.scope (fun () -> Browser.DomImpl.ChildNode.remove (Binding.receiver "Element" Browser.DomImpl.Element.is this))
         JsInterop.undefined ())
+    Binding.attribute realm target "assignedSlot"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.Element.get_assignedSlot (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        None
 
 let installComment (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "Comment" (Some "CharacterData") 0 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.Comment.construct ctx (let v = (Binding.arg args 0) in if Binding.isUndefined v then "" else (Binding.toDOMString v))))))
@@ -1071,6 +1073,9 @@ let installText (realm: Binding.Realm) (ctx: VmDom.Context) =
         JsInterop.ofShared (Browser.DomImpl.Text.splitText ctx (Binding.receiver "Text" Browser.DomImpl.Text.is this) (Binding.toUnsignedLong a0)))
     Binding.attribute realm target "wholeText"
         (fun this -> JsInterop.ofString (Browser.DomImpl.Text.get_wholeText (Binding.receiver "Text" Browser.DomImpl.Text.is this)))
+        None
+    Binding.attribute realm target "assignedSlot"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.Text.get_assignedSlot (Binding.receiver "Text" Browser.DomImpl.Text.is this)))
         None
 
 /// Installs the interfaces of this specification, parents first.

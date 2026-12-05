@@ -17,6 +17,9 @@ type Realm = {
     /// Interfaces whose interface object and prototype F# creates even when a global of the
     /// name exists (the QuoteLang surface publishes one class under several names).
     Owned: string list
+    /// [LegacyUnforgeable] attributes (WebIDL §3.7.6): interface, name, accessor descriptor;
+    /// defined on every instance (`applyUnforgeable`), not on the prototype.
+    Unforgeable: ResizeArray<string * string * JsValue>
 }
 
 let private call (fn: JsValue) (receiver: JsValue) (values: JsValue list) =
@@ -65,7 +68,8 @@ let createRealm (owned: string list) : Realm =
       DefineProperty = JsInterop.get objectCtor "defineProperty"
       SetPrototypeOf = JsInterop.get objectCtor "setPrototypeOf"
       ToStringTag = JsInterop.get (JsInterop.get globalObject "Symbol") "toStringTag"
-      Owned = owned }
+      Owned = owned
+      Unforgeable = ResizeArray<string * string * JsValue>() }
 
 let setPrototype (realm: Realm) (target: JsValue) (prototype: JsValue) =
     call realm.SetPrototypeOf realm.ObjectCtor [ target; prototype ] |> ignore
@@ -194,6 +198,21 @@ let attribute (realm: Realm) (prototype: JsValue) (name: string)
     JsInterop.set descriptor "enumerable" (JsInterop.ofBoolean true)
     JsInterop.set descriptor "configurable" (JsInterop.ofBoolean true)
     call realm.DefineProperty realm.ObjectCtor [ prototype; JsInterop.ofString name; descriptor ] |> ignore
+
+/// A [LegacyUnforgeable] attribute of `iface`: an accessor (enumerable, not configurable) each
+/// instance gets as an own property when it is made (`applyUnforgeable`); one getter for all.
+let unforgeableAttribute (realm: Realm) (iface: string) (name: string) (getter: JsValue -> JsValue) =
+    let descriptor = JsInterop.newObject ()
+    JsInterop.set descriptor "get" (JsInterop.export0 ("get " + name) 0 (fun this _ -> getter this))
+    JsInterop.set descriptor "enumerable" (JsInterop.ofBoolean true)
+    JsInterop.set descriptor "configurable" (JsInterop.ofBoolean false)
+    realm.Unforgeable.Add((iface, name, descriptor))
+
+/// Defines the [LegacyUnforgeable] attributes of the interfaces an instance implements on it.
+let applyUnforgeable (realm: Realm) (interfaces: string list) (instance: JsValue) =
+    for (iface, name, descriptor) in realm.Unforgeable do
+        if List.contains iface interfaces then
+            call realm.DefineProperty realm.ObjectCtor [ instance; JsInterop.ofString name; descriptor ] |> ignore
 
 // ---- arguments ----------------------------------------------------------------------------
 

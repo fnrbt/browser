@@ -254,3 +254,6 @@ let insertAdjacentHTML (ctx: VmDom.Context) (self: DomNode) (position: string) (
     let nodes = fragment.children
     Tree.preInsert ctx "insertAdjacentHTML" fragment parent reference |> ignore
     upgradeDisconnected nodes
+
+/// assignedSlot (DOM §4.2.9, Slottable): the slot it is assigned to, unless in a closed tree.
+let get_assignedSlot (self: DomNode) = Events.slotOf self

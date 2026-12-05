@@ -4,6 +4,9 @@ module Browser.DomImpl.HTMLElement
 
 open Browser
 open Browser.MutableDom
+open Browser.DomBindings
 open Browser.DomBindings.Types
 
 let is (node: DomNode) = isHtmlElement node
+
+let click (self: DomNode) = Events.click self

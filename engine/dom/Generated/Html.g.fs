@@ -220,6 +220,9 @@ let installWindow (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = realm.Global
     prototype |> ignore
     ctx |> ignore
+    Binding.attribute realm target "event"
+        (fun this -> Browser.DomImpl.Window.get_event (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this))
+        (Some (fun this value -> Binding.defineValue realm this "event" value true true true))
     Binding.attribute realm target "onanimationstart"
         (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "animationstart")
         (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "animationstart" value))
@@ -575,6 +578,10 @@ let installWindow (realm: Binding.Realm) (ctx: VmDom.Context) =
 let installHTMLElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "HTMLElement" (Some "Element") 0 (None)
     ctx |> ignore
+    Binding.operation0 realm target "click" 0 (fun this argc ->
+        argc |> ignore
+        Browser.DomImpl.HTMLElement.click (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)
+        JsInterop.undefined ())
     Binding.attribute realm target "onanimationstart"
         (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "animationstart")
         (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "animationstart" value))
@@ -931,6 +938,70 @@ let installHTMLBodyElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "unload")
         (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "unload" value))
 
+let installHTMLFrameSetElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLFrameSetElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "ongamepadconnected"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "gamepadconnected")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "gamepadconnected" value))
+    Binding.attribute realm target "ongamepaddisconnected"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "gamepaddisconnected")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "gamepaddisconnected" value))
+    Binding.attribute realm target "onafterprint"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "afterprint")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "afterprint" value))
+    Binding.attribute realm target "onbeforeprint"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "beforeprint")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "beforeprint" value))
+    Binding.attribute realm target "onbeforeunload"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "beforeunload")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "beforeunload" value))
+    Binding.attribute realm target "onhashchange"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "hashchange")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "hashchange" value))
+    Binding.attribute realm target "onlanguagechange"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "languagechange")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "languagechange" value))
+    Binding.attribute realm target "onmessage"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "message")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "message" value))
+    Binding.attribute realm target "onmessageerror"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "messageerror")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "messageerror" value))
+    Binding.attribute realm target "onoffline"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "offline")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "offline" value))
+    Binding.attribute realm target "ononline"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "online")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "online" value))
+    Binding.attribute realm target "onpagehide"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "pagehide")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "pagehide" value))
+    Binding.attribute realm target "onpagereveal"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "pagereveal")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "pagereveal" value))
+    Binding.attribute realm target "onpageshow"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "pageshow")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "pageshow" value))
+    Binding.attribute realm target "onpageswap"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "pageswap")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "pageswap" value))
+    Binding.attribute realm target "onpopstate"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "popstate")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "popstate" value))
+    Binding.attribute realm target "onrejectionhandled"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "rejectionhandled")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "rejectionhandled" value))
+    Binding.attribute realm target "onstorage"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "storage")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "storage" value))
+    Binding.attribute realm target "onunhandledrejection"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "unhandledrejection")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "unhandledrejection" value))
+    Binding.attribute realm target "onunload"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "unload")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "unload" value))
+
 /// Installs the interfaces of this specification, parents first.
 let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installCustomElementRegistry realm ctx
@@ -944,3 +1015,4 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installWindow realm ctx
     installHTMLElement realm ctx
     installHTMLBodyElement realm ctx
+    installHTMLFrameSetElement realm ctx

@@ -565,7 +565,9 @@ module private DocumentJs =
 
     let private lifecycle (doc: VmDocument.Document) target eventType bubbles =
         ignore doc
-        Browser.DomBindings.Events.dispatchLifecycle target eventType bubbles
+        let saved = Browser.DomBindings.Events.enterHostTask ()
+        try Browser.DomBindings.Events.dispatchLifecycle target eventType bubbles
+        finally Browser.DomBindings.Events.leaveHostTask saved
 
     let rec private containsNode id nodes =
         match nodes with
@@ -666,10 +668,34 @@ module private DocumentJs =
         doc.Operations <- Some operations
         JsInterop.set (JsInterop.globalThis()) "__browserVmDomOperations" operations
 
+    /// Set while the host dispatches an input event: a link the DOM activates meanwhile is
+    /// followed in the input's result.
+    let mutable private inInput = false
+    let mutable private inputLinks : MutableDom.DomNode list = []
+
+    /// The activation behaviour of a link (Events.fs): in an input, the input's result follows
+    /// it; otherwise (a script's click) location.assign does.
+    let private followHyperlink (doc: VmDocument.Document) (node: MutableDom.DomNode) =
+        if inInput then inputLinks <- node :: inputLinks
+        else
+            match MutableDom.getAttribute node "href" with
+            | Some href ->
+                let url = doc.Host.Resolve (VmDocument.documentBaseUrl doc) href
+                let location = JsInterop.get (JsInterop.globalThis()) "location"
+                let assign = JsInterop.get location "assign"
+                if JsInterop.isCallable assign then
+                    let arguments = JsInterop.newArray 1
+                    JsInterop.setIndex arguments 0 (JsInterop.ofString url)
+                    JsInterop.invoke assign location arguments |> ignore
+            | None -> ()
+
     let finishInstall doc =
         let ctx = context doc
         VmDom.finishInstall ctx (table doc)
         Browser.DomBindings.Install.install ctx
+        let world = Browser.DomBindings.Types.world ()
+        world.MicrotaskCheckpoint <- fun () -> invoke0 doc "drainMicrotasks"
+        world.FollowHyperlink <- followHyperlink doc
         JsInterop.delete (JsInterop.globalThis()) "__browserVmDomOperations" |> ignore
 
     let lifecycleEvents (doc: VmDocument.Document) =
@@ -858,7 +884,21 @@ module private DocumentJs =
             | _ -> ()
             Browser.DomBindings.Events.dispatchInput target details
         prepareLayout doc
-        let result = VmDocument.inputWithEvents doc (fun () -> DocumentRuntime.mark 5) dispatch event
+        let saved = Browser.DomBindings.Events.enterHostTask ()
+        inInput <- true
+        inputLinks <- []
+        let mutable result =
+            try VmDocument.inputWithEvents doc (fun () -> DocumentRuntime.mark 5) true dispatch event
+            finally
+                inInput <- false
+                Browser.DomBindings.Events.leaveHostTask saved
+        // The links the clicks activated.
+        for node in List.rev inputLinks do
+            match VmDocument.followHyperlink doc (Some node) with
+            | Some url, _ -> result <- { result with Navigate = Some url; Handled = true }
+            | None, Some y -> result <- { result with ScrollY = Some y; Handled = true }
+            | None, None -> ()
+        inputLinks <- []
         if doc.HashChanged then
             doc.HashChanged <- false
             for eventType in [ "popstate"; "hashchange" ] do

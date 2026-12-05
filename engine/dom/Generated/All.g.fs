@@ -14,3 +14,4 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     Websockets.install realm ctx
     Xhr.install realm ctx
     Pointerevents.install realm ctx
+    SVG.install realm ctx

@@ -157,6 +157,8 @@ type PathEntry = {
     ShadowAdjustedTarget: JsValue
     RelatedTarget: JsValue
     RootOfClosedTree: bool
+    /// The entry is the slot the event's target is assigned to, in a closed shadow tree.
+    SlotInClosedTree: bool
 }
 
 /// An Event (DOM §2.2). `Interfaces` are those it implements, most derived first; `Fields` the
@@ -254,6 +256,22 @@ type World = {
     mutable PendingErrors: JsValue list
     /// Reports an exception (Events.reportError).
     mutable Reporter: JsValue -> unit
+    /// The window's current event (HTML window.event): the event whose listener runs, or
+    /// undefined.
+    mutable CurrentEvent: JsValue
+    /// Set while the host runs a task (input, a lifecycle event): the JavaScript execution
+    /// context stack is empty outside the callbacks it calls, so a microtask checkpoint follows
+    /// each of them ("clean up after running script").
+    mutable HostTask: bool
+    /// Callbacks of listeners running, outermost first counted.
+    mutable CallbackDepth: int
+    /// Follows a hyperlink (the activation behaviour of an `a` or `area` element with href):
+    /// set by the host.
+    mutable FollowHyperlink: DomNode -> unit
+    /// Performs a microtask checkpoint: set by the host.
+    mutable MicrotaskCheckpoint: unit -> unit
+    /// The elements whose click() runs (HTML "click in progress flag").
+    mutable ClickInProgress: DomNode list
 }
 
 let mutable private current: World option = None

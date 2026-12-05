@@ -32,3 +32,6 @@ let get_wholeText (self: DomNode) =
         text <- text + CharacterData.get_data current.Value
         current <- current.Value.nextSibling
     text
+
+/// assignedSlot (DOM §4.2.9, Slottable): the slot it is assigned to, unless in a closed tree.
+let get_assignedSlot (self: DomNode) = Events.slotOf self

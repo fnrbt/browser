@@ -101,12 +101,16 @@ let private now () =
 let create (interfaces: string list) (eventType: string) (fields: JsValue) : EventState =
     let flag name = JsInterop.toBoolean (JsInterop.get fields name)
     let related = JsInterop.get fields "relatedTarget"
-    { Interfaces = interfaces; Type = eventType
-      Target = JsInterop.nullValue (); CurrentTarget = JsInterop.nullValue ()
-      RelatedTarget = (if Binding.isUndefined related then JsInterop.nullValue () else related)
-      Phase = 0; Bubbles = flag "bubbles"; Cancelable = flag "cancelable"; Composed = flag "composed"
-      StopPropagation = false; StopImmediate = false; Canceled = false; InPassiveListener = false
-      Dispatching = false; Trusted = false; TimeStamp = now (); Path = ResizeArray<PathEntry>(); Fields = fields }
+    let event =
+        { Interfaces = interfaces; Type = eventType
+          Target = JsInterop.nullValue (); CurrentTarget = JsInterop.nullValue ()
+          RelatedTarget = (if Binding.isUndefined related then JsInterop.nullValue () else related)
+          Phase = 0; Bubbles = flag "bubbles"; Cancelable = flag "cancelable"; Composed = flag "composed"
+          StopPropagation = false; StopImmediate = false; Canceled = false; InPassiveListener = false
+          Dispatching = false; Trusted = false; TimeStamp = now (); Path = ResizeArray<PathEntry>(); Fields = fields }
+    // isTrusted is [LegacyUnforgeable]: an own accessor of every event.
+    Binding.applyUnforgeable (world ()).Realm interfaces (JsInterop.ofShared event)
+    event
 
 /// The event a JS value is, when it implements the interface.
 let eventOf (iface: string) (value: JsValue) : EventState option =
@@ -164,7 +168,9 @@ let composedPath (event: EventState) : JsValue =
             if JsInterop.strictEquals path.[index].InvocationTarget currentTarget then
                 currentTargetIndex <- index
                 searching <- false
-            else index <- index - 1
+            else
+                if path.[index].SlotInClosedTree then currentTargetHiddenLevel <- currentTargetHiddenLevel - 1
+                index <- index - 1
         let mutable before: JsValue list = []
         let mutable level = currentTargetHiddenLevel
         let mutable maxLevel = currentTargetHiddenLevel
@@ -172,6 +178,9 @@ let composedPath (event: EventState) : JsValue =
         while index >= 0 do
             if path.[index].RootOfClosedTree then level <- level + 1
             if level <= maxLevel then before <- path.[index].InvocationTarget :: before
+            if path.[index].SlotInClosedTree then
+                level <- level - 1
+                if level < maxLevel then maxLevel <- level
             index <- index - 1
         // `before` holds the entries from the target up to the current target, innermost first.
         let mutable after: JsValue list = []
@@ -179,6 +188,7 @@ let composedPath (event: EventState) : JsValue =
         maxLevel <- currentTargetHiddenLevel
         index <- currentTargetIndex + 1
         while index < path.Count do
+            if path.[index].SlotInClosedTree then level <- level + 1
             if level <= maxLevel then after <- path.[index].InvocationTarget :: after
             if path.[index].RootOfClosedTree then
                 level <- level - 1
@@ -224,6 +234,35 @@ let rec private retarget (a: JsValue) (b: Target) : JsValue =
             | NodeTarget target when shadowIncludingAncestor root target -> a
             | _ -> retarget (JsInterop.ofShared root.parent.Value) b
 
+/// "Find a slot" (DOM §4.2.2.3) with named slot assignment (the engine has no manual
+/// assignment): for an element or text whose parent is a shadow host, the first slot of the
+/// shadow tree in tree order whose name is the slottable's (an element's slot attribute, or "").
+/// `openOnly`: none in a closed shadow tree.
+let private assignedSlot (node: DomNode) (openOnly: bool) : DomNode option =
+    let kind = nodeKind node
+    if kind <> 1 && kind <> 3 then None
+    else
+        match node.parent with
+        | Some parent ->
+            match parent.shadowRoot with
+            | Some shadow when not (openOnly && isClosedShadowRoot shadow) ->
+                let name = if kind = 1 then defaultArg (getAttribute node "slot") "" else ""
+                let rec find (candidates: DomNode list) =
+                    match candidates with
+                    | [] -> None
+                    | n :: rest ->
+                        if isHtmlElement n && localNameOf n = "slot" && defaultArg (getAttribute n "name") "" = name then Some n
+                        else
+                            match find (List.ofSeq n.children) with
+                            | Some found -> Some found
+                            | None -> find rest
+                find (List.ofSeq shadow.children)
+            | _ -> None
+        | None -> None
+
+/// Element.assignedSlot / Text.assignedSlot: the assigned slot, unless it is in a closed tree.
+let slotOf (node: DomNode) : DomNode option = assignedSlot node true
+
 /// "Get the parent" (DOM §2.9, §4.2.2, §4.5, §4.8; HTML Window).
 let private parentOf (target: Target) (event: EventState) : Target option =
     match target with
@@ -240,19 +279,25 @@ let private parentOf (target: Target) (event: EventState) : Target option =
             if event.Type = "load" || not (obj.ReferenceEquals(node, (world ()).Ctx.Document)) then None
             else Some (ObjectTarget (world ()).Window)
         else
-            match node.parent with
-            | Some parent -> Some (NodeTarget parent)
-            | None -> None
+            // A slottable's parent in the event path is the slot it is assigned to.
+            match assignedSlot node false with
+            | Some slot -> Some (NodeTarget slot)
+            | None ->
+                match node.parent with
+                | Some parent -> Some (NodeTarget parent)
+                | None -> None
     | ObjectTarget _ -> None
 
-let private appendToPath (event: EventState) (item: Target) (shadowAdjustedTarget: JsValue) (relatedTarget: JsValue) =
+let private appendToPath (event: EventState) (item: Target) (shadowAdjustedTarget: JsValue) (relatedTarget: JsValue)
+                         (slotInClosedTree: bool) =
     let inShadowTree, closedRoot =
         match item with
         | NodeTarget node -> isShadowRoot (rootOf node), isClosedShadowRoot node
         | ObjectTarget _ -> false, false
     event.Path.Add
         { Item = item; InvocationTarget = jsOf item; InShadowTree = inShadowTree
-          ShadowAdjustedTarget = shadowAdjustedTarget; RelatedTarget = relatedTarget; RootOfClosedTree = closedRoot }
+          ShadowAdjustedTarget = shadowAdjustedTarget; RelatedTarget = relatedTarget; RootOfClosedTree = closedRoot
+          SlotInClosedTree = slotInClosedTree }
 
 // ---- invoking listeners ---------------------------------------------------------------------------
 
@@ -335,7 +380,33 @@ let private runHandler (event: EventState) (target: Target) (name: string) =
         | None -> ()
     | None -> ()
 
-let private callListener (event: EventState) (target: Target) (listener: Listener) =
+/// The window's current event (window.event).
+let currentEvent () = (world ()).CurrentEvent
+
+/// "Perform a microtask checkpoint" (HTML §8.1.7.3), through the host.
+let private microtaskCheckpoint () =
+    let w = world ()
+    // Microtasks run with script on the stack, as far as a dispatch inside them goes.
+    w.HostTask <- false
+    try w.MicrotaskCheckpoint ()
+    finally w.HostTask <- true
+
+/// The host starts a task (an input event, a lifecycle event): until `leaveHostTask`, the
+/// JavaScript execution context stack is empty outside the listeners it calls.
+let enterHostTask () : bool * int =
+    let w = world ()
+    let saved = (w.HostTask, w.CallbackDepth)
+    w.HostTask <- true
+    w.CallbackDepth <- 0
+    saved
+
+let leaveHostTask (saved: bool * int) =
+    let w = world ()
+    let (task, depth) = saved
+    w.HostTask <- task
+    w.CallbackDepth <- depth
+
+let private callListenerCallback (event: EventState) (target: Target) (listener: Listener) =
     if listener.Handler then runHandler event target listener.Type
     else
         let callback = listener.Callback
@@ -352,9 +423,23 @@ let private callListener (event: EventState) (target: Target) (listener: Listene
                         [ JsInterop.ofString "The listener's handleEvent is not a function." ]
                 callReporting (JsInterop.get w.Realm.Global "reportError") w.Realm.Global [ error ] |> ignore
 
+/// Calls a listener; window.event is the event meanwhile, unless the invocation target is in a
+/// shadow tree (DOM "inner invoke"). In a host task the listener was called with an empty
+/// JavaScript stack, so a microtask checkpoint follows it ("clean up after running script").
+let private callListener (event: EventState) (target: Target) (listener: Listener) (inShadowTree: bool) =
+    let w = world ()
+    let currentEvent = w.CurrentEvent
+    if not inShadowTree then w.CurrentEvent <- JsInterop.ofShared event
+    w.CallbackDepth <- w.CallbackDepth + 1
+    try callListenerCallback event target listener
+    finally
+        w.CallbackDepth <- w.CallbackDepth - 1
+        w.CurrentEvent <- currentEvent
+    if w.HostTask && w.CallbackDepth = 0 then microtaskCheckpoint ()
+
 /// "Inner invoke" over a snapshot of the target's listeners: one removed meanwhile is skipped,
 /// one added meanwhile is not called.
-let private innerInvoke (event: EventState) (target: Target) (listeners: Listener list) (capturing: bool) =
+let private innerInvoke (event: EventState) (target: Target) (listeners: Listener list) (capturing: bool) (inShadowTree: bool) =
     let mutable rest = listeners
     while not rest.IsEmpty do
         let listener = rest.Head
@@ -362,7 +447,7 @@ let private innerInvoke (event: EventState) (target: Target) (listeners: Listene
         if not listener.Removed && listener.Type = event.Type && listener.Capture = capturing then
             if listener.Once then removeListener target listener
             if listener.Passive then event.InPassiveListener <- true
-            callListener event target listener
+            callListener event target listener inShadowTree
             event.InPassiveListener <- false
             if event.StopImmediate then rest <- []
 
@@ -376,7 +461,7 @@ let private invoke (event: EventState) (index: int) (capturing: bool) =
     if not event.StopPropagation then
         event.CurrentTarget <- entry.InvocationTarget
         match tryListenersOf entry.Item with
-        | Some events when not events.List.IsEmpty -> innerInvoke event entry.Item events.List capturing
+        | Some events when not events.List.IsEmpty -> innerInvoke event entry.Item events.List capturing entry.InShadowTree
         | _ -> ()
 
 let private isNodeInShadowTree (value: JsValue) =
@@ -384,33 +469,153 @@ let private isNodeInShadowTree (value: JsValue) =
     | Some node -> isShadowRoot (rootOf node)
     | None -> false
 
+let private interfaceFor (eventType: string) =
+    match eventType with
+    | "click" | "dblclick" | "auxclick" | "contextmenu" | "mousedown" | "mouseup" | "mousemove"
+    | "mouseover" | "mouseout" | "mouseenter" | "mouseleave" -> "MouseEvent"
+    | "pointerdown" | "pointerup" | "pointermove" | "pointerover" | "pointerout" | "pointerenter"
+    | "pointerleave" | "pointercancel" -> "PointerEvent"
+    | "keydown" | "keyup" | "keypress" -> "KeyboardEvent"
+    | "focus" | "blur" | "focusin" | "focusout" -> "FocusEvent"
+    | "input" | "beforeinput" -> "InputEvent"
+    | "wheel" -> "WheelEvent"
+    | "popstate" -> "PopStateEvent"
+    | "hashchange" -> "HashChangeEvent"
+    | "pageshow" | "pagehide" -> "PageTransitionEvent"
+    | _ -> "Event"
+
+/// A new event of an interface, through its constructor (with `init` as its init dictionary).
+let construct (iface: string) (eventType: string) (init: JsValue) : EventState =
+    let w = world ()
+    let ctor =
+        match List.tryFind (fun (n, _) -> n = iface) w.EventConstructors with
+        | Some (_, c) -> c
+        | None -> JsInterop.get w.Realm.Global "Event"
+    let value = Binding.construct w.Realm ctor [ JsInterop.ofString eventType; init ]
+    (JsInterop.tryShared<EventState> value).Value
+
+// ---- activation behaviour --------------------------------------------------------------------------
+
+/// The input element's type, lowercased ("text" when it has none).
+let private inputType (node: DomNode) = (defaultArg (getAttribute node "type") "text").ToLowerInvariant()
+
+let private isElementNamed (node: DomNode) (name: string) = isHtmlElement node && localNameOf node = name
+
+/// A submit button (HTML §4.10.18.6): an input of type submit or image, a button of type submit
+/// (the missing and invalid value default).
+let private isSubmitButton (node: DomNode) =
+    if isElementNamed node "input" then
+        let t = inputType node
+        t = "submit" || t = "image"
+    elif isElementNamed node "button" then
+        let t = (defaultArg (getAttribute node "type") "submit").ToLowerInvariant()
+        t <> "button" && t <> "reset"
+    else false
+
+/// The activation behaviour an element has (HTML: `a` and `area` with href, checkboxes and
+/// radio buttons, submit buttons; a disabled control has none).
+let private hasActivationBehaviour (target: Target) =
+    match target with
+    | NodeTarget node when nodeKind node = 1 && isHtmlElement node ->
+        if (getAttribute node "disabled").IsSome && (isElementNamed node "input" || isElementNamed node "button") then false
+        elif isElementNamed node "a" || isElementNamed node "area" then (getAttribute node "href").IsSome
+        elif isElementNamed node "input" then
+            let t = inputType node
+            t = "checkbox" || t = "radio" || isSubmitButton node
+        else isSubmitButton node
+    | _ -> false
+
+let private setChecked (node: DomNode) (value: bool) =
+    if value then MutableDom.setAttribute node "checked" "" else MutableDom.removeAttribute node "checked"
+
+/// The other radio buttons of a radio button's group: same name, same form owner, same tree.
+let private radioGroup (node: DomNode) : DomNode list =
+    match getAttribute node "name" with
+    | Some name when name <> "" ->
+        let form = formOwner node
+        let mutable found = []
+        let rec walk (n: DomNode) =
+            if not (obj.ReferenceEquals(n, node)) && isElementNamed n "input" && inputType n = "radio"
+               && getAttribute n "name" = Some name && JsInterop.strictEquals (formOwner n) form then
+                found <- n :: found
+            for child in n.children do walk child
+        walk (rootOf node)
+        found
+    | _ -> []
+
+/// What the legacy-pre-activation behaviour changed, for the legacy-canceled-activation
+/// behaviour to restore: the element's checkedness and the radio button it unchecked.
+type private PreActivation = { WasChecked: bool; Unchecked: DomNode option }
+
+let private legacyPreActivation (node: DomNode) : PreActivation option =
+    if isElementNamed node "input" then
+        let wasChecked = (getAttribute node "checked").IsSome
+        match inputType node with
+        | "checkbox" ->
+            setChecked node (not wasChecked)
+            Some { WasChecked = wasChecked; Unchecked = None }
+        | "radio" ->
+            let previous = radioGroup node |> List.tryFind (fun n -> (getAttribute n "checked").IsSome)
+            previous |> Option.iter (fun n -> setChecked n false)
+            setChecked node true
+            Some { WasChecked = wasChecked; Unchecked = previous }
+        | _ -> None
+    else None
+
+let private legacyCanceledActivation (node: DomNode) (saved: PreActivation) =
+    setChecked node saved.WasChecked
+    saved.Unchecked |> Option.iter (fun n -> setChecked n true)
+
+// ---- dispatch -------------------------------------------------------------------------------------
+
 /// Dispatch (DOM §2.9). `targetOverride` is the target the event reports at the target (the
 /// document for the window's load event: "legacy target override").
-let dispatchWith (event: EventState) (target: Target) (targetOverride: JsValue option) : bool =
+let rec dispatchWith (event: EventState) (target: Target) (targetOverride: JsValue option) : bool =
     event.Dispatching <- true
     let targetValue = jsOf target
     let relatedTarget = retarget event.RelatedTarget target
     let mutable clearTargets = false
+    let mutable activationTarget = None
     event.Path.Clear()
     if not (JsInterop.strictEquals targetValue relatedTarget) || JsInterop.strictEquals targetValue event.RelatedTarget then
-        appendToPath event target (match targetOverride with Some o -> o | None -> targetValue) relatedTarget
+        let isActivationEvent = List.contains "MouseEvent" event.Interfaces && event.Type = "click"
+        if isActivationEvent && hasActivationBehaviour target then activationTarget <- Some target
+        let mutable slottable =
+            match target with
+            | NodeTarget node -> (assignedSlot node false).IsSome
+            | ObjectTarget _ -> false
+        let mutable slotInClosedTree = false
+        appendToPath event target (match targetOverride with Some o -> o | None -> targetValue) relatedTarget false
         let mutable current = target
         let mutable parent = parentOf target event
         while parent.IsSome do
             let p = parent.Value
+            if slottable then
+                slottable <- false
+                match p with
+                | NodeTarget slot when isClosedShadowRoot (rootOf slot) -> slotInClosedTree <- true
+                | _ -> ()
             let related = retarget event.RelatedTarget p
             let rootIsAncestor =
                 match current, p with
                 | NodeTarget t, NodeTarget pn -> shadowIncludingAncestor (rootOf t) pn
                 | _ -> false
             if isWindowTarget p || rootIsAncestor then
-                appendToPath event p (JsInterop.nullValue ()) related
+                if isActivationEvent && event.Bubbles && activationTarget.IsNone && hasActivationBehaviour p then
+                    activationTarget <- Some p
+                appendToPath event p (JsInterop.nullValue ()) related slotInClosedTree
             elif JsInterop.strictEquals (jsOf p) related then
                 parent <- None
             else
                 current <- p
-                appendToPath event p (jsOf p) related
+                if isActivationEvent && activationTarget.IsNone && hasActivationBehaviour p then activationTarget <- Some p
+                appendToPath event p (jsOf p) related slotInClosedTree
             if parent.IsSome then parent <- parentOf p event
+            slotInClosedTree <- false
+        let preActivation =
+            match activationTarget with
+            | Some (NodeTarget node) -> legacyPreActivation node
+            | _ -> None
         let path = event.Path
         let mutable last = path.Count - 1
         while isNull path.[last].ShadowAdjustedTarget do last <- last - 1
@@ -427,6 +632,10 @@ let dispatchWith (event: EventState) (target: Target) (targetOverride: JsValue o
             elif event.Bubbles then
                 event.Phase <- 3
                 invoke event i false
+        if event.Canceled then
+            match activationTarget, preActivation with
+            | Some (NodeTarget node), Some saved -> legacyCanceledActivation node saved
+            | _ -> ()
     event.Phase <- 0
     event.CurrentTarget <- JsInterop.nullValue ()
     event.Path.Clear()
@@ -436,7 +645,42 @@ let dispatchWith (event: EventState) (target: Target) (targetOverride: JsValue o
     if clearTargets then
         event.Target <- JsInterop.nullValue ()
         event.RelatedTarget <- JsInterop.nullValue ()
+    match activationTarget with
+    | Some (NodeTarget node) when not event.Canceled -> activationBehaviour node event
+    | _ -> ()
     not event.Canceled
+
+/// The activation behaviour of an element (run after a click that was not canceled).
+and private activationBehaviour (node: DomNode) (event: EventState) =
+    let w = world ()
+    if isElementNamed node "a" || isElementNamed node "area" then w.FollowHyperlink node
+    elif isElementNamed node "input" && (inputType node = "checkbox" || inputType node = "radio") then
+        // The input and change events, when the element is connected.
+        if obj.ReferenceEquals(rootOf node, w.Ctx.Document) then
+            let fireAt (eventType: string) (composed: bool) =
+                let init = JsInterop.newObject ()
+                JsInterop.set init "bubbles" (JsInterop.ofBoolean true)
+                JsInterop.set init "composed" (JsInterop.ofBoolean composed)
+                let e = construct (if eventType = "input" then "InputEvent" else "Event") eventType init
+                e.Trusted <- true
+                dispatchWith e (NodeTarget node) None |> ignore
+            fireAt "input" true
+            fireAt "change" false
+    elif isSubmitButton node then
+        // "Submit" the form owner from the button (HTML §4.10.21.3): its submit event, with the
+        // button as submitter. Navigating with the form data set is not implemented.
+        let form = formOwner node
+        if not (isNull form) then
+            match JsInterop.tryShared<DomNode> form with
+            | Some formNode ->
+                let init = JsInterop.newObject ()
+                JsInterop.set init "bubbles" (JsInterop.ofBoolean true)
+                JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
+                JsInterop.set init "submitter" (JsInterop.ofShared node)
+                let e = construct "SubmitEvent" "submit" init
+                e.Trusted <- true
+                dispatchWith e (NodeTarget formNode) None |> ignore
+            | None -> ()
 
 let dispatch (event: EventState) (target: Target) = dispatchWith event target None
 
@@ -714,30 +958,25 @@ let elementCreated (element: DomNode) =
 // ---- events the host fires, and reporting exceptions -------------------------------------------------
 
 /// The interface of an event the host fires.
-let private interfaceFor (eventType: string) =
-    match eventType with
-    | "click" | "dblclick" | "auxclick" | "contextmenu" | "mousedown" | "mouseup" | "mousemove"
-    | "mouseover" | "mouseout" | "mouseenter" | "mouseleave" -> "MouseEvent"
-    | "pointerdown" | "pointerup" | "pointermove" | "pointerover" | "pointerout" | "pointerenter"
-    | "pointerleave" | "pointercancel" -> "PointerEvent"
-    | "keydown" | "keyup" | "keypress" -> "KeyboardEvent"
-    | "focus" | "blur" | "focusin" | "focusout" -> "FocusEvent"
-    | "input" | "beforeinput" -> "InputEvent"
-    | "wheel" -> "WheelEvent"
-    | "popstate" -> "PopStateEvent"
-    | "hashchange" -> "HashChangeEvent"
-    | "pageshow" | "pagehide" -> "PageTransitionEvent"
-    | _ -> "Event"
-
-/// A new event of an interface, through its constructor (with `init` as its init dictionary).
-let construct (iface: string) (eventType: string) (init: JsValue) : EventState =
+/// click() (HTML §6.6.1): a synthetic, untrusted click (a PointerEvent; composed, bubbles,
+/// cancelable) at the element, unless it is a disabled form control or its click() runs.
+let click (node: DomNode) =
     let w = world ()
-    let ctor =
-        match List.tryFind (fun (n, _) -> n = iface) w.EventConstructors with
-        | Some (_, c) -> c
-        | None -> JsInterop.get w.Realm.Global "Event"
-    let value = Binding.construct w.Realm ctor [ JsInterop.ofString eventType; init ]
-    (JsInterop.tryShared<EventState> value).Value
+    let disabledControl =
+        (getAttribute node "disabled").IsSome && isHtmlElement node
+        && List.contains (localNameOf node) [ "button"; "input"; "select"; "textarea"; "fieldset"; "optgroup"; "option" ]
+    if not disabledControl && not (List.exists (fun n -> obj.ReferenceEquals(n, node)) w.ClickInProgress) then
+        w.ClickInProgress <- node :: w.ClickInProgress
+        try
+            let init = JsInterop.newObject ()
+            JsInterop.set init "bubbles" (JsInterop.ofBoolean true)
+            JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
+            JsInterop.set init "composed" (JsInterop.ofBoolean true)
+            JsInterop.set init "view" w.Realm.Global
+            let event = construct "PointerEvent" "click" init
+            dispatchWith event (NodeTarget node) None |> ignore
+        finally
+            w.ClickInProgress <- List.filter (fun n -> not (obj.ReferenceEquals(n, node))) w.ClickInProgress
 
 /// Fires a trusted event the host made at a target; whether it was not canceled.
 let fire (target: JsValue) (eventType: string) (init: JsValue) (targetOverride: JsValue option) : bool =

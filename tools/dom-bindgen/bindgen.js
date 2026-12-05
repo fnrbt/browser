@@ -357,11 +357,21 @@ function emitInterface(iface) {
       seen.add(m.type + ' ' + m.name);
       const ty = typeOf(m.idlType, m.extAttrs);
       const value = call(getter, 'get_' + m.name, ['(' + recv + ')']);
+      if (hasExt(m, 'LegacyUnforgeable') && !setter) {
+        // An own accessor of every instance (Binding.applyUnforgeable), not on the prototype.
+        out.push(`    Binding.unforgeableAttribute realm ${fsString(name)} ${fsString(m.name)}`);
+        out.push(`        (fun this -> ${ty.to ? `${ty.to} (${value})` : value})`);
+        bound++;
+        continue;
+      }
       out.push(`    Binding.attribute realm target ${fsString(m.name)}`);
       out.push(`        (fun this -> ${ty.to ? `${ty.to} (${value})` : value})`);
       if (setter) {
         const conv = ty.from ? `(${ty.from} value)` : 'value';
         out.push(`        (Some (fun this value -> ${ceReactions(m, call(setter, 'set_' + m.name, ['(' + recv + ')', conv]))}))`);
+      } else if (m.readonly && hasExt(m, 'Replaceable')) {
+        // [Replaceable] (WebIDL §3.7.9): an assignment defines an own data property in its place.
+        out.push(`        (Some (fun this value -> Binding.defineValue realm this ${fsString(m.name)} value true true true))`);
       } else {
         out.push(`        None`);
       }
