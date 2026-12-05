@@ -484,7 +484,7 @@ let cases : Case list =
     // baseline: error: Uncaught JavaScript exception in builtin-access len=520: 0xB0 detail=value=[object Object] name=TypeError message=Cannot read properties of ...
     c "plain-enumerable" "property-is-enumerable" """var o={a:1}; Object.defineProperty(o,'h',{value:1}); log(o.propertyIsEnumerable('a')+':'+o.propertyIsEnumerable('h')+':'+o.propertyIsEnumerable('zz')); log([1].propertyIsEnumerable(0)+':'+[1].propertyIsEnumerable('length')); log(Array.prototype.propertyIsEnumerable('push'))""" "true:false:false,true:false,false"
     // baseline: got '3,3,true:true,{"name":"Error","message":"boom","stack":"Error: boom"}', expected '0,0,true:false,{}'
-    x "plain-enumerable" "error-instance-keys" """var e=new Error('boom'); log(Object.keys(e).length); var s=[]; for(var k in e) s.push(k); log(s.length); log(e.hasOwnProperty('message')+':'+e.hasOwnProperty('name')); log(JSON.stringify(e))""" "0,0,true:false,{}"
+    c "plain-enumerable" "error-instance-keys" """var e=new Error('boom'); log(Object.keys(e).length); var s=[]; for(var k in e) s.push(k); log(s.length); log(e.hasOwnProperty('message')+':'+e.hasOwnProperty('name')); log(JSON.stringify(e))""" "0,0,true:false,{}"
     c "plain-enumerable" "map-and-set-instance-keys" """var m=new Map([[1,2]]); var t=new Set([1]); log(Object.keys(m).length+':'+Object.keys(t).length); log(m.hasOwnProperty('size')); log(JSON.stringify(m)+JSON.stringify(t)); log(m.size+':'+t.size)""" "0:0,false,{}{},1:1"
     // baseline: got '4,4', expected '0,0'
     x "plain-enumerable" "generator-prototype-keys" """function* g(){} var p=Object.getPrototypeOf(g).prototype; log(Object.keys(p).length); var s=[]; for(var k in g()) s.push(k); log(s.length)""" "0,0"
@@ -604,7 +604,7 @@ let cases : Case list =
     c "plain-reported" "generator-and-async-parameter-binding-at-call" """function* g({a}=null){ yield a } try{ g(); log('no throw') }catch(e){ log(e instanceof TypeError) } function* h(x=(function(){ throw new Error('dflt') })()){ } try{ var it=h(); log('created') }catch(e){ log(e.message) } async function af(x=(function(){ throw new Error('adflt') })()){ } var p=af(); log(p instanceof Promise); p.catch(function(e){ log(e.message) }); var n=0; function* c(a=n++,[b]=[n++]){ yield a+':'+b } var i1=c(); log(n); log(i1.next().value); var o={ *m(x=n++){ yield x } }; var i2=o.m(); log(n)""" "true,dflt,true,2,0:1,3,adflt"
     c "plain-reported" "math-min-max-edge-cases" """log(Math.min()); log(Math.max()); log(Math.min(1,NaN)); log(Math.max(NaN,1)); log(Object.is(Math.min(0,-0),-0)); log(Object.is(Math.max(-0,0),0)); log(Math.max('3',2)); log(Math.min('a',1)); log(Math.max(1,{valueOf(){ return 5 }})); log(Math.min(null,1)); log(Math.max(undefined,1)); log(Math.max(1,2,3,4,5)); log(Math.min.length+':'+Math.max.length); var c=[]; Math.max({valueOf(){ c.push('a'); return NaN }},{valueOf(){ c.push('b'); return 1 }}); log(c.join()); log(Math.max.apply(null,[1,5,3])); log(Math.min(...[4,2,8])); log(Object.is(Math.max(-0,-0),-0)); log(Math.max(true,false)); log(Math.min([])); log(Math.max([2])); log(Math.min(1.5,2.5)+':'+Math.max(-Infinity,Infinity)+':'+Math.min(-Infinity,Infinity)); log(Object.is(Math.min(-0),-0)); log(Math.min(3))""" "Infinity,-Infinity,NaN,NaN,true,true,3,NaN,5,0,NaN,5,2:2,a,b,5,2,true,1,0,2,1.5:Infinity:-Infinity,true,3"
     // observed: an anonymous class expression is named after the parser's temporary ('classExprTmp1'); no NamedEvaluation for classes
-    x "plain-reported" "class-expression-names" """var A=class{}; log(A.name); var B=class Inner{ static n(){ return Inner.name } }; log(B.name+':'+B.n()); var o={ C: class{} , D: class Named{} }; log(o.C.name+':'+o.D.name); let E=class{ static name(){ return 'own' } }; log(typeof E.name); var arr=[class{}]; log('<'+arr[0].name+'>'); function f(k=class{}){ return k.name } log(f())""" "A,Inner:Inner,C:Named,function,<>,k"
+    c "plain-reported" "class-expression-names" """var A=class{}; log(A.name); var B=class Inner{ static n(){ return Inner.name } }; log(B.name+':'+B.n()); var o={ C: class{} , D: class Named{} }; log(o.C.name+':'+o.D.name); let E=class{ static name(){ return 'own' } }; log(typeof E.name); var arr=[class{}]; log('<'+arr[0].name+'>'); function f(k=class{}){ return k.name } log(f())""" "A,Inner:Inner,C:Named,function,<>,k"
     c "plain-reported" "then-getter-throws-async-and-await" """var t={ get then(){ throw new Error('boom') } }; (async function(){ return t })().then(function(){ log('res') }, function(e){ log('rej:'+e.message) }); (async function(){ try{ await t; log('awaited') }catch(e){ log('caught:'+e.message) } })(); Promise.reject(1).catch(function(){ return t }).then(function(){ log('r3') }, function(e){ log('rej3:'+e.message) })""" "rej:boom,caught:boom,rej3:boom"
     // observed: 'all' - Promise.all does not resolve its elements through `then`, so a thenable element (and its throwing getter) is taken as a plain value
     x "plain-reported" "promise-all-throwing-then-getter" """var t={ get then(){ throw new Error('boom') } }; Promise.all([t]).then(function(){ log('all') }, function(e){ log('allrej:'+e.message) })""" "allrej:boom"
@@ -1382,6 +1382,24 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     c "class-private" "private-cross-script-subclass" """class Base{#x=1; getX(){return this.#x} static hasX(o){return #x in o}} globalThis.Base=Base; (0,eval)("class D extends Base{#y=2; getY(){return this.#y}} globalThis.D=D; class S{#z=3} globalThis.S=S"); var d=new D(); var r=[d.getX(),d.getY(),Base.hasX(d),Base.hasX(new S())]; try{Base.prototype.getX.call(new S()); r.push('no')}catch(e){r.push(e instanceof TypeError)} log(r.join())""" "1,2,true,false,true"
     c "class-private" "private-names-per-class-evaluation" """function mk(){return class{#p=1; static has(o){return #p in o} static get(o){return o.#p}}} var A=mk(),B=mk(); var r=[B.has(new A()),A.has(new A()),B.has(new B())]; try{B.get(new A()); r.push('no')}catch(e){r.push(e instanceof TypeError)} log(r.join())""" "false,true,true,true"
     c "class-private" "private-names-new-function-scripts" """var mkA=new Function("return class A{#v='a'; v(){return this.#v}}"); var mkB=new Function("Base","return class B extends Base{#w='b'; w(){return this.#w}}"); var A=mkA(); var B=mkB(A); var b=new B(); log(b.v()+b.w())""" "ab"
+    c "ordinary-js" "rest-parameters-collect-extra-arguments"
+        """function f(a, ...r){ return r.length + ':' + r.join('|') } log(f()); log(f(1)); log(f(1,2,3)); var g = (...xs) => xs.length; log(g(1,2,3,4,5,6,7,8,9,10)); class L extends Array{}; log(new L().length); log(new L(3).length); log(new L(1,2,3).join()); class B { constructor(...a){ this.n = a.length } } class D extends B {} log(new D().n); log(new D(1,2,3,4,5,6,7,8,9,10).n); var o = { m(x, ...rest){ return this.k + rest.length } , k: 'k' }; log(o.m(1,2,3)); function h(...r){ var inner = function(){ return r.length }; return inner() } log(h(1,2));"""
+        "0:,0:,2:2|3,10,0,3,1,2,3,0,10,k2,2"
+    c "ordinary-js" "object-literal-inherits-object-prototype"
+        """log(Object.prototype.isPrototypeOf({})); var P={}; var x=Object.create(P); log(P.isPrototypeOf(x)); log(Array.prototype.isPrototypeOf([])); log(P.isPrototypeOf({})); log(Object.prototype.isPrototypeOf.call(Function.prototype, function(){})); log(Object.prototype.isPrototypeOf(1)); class A{}; class Bc extends A{}; log(A.prototype.isPrototypeOf(new Bc())); log(A.isPrototypeOf(Bc));"""
+        "true,true,true,false,true,false,true,true"
+    c "function-meta" "class-name-forms"
+        """class A{}; log(A.name); const C = class {}; log(C.name); let D = class E {}; log(D.name); var F = class{}; log(F.name); log((class{}).name === ''); var o = { K: class {} }; log(o.K.name); class S { static name2(){ return 1 } } log(S.name); class N { static name = 'custom' } log(N.name); let G; G = class {}; log(G.name); function mk(){ return class {} } log(mk().name === ''); var d = Object.getOwnPropertyDescriptor(A, 'name'); log([d.value, d.writable, d.enumerable, d.configurable].join('|')); log(Object.keys(A).length); class M { static name(){ return 'm' } } log(typeof M.name);"""
+        "A,C,E,F,true,K,S,custom,G,true,A|false|false|true,0,function"
+    c "class-super" "super-called-twice-reference-error"
+        """class A {} class B extends A { constructor(){ super(); try { super(); } catch(e) { log(e.name); log(e instanceof ReferenceError); log(e.constructor === ReferenceError); log(String(e)); log(typeof e.stack); log(Object.keys(e).length) } } } new B(); class C extends A { constructor(){ } } try { new C() } catch(e) { log(e.name + ':' + (e instanceof ReferenceError)) } class Dd { constructor(){} } try { Dd() } catch(e) { log(e.name + ':' + (e instanceof TypeError)) } class E2 extends A { constructor(){ return 1 } } try { new E2() } catch(e) { log(String(e)) } class P { #x = 1; static has(o){ return o.#x } } try { P.has({}) } catch(e) { log(e.name + ':' + (e instanceof TypeError)) }"""
+        "ReferenceError,true,true,ReferenceError: Super constructor may only be called once,string,0,ReferenceError:true,TypeError:true,TypeError: Derived constructors may only return object or undefined,TypeError:true"
+    c "ordinary-js" "error-prototype-names-and-own-properties"
+        """log(Error.prototype.name); log(ReferenceError.prototype.name); log(TypeError.prototype.name); log(Object.prototype.hasOwnProperty.call(new TypeError('x'), 'name')); log(new RangeError('q').name); log(Object.keys(new Error('a')).length); log(JSON.stringify(new Error('m'))); log(Error.prototype.message === ''); log(Object.prototype.hasOwnProperty.call(new Error(), 'message')); log(new SyntaxError('s').toString()); log(URIError.prototype.name + EvalError.prototype.name); var nul = null; try { nul.x } catch(e) { log(e.name); log(Object.prototype.hasOwnProperty.call(e,'name')) } var e = new Error('z'); e.name = 'Custom'; log(String(e)); log(Error.prototype.name);"""
+        "Error,ReferenceError,TypeError,false,RangeError,0,{},true,false,SyntaxError: s,URIErrorEvalError,TypeError,false,Custom: z,Error"
+    c "class-private" "private-field-fast-path-semantics"
+        """class A { #v; #w = 2; static #s = 's'; get #acc(){ return 'g' + this.#w } set #acc(x){ this.#w = x * 10 } #m(){ return 'm' }   run(){ var r = []; r.push(this.#v); this.#v = undefined; r.push(this.#v); this.#v = null; r.push(this.#v); this.#v = 0; this.#v++; this.#v += 5; r.push(this.#v);     r.push(this.#acc); this.#acc = 3; r.push(this.#acc); r.push(this.#m()); r.push(A.#s); A.#s += '!'; r.push(A.#s); r.push(#w in this); return r.join(':') }   static read(o){ try { return o.#w } catch(e) { return e.constructor.name } }   static write(o){ try { o.#w = 1; return 'wrote' } catch(e) { return e.constructor.name } }   static callM(o){ try { o.#m = 1; return 'wrote' } catch(e) { return e.constructor.name } } } log(new A().run()); log(A.read({})); log(A.write({})); log(A.read(1)); log(A.write(null)); log(A.read(new A())); class B extends A { #w = 'b'; get(){ return this.#w } } var b = new B(); log(b.get() + A.read(b)); var arr = []; class Fn { constructor(o){ return o } } class Stamp extends Fn { #tag = 't'; static tag(o){ return o.#tag } } new Stamp(arr); log(Stamp.tag(arr)); var f = function(){}; new Stamp(f); log(Stamp.tag(f)); class C { #o = {k: 1}; bump(){ for (var i = 0; i < 1000; i++) { this.#o = {k: this.#o.k + 1} } return this.#o.k } } log(new C().bump());"""
+        ":::6:g2:g30:m:s:s!:true,TypeError,TypeError,TypeError,TypeError,2,b2,t,t,1001"
   ]
 
 /// Expectations of the HL/CPS tier (`SUSPEND_TIER=hl`), kept apart from the case table: the
@@ -1407,14 +1425,8 @@ module HlTierExpectations =
     /// Cases outside those categories, by name.
     let table : (string * HlStatus) list =
       [
-        yield! [ "class-super-extends-array"; "class-super-extends-array-species"; "class-super-extends-array-from-of-species"; "class-super-extends-array-fields-and-private"; "array-subclass-tostring-after-growth"; "array-prototype-lookups-in-and-large" ]
-               |> List.map (fun name -> name, HlXfail "the HL tier forwards exactly 8 arguments from an implicit derived constructor (JsIRToHL implicitConstructorArity: no rest parameters on this tier), so `new L()` of `class L extends Array{}` calls Array with 8 undefined arguments and makes an array of length 8")
         yield! [ "delete-with-object-key" ]
                |> List.map (fun name -> name, HlXfail "'delete o[k]' is not supported on the HL tier (observed: Invalid primop: LowBuiltin \"obj_delete_by_key\" with 2 args)")
-        yield! [ "unary-minus-converts-objects" ]
-               |> List.map (fun name -> name, HlXfail "this tier's arithmetic does not reach a user valueOf (observed: `-o` NaN)")
-        yield! [ "operators-hold-first-operand-across-valueof-collection" ]
-               |> List.map (fun name -> name, HlXfail "this tier's arithmetic does not reach a user valueOf (observed: `s + o` 'ababab[object Object]'); the case is about the baseline's coercing builtins")
         yield! [ "object-rest-key-order"
                  "assignment-to-members-and-object-rest"
                  "delete-in-instanceof"
@@ -1423,12 +1435,8 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "'delete obj.name' (also object rest patterns): builtin obj_delete_by_name has no implementation (observed: Invalid primop: LowBuiltin obj_delete_by_name with 2 args)")
         yield! [ "private-cross-script-subclass"; "private-names-new-function-scripts" ]
                |> List.map (fun name -> name, HlXfail "the second script is compiled at run time (indirect eval / new Function), which this tier hands to the baseline compiler (observed: TIER VIOLATION: the baseline compiler ran in SUSPEND_TIER=hl mode)")
-        yield! [ "proxy-get-prototype-of-trap" ]
-               |> List.map (fun name -> name, HlXfail "an Object.prototype method read through an object literal is undefined on the HL tier (observed: `P.isPrototypeOf(x)` throws 'Cannot read properties of undefined', also at the branch base)")
         yield! [ "undeclared-name-throws-reference-error" ]
                |> List.map (fun name -> name, HlXfail "reading an undeclared name yields undefined instead of throwing ReferenceError on the HL tier (observed: 'no')")
-        yield! [ "rest-element-pattern-parameter" ]
-               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: error: Expected parameter name after ...")
         // A suspendable function in a category that is not uniformly suspending (44 + 8 gc-stress).
         yield! [ "this-in-generator-and-async-across-collections"
                  "nested-generators-under-stress"
@@ -1486,27 +1494,14 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail unsupportedSuspension)
         yield! [ "large-arrays" ]
                |> List.map (fun name -> name, HlSkip "not deterministic on the HL tier: Array.prototype.push past 65535 elements intermittently throws a TypeError (fails alone, can pass inside a full run)")
-        yield! [ "spread-nested-in-spread-under-gc"
-                 "method-arguments-and-array-literals-when-nursery-is-full"
-                 "arguments-object" ]
-               |> List.map (fun name -> name, HlXfail "no 'arguments' object on the HL tier (observed: Variable 'arguments' used but not defined)")
         // Eight gc-stress cases that were expected failures here ("not root-caused") pass
         // since the result of an inline-cache property read is a GC root and the IC miss
         // and the arithmetic slow paths publish the function's roots (LowCodeGen:
         // "A property read through an inline cache is a safepoint", genArithSlowWithConversion).
-        yield! [ "operands-converted-by-valueof-that-collects" ]
-               |> List.map (fun name -> name, HlXfail "this tier's arithmetic does not reach a user valueOf on an object literal (`o+p` gives '[object Object][object Object]', `o*p` NaN; the toString conversions `s+q`, `q+s` are right), so four of the seven checks fail in every iteration (observed: got '240'). The rooting of the operands is still exercised by the toString half.")
         yield! [ "computed-keys-get-set-delete" ]
                |> List.map (fun name -> name, HlXfail "'delete o[k]' is not supported on the HL tier (observed: Invalid primop: LowBuiltin \"obj_delete_by_key\" with 2 args)")
         yield! [ "let-captured-per-iteration" ]
                |> List.map (fun name -> name, HlXfail "a 'for (let ...)' header binding is one binding for the whole loop, not one per iteration (observed: '3+3+3')")
-        yield! [ "plain-rest-parameters"
-                 "rest-index-read-across-two-collections" ]
-               |> List.map (fun name -> name, HlXfail "rest parameters are never materialised on the HL tier: FunDef.Rest is dropped after Core (observed: Variable 'r' used but not defined)")
-        yield! [ "object-literal-getter-setter"
-                 "class-getter-setter"
-                 "define-property-accessor-and-inheritance" ]
-               |> List.map (fun name -> name, HlXfail "accessor properties (get/set) are returned raw, not invoked, by HL-tier property reads and writes (observed: '[object Object]')")
         yield! [ "runtime-type-errors"
                  "runtime-error-through-finally" ]
                |> List.map (fun name -> name, HlSkip "segfault (exit 139): property read on a literal null/undefined lexically inside a try")
@@ -1525,34 +1520,18 @@ module HlTierExpectations =
                  "read-after-delete-at-warm-site"
                  "rest-order" ]
                |> List.map (fun name -> name, HlXfail "'delete' is not supported on the HL tier (observed: Invalid primop: LowBuiltin obj_delete_by_name / obj_delete_by_key)")
-        yield! [ "in-and-hasown-with-accessors"
-                 "keys-undefined-valued"
-                 "property-is-enumerable" ]
-               |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Uncaught JavaScript exception in builtin-access len=..: 0x.. detail=value=TypeError: Cannot read properties of undefined name=TypeError m...")
         yield! [ "boolean-contexts-do-not-call-valueof"
-                 "computed-read-and-call-on-nullish-throw"
                  "computed-write-on-nullish-evaluation-order"
                  "computed-write-on-undefined-throws"
                  "date-prefers-string-in-addition"
-                 "define-property-setter-only"
-                 "error-instance-keys"
                  "function-length-with-defaults-and-rest"
-                 "increment-and-compound-on-objects"
-                 "instance-getter-setter-class"
-                 "object-valueof-in-arithmetic"
                  "relational-and-equality-with-objects"
-                 "setter-in-compound-assignment"
-                 "static-getter-inherited"
-                 "static-getter-setter"
                  "static-method-this-and-inheritance"
                  "symbol-toprimitive-hints"
-                 "valueof-preferred-over-tostring-for-number"
                  "valueof-returning-object-falls-back" ]
                |> List.map (fun name -> name, HlXfail "wrong result on the HL tier, not investigated (the HL tier has its own property, accessor and number paths)")
         yield! [ "num-wide-keys" ]
                |> List.map (fun name -> name, HlXfail "'delete obj[key]': observed 'Invalid primop: LowBuiltin \"obj_delete_by_key\" with 2 args' (the builtin has no implementation on this tier)")
-        yield! [ "num-key-forms" ]
-               |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: TypeError: Cannot read properties of undefined (the script uses JSON.stringify of nested literals / hasOwnProperty on literals and getOwnPropertyDescriptor, not only number formatting)")
         yield! [ "computed-accessor-names" ]
                |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Expected TComma but got TLBracket at line 2, column 25 near TLBracket")
         yield! [ "arguments-in-async-arrow-is-enclosing"
@@ -1562,26 +1541,16 @@ module HlTierExpectations =
                  "own-iterator-assigned-on-array-instance"
                  "own-iterator-defined-on-array-instance" ]
                |> List.map (fun name -> name, HlXfail unsupportedSuspension)
-        yield! [ "arguments-and-string-object-keys"
-                 "arguments-in-sync-arrow-is-enclosing" ]
+        yield! [ "arguments-and-string-object-keys" ]
                |> List.map (fun name -> name, HlXfail "no 'arguments' object on the HL tier (observed: Variable 'arguments' used but not defined)")
-        yield! [ "rest-and-default-parameter-combinations" ]
-               |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Variable 'r' used but not defined in func 'f' ; similar vars in scope: ['r'; 'r'; 'r']")
         // ---- end of generated block ----
         // ---- shadowed-intrinsics: gaps of the HL tier itself, none of them in the
         // intrinsic calls (which this tier lowers: JsIRToHL `EIntrinsic`). ----
-        yield! [ "class-members-local-object-null"
-                 "object-literal-accessors-defineproperty-patched" ]
-               |> List.map (fun name -> name, HlXfail "accessor properties are not invoked by this tier's property reads (a getter reads as undefined); the same script without the shadowing gives the same wrong value on the unmodified tree")
         yield! [ "class-members-descriptor-pollution"
                  "object-spread-defines-not-sets"
                  "object-rest-object-assign-patched"
                  "object-rest-local-object" ]
                |> List.map (fun name -> name, HlXfail "`delete` does not compile on this tier: Invalid primop: LowBuiltin \"obj_delete_by_name\" with 2 args")
-        yield! [ "super-call-parent-has-static-call"
-                 "super-spread-apply-and-concat-patched"
-                 "implicit-derived-constructor-forwards-all-arguments" ]
-               |> List.map (fun name -> name, HlXfail "rest parameters and `arguments` do not compile on this tier: Variable '...' used but not defined")
         yield! [ "class-method-attributes-and-names" ]
                |> List.map (fun name -> name, HlXfail "function names are dropped on this tier; observed: got 'true|false|true|false|true|undefined,undefined:undefined:undefined,0:0'")
         yield! [ "new-target-with-patched-constructor-property" ]
@@ -1612,23 +1581,9 @@ module HlTierExpectations =
         yield! [ "forof-delete-array-iterator"
                  "pristine-delete-next-then-restore" ]
                |> List.map (fun name -> name, HlXfail "`delete obj[key]` / `delete obj.name`: the builtins have no implementation on this tier (observed: Invalid primop: LowBuiltin \"obj_delete_by_key\" / \"obj_delete_by_name\" with 2 args)")
-        yield! [ "arguments-iter"
-                 "pristine-spread-destructure-from-observe-patch"
-                 "arr-iter-string-and-arguments-receivers"
-                 "string-iter-details" ]
-               |> List.map (fun name -> name, HlXfail "`arguments` is not bound on this tier (observed: Variable 'arguments$13' used but not defined in func 'f$..')")
-        yield! [ "iter-result-and-tostring" ]
-               |> List.map (fun name -> name, HlXfail "`String(o)` of an object with Symbol.toStringTag gives '[object Object]' on this tier (its String() does not go through Object.prototype.toString), and the getter-defined tag is not invoked; observed: got '...[object String Iterator],[object Mine][object Objec...'")
         yield! [ "iter-helpers-present" ]
                |> List.map (fun name -> name, HlXfail "same gap as on baseline (Iterator helpers are not implemented); observed: got 'undefined:undefined:undefined', expected 'function:function:function'")
         // ---- real-site-regressions: gaps of the HL tier itself (each reduced on that tier). ----
-        yield! [ "object-prototype-propertyisenumerable-and-isprototypeof" ]
-               |> List.map (fun name -> name, HlXfail "a property read on a fresh object literal (`var l={}.propertyIsEnumerable` alone) throws 'Cannot read properties of undefined' on this tier before either method is reached")
-        yield! [ "same-named-accessor-on-many-objects"
-                 "class-expression-accessors-evaluated-many-times"
-                 "many-accessors-on-one-object"
-                 "two-hundred-accessors-on-one-object" ]
-               |> List.map (fun name -> name, HlXfail "accessor properties are not invoked by this tier's property reads and writes (defineProperty with get/set, then `o.v=1; o.v` gives undefined) - the same gap as the object-literal-accessors cases")
         // Cases added with the symbol-identity / spec-gap work.
         yield! [ "array-index-own-property-hasown-and-in"
                  "nullish-named-write-order"
@@ -1647,10 +1602,6 @@ module HlTierExpectations =
                  "symbol-wrapper-json-stringify"
                  "promise-all-throwing-then-getter" ]
                |> List.map (fun name -> name, HlXfail "same gap as on baseline (the case is an xfail there)")
-        yield! [ "symbol-own-property-queries" ]
-               |> List.map (fun name -> name, HlXfail "not investigated on this tier; observed error: Uncaught JavaScript exception in builtin-access: TypeError: Cannot read properties of undefined")
-        yield! [ "class-expression-names" ]
-               |> List.map (fun name -> name, HlXfail "function names are dropped on this tier (observed: got ',:,:,function,<>,'); on baseline the case is an xfail for another reason")
         yield! [ "function-prototype-tostring-requires-function" ]
                |> List.map (fun name -> name, HlXfail "the TypeErrors are thrown on this tier too; a function compiled by this tier has no source text (observed: 'function () { [native code] }' for the last value)")
         yield! [ "class-methods-are-strict" ]
@@ -1658,8 +1609,6 @@ module HlTierExpectations =
         // function-meta / polyfill-detection (step "what polyfills detect").
         yield! [ "promise-combinators-iterable" ]
                |> List.map (fun name -> name, HlXfail "passes on this tier when run alone (SUSPEND_CATEGORY). In the full run it comes after `same-named-accessor-on-many-objects`: accessors are not invoked on this tier, so that case builds a long string in a loop, which fails once it has caused two collections (tests/repro/string-concat-loop-fails-after-two-collections.js, also on master and on the baseline tier), and every later case in the process then fails with a bare Error. The same happens on master to the cases that followed it there.")
-        yield! [ "reflect-set-receiver" ]
-               |> List.map (fun name -> name, HlXfail "observed (also when run alone): `Reflect.set(Object.freeze({q: 1}), 'q', 2, {})` is true, expected false")
         yield! [ "function-expression-named-with-contextual-keyword" ]
                |> List.map (fun name -> name, HlXfail "observed: error: UnsupportedJsIrToHl 'suspendable function on HL tier: unsupported (generator function static); suspension is baseline-only'")
         yield! [ "corejs-symbol-ctor" ]
@@ -1707,9 +1656,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "observed: got 'bound |bound bound |2|0|bound |bound max|0', expected 'bound f|bound bound f|2|0|bound |bound max|0'")
         yield! [ "fn-name-length-descriptors" ]
                |> List.map (fun name -> name, HlXfail "observed: got ',false,false,true,2,false,false,true,true,true,true,false,0:1:0:true', expected 'f,false,false,true,2,false,false,true,true,true,true,false,0:1:0")
-        yield! [ "ic-own-getter-on-global-with-setter"
-                 "ic-own-getter-write-site-same-name" ]
-               |> List.map (fun name -> name, HlXfail "an assignment to an accessor property does not call its setter on this tier, as in setter-only-accessor-reads-undefined (observed: got '60,0' and '0,0': the getters run, the setter never)")
         yield! [ "class-super-js-parent-returns-existing-instance" ]
                |> List.map (fun name -> name, HlXfail "this tier's functions do not carry the page-function header fn_is_page_function looks for (as a function's name reads empty here, fn-name-bound), so a JS parent counts as built-in and its returned instance gets the derived prototype (observed: got 'true,false,true,2')")
         yield! [ "ic-getter-on-function-prototype" ]
