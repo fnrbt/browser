@@ -205,6 +205,13 @@ type NodeState = {
     mutable IsValue: string option
     /// Event listeners and handlers.
     mutable Events: Listeners option
+    /// A form control's custom validity error message (HTML §4.10.20.3).
+    mutable CustomValidity: string
+    /// The control's ValidityState ([SameObject]).
+    mutable Validity: JsValue option
+    /// A dialog's return value and is-modal flag (HTML §4.11.4).
+    mutable ReturnValue: string
+    mutable Modal: bool
 }
 
 /// One world's DOM binding state.
@@ -277,11 +284,8 @@ type World = {
     mutable SubmitForm: string -> string -> string -> string -> unit
     /// Forms whose submit event is being fired ("firing submission events").
     mutable FiringSubmission: DomNode list
-    /// Set while the engine changes a control's state (activation, reset): not a default.
-    mutable EditingControls: bool
-    /// What a form reset restores: an input's or option's value and checkedness (selectedness)
-    /// when it was made, by node id (Forms.recordDefaults).
-    FormDefaults: System.Collections.Generic.Dictionary<int, string option * bool>
+    /// Forms whose entry list is being constructed ("constructing entry list").
+    mutable ConstructingEntryList: DomNode list
 }
 
 let mutable private current: World option = None
@@ -308,7 +312,8 @@ let nodeState (node: DomNode) : NodeState =
             { AttributeOrder = []; AttributeNames = []; AttrObjects = []
               ChildNodes = None; Children = None; ClassList = None; Attributes = None
               Observers = []
-              CeState = CeState.unset; CeDefinition = None; CeReactions = []; IsValue = None; Events = None }
+              CeState = CeState.unset; CeDefinition = None; CeReactions = []; IsValue = None; Events = None
+              CustomValidity = ""; Validity = None; ReturnValue = ""; Modal = false }
         node.bindingState <- Some (box state)
         state
 

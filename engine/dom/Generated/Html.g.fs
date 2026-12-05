@@ -26,6 +26,43 @@ let installCustomElementRegistry (realm: Binding.Realm) (ctx: VmDom.Context) =
         Reactions.scope (fun () -> Browser.DomImpl.CustomElementRegistry.upgrade (Binding.receiverOf "CustomElementRegistry" Browser.DomImpl.CustomElementRegistry.receiver this) (Binding.toNode "Node" Binding.anyNode a0))
         JsInterop.undefined ())
 
+let installValidityState (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "ValidityState" None 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "valueMissing"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_valueMissing (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "typeMismatch"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_typeMismatch (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "patternMismatch"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_patternMismatch (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "tooLong"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_tooLong (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "tooShort"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_tooShort (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "rangeUnderflow"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_rangeUnderflow (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "rangeOverflow"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_rangeOverflow (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "stepMismatch"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_stepMismatch (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "badInput"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_badInput (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "customError"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_customError (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "valid"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_valid (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+
 let installErrorEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "ErrorEvent" (Some "Event") 1 (Some (fun this args ->
         Binding.requireArguments "ErrorEvent" "constructor" 1 args
@@ -63,6 +100,26 @@ let installErrorEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
         None
     Binding.attribute realm target "error"
         (fun this -> Events.field "ErrorEvent" this "error")
+        None
+
+let installFormDataEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "FormDataEvent" (Some "Event") 2 (Some (fun this args ->
+        Binding.requireArguments "FormDataEvent" "constructor" 1 args
+        let init = Binding.dictionary "FormDataEvent" (Binding.arg args 1)
+        let fields = JsInterop.newObject ()
+        let v = Binding.dictionaryValue init "bubbles"
+        JsInterop.set fields "bubbles" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "cancelable"
+        JsInterop.set fields "cancelable" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "composed"
+        JsInterop.set fields "composed" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "formData"
+        if Binding.isUndefined v then Binding.typeError<unit> "Failed to construct 'FormDataEvent': required member formData is undefined."
+        JsInterop.set fields "formData" (v)
+        Binding.constructed realm this (JsInterop.ofShared (Events.create [ "FormDataEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))
+    ctx |> ignore
+    Binding.attribute realm target "formData"
+        (fun this -> Events.field "FormDataEvent" this "formData")
         None
 
 let installHashChangeEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
@@ -938,9 +995,67 @@ let installHTMLBodyElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "unload")
         (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "unload" value))
 
+let installHTMLButtonElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLButtonElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "form"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLButtonElement.get_form (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
+        None
+    Binding.attribute realm target "formNoValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLButtonElement.get_formNoValidate (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLButtonElement.set_formNoValidate ctx (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "willValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLButtonElement.get_willValidate (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
+        None
+    Binding.attribute realm target "validity"
+        (fun this -> Browser.DomImpl.HTMLButtonElement.get_validity (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this))
+        None
+    Binding.attribute realm target "validationMessage"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLButtonElement.get_validationMessage (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
+        None
+    Binding.operation0 realm target "checkValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLButtonElement.checkValidity (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
+    Binding.operation0 realm target "reportValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLButtonElement.reportValidity (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
+    Binding.operation1 realm target "setCustomValidity" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLButtonElement" "setCustomValidity" 1 argc
+        Browser.DomImpl.HTMLButtonElement.setCustomValidity (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this) (Binding.toDOMString a0)
+        JsInterop.undefined ())
+
+let installHTMLDialogElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLDialogElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "open"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLDialogElement.get_open (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.set_open ctx (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "returnValue"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLDialogElement.get_returnValue (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this)))
+        (Some (fun this value -> Browser.DomImpl.HTMLDialogElement.set_returnValue (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this) (Binding.toDOMString value)))
+    Binding.operation0 realm target "show" 0 (fun this argc ->
+        argc |> ignore
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.show ctx (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this))
+        JsInterop.undefined ())
+    Binding.operation0 realm target "showModal" 0 (fun this argc ->
+        argc |> ignore
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.showModal ctx (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this))
+        JsInterop.undefined ())
+    Binding.operation1 realm target "close" 0 (fun this argc a0 ->
+        argc |> ignore
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.close (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this) (let v = a0 in if Binding.isUndefined v then None else Some (Binding.toDOMString v)))
+        JsInterop.undefined ())
+    Binding.operation1 realm target "requestClose" 0 (fun this argc a0 ->
+        argc |> ignore
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.requestClose (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this) (let v = a0 in if Binding.isUndefined v then None else Some (Binding.toDOMString v)))
+        JsInterop.undefined ())
+
 let installHTMLFormElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "HTMLFormElement" (Some "HTMLElement") 0 (None)
     ctx |> ignore
+    Binding.attribute realm target "noValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLFormElement.get_noValidate (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_noValidate ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (JsInterop.toBoolean value))))
     Binding.operation0 realm target "submit" 0 (fun this argc ->
         argc |> ignore
         Browser.DomImpl.HTMLFormElement.submit (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)
@@ -953,6 +1068,12 @@ let installHTMLFormElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         argc |> ignore
         Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.reset (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this))
         JsInterop.undefined ())
+    Binding.operation0 realm target "checkValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLFormElement.checkValidity (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+    Binding.operation0 realm target "reportValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLFormElement.reportValidity (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
 
 let installHTMLFrameSetElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "HTMLFrameSetElement" (Some "HTMLElement") 0 (None)
@@ -1018,10 +1139,157 @@ let installHTMLFrameSetElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "unload")
         (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "unload" value))
 
+let installHTMLInputElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLInputElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "defaultChecked"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_defaultChecked (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_defaultChecked ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "checked"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_checked (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Browser.DomImpl.HTMLInputElement.set_checked (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value)))
+    Binding.attribute realm target "form"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLInputElement.get_form (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        None
+    Binding.attribute realm target "formNoValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_formNoValidate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_formNoValidate ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "defaultValue"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLInputElement.get_defaultValue (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_defaultValue ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "value"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLInputElement.get_value (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_value ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toDOMStringLegacyNull value))))
+    Binding.attribute realm target "willValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_willValidate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        None
+    Binding.attribute realm target "validity"
+        (fun this -> Browser.DomImpl.HTMLInputElement.get_validity (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this))
+        None
+    Binding.attribute realm target "validationMessage"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLInputElement.get_validationMessage (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        None
+    Binding.operation0 realm target "checkValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.checkValidity (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+    Binding.operation0 realm target "reportValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.reportValidity (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+    Binding.operation1 realm target "setCustomValidity" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLInputElement" "setCustomValidity" 1 argc
+        Browser.DomImpl.HTMLInputElement.setCustomValidity (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toDOMString a0)
+        JsInterop.undefined ())
+
+let installHTMLOptionElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLOptionElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "form"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLOptionElement.get_form (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        None
+    Binding.attribute realm target "label"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLOptionElement.get_label (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_label ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "defaultSelected"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLOptionElement.get_defaultSelected (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_defaultSelected ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "selected"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLOptionElement.get_selected (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_selected (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "value"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLOptionElement.get_value (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_value ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "text"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLOptionElement.get_text (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_text ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "index"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLOptionElement.get_index (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        None
+
+let installHTMLSelectElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLSelectElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "form"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLSelectElement.get_form (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        None
+    Binding.attribute realm target "type"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLSelectElement.get_type (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        None
+    Binding.operation1 realm target "item" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLSelectElement" "item" 1 argc
+        Binding.ofNodeOption (Browser.DomImpl.HTMLSelectElement.item (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toUnsignedLong a0)))
+    Binding.operation1 realm target "namedItem" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLSelectElement" "namedItem" 1 argc
+        Binding.ofNodeOption (Browser.DomImpl.HTMLSelectElement.namedItem (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toDOMString a0)))
+    Binding.attribute realm target "selectedIndex"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLSelectElement.get_selectedIndex (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLSelectElement.set_selectedIndex (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toLong value))))
+    Binding.attribute realm target "value"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLSelectElement.get_value (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLSelectElement.set_value (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "willValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLSelectElement.get_willValidate (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        None
+    Binding.attribute realm target "validity"
+        (fun this -> Browser.DomImpl.HTMLSelectElement.get_validity (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this))
+        None
+    Binding.attribute realm target "validationMessage"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLSelectElement.get_validationMessage (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        None
+    Binding.operation0 realm target "checkValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLSelectElement.checkValidity (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+    Binding.operation0 realm target "reportValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLSelectElement.reportValidity (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+    Binding.operation1 realm target "setCustomValidity" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLSelectElement" "setCustomValidity" 1 argc
+        Browser.DomImpl.HTMLSelectElement.setCustomValidity (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toDOMString a0)
+        JsInterop.undefined ())
+
+let installHTMLTextAreaElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLTextAreaElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "form"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLTextAreaElement.get_form (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        None
+    Binding.attribute realm target "type"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLTextAreaElement.get_type (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        None
+    Binding.attribute realm target "defaultValue"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLTextAreaElement.get_defaultValue (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLTextAreaElement.set_defaultValue ctx (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "value"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLTextAreaElement.get_value (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        (Some (fun this value -> Browser.DomImpl.HTMLTextAreaElement.set_value (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toDOMStringLegacyNull value)))
+    Binding.attribute realm target "textLength"
+        (fun this -> Binding.ofInt64 (Browser.DomImpl.HTMLTextAreaElement.get_textLength (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        None
+    Binding.attribute realm target "willValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLTextAreaElement.get_willValidate (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        None
+    Binding.attribute realm target "validity"
+        (fun this -> Browser.DomImpl.HTMLTextAreaElement.get_validity (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this))
+        None
+    Binding.attribute realm target "validationMessage"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLTextAreaElement.get_validationMessage (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        None
+    Binding.operation0 realm target "checkValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLTextAreaElement.checkValidity (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+    Binding.operation0 realm target "reportValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLTextAreaElement.reportValidity (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+    Binding.operation1 realm target "setCustomValidity" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLTextAreaElement" "setCustomValidity" 1 argc
+        Browser.DomImpl.HTMLTextAreaElement.setCustomValidity (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toDOMString a0)
+        JsInterop.undefined ())
+
 /// Installs the interfaces of this specification, parents first.
 let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installCustomElementRegistry realm ctx
+    installValidityState realm ctx
     installErrorEvent realm ctx
+    installFormDataEvent realm ctx
     installHashChangeEvent realm ctx
     installMessageEvent realm ctx
     installPageTransitionEvent realm ctx
@@ -1031,5 +1299,11 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installWindow realm ctx
     installHTMLElement realm ctx
     installHTMLBodyElement realm ctx
+    installHTMLButtonElement realm ctx
+    installHTMLDialogElement realm ctx
     installHTMLFormElement realm ctx
     installHTMLFrameSetElement realm ctx
+    installHTMLInputElement realm ctx
+    installHTMLOptionElement realm ctx
+    installHTMLSelectElement realm ctx
+    installHTMLTextAreaElement realm ctx

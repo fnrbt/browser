@@ -1361,7 +1361,7 @@ let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) la
                 | CommentNode text -> Dom.Comment text
                 | ElementNode (tag, attrs, _, _) ->
                     let children = if deep then MutableDom.effectiveChildren node |> List.map project else []
-                    Dom.Element (tag, node.namespaceKind, Map.toList attrs, children)
+                    Dom.Element (tag, node.namespaceKind, Map.toList (MutableDom.selectorAttrs node attrs), children)
             projections.[node.id] <- elem
             elem
     let tag (node: DomNode) =
@@ -1864,12 +1864,12 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
                 match clickNode.kind with
                 | MutableDom.ElementNode ("input", attrs, _, _) when not domActivation && not (Map.containsKey "disabled" attrs) ->
                     let kind = (Map.tryFind "type" attrs |> Option.defaultValue "").ToLowerInvariant()
-                    let was = Map.containsKey "checked" attrs
+                    let was = MutableDom.isChecked clickNode
                     if kind = "checkbox" then
-                        (if was then MutableDom.removeAttribute clickNode "checked" else MutableDom.setAttribute clickNode "checked" "")
+                        MutableDom.setCheckedness clickNode (not was) true
                         Some was
                     elif kind = "radio" && not was then
-                        MutableDom.setAttribute clickNode "checked" ""
+                        MutableDom.setCheckedness clickNode true true
                         Some was
                     else None
                 | _ -> None
@@ -1877,7 +1877,7 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
             match toggled with
             | Some was ->
                 if not allowed then
-                    (if was then MutableDom.setAttribute clickNode "checked" "" else MutableDom.removeAttribute clickNode "checked")
+                    MutableDom.setCheckedness clickNode was true
                 else
                     ignore (dispatch clickNode None "input" true false)
                     ignore (dispatch clickNode None "change" true false)
@@ -1940,10 +1940,10 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
                 changed (setFocus doc dispatch (Some (List.item next nodes)))
                 handled <- true
         elif allowDefault && not ctrl && isTextInput doc.Focused then
-            // Text entry: the VM DOM has no separate form state, the value attribute is the
-            // value (what the page's input.value reads and writes). The caret is at the end.
+            // Text entry sets the control's value (and its dirty value flag), what the page's
+            // input.value reads. The caret is at the end.
             let node = doc.Focused.Value
-            let current = MutableDom.getAttribute node "value" |> Option.defaultValue ""
+            let current = MutableDom.controlValue node
             let edited =
                 if key = "Backspace" then
                     if current.Length = 0 then None
@@ -1953,7 +1953,7 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
                 else None
             match edited with
             | Some value ->
-                MutableDom.setAttribute node "value" value
+                MutableDom.setControlValue node value
                 ignore (dispatch node None "input" true false)
                 changed true
                 handled <- true

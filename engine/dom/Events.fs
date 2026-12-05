@@ -518,33 +518,16 @@ let private hasActivationBehaviour (target: Target) =
         else isElementNamed node "label"
     | _ -> false
 
-/// A change to a control's state the user (or the engine) makes, not its default: the
-/// attributes changed meanwhile do not move the defaults a reset restores.
-let private editingControls (change: unit -> unit) =
-    let w = world ()
-    let editing = w.EditingControls
-    w.EditingControls <- true
-    try change ()
-    finally w.EditingControls <- editing
+let private radioGroup (node: DomNode) = Forms.radioGroup node
 
-let private setChecked (node: DomNode) (value: bool) =
-    editingControls (fun () ->
-        if value then MutableDom.setAttribute node "checked" "" else MutableDom.removeAttribute node "checked")
+/// Sets an input's checkedness and its dirty checkedness flag (the checked IDL attribute, the
+/// user's activation); checking a radio button unchecks the others of its group.
+let setCheckedness (node: DomNode) (value: bool) =
+    MutableDom.setCheckedness node value true
+    if value && isElementNamed node "input" && inputType node = "radio" then
+        for other in radioGroup node do MutableDom.setCheckedness other false false
 
-/// The other radio buttons of a radio button's group: same name, same form owner, same tree.
-let private radioGroup (node: DomNode) : DomNode list =
-    match getAttribute node "name" with
-    | Some name when name <> "" ->
-        let form = formOwner node
-        let mutable found = []
-        let rec walk (n: DomNode) =
-            if not (obj.ReferenceEquals(n, node)) && isElementNamed n "input" && inputType n = "radio"
-               && getAttribute n "name" = Some name && JsInterop.strictEquals (formOwner n) form then
-                found <- n :: found
-            for child in n.children do walk child
-        walk (rootOf node)
-        found
-    | _ -> []
+let private setChecked (node: DomNode) (value: bool) = setCheckedness node value
 
 /// What the legacy-pre-activation behaviour changed, for the legacy-canceled-activation
 /// behaviour to restore: the element's checkedness and the radio button it unchecked.
@@ -552,13 +535,13 @@ type private PreActivation = { WasChecked: bool; Unchecked: DomNode option }
 
 let private legacyPreActivation (node: DomNode) : PreActivation option =
     if isElementNamed node "input" then
-        let wasChecked = (getAttribute node "checked").IsSome
+        let wasChecked = MutableDom.isChecked node
         match inputType node with
         | "checkbox" ->
             setChecked node (not wasChecked)
             Some { WasChecked = wasChecked; Unchecked = None }
         | "radio" ->
-            let previous = radioGroup node |> List.tryFind (fun n -> (getAttribute n "checked").IsSome)
+            let previous = radioGroup node |> List.tryFind MutableDom.isChecked
             previous |> Option.iter (fun n -> setChecked n false)
             setChecked node true
             Some { WasChecked = wasChecked; Unchecked = previous }
@@ -688,43 +671,127 @@ and private activationBehaviour (node: DomNode) (target: Target) =
             if not onControl then clickElement control
         | None -> ()
 
-/// Submitting a form from a submitter (HTML §4.10.21.3): unless from submit(), its submit event
-/// (a SubmitEvent, cancelable; the submitter unless that is the form); then the entry list,
-/// encoded for the method and enctype, goes to the host's navigation (World.SubmitForm).
+/// Submitting a form from a submitter (HTML §4.10.21.3): unless from submit(), interactive
+/// validation (unless the form's novalidate or the submitter's formnovalidate) and the submit
+/// event (a SubmitEvent, cancelable; the submitter unless that is the form); then the entry
+/// list (with the formdata event): for method dialog the form's dialog closes with the
+/// submitter's value, otherwise it goes, encoded for the method and enctype, to the host's
+/// navigation (World.SubmitForm).
 and submitForm (form: DomNode) (submitter: DomNode) (fromSubmitMethod: bool) =
     let w = world ()
     let firing () = List.exists (fun f -> obj.ReferenceEquals(f, form)) w.FiringSubmission
-    if isConnected form && not (fromSubmitMethod = false && firing ()) then
+    let constructing () = List.exists (fun f -> obj.ReferenceEquals(f, form)) w.ConstructingEntryList
+    if isConnected form && not (constructing ()) && not (fromSubmitMethod = false && firing ()) then
         let proceed =
             if fromSubmitMethod then true
             else
                 w.FiringSubmission <- form :: w.FiringSubmission
                 try
-                    let init = JsInterop.newObject ()
-                    JsInterop.set init "bubbles" (JsInterop.ofBoolean true)
-                    JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
-                    JsInterop.set init "submitter"
-                        (if obj.ReferenceEquals(submitter, form) then JsInterop.nullValue () else JsInterop.ofShared submitter)
-                    let e = construct "SubmitEvent" "submit" init
-                    e.Trusted <- true
-                    dispatchWith e (NodeTarget form) None
+                    let noValidate =
+                        (getAttribute form "novalidate").IsSome
+                        || (not (obj.ReferenceEquals(submitter, form)) && (getAttribute submitter "formnovalidate").IsSome)
+                    if not noValidate && not (fst (staticallyValidate form)) then false
+                    else
+                        let init = JsInterop.newObject ()
+                        JsInterop.set init "bubbles" (JsInterop.ofBoolean true)
+                        JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
+                        JsInterop.set init "submitter"
+                            (if obj.ReferenceEquals(submitter, form) then JsInterop.nullValue () else JsInterop.ofShared submitter)
+                        let e = construct "SubmitEvent" "submit" init
+                        e.Trusted <- true
+                        dispatchWith e (NodeTarget form) None
                 finally
                     w.FiringSubmission <- List.filter (fun f -> not (obj.ReferenceEquals(f, form))) w.FiringSubmission
         if proceed && isConnected form then
-            let entries = Forms.entryList form submitter
-            let action = Forms.actionOf form submitter
-            match Forms.methodOf form submitter with
-            | "post" ->
-                let enctype = Forms.enctypeOf form submitter
-                let contentType, body =
-                    match enctype with
-                    | "multipart/form-data" ->
-                        "multipart/form-data; boundary=" + Forms.multipartBoundary, Forms.multipart entries
-                    | "text/plain" -> "text/plain", Forms.textPlain entries
-                    | _ -> "application/x-www-form-urlencoded", Forms.urlencoded entries
-                w.SubmitForm "post" action contentType body
-            | "get" -> w.SubmitForm "get" action "application/x-www-form-urlencoded" (Forms.urlencoded entries)
-            | _ -> () // dialog: no dialog elements here
+            match constructEntryList form submitter with
+            | None -> ()
+            | Some data ->
+                let entries = Forms.entriesOf data
+                let action = Forms.actionOf form submitter
+                if isConnected form then
+                    match Forms.methodOf form submitter with
+                    | "post" ->
+                        let enctype = Forms.enctypeOf form submitter
+                        let contentType, body =
+                            match enctype with
+                            | "multipart/form-data" ->
+                                "multipart/form-data; boundary=" + Forms.multipartBoundary, Forms.multipart entries
+                            | "text/plain" -> "text/plain", Forms.textPlain entries
+                            | _ -> "application/x-www-form-urlencoded", Forms.urlencoded entries
+                        w.SubmitForm "post" action contentType body
+                    | "get" -> w.SubmitForm "get" action "application/x-www-form-urlencoded" (Forms.urlencoded entries)
+                    | _ ->
+                        // dialog: the form's nearest dialog ancestor closes, with the submitter's
+                        // value (an image button's selected coordinate) as its return value.
+                        let mutable dialog = form.parent
+                        while dialog.IsSome && not (isElementNamed dialog.Value "dialog") do dialog <- dialog.Value.parent
+                        match dialog with
+                        | Some d ->
+                            let result =
+                                if obj.ReferenceEquals(submitter, form) then None
+                                elif isElementNamed submitter "input" && inputType submitter = "image" then Some "0,0"
+                                elif isElementNamed submitter "input" then
+                                    Some (match inputType submitter with
+                                          | "checkbox" | "radio" -> defaultArg (getAttribute submitter "value") "on"
+                                          | "submit" | "reset" | "button" | "hidden" -> defaultArg (getAttribute submitter "value") ""
+                                          | _ -> MutableDom.controlValue submitter)
+                                else Some (defaultArg (getAttribute submitter "value") "")
+                            closeDialog d result
+                        | None -> ()
+
+/// "Constructing the entry list" (HTML §4.10.21.4) of a form, with the formdata event (a
+/// FormDataEvent whose formData its listeners may change): none while the form's entry list is
+/// being constructed.
+and constructEntryList (form: DomNode) (submitter: DomNode) : Forms.FormDataState option =
+    let w = world ()
+    if List.exists (fun f -> obj.ReferenceEquals(f, form)) w.ConstructingEntryList then None
+    else
+        w.ConstructingEntryList <- form :: w.ConstructingEntryList
+        try
+            let data = Forms.newFormDataState (Forms.entryList form submitter)
+            let init = JsInterop.newObject ()
+            JsInterop.set init "bubbles" (JsInterop.ofBoolean true)
+            JsInterop.set init "formData" (JsInterop.ofShared data)
+            let e = construct "FormDataEvent" "formdata" init
+            e.Trusted <- true
+            dispatchWith e (NodeTarget form) None |> ignore
+            Some data
+        finally
+            w.ConstructingEntryList <- List.filter (fun f -> not (obj.ReferenceEquals(f, form))) w.ConstructingEntryList
+
+/// "Close the dialog" (HTML §4.11.4): the open attribute removed, not modal, the return value
+/// set (unless the result is none), and a close event queued.
+and closeDialog (dialog: DomNode) (result: string option) =
+    if (getAttribute dialog "open").IsSome then
+        let w = world ()
+        let state = nodeState dialog
+        Attributes.remove w.Ctx dialog "open"
+        state.Modal <- false
+        match result with
+        | Some r -> state.ReturnValue <- r
+        | None -> ()
+        let fireClose =
+            JsInterop.export0 "dialogClose" 0 (fun _ _ ->
+                let e = construct "Event" "close" (JsInterop.newObject ())
+                e.Trusted <- true
+                dispatchWith e (NodeTarget dialog) None |> ignore
+                JsInterop.undefined ())
+        Binding.callWith (JsInterop.get w.Realm.Global "setTimeout") w.Realm.Global [ fireClose; JsInterop.ofInt 0 ] |> ignore
+
+/// Fires `invalid` (cancelable, not bubbling) at a control; whether it was not canceled.
+and private fireInvalid (node: DomNode) =
+    let init = JsInterop.newObject ()
+    JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
+    let e = construct "Event" "invalid" init
+    e.Trusted <- true
+    dispatchWith e (NodeTarget node) None
+
+/// "Statically validate the constraints" of a form: whether every control satisfies its
+/// constraints, and the invalid ones whose invalid event was not canceled.
+and staticallyValidate (form: DomNode) : bool * DomNode list =
+    let invalid = Forms.controlsOf form |> List.filter (fun c -> not (Forms.satisfiesConstraints c))
+    if invalid.IsEmpty then true, []
+    else false, (invalid |> List.filter fireInvalid)
 
 /// Resetting a form (HTML §4.10.21.9): its reset event (cancelable); then each control's reset.
 and resetForm (form: DomNode) =
@@ -734,7 +801,7 @@ and resetForm (form: DomNode) =
     let e = construct "Event" "reset" init
     e.Trusted <- true
     if dispatchWith e (NodeTarget form) None then
-        editingControls (fun () -> for control in Forms.controlsOf form do Forms.resetControl control)
+        for control in Forms.controlsOf form do Forms.resetControl control
 
 /// click() (HTML §6.6.1): a synthetic, untrusted click (a PointerEvent; composed, bubbles,
 /// cancelable) at the element, unless it is a disabled form control or its click() runs.
@@ -788,6 +855,32 @@ let implicitSubmission (form: DomNode) =
         if blocking.Length <= 1 then submitForm form form false
 
 let dispatch (event: EventState) (target: Target) = dispatchWith event target None
+
+/// requestClose(returnValue) (HTML §4.11.4): a cancelable cancel event at an open dialog; then,
+/// unless canceled, closing it with the return value.
+let requestCloseDialog (dialog: DomNode) (returnValue: string option) =
+    if (getAttribute dialog "open").IsSome then
+        let init = JsInterop.newObject ()
+        JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
+        let e = construct "Event" "cancel" init
+        e.Trusted <- true
+        if dispatchWith e (NodeTarget dialog) None then closeDialog dialog returnValue
+
+// ---- constraint validation (HTML §4.10.20.2) ----------------------------------------------------
+
+/// checkValidity(): a candidate that does not satisfy its constraints gets an invalid event and
+/// the result is false.
+let checkValidity (node: DomNode) =
+    if Forms.satisfiesConstraints node then true
+    else
+        fireInvalid node |> ignore
+        false
+
+/// reportValidity(): checkValidity; the engine has no user interface to report the problem with.
+let reportValidity (node: DomNode) = checkValidity node
+
+let formCheckValidity (form: DomNode) = fst (staticallyValidate form)
+let formReportValidity (form: DomNode) = fst (staticallyValidate form)
 
 // ---- EventTarget ----------------------------------------------------------------------------------
 
@@ -1039,11 +1132,11 @@ let setHandler (this: JsValue) (name: string) (value: JsValue) =
 /// An element's content attribute changed (or was there when the element was created): an
 /// event handler attribute sets the handler to its uncompiled body, or removes it.
 let attributeChanged (element: DomNode) (attribute: string) (value: string option) =
-    // A script's change of value / checked / selected is a change of the default; the host's
-    // editing (an input task outside any listener) and the engine's own are not.
-    if (attribute = "value" || attribute = "checked" || attribute = "selected") then
-        let w = world ()
-        if not w.EditingControls && not (w.HostTask && w.CallbackDepth = 0) then Forms.recordDefaults element
+    // A radio button the checked attribute checks (its checkedness not dirty) unchecks the
+    // others of its group.
+    if attribute = "checked" && value.IsSome && isElementNamed element "input" && inputType element = "radio"
+       && MutableDom.isChecked element then
+        for other in radioGroup element do MutableDom.setCheckedness other false false
     if attribute.Length > 2 && attribute.StartsWith "on" && nodeKind element = 1 then
         let name = attribute.Substring 2
         if List.contains name HandlerNames.element || actsOnWindow element name then
@@ -1059,7 +1152,6 @@ let attributeChanged (element: DomNode) (attribute: string) (value: string optio
 
 /// The event handler content attributes of a new element.
 let elementCreated (element: DomNode) =
-    Forms.recordDefaults element
     match element.kind with
     | ElementNode (_, attrs, _, _) ->
         Map.toList attrs |> List.iter (fun (name, value) ->
@@ -1109,7 +1201,18 @@ let dispatchInput (node: DomNode) (details: JsValue) : bool =
             JsInterop.set details "detail" (JsInterop.ofInt 1)
             if not (Binding.isUndefined button) then JsInterop.set details "which" (JsInterop.ofInt (JsInterop.toInt button + 1))
         if eventType = "mousedown" || eventType = "pointerdown" then JsInterop.set details "buttons" (JsInterop.ofInt 1)
-    fire (JsInterop.ofShared node) eventType details None
+    let allowed = fire (JsInterop.ofShared node) eventType details None
+    // Escape not canceled: the close watcher of the last modal dialog opened asks it to close.
+    if allowed && eventType = "keydown" && JsInterop.toString (JsInterop.get details "key") = "Escape" then
+        let dialogs =
+            Forms.descendants (world ()).Ctx.Document
+            |> List.filter (fun d ->
+                isElementNamed d "dialog" && (getAttribute d "open").IsSome
+                && (match tryNodeState d with Some st -> st.Modal | None -> false))
+        match List.tryLast dialogs with
+        | Some d -> requestCloseDialog d None
+        | None -> ()
+    allowed
 
 /// A lifecycle event the host fires (DOMContentLoaded, load, readystatechange, a resource's load
 /// or error, a media event, popstate, ...). The window's load event has the document as its

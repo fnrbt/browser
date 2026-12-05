@@ -30,6 +30,7 @@ type PseudoClass =
     | FirstOfType
     | LastOfType
     | Root
+    | Checked                            // :checked (checkedness, selectedness)
 
 and SimpleSelector =
     | Universal                           // *
@@ -301,6 +302,7 @@ and private parsePseudoInner (tokens: Token list) : (SimpleSelector * Token list
     | Ident "first-of-type" :: rest -> Some (Pseudo FirstOfType, rest)
     | Ident "last-of-type" :: rest -> Some (Pseudo LastOfType, rest)
     | Ident "root" :: rest -> Some (Pseudo Root, rest)
+    | Ident "checked" :: rest -> Some (Pseudo Checked, rest)
     | Ident "nth-child" :: LParen :: rest ->
         match parseNthArg rest with
         | Some (pseudo, rest') -> Some (Pseudo pseudo, rest')
@@ -580,6 +582,15 @@ let rec private matchesPseudo (node: DomNode) (pseudo: PseudoClass) : bool =
                 let sameType = elementChildren p |> List.filter (fun c -> getTag c = Some t)
                 match List.tryLast sameType with Some last -> last.id = node.id | None -> false
         | None -> false
+
+    | Checked ->
+        match node.kind with
+        | ElementNode (("input" | "option") as tag, _, _, _) when node.namespaceKind = Dom.HTML ->
+            if tag = "option" then isSelected node
+            else
+                let t = (getAttribute node "type" |> Option.defaultValue "").ToLowerInvariant()
+                (t = "checkbox" || t = "radio") && isChecked node
+        | _ -> false
 
     | Root ->
         match node.parent with

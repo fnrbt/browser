@@ -219,7 +219,7 @@ const handlerSpecs = new Set(['html', 'dom', 'uievents', 'pointerevents', 'point
 const dictionaryEvents = new Set(['Event', 'CustomEvent', 'UIEvent', 'MouseEvent', 'PointerEvent', 'WheelEvent',
   'KeyboardEvent', 'FocusEvent', 'InputEvent', 'CompositionEvent', 'ErrorEvent', 'PromiseRejectionEvent',
   'MessageEvent', 'HashChangeEvent', 'PopStateEvent', 'PageTransitionEvent', 'ProgressEvent', 'AnimationEvent',
-  'TransitionEvent', 'SubmitEvent', 'CloseEvent']);
+  'TransitionEvent', 'SubmitEvent', 'CloseEvent', 'FormDataEvent']);
 const isHandler = (m) => m.type === 'attribute' && handlerTypes.has(m.idlType.idlType) && handlerSpecs.has(m.spec);
 
 // The members of a dictionary and its ancestors, in WebIDL conversion order: ancestors first,

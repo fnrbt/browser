@@ -12,7 +12,15 @@ open Browser.DomBindings.Types
 let private eventInterfaces =
     [ "Event"; "CustomEvent"; "UIEvent"; "MouseEvent"; "PointerEvent"; "WheelEvent"; "KeyboardEvent"; "FocusEvent"
       "InputEvent"; "CompositionEvent"; "ErrorEvent"; "PromiseRejectionEvent"; "MessageEvent"; "HashChangeEvent"
-      "PopStateEvent"; "PageTransitionEvent"; "ProgressEvent"; "AnimationEvent"; "TransitionEvent"; "SubmitEvent"; "CloseEvent" ]
+      "PopStateEvent"; "PageTransitionEvent"; "ProgressEvent"; "AnimationEvent"; "TransitionEvent"; "SubmitEvent"; "CloseEvent"; "FormDataEvent" ]
+
+/// HTML element interfaces F# defines, by local name: an element of the name gets the prototype.
+let private htmlElements =
+    [ "form", "HTMLFormElement"; "input", "HTMLInputElement"; "textarea", "HTMLTextAreaElement"
+      "select", "HTMLSelectElement"; "option", "HTMLOptionElement"; "button", "HTMLButtonElement"
+      "dialog", "HTMLDialogElement"; "frameset", "HTMLFrameSetElement" ]
+
+let private htmlElementInterfaces = htmlElements |> List.map snd
 
 /// Interfaces F# creates even though the QuoteLang surface publishes a global of the name
 /// (it publishes one class as Text, CharacterData and Comment; its MutationObserver and
@@ -20,7 +28,7 @@ let private eventInterfaces =
 let private owned =
     [ "CharacterData"; "Text"; "Comment"; "MutationObserver"; "MutationRecord"; "CustomElementRegistry"
       "NodeList"; "HTMLCollection"; "NamedNodeMap"; "DOMTokenList"; "Attr"
-      "AbortController"; "AbortSignal"; "SVGElement"; "HTMLFormElement" ] @ eventInterfaces
+      "AbortController"; "AbortSignal"; "SVGElement"; "FormData"; "ValidityState" ] @ htmlElementInterfaces @ eventInterfaces
 
 /// Own properties the QuoteLang surface puts on the document node that would hide the
 /// Document, Node and ParentNode members F# now defines on the prototypes.
@@ -89,8 +97,7 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
           PendingErrors = []; Reporter = Events.reportError
           CurrentEvent = JsInterop.undefined (); HostTask = false; CallbackDepth = 0
           FollowHyperlink = ignore; MicrotaskCheckpoint = ignore; ClickInProgress = []
-          SubmitForm = (fun _ _ _ _ -> ()); FiringSubmission = []; EditingControls = false
-          FormDefaults = System.Collections.Generic.Dictionary<int, string option * bool>() }
+          SubmitForm = (fun _ _ _ _ -> ()); FiringSubmission = []; ConstructingEntryList = [] }
     setWorld world
     world.NotifyTask <- Observers.createNotifyTask ()
     world.BackupTask <- Reactions.createBackupTask ()
@@ -127,6 +134,65 @@ let private installHooks (ctx: VmDom.Context) =
             Reactions.attributeChanged target name.Local oldValue (getAttribute target qualified) name.Namespace
         | _ -> ())
 
+/// FormData's overloaded append and set (a string value; the world has no Blob) and its pair
+/// iterator methods (entries, keys, values, forEach, @@iterator), over a snapshot of its entries.
+let private installFormData (realm: Binding.Realm) =
+    let prototype = Binding.prototypeOf realm "FormData"
+    let self this = Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this
+    let entryOf (args: JsValue) : Forms.FormDataEntry =
+        { Key = Binding.toDOMString (Binding.arg args 0)
+          Item = JsInterop.ofString (Binding.toDOMString (Binding.arg args 1))
+          IsFileEntry = false }
+    Binding.defineValue realm prototype "append"
+        (JsInterop.export "append" 2 (fun this args ->
+            let state = self this
+            Binding.requireArguments "FormData" "append" 2 args
+            state.Entries <- state.Entries @ [ entryOf args ]
+            JsInterop.undefined ()))
+        true true true
+    Binding.defineValue realm prototype "set"
+        (JsInterop.export "set" 2 (fun this args ->
+            let state = self this
+            Binding.requireArguments "FormData" "set" 2 args
+            let entry = entryOf args
+            match state.Entries |> List.tryFindIndex (fun e -> e.Key = entry.Key) with
+            | Some first ->
+                state.Entries <-
+                    state.Entries |> List.mapi (fun i e -> i, e) |> List.choose (fun (i, e) ->
+                        if i = first then Some entry elif e.Key = entry.Key then None else Some e)
+            | None -> state.Entries <- state.Entries @ [ entry ]
+            JsInterop.undefined ()))
+        true true true
+    let arrayValues = JsInterop.get (JsInterop.get (JsInterop.get realm.Global "Array") "prototype") "values"
+    let iterate (project: Forms.FormDataEntry -> JsValue) (this: JsValue) =
+        let entries = (self this).Entries
+        let array = JsInterop.newArray entries.Length
+        entries |> List.iteri (fun i e -> JsInterop.setIndex array i (project e))
+        Binding.callWith arrayValues array []
+    let pair (e: Forms.FormDataEntry) =
+        let p = JsInterop.newArray 2
+        JsInterop.setIndex p 0 (JsInterop.ofString e.Key)
+        JsInterop.setIndex p 1 e.Item
+        p
+    let entries = JsInterop.export0 "entries" 0 (fun this _ -> iterate pair this)
+    Binding.defineValue realm prototype "entries" entries true true true
+    Binding.defineValue realm prototype "keys"
+        (JsInterop.export0 "keys" 0 (fun this _ -> iterate (fun e -> JsInterop.ofString e.Key) this)) true true true
+    Binding.defineValue realm prototype "values"
+        (JsInterop.export0 "values" 0 (fun this _ -> iterate (fun e -> e.Item) this)) true true true
+    Binding.defineValue realm prototype "forEach"
+        (JsInterop.export "forEach" 1 (fun this args ->
+            let state = self this
+            let callback = Binding.arg args 0
+            if not (JsInterop.isCallable callback) then
+                Binding.typeError<unit> "Failed to execute 'forEach' on 'FormData': The callback provided as parameter 1 is not a function."
+            let thisArg = Binding.arg args 1
+            for e in state.Entries do
+                Binding.callWith callback thisArg [ e.Item; JsInterop.ofString e.Key; this ] |> ignore
+            JsInterop.undefined ()))
+        true true true
+    Binding.defineValueKey realm prototype (JsInterop.get (JsInterop.get realm.Global "Symbol") "iterator") entries true false true
+
 /// What WebIDL gives interfaces with an indexed getter or a value iterator: the iteration
 /// methods of %Array.prototype%; and the members the generator does not make (the stringifier
 /// of DOMTokenList, classList's [PutForwards=value], the Node members an Attr answers).
@@ -150,6 +216,7 @@ let private installExtras (realm: Binding.Realm) =
         (Some (fun this value ->
             let list = Collections.tokenList (Binding.receiver "Element" Browser.DomImpl.Element.is this) "class"
             JsInterop.set list "value" value))
+    installFormData realm
     let attr = Binding.prototypeOf realm "Attr"
     let self this = Binding.receiverOf "Attr" Browser.DomImpl.Attr.receiver this
     Binding.attribute realm attr "nodeType" (fun _ -> JsInterop.ofInt 2) None
@@ -226,18 +293,18 @@ let install (ctx: VmDom.Context) =
     let commentPrototype = Binding.prototypeOf realm "Comment"
     // Elements whose interface F# defines and the QuoteLang surface does not give them.
     let svgPrototype = Binding.prototypeOf realm "SVGElement"
-    let framesetPrototype = Binding.prototypeOf realm "HTMLFrameSetElement"
-    let formPrototype = Binding.prototypeOf realm "HTMLFormElement"
+    let elementPrototypes = htmlElements |> List.map (fun (local, iface) -> local, Binding.prototypeOf realm iface)
     let assign (node: DomNode) =
         match node.kind with
         | TextNode _ -> Binding.setPrototype realm (JsInterop.ofShared node) textPrototype
         | CommentNode _ -> Binding.setPrototype realm (JsInterop.ofShared node) commentPrototype
         | ElementNode _ ->
             if node.namespaceUri = Some svgNamespace then Binding.setPrototype realm (JsInterop.ofShared node) svgPrototype
-            elif isHtmlElement node && localNameOf node = "frameset" then
-                Binding.setPrototype realm (JsInterop.ofShared node) framesetPrototype
-            elif isHtmlElement node && localNameOf node = "form" then
-                Binding.setPrototype realm (JsInterop.ofShared node) formPrototype
+            elif isHtmlElement node then
+                let local = localNameOf node
+                match elementPrototypes |> List.tryFind (fun (name, _) -> name = local) with
+                | Some (_, prototype) -> Binding.setPrototype realm (JsInterop.ofShared node) prototype
+                | None -> ()
             Events.elementCreated node
         | _ -> ()
     let previous = ctx.Factory.created

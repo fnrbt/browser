@@ -5,6 +5,23 @@ open Browser
 open Browser.MutableDom
 open Browser.DomBindings
 
+let installFormData (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "FormData" None 0 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.FormData.construct (let v = (Binding.arg args 0) in if Binding.isUndefined v then None else Some (Binding.toNode "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is v)) (let v = (Binding.arg args 1) in if Binding.isUndefined v then None else (Binding.toNullableNode "HTMLElement" Browser.DomImpl.HTMLElement.is v))))))
+    ctx |> ignore
+    Binding.operation1 realm target "delete" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "FormData" "delete" 1 argc
+        Browser.DomImpl.FormData.delete (Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this) (Binding.toDOMString a0)
+        JsInterop.undefined ())
+    Binding.operation1 realm target "get" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "FormData" "get" 1 argc
+        Browser.DomImpl.FormData.get (Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this) (Binding.toDOMString a0))
+    Binding.operation1 realm target "getAll" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "FormData" "getAll" 1 argc
+        Browser.DomImpl.FormData.getAll (Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this) (Binding.toDOMString a0))
+    Binding.operation1 realm target "has" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "FormData" "has" 1 argc
+        JsInterop.ofBoolean (Browser.DomImpl.FormData.has (Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this) (Binding.toDOMString a0)))
+
 let installProgressEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "ProgressEvent" (Some "Event") 1 (Some (fun this args ->
         Binding.requireArguments "ProgressEvent" "constructor" 1 args
@@ -36,4 +53,5 @@ let installProgressEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
 
 /// Installs the interfaces of this specification, parents first.
 let install (realm: Binding.Realm) (ctx: VmDom.Context) =
+    installFormData realm ctx
     installProgressEvent realm ctx

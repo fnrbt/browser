@@ -922,11 +922,11 @@ let runDomEvents () =
             cb.setAttribute('type', 'checkbox'); document.body.appendChild(cb);
             cb.addEventListener('input', function (e) { ev.push(e.type); });
             cb.addEventListener('change', function (e) { ev.push(e.type); });
-            cb.click(); r.push(cb.hasAttribute('checked'), ev.join('+')); ev = [];
+            cb.click(); r.push(cb.checked, ev.join('+')); ev = [];
             var seen;
-            cb.addEventListener('click', function (e) { seen = cb.hasAttribute('checked'); e.preventDefault(); });
+            cb.addEventListener('click', function (e) { seen = cb.checked; e.preventDefault(); });
             cb.click(); cb.remove();
-            return r.join() + '|' + [seen, cb.hasAttribute('checked'), ev.join('+')].join(); });
+            return r.join() + '|' + [seen, cb.checked, ev.join('+')].join(); });
         t('submit button activation', 'submit:true:true,|', function () {
             var f = document.createElement('form'), b = f.appendChild(document.createElement('button')), r = [];
             document.body.appendChild(f);
@@ -1082,10 +1082,14 @@ line2</textarea>
           <input type=reset id=rst>
         </form>
         <form id=f2 action="https://example.invalid/post" method=post><input name=a value="1&amp;2"><input name=n value="x y"></form>
-        <form id=f3 action="https://example.invalid/mp" method=post enctype="multipart/form-data"><input name='na"me' value=v></form>
+        <form id=f3 action="https://example.invalid/mp" method=post enctype="multipart/form-data"><input name='na"me' value=v><input type=file name=up></form>
         <form id=f4 action="https://example.invalid/tp" method=post enctype="text/plain"><input name=k value=v><button id=b4 formmethod=get formaction="https://example.invalid/override">x</button></form>
         <form id=f5 action="https://example.invalid/enter"><input id=field name=e value=typed style="position:absolute;left:10px;top:200px;width:200px;height:30px"><input type=submit name=go value=Go></form>
         <form id=f6><label id=lab for=cbx>Label</label><input type=checkbox id=cbx name=cb></form>
+        <form id=f8><input name=a value=1><input type=file name=up><button id=b8 name=s value=go>go</button></form>
+        <form id=f9 action="https://example.invalid/v" method=post><input name=r required><button id=b9 formnovalidate>nv</button></form>
+        <dialog id=dlg><form method=dialog id=fdlg><button id=bd value=yes>ok</button></form></dialog>
+        <form id=f7><input id=v7 value=d><textarea id=t7>tt</textarea><select id=s7><option>o1</option><option selected>o2</option></select><input type=checkbox id=c7 checked></form>
         <script>
         var failures = [];
         function t(name, expected, f) {
@@ -1098,17 +1102,123 @@ line2</textarea>
             return [$('f1') instanceof HTMLFormElement, $('b2') instanceof HTMLFormElement, typeof $('f1').requestSubmit, typeof $('b2').click].join(); });
         t('reset restores the defaults', 'false,true|true,false|reset:true', function () {
             var c1 = document.querySelector('[name=c1]'), c2 = document.querySelector('[name=c2]'), r = [];
-            c1.click(); c2.click(); r.push([c1.hasAttribute('checked'), c2.hasAttribute('checked')].join());
+            c1.click(); c2.click(); r.push([c1.checked, c2.checked].join());
             var cancel = function (e) { e.preventDefault(); };
             $('f1').addEventListener('reset', cancel); $('rst').click(); $('f1').removeEventListener('reset', cancel);
             var seen = '';
             $('f1').addEventListener('reset', function (e) { seen = 'reset:' + e.isTrusted; });
             $('rst').click();
-            r.push([c1.hasAttribute('checked'), c2.hasAttribute('checked')].join(), seen);
+            r.push([c1.checked, c2.checked].join(), seen);
             return r.join('|'); });
-        t('label activation', 'true,false', function () {
-            $('lab').click(); var a = $('cbx').hasAttribute('checked');
-            $('cbx').click(); return [a, $('cbx').hasAttribute('checked')].join(); });
+        t('label activation', 'true,false,false', function () {
+            $('lab').click(); var a = $('cbx').checked;
+            $('cbx').click(); return [a, $('cbx').checked, $('cbx').hasAttribute('checked')].join(); });
+        t('value state', 'a,a,b,a,a,b,d,b,b', function () {
+            var i = document.createElement('input'); i.setAttribute('value', 'a');
+            var r = [i.value, i.defaultValue];
+            i.value = 'b'; r.push(i.value, i.getAttribute('value'), i.defaultValue);
+            i.setAttribute('value', 'c'); r.push(i.value);
+            i.defaultValue = 'd'; r.push(i.getAttribute('value'), i.value);
+            r.push(i.cloneNode().value);
+            return r.join(); });
+        t('value follows the default until set', 'x,y,on,v', function () {
+            var i = document.createElement('input'); i.setAttribute('value', 'x'); var a = i.value;
+            i.setAttribute('value', 'y');
+            var c = document.createElement('input'); c.type = 'checkbox'; var on = c.value; c.value = 'v';
+            return [a, i.value, on, c.getAttribute('value')].join(); });
+        t('checkedness', 'false,true,false,true,true,false', function () {
+            var c = document.createElement('input'); c.type = 'checkbox';
+            var r = [c.checked];
+            c.setAttribute('checked', ''); r.push(c.checked);
+            c.checked = false; r.push(c.checked, c.hasAttribute('checked'), c.defaultChecked);
+            c.removeAttribute('checked'); c.setAttribute('checked', ''); r.push(c.checked);
+            return r.join(); });
+        t('radio group', 'true,false|false,true|true,false', function () {
+            var f = document.createElement('form');
+            f.innerHTML = '<input type=radio name=g value=1 checked><input type=radio name=g value=2><input type=radio name=h value=3>';
+            var a = f.children[0], b = f.children[1], r = [[a.checked, b.checked].join()];
+            b.checked = true; r.push([a.checked, b.checked].join());
+            f.children[2].checked = true; a.checked = true; r.push([a.checked, b.checked].join());
+            return r.join('|'); });
+        t('textarea', 'abc,abc,xyz,abc,abc|def,xyz,3', function () {
+            var ta = document.createElement('textarea'); ta.textContent = 'abc';
+            var r = [ta.value, ta.defaultValue];
+            ta.value = 'xyz'; r.push(ta.value, ta.defaultValue, ta.textContent);
+            ta.defaultValue = 'def'; return r.join() + '|' + [ta.textContent, ta.value, ta.textLength].join(); });
+        t('selectedness', 'b,1,2,false,true,true,true,-1,a,true', function () {
+            var s = document.createElement('select');
+            s.innerHTML = '<option value=a>A</option><option value=b selected>B</option><option value=c>C</option>';
+            var r = [s.value, s.selectedIndex];
+            s.value = 'c'; r.push(s.selectedIndex, s.children[1].selected, s.children[1].defaultSelected, s.children[2].selected);
+            s.selectedIndex = -1; r.push(s.value === '', s.selectedIndex);
+            s.children[0].selected = true; r.push(s.value, s.children[0] instanceof HTMLOptionElement);
+            return r.join(); });
+        t('reset state', 'n,nt,o1,false|d,tt,o2,true', function () {
+            $('v7').value = 'n'; $('t7').value = 'nt'; $('s7').value = 'o1'; $('c7').checked = false;
+            var r = [$('v7').value, $('t7').value, $('s7').value, $('c7').checked].join();
+            $('f7').reset();
+            return r + '|' + [$('v7').value, $('t7').value, $('s7').value, $('c7').checked].join(); });
+        t(':checked', '2,1,2', function () {
+            var f = $('f7'), a = f.querySelectorAll(':checked').length;
+            $('c7').checked = false; var b = f.querySelectorAll(':checked').length;
+            $('c7').checked = true; return [a, b, f.querySelectorAll(':checked').length].join(); });
+        t('validity', 'true,true,false,false,1,true,true,true,bad,false,true,true,true,false', function () {
+            var i = document.createElement('input'); i.required = true;
+            var r = [i.willValidate, i.validity.valueMissing, i.validity.valid, i.checkValidity()];
+            var fired = 0; i.addEventListener('invalid', function (e) { if (e.cancelable && !e.bubbles) fired++; });
+            i.checkValidity(); r.push(fired);
+            i.value = 'x'; r.push(i.validity.valid, i.validity === i.validity);
+            i.setCustomValidity('bad'); r.push(i.validity.customError, i.validationMessage, i.checkValidity());
+            i.setCustomValidity('');
+            i.type = 'email'; r.push(i.validity.typeMismatch);
+            i.value = 'a@b.c'; r.push(i.validity.valid);
+            i.setAttribute('pattern', '[0-9]+'); r.push(i.validity.patternMismatch);
+            i.disabled = true; r.push(i.willValidate);
+            return r.join(); });
+        t('FormData from a form', 'a=1;up=[file:,application/octet-stream];|a=1;up=[file:,application/octet-stream];s=go;|added', function () {
+            var seen = '';
+            $('f8').addEventListener('formdata', function (e) {
+                if (e.formData instanceof FormData && e.bubbles && !e.cancelable && e.isTrusted) seen = 'added'; });
+            function dump(fd) {
+                var r = '';
+                fd.forEach(function (v, k) { r += k + '=' + (typeof v === 'string' ? v : '[file:' + v.name + ',' + v.type + ']') + ';'; });
+                return r; }
+            return [dump(new FormData($('f8'))), dump(new FormData($('f8'), $('b8'))), seen].join('|'); });
+        t('FormData methods', 'x,y,z|w|false,true|k=w|k|w', function () {
+            var fd = new FormData(); fd.append('k', 'x'); fd.append('k', 'y'); fd.set('j', 'z');
+            var r = [fd.getAll('k').join() + ',' + fd.get('j')];
+            fd.set('k', 'w'); r.push(fd.getAll('k').join());
+            fd.delete('j'); r.push([fd.has('j'), fd.has('k')].join());
+            var e = []; for (var p of fd) e.push(p[0] + '=' + p[1]); r.push(e.join());
+            r.push(Array.from(fd.keys()).join(), Array.from(fd.values()).join());
+            return r.join('|'); });
+        t('FormData errors', 'TypeError,NotFoundError,InvalidStateError', function () {
+            var r = [];
+            try { new FormData($('f8'), $('f8').querySelector('input')); } catch (e) { r.push(e.name); }
+            try { new FormData($('f8'), $('b2')); } catch (e) { r.push(e.name); }
+            var h = function () { try { new FormData($('f8')); } catch (e) { r.push(e.name); } };
+            $('f8').addEventListener('formdata', h); new FormData($('f8')); $('f8').removeEventListener('formdata', h);
+            return r.join(); });
+        t('form checkValidity', 'false,1,true,true', function () {
+            var f = document.createElement('form'); f.innerHTML = '<input required><input><button></button>';
+            var n = 0; f.firstChild.addEventListener('invalid', function () { n++; });
+            var a = f.checkValidity(); f.firstChild.value = 'v';
+            return [a, n, f.reportValidity(), f.lastChild.willValidate].join(); });
+        var closes = 0, cancels = 0;
+        $('dlg').addEventListener('close', function (e) { if (!e.cancelable && !e.bubbles) closes++; });
+        $('dlg').addEventListener('cancel', function (e) { if (e.cancelable) cancels++; });
+        t('dialog', 'false,true,true,InvalidStateError,false,x,true,false,yes,true,false,n,true', function () {
+            var d = $('dlg'), r = [d.open, d.returnValue === ''];
+            d.show(); r.push(d.open);
+            try { d.showModal(); } catch (e) { r.push(e.name); }
+            d.close('x'); r.push(d.open, d.returnValue);
+            d.showModal(); r.push(d.open); $('bd').click(); r.push(d.open, d.returnValue);
+            d.showModal(); var h = function (e) { e.preventDefault(); };
+            d.addEventListener('cancel', h); d.requestClose('n'); r.push(d.open);
+            d.removeEventListener('cancel', h); d.requestClose('n'); r.push(d.open, d.returnValue);
+            r.push(d instanceof HTMLDialogElement);
+            d.showModal();
+            return r.join(); });
         t('requestSubmit errors', 'NotFoundError,TypeError', function () {
             var r = [];
             try { $('f2').requestSubmit($('b2')); } catch (e) { r.push(e.name); }
@@ -1121,12 +1231,23 @@ line2</textarea>
             if (e.key !== 'q') return;
             $('b2').click();
             $('f2').requestSubmit();
-            $('f3').submit();
             $('b4').click();
             $('f4').requestSubmit();
             var cancel = function (e) { e.preventDefault(); };
             $('f2').addEventListener('submit', cancel); $('f2').requestSubmit(); $('f2').removeEventListener('submit', cancel);
+            var invalids = 0;
+            $('f9').querySelector('input').addEventListener('invalid', function () { invalids++; });
+            $('f3').addEventListener('formdata', function (e) { e.formData.append('x', '1'); });
+            $('f3').submit();
+            $('f9').requestSubmit();
+            $('f9').submit();
+            $('b9').click();
+            $('f9').noValidate = true; $('f9').requestSubmit();
+            t('validation blocks submission', '1,true', function () { return [invalids, $('f9').noValidate].join(); });
+            t('escape closes the modal dialog', 'false,3,true', function () { return [$('dlg').open, cancels, closes >= 3].join(); });
             t('submit events', 'f1:b2,f2:null,f4:b4,f4:null,f2:null', function () { return submits.join(); });
+            t('typing sets the value, not the attribute', 'typedx,typed', function () {
+                return [$('field').value, $('field').getAttribute('value')].join(); });
             document.title = failures.length ? failures.join(' || ') : 'ok';
         });
         </script></body>"""
@@ -1146,6 +1267,8 @@ line2</textarea>
             doc.Input(Browser.VmWire.PointerUp(30.0, 210.0)) |> ignore
             doc.Input(Browser.VmWire.KeyDown("x", false, false)) |> ignore
             doc.Input(Browser.VmWire.KeyDown("Enter", false, false)) |> ignore
+            doc.Input(Browser.VmWire.KeyDown("Escape", false, false)) |> ignore
+            doc.Pump()
             doc.Input(Browser.VmWire.KeyDown("q", false, false)) |> ignore
             let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
             let boundary = "----BrowserFormBoundary7MA4YWxkTrZu0gW"
@@ -1153,10 +1276,15 @@ line2</textarea>
                 [ App.BrowserDomBridge.VmNavigate(1, "https://example.invalid/enter?e=typedx&go=Go")
                   App.BrowserDomBridge.VmNavigate(1, "https://example.invalid/search?q=a+b%26c%3D%C3%A9&c1=v1&r=r2&s=2&m=x&m=y&t=line1%0D%0Aline2&_charset_=UTF-8&b2=two#frag")
                   App.BrowserDomBridge.VmSubmit("https://example.invalid/post", "application/x-www-form-urlencoded", "a=1%262&n=x+y")
-                  App.BrowserDomBridge.VmSubmit("https://example.invalid/mp", "multipart/form-data; boundary=" + boundary,
-                                                "--" + boundary + "\r\nContent-Disposition: form-data; name=\"na%22me\"\r\n\r\nv\r\n--" + boundary + "--\r\n")
                   App.BrowserDomBridge.VmNavigate(1, "https://example.invalid/override?k=v")
-                  App.BrowserDomBridge.VmSubmit("https://example.invalid/tp", "text/plain", "k=v\r\n") ]
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/tp", "text/plain", "k=v\r\n")
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/mp", "multipart/form-data; boundary=" + boundary,
+                                                "--" + boundary + "\r\nContent-Disposition: form-data; name=\"na%22me\"\r\n\r\nv\r\n--"
+                                                + boundary + "\r\nContent-Disposition: form-data; name=\"up\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--"
+                                                + boundary + "\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n--" + boundary + "--\r\n")
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/v", "application/x-www-form-urlencoded", "r=")
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/v", "application/x-www-form-urlencoded", "r=")
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/v", "application/x-www-form-urlencoded", "r=") ]
             let commands =
                 doc.TakeWindowCommands()
                 |> List.filter (function App.BrowserDomBridge.VmNavigate _ | App.BrowserDomBridge.VmSubmit _ -> true | _ -> false)

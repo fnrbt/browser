@@ -1,11 +1,11 @@
 /// Forms (HTML §4.10): form owners, the controls of a form, constructing the entry list
 /// (§4.10.21.4) and its encodings (§4.10.21.6-8), a form's submission parameters (method,
-/// action, enctype, from the submitter's overrides) and the defaults a form reset restores.
-/// Firing the submit and reset events, and navigating, are in Events.fs.
+/// action, enctype, from the submitter's overrides) and resetting a control. Firing the submit
+/// and reset events, and navigating, are in Events.fs.
 ///
-/// The engine keeps a control's value and checkedness in its `value` and `checked` attributes
-/// (the host edits them), so the defaults a reset restores are the attributes the element had
-/// when it was made (`recordDefaults`). Controls have no files: a file input submits no file.
+/// A control's value, checkedness and selectedness are its state (MutableDom.ControlState), not
+/// its attributes, which are the defaults. Controls have no files: a file input submits an empty
+/// selection.
 module Browser.DomBindings.Forms
 
 open Browser
@@ -116,33 +116,82 @@ let optionsOf (select: DomNode) : DomNode list =
             for grandchild in child.children do
                 if isElementNamed grandchild "option" then yield grandchild ]
 
-/// An option's value: its value attribute, or its text with white space stripped and collapsed.
+/// An option's text: its descendant text (not in script elements), white space stripped and
+/// collapsed.
+let optionText (option: DomNode) =
+    let rec text (node: DomNode) : string =
+        match node.kind with
+        | TextNode t -> t
+        | _ when isElementNamed node "script" -> ""
+        | _ -> node.children |> Seq.map text |> String.concat ""
+    (text option).Split([| ' '; '\t'; '\n'; '\r'; '\012' |], System.StringSplitOptions.RemoveEmptyEntries)
+    |> String.concat " "
+
+/// An option's value: its value attribute, or its text.
 let optionValue (option: DomNode) =
     match getAttribute option "value" with
     | Some value -> value
-    | None ->
-        (textOf option).Split([| ' '; '\t'; '\n'; '\r'; '\012' |], System.StringSplitOptions.RemoveEmptyEntries)
-        |> String.concat " "
+    | None -> optionText option
 
-/// The selected options of a select: those with the selected attribute (for a single-choice
-/// select the last of them, or else its first option that is not disabled).
+/// The select an option belongs to: its parent, or its optgroup parent's parent.
+let selectOf (option: DomNode) : DomNode option =
+    match option.parent with
+    | Some p when isElementNamed p "select" -> Some p
+    | Some p when isElementNamed p "optgroup" ->
+        match p.parent with
+        | Some s when isElementNamed s "select" -> Some s
+        | _ -> None
+    | _ -> None
+
+/// A select whose options script deselected all of them (selectedIndex = -1, a value no option
+/// has): it shows none until an option is selected or the select is reset. Kept as the
+/// select's own selectedness.
+let private noneChosen (select: DomNode) =
+    match select.control with
+    | Some c -> c.DirtySelected && c.Selected
+    | None -> false
+
+let markNoneSelected (select: DomNode) = setSelectedness select true true
+
+/// Sets an option's selectedness and dirtiness; selecting one in a single-choice select
+/// deselects the others.
+let setOptionSelected (option: DomNode) (value: bool) =
+    setSelectedness option value true
+    match selectOf option with
+    | Some select ->
+        if noneChosen select then setSelectedness select false true
+        if value && (getAttribute select "multiple").IsNone then
+            for other in optionsOf select do
+                if not (obj.ReferenceEquals(other, option)) then setSelectedness other false false
+    | None -> ()
+
+/// The display size of a select: its size attribute, or 4 for a multiple select, 1 otherwise.
+let displaySize (select: DomNode) =
+    match getAttribute select "size" with
+    | Some v ->
+        match System.Int32.TryParse (v.Trim()) with
+        | true, n when n > 0 -> n
+        | _ -> if (getAttribute select "multiple").IsSome then 4 else 1
+    | None -> if (getAttribute select "multiple").IsSome then 4 else 1
+
+/// The selected options of a select: the options whose selectedness is set (for a
+/// single-choice select the last of them, or, when its display size is 1, its first option that
+/// is not disabled: the selectedness setting algorithm).
 let selectedOptions (select: DomNode) : DomNode list =
     let options = optionsOf select
-    let selected = options |> List.filter (fun o -> (getAttribute o "selected").IsSome)
+    let selected = options |> List.filter isSelected
     if (getAttribute select "multiple").IsSome then selected
     else
         match List.tryLast selected with
         | Some o -> [ o ]
-        | None ->
+        | None when displaySize select = 1 && not (noneChosen select) ->
             match options |> List.tryFind (fun o -> (getAttribute o "disabled").IsNone) with
             | Some o -> [ o ]
             | None -> []
+        | None -> []
 
-/// A textarea's value: the value the host edited, or its text content (its default value).
-let textareaValue (textarea: DomNode) =
-    match getAttribute textarea "value" with
-    | Some value -> value
-    | None -> textOf textarea
+/// A textarea's value (its raw value): what was set or typed, or its child text content.
+let textareaValue (textarea: DomNode) = controlValue textarea
 
 /// An entry of the entry list: a name and a string value, or a file (always empty here).
 type Entry = { Name: string; Value: string; IsFile: bool }
@@ -164,7 +213,7 @@ let entryList (form: DomNode) (submitter: DomNode) : Entry list =
             || isDisabled field
             || (isButton field && not (obj.ReferenceEquals(field, submitter)))
             || (isElementNamed field "input" && (inputType field = "checkbox" || inputType field = "radio")
-                && (getAttribute field "checked").IsNone)
+                && not (isChecked field))
             || isElementNamed field "fieldset" || isElementNamed field "object" || isElementNamed field "output"
         if not skipped then
             if isElementNamed field "input" && inputType field = "image" then
@@ -180,7 +229,7 @@ let entryList (form: DomNode) (submitter: DomNode) : Entry list =
                     | "checkbox" | "radio" -> add name (defaultArg (getAttribute field "value") "on")
                     | "file" -> entries.Add { Name = name; Value = ""; IsFile = true }
                     | "hidden" when name.ToLowerInvariant() = "_charset_" -> add name "UTF-8"
-                    | _ -> add name (defaultArg (getAttribute field "value") "")
+                    | _ -> add name (controlValue field)
                 elif isElementNamed field "textarea" then add name (textareaValue field)
                 else add name (defaultArg (getAttribute field "value") "")
     List.ofSeq entries
@@ -288,28 +337,280 @@ let enctypeOf (form: DomNode) (submitter: DomNode) =
 
 // ---- reset -----------------------------------------------------------------------------------------
 
-/// The value and checkedness (input) or selectedness (option) an element had when it was made.
-let recordDefaults (element: DomNode) =
-    if isElementNamed element "input" || isElementNamed element "option" || isElementNamed element "textarea" then
-        let w = world ()
-        let flag = if isElementNamed element "option" then "selected" else "checked"
-        w.FormDefaults.[element.id] <- (getAttribute element "value", (getAttribute element flag).IsSome)
-
-/// The reset algorithm of a control (HTML §4.10.21.9 "reset"): its defaults back.
+/// The reset algorithm of a control (HTML §4.10.21.9 "reset"): the dirty flags cleared, the
+/// value, checkedness and selectedness back to the defaults the attributes give.
 let resetControl (control: DomNode) =
-    let w = world ()
-    let restore (node: DomNode) (flag: string) =
-        match w.FormDefaults.TryGetValue node.id with
-        | true, (value, isSet) ->
-            (match value with
-             | Some v -> setAttribute node "value" v
-             | None -> removeAttribute node "value")
-            if flag <> "" then
-                if isSet then setAttribute node flag "" else removeAttribute node flag
-        | _ -> ()
-    if isElementNamed control "input" then restore control "checked"
-    elif isElementNamed control "textarea" then
-        // Its default value is its text content.
-        removeAttribute control "value"
+    if isElementNamed control "input" || isElementNamed control "textarea" then resetControlState control
     elif isElementNamed control "select" then
-        for option in optionsOf control do restore option "selected"
+        resetControlState control
+        for option in optionsOf control do resetControlState option
+
+// ---- constraint validation (HTML §4.10.20) ---------------------------------------------------------
+
+/// The other radio buttons of a radio button's group: same name, same form owner, same tree.
+let radioGroup (node: DomNode) : DomNode list =
+    match getAttribute node "name" with
+    | Some name when name <> "" ->
+        let form = formOwnerNode node
+        let sameForm (n: DomNode) =
+            match formOwnerNode n, form with
+            | Some a, Some b -> obj.ReferenceEquals(a, b)
+            | None, None -> true
+            | _ -> false
+        descendants (rootOf node)
+        |> List.filter (fun n ->
+            not (obj.ReferenceEquals(n, node)) && isElementNamed n "input" && inputType n = "radio"
+            && getAttribute n "name" = Some name && sameForm n)
+    | _ -> []
+
+let private inDatalist (node: DomNode) =
+    let mutable a = node.parent
+    let mutable found = false
+    while not found && a.IsSome do
+        if isElementNamed a.Value "datalist" then found <- true
+        a <- a.Value.parent
+    found
+
+/// The input types the readonly attribute applies to.
+let private readonlyApplies (t: string) =
+    List.contains t [ "text"; "search"; "url"; "tel"; "email"; "password"; "date"; "month"; "week"; "time"
+                      "datetime-local"; "number" ]
+
+/// A candidate for constraint validation (willValidate): a submittable element (button, input,
+/// select, textarea) that is not disabled, not a hidden / reset / button input or a reset /
+/// button button, not read-only, not in a datalist.
+let willValidate (node: DomNode) =
+    if not (isHtmlElement node) then false
+    else
+        let name = localNameOf node
+        let barred =
+            match name with
+            | "input" ->
+                let t = inputType node
+                t = "hidden" || t = "reset" || t = "button"
+                || ((getAttribute node "readonly").IsSome && readonlyApplies t)
+            | "button" ->
+                let t = (defaultArg (getAttribute node "type") "submit").ToLowerInvariant()
+                t = "reset" || t = "button"
+            | "textarea" -> (getAttribute node "readonly").IsSome
+            | "select" -> false
+            | _ -> true
+        not barred && not (isDisabled node) && not (inDatalist node)
+
+/// The validity states of a control (HTML §4.10.20.1). tooLong / tooShort apply only to values
+/// the user edited, and no value here is a bad input: those are false.
+type Validity = {
+    ValueMissing: bool
+    TypeMismatch: bool
+    PatternMismatch: bool
+    RangeUnderflow: bool
+    RangeOverflow: bool
+    StepMismatch: bool
+    CustomError: bool
+}
+
+let private customMessage (node: DomNode) =
+    match tryNodeState node with
+    | Some state -> state.CustomValidity
+    | None -> ""
+
+/// Whether the whole of `value` matches the JavaScript pattern (a pattern that does not compile
+/// matches everything).
+let private matchesPattern (pattern: string) (value: string) =
+    let w = world ()
+    let args = JsInterop.newArray 2
+    JsInterop.setIndex args 0 (JsInterop.ofString ("^(?:" + pattern + ")$"))
+    JsInterop.setIndex args 1 (JsInterop.ofString "u")
+    let regexp = JsInterop.invokeCatching (JsInterop.get w.Realm.Global "RegExp") (JsInterop.undefined ()) args w.Swallow
+    if Binding.isUndefined regexp then true
+    else JsInterop.toBoolean (Binding.callMethod regexp "test" [ JsInterop.ofString value ])
+
+let private validEmail (value: string) =
+    matchesPattern "[a-zA-Z0-9.!#$%&'*+\\/=?^_`{|}~\\-]+@[a-zA-Z0-9](?:[a-zA-Z0-9\\-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9\\-]{0,61}[a-zA-Z0-9])?)*" value
+
+let private validUrl (value: string) = matchesPattern "[a-zA-Z][a-zA-Z0-9+.\\-]*:[^\\s]*" value
+
+/// A valid floating-point number (HTML §2.3.4.3), as a number.
+let private parseNumber (value: string) : float option =
+    if matchesPattern "-?(?:[0-9]+|[0-9]*\\.[0-9]+)(?:[eE][+\\-]?[0-9]+)?" value then
+        Some (JsInterop.toNumber (JsInterop.ofString value))
+    else None
+
+/// The validity states of an element (all false for one that is not a candidate).
+let validity (node: DomNode) : Validity =
+    let none =
+        { ValueMissing = false; TypeMismatch = false; PatternMismatch = false; RangeUnderflow = false
+          RangeOverflow = false; StepMismatch = false; CustomError = false }
+    if not (willValidate node) then none
+    else
+        let custom = customMessage node <> ""
+        let required = (getAttribute node "required").IsSome
+        match localNameOf node with
+        | "input" ->
+            let t = inputType node
+            let value = controlValue node
+            let missing =
+                required
+                && (match t with
+                    | "checkbox" -> not (isChecked node)
+                    | "radio" -> not (isChecked node) && not (radioGroup node |> List.exists isChecked)
+                    | "file" -> true
+                    | "submit" | "image" | "range" | "color" -> false
+                    | _ -> value = "")
+            // A radio button in a group with a required member is missing a value too.
+            let missing =
+                missing
+                || (t = "radio" && not (isChecked node)
+                    && radioGroup node |> List.exists (fun n -> (getAttribute n "required").IsSome)
+                    && not (radioGroup node |> List.exists isChecked))
+            let multiple = (getAttribute node "multiple").IsSome
+            let typeMismatch =
+                value <> ""
+                && (match t with
+                    | "email" ->
+                        if multiple then value.Split([| ',' |], System.StringSplitOptions.None) |> Array.exists (fun v -> not (validEmail (v.Trim())))
+                        else not (validEmail value)
+                    | "url" -> not (validUrl value)
+                    | _ -> false)
+            let patternMismatch =
+                value <> ""
+                && List.contains t [ "text"; "search"; "url"; "tel"; "email"; "password" ]
+                && (match getAttribute node "pattern" with
+                    | Some pattern ->
+                        if t = "email" && multiple then value.Split([| ',' |], System.StringSplitOptions.None) |> Array.exists (fun v -> not (matchesPattern pattern (v.Trim())))
+                        else not (matchesPattern pattern value)
+                    | None -> false)
+            let numeric = t = "number" || t = "range"
+            let number = if numeric then parseNumber value else None
+            let bound name =
+                match getAttribute node name with
+                | Some v -> parseNumber v
+                | None -> None
+            let underflow =
+                match number, bound "min" with
+                | Some n, Some m -> n < m
+                | _ -> false
+            let overflow =
+                match number, bound "max" with
+                | Some n, Some m -> n > m
+                | _ -> false
+            let stepMismatch =
+                match number with
+                | Some n ->
+                    let stepAttr = defaultArg (getAttribute node "step") ""
+                    if stepAttr.ToLowerInvariant() = "any" then false
+                    else
+                        let step =
+                            match parseNumber stepAttr with
+                            | Some s when s > 0.0 -> s
+                            | _ -> 1.0
+                        let basis = defaultArg (bound "min") (defaultArg (match getAttribute node "value" with Some v -> parseNumber v | None -> None) 0.0)
+                        let q = (n - basis) / step
+                        let r = q - System.Math.Floor(q + 0.5)
+                        r > 1e-9 || r < -1e-9
+                | None -> false
+            { none with
+                ValueMissing = missing; TypeMismatch = typeMismatch; PatternMismatch = patternMismatch
+                RangeUnderflow = underflow; RangeOverflow = overflow; StepMismatch = stepMismatch; CustomError = custom }
+        | "textarea" -> { none with ValueMissing = required && controlValue node = ""; CustomError = custom }
+        | "select" ->
+            // The placeholder label option (the first option, empty value, of a required
+            // single-choice select of display size 1) does not count.
+            let selected = selectedOptions node
+            let placeholder =
+                if (getAttribute node "multiple").IsNone && displaySize node = 1 then
+                    match optionsOf node with
+                    | first :: _ when optionValue first = "" && (match first.parent with Some p -> obj.ReferenceEquals(p, node) | None -> false) -> Some first
+                    | _ -> None
+                else None
+            let counted =
+                selected |> List.filter (fun o -> match placeholder with Some p -> not (obj.ReferenceEquals(p, o)) | None -> true)
+            { none with ValueMissing = required && counted.IsEmpty; CustomError = custom }
+        | _ -> { none with CustomError = custom }
+
+let isValid (v: Validity) =
+    not (v.ValueMissing || v.TypeMismatch || v.PatternMismatch || v.RangeUnderflow || v.RangeOverflow
+         || v.StepMismatch || v.CustomError)
+
+/// Satisfies its constraints: not a candidate, or valid.
+let satisfiesConstraints (node: DomNode) = isValid (validity node)
+
+/// validationMessage: empty for a candidate that is valid (or not a candidate); the custom
+/// message, or a message for the first failing state.
+let validationMessage (node: DomNode) =
+    let v = validity node
+    if isValid v then ""
+    elif v.CustomError then customMessage node
+    elif v.ValueMissing then
+        match localNameOf node with
+        | "select" -> "Please select an item in the list."
+        | "input" when inputType node = "checkbox" -> "Please check this box if you want to proceed."
+        | "input" when inputType node = "radio" -> "Please select one of these options."
+        | "input" when inputType node = "file" -> "Please select a file."
+        | _ -> "Please fill out this field."
+    elif v.TypeMismatch then
+        if inputType node = "email" then "Please enter an email address." else "Please enter a URL."
+    elif v.PatternMismatch then "Please match the requested format."
+    elif v.RangeUnderflow then "Value must be greater than or equal to " + defaultArg (getAttribute node "min") "" + "."
+    elif v.RangeOverflow then "Value must be less than or equal to " + defaultArg (getAttribute node "max") "" + "."
+    else "Please enter a valid value."
+
+/// setCustomValidity(error).
+let setCustomValidity (node: DomNode) (error: string) =
+    (nodeState node).CustomValidity <- error
+    node.hooks.selectorStateVersion <- node.hooks.selectorStateVersion + 1
+
+/// A ValidityState: the element whose validity it reports.
+[<SharedJsObject>]
+type ValidityStateObject = { Element: DomNode }
+
+/// The element's ValidityState ([SameObject]).
+let validityObject (node: DomNode) : JsValue =
+    let state = nodeState node
+    match state.Validity with
+    | Some v -> v
+    | None ->
+        let v = JsInterop.ofShared ({ Element = node } : ValidityStateObject)
+        Binding.setPrototype (world ()).Realm v (prototypeNamed "ValidityState")
+        state.Validity <- Some v
+        v
+
+// ---- FormData (XHR §5) --------------------------------------------------------------------------
+
+/// An entry of a FormData: a name and a string, or a file (the empty selection of a file input).
+type FormDataEntry = { Key: string; Item: JsValue; IsFileEntry: bool }
+
+[<SharedJsObject>]
+type FormDataState = { mutable Entries: FormDataEntry list }
+
+/// The file an empty file input submits: a File named "" of type application/octet-stream (an
+/// object with those properties while the world has no File).
+let emptyFile () : JsValue =
+    let w = world ()
+    let fileCtor = JsInterop.get w.Realm.Global "File"
+    if JsInterop.isCallable fileCtor then
+        let options = JsInterop.newObject ()
+        JsInterop.set options "type" (JsInterop.ofString "application/octet-stream")
+        Binding.construct w.Realm fileCtor [ JsInterop.newArray 0; JsInterop.ofString ""; options ]
+    else
+        let file = JsInterop.newObject ()
+        JsInterop.set file "name" (JsInterop.ofString "")
+        JsInterop.set file "type" (JsInterop.ofString "application/octet-stream")
+        JsInterop.set file "size" (JsInterop.ofInt 0)
+        file
+
+/// A FormData of the entry list.
+let newFormDataState (entries: Entry list) : FormDataState =
+    let state =
+        { Entries =
+            entries |> List.map (fun e ->
+                if e.IsFile then { Key = e.Name; Item = emptyFile (); IsFileEntry = true }
+                else { Key = e.Name; Item = JsInterop.ofString e.Value; IsFileEntry = false }) }
+    Binding.setPrototype (world ()).Realm (JsInterop.ofShared state) (prototypeNamed "FormData")
+    state
+
+/// The entry list a FormData holds (a file's value is its name).
+let entriesOf (state: FormDataState) : Entry list =
+    state.Entries |> List.map (fun e ->
+        if e.IsFileEntry then { Name = e.Key; Value = JsInterop.toString (JsInterop.get e.Item "name"); IsFile = true }
+        else { Name = e.Key; Value = JsInterop.toString e.Item; IsFile = false })
