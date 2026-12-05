@@ -77,12 +77,12 @@ let private refresh (state: CollectionState) =
         let root = state.Root
         let kind = state.Kind
         if kind = Kind.childNodes then
-            let mutable child = (Tree.container root).firstChild
+            let mutable child = root.firstChild
             while child.IsSome do
                 items.Add child.Value
                 child <- child.Value.nextSibling
         elif kind = Kind.children then
-            let mutable child = (Tree.container root).firstChild
+            let mutable child = root.firstChild
             while child.IsSome do
                 if isElement child.Value then items.Add child.Value
                 child <- child.Value.nextSibling

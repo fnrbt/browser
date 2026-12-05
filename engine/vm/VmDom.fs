@@ -128,9 +128,6 @@ let notifyScriptMutation (ctx: Context) (node: DomNode) =
             ctx.ScriptAttached script
         | _ -> ()
 
-let insertionContainer (node: DomNode) =
-    node.templateContent |> Option.defaultValue node
-
 let rec private markScriptsInert (node: DomNode) =
     if isHtmlTag "script" node then node.inertScript <- true
     for child in node.children do markScriptsInert child
@@ -452,11 +449,10 @@ let createOperations (ctx: Context) : JsValue =
         | TextNode _ | CommentNode _ -> MutableDom.setCharacterData n value
         | _ when nodeKind n = 9 -> ()
         | _ ->
-            let target = n.templateContent |> Option.defaultValue n
-            MutableDom.clearChildren target
+            MutableDom.clearChildren n
             if value <> "" then
                 let owner = n.ownerDocument.Value
-                MutableDom.appendChild target (withOwner ctx owner (fun () -> MutableDom.createText ctx.Factory value))
+                MutableDom.appendChild n (withOwner ctx owner (fun () -> MutableDom.createText ctx.Factory value))
         notifyScriptMutation ctx n
         doneValue ())
     add "querySelector" 2 (fun args ->

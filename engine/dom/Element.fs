@@ -165,7 +165,7 @@ let private insertAdjacent (ctx: VmDom.Context) (self: DomNode) (position: strin
         match treeParent self with
         | Some parent -> insert parent (Some self)
         | None -> None
-    | "afterbegin" -> insert self (Tree.container self).firstChild
+    | "afterbegin" -> insert self self.firstChild
     | "beforeend" -> insert self None
     | "afterend" ->
         match treeParent self with
@@ -206,10 +206,11 @@ let private upgradeDisconnected (roots: DomNode list) =
 let get_innerHTML (self: DomNode) : JsValue = JsInterop.ofString (serializeInnerHTML self)
 
 /// innerHTML = value: the fragment parsed with this element as the context replaces all children
-/// (of a template, its content): one childList record with every removed and added node.
+/// (of a template, the children of its content, never of the template itself): one childList
+/// record with every removed and added node.
 let set_innerHTML (ctx: VmDom.Context) (self: DomNode) (value: JsValue) =
-    let target = Tree.container self
-    let fragment = parseFragment ctx target (Binding.toDOMStringLegacyNull value)
+    let target = match self.templateContent with Some content -> content | None -> self
+    let fragment = parseFragment ctx self (Binding.toDOMStringLegacyNull value)
     Tree.replaceAll ctx (Some fragment) target
     upgradeDisconnected [ self ]
 
@@ -242,8 +243,8 @@ let insertAdjacentHTML (ctx: VmDom.Context) (self: DomNode) (position: string) (
     let context, parent, reference =
         match position.ToLowerInvariant() with
         | "beforebegin" -> let p = outside () in p, p, Some self
-        | "afterbegin" -> let c = Tree.container self in self, c, c.firstChild
-        | "beforeend" -> self, Tree.container self, None
+        | "afterbegin" -> self, self, self.firstChild
+        | "beforeend" -> self, self, None
         | "afterend" -> let p = outside () in p, p, self.nextSibling
         | _ ->
             Binding.throwDomException<DomNode * DomNode * DomNode option> "SyntaxError"

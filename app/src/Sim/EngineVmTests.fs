@@ -618,9 +618,24 @@ let runDomBindings () =
              ['head', document], ['importNode', document]].forEach(function (m) { var r = probe(m[1], m[0]); if (r !== 'F#') bad.push(m[0] + ': ' + r); });
             return [probe(div, 'matchesSelector') === 'F#' ? 'control failed' : 'control ok'].concat(bad).join('|') + (bad.length ? '' : '|'); });
         // Markup members (innerHTML, outerHTML, insertAdjacentHTML) in F#.
-        t('innerHTML null and template', ',<b>t</b>,1,B', function () { var d = document.createElement('div'); d.innerHTML = '<i></i>'; d.innerHTML = null;
+        t('innerHTML null and template', ',<b>t</b>,0,1,B,null', function () { var d = document.createElement('div'); d.innerHTML = '<i></i>'; d.innerHTML = null;
             var tp = document.createElement('template'); tp.innerHTML = '<b>t</b>';
-            return [d.innerHTML, tp.innerHTML, tp.content.childNodes.length, tp.content.firstChild.nodeName].join(); });
+            return [d.innerHTML, tp.innerHTML, tp.childNodes.length, tp.content.childNodes.length, tp.content.firstChild.nodeName, String(tp.firstChild)].join(); });
+        // A template's markup children live in its content; DOM tree operations act on the template.
+        t('template content', '0,1,P,true|1,1,<p>x</p>,u|2,1,<p>x</p><p>y</p>|1,1,P,U,u,false|content', function () {
+            var d = document.createElement('div'); d.innerHTML = '<template><p>x</p></template>'; var tp = d.firstChild;
+            var r = [[tp.childNodes.length, tp.content.childNodes.length, tp.content.firstChild.nodeName, tp.content.firstChild.parentNode === tp.content].join()];
+            tp.appendChild(document.createElement('u')).textContent = 'u';
+            r.push([tp.childNodes.length, tp.content.childNodes.length, tp.innerHTML, tp.textContent].join());
+            tp.insertAdjacentHTML('beforeend', '<i></i>'); tp.content.appendChild(document.createElement('p')).textContent = 'y';
+            r.push([tp.childNodes.length, tp.children.length - 1, tp.innerHTML].join());
+            tp.lastChild.remove(); tp.content.lastChild.remove();
+            var c = tp.cloneNode(true), shallow = tp.cloneNode(false);
+            r.push([c.content.childNodes.length, c.childNodes.length, c.content.firstChild.nodeName, c.firstChild.nodeName, c.textContent, c.content.firstChild === tp.content.firstChild].join());
+            var mo = new MutationObserver(function () {}); mo.observe(tp.content, { childList: true });
+            tp.innerHTML = '<a></a>'; var recs = mo.takeRecords(); mo.disconnect();
+            r.push(recs.length === 1 && recs[0].target === tp.content && shallow.content.childNodes.length === 0 ? 'content' : 'records ' + recs.length);
+            return r.join('|'); });
         t('innerHTML of a script is text', '1,3,<b>x</b>', function () { var s = document.createElement('script'); s.innerHTML = '<b>x</b>';
             return [s.childNodes.length, s.firstChild.nodeType, s.innerHTML].join(); });
         t('outerHTML', '<p id="q"><i>x</i></p>|<u>1</u><u>2</u>t|true', function () { var d = document.createElement('div'); d.innerHTML = '<p id=q><i>x</i></p>t';

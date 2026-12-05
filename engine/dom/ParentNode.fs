@@ -13,13 +13,13 @@ let private firstElement (start: DomNode option) (forward: bool) =
     current
 
 let get_children (self: DomNode) = Collections.children self
-let get_firstElementChild (self: DomNode) = firstElement (Tree.container self).firstChild true
-let get_lastElementChild (self: DomNode) = firstElement (Tree.container self).lastChild false
-let get_childElementCount (self: DomNode) = int64 (Tree.container self).elementChildCount
+let get_firstElementChild (self: DomNode) = firstElement self.firstChild true
+let get_lastElementChild (self: DomNode) = firstElement self.lastChild false
+let get_childElementCount (self: DomNode) = int64 self.elementChildCount
 
 let prepend (ctx: VmDom.Context) (self: DomNode) (nodes: JsValue list) =
     let node = Tree.nodesIntoNode ctx (documentOf self) nodes
-    Tree.preInsert ctx "prepend" node self (Tree.container self).firstChild |> ignore
+    Tree.preInsert ctx "prepend" node self self.firstChild |> ignore
 
 let append (ctx: VmDom.Context) (self: DomNode) (nodes: JsValue list) =
     let node = Tree.nodesIntoNode ctx (documentOf self) nodes
@@ -27,7 +27,7 @@ let append (ctx: VmDom.Context) (self: DomNode) (nodes: JsValue list) =
 
 let replaceChildren (ctx: VmDom.Context) (self: DomNode) (nodes: JsValue list) =
     let node = Tree.nodesIntoNode ctx (documentOf self) nodes
-    Tree.ensurePreInsertionValidity "replaceChildren" node (Tree.container self) None
+    Tree.ensurePreInsertionValidity "replaceChildren" node self None
     Tree.replaceAll ctx (Some node) self
 
 /// "Scope-match a selectors string": the selector list, or a SyntaxError.

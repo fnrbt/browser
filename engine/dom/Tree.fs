@@ -118,12 +118,8 @@ let insert (ctx: VmDom.Context) (node: DomNode) (parent: DomNode) (child: DomNod
         if not suppress then Observers.queueTreeRecord parent nodes [] previous child
         afterInsert ctx parent nodes
 
-/// The container a node's children are inserted into: a template's content.
-let container (parent: DomNode) = VmDom.insertionContainer parent
-
 /// "Pre-insert".
 let preInsert (ctx: VmDom.Context) (operation: string) (node: DomNode) (parent: DomNode) (child: DomNode option) =
-    let parent = container parent
     ensurePreInsertionValidity operation node parent child
     let reference =
         match child with
@@ -137,7 +133,6 @@ let append (ctx: VmDom.Context) (node: DomNode) (parent: DomNode) = preInsert ct
 
 /// "Replace" `child` with `node` within `parent`.
 let replace (ctx: VmDom.Context) (child: DomNode) (node: DomNode) (parent: DomNode) =
-    let parent = container parent
     let parentKind = nodeKind parent
     if parentKind <> 9 && parentKind <> 11 && parentKind <> 1 then
         hierarchy<unit> "Failed to execute 'replaceChild' on 'Node': This node type does not support this method."
@@ -167,7 +162,6 @@ let replace (ctx: VmDom.Context) (child: DomNode) (node: DomNode) (parent: DomNo
 
 /// "Replace all" of `parent`'s children with `node` (none: just remove them).
 let replaceAll (ctx: VmDom.Context) (node: DomNode option) (parent: DomNode) =
-    let parent = container parent
     match node with
     | Some n -> adopt n (documentOf parent)
     | None -> ()
@@ -185,7 +179,6 @@ let replaceAll (ctx: VmDom.Context) (node: DomNode option) (parent: DomNode) =
 
 /// "Pre-remove".
 let preRemove (child: DomNode) (parent: DomNode) =
-    let parent = container parent
     if not (isChild parent child) then
         Binding.throwDomException<unit> "NotFoundError"
             "Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node."
@@ -228,6 +221,9 @@ let rec private copyState (original: DomNode) (copy: DomNode) =
         copyState a.Value b.Value
         a <- a.Value.nextSibling
         b <- b.Value.nextSibling
+    match original.templateContent, copy.templateContent with
+    | Some content, Some copied -> copyState content copied
+    | _ -> ()
 
 /// "Clone a node" into `document`.
 let clone (ctx: VmDom.Context) (node: DomNode) (document: DomNode) (deep: bool) : DomNode =
