@@ -212,6 +212,14 @@ let documentOf (node: DomNode) =
         | Some document -> document
         | None -> node
 
+/// DOM "is an HTML document": a document whose type is "html" (every document but one
+/// DOMImplementation.createDocument made, and the copies and template documents of such).
+let isHtmlDocument (document: DomNode) = not document.xmlDocument
+
+/// "In the HTML namespace and its node document is an HTML document": the elements whose tag and
+/// attribute names fold case (tagName, getAttribute, getElementsByTagName).
+let isHtmlElementInHtmlDocument (node: DomNode) = isHtmlElement node && isHtmlDocument (documentOf node)
+
 /// Advances the collections' version (their cached items are recomputed when next read).
 let changed () =
     let w = world ()

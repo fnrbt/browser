@@ -171,6 +171,31 @@ let private installCustomElements (realm: Binding.Realm) =
     Binding.setPrototype realm registry (Binding.prototypeOf realm "CustomElementRegistry")
     Binding.defineValue realm realm.Global "customElements" registry true false true
 
+/// DOMImplementation.createDocument (DOM §4.5.1) on document.implementation: an XML document
+/// (type "xml", content type application/xml), with the document element when the qualified name
+/// is not empty and the doctype when one is given.
+let private installCreateDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let implementation = JsInterop.get (JsInterop.ofShared ctx.Document) "implementation"
+    if JsInterop.valueKind implementation >= 6 then
+        Binding.defineValue realm implementation "createDocument"
+            (JsInterop.export3 "createDocument" 2 (fun _ argc ns qualifiedName doctype ->
+                Binding.requireArgumentCount "DOMImplementation" "createDocument" 2 argc
+                let document = createDocument ctx.Factory
+                document.xmlDocument <- true
+                let ns = Binding.toNullableString ns
+                let name = Binding.toDOMStringLegacyNull qualifiedName
+                let element =
+                    if name = "" then None
+                    else Some (Browser.DomImpl.Document.createElementNS ctx document ns name (JsInterop.undefined ()))
+                match Binding.toNullableNode "DocumentType" Binding.anyNode doctype with
+                | Some node -> Tree.append ctx node document |> ignore
+                | None -> ()
+                match element with
+                | Some e -> Tree.append ctx e document |> ignore
+                | None -> ()
+                JsInterop.ofShared document))
+            true true true
+
 let install (ctx: VmDom.Context) =
     let realm = Binding.createRealm owned
     installDomException realm
@@ -179,6 +204,7 @@ let install (ctx: VmDom.Context) =
     installExtras realm
     installCustomElements realm
     installHooks ctx
+    installCreateDocument realm ctx
     let document = JsInterop.ofShared ctx.Document
     for name in shadowedDocumentMembers do JsInterop.delete document name |> ignore
     let textPrototype = Binding.prototypeOf realm "Text"

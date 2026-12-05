@@ -231,6 +231,7 @@ let clone (ctx: VmDom.Context) (node: DomNode) (document: DomNode) (deep: bool) 
         Binding.throwDomException<DomNode> "NotSupportedError" "Failed to execute 'cloneNode' on 'Node': ShadowRoot nodes are not clonable."
     elif nodeKind node = 9 then
         let copied = createDocument ctx.Factory
+        copied.xmlDocument <- node.xmlDocument
         if deep then
             VmDom.withOwner ctx copied (fun () ->
                 for child in node.children do

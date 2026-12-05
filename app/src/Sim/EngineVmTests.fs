@@ -462,7 +462,7 @@ let private runPageConsole () =
 
 let runDomBindings () =
     let source = """<!doctype html><title>pending</title><body><div id=host><p id=a>A</p><!--c--><p id=b>B</p></div>
-        <template id=tpl><x-t></x-t><span>s</span><script>window.tplRan = 1</script></template>
+        <template id=tpl><x-t></x-t><span>s</span><script>window.tplRan = (window.tplRan || 0) + 1</script></template>
         <script>
         var failures = [];
         function t(name, expected, f) {
@@ -653,6 +653,19 @@ let runDomBindings () =
                 document.createElement('template').content.ownerDocument === inert, inert.nodeType,
                 inert.createElement('template').content.ownerDocument === inert, parsed.ownerDocument === inert,
                 parsed.querySelector('span').ownerDocument === inert].join(); });
+        // DOM "type" of a document: the template document is HTML like its document; an XML
+        // document (createDocument) keeps createElement's case and does not uppercase tagName.
+        t('document type html and xml', 'DIV,div,true,Root,Foo,Foo,null,p,A,null,X', function () {
+            var inert = document.createElement('template').content.ownerDocument;
+            var d = inert.createElement('DIV');
+            var x = document.implementation.createDocument(null, 'Root', null);
+            var e = x.createElement('Foo');
+            var c = x.cloneNode(false).createElement('A');
+            var h = x.createElementNS('http://www.w3.org/1999/xhtml', 'p');
+            h.setAttribute('X', '1');
+            return [d.tagName, d.localName, d.namespaceURI === 'http://www.w3.org/1999/xhtml',
+                x.documentElement.tagName, e.tagName, e.localName, String(e.namespaceURI), h.tagName,
+                c.tagName, String(h.getAttribute('x')), h.getAttributeNames()[0]].join(); });
         t('template importNode and adoptNode', 'true,true,1,true,0', function () {
             var tp = document.createElement('template'); tp.innerHTML = '<p>x</p><i></i>'; var inert = tp.content.ownerDocument;
             var copy = document.importNode(tp.content, true);
@@ -681,14 +694,24 @@ let runDomBindings () =
             var moved = tp.content.firstChild; document.adoptNode(moved); r.push(moved instanceof XT);
             document.body.appendChild(moved); r.push(moved instanceof XT && moved.up === true); moved.remove();
             return r.join(); });
-        t('template scripts never run', 'undefined,undefined', function () {
+        // HTML "prepare the script element" / script cloning steps: a parsed template's script was never
+        // started, so its import and the original itself run once inserted; innerHTML scripts are
+        // "already started" (fragment parser), and so is a clone of a script that ran.
+        t('template scripts run once inserted', 'undefined,undefined,1,2,1', function () {
+            var before = typeof window.tplRan;
             var tp = document.createElement('template'); tp.innerHTML = '<script>window.tplRan2 = 1<\/script>';
             document.body.appendChild(tp);
             var holder = document.body.appendChild(document.createElement('div'));
             holder.appendChild(document.importNode(tp.content, true));
-            holder.appendChild(document.importNode(document.getElementById('tpl').content, true));
+            var parsed = document.getElementById('tpl').content;
+            holder.appendChild(document.importNode(parsed, true));
+            var afterImport = window.tplRan;
+            holder.appendChild(parsed);
+            var afterMove = window.tplRan;
+            var ran = document.createElement('script'); ran.textContent = 'window.tplRuns = (window.tplRuns || 0) + 1';
+            holder.appendChild(ran); holder.appendChild(ran.cloneNode(true));
             holder.remove(); tp.remove();
-            return [typeof window.tplRan, typeof window.tplRan2].join(); });
+            return [before, typeof window.tplRan2, afterImport, afterMove, window.tplRuns].join(); });
         // Members whose QuoteLang VM implementation was removed: what a node, an element and the
         // document reach must be the F# binding, which rejects a foreign receiver with "Illegal
         // invocation" (the QuoteLang members answer otherwise: matchesSelector is the control).

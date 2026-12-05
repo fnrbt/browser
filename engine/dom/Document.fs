@@ -61,7 +61,11 @@ let private isOption (options: JsValue) =
 
 let createElement (ctx: VmDom.Context) (self: DomNode) (localName: string) (options: JsValue) =
     if not (validName true localName) then invalidName<unit> localName
-    Reactions.createElement ctx self (localName.ToLowerInvariant()) (Some htmlNamespace) (isOption options) true
+    // DOM createElement steps 2 and 4: lowercase in an HTML document; the HTML namespace in an
+    // HTML document (or an XHTML one, which we do not make), otherwise null.
+    let html = isHtmlDocument self
+    Reactions.createElement ctx self (if html then localName.ToLowerInvariant() else localName)
+        (if html then Some htmlNamespace else None) (isOption options) true
 
 let createElementNS (ctx: VmDom.Context) (self: DomNode) (ns: string option) (qualifiedName: string) (options: JsValue) =
     let ns, _, _ = validateAndExtract ns qualifiedName true
@@ -78,7 +82,7 @@ let createComment (ctx: VmDom.Context) (self: DomNode) (data: string) =
 
 let createAttribute (self: DomNode) (localName: string) : JsValue =
     if not (validName false localName) then invalidName<unit> localName
-    let name = localName.ToLowerInvariant()
+    let name = if isHtmlDocument self then localName.ToLowerInvariant() else localName
     JsInterop.ofShared
         (Attributes.newAttr { Qualified = name; Namespace = None; Prefix = None; Local = name } None "" self)
 

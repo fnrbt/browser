@@ -66,12 +66,18 @@ and [<Browser.SharedJsObject>] DomNode = {
     /// contents owner document"), made when its first template is. On that inert document:
     /// itself (a document made by that algorithm owns its templates' contents).
     mutable templateOwner: DomNode option
+    /// On a document: DOM "type" is "xml" (false: an HTML document). Decides createElement's
+    /// case folding and the uppercase tagName of HTML elements it owns.
+    mutable xmlDocument: bool
     mutable mediaResource: int
     mutable imageSource: string option
     mutable imageRequestKey: string option
     mutable imageCurrentKey: string option
     mutable imageCurrentDensity: float
     mutable imageStatus: int
+    /// HTML "already started" of a script element: set when the script is prepared (it ran or was
+    /// queued) and by the fragment parser (innerHTML, DOMParser); a clone copies it (HTML "cloning
+    /// steps" of script). A script with it set never runs again.
     mutable inertScript: bool
     hooks: MutationHooks
     /// First pre-splice order since layout. None on a fully dirty node: direct
@@ -213,6 +219,7 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       shadowStyles = None
       templateContent = None
       templateOwner = None
+      xmlDocument = false
       mediaResource = 0
       imageSource = None
       imageRequestKey = None
@@ -251,6 +258,7 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           shadowStyles = None
           templateContent = None
           templateOwner = None
+          xmlDocument = false
           mediaResource = 0
           imageSource = None
           imageRequestKey = None
@@ -284,6 +292,8 @@ and templateContentsOwner (f: NodeFactory) (document: DomNode) : DomNode =
             try createElementWithNamespace f "#document" Dom.HTML None []
             finally f.ownerDocument <- previous
         inert.templateOwner <- Some inert
+        // "If doc is an HTML document, mark new doc as an HTML document also."
+        inert.xmlDocument <- document.xmlDocument
         document.templateOwner <- Some inert
         inert
 
@@ -334,6 +344,7 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       shadowStyles = None
       templateContent = None
       templateOwner = None
+      xmlDocument = false
       mediaResource = 0
       imageSource = None
       imageRequestKey = None
@@ -389,6 +400,7 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                shadowStyles = None
                templateContent = None
                templateOwner = None
+               xmlDocument = false
                mediaResource = 0
                imageSource = None
                imageRequestKey = None

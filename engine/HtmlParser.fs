@@ -1070,15 +1070,9 @@ let private insertElementNs (b: Builder) (name: string) (ns: Namespace) (attrs: 
             attrs |> List.map (fun (k, v) -> (if k = "definitionurl" then "definitionURL" else k), v)
         else attrs
     let node = tbElem name ns attrs
-    // Script-created notifications run when the node is inserted. A script
-    // parsed inside template.content must be marked inert before that insert,
-    // and stays inert even if script later moves into the document tree.
-    if ns = HTML && name = "script" && stackHas b "template" then
-        match b.Doc.Context with
-        | Some ctx ->
-            node.Bind ctx
-            node.Backing.Value.inertScript <- true
-        | None -> ()
+    // A script parsed inside template contents is not prepared (it is not connected; HTML
+    // "prepare the script element" step 7 returns before "already started" is set), so a clone or
+    // import of it, or the node itself, runs once inserted into a document with a browsing context.
     let parent, reference = appropriatePlace b
     parent.Children.InsertBefore(reference, node)
     push b node
