@@ -1847,7 +1847,6 @@ let runAll () =
         (Some 16L)
 
     testStrictBaselineV4PerfMax "strict v4 named write IC slots are site-local"
-    testStrictBaselineV4PerfMax "strict v4 named write IC slots are site-local"
         "(function(){var a={x:0,a:1}; var b={y:1,x:0}; function wa(v){a.x=v;} function wb(v){b.x=v;} for(var i=0;i<200;i=i+1){wa(i); wb(i+1);} return a.x + ':' + b.x;})()"
         "199:200"
         (Some 12L)

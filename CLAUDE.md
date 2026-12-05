@@ -46,12 +46,13 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
 
 - Build: `dotnet build app/App.fsproj`
 - Run tests: `dotnet run --project app/App.fsproj -- --test` — runs every suite and prints a gate summary; exit 0 only when all pass.
-  Baseline with VM world-checkpoint tests (exit 1): sim 333/333, chrome 58/58, dom-fixture 9/13, storage 44/44, jsruntime 440/443 (2026-11-21).
-  A change must not lower any of these. Known failures: 3 DOM fixtures for surface the thin DOM dropped
-  (TextEncoder & co, getComputedStyle property access, canvas 2D) and a fourth; 3 IC counter tests (2 named-write, 1 named-read; right values, wrong counts).
-- JS runtime only: `-- --jsruntime-test` (440/443). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
-- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 891 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-11-21: total=891 pass=850 xfail=41 skipped=0, exit 0, about 45 s. Cases of category
+  Baseline (exit 1, devbir1 2026-12-05): sim 340/343, chrome 59/61, dom-fixture 10/14, storage 44/44, jsruntime 469/471.
+  A change must not lower any of these. Known failures: sim: grid minmax(0, fixed), nested flex rows linear in depth,
+  HtmlParser NULL replacement; chrome: timer host wake state, status bar hover text; 4 DOM fixtures (modern quotelang
+  dom handle / css declaration / canvas, thin dom P1 document API); 2 named-write IC counter tests (right values, wrong counts).
+- JS runtime only: `-- --jsruntime-test` (469/471). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
+- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 990 cases checked against Node
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-12-05: total=990 pass=950 xfail=40 skipped=0, exit 0, about 45 s. Cases of category
   `gc-stress` run with a collection every 4 KB and poisoning in the ordinary gate. Every case starts from a fresh runtime world;
   global object properties and declarative bindings cannot leak between cases. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every
   suspend and resume. An xfail that starts passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
@@ -59,7 +60,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   has no entry, `JS_RUNTIME_IMAGE_STATS=1` prints the count at capture; a case must not add one).
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
-  expectations in `HlTierExpectations`: pass=436 xfail=448 fail=2 skipped=5, exit 1 (2 known HL failures), about 60 s). Generators and async functions are
+  expectations in `HlTierExpectations`: pass=521 xfail=458 fail=6 skipped=5, exit 1 (6 known HL failures: setter-only-accessor-reads-undefined and 5 plain-coercion cases), about 60 s). Generators and async functions are
   baseline-only: the HL front-end rejects them ("suspendable function on HL tier: unsupported").
 - GC stress gate: `tools/gc-stress-gate.sh [interval]` (default 4096, about 5.5 minutes; 16384 about 2, 65536 about 1.5).
   It makes sure a runtime snapshot exists WITHOUT the knob, then runs the isolated conformance cases and
