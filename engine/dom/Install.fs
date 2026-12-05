@@ -123,24 +123,6 @@ let private installExtras (realm: Binding.Realm) =
         if name = "NodeList" || name = "DOMTokenList" then
             for method in [ "entries"; "keys"; "values"; "forEach" ] do
                 Binding.defineValue realm prototype method (JsInterop.get arrayPrototype method) true true true
-    // `instanceof`: this engine's Proxy does not forward [[GetPrototypeOf]] to its target, so
-    // the interface objects recognise their collections through @@hasInstance. (The engine's
-    // `instanceof` does not consult @@hasInstance yet either: js/Runtime.)
-    let hasInstance = JsInterop.get (JsInterop.get realm.Global "Symbol") "hasInstance"
-    for name, test in [ "NodeList", (fun v -> (Browser.DomImpl.NodeList.receiver v).IsSome)
-                        "HTMLCollection", (fun v -> (Browser.DomImpl.HTMLCollection.receiver v).IsSome)
-                        "NamedNodeMap", (fun v -> (Browser.DomImpl.NamedNodeMap.receiver v).IsSome)
-                        "DOMTokenList", (fun v -> (Browser.DomImpl.DOMTokenList.receiver v).IsSome) ] do
-        let ctor = JsInterop.get realm.Global name
-        let prototype = JsInterop.get ctor "prototype"
-        Binding.defineValueKey realm ctor hasInstance
-            (JsInterop.export1 "[Symbol.hasInstance]" 1 (fun _ _ value ->
-                if test value then JsInterop.ofBoolean true
-                elif JsInterop.valueKind value < 6 then JsInterop.ofBoolean false
-                else
-                    let isPrototypeOf = JsInterop.get prototype "isPrototypeOf"
-                    Binding.callWith isPrototypeOf prototype [ value ]))
-            false false false
     let tokenList = Binding.prototypeOf realm "DOMTokenList"
     Binding.defineValue realm tokenList "toString"
         (JsInterop.export0 "toString" 0 (fun this _ ->

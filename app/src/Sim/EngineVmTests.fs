@@ -504,11 +504,11 @@ let runDomBindings () =
         t('adoptNode/importNode', 'true,true,false,P,1', function () { var other = new DOMParser().parseFromString('<p>q</p>', 'text/html');
             var p = other.querySelector('p'), imported = document.importNode(p, true), adopted = document.adoptNode(p);
             return [imported.ownerDocument === document, adopted.ownerDocument === document, imported === p, imported.nodeName, imported.childNodes.length].join(); });
-        // Live collections, NamedNodeMap, DOMTokenList. (The engine's `instanceof` does not
-        // consult Symbol.hasInstance, nor its Proxy the target's prototype: checked directly.)
+        // Live collections, NamedNodeMap, DOMTokenList. `instanceof` goes through the Proxy's
+        // [[GetPrototypeOf]] (its target's prototype is the interface prototype).
         t('childNodes/children', '3,2,true,true,true,3,SPAN,true', function () { var d = document.createElement('div'), kids = d.childNodes, ch = d.children;
             d.innerHTML = '<p class="a b"></p>t<span class="a"></span>';
-            return [kids.length, ch.length, kids === d.childNodes, NodeList[Symbol.hasInstance](kids), HTMLCollection[Symbol.hasInstance](ch), kids[1].nodeType, ch.item(1).nodeName, ch[5] === undefined].join(); });
+            return [kids.length, ch.length, kids === d.childNodes, kids instanceof NodeList, ch instanceof HTMLCollection, kids[1].nodeType, ch.item(1).nodeName, ch[5] === undefined].join(); });
         t('live getElementsBy*', '2,3,1,2,P/SPAN/P,1,1,true', function () { var d = document.createElement('div');
             d.innerHTML = '<p class="a b" id=one></p>t<span class="a" name=two></span>';
             var byClass = d.getElementsByClassName('a'), byTag = d.getElementsByTagName('p'), r = [byClass.length];
@@ -518,7 +518,10 @@ let runDomBindings () =
             r.push(d.children.one === d.firstChild);
             return r.join(); });
         t('static querySelectorAll', '2,2,true', function () { var d = document.createElement('div'); d.innerHTML = '<i></i><i></i>';
-            var all = d.querySelectorAll('i'); d.removeChild(d.firstChild); return [all.length, [...all].length, NodeList[Symbol.hasInstance](all)].join(); });
+            var all = d.querySelectorAll('i'); d.removeChild(d.firstChild); return [all.length, [...all].length, all instanceof NodeList].join(); });
+        t('collection instanceof', 'true,true,false,false,false,false', function () { var d = document.createElement('div');
+            return [d.attributes instanceof NamedNodeMap, d.classList instanceof DOMTokenList, d.childNodes instanceof HTMLCollection,
+                d.children instanceof NodeList, NodeList.hasOwnProperty(Symbol.hasInstance), [] instanceof NodeList].join(); });
         t('querySelector syntax error', 'THROW SyntaxError', function () { return document.querySelector(''); });
         t('iteration', 'P|I|x-y|2', function () { var d = document.createElement('div'); d.innerHTML = '<p></p><i></i>'; var names = [];
             for (var n of d.childNodes) names.push(n.nodeName); d.childNodes.forEach(function () {});
