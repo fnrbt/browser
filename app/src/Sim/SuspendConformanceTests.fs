@@ -1386,6 +1386,9 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     c "ordinary-js" "with-nested-innermost-wins"
         """var o={x:'o',y:'oy'}, p={x:'p'}; var r=[]; with(o){ with(p){ r.push(x, y) } } with(o){ var f=function(){ with(p){ return x+y } }; r.push(f()) } with(p){ (function(){ with(o){ r.push(x) } })() } with(o){ with({}){ r.push(x) } } var x='g'; with(o){ with(p){ x='set' } } r.push(p.x, o.x); function h(x){ with(p){ return x } } r.push(h('param')); with(o){ let z='lz'; with({z:'oz'}){ r.push(z) } } log(r.join())"""
         "p,oy,poy,o,o,set,o,set,oz"
+    c "ordinary-js" "with-var-initializer-assigns-through-object"
+        """var o={x:1}; with(o){ var x=2; var y=3; var f=function(){}; } log(o.x); log(typeof x); log(y); log(f.name); log('f' in o); function g(){ var p={a:'pa'}; with(p){ var a='set', b='lb'; } return [p.a, typeof a, b].join(':'); } log(g()); var q={h:0}; with(q){ var h=function(){}; } log(q.h.name)"""
+        "2,undefined,3,f,false,set:undefined:lb,h"
     c "ordinary-js" "with-any-statement-body"
         """var o={x:1}; with(o) x = 2; with(o) if (x===2) log('if'); var n=0; with({a:3}) for(var i=0;i<a;i++) n++; log(o.x); log(n); with(o) log(x); with({k:'v'}) with({}) log(k)"""
         "if,2,3,2,v"
@@ -1436,7 +1439,7 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "'delete obj.name' (also object rest patterns): builtin obj_delete_by_name has no implementation (observed: Invalid primop: LowBuiltin obj_delete_by_name with 2 args)")
         yield! [ "private-cross-script-subclass"; "private-names-new-function-scripts"
                  "function-constructor-parameters-and-body" ]
-               |> List.map (fun name -> name, HlXfail "the second script is compiled at run time (indirect eval / new Function), which this tier hands to the baseline compiler (observed: TIER VIOLATION: the baseline compiler ran in SUSPEND_TIER=hl mode)")
+               |> List.map (fun name -> name, HlXfail "the second script is compiled at run time (indirect eval / new Function), which this tier hands to the baseline compiler (observed: TIER VIOLATION: the baseline compiler ran in SUSPEND_TIER=hl mode). Not contained to change: the HL/CPS compile (Compile.compileWithFunctionsCoreHlCps) keeps one program's lazy-compilation state (deferred bodies, function tables, lazy stubs) in process-wide tables it clears when it starts, so compiling a body on HL while the calling HL program runs would drop the caller's deferred functions; that state would first have to become per program")
         yield! [ "proxy-get-prototype-of-trap" ]
                |> List.map (fun name -> name, HlXfail "an Object.prototype method read through an object literal is undefined on the HL tier (observed: `P.isPrototypeOf(x)` throws 'Cannot read properties of undefined', also at the branch base)")
         yield! [ "undeclared-name-throws-reference-error" ]
