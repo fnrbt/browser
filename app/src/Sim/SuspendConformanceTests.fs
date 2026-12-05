@@ -1400,6 +1400,18 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     c "class-private" "private-field-fast-path-semantics"
         """class A { #v; #w = 2; static #s = 's'; get #acc(){ return 'g' + this.#w } set #acc(x){ this.#w = x * 10 } #m(){ return 'm' }   run(){ var r = []; r.push(this.#v); this.#v = undefined; r.push(this.#v); this.#v = null; r.push(this.#v); this.#v = 0; this.#v++; this.#v += 5; r.push(this.#v);     r.push(this.#acc); this.#acc = 3; r.push(this.#acc); r.push(this.#m()); r.push(A.#s); A.#s += '!'; r.push(A.#s); r.push(#w in this); return r.join(':') }   static read(o){ try { return o.#w } catch(e) { return e.constructor.name } }   static write(o){ try { o.#w = 1; return 'wrote' } catch(e) { return e.constructor.name } }   static callM(o){ try { o.#m = 1; return 'wrote' } catch(e) { return e.constructor.name } } } log(new A().run()); log(A.read({})); log(A.write({})); log(A.read(1)); log(A.write(null)); log(A.read(new A())); class B extends A { #w = 'b'; get(){ return this.#w } } var b = new B(); log(b.get() + A.read(b)); var arr = []; class Fn { constructor(o){ return o } } class Stamp extends Fn { #tag = 't'; static tag(o){ return o.#tag } } new Stamp(arr); log(Stamp.tag(arr)); var f = function(){}; new Stamp(f); log(Stamp.tag(f)); class C { #o = {k: 1}; bump(){ for (var i = 0; i < 1000; i++) { this.#o = {k: this.#o.k + 1} } return this.#o.k } } log(new C().bump());"""
         ":::6:g2:g30:m:s:s!:true,TypeError,TypeError,TypeError,TypeError,2,b2,t,t,1001"
+    c "class-private" "private-method-and-accessor-writes-throw"
+        """class A { #m() { return 1; } get #g() { return 2; } set #s(v) { this.out = v; } #f = function () { return 3; }; run() { var r = []; try { this.#m = 1; r.push("no-throw"); } catch (e) { r.push(e instanceof TypeError); } r.push(this.#m()); try { this.#g = 1; r.push("no-throw"); } catch (e) { r.push(e instanceof TypeError); } r.push(this.#g); try { r.push(this.#s); } catch (e) { r.push(e instanceof TypeError); } this.#s = 5; r.push(this.out); this.#f = function () { return 4; }; r.push(this.#f()); for (var i = 0; i < 3; i++) { try { this.#m = i; } catch (e) { r.push(i); } } return r.join(","); } static #sm() { return 9; } static srun() { try { A.#sm = 1; return "no-throw"; } catch (e) { return e instanceof TypeError; } } } log(new A().run() + ' ' + A.srun());"""
+        "true,1,true,2,true,5,4,0,1,2 true"
+    c "plain-accessor" "define-property-non-configurable-validation"
+        """function t(f) { try { f(); return 'ok'; } catch (e) { return e instanceof TypeError ? 'TE' : 'other:' + e; } } var r = []; var o = {}; function g1() { return 1; } function g2() { return 2; } Object.defineProperty(o, 'a', { get: g1, configurable: false }); r.push(t(function () { Object.defineProperty(o, 'a', { get: g2 }); })); r.push(t(function () { Object.defineProperty(o, 'a', { get: g1 }); })); r.push(t(function () { Object.defineProperty(o, 'a', { set: function () {} }); })); r.push(t(function () { Object.defineProperty(o, 'a', { configurable: true }); })); r.push(t(function () { Object.defineProperty(o, 'a', { enumerable: true }); })); r.push(t(function () { Object.defineProperty(o, 'a', { value: 1 }); })); Object.defineProperty(o, 'b', { value: 1, writable: false, configurable: false }); r.push(t(function () { Object.defineProperty(o, 'b', { writable: true }); })); r.push(t(function () { Object.defineProperty(o, 'b', { value: 2 }); })); r.push(t(function () { Object.defineProperty(o, 'b', { value: 1 }); })); r.push(t(function () { Object.defineProperty(o, 'b', { get: g1 }); })); r.push(o.b); Object.defineProperty(o, 'c', { value: 1, writable: true, configurable: false }); r.push(t(function () { Object.defineProperty(o, 'c', { value: 5 }); }), o.c); r.push(t(function () { Object.defineProperty(o, 'c', { writable: false }); })); r.push(t(function () { Object.defineProperty(o, 'c', { writable: true }); })); r.push(Reflect.defineProperty(o, 'b', { value: 3 }), Reflect.defineProperty(o, 'a', { get: g2 }), Reflect.defineProperty(o, 'b', { value: 1 }), Reflect.defineProperty(o, 'd', { value: 1 })); var f = Object.freeze({ x: 1, get y() { return 2; } }); r.push(Object.isFrozen(f), t(function () { Object.defineProperty(f, 'x', { value: 2 }); }), t(function () { Object.defineProperty(f, 'x', { value: 1 }); }), f.x); r.push(Reflect.defineProperty(f, 'z', { value: 1 }), t(function () { Object.defineProperty(f, 'z', { value: 1 }); }), Object.isFrozen(f)); var arr = []; Object.preventExtensions(arr); var fn = function () {}; r.push(Reflect.defineProperty([], 'k', { value: 1 }), Reflect.defineProperty(fn, 'k', { value: 1 }), fn.k); var s = {}; Object.defineProperty(s, 'p', { value: 1 }); Object.preventExtensions(s); r.push(Object.isFrozen(s), Object.isFrozen(Object.seal({ q: 1 })), Object.isFrozen(Object.preventExtensions({}))); log(r.join(','));"""
+        "TE,ok,TE,TE,TE,TE,TE,TE,ok,TE,1,ok,5,ok,TE,false,false,true,true,true,TE,ok,1,false,TE,true,true,true,1,true,false,true"
+    c "plain-finally" "try-literal-null-member-caught"
+        """try { null.x } catch (e) { log(e instanceof TypeError) } try { undefined.y = 1 } catch (e) { log(e instanceof TypeError) } function f() { try { return null.z } catch (e) { return 'caught' } finally { log('fin') } } log(f()); log('after')"""
+        "true,true,fin,caught,after"
+    c "function-meta" "fn-name-declarations-and-inferred"
+        """function f(a){} var a = function(){}; var o = { m(){}, p: () => {} }; class K { m(){} } log([f.name, a.name, o.m.name, o.p.name, K.name, K.prototype.m.name, (function(){}).name].join('|'))"""
+        "f|a|m|p|K|m|"
   ]
 
 /// Expectations of the HL/CPS tier (`SUSPEND_TIER=hl`), kept apart from the case table: the
@@ -1425,14 +1437,6 @@ module HlTierExpectations =
     /// Cases outside those categories, by name.
     let table : (string * HlStatus) list =
       [
-        yield! [ "delete-with-object-key" ]
-               |> List.map (fun name -> name, HlXfail "'delete o[k]' is not supported on the HL tier (observed: Invalid primop: LowBuiltin \"obj_delete_by_key\" with 2 args)")
-        yield! [ "object-rest-key-order"
-                 "assignment-to-members-and-object-rest"
-                 "delete-in-instanceof"
-                 "ic-data-holder-delete"
-                 "ic-getter-deleted" ]
-               |> List.map (fun name -> name, HlXfail "'delete obj.name' (also object rest patterns): builtin obj_delete_by_name has no implementation (observed: Invalid primop: LowBuiltin obj_delete_by_name with 2 args)")
         yield! [ "private-cross-script-subclass"; "private-names-new-function-scripts" ]
                |> List.map (fun name -> name, HlXfail "the second script is compiled at run time (indirect eval / new Function), which this tier hands to the baseline compiler (observed: TIER VIOLATION: the baseline compiler ran in SUSPEND_TIER=hl mode)")
         yield! [ "undeclared-name-throws-reference-error" ]
@@ -1498,28 +1502,13 @@ module HlTierExpectations =
         // since the result of an inline-cache property read is a GC root and the IC miss
         // and the arithmetic slow paths publish the function's roots (LowCodeGen:
         // "A property read through an inline cache is a safepoint", genArithSlowWithConversion).
-        yield! [ "computed-keys-get-set-delete" ]
-               |> List.map (fun name -> name, HlXfail "'delete o[k]' is not supported on the HL tier (observed: Invalid primop: LowBuiltin \"obj_delete_by_key\" with 2 args)")
         yield! [ "let-captured-per-iteration" ]
                |> List.map (fun name -> name, HlXfail "a 'for (let ...)' header binding is one binding for the whole loop, not one per iteration (observed: '3+3+3')")
-        yield! [ "runtime-type-errors"
-                 "runtime-error-through-finally" ]
-               |> List.map (fun name -> name, HlSkip "segfault (exit 139): property read on a literal null/undefined lexically inside a try")
         // ---- generated block: cases added with the plain-JS baseline fixes (HL tier) ----
         yield! [ "compound-and-update-on-nullish-throw"
-                 "computed-delete-readd-moves-to-end"
-                 "define-property-defaults-false"
-                 "delete-and-in-with-symbol-keys"
-                 "destructured-catch-with-defaults-and-rest"
                  "for-in-mutation-during"
-                 "getter-after-delete-of-backing-field"
-                 "getter-then-shape-change"
-                 "keys-delete-readd"
-                 "many-computed-with-deletes"
-                 "method-call-after-delete-at-warm-site"
-                 "read-after-delete-at-warm-site"
-                 "rest-order" ]
-               |> List.map (fun name -> name, HlXfail "'delete' is not supported on the HL tier (observed: Invalid primop: LowBuiltin obj_delete_by_name / obj_delete_by_key)")
+                 "keys-delete-readd" ]
+               |> List.map (fun name -> name, HlXfail "property order and for-in after delete differ from the baseline tier: a re-added key keeps its old position, a key deleted during for-in is still visited; and a compound assignment to a nullish base evaluates its right side (observed: 'a|b|c,a|c' for 'b|c|a,c|a', 'a|b|c' for 'a|c', 'true,true,true,no' for 'true,true,true,true')")
         yield! [ "boolean-contexts-do-not-call-valueof"
                  "computed-write-on-nullish-evaluation-order"
                  "computed-write-on-undefined-throws"
@@ -1530,8 +1519,6 @@ module HlTierExpectations =
                  "symbol-toprimitive-hints"
                  "valueof-returning-object-falls-back" ]
                |> List.map (fun name -> name, HlXfail "wrong result on the HL tier, not investigated (the HL tier has its own property, accessor and number paths)")
-        yield! [ "num-wide-keys" ]
-               |> List.map (fun name -> name, HlXfail "'delete obj[key]': observed 'Invalid primop: LowBuiltin \"obj_delete_by_key\" with 2 args' (the builtin has no implementation on this tier)")
         yield! [ "computed-accessor-names" ]
                |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Expected TComma but got TLBracket at line 2, column 25 near TLBracket")
         yield! [ "arguments-in-async-arrow-is-enclosing"
@@ -1546,13 +1533,8 @@ module HlTierExpectations =
         // ---- end of generated block ----
         // ---- shadowed-intrinsics: gaps of the HL tier itself, none of them in the
         // intrinsic calls (which this tier lowers: JsIRToHL `EIntrinsic`). ----
-        yield! [ "class-members-descriptor-pollution"
-                 "object-spread-defines-not-sets"
-                 "object-rest-object-assign-patched"
-                 "object-rest-local-object" ]
-               |> List.map (fun name -> name, HlXfail "`delete` does not compile on this tier: Invalid primop: LowBuiltin \"obj_delete_by_name\" with 2 args")
-        yield! [ "class-method-attributes-and-names" ]
-               |> List.map (fun name -> name, HlXfail "function names are dropped on this tier; observed: got 'true|false|true|false|true|undefined,undefined:undefined:undefined,0:0'")
+        yield! [ "object-spread-defines-not-sets" ]
+               |> List.map (fun name -> name, HlXfail "object spread sets through the prototype instead of defining own properties (observed: got 'proto:false:1', expected '1:true:0')")
         yield! [ "new-target-with-patched-constructor-property" ]
                |> List.map (fun name -> name, HlXfail "same gap as on baseline (new.target is this.constructor); observed: got 'false:true', expected 'true:true'")
         yield! [ "async-function-with-promise-shadowed-locally"
@@ -1578,18 +1560,13 @@ module HlTierExpectations =
                  "promise-all-iterables"
                  "gc-ctor-from-generators" ]
                |> List.map (fun name -> name, HlXfail unsupportedSuspension)
-        yield! [ "forof-delete-array-iterator"
-                 "pristine-delete-next-then-restore" ]
-               |> List.map (fun name -> name, HlXfail "`delete obj[key]` / `delete obj.name`: the builtins have no implementation on this tier (observed: Invalid primop: LowBuiltin \"obj_delete_by_key\" / \"obj_delete_by_name\" with 2 args)")
         yield! [ "iter-helpers-present" ]
                |> List.map (fun name -> name, HlXfail "same gap as on baseline (Iterator helpers are not implemented); observed: got 'undefined:undefined:undefined', expected 'function:function:function'")
         // ---- real-site-regressions: gaps of the HL tier itself (each reduced on that tier). ----
         // Cases added with the symbol-identity / spec-gap work.
-        yield! [ "array-index-own-property-hasown-and-in"
-                 "nullish-named-write-order"
-                 "nullish-computed-write-order"
-                 "symbol-in-and-delete" ]
-               |> List.map (fun name -> name, HlXfail "`delete` does not compile on this tier: Invalid primop: LowBuiltin \"obj_delete_by_key\" / \"obj_delete_by_name\" with 2 args")
+        yield! [ "nullish-named-write-order"
+                 "nullish-computed-write-order" ]
+               |> List.map (fun name -> name, HlXfail "the receiver, key and right side of an assignment to a nullish base are evaluated in another order than the spec's (observed: nullish-computed-write-order got 'no,key,rhs,true,...', expected 'true,key,rhs,true,...')")
         yield! [ "arguments-in-nested-async-arrows"
                  "generator-and-async-parameter-binding-at-call"
                  "then-getter-throws-async-and-await"
@@ -1649,20 +1626,13 @@ module HlTierExpectations =
         yield! [ "fn-tostring-nested-and-args" ]
                |> List.map (fun name -> name, HlXfail "observed: error: Variable 'arguments$16' used but not defined in func 'inner$26' (ident=(arguments,16))")
         yield! [ "fn-name-inference" ]
-               |> List.map (fun name -> name, HlXfail "observed: got '|||||||||||||', expected 'a|b|c|p|q|r|get s|t1|[desc]|x|e|||'")
+               |> List.map (fun name -> name, HlXfail "as on the baseline tier: a function under a computed key gets no name (observed: got 'a|b|c|p|q|r|get s|||x|e|||', expected 'a|b|c|p|q|r|get s|t1|[desc]|x|e|||')")
         yield! [ "fn-name-class-members" ]
-               |> List.map (fun name -> name, HlXfail "observed: got '|||||||', expected 'K|m|s|get g|set g|get sg|cm|K'")
-        yield! [ "fn-name-bound" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'bound |bound bound |2|0|bound |bound max|0', expected 'bound f|bound bound f|2|0|bound |bound max|0'")
-        yield! [ "fn-name-length-descriptors" ]
-               |> List.map (fun name -> name, HlXfail "observed: got ',false,false,true,2,false,false,true,true,true,true,false,0:1:0:true', expected 'f,false,false,true,2,false,false,true,true,true,true,false,0:1:0")
+               |> List.map (fun name -> name, HlXfail "a method under a computed key gets no name (observed: got 'K|m|s|get g|set g|get sg||K', expected 'K|m|s|get g|set g|get sg|cm|K')")
         yield! [ "class-super-js-parent-returns-existing-instance" ]
                |> List.map (fun name -> name, HlXfail "this tier's functions do not carry the page-function header fn_is_page_function looks for (as a function's name reads empty here, fn-name-bound), so a JS parent counts as built-in and its returned instance gets the derived prototype (observed: got 'true,false,true,2')")
-        yield! [ "ic-getter-on-function-prototype" ]
-               |> List.map (fun name -> name, HlXfail "a function's name reads empty on this tier, as in fn-name-bound (observed: got 'f:,g', expected 'f:foo,g')")
-        yield! [ "fn-name-redefine"
-                 "fn-name-delete" ]
-               |> List.map (fun name -> name, HlXfail "observed: error: Invalid primop: LowBuiltin 'obj_delete_by_name' with 2 args")
+        yield! [ "fn-name-delete" ]
+               |> List.map (fun name -> name, HlXfail "a function's name and length are not configurable own properties on this tier: delete leaves them (observed: got 'true,false,true,true,1', expected 'true,true,false,true,0')")
         yield! [ "fn-name-assign-ignored" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'x:9,nothrow', expected 'f:1,true'")
         yield! [ "fn-length-forms" ]
