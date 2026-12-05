@@ -134,14 +134,16 @@ let private reportTypeError (message: string) =
         Binding.construct w.Realm (JsInterop.get w.Realm.Global "TypeError") [ JsInterop.ofString message ]
     callReporting (JsInterop.get w.Realm.Global "reportError") w.Realm.Global [ error ] |> ignore
 
-/// "Upgrade an element" (HTML §4.13.5). Exceptions are reported.
-///
-/// The constructor is called with the element as `this`, not constructed: `super()` in this
-/// engine calls the parent constructor with the derived constructor's `this` and ignores what
-/// it returns (js/Lang/Parser.fs, rewriteClassSuper), so an element returned by the HTMLElement
-/// constructor would not become the instance. Called this way the chain of `super()` calls
-/// reaches HTMLElement with the element itself. (A derived class constructor has no class-call
-/// check of its own; the base class's is the HTMLElement constructor's.)
+/// Construct(C) with no arguments (Reflect.construct); an exception is reported and the result
+/// is `Failed`.
+let private constructReporting (ctor: JsValue) =
+    let w = world ()
+    let reflect = JsInterop.get w.Realm.Global "Reflect"
+    callReporting (JsInterop.get reflect "construct") reflect [ ctor; JsInterop.newArray 0 ]
+
+/// "Upgrade an element" (HTML §4.13.5). Exceptions are reported. The constructor is constructed
+/// with the element on the definition's construction stack: the HTML element constructor its
+/// `super()` reaches returns the element, and `super()` makes that `this`.
 let upgrade (element: DomNode) (definition: Definition) =
     let state = nodeState element
     let current = stateOf element
@@ -154,16 +156,19 @@ let upgrade (element: DomNode) (definition: Definition) =
                 [ JsInterop.ofString local; JsInterop.nullValue (); JsInterop.ofString value; Binding.ofStringOption ns ]
         if isConnected element then enqueueCallback element Connected []
         let self = JsInterop.ofShared element
-        let w = world ()
         definition.ConstructionStack <- self :: definition.ConstructionStack
-        Binding.setPrototype w.Realm self definition.Prototype
-        let result = callReporting definition.Constructor self []
+        let result = constructReporting definition.Constructor
         definition.ConstructionStack <- (match definition.ConstructionStack with _ :: rest -> rest | [] -> [])
-        if failed result then
+        let constructed =
+            if failed result then false
+            elif JsInterop.strictEquals result self then true
+            else
+                reportTypeError "Failed to upgrade a custom element: the constructor did not return the element (custom element constructors must call super() first and must not return a different object)."
+                false
+        if constructed then state.CeState <- CeState.custom
+        else
             state.CeDefinition <- None
             state.CeReactions <- []
-        else
-            state.CeState <- CeState.custom
 
 /// "Invoke custom element reactions" of an element queue.
 let invoke (queue: ResizeArray<DomNode>) =
@@ -267,8 +272,32 @@ let newElement (ctx: VmDom.Context) (document: DomNode) (qualifiedName: string) 
         | _ -> Dom.HTML
     VmDom.withOwner ctx document (fun () -> createElementWithNamespace ctx.Factory qualifiedName kind ns [])
 
+/// The custom element constructor run by a synchronous "create an element" returned `result`:
+/// an HTML element of the definition's local name in `document`, without attributes, children or
+/// parent (HTML "create an element", step 6.1.3), or None after reporting why not.
+let private checkConstructed (document: DomNode) (localName: string) (result: JsValue) : DomNode option =
+    if failed result then None
+    else
+        let w = world ()
+        let fail (message: string) =
+            let error =
+                Binding.construct w.Realm (JsInterop.get w.Realm.Global "DOMException")
+                    [ JsInterop.ofString ("Failed to create a custom element: " + message); JsInterop.ofString "NotSupportedError" ]
+            callReporting (JsInterop.get w.Realm.Global "reportError") w.Realm.Global [ error ] |> ignore
+            None
+        match JsInterop.tryShared<DomNode> result with
+        | Some element when isHtmlElement element ->
+            if not (Attributes.names element).IsEmpty then fail "the result must not have attributes"
+            elif element.firstChild.IsSome then fail "the result must not have children"
+            elif (treeParent element).IsSome then fail "the result must not have a parent"
+            elif not (obj.ReferenceEquals(documentOf element, document)) then fail "the result must be in the same document"
+            elif localNameOf element <> localName then fail "the result must have the same localName"
+            else Some element
+        | _ -> fail "the result must implement HTMLElement"
+
 /// "Create an element" (DOM §4.9). `synchronous`: run a definition's constructor now
-/// (document.createElement); otherwise an element with a definition is upgraded by a reaction.
+/// (document.createElement in the window's document); otherwise an element with a definition is
+/// upgraded by a reaction.
 let createElement (ctx: VmDom.Context) (document: DomNode) (qualifiedName: string) (ns: string option)
                   (isValue: string option) (synchronous: bool) : DomNode =
     let localName =
@@ -284,11 +313,15 @@ let createElement (ctx: VmDom.Context) (document: DomNode) (qualifiedName: strin
         state.CeState <- CeState.undefinedState
         if synchronous then upgrade element d else enqueueUpgrade element d
         element
-    | Some d when synchronous ->
-        let element = newElement ctx document qualifiedName ns
-        (nodeState element).CeState <- CeState.undefinedState
-        upgrade element d
-        element
+    | Some d when synchronous && obj.ReferenceEquals(document, ctx.Document) ->
+        // An autonomous custom element: Construct(C); the HTML element constructor makes the
+        // element. A failure gives an HTMLUnknownElement in the failed state.
+        match checkConstructed document localName (constructReporting d.Constructor) with
+        | Some element -> element
+        | None ->
+            let element = newElement ctx document qualifiedName ns
+            (nodeState element).CeState <- CeState.failed
+            element
     | Some d ->
         let element = newElement ctx document qualifiedName ns
         (nodeState element).CeState <- CeState.undefinedState
@@ -299,39 +332,39 @@ let createElement (ctx: VmDom.Context) (document: DomNode) (qualifiedName: strin
         if isValue.IsSome then (nodeState element).IsValue <- isValue
         element
 
-/// The HTMLElement constructor (HTML §3.2.3 "HTML element constructors"), reached by the
-/// `super()` chain of a custom element constructor that `upgrade` calls with the element as
-/// `this`, or constructed by `Reflect.construct(HTMLElement, args, NewTarget)` (compiled
-/// classes) while an element of NewTarget's definition is being upgraded: then it returns that
-/// element. `new MyElement()` outside an upgrade cannot make an element in this engine (see
-/// `upgrade`) and throws.
-let htmlElementConstructor (thisArg: JsValue) : JsValue =
+/// The HTML element constructors (HTML §3.2.3): HTMLElement and the element interfaces, as the
+/// `super()` of a custom element constructor reaches them. `thisArg` is the object `new` made
+/// for the custom element class (its prototype is NewTarget.prototype, which finds the
+/// definition). Outside an upgrade the constructor makes the element; during an upgrade it
+/// returns the element being upgraded. Either way `super()` makes the element `this`.
+/// `htmlElement`: the constructor is HTMLElement's (an autonomous custom element's); the
+/// other interfaces construct customized built-in elements.
+let htmlElementConstructor (htmlElement: bool) (thisArg: JsValue) : JsValue =
     let w = world ()
     let objectCtor = w.Realm.ObjectCtor
     let prototype =
         if JsInterop.valueKind thisArg >= 6 then Binding.callWith (JsInterop.get objectCtor "getPrototypeOf") objectCtor [ thisArg ]
         else JsInterop.undefined ()
-    let byElement =
-        match JsInterop.tryShared<DomNode> thisArg with
-        | Some element ->
-            match tryNodeState element with
-            | Some { CeDefinition = Some d } -> Some d
-            | _ -> None
-        | None -> None
-    let definition =
-        match byElement with
-        | Some d -> Some d
-        | None -> w.Definitions |> List.tryFind (fun d -> JsInterop.strictEquals d.Prototype prototype)
-    match definition with
+    match w.Definitions |> List.tryFind (fun d -> JsInterop.strictEquals d.Prototype prototype) with
     | None -> Binding.typeError<JsValue> "Illegal constructor"
     | Some definition ->
-        match definition.ConstructionStack with
-        | [] ->
-            Binding.typeError<JsValue>
-                "Failed to construct 'HTMLElement': this engine creates custom elements through document.createElement or the parser, not 'new'."
-        | top :: rest ->
-            if JsInterop.isNullOrUndefined top then
-                Binding.throwDomException<JsValue> "InvalidStateError" "Failed to construct 'HTMLElement': this instance is already constructed"
-            else
-                definition.ConstructionStack <- JsInterop.nullValue () :: rest
-                top
+        let autonomous = definition.Name = definition.LocalName
+        if autonomous <> htmlElement then Binding.typeError<JsValue> "Illegal constructor"
+        else
+            match definition.ConstructionStack with
+            | [] ->
+                let element = newElement w.Ctx w.Ctx.Document definition.LocalName (Some htmlNamespace)
+                let state = nodeState element
+                state.CeDefinition <- Some definition
+                state.CeState <- CeState.custom
+                if not autonomous then state.IsValue <- Some definition.Name
+                let self = JsInterop.ofShared element
+                Binding.setPrototype w.Realm self prototype
+                self
+            | top :: rest ->
+                if JsInterop.isNullOrUndefined top then
+                    Binding.throwDomException<JsValue> "InvalidStateError" "Failed to construct 'HTMLElement': this instance is already constructed"
+                else
+                    definition.ConstructionStack <- JsInterop.nullValue () :: rest
+                    Binding.setPrototype w.Realm top prototype
+                    top

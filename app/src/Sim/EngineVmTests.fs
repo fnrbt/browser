@@ -570,6 +570,31 @@ let runDomBindings () =
             d.innerHTML = '<x-a></x-a>'; return ce.concat([d.firstChild instanceof XA]).join(); });
         t('CE innerHTML disconnects', 'ctor:null,connected|disconnected', function () { var d = document.createElement('div'); document.body.appendChild(d);
             ce = []; d.innerHTML = '<x-a></x-a>'; var r = [ce.join()]; ce = []; d.innerHTML = ''; r.push(ce.join()); d.remove(); return r.join('|'); });
+        // Custom element construction (HTML element constructors): `new`, synchronous
+        // createElement and upgrades all construct the class; super() returns the element.
+        t('CE new', 'ctor:null,X-A,true,true,false,0|connected|disconnected', function () { ce = []; var n = new XA();
+            var r = [ce.concat([n.tagName, n instanceof XA, n instanceof HTMLElement, n.isConnected, n.attributes.length]).join()];
+            ce = []; document.body.appendChild(n); r.push(ce.join()); ce = []; n.remove(); r.push(ce.join()); return r.join('|'); });
+        t('CE new twice gives two elements', 'false,true', function () { var a1 = new XA(), a2 = new XA(); return [a1 === a2, a2 instanceof XA].join(); });
+        class XB extends HTMLElement { constructor() { super(); this.setAttribute('k', 'v'); } }
+        customElements.define('x-b', XB);
+        t('CE attributes in the constructor', 'v,true|X-B,false', function () { var n = new XB(), c = document.createElement('x-b');
+            return [n.getAttribute('k'), n instanceof XB].join() + '|' + [c.tagName, c instanceof XB].join(); });
+        var pendingC = document.body.appendChild(document.createElement('x-c'));
+        class XC extends HTMLElement { constructor() { super(); return document.createElement('div'); } }
+        t('CE constructor returning another element', 'true|DIV|X-C,false', function () { customElements.define('x-c', XC);
+            return [pendingC instanceof XC, new XC().nodeName, [document.createElement('x-c').tagName, document.createElement('x-c') instanceof XC].join()].join('|'); });
+        var twice = [], pendingD = document.body.appendChild(document.createElement('x-d'));
+        class XD extends HTMLElement { constructor() { super(); try { super(); twice.push('none'); } catch (e) { twice.push(e instanceof ReferenceError ? 'ReferenceError' : (e && e.name) || String(e)); } } }
+        t('CE second super()', 'InvalidStateError,true|ReferenceError', function () { customElements.define('x-d', XD); var r = [twice.concat([pendingD instanceof XD]).join()];
+            twice = []; new XD(); r.push(twice.join()); return r.join('|'); });
+        t('CE customized built-in', 'P,true,true|P,true|THROW TypeError', function () {
+            class XP extends HTMLParagraphElement {}
+            customElements.define('x-p', XP, { extends: 'p' });
+            var n = new XP(), c = document.createElement('p', { is: 'x-p' }), r = [n.tagName, n instanceof XP, n instanceof HTMLParagraphElement].join();
+            r += '|' + [c.tagName, c instanceof XP].join();
+            try { new (class extends HTMLDivElement {})(); r += '|none'; } catch (e) { r += '|THROW ' + e.name; }
+            return r; });
         // Members whose QuoteLang VM implementation was removed: what a node, an element and the
         // document reach must be the F# binding, which rejects a foreign receiver with "Illegal
         // invocation" (the QuoteLang members answer otherwise: matchesSelector is the control).

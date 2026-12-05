@@ -164,16 +164,27 @@ let private installExtras (realm: Binding.Realm) =
     Binding.attribute realm attr "ownerDocument" (fun this -> JsInterop.ofShared (self this).Document) None
     Binding.attribute realm attr "parentNode" (fun this -> ignore (self this); JsInterop.nullValue ()) None
 
-/// The HTMLElement interface object becomes the custom element constructor (keeping the
-/// prototype every HTML element has); window.customElements becomes the F# registry.
+/// The HTML element interface objects (HTMLElement, HTMLParagraphElement, ...) become the HTML
+/// element constructors (HTML §3.2.3) that custom element constructors reach through `super()`,
+/// keeping the prototypes HTML elements have; window.customElements becomes the F# registry.
 let private installCustomElements (realm: Binding.Realm) =
-    let existing = JsInterop.get realm.Global "HTMLElement"
-    let prototype = JsInterop.get existing "prototype"
-    let ctor = JsInterop.export "HTMLElement" 0 (fun this _ -> Reactions.htmlElementConstructor this)
-    Binding.defineValue realm ctor "prototype" prototype false false false
-    Binding.defineValue realm prototype "constructor" ctor true false true
-    Binding.setPrototype realm ctor (JsInterop.get realm.Global "Element")
-    Binding.defineValue realm realm.Global "HTMLElement" ctor true false true
+    let replace (name: string) (htmlElement: bool) (parent: JsValue) =
+        let existing = JsInterop.get realm.Global name
+        let prototype = JsInterop.get existing "prototype"
+        let ctor = JsInterop.export name 0 (fun this _ -> Reactions.htmlElementConstructor htmlElement this)
+        Binding.defineValue realm ctor "prototype" prototype false false false
+        Binding.defineValue realm prototype "constructor" ctor true false true
+        Binding.setPrototype realm ctor parent
+        Binding.defineValue realm realm.Global name ctor true false true
+        ctor
+    let htmlElement = replace "HTMLElement" true (JsInterop.get realm.Global "Element")
+    let names = Binding.callWith (JsInterop.get realm.ObjectCtor "getOwnPropertyNames") realm.ObjectCtor [ realm.Global ]
+    for i in 0 .. JsInterop.arrayLength names - 1 do
+        let name = JsInterop.toString (JsInterop.getIndex names i)
+        if name.StartsWith "HTML" && name.EndsWith "Element" && name <> "HTMLElement"
+           && JsInterop.isCallable (JsInterop.get realm.Global name)
+           && JsInterop.valueKind (JsInterop.get (JsInterop.get realm.Global name) "prototype") >= 6 then
+            replace name false htmlElement |> ignore
     let registry = JsInterop.ofShared ({ Global = realm.Global } : Browser.DomImpl.CustomElementRegistry.RegistryState)
     Binding.setPrototype realm registry (Binding.prototypeOf realm "CustomElementRegistry")
     Binding.defineValue realm realm.Global "customElements" registry true false true
