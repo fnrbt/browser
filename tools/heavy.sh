@@ -5,7 +5,8 @@
 #   tools/heavy.sh [-t seconds] [-m GiB] <command> [args...]
 #
 # At most HEAVY_SLOTS jobs (default 4) run at once, across all worktrees and agents; the others wait in line. A job starts
-# only when MemAvailable covers all admitted caps, its own cap, and 2 GiB of headroom. Each scope forbids swap;
+# only when MemAvailable plus HEAVY_EXTRA_GIB (default 6, balloon room) covers what admitted jobs may still grow
+# (cap minus current use), its own cap, and 1 GiB of headroom. Each scope forbids swap;
 # past its cap it is killed, not paged out. -t limits the run time once started (default 3600), -m the memory (default 8).
 # Nested calls (a gate script that calls this) run directly inside the slot they already hold.
 # --owned PARENT-PID SECONDS -m GiB command... (browser cold compiler): do not
