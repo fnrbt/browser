@@ -1671,6 +1671,10 @@ module HlTierExpectations =
         yield! [ "ic-own-getter-on-global-with-setter"
                  "ic-own-getter-write-site-same-name" ]
                |> List.map (fun name -> name, HlXfail "an assignment to an accessor property does not call its setter on this tier, as in setter-only-accessor-reads-undefined (observed: got '60,0' and '0,0': the getters run, the setter never)")
+        yield! [ "class-super-fields-on-returned-object"; "class-super-extends-error"; "class-super-extends-array" ]
+               |> List.map (fun name -> name, HlXfail "fails on the baseline tier too (xfail there): private fields are enumerable numeric keys, `extends Error` lacks the Error brand, `new` of an Array subclass throws")
+        yield! [ "class-super-js-parent-returns-existing-instance" ]
+               |> List.map (fun name -> name, HlXfail "this tier's functions do not carry the page-function header fn_is_page_function looks for (as a function's name reads empty here, fn-name-bound), so a JS parent counts as built-in and its returned instance gets the derived prototype (observed: got 'true,false,true,2')")
         yield! [ "ic-getter-on-function-prototype" ]
                |> List.map (fun name -> name, HlXfail "a function's name reads empty on this tier, as in fn-name-bound (observed: got 'f:,g', expected 'f:foo,g')")
         yield! [ "fn-name-redefine"
