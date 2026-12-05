@@ -1806,6 +1806,21 @@ let runAll () =
         None
         (Some 64L)
 
+    // A method that increments a field in a loop, called twice (the scaled-down form of two
+    // 10M-iteration calls that ran past the execution budget): every write used to miss its
+    // inline cache, because the populate builtin read its arguments one slot off.
+    testStrictBaselineV4PerfMax "strict v4 named write IC hits for a field incremented in a method called twice"
+        "(function(){class Q { constructor(){ this._x = 0 } run(n){ for (let i = 0; i < n; i++) this._x++; return this._x } } var a = new Q().run(20000); var b = new Q().run(20000); return a + ':' + b;})()"
+        "20000:20000"
+        None
+        (Some 64L)
+
+    testStrictBaselineV4PerfMax "strict v4 named write IC hits for a class field incremented in a method called twice"
+        "(function(){class Q { _x = 0; run(n){ for (let i = 0; i < n; i++) this._x++; return this._x } } var a = new Q().run(20000); var b = new Q().run(20000); return a + ':' + b;})()"
+        "20000:20000"
+        None
+        (Some 64L)
+
     testStrictBaselineV4PerfMax "strict v4 computed write IC caches dynamic-map fields"
         "(function(){var o={base:1}; var k='dyn'+'Key'; o[k]=0; function write(v){o[k]=v;} for(var i=0;i<50000;i=i+1){write(i);} return o.dynKey+':'+Object.keys(o).sort().join(',');})()"
         "49999:base,dynKey"
