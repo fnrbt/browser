@@ -24,8 +24,20 @@ if [[ ${1:-} == --owned ]]; then
         "$parent" "$seconds" bash "$0" -n -t "$seconds" "$@"
 fi
 
+# Per-machine settings (a sourced shell file, absent by default): HEAVY_SLOTS (jobs at once,
+# default 4), HEAVY_EXTRA_GIB (balloon room, default 6), HEAVY_DEFAULT_GIB (cap when -m is
+# not given, default 8). The environment wins over the file.
+heavyConf=${HEAVY_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/browser-heavy.conf}
+if [[ -f $heavyConf ]]; then
+    eval "$(env -i bash -c 'source "$1" >/dev/null 2>&1; for v in HEAVY_SLOTS HEAVY_EXTRA_GIB HEAVY_DEFAULT_GIB; do [[ -n ${!v-} ]] && printf "%s=%q\n" "conf_$v" "${!v}"; done' _ "$heavyConf")"
+    : "${HEAVY_SLOTS:=${conf_HEAVY_SLOTS-}}" "${HEAVY_EXTRA_GIB:=${conf_HEAVY_EXTRA_GIB-}}" "${HEAVY_DEFAULT_GIB:=${conf_HEAVY_DEFAULT_GIB-}}"
+    [[ -n $HEAVY_SLOTS ]] || unset HEAVY_SLOTS
+    [[ -n $HEAVY_EXTRA_GIB ]] || unset HEAVY_EXTRA_GIB
+    [[ -n $HEAVY_DEFAULT_GIB ]] || unset HEAVY_DEFAULT_GIB
+fi
+
 timeoutSecs=3600
-capGiB=8
+capGiB=${HEAVY_DEFAULT_GIB:-8}
 nowait=
 while getopts "nt:m:" opt; do
     case "$opt" in
