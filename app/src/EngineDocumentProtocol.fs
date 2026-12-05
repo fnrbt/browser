@@ -54,11 +54,13 @@ let writeCommand (w: W.Writer) command =
     | App.BrowserDomBridge.VmNavigate (kind, url) -> w.Byte 1; W.writeInt w kind; W.writeString w url
     | App.BrowserDomBridge.VmHistory (kind, delta, url) -> w.Byte 2; W.writeInt w kind; W.writeInt w delta; W.writeString w url
     | App.BrowserDomBridge.VmScroll (relative, x, y) -> w.Byte 3; W.writeBool w relative; W.writeFloat w x; W.writeFloat w y
+    | App.BrowserDomBridge.VmSubmit (url, contentType, body) -> w.Byte 4; W.writeString w url; W.writeString w contentType; W.writeString w body
 let readCommand (r: W.Reader) =
     match r.Byte() with
     | 1 -> App.BrowserDomBridge.VmNavigate (W.readInt r, W.readString r)
     | 2 -> App.BrowserDomBridge.VmHistory (W.readInt r, W.readInt r, W.readString r)
     | 3 -> App.BrowserDomBridge.VmScroll (W.readBool r, W.readFloat r, W.readFloat r)
+    | 4 -> App.BrowserDomBridge.VmSubmit (W.readString r, W.readString r, W.readString r)
     | _ -> raise (InvalidDataException("Invalid window command"))
 
 type Stats = { ManagedAllocatedBytes: int64; MinorCollections: int64; FullCollections: int64 }

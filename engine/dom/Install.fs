@@ -20,7 +20,7 @@ let private eventInterfaces =
 let private owned =
     [ "CharacterData"; "Text"; "Comment"; "MutationObserver"; "MutationRecord"; "CustomElementRegistry"
       "NodeList"; "HTMLCollection"; "NamedNodeMap"; "DOMTokenList"; "Attr"
-      "AbortController"; "AbortSignal"; "SVGElement" ] @ eventInterfaces
+      "AbortController"; "AbortSignal"; "SVGElement"; "HTMLFormElement" ] @ eventInterfaces
 
 /// Own properties the QuoteLang surface puts on the document node that would hide the
 /// Document, Node and ParentNode members F# now defines on the prototypes.
@@ -88,7 +88,9 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
           Swallow = JsInterop.export1 "swallow" 1 (fun _ _ _ -> JsInterop.undefined ())
           PendingErrors = []; Reporter = Events.reportError
           CurrentEvent = JsInterop.undefined (); HostTask = false; CallbackDepth = 0
-          FollowHyperlink = ignore; MicrotaskCheckpoint = ignore; ClickInProgress = [] }
+          FollowHyperlink = ignore; MicrotaskCheckpoint = ignore; ClickInProgress = []
+          SubmitForm = (fun _ _ _ _ -> ()); FiringSubmission = []; EditingControls = false
+          FormDefaults = System.Collections.Generic.Dictionary<int, string option * bool>() }
     setWorld world
     world.NotifyTask <- Observers.createNotifyTask ()
     world.BackupTask <- Reactions.createBackupTask ()
@@ -225,6 +227,7 @@ let install (ctx: VmDom.Context) =
     // Elements whose interface F# defines and the QuoteLang surface does not give them.
     let svgPrototype = Binding.prototypeOf realm "SVGElement"
     let framesetPrototype = Binding.prototypeOf realm "HTMLFrameSetElement"
+    let formPrototype = Binding.prototypeOf realm "HTMLFormElement"
     let assign (node: DomNode) =
         match node.kind with
         | TextNode _ -> Binding.setPrototype realm (JsInterop.ofShared node) textPrototype
@@ -233,6 +236,8 @@ let install (ctx: VmDom.Context) =
             if node.namespaceUri = Some svgNamespace then Binding.setPrototype realm (JsInterop.ofShared node) svgPrototype
             elif isHtmlElement node && localNameOf node = "frameset" then
                 Binding.setPrototype realm (JsInterop.ofShared node) framesetPrototype
+            elif isHtmlElement node && localNameOf node = "form" then
+                Binding.setPrototype realm (JsInterop.ofShared node) formPrototype
             Events.elementCreated node
         | _ -> ()
     let previous = ctx.Factory.created

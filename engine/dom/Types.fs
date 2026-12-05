@@ -272,6 +272,16 @@ type World = {
     mutable MicrotaskCheckpoint: unit -> unit
     /// The elements whose click() runs (HTML "click in progress flag").
     mutable ClickInProgress: DomNode list
+    /// Navigates for a form submission (method "get" or "post", the action as the form gives
+    /// it, the content type and the body; for get the body is the query): set by the host.
+    mutable SubmitForm: string -> string -> string -> string -> unit
+    /// Forms whose submit event is being fired ("firing submission events").
+    mutable FiringSubmission: DomNode list
+    /// Set while the engine changes a control's state (activation, reset): not a default.
+    mutable EditingControls: bool
+    /// What a form reset restores: an input's or option's value and checkedness (selectedness)
+    /// when it was made, by node id (Forms.recordDefaults).
+    FormDefaults: System.Collections.Generic.Dictionary<int, string option * bool>
 }
 
 let mutable private current: World option = None

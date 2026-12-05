@@ -1064,6 +1064,117 @@ let runDomEvents () =
         eprintfn "FAIL engine-vm dom events: %s" ex.Message
         false
 
+/// Form submission (HTML §4.10.21), reset and label activation in the F# DOM: the entry list and
+/// its encodings reach the host as window commands (GET a navigation with the query, POST a
+/// submission with the body); implicit submission from the host's Enter.
+let runFormSubmission () =
+    let source = """<!doctype html><title>pending</title><body>
+        <form id=f1 action="/search?old=1#frag" method=get>
+          <input name=q value="a b&amp;c=é">
+          <input type=checkbox name=c1 value=v1 checked><input type=checkbox name=c2>
+          <input type=radio name=r value=r1><input type=radio name=r value=r2 checked>
+          <select name=s><option>one</option><option selected value=2>two</option></select>
+          <select name=m multiple><option selected>x</option><option selected> y </option><option>z</option></select>
+          <textarea name=t>line1
+line2</textarea>
+          <input name=d disabled value=no><fieldset disabled><input name=fd value=no></fieldset>
+          <input type=hidden name=_charset_><button name=b1 value=one>B1</button><button name=b2 value=two id=b2>B2</button>
+          <input type=reset id=rst>
+        </form>
+        <form id=f2 action="https://example.invalid/post" method=post><input name=a value="1&amp;2"><input name=n value="x y"></form>
+        <form id=f3 action="https://example.invalid/mp" method=post enctype="multipart/form-data"><input name='na"me' value=v></form>
+        <form id=f4 action="https://example.invalid/tp" method=post enctype="text/plain"><input name=k value=v><button id=b4 formmethod=get formaction="https://example.invalid/override">x</button></form>
+        <form id=f5 action="https://example.invalid/enter"><input id=field name=e value=typed style="position:absolute;left:10px;top:200px;width:200px;height:30px"><input type=submit name=go value=Go></form>
+        <form id=f6><label id=lab for=cbx>Label</label><input type=checkbox id=cbx name=cb></form>
+        <script>
+        var failures = [];
+        function t(name, expected, f) {
+            var r;
+            try { r = String(f()); } catch (e) { r = 'THROW ' + (e && e.name) + ' ' + (e && e.message); }
+            if (r !== expected) failures.push(name + ': got ' + r + ' expected ' + expected);
+        }
+        function $(id) { return document.getElementById(id); }
+        t('interfaces', 'true,false,function,function', function () {
+            return [$('f1') instanceof HTMLFormElement, $('b2') instanceof HTMLFormElement, typeof $('f1').requestSubmit, typeof $('b2').click].join(); });
+        t('reset restores the defaults', 'false,true|true,false|reset:true', function () {
+            var c1 = document.querySelector('[name=c1]'), c2 = document.querySelector('[name=c2]'), r = [];
+            c1.click(); c2.click(); r.push([c1.hasAttribute('checked'), c2.hasAttribute('checked')].join());
+            var cancel = function (e) { e.preventDefault(); };
+            $('f1').addEventListener('reset', cancel); $('rst').click(); $('f1').removeEventListener('reset', cancel);
+            var seen = '';
+            $('f1').addEventListener('reset', function (e) { seen = 'reset:' + e.isTrusted; });
+            $('rst').click();
+            r.push([c1.hasAttribute('checked'), c2.hasAttribute('checked')].join(), seen);
+            return r.join('|'); });
+        t('label activation', 'true,false', function () {
+            $('lab').click(); var a = $('cbx').hasAttribute('checked');
+            $('cbx').click(); return [a, $('cbx').hasAttribute('checked')].join(); });
+        t('requestSubmit errors', 'NotFoundError,TypeError', function () {
+            var r = [];
+            try { $('f2').requestSubmit($('b2')); } catch (e) { r.push(e.name); }
+            try { $('f2').requestSubmit($('f2').querySelector('input')); } catch (e) { r.push(e.name); }
+            return r.join(); });
+        var submits = [];
+        ['f1', 'f2', 'f3', 'f4'].forEach(function (id) {
+            $(id).addEventListener('submit', function (e) { submits.push(id + ':' + (e.submitter ? e.submitter.id || e.submitter.tagName : 'null')); }); });
+        document.addEventListener('keydown', function (e) {
+            if (e.key !== 'q') return;
+            $('b2').click();
+            $('f2').requestSubmit();
+            $('f3').submit();
+            $('b4').click();
+            $('f4').requestSubmit();
+            var cancel = function (e) { e.preventDefault(); };
+            $('f2').addEventListener('submit', cancel); $('f2').requestSubmit(); $('f2').removeEventListener('submit', cancel);
+            t('submit events', 'f1:b2,f2:null,f4:b4,f4:null,f2:null', function () { return submits.join(); });
+            document.title = failures.length ? failures.join(' || ') : 'ok';
+        });
+        </script></body>"""
+    try
+        App.EngineVm.configureVm()
+        let doc =
+            match App.EngineVm.tryOpenDocument("https://example.invalid/forms", source) with
+            | Ok d -> d
+            | Error why -> failwith why
+        try
+            for _ in 1 .. 3 do
+                doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                doc.Pump()
+            doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+            // Implicit submission: Enter in a field of a form with a submit button.
+            doc.Input(Browser.VmWire.PointerDown(30.0, 210.0)) |> ignore
+            doc.Input(Browser.VmWire.PointerUp(30.0, 210.0)) |> ignore
+            doc.Input(Browser.VmWire.KeyDown("x", false, false)) |> ignore
+            doc.Input(Browser.VmWire.KeyDown("Enter", false, false)) |> ignore
+            doc.Input(Browser.VmWire.KeyDown("q", false, false)) |> ignore
+            let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            let boundary = "----BrowserFormBoundary7MA4YWxkTrZu0gW"
+            let expected =
+                [ App.BrowserDomBridge.VmNavigate(1, "https://example.invalid/enter?e=typedx&go=Go")
+                  App.BrowserDomBridge.VmNavigate(1, "https://example.invalid/search?q=a+b%26c%3D%C3%A9&c1=v1&r=r2&s=2&m=x&m=y&t=line1%0D%0Aline2&_charset_=UTF-8&b2=two#frag")
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/post", "application/x-www-form-urlencoded", "a=1%262&n=x+y")
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/mp", "multipart/form-data; boundary=" + boundary,
+                                                "--" + boundary + "\r\nContent-Disposition: form-data; name=\"na%22me\"\r\n\r\nv\r\n--" + boundary + "--\r\n")
+                  App.BrowserDomBridge.VmNavigate(1, "https://example.invalid/override?k=v")
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/tp", "text/plain", "k=v\r\n") ]
+            let commands =
+                doc.TakeWindowCommands()
+                |> List.filter (function App.BrowserDomBridge.VmNavigate _ | App.BrowserDomBridge.VmSubmit _ -> true | _ -> false)
+            let failures =
+                [ if title <> "ok" then yield! title.Split(" || ")
+                  if commands <> expected then
+                      yield sprintf "window commands: got %A expected %A" commands expected ]
+            if failures.IsEmpty then
+                printfn "PASS engine-vm form submission"
+                true
+            else
+                for failure in failures do eprintfn "FAIL engine-vm form submission: %s" failure
+                false
+        finally doc.Dispose()
+    with ex ->
+        eprintfn "FAIL engine-vm form submission: %s" ex.Message
+        false
+
 /// Observe the real tag-17 requests, not JS property access counts. Forward every
 /// request to the production broker; the fixture and both document URLs are local inputs.
 let private checkLocationComponents () =

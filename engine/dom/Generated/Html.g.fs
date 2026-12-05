@@ -938,6 +938,22 @@ let installHTMLBodyElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "unload")
         (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "unload" value))
 
+let installHTMLFormElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLFormElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.operation0 realm target "submit" 0 (fun this argc ->
+        argc |> ignore
+        Browser.DomImpl.HTMLFormElement.submit (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)
+        JsInterop.undefined ())
+    Binding.operation1 realm target "requestSubmit" 0 (fun this argc a0 ->
+        argc |> ignore
+        Browser.DomImpl.HTMLFormElement.requestSubmit (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (let v = a0 in if Binding.isUndefined v then None else (Binding.toNullableNode "HTMLElement" Browser.DomImpl.HTMLElement.is v))
+        JsInterop.undefined ())
+    Binding.operation0 realm target "reset" 0 (fun this argc ->
+        argc |> ignore
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.reset (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this))
+        JsInterop.undefined ())
+
 let installHTMLFrameSetElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "HTMLFrameSetElement" (Some "HTMLElement") 0 (None)
     ctx |> ignore
@@ -1015,4 +1031,5 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installWindow realm ctx
     installHTMLElement realm ctx
     installHTMLBodyElement realm ctx
+    installHTMLFormElement realm ctx
     installHTMLFrameSetElement realm ctx

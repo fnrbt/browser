@@ -301,22 +301,11 @@ let private appendToPath (event: EventState) (item: Target) (shadowAdjustedTarge
 
 // ---- invoking listeners ---------------------------------------------------------------------------
 
-let private formAssociated =
-    [ "button"; "fieldset"; "input"; "object"; "output"; "select"; "textarea"; "img" ]
-
-/// The form owner of a form-associated element: its nearest form ancestor.
+/// The form owner of a form-associated element, or null.
 let private formOwner (element: DomNode) : JsValue =
-    if isHtmlElement element && List.contains (localNameOf element) formAssociated then
-        let mutable current = element.parent
-        let mutable form = None
-        while form.IsNone && current.IsSome do
-            let c = current.Value
-            if isHtmlElement c && localNameOf c = "form" then form <- Some c
-            current <- c.parent
-        match form with
-        | Some f -> JsInterop.ofShared f
-        | None -> JsInterop.nullValue ()
-    else JsInterop.nullValue ()
+    match Forms.formOwnerNode element with
+    | Some form -> JsInterop.ofShared form
+    | None -> JsInterop.nullValue ()
 
 /// Compiles the body of an event handler content attribute (HTML "getting the current value of
 /// the event handler"): the engine's CreateDynamicFunction (JsInterop.dynamicFunctionCreator)
@@ -496,37 +485,51 @@ let construct (iface: string) (eventType: string) (init: JsValue) : EventState =
 
 // ---- activation behaviour --------------------------------------------------------------------------
 
-/// The input element's type, lowercased ("text" when it has none).
-let private inputType (node: DomNode) = (defaultArg (getAttribute node "type") "text").ToLowerInvariant()
+let private inputType (node: DomNode) = Forms.inputType node
 
 let private isElementNamed (node: DomNode) (name: string) = isHtmlElement node && localNameOf node = name
 
-/// A submit button (HTML §4.10.18.6): an input of type submit or image, a button of type submit
-/// (the missing and invalid value default).
-let private isSubmitButton (node: DomNode) =
-    if isElementNamed node "input" then
-        let t = inputType node
-        t = "submit" || t = "image"
-    elif isElementNamed node "button" then
-        let t = (defaultArg (getAttribute node "type") "submit").ToLowerInvariant()
-        t <> "button" && t <> "reset"
-    else false
+let private isSubmitButton (node: DomNode) = Forms.isSubmitButton node
+
+/// The labelable elements (HTML §4.10.2).
+let private isLabelable (node: DomNode) =
+    isHtmlElement node
+    && (List.contains (localNameOf node) [ "button"; "meter"; "output"; "progress"; "select"; "textarea" ]
+        || (isElementNamed node "input" && inputType node <> "hidden"))
+
+/// A label's labeled control: the labelable element its for attribute names (in its tree), or
+/// its first labelable descendant.
+let labeledControl (label: DomNode) : DomNode option =
+    match getAttribute label "for" with
+    | Some id ->
+        Forms.descendants (rootOf label) |> List.tryFind (fun n -> getAttribute n "id" = Some id) |> Option.filter isLabelable
+    | None -> Forms.descendants label |> List.tryFind isLabelable
 
 /// The activation behaviour an element has (HTML: `a` and `area` with href, checkboxes and
-/// radio buttons, submit buttons; a disabled control has none).
+/// radio buttons, submit and reset buttons, labels; a disabled control has none).
 let private hasActivationBehaviour (target: Target) =
     match target with
     | NodeTarget node when nodeKind node = 1 && isHtmlElement node ->
-        if (getAttribute node "disabled").IsSome && (isElementNamed node "input" || isElementNamed node "button") then false
+        if Forms.isButton node || isElementNamed node "input" then
+            not (Forms.isDisabled node)
+            && (isSubmitButton node || Forms.isResetButton node
+                || (isElementNamed node "input" && (inputType node = "checkbox" || inputType node = "radio")))
         elif isElementNamed node "a" || isElementNamed node "area" then (getAttribute node "href").IsSome
-        elif isElementNamed node "input" then
-            let t = inputType node
-            t = "checkbox" || t = "radio" || isSubmitButton node
-        else isSubmitButton node
+        else isElementNamed node "label"
     | _ -> false
 
+/// A change to a control's state the user (or the engine) makes, not its default: the
+/// attributes changed meanwhile do not move the defaults a reset restores.
+let private editingControls (change: unit -> unit) =
+    let w = world ()
+    let editing = w.EditingControls
+    w.EditingControls <- true
+    try change ()
+    finally w.EditingControls <- editing
+
 let private setChecked (node: DomNode) (value: bool) =
-    if value then MutableDom.setAttribute node "checked" "" else MutableDom.removeAttribute node "checked"
+    editingControls (fun () ->
+        if value then MutableDom.setAttribute node "checked" "" else MutableDom.removeAttribute node "checked")
 
 /// The other radio buttons of a radio button's group: same name, same form owner, same tree.
 let private radioGroup (node: DomNode) : DomNode list =
@@ -646,12 +649,12 @@ let rec dispatchWith (event: EventState) (target: Target) (targetOverride: JsVal
         event.Target <- JsInterop.nullValue ()
         event.RelatedTarget <- JsInterop.nullValue ()
     match activationTarget with
-    | Some (NodeTarget node) when not event.Canceled -> activationBehaviour node event
+    | Some (NodeTarget node) when not event.Canceled -> activationBehaviour node target
     | _ -> ()
     not event.Canceled
 
-/// The activation behaviour of an element (run after a click that was not canceled).
-and private activationBehaviour (node: DomNode) (event: EventState) =
+/// The activation behaviour of an element (run after a click at `target` that was not canceled).
+and private activationBehaviour (node: DomNode) (target: Target) =
     let w = world ()
     if isElementNamed node "a" || isElementNamed node "area" then w.FollowHyperlink node
     elif isElementNamed node "input" && (inputType node = "checkbox" || inputType node = "radio") then
@@ -667,20 +670,122 @@ and private activationBehaviour (node: DomNode) (event: EventState) =
             fireAt "input" true
             fireAt "change" false
     elif isSubmitButton node then
-        // "Submit" the form owner from the button (HTML §4.10.21.3): its submit event, with the
-        // button as submitter. Navigating with the form data set is not implemented.
-        let form = formOwner node
-        if not (isNull form) then
-            match JsInterop.tryShared<DomNode> form with
-            | Some formNode ->
-                let init = JsInterop.newObject ()
-                JsInterop.set init "bubbles" (JsInterop.ofBoolean true)
-                JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
-                JsInterop.set init "submitter" (JsInterop.ofShared node)
-                let e = construct "SubmitEvent" "submit" init
-                e.Trusted <- true
-                dispatchWith e (NodeTarget formNode) None |> ignore
-            | None -> ()
+        match Forms.formOwnerNode node with
+        | Some form -> submitForm form node false
+        | None -> ()
+    elif Forms.isResetButton node then
+        match Forms.formOwnerNode node with
+        | Some form -> resetForm form
+        | None -> ()
+    elif isElementNamed node "label" then
+        // A click on the label (not on its control) is a click on its labeled control.
+        match labeledControl node with
+        | Some control ->
+            let onControl =
+                match target with
+                | NodeTarget t -> shadowIncludingAncestor control t
+                | ObjectTarget _ -> false
+            if not onControl then clickElement control
+        | None -> ()
+
+/// Submitting a form from a submitter (HTML §4.10.21.3): unless from submit(), its submit event
+/// (a SubmitEvent, cancelable; the submitter unless that is the form); then the entry list,
+/// encoded for the method and enctype, goes to the host's navigation (World.SubmitForm).
+and submitForm (form: DomNode) (submitter: DomNode) (fromSubmitMethod: bool) =
+    let w = world ()
+    let firing () = List.exists (fun f -> obj.ReferenceEquals(f, form)) w.FiringSubmission
+    if isConnected form && not (fromSubmitMethod = false && firing ()) then
+        let proceed =
+            if fromSubmitMethod then true
+            else
+                w.FiringSubmission <- form :: w.FiringSubmission
+                try
+                    let init = JsInterop.newObject ()
+                    JsInterop.set init "bubbles" (JsInterop.ofBoolean true)
+                    JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
+                    JsInterop.set init "submitter"
+                        (if obj.ReferenceEquals(submitter, form) then JsInterop.nullValue () else JsInterop.ofShared submitter)
+                    let e = construct "SubmitEvent" "submit" init
+                    e.Trusted <- true
+                    dispatchWith e (NodeTarget form) None
+                finally
+                    w.FiringSubmission <- List.filter (fun f -> not (obj.ReferenceEquals(f, form))) w.FiringSubmission
+        if proceed && isConnected form then
+            let entries = Forms.entryList form submitter
+            let action = Forms.actionOf form submitter
+            match Forms.methodOf form submitter with
+            | "post" ->
+                let enctype = Forms.enctypeOf form submitter
+                let contentType, body =
+                    match enctype with
+                    | "multipart/form-data" ->
+                        "multipart/form-data; boundary=" + Forms.multipartBoundary, Forms.multipart entries
+                    | "text/plain" -> "text/plain", Forms.textPlain entries
+                    | _ -> "application/x-www-form-urlencoded", Forms.urlencoded entries
+                w.SubmitForm "post" action contentType body
+            | "get" -> w.SubmitForm "get" action "application/x-www-form-urlencoded" (Forms.urlencoded entries)
+            | _ -> () // dialog: no dialog elements here
+
+/// Resetting a form (HTML §4.10.21.9): its reset event (cancelable); then each control's reset.
+and resetForm (form: DomNode) =
+    let init = JsInterop.newObject ()
+    JsInterop.set init "bubbles" (JsInterop.ofBoolean true)
+    JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
+    let e = construct "Event" "reset" init
+    e.Trusted <- true
+    if dispatchWith e (NodeTarget form) None then
+        editingControls (fun () -> for control in Forms.controlsOf form do Forms.resetControl control)
+
+/// click() (HTML §6.6.1): a synthetic, untrusted click (a PointerEvent; composed, bubbles,
+/// cancelable) at the element, unless it is a disabled form control or its click() runs.
+and clickElement (node: DomNode) =
+    let w = world ()
+    let disabledControl =
+        isHtmlElement node
+        && List.contains (localNameOf node) [ "button"; "input"; "select"; "textarea"; "fieldset"; "optgroup"; "option" ]
+        && Forms.isDisabled node
+    if not disabledControl && not (List.exists (fun n -> obj.ReferenceEquals(n, node)) w.ClickInProgress) then
+        w.ClickInProgress <- node :: w.ClickInProgress
+        try
+            let init = JsInterop.newObject ()
+            JsInterop.set init "bubbles" (JsInterop.ofBoolean true)
+            JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
+            JsInterop.set init "composed" (JsInterop.ofBoolean true)
+            JsInterop.set init "view" w.Realm.Global
+            let event = construct "PointerEvent" "click" init
+            dispatchWith event (NodeTarget node) None |> ignore
+        finally
+            w.ClickInProgress <- List.filter (fun n -> not (obj.ReferenceEquals(n, node))) w.ClickInProgress
+
+let click (node: DomNode) = clickElement node
+
+/// requestSubmit(submitter) (HTML §4.10.3): the submitter must be a submit button of this form.
+let requestSubmit (form: DomNode) (submitter: DomNode option) =
+    match submitter with
+    | Some s ->
+        if not (isSubmitButton s) then
+            Binding.typeError<unit> "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not a submit button."
+        elif not (match Forms.formOwnerNode s with Some f -> obj.ReferenceEquals(f, form) | None -> false) then
+            Binding.throwDomException<unit> "NotFoundError"
+                "Failed to execute 'requestSubmit' on 'HTMLFormElement': The specified element is not owned by this form element."
+        else submitForm form s false
+    | None -> submitForm form form false
+
+/// Implicit submission (HTML §4.10.21.2), from the host (Enter in a text field): a click at the
+/// form's default button (its first submit button), or with none, submitting the form when it
+/// has at most one field that blocks implicit submission.
+let implicitSubmission (form: DomNode) =
+    let controls = Forms.controlsOf form
+    match controls |> List.tryFind isSubmitButton with
+    | Some button -> if not (Forms.isDisabled button) then clickElement button
+    | None ->
+        let blocking =
+            controls |> List.filter (fun c ->
+                isElementNamed c "input"
+                && List.contains (inputType c)
+                    [ "text"; "search"; "url"; "tel"; "email"; "password"; "date"; "month"; "week"; "time"
+                      "datetime-local"; "number" ])
+        if blocking.Length <= 1 then submitForm form form false
 
 let dispatch (event: EventState) (target: Target) = dispatchWith event target None
 
@@ -934,6 +1039,11 @@ let setHandler (this: JsValue) (name: string) (value: JsValue) =
 /// An element's content attribute changed (or was there when the element was created): an
 /// event handler attribute sets the handler to its uncompiled body, or removes it.
 let attributeChanged (element: DomNode) (attribute: string) (value: string option) =
+    // A script's change of value / checked / selected is a change of the default; the host's
+    // editing (an input task outside any listener) and the engine's own are not.
+    if (attribute = "value" || attribute = "checked" || attribute = "selected") then
+        let w = world ()
+        if not w.EditingControls && not (w.HostTask && w.CallbackDepth = 0) then Forms.recordDefaults element
     if attribute.Length > 2 && attribute.StartsWith "on" && nodeKind element = 1 then
         let name = attribute.Substring 2
         if List.contains name HandlerNames.element || actsOnWindow element name then
@@ -949,6 +1059,7 @@ let attributeChanged (element: DomNode) (attribute: string) (value: string optio
 
 /// The event handler content attributes of a new element.
 let elementCreated (element: DomNode) =
+    Forms.recordDefaults element
     match element.kind with
     | ElementNode (_, attrs, _, _) ->
         Map.toList attrs |> List.iter (fun (name, value) ->
@@ -958,26 +1069,6 @@ let elementCreated (element: DomNode) =
 // ---- events the host fires, and reporting exceptions -------------------------------------------------
 
 /// The interface of an event the host fires.
-/// click() (HTML §6.6.1): a synthetic, untrusted click (a PointerEvent; composed, bubbles,
-/// cancelable) at the element, unless it is a disabled form control or its click() runs.
-let click (node: DomNode) =
-    let w = world ()
-    let disabledControl =
-        (getAttribute node "disabled").IsSome && isHtmlElement node
-        && List.contains (localNameOf node) [ "button"; "input"; "select"; "textarea"; "fieldset"; "optgroup"; "option" ]
-    if not disabledControl && not (List.exists (fun n -> obj.ReferenceEquals(n, node)) w.ClickInProgress) then
-        w.ClickInProgress <- node :: w.ClickInProgress
-        try
-            let init = JsInterop.newObject ()
-            JsInterop.set init "bubbles" (JsInterop.ofBoolean true)
-            JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
-            JsInterop.set init "composed" (JsInterop.ofBoolean true)
-            JsInterop.set init "view" w.Realm.Global
-            let event = construct "PointerEvent" "click" init
-            dispatchWith event (NodeTarget node) None |> ignore
-        finally
-            w.ClickInProgress <- List.filter (fun n -> not (obj.ReferenceEquals(n, node))) w.ClickInProgress
-
 /// Fires a trusted event the host made at a target; whether it was not canceled.
 let fire (target: JsValue) (eventType: string) (init: JsValue) (targetOverride: JsValue option) : bool =
     match targetOf target with

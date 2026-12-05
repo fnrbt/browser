@@ -6,6 +6,7 @@ Observers.fs
 Reactions.fs
 Tree.fs
 Collections.fs
+Forms.fs
 Events.fs
 ChildNode.fs
 NonDocumentTypeChildNode.fs
@@ -38,6 +39,7 @@ HTMLElement.fs
 SVGElement.fs
 Text.fs
 HTMLBodyElement.fs
+HTMLFormElement.fs
 HTMLFrameSetElement.fs
 Generated/Dom.g.fs
 Generated/Html.g.fs

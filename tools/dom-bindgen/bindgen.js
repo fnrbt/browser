@@ -453,7 +453,7 @@ for (const spec of specOrder) {
 const mixinImpls = [...impls.keys()].filter(m => mixins.has(m)).sort();
 const ifaceImpls = emitted.map(i => i.name).filter(n => impls.has(n));
 // Support modules (not interfaces): what the implementation modules share, in dependency order.
-const support = ['Types.fs', 'Attributes.fs', 'Observers.fs', 'Reactions.fs', 'Tree.fs', 'Collections.fs', 'Events.fs'];
+const support = ['Types.fs', 'Attributes.fs', 'Observers.fs', 'Reactions.fs', 'Tree.fs', 'Collections.fs', 'Forms.fs', 'Events.fs'];
 // The names of the event handlers content attributes can set (without "on"): an element's
 // (GlobalEventHandlers, DocumentAndElementEventHandlers) and those of the body and frameset
 // elements that act on the window (WindowEventHandlers).

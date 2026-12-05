@@ -1747,8 +1747,9 @@ let followHyperlink (doc: Document) (node: DomNode option) : string option * flo
     else Some (doc.Host.Resolve (documentBaseUrl doc) url), None
 
 /// An input event. `domActivation`: the DOM's dispatch runs the activation behaviour of a click
-/// (a checkbox's toggle, a link) itself; otherwise this does.
-let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: bool)
+/// (a checkbox's toggle, a link) itself, and `implicitSubmit` a form's implicit submission
+/// (Enter in a field); otherwise this does what it can.
+let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: bool) (implicitSubmit: DomNode -> unit)
                     (dispatch: DomNode -> DomNode option -> string -> bool -> bool -> bool) event : VmWire.InputResult =
     ignore (ensureLayout "input" doc)
     layoutReady ()
@@ -1965,6 +1966,7 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
                         | Some v -> form v.parent
                         | None -> None
                     match form node.parent with
+                    | Some f when domActivation -> implicitSubmit f; handled <- true
                     | Some f -> ignore (dispatch f None "submit" true true); handled <- true
                     | None -> ()
         elif allowDefault && key = "Enter" then
@@ -1984,4 +1986,4 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
       Navigate = navigate; ScrollY = scroll; Clipboard = clipboard }
 
 let input (doc: Document) event =
-    inputWithEvents doc ignore false (fun _ _ _ _ _ -> true) event
+    inputWithEvents doc ignore false ignore (fun _ _ _ _ _ -> true) event

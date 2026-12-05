@@ -567,7 +567,8 @@ let main argv =
     elif argv.Length > 0 && argv.[0] = "--engine-vm-dom-test" then
         let bindings = App.Sim.EngineVmTests.runDomBindings()
         let events = App.Sim.EngineVmTests.runDomEvents()
-        if bindings && events then 0 else 1
+        let forms = App.Sim.EngineVmTests.runFormSubmission()
+        if bindings && events && forms then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--engine-vm-sibling-test" then
         if App.Sim.EngineVmTests.runSiblingWalks() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--engine-vm-lifecycle-test" then

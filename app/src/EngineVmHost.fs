@@ -203,6 +203,14 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
                     else sprintf "%d %s\n" at msg
                 System.IO.File.AppendAllText(layoutTracePath, line)
             success ()
+        | 23 ->
+            // A form submission: the document's window commands carry it to the navigation.
+            let httpMethod = Wire.readString reader
+            let url = Wire.readString reader
+            let contentType = Wire.readString reader
+            let body = Wire.readString reader
+            App.BrowserDomBridge.enqueueVmFormSubmission httpMethod url contentType body
+            success ()
         | 1 ->
             let baseUrl, reference = Wire.readString reader, Wire.readString reader
             text (Browser.UrlService.resolve baseUrl reference)

@@ -1942,6 +1942,8 @@ type VmWindowCommand =
     | VmNavigate of int * string
     | VmHistory of int * int * string
     | VmScroll of bool * float * float
+    /// A form submitted with POST: the URL, the request's content type and body.
+    | VmSubmit of string * string * string
 
 type VmWindowState =
     { Commands: System.Collections.Generic.Queue<VmWindowCommand> }
@@ -5069,10 +5071,19 @@ let takeVmWindowCommands () =
         commands
 
 
+/// A form submission of the VM document (HTML "submit"): GET navigates to the URL with its
+/// query, POST to the URL with the body.
+let enqueueVmFormSubmission (httpMethod: string) (url: string) (contentType: string) (body: string) =
+    match vmWindowState with
+    | Some state ->
+        if httpMethod = "post" then state.Commands.Enqueue(VmSubmit(url, contentType, body))
+        else state.Commands.Enqueue(VmNavigate(1, url))
+    | None -> ()
+
 let vmWindowHasNavigation () =
     match vmWindowState with
     | Some state ->
-        state.Commands |> Seq.exists (function VmNavigate _ | VmHistory (3, _, _) -> true | _ -> false)
+        state.Commands |> Seq.exists (function VmNavigate _ | VmSubmit _ | VmHistory (3, _, _) -> true | _ -> false)
     | None -> false
 
 /// Install shared browser surfaces in the active VM document world.

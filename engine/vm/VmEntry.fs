@@ -689,6 +689,32 @@ module private DocumentJs =
                     JsInterop.invoke assign location arguments |> ignore
             | None -> ()
 
+    /// A form submission (Events.submitForm): the action resolved against the document's base
+    /// URL (empty: the document's URL); GET replaces the URL's query with the entry list, POST
+    /// sends it as the body. The host navigates (query 23).
+    let private submitForm (doc: VmDocument.Document) (httpMethod: string) (action: string) (contentType: string) (body: string) =
+        let resolved = if action = "" then doc.Url else doc.Host.Resolve (VmDocument.documentBaseUrl doc) action
+        let url =
+            if httpMethod = "get" && not (resolved.StartsWith("javascript:", System.StringComparison.OrdinalIgnoreCase)) then
+                let hashAt = resolved.IndexOf('#')
+                let withoutFragment = if hashAt >= 0 then resolved.Substring(0, hashAt) else resolved
+                let fragment = if hashAt >= 0 then resolved.Substring(hashAt) else ""
+                let queryAt = withoutFragment.IndexOf('?')
+                (if queryAt >= 0 then withoutFragment.Substring(0, queryAt) else withoutFragment) + "?" + body + fragment
+            else resolved
+        DocumentRuntime.query
+            (fun w ->
+                w.Byte 23
+                VmWire.writeString w httpMethod
+                VmWire.writeString w url
+                VmWire.writeString w contentType
+                VmWire.writeString w body)
+            (fun r ->
+                match r.Byte () with
+                | 9 -> ()
+                | 2 -> failwith (VmWire.readString r)
+                | _ -> failwith "Unexpected form submission response")
+
     let finishInstall doc =
         let ctx = context doc
         VmDom.finishInstall ctx (table doc)
@@ -696,6 +722,7 @@ module private DocumentJs =
         let world = Browser.DomBindings.Types.world ()
         world.MicrotaskCheckpoint <- fun () -> invoke0 doc "drainMicrotasks"
         world.FollowHyperlink <- followHyperlink doc
+        world.SubmitForm <- submitForm doc
         JsInterop.delete (JsInterop.globalThis()) "__browserVmDomOperations" |> ignore
 
     let lifecycleEvents (doc: VmDocument.Document) =
@@ -888,7 +915,8 @@ module private DocumentJs =
         inInput <- true
         inputLinks <- []
         let mutable result =
-            try VmDocument.inputWithEvents doc (fun () -> DocumentRuntime.mark 5) true dispatch event
+            try VmDocument.inputWithEvents doc (fun () -> DocumentRuntime.mark 5) true
+                    Browser.DomBindings.Events.implicitSubmission dispatch event
             finally
                 inInput <- false
                 Browser.DomBindings.Events.leaveHostTask saved
