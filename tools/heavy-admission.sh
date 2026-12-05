@@ -27,17 +27,31 @@ heavy_reserve() {
         exec 9>&-
     done
     units=$(heavy_live_scopes 8>&-) || return 2
+    local -A growth=()
     while read -r unit rest; do
         [[ -n $unit ]] || continue
         [[ $unit =~ ^browser-heavy-([0-9]+)-([1-9][0-9]*)g\.scope$ ]] || return 2
         held[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+        # A running job's resident memory is already out of MemAvailable: charge only
+        # the room it may still grow into (its cap minus what it uses now).
+        local used
+        used=$(systemctl --user show "$unit" -p MemoryCurrent --value 2>/dev/null)
+        if [[ $used =~ ^[0-9]+$ ]]; then
+            growth[${BASH_REMATCH[1]}]=$(( ${BASH_REMATCH[2]} - used / 1073741824 ))
+        fi
     done <<< "$units"
-    for cap in "${held[@]}"; do ((total+=cap)); done
+    for i in "${!held[@]}"; do
+        cap=${growth[$i]-${held[$i]}}   # a lease with no scope yet: its full cap
+        (( cap > 0 )) && ((total+=cap))
+    done
     available=$(heavy_available_gib) || return 2
     [[ $available =~ ^[0-9]+$ ]] || return 2
-    # Deliberately charge the full caps; MemAvailable already discounts some
-    # resident pages. This may queue early but never assumes RSS is reclaimable.
-    (( total + capGiB + 2 <= available )) || return 1
+    # HEAVY_EXTRA_GIB (default 6): memory the host can still give this VM (virtio
+    # balloon). Overcommit is bounded: every job runs in a scope with no swap and is
+    # killed at its cap, so an overcommitted job dies instead of swapping the machine.
+    local extra=${HEAVY_EXTRA_GIB:-6}
+    [[ $extra =~ ^[0-9]+$ ]] || extra=0
+    (( total + capGiB + 1 <= available + extra )) || return 1
     for ((i=0; i<slots; i++)); do
         [[ ! ${held[$i]+taken} ]] || continue
         exec 9>>"$lockDir/slot$i" || return 2
