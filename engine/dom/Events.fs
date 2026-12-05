@@ -273,38 +273,33 @@ let private formOwner (element: DomNode) : JsValue =
         | None -> JsInterop.nullValue ()
     else JsInterop.nullValue ()
 
-/// Compiles the body of an event handler content attribute (HTML §8.1.8.1, "getting the current
-/// value of the event handler"): a function named for the handler, with the element, its form
-/// owner and its document on the scope chain. An error is reported and the handler is null.
-let private compile (target: Target) (name: string) (body: string) : JsValue =
-    let w = world ()
-    let parameters =
-        if name = "error" && isWindowTarget target then "event, source, lineno, colno, error" else "event"
-    let text = "return function on" + name + "(" + parameters + ") {\n" + body + "\n};"
+/// Compiles the body of an event handler content attribute (HTML "getting the current value of
+/// the event handler"): the engine's CreateDynamicFunction (JsInterop.dynamicFunctionCreator)
+/// with the body text alone, the parameter names (`event`, or for the window's onerror `event,
+/// source, lineno, colno, error`), the handler's name, and the scope objects element, form
+/// owner (when there is one) and document, innermost first. A body that does not parse is
+/// reported and the handler is null.
+let private compile (target: Target) (element: DomNode option) (name: string) (body: string) : JsValue =
+    let names =
+        if name = "error" && isWindowTarget target then [ "event"; "source"; "lineno"; "colno"; "error" ]
+        else [ "event" ]
+    let parameters = JsInterop.newArray names.Length
+    names |> List.iteri (fun i n -> JsInterop.setIndex parameters i (JsInterop.ofString n))
+    let scopes =
+        match element with
+        | Some e ->
+            let form = formOwner e
+            let objects =
+                [ JsInterop.ofShared e
+                  if not (isNull form) then form
+                  JsInterop.ofShared (documentOf e) ]
+            let array = JsInterop.newArray objects.Length
+            objects |> List.iteri (fun i o -> JsInterop.setIndex array i o)
+            array
+        | None -> JsInterop.undefined ()
     let fn =
-        match target with
-        | NodeTarget element when nodeKind element = 1 ->
-            // Each `with` has a block body (the parser takes no other); the form owner's scope
-            // only when there is one (`with (null)` throws). The scope chain is element, form,
-            // document (innermost first). The JS front-end's `with` desugaring
-            // (Ast.desugarWithBody) tests nested objects OUTERMOST first, so the element is the
-            // outermost `with` here; the dom events test "content attribute scope" pins it.
-            let form = formOwner element
-            let hasForm = not (isNull form)
-            let scoped =
-                if hasForm then "with (element) { with (form) { with (document) { " + text + " } } }"
-                else "with (element) { with (document) { " + text + " } }"
-            let maker =
-                callReporting w.FunctionConstructor (JsInterop.undefined ())
-                    [ JsInterop.ofString "document"; JsInterop.ofString "form"; JsInterop.ofString "element"
-                      JsInterop.ofString scoped ]
-            if failed maker then maker
-            else
-                callReporting maker (JsInterop.undefined ())
-                    [ JsInterop.ofShared (documentOf element); form; JsInterop.ofShared element ]
-        | _ ->
-            let maker = callReporting w.FunctionConstructor (JsInterop.undefined ()) [ JsInterop.ofString text ]
-            if failed maker then maker else callReporting maker (JsInterop.undefined ()) []
+        callReporting (JsInterop.dynamicFunctionCreator ()) (JsInterop.undefined ())
+            [ JsInterop.ofString ("on" + name); parameters; JsInterop.ofString body; scopes ]
     if failed fn then JsInterop.nullValue () else fn
 
 let private handlerEntry (events: Listeners) (name: string) =
@@ -315,7 +310,7 @@ let private currentValue (target: Target) (entry: HandlerEntry) : JsValue =
     match entry.Source with
     | Some body ->
         entry.Source <- None
-        entry.Value <- compile target entry.Name body
+        entry.Value <- compile target entry.SourceElement entry.Name body
         entry.Value
     | None -> entry.Value
 
@@ -647,7 +642,7 @@ let private entryFor (target: Target) (name: string) : HandlerEntry =
     match handlerEntry events name with
     | Some entry -> entry
     | None ->
-        let entry = { Name = name; Value = JsInterop.nullValue (); Source = None; Listener = None }
+        let entry = { Name = name; Value = JsInterop.nullValue (); Source = None; SourceElement = None; Listener = None }
         events.Handlers <- entry :: events.Handlers
         entry
 
@@ -704,6 +699,7 @@ let attributeChanged (element: DomNode) (attribute: string) (value: string optio
             | Some body ->
                 entry.Value <- JsInterop.nullValue ()
                 entry.Source <- Some body
+                entry.SourceElement <- Some element
                 activate target entry
             | None -> deactivate target entry
 

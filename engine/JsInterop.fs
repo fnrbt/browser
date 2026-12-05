@@ -30,6 +30,12 @@ module JsInterop =
     /// `invoke`, but an exception the callee throws is passed to `onThrow` (called with
     /// undefined as `this` and the thrown value) and its result returned.
     let invokeCatching (_callee: JsValue) (_receiver: JsValue) (_arguments: JsValue) (_onThrow: JsValue) : JsValue = outsideVm ()
+    /// The engine's CreateDynamicFunction, a function of (name, parameters, body, scopes):
+    /// `parameters` an array of parameter names (or a string parsed as FormalParameters),
+    /// `body` parsed alone as FunctionBody, `scopes` an array of objects (innermost first) on
+    /// the function's scope chain before the global scope, or undefined. A body or parameter
+    /// list that does not parse throws a SyntaxError.
+    let dynamicFunctionCreator () : JsValue = outsideVm ()
     /// 0 undefined, 1 null, 2 false, 3 true, 4 number, 5 string, 6 array, 7 object, 8 function,
     /// 9 other (a symbol), 10 bigint.
     let valueKind (_value: JsValue) : int = outsideVm ()

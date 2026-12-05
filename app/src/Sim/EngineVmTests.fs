@@ -878,6 +878,31 @@ let runDomEvents () =
             return r.join().replace(',|,', '|'); });
         t('content attribute scope', 'DIV,x', function () { var g = document.createElement('div'); g.id = 'x'; window.__s = [];
             g.setAttribute('onclick', '__s.push(nodeName, id)'); g.dispatchEvent(new Event('click')); return __s.join(); });
+        t('handler body cannot break out', 'null,0,null,0,null,0', function () { var g = document.createElement('div'), r = [];
+            window.__inj = 0;
+            var quiet = function (e) { e.preventDefault(); }; window.addEventListener('error', quiet);
+            ['}); __inj = 1; (function(){', '*/ __inj = 2; /*', '} __inj = 3; {'].forEach(function (body) {
+                g.setAttribute('onclick', body); r.push(String(g.onclick)); g.dispatchEvent(new Event('click')); r.push(__inj); });
+            window.removeEventListener('error', quiet);
+            return r.join(); });
+        t('handler scope order', 'input,form,doc|el,doc', function () {
+            var f = document.createElement('form'), i = f.appendChild(document.createElement('input')), d = document.createElement('div'), r = [];
+            window.__r3 = r; document.__s = 'doc'; f.__s = 'form'; i.__s = 'input'; f.__f = 'form'; document.__f = 'doc'; document.__d = 'doc'; d.__s = 'el';
+            i.setAttribute('onclick', '__r3.push(__s, __f, __d)'); i.dispatchEvent(new Event('click')); r.push('|');
+            d.setAttribute('onclick', '__r3.push(__s, __f)'); d.dispatchEvent(new Event('click'));
+            delete document.__s; delete document.__f; delete document.__d;
+            return r.join().replace(',|,', '|'); });
+        t('handler this and return false', 'true,false,true', function () { var g = document.createElement('div'), r = [];
+            window.__g4 = g; window.__r4 = r;
+            g.setAttribute('onclick', '__r4.push(this === __g4); return false;');
+            var e = new Event('click', { cancelable: true }), result = g.dispatchEvent(e);
+            return [r[0], result, e.defaultPrevented].join(); });
+        t('window onerror content attribute parameters', 'function,string,,0,0,x,true', function () {
+            document.body.setAttribute('onerror', 'window.__oe = [typeof event, source, lineno, colno, error && error.message].join(); return true;');
+            var kind = typeof window.onerror;
+            reportError(new Error('x'));
+            document.body.removeAttribute('onerror');
+            return [kind, window.__oe.split(',')[0] === 'string' ? 'string' : window.__oe].concat(window.__oe.split(',').slice(1)).concat([window.onerror === null]).join(); });
         t('handler syntax error', 'null', function () { var g = document.createElement('div');
             window.addEventListener('error', function (e) { e.preventDefault(); }, { once: true });
             g.setAttribute('onclick', 'this is not javascript('); return g.onclick; });

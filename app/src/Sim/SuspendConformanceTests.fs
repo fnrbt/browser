@@ -1382,6 +1382,19 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     c "class-private" "private-cross-script-subclass" """class Base{#x=1; getX(){return this.#x} static hasX(o){return #x in o}} globalThis.Base=Base; (0,eval)("class D extends Base{#y=2; getY(){return this.#y}} globalThis.D=D; class S{#z=3} globalThis.S=S"); var d=new D(); var r=[d.getX(),d.getY(),Base.hasX(d),Base.hasX(new S())]; try{Base.prototype.getX.call(new S()); r.push('no')}catch(e){r.push(e instanceof TypeError)} log(r.join())""" "1,2,true,false,true"
     c "class-private" "private-names-per-class-evaluation" """function mk(){return class{#p=1; static has(o){return #p in o} static get(o){return o.#p}}} var A=mk(),B=mk(); var r=[B.has(new A()),A.has(new A()),B.has(new B())]; try{B.get(new A()); r.push('no')}catch(e){r.push(e instanceof TypeError)} log(r.join())""" "false,true,true,true"
     c "class-private" "private-names-new-function-scripts" """var mkA=new Function("return class A{#v='a'; v(){return this.#v}}"); var mkB=new Function("Base","return class B extends Base{#w='b'; w(){return this.#w}}"); var A=mkA(); var B=mkB(A); var b=new B(); log(b.v()+b.w())""" "ab"
+    // ---- `with` and CreateDynamicFunction (Function constructor) ----
+    c "ordinary-js" "with-nested-innermost-wins"
+        """var o={x:'o',y:'oy'}, p={x:'p'}; var r=[]; with(o){ with(p){ r.push(x, y) } } with(o){ var f=function(){ with(p){ return x+y } }; r.push(f()) } with(p){ (function(){ with(o){ r.push(x) } })() } with(o){ with({}){ r.push(x) } } var x='g'; with(o){ with(p){ x='set' } } r.push(p.x, o.x); function h(x){ with(p){ return x } } r.push(h('param')); with(o){ let z='lz'; with({z:'oz'}){ r.push(z) } } log(r.join())"""
+        "p,oy,poy,o,o,set,o,set,oz"
+    c "ordinary-js" "with-any-statement-body"
+        """var o={x:1}; with(o) x = 2; with(o) if (x===2) log('if'); var n=0; with({a:3}) for(var i=0;i<a;i++) n++; log(o.x); log(n); with(o) log(x); with({k:'v'}) with({}) log(k)"""
+        "if,2,3,2,v"
+    c "ordinary-js" "function-constructor-injection-is-syntax-error"
+        """var r=[]; globalThis.evil=function(){r.push('evil')}; function t(f){try{f(); r.push('created')}catch(e){r.push(e.constructor.name)}} t(function(){new Function("a","}); evil(); (function(){")}); t(function(){new Function("a) { evil(); } (function(b", "return a")}); t(function(){new Function("/*", "*/){")}); t(function(){new Function("a", "}\n{")}); t(function(){new Function("a = (", ") => 1", "return a")}); log(r.join())"""
+        "SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError"
+    c "ordinary-js" "function-constructor-parameters-and-body"
+        """var f=new Function('a','b','return a+b'); var g=new Function('a, b = 2', '...c', 'return a+b+c.length'); log(f(1,2)); log(g(1,undefined,3,4)); log(f.name); log(new Function('return this')()===globalThis); log(new Function('"use strict"; return this')()); log(f.length); log(new Function('return typeof anonymous')()); log(new Function('a', '// comment')(1)); log(new Function('{a, b}', 'return a + b')({a: 1, b: 2})); log(Function('return 7')())"""
+        "3,5,anonymous,true,undefined,2,undefined,undefined,3,7"
   ]
 
 /// Expectations of the HL/CPS tier (`SUSPEND_TIER=hl`), kept apart from the case table: the
@@ -1421,7 +1434,8 @@ module HlTierExpectations =
                  "ic-data-holder-delete"
                  "ic-getter-deleted" ]
                |> List.map (fun name -> name, HlXfail "'delete obj.name' (also object rest patterns): builtin obj_delete_by_name has no implementation (observed: Invalid primop: LowBuiltin obj_delete_by_name with 2 args)")
-        yield! [ "private-cross-script-subclass"; "private-names-new-function-scripts" ]
+        yield! [ "private-cross-script-subclass"; "private-names-new-function-scripts"
+                 "function-constructor-parameters-and-body" ]
                |> List.map (fun name -> name, HlXfail "the second script is compiled at run time (indirect eval / new Function), which this tier hands to the baseline compiler (observed: TIER VIOLATION: the baseline compiler ran in SUSPEND_TIER=hl mode)")
         yield! [ "proxy-get-prototype-of-trap" ]
                |> List.map (fun name -> name, HlXfail "an Object.prototype method read through an object literal is undefined on the HL tier (observed: `P.isPrototypeOf(x)` throws 'Cannot read properties of undefined', also at the branch base)")

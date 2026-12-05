@@ -109,6 +109,9 @@ type HandlerEntry = {
     Name: string
     mutable Value: JsValue
     mutable Source: string option
+    /// The element whose content attribute `Source` is (the body or frameset for a handler
+    /// it reflects onto the window): its scope chain is the handler's.
+    mutable SourceElement: DomNode option
     mutable Listener: Listener option
 }
 
@@ -242,7 +245,6 @@ type World = {
     /// The constructors of the event interfaces, for the events the host fires.
     mutable EventConstructors: (string * JsValue) list
     mutable Performance: JsValue
-    mutable FunctionConstructor: JsValue
     /// Set while an exception is reported (an error in an error handler is not reported again).
     mutable ReportingError: bool
     /// A function that returns undefined (what a call whose exception is dropped returns).

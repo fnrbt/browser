@@ -84,7 +84,6 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
           TargetKey = Binding.callWith symbolCtor (JsInterop.undefined ()) [ JsInterop.ofString "eventTarget" ]
           EventTargetPrototype = JsInterop.undefined (); EventConstructors = []
           Performance = JsInterop.get realm.Global "performance"
-          FunctionConstructor = JsInterop.get realm.Global "Function"
           ReportingError = false
           Swallow = JsInterop.export1 "swallow" 1 (fun _ _ _ -> JsInterop.undefined ())
           PendingErrors = []; Reporter = Events.reportError }
