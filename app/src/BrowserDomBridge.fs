@@ -3588,40 +3588,31 @@ let private defaultModernDomLocation = {
     Origin = ""
 }
 
-/// A special URL (http, https, ws, wss, ftp, file) with an empty path serializes with the path
-/// "/" (URL Standard): the page `https://example.com` has location.href `https://example.com/`.
-let withSpecialUrlPath (url: string) =
-    let schemeEnd = url.IndexOf("://", StringComparison.Ordinal)
-    if schemeEnd <= 0 then url
-    else
-        match url.Substring(0, schemeEnd).ToLowerInvariant() with
-        | "http" | "https" | "ws" | "wss" | "ftp" | "file" ->
-            let hostEnd = url.IndexOfAny([| '/'; '?'; '#' |], schemeEnd + 3)
-            if hostEnd < 0 then url + "/"
-            elif url.[hostEnd] = '/' then url
-            else url.Substring(0, hostEnd) + "/" + url.Substring hostEnd
-        | _ -> url
+/// The page URL as the URL Standard serializes it (engine/WhatwgUrl.fs, the parser the VM's
+/// URL binding uses): `https://example.com` has location.href `https://example.com/`. A URL that
+/// does not parse is kept as it is.
+let serializedPageUrl (url: string) =
+    match Browser.WhatwgUrl.parse url None with
+    | Some record -> Browser.WhatwgUrl.href record
+    | None -> url
 
 /// The page's location for an absolute URL (a relative or invalid one keeps only Href).
 let private locationOfUrl (url: string) : ModernDomLocation =
-    let url = withSpecialUrlPath url
-    try
-        let uri = System.Uri(url)
-        let host = if uri.IsDefaultPort then uri.Host else sprintf "%s:%d" uri.Host uri.Port
-        { Href = url; Protocol = uri.Scheme + ":"; Host = host; Hostname = uri.Host
-          Port = (if uri.IsDefaultPort then "" else string uri.Port)
-          Pathname = uri.AbsolutePath; Search = uri.Query; Hash = uri.Fragment
-          Origin = sprintf "%s://%s" uri.Scheme host }
-    with _ -> { defaultModernDomLocation with Href = url }
+    match Browser.WhatwgUrl.parse url None with
+    | Some r ->
+        { Href = Browser.WhatwgUrl.href r; Protocol = Browser.WhatwgUrl.getProtocol r
+          Host = Browser.WhatwgUrl.getHost r; Hostname = Browser.WhatwgUrl.getHostname r
+          Port = Browser.WhatwgUrl.getPort r; Pathname = Browser.WhatwgUrl.getPathname r
+          Search = Browser.WhatwgUrl.getSearch r; Hash = Browser.WhatwgUrl.getHash r
+          Origin = Browser.WhatwgUrl.origin r }
+    | None -> { defaultModernDomLocation with Href = url }
 
 /// The document's URL changed without a load (pushState, replaceState, a fragment
 /// navigation): location.* reads it from here, so it must follow.
 let private setModernDomUrl (url: string) =
     match modernDomContext with
     | Some ctx when not (System.String.IsNullOrEmpty url) ->
-        let resolved =
-            try System.Uri(System.Uri(ctx.Location.Href), url).ToString()
-            with _ -> url
+        let resolved = Browser.WhatwgUrl.resolve url (Some ctx.Location.Href) |> Option.defaultValue url
         modernDomContext <- Some { ctx with Location = locationOfUrl resolved }
     | _ -> ()
 
@@ -5307,7 +5298,7 @@ let applyInlineScripts
                 }
             let effectivePageUrl =
                 match pageUrl with
-                | Some url when url.Length > 0 -> Some (withSpecialUrlPath url)
+                | Some url when url.Length > 0 -> Some (serializedPageUrl url)
                 | _ ->
                     scripts
                     |> List.tryPick (fun (_, _, sourceUrl, _) ->
@@ -5315,14 +5306,12 @@ let applyInlineScripts
             let locHref, locProtocol, locHost, locHostname, locPort, locPathname, locSearch, locHash, locOrigin =
                 match effectivePageUrl with
                 | Some url when url.Length > 0 ->
-                    try
-                        let uri = System.Uri(url)
-                        let proto = uri.Scheme + ":"
-                        let host = if uri.IsDefaultPort then uri.Host else sprintf "%s:%d" uri.Host uri.Port
-                        let port = if uri.IsDefaultPort then "" else string uri.Port
-                        let origin = sprintf "%s://%s" uri.Scheme host
-                        (url, proto, host, uri.Host, port, uri.AbsolutePath, uri.Query, uri.Fragment, origin)
-                    with _ -> (url, "", "", "", "", "/", "", "", "")
+                    match Browser.WhatwgUrl.parse url None with
+                    | Some r ->
+                        (Browser.WhatwgUrl.href r, Browser.WhatwgUrl.getProtocol r, Browser.WhatwgUrl.getHost r,
+                         Browser.WhatwgUrl.getHostname r, Browser.WhatwgUrl.getPort r, Browser.WhatwgUrl.getPathname r,
+                         Browser.WhatwgUrl.getSearch r, Browser.WhatwgUrl.getHash r, Browser.WhatwgUrl.origin r)
+                    | None -> (url, "", "", "", "", "/", "", "", "")
                 | _ -> ("", "", "", "", "", "/", "", "", "")
             let jit = Js.Program.ensureJitInitialized()
             resetCanvasHandles()

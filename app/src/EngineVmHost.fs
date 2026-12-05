@@ -426,19 +426,19 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             let value =
                 if part = 1 then url
                 else
-                    match Uri.TryCreate(url, UriKind.Absolute) with
-                    | true, uri ->
+                    match Browser.WhatwgUrl.parse url None with
+                    | Some r ->
                         match part with
-                        | 2 -> uri.Scheme + ":"
-                        | 3 -> uri.Authority
-                        | 4 -> uri.Host
-                        | 5 -> if uri.IsDefaultPort then "" else string uri.Port
-                        | 6 -> uri.AbsolutePath
-                        | 7 -> uri.Query
-                        | 8 -> uri.Fragment
-                        | 9 -> uri.GetLeftPart(UriPartial.Authority)
+                        | 2 -> Browser.WhatwgUrl.getProtocol r
+                        | 3 -> Browser.WhatwgUrl.getHost r
+                        | 4 -> Browser.WhatwgUrl.getHostname r
+                        | 5 -> Browser.WhatwgUrl.getPort r
+                        | 6 -> Browser.WhatwgUrl.getPathname r
+                        | 7 -> Browser.WhatwgUrl.getSearch r
+                        | 8 -> Browser.WhatwgUrl.getHash r
+                        | 9 -> Browser.WhatwgUrl.origin r
                         | _ -> ""
-                    | _ -> ""
+                    | None -> ""
             text value
         | 18 ->
             let query = Wire.readString reader

@@ -14,6 +14,8 @@
     <Compile Include="SvgPath.fs" />
     <Compile Include="Svg.fs" />
     <Compile Include="Dom.fs" />
+    <Compile Include="UrlIdnaTable.fs" />
+    <Compile Include="WhatwgUrl.fs" />
     <Compile Include="SharedJsObject.fs" />
     <Compile Include="JsInterop.fs" />
     <Compile Include="MutableDom.fs" />

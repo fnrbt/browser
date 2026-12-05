@@ -35,6 +35,9 @@ let installDOMTokenList (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "value"
         (fun this -> JsInterop.ofString (Browser.DomImpl.DOMTokenList.get_value (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this)))
         (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.DOMTokenList.set_value ctx (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this) (Binding.toDOMString value))))
+    Binding.operation0 realm target "toString" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofString (Browser.DomImpl.DOMTokenList.get_value (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this)))
 
 let installHTMLCollection (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "HTMLCollection" None 0 (None)

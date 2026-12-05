@@ -131,19 +131,29 @@ module private DocumentRuntime =
             | 2 -> failwith (failure r)
             | _ -> failwith "Unexpected URL query response")
 
-    let private queryLocationComponent url part =
-        query (fun w -> w.Byte 17; writeString w url; writeInt w part) (fun r ->
-            match r.Byte () with
-            | 1 -> readString r
-            | 2 -> failwith (failure r)
-            | _ -> failwith "Unexpected URL component response")
+    /// A component of the document's URL (1 href, 2 protocol, 3 host, 4 hostname, 5 port,
+    /// 6 pathname, 7 search, 8 hash, 9 origin), by the URL Standard (engine/WhatwgUrl.fs, the
+    /// parser of the URL binding), in the VM.
+    let private urlComponent (url: string) part =
+        match WhatwgUrl.parse url None with
+        | None -> ""
+        | Some r ->
+            match part with
+            | 2 -> WhatwgUrl.getProtocol r
+            | 3 -> WhatwgUrl.getHost r
+            | 4 -> WhatwgUrl.getHostname r
+            | 5 -> WhatwgUrl.getPort r
+            | 6 -> WhatwgUrl.getPathname r
+            | 7 -> WhatwgUrl.getSearch r
+            | 8 -> WhatwgUrl.getHash r
+            | 9 -> WhatwgUrl.origin r
+            | _ -> ""
 
     let locationComponent (doc: VmDocument.Document) part =
-        // Query 17 returns the URL itself for href; all other supported parts use
-        // the host's URI parser. Cache only its answers, below JS getter dispatch.
         if part = 1 then doc.Url
-        elif part < 2 || part > 9 then queryLocationComponent doc.Url part
+        elif part < 2 || part > 9 then ""
         else
+            // Cached per URL (VmDocument.updateUrl clears it).
             let parts =
                 match doc.LocationParts with
                 | Some parts -> parts
@@ -155,7 +165,7 @@ module private DocumentRuntime =
             match parts.[slot] with
             | Some value -> value
             | None ->
-                let value = queryLocationComponent doc.Url part
+                let value = urlComponent doc.Url part
                 parts.[slot] <- Some value
                 value
 

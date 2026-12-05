@@ -57,6 +57,30 @@ type MutationObserverState = {
     mutable Records: MutationRecordState list
 }
 
+/// A URLSearchParams object (URL Standard §6.2): its list of name-value pairs, and the update
+/// steps of the URL object it belongs to (None for one made by its constructor).
+[<SharedJsObject>]
+type UrlSearchParamsState = {
+    mutable List: (string * string) list
+    mutable Update: (unit -> unit) option
+}
+
+/// A URL object (URL Standard §6.1): its URL record and its query object.
+[<SharedJsObject>]
+type UrlState = {
+    mutable Url: WhatwgUrl.UrlRecord
+    Query: UrlSearchParamsState
+}
+
+/// A URLSearchParams iterator (WebIDL default iterator object): `Kind` 0 entries, 1 keys,
+/// 2 values; it reads the list as it is at each step.
+[<SharedJsObject>]
+type UrlSearchParamsIteratorState = {
+    Target: UrlSearchParamsState
+    Kind: int
+    mutable Index: int
+}
+
 /// A registered observer (DOM §4.3); a transient one has the registration it came from.
 type Registration = {
     Observer: MutationObserverState
@@ -151,6 +175,12 @@ let prototypeNamed (name: string) : JsValue =
     match List.tryFind (fun (n, _) -> n = name) (world ()).Prototypes with
     | Some (_, p) -> p
     | None -> Binding.prototypeOf (world ()).Realm name
+
+/// A URLSearchParams object with the list (no URL object yet).
+let newUrlSearchParams (list: (string * string) list) : UrlSearchParamsState =
+    let state = { List = list; Update = None }
+    Binding.setPrototype (world ()).Realm (JsInterop.ofShared state) (prototypeNamed "URLSearchParams")
+    state
 
 let tryNodeState (node: DomNode) : NodeState option =
     match node.bindingState with

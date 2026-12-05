@@ -460,6 +460,107 @@ let private runPageConsole () =
         try doc.Dispose()
         finally Js.Runtime.Context.consoleOutputSink <- previousSink
 
+/// The URL Standard's web-platform-tests (tests/wpt-url, fetched from the web-platform-tests
+/// repository: url/resources/*.json) through the VM's URL and URLSearchParams: every case of
+/// urltestdata.json (as url-constructor.any.js), setters_tests.json (url-setters.any.js),
+/// toascii.json and IdnaTestV2.json (the host of "https://<input>/x", as toascii.window.js and
+/// IdnaTestV2.window.js, which skips the empty input). Prints the pass counts; passes when every
+/// case passes.
+let private runWptUrl () =
+    let dir = IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "tests", "wpt-url")
+    let read (name: string) = IO.File.ReadAllText(IO.Path.Combine(dir, name))
+    let source =
+        "<!doctype html><title>pending</title><body><script>\n"
+        + "var urltestdata = " + read "urltestdata.json" + ";\n"
+        + "var setters = " + read "setters_tests.json" + ";\n"
+        + "var toascii = " + read "toascii.json" + ";\n"
+        + "var idna = " + read "IdnaTestV2.json" + ";\n"
+        + """
+        var failures = [];
+        function count(name, cases, check) {
+            var pass = 0, total = 0;
+            cases.forEach(function (c) {
+                if (typeof c !== 'object') return;
+                // As IdnaTestV2.window.js: an empty input cannot be tested through new URL().
+                if (name === 'IdnaTestV2' && c.input === '') return;
+                total++;
+                var why;
+                try { why = check(c); } catch (e) { why = 'threw ' + e; }
+                if (why) { if (failures.length < 40) failures.push(name + ' ' + JSON.stringify(c.input) + ': ' + why); }
+                else pass++;
+            });
+            return name + ' ' + pass + '/' + total;
+        }
+        var props = ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'];
+        var a = count('urltestdata', urltestdata, function (c) {
+            var url;
+            try { url = c.base === null ? new URL(c.input) : new URL(c.input, c.base); }
+            catch (e) { return c.failure && e instanceof TypeError ? '' : 'threw ' + e; }
+            if (c.failure) return 'parsed ' + url.href;
+            if (URL.canParse(c.input, c.base === null ? undefined : c.base) !== true) return 'canParse';
+            for (var i = 0; i < props.length; i++) {
+                var p = props[i];
+                if (p in c && url[p] !== c[p]) return p + '=' + url[p] + ' want ' + c[p];
+            }
+            if ('searchParams' in c && url.searchParams.toString() !== c.searchParams) return 'searchParams=' + url.searchParams;
+            if (String(url) !== url.href || url.toJSON() !== url.href) return 'stringifier';
+            return '';
+        });
+        var setterCases = [];
+        Object.keys(setters).forEach(function (attr) {
+            if (attr === 'comment') return;
+            setters[attr].forEach(function (c) { setterCases.push({ attr: attr, input: attr + ' ' + c.href + ' <- ' + c.new_value, c: c }); });
+        });
+        var b = count('setters', setterCases, function (s) {
+            var url = new URL(s.c.href);
+            url[s.attr] = s.c.new_value;
+            for (var p in s.c.expected) if (url[p] !== s.c.expected[p]) return p + '=' + url[p] + ' want ' + s.c.expected[p];
+            return '';
+        });
+        function hostCheck(c) {
+            var url;
+            try { url = new URL('https://' + c.input + '/x'); }
+            catch (e) { return c.output === null ? '' : 'threw ' + e; }
+            if (c.output === null) return 'parsed ' + url.host;
+            return url.host === c.output && url.hostname === c.output && url.pathname === '/x' ? '' : 'host=' + url.host + ' want ' + c.output;
+        }
+        var d = count('toascii', toascii, hostCheck);
+        var e = count('IdnaTestV2', idna, hostCheck);
+        var sp = new URLSearchParams('?a=1&b=2&a=3');
+        sp.append('c', 'x y'); sp.delete('b'); sp.set('a', '\u00e9'); sp.sort();
+        var u = new URL('https://h/p?z=1');
+        u.searchParams.append('q', 'w');
+        var iter = []; for (var kv of new URLSearchParams([['k', 'v'], ['k2', 'v2']])) iter.push(kv.join(':'));
+        var params = [sp.toString(), sp.get('a'), sp.getAll('a').length, sp.has('c'), sp.size, u.href,
+            new URLSearchParams({ x: '1', y: '2' }).toString(), iter.join(','), Array.from(sp.keys()).join(),
+            Object.prototype.toString.call(sp.entries()), typeof webkitURL, URL.parse('nope') === null].join('|');
+        var wantParams = 'a=%C3%A9&c=x+y|\u00e9|1|true|2|https://h/p?z=1&q=w|x=1&y=2|k:v,k2:v2|a,c|[object URLSearchParams Iterator]|function|true';
+        if (params !== wantParams) failures.push('URLSearchParams: ' + params);
+        document.title = [a, b, d, e].join(', ') + (failures.length ? ' || ' + failures.join(' || ') : '');
+        </script></body>"""
+    let doc =
+        match App.EngineVm.tryOpenDocument("https://example.invalid/wpt-url", source) with
+        | Ok d -> d
+        | Error why -> failwith why
+    try
+        let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+        let parts = title.Split(" || ")
+        printfn "engine-vm WPT URL: %s" parts.[0]
+        let counts = parts.[0].Split(", ")
+        let allPass =
+            counts.Length = 4
+            && counts |> Array.forall (fun c ->
+                let n = c.Substring(c.LastIndexOf ' ' + 1).Split('/')
+                n.Length = 2 && n.[0] = n.[1])
+        if allPass && parts.Length = 1 then
+            printfn "PASS engine-vm WPT URL"
+            true
+        else
+            for failure in parts |> Array.skip 1 do eprintfn "FAIL engine-vm WPT URL: %s" failure
+            if parts.Length = 1 then eprintfn "FAIL engine-vm WPT URL: %s" title
+            false
+    finally doc.Dispose()
+
 let runDomBindings () =
     let source = """<!doctype html><title>pending</title><body><div id=host><p id=a>A</p><!--c--><p id=b>B</p></div>
         <template id=tpl><x-t></x-t><span>s</span><script>window.tplRan = (window.tplRan || 0) + 1</script></template>
@@ -850,7 +951,7 @@ let runDomBindings () =
                     for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom bindings: %s" failure
                     false
             finally doc.Dispose()
-        bindings && runPageConsole ()
+        bindings && runPageConsole () && runWptUrl ()
     with ex ->
         eprintfn "FAIL engine-vm dom bindings: %s" ex.Message
         false
@@ -862,7 +963,6 @@ let private checkLocationComponents () =
                                                   "tests", "rendering", "location-components.html"))
     let root = "https://location.invalid/page"
     let before, after = root + "?a#one", root + "?b#two"
-    let parts url = [ for part in [5; 6; 7; 8] -> url, part ]
     let sample url query hash = String.concat "|" [url; "/page"; query; hash; ""]
     let a, b = sample before "?a" "#one", sample after "?b" "#two"
     let exercise url change expectedSamples expectedKeys =
@@ -898,10 +998,11 @@ let private checkLocationComponents () =
             if actual <> List.sort expectedKeys then
                 failwithf "native location requests: expected %A, got %A" expectedKeys actual
         finally doc.Dispose()
-    exercise before true [a; a; b; b] (parts before @ parts after)
-    // Even the same URL in a fresh document starts with its own native answers.
-    exercise after false [b; b] (parts after)
-    printfn "PASS engine-vm location: repeated reads, synchronous history, fresh document, user getter; tag 17 once per distinct non-href part and URL"
+    // The VM computes the components with the URL Standard parser (engine/WhatwgUrl.fs): no
+    // tag-17 query reaches the host.
+    exercise before true [a; a; b; b] []
+    exercise after false [b; b] []
+    printfn "PASS engine-vm location: repeated reads, synchronous history, fresh document, user getter; components computed in the VM (no tag 17)"
 
 let runLocationComponents () =
     try
