@@ -1370,6 +1370,9 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     c "class-private" "private-distinct-classes" """class A{#x='a'; ax(){return this.#x}} class B extends A{#x='b'; bx(){return this.#x}} var b=new B(); log(b.ax()+b.bx()+','+Object.keys(b).length)""" "ab,0"
     c "class-private" "private-on-function-and-derived-return" """class A{constructor(o){return o}} class B extends A{#t=1; static has(o){return #t in o}} var f=function(){}; new B(f); log(B.has(f)+','+Object.keys(f).length+','+B.has({}))""" "true,0,false"
     c "class-private" "private-define-twice-throws" """class A{constructor(o){return o}} class B extends A{#t=1} var o={}; new B(o); try{new B(o); log('no')}catch(e){log(e instanceof TypeError)}""" "true"
+    c "class-private" "private-cross-script-subclass" """class Base{#x=1; getX(){return this.#x} static hasX(o){return #x in o}} globalThis.Base=Base; (0,eval)("class D extends Base{#y=2; getY(){return this.#y}} globalThis.D=D; class S{#z=3} globalThis.S=S"); var d=new D(); var r=[d.getX(),d.getY(),Base.hasX(d),Base.hasX(new S())]; try{Base.prototype.getX.call(new S()); r.push('no')}catch(e){r.push(e instanceof TypeError)} log(r.join())""" "1,2,true,false,true"
+    c "class-private" "private-names-per-class-evaluation" """function mk(){return class{#p=1; static has(o){return #p in o} static get(o){return o.#p}}} var A=mk(),B=mk(); var r=[B.has(new A()),A.has(new A()),B.has(new B())]; try{B.get(new A()); r.push('no')}catch(e){r.push(e instanceof TypeError)} log(r.join())""" "false,true,true,true"
+    c "class-private" "private-names-new-function-scripts" """var mkA=new Function("return class A{#v='a'; v(){return this.#v}}"); var mkB=new Function("Base","return class B extends Base{#w='b'; w(){return this.#w}}"); var A=mkA(); var B=mkB(A); var b=new B(); log(b.v()+b.w())""" "ab"
   ]
 
 /// Expectations of the HL/CPS tier (`SUSPEND_TIER=hl`), kept apart from the case table: the
@@ -1407,12 +1410,12 @@ module HlTierExpectations =
                  "ic-data-holder-delete"
                  "ic-getter-deleted" ]
                |> List.map (fun name -> name, HlXfail "'delete obj.name' (also object rest patterns): builtin obj_delete_by_name has no implementation (observed: Invalid primop: LowBuiltin obj_delete_by_name with 2 args)")
+        yield! [ "private-cross-script-subclass"; "private-names-new-function-scripts" ]
+               |> List.map (fun name -> name, HlXfail "the second script is compiled at run time (indirect eval / new Function), which this tier hands to the baseline compiler (observed: TIER VIOLATION: the baseline compiler ran in SUSPEND_TIER=hl mode)")
         yield! [ "proxy-get-prototype-of-trap" ]
                |> List.map (fun name -> name, HlXfail "an Object.prototype method read through an object literal is undefined on the HL tier (observed: `P.isPrototypeOf(x)` throws 'Cannot read properties of undefined', also at the branch base)")
         yield! [ "class-super-extends-array" ]
-               |> List.map (fun name -> name, HlXfail "same gap as on baseline (arrays have no settable [[Prototype]]); observed: TypeError: Cannot read properties of undefined")
-        yield! [ "class-super-js-parent-returns-existing-instance" ]
-               |> List.map (fun name -> name, HlXfail "super() re-prototypes the object a page-function parent returned (observed: 'true,false,true,2'; failing since the case was added)")
+               |> List.map (fun name -> name, HlXfail "fails on the baseline tier too (xfail there): arrays have no settable [[Prototype]], `new` of an Array subclass throws (observed: TypeError: Cannot read properties of undefined)")
         yield! [ "undeclared-name-throws-reference-error" ]
                |> List.map (fun name -> name, HlXfail "reading an undeclared name yields undefined instead of throwing ReferenceError on the HL tier (observed: 'no')")
         yield! [ "rest-element-pattern-parameter" ]
@@ -1698,8 +1701,6 @@ module HlTierExpectations =
         yield! [ "ic-own-getter-on-global-with-setter"
                  "ic-own-getter-write-site-same-name" ]
                |> List.map (fun name -> name, HlXfail "an assignment to an accessor property does not call its setter on this tier, as in setter-only-accessor-reads-undefined (observed: got '60,0' and '0,0': the getters run, the setter never)")
-        yield! [ "class-super-fields-on-returned-object"; "class-super-extends-error"; "class-super-extends-array" ]
-               |> List.map (fun name -> name, HlXfail "fails on the baseline tier too (xfail there): private fields are enumerable numeric keys, `extends Error` lacks the Error brand, `new` of an Array subclass throws")
         yield! [ "class-super-js-parent-returns-existing-instance" ]
                |> List.map (fun name -> name, HlXfail "this tier's functions do not carry the page-function header fn_is_page_function looks for (as a function's name reads empty here, fn-name-bound), so a JS parent counts as built-in and its returned instance gets the derived prototype (observed: got 'true,false,true,2')")
         yield! [ "ic-getter-on-function-prototype" ]
