@@ -877,7 +877,20 @@ and private TbChildren(owner: TbNode) =
     member self.InsertBefore(reference: TbNode, child: TbNode) =
         match self.Container with
         | Some parent ->
-            child.Bind(owner.Context.Value)
+            // A node is made in its intended parent's node document: inside a template, the
+            // content's inert document (HTML §13.2.6.1, "create an element for a token").
+            let tree = owner.Context.Value
+            let document =
+                if Browser.MutableDom.nodeKind parent = 9 then Some parent else parent.ownerDocument
+            if child.Context.IsNone then
+                Browser.MutableDom.withFactoryOwner tree.Factory
+                    (match document with Some _ -> document | None -> tree.Factory.ownerDocument)
+                    (fun () -> child.Bind tree)
+            else child.Bind tree
+            match document, child.Backing with
+            | Some doc, Some node when not (node.ownerDocument |> Option.exists (fun d -> obj.ReferenceEquals(d, doc))) ->
+                Browser.MutableDom.adoptInto tree.Factory doc node
+            | _ -> ()
             if isNull reference then Browser.MutableDom.appendChild parent child.Backing.Value
             else Browser.MutableDom.insertBefore parent child.Backing.Value reference.Backing.Value
         | None ->

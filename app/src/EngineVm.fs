@@ -242,6 +242,48 @@ let private configure (validate: bool) =
 /// the JS runtime and compile a missing engine. Script pages may still use .NET.
 let configureVm () = configure true
 
+/// The page console lines of a VM document, as the host shows them. The VM writes an exception
+/// no script caught as one line `\u0001uncaught <script URL>\u0001<error>` (ThinDomRuntime /
+/// BrowserVmTurnRuntime noteUncaught); every other line is the page's own output.
+[<RequireQualifiedAccess>]
+type PageConsoleLine =
+    | Output of string
+    | Uncaught of url: string * message: string
+
+let private uncaughtMarker = "\u0001uncaught "
+
+let classifyConsoleLine (line: string) =
+    if line.StartsWith(uncaughtMarker, StringComparison.Ordinal) then
+        let rest = line.Substring uncaughtMarker.Length
+        match rest.IndexOf '\u0001' with
+        | -1 -> PageConsoleLine.Uncaught ("", rest)
+        | split -> PageConsoleLine.Uncaught (rest.Substring(0, split), rest.Substring(split + 1))
+    else PageConsoleLine.Output line
+
+/// What the host does with a batch of a VM page's console lines: an uncaught error is reported on
+/// stderr (as the .NET engine reports a failing script) and shown in the console as `Uncaught
+/// <error>`; the console.error line reportError writes for the same error right after it is
+/// dropped. BROWSER_PAGE_CONSOLE=1 also puts every console line on stderr. Returns the lines
+/// for the page's console.
+let presentConsoleLines (pageConsoleTrace: bool) (lines: string list) : string list =
+    let shown = ResizeArray<string>()
+    let mutable lastUncaught: string option = None
+    for line in lines do
+        match classifyConsoleLine line with
+        | PageConsoleLine.Uncaught (source, message) ->
+            eprintfn "[engine-vm] script error (url=%s): Uncaught %s"
+                (if source = "" then "<task>" else source) message
+            let text = "Uncaught " + message
+            if pageConsoleTrace then eprintfn "[page-console] %s" text
+            shown.Add text
+            lastUncaught <- Some message
+        | PageConsoleLine.Output text when lastUncaught = Some text -> lastUncaught <- None
+        | PageConsoleLine.Output text ->
+            lastUncaught <- None
+            if pageConsoleTrace then eprintfn "[page-console] %s" text
+            shown.Add text
+    List.ofSeq shown
+
 type Document private (initialUrl: string, initialWidth: float, initialHeight: float, initialScale: float,
                        inputs: App.EngineVmInputs.ReplayInputs option,
                        nativeServices: App.EngineNativeProtocol.Services option) as this =
@@ -278,7 +320,10 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         App.BrowserDomBridge.flushAndCollectConsole() |> ignore
         for line in App.BrowserDomBridge.takeConsoleOutput() do
             Js.Compile.Compile.traceTypeErrorDiag line
-            if pageConsoleTrace then eprintfn "[page-console] %s" line
+            if pageConsoleTrace then
+                match classifyConsoleLine line with
+                | PageConsoleLine.Output text -> eprintfn "[page-console] %s" text
+                | PageConsoleLine.Uncaught (source, message) -> eprintfn "[page-console] Uncaught %s (%s)" message source
             if carriedConsole.Count = 128 then carriedConsole.Dequeue() |> ignore
             carriedConsole.Enqueue(if line.Length > 1024 then line.Substring(0, 1024) else line)
         for entry in App.BrowserDomBridge.takeNetworkLogUpdates() do

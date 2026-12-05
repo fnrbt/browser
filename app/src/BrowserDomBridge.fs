@@ -3588,8 +3588,23 @@ let private defaultModernDomLocation = {
     Origin = ""
 }
 
+/// A special URL (http, https, ws, wss, ftp, file) with an empty path serializes with the path
+/// "/" (URL Standard): the page `https://example.com` has location.href `https://example.com/`.
+let withSpecialUrlPath (url: string) =
+    let schemeEnd = url.IndexOf("://", StringComparison.Ordinal)
+    if schemeEnd <= 0 then url
+    else
+        match url.Substring(0, schemeEnd).ToLowerInvariant() with
+        | "http" | "https" | "ws" | "wss" | "ftp" | "file" ->
+            let hostEnd = url.IndexOfAny([| '/'; '?'; '#' |], schemeEnd + 3)
+            if hostEnd < 0 then url + "/"
+            elif url.[hostEnd] = '/' then url
+            else url.Substring(0, hostEnd) + "/" + url.Substring hostEnd
+        | _ -> url
+
 /// The page's location for an absolute URL (a relative or invalid one keeps only Href).
 let private locationOfUrl (url: string) : ModernDomLocation =
+    let url = withSpecialUrlPath url
     try
         let uri = System.Uri(url)
         let host = if uri.IsDefaultPort then uri.Host else sprintf "%s:%d" uri.Host uri.Port
@@ -5292,7 +5307,7 @@ let applyInlineScripts
                 }
             let effectivePageUrl =
                 match pageUrl with
-                | Some url when url.Length > 0 -> Some url
+                | Some url when url.Length > 0 -> Some (withSpecialUrlPath url)
                 | _ ->
                     scripts
                     |> List.tryPick (fun (_, _, sourceUrl, _) ->

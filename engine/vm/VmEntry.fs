@@ -550,13 +550,14 @@ module private DocumentJs =
         invoke doc "executeScript" arguments |> JsInterop.toBoolean
 
     let private executePageScript doc source isModule url =
-        let arguments = JsInterop.newArray (if isModule then 2 else 1)
+        let arguments = JsInterop.newArray 2
         let value =
             match source with
             | VmDocument.ScriptText text -> JsInterop.ofString text
             | VmDocument.ScriptBuffer chain -> JsInterop.ofInt chain
         JsInterop.setIndex arguments 0 value
-        if isModule then JsInterop.setIndex arguments 1 (JsInterop.ofString url)
+        // The module's URL; for a classic script the URL its errors are reported with.
+        JsInterop.setIndex arguments 1 (JsInterop.ofString url)
         // Custom element reactions waiting in the backup element queue run before a script
         // (HTML "execute the script element": the parser's "perform a microtask checkpoint").
         Browser.DomBindings.Reactions.flushBackup ()

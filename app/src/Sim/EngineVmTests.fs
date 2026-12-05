@@ -418,8 +418,51 @@ let runSiblingWalks () =
 
 /// The DOM members bound from WebIDL in F# (engine/dom, docs/DOM-BINDINGS-DESIGN.md), each
 /// against the value a browser gives. The page puts the mismatches in its title.
+/// A page script's console output and its uncaught errors reach the host: inline and classic
+/// scripts, a task (timer), and the DOM change a script made after logging.
+let private runPageConsole () =
+    let source = """<!doctype html><title>console</title><body><p id=p>before</p>
+        <script>console.log('page-log', 1 + 2); console.warn('page-warn');</script>
+        <script>document.getElementById('p').textContent = 'after'; throw new TypeError('page-boom');</script>
+        <script>setTimeout(function () { console.log('timer-log'); null.x; }, 0);</script>
+        <script>document.title = document.getElementById('p').textContent;</script></body>"""
+    // As in the document worker: the page's console goes to the host's collection, not stdout.
+    let previousSink = Js.Runtime.Context.consoleOutputSink
+    Js.Runtime.Context.consoleOutputSink <- App.BrowserDomBridge.collectConsoleOutput
+    let doc =
+        match App.EngineVm.tryOpenDocument("https://example.invalid/console", source) with
+        | Ok d -> d
+        | Error why ->
+            Js.Runtime.Context.consoleOutputSink <- previousSink
+            failwith why
+    try
+        let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+        doc.Pump()
+        doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+        let raw, _ = doc.TakeDiagnostics()
+        let lines = App.EngineVm.presentConsoleLines false raw
+        let expected =
+            [ "page-log 3"; "page-warn"; "Uncaught TypeError: page-boom"; "timer-log"
+              "Uncaught TypeError: Cannot read properties of null" ]
+        let uncaught =
+            raw |> List.choose (fun line ->
+                match App.EngineVm.classifyConsoleLine line with
+                | App.EngineVm.PageConsoleLine.Uncaught (url, message) -> Some (url + " " + message)
+                | _ -> None)
+        let ok =
+            title = "after" && lines = expected
+            && uncaught = [ "https://example.invalid/console TypeError: page-boom"
+                            " TypeError: Cannot read properties of null" ]
+        if ok then printfn "PASS engine-vm page console: console output and uncaught errors reach the host"
+        else eprintfn "FAIL engine-vm page console: title=%s lines=%A uncaught=%A" title lines uncaught
+        ok
+    finally
+        try doc.Dispose()
+        finally Js.Runtime.Context.consoleOutputSink <- previousSink
+
 let runDomBindings () =
     let source = """<!doctype html><title>pending</title><body><div id=host><p id=a>A</p><!--c--><p id=b>B</p></div>
+        <template id=tpl><x-t></x-t><span>s</span><script>window.tplRan = 1</script></template>
         <script>
         var failures = [];
         function t(name, expected, f) {
@@ -598,6 +641,54 @@ let runDomBindings () =
             r += '|' + [c.tagName, c instanceof XP].join();
             try { new (class extends HTMLDivElement {})(); r += '|none'; } catch (e) { r += '|THROW ' + e.name; }
             return r; });
+        // A special URL's empty path serializes as '/' (react.dev's hydration compared paths built from it).
+        t('URL empty special path', 'https://a.example/,/,https://a.example/?q#h,http://b.example:8/', function () {
+            return [new URL('https://a.example').href, new URL('https://a.example').pathname, new URL('https://a.example?q#h').href,
+                String(new URL('http://b.example:8'))].join(); });
+        // Template contents belong to the document's inert template document (HTML §4.12.3).
+        t('template inert document', 'true,true,true,9,true,true,true', function () {
+            var tp = document.createElement('template'); tp.innerHTML = '<p>x</p>'; var inert = tp.content.ownerDocument;
+            var parsed = document.getElementById('tpl').content;
+            return [inert !== document, tp.content.firstChild.ownerDocument === inert,
+                document.createElement('template').content.ownerDocument === inert, inert.nodeType,
+                inert.createElement('template').content.ownerDocument === inert, parsed.ownerDocument === inert,
+                parsed.querySelector('span').ownerDocument === inert].join(); });
+        t('template importNode and adoptNode', 'true,true,1,true,0', function () {
+            var tp = document.createElement('template'); tp.innerHTML = '<p>x</p><i></i>'; var inert = tp.content.ownerDocument;
+            var copy = document.importNode(tp.content, true);
+            var r = [copy.firstChild.ownerDocument === document, tp.content.firstChild.ownerDocument === inert];
+            var p = tp.content.firstChild; document.adoptNode(p);
+            r.push(tp.content.childNodes.length, p.ownerDocument === document);
+            var holder = document.body.appendChild(document.createElement('div')); holder.appendChild(tp.content);
+            r.push(tp.content.childNodes.length); holder.remove(); return r.join(); });
+        t('template clone and adopt', 'true,true,true,true,true', function () {
+            var tp = document.createElement('template'); tp.innerHTML = '<b>y</b>'; var inert = tp.content.ownerDocument;
+            var other = new DOMParser().parseFromString('', 'text/html');
+            var otherInert = other.createElement('template').content.ownerDocument;
+            var c = tp.cloneNode(true), imported = other.importNode(tp, true);
+            var r = [c.content.ownerDocument === inert, imported.content.ownerDocument === otherInert && otherInert !== inert,
+                imported.content.firstChild.ownerDocument === otherInert];
+            other.adoptNode(tp); r.push(tp.content.ownerDocument === otherInert, tp.content.firstChild.ownerDocument === otherInert);
+            return r.join(); });
+        class XT extends HTMLElement { constructor() { super(); this.up = true; } }
+        t('template custom elements wait for adoption', 'false,false,false,true,false,true', function () {
+            customElements.define('x-t', XT);
+            var parsed = document.getElementById('tpl').content.querySelector('x-t');
+            var tp = document.createElement('template'); tp.innerHTML = '<x-t></x-t>';
+            var made = tp.content.ownerDocument.createElement('x-t');
+            var copy = document.importNode(tp.content, true);
+            var r = [parsed instanceof XT, tp.content.firstChild instanceof XT, made instanceof XT, copy.firstChild instanceof XT];
+            var moved = tp.content.firstChild; document.adoptNode(moved); r.push(moved instanceof XT);
+            document.body.appendChild(moved); r.push(moved instanceof XT && moved.up === true); moved.remove();
+            return r.join(); });
+        t('template scripts never run', 'undefined,undefined', function () {
+            var tp = document.createElement('template'); tp.innerHTML = '<script>window.tplRan2 = 1<\/script>';
+            document.body.appendChild(tp);
+            var holder = document.body.appendChild(document.createElement('div'));
+            holder.appendChild(document.importNode(tp.content, true));
+            holder.appendChild(document.importNode(document.getElementById('tpl').content, true));
+            holder.remove(); tp.remove();
+            return [typeof window.tplRan, typeof window.tplRan2].join(); });
         // Members whose QuoteLang VM implementation was removed: what a node, an element and the
         // document reach must be the F# binding, which rejects a foreign receiver with "Illegal
         // invocation" (the QuoteLang members answer otherwise: matchesSelector is the control).
@@ -726,15 +817,17 @@ let runDomBindings () =
             match App.EngineVm.tryOpenDocument("https://example.invalid/dom-bindings", source) with
             | Ok d -> d
             | Error why -> failwith why
-        try
-            let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
-            if title = "ok" then
-                printfn "PASS engine-vm dom bindings"
-                true
-            else
-                for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom bindings: %s" failure
-                false
-        finally doc.Dispose()
+        let bindings =
+            try
+                let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                if title = "ok" then
+                    printfn "PASS engine-vm dom bindings"
+                    true
+                else
+                    for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom bindings: %s" failure
+                    false
+            finally doc.Dispose()
+        bindings && runPageConsole ()
     with ex ->
         eprintfn "FAIL engine-vm dom bindings: %s" ex.Message
         false

@@ -46,10 +46,12 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         for value in values do
             queue.Enqueue value
             if queue.Count > 128 then queue.Dequeue() |> ignore
+    let pageConsoleTrace = Environment.GetEnvironmentVariable "BROWSER_PAGE_CONSOLE" = "1"
     let appendDiagnostics (snapshot: P.Snapshot) =
-        appendBounded console snapshot.Console
+        let lines = App.EngineVm.presentConsoleLines pageConsoleTrace snapshot.Console
+        appendBounded console lines
         appendBounded network snapshot.Network
-        appendBounded pendingConsole snapshot.Console
+        appendBounded pendingConsole lines
         appendBounded pendingNetwork snapshot.Network
     let apply allowClosing (bytes: byte[]) =
         let snapshot = P.decode bytes P.readSnapshot
