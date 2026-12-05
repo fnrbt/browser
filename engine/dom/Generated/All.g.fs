@@ -8,3 +8,9 @@ open Browser.DomBindings
 let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     Dom.install realm ctx
     Html.install realm ctx
+    CssAnimations.install realm ctx
+    CssTransitions.install realm ctx
+    Uievents.install realm ctx
+    Websockets.install realm ctx
+    Xhr.install realm ctx
+    Pointerevents.install realm ctx

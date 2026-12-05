@@ -89,6 +89,98 @@ module CeState =
     let precustomized = 4
     let custom = 5
 
+// ---- events (DOM §2, HTML §8.1.8) ------------------------------------------------------------
+
+/// An event listener (DOM §2.7). An event handler's listener (HTML §8.1.8.1) has `Handler` set
+/// and no callback: it runs the handler of its type of the target it is registered on.
+type Listener = {
+    Type: string
+    Callback: JsValue
+    Capture: bool
+    Passive: bool
+    Once: bool
+    Handler: bool
+    mutable Removed: bool
+}
+
+/// An entry of an event handler map (HTML §8.1.8.1): the handler's value (null or a callback),
+/// or the body of a content attribute not compiled yet, and the listener that runs it.
+type HandlerEntry = {
+    Name: string
+    mutable Value: JsValue
+    mutable Source: string option
+    mutable Listener: Listener option
+}
+
+/// An event target's listener list, in registration order, and its event handler map.
+type Listeners = {
+    mutable List: Listener list
+    mutable Handlers: HandlerEntry list
+}
+
+/// The state of an event target that is not a node: an object of EventTarget or of AbortSignal
+/// (its own JS object), the window, and an object of the QuoteLang surface whose prototype chain
+/// reaches EventTarget.prototype (MediaSource, ...; its `Owner`).
+[<SharedJsObject>]
+type TargetState = {
+    Events: Listeners
+    /// The object the state is for; null when it is this record's own JS object.
+    Owner: JsValue
+    // AbortSignal (DOM §3.2).
+    IsSignal: bool
+    mutable Aborted: bool
+    mutable Reason: JsValue
+    mutable AbortAlgorithms: (unit -> unit) list
+    mutable Dependent: bool
+    mutable SourceSignals: TargetState list
+    mutable DependentSignals: TargetState list
+}
+
+let newTargetState (owner: JsValue) (isSignal: bool) : TargetState =
+    { Events = { List = []; Handlers = [] }; Owner = owner; IsSignal = isSignal
+      Aborted = false; Reason = JsInterop.undefined (); AbortAlgorithms = []
+      Dependent = false; SourceSignals = []; DependentSignals = [] }
+
+/// An event target.
+type Target =
+    | NodeTarget of DomNode
+    | ObjectTarget of TargetState
+
+/// An entry of an event's path (DOM §2.9): null stands for an absent target.
+type PathEntry = {
+    Item: Target
+    InvocationTarget: JsValue
+    InShadowTree: bool
+    ShadowAdjustedTarget: JsValue
+    RelatedTarget: JsValue
+    RootOfClosedTree: bool
+}
+
+/// An Event (DOM §2.2). `Interfaces` are those it implements, most derived first; `Fields` the
+/// members of its init dictionary, converted (Event's subclasses answer their attributes from
+/// them).
+[<SharedJsObject>]
+type EventState = {
+    Interfaces: string list
+    mutable Type: string
+    mutable Target: JsValue
+    mutable RelatedTarget: JsValue
+    mutable CurrentTarget: JsValue
+    mutable Phase: int
+    mutable Bubbles: bool
+    mutable Cancelable: bool
+    Composed: bool
+    mutable StopPropagation: bool
+    mutable StopImmediate: bool
+    mutable Canceled: bool
+    mutable InPassiveListener: bool
+    mutable Dispatching: bool
+    mutable Trusted: bool
+    TimeStamp: float
+    Path: ResizeArray<PathEntry>
+    Fields: JsValue
+}
+
 type NodeState = {
     /// Names of attributes the bindings added, newest first: they follow the attributes the
     /// node was created with (which keep the tree's order).
@@ -106,6 +198,8 @@ type NodeState = {
     /// The custom element reaction queue, oldest first.
     mutable CeReactions: Reaction list
     mutable IsValue: string option
+    /// Event listeners and handlers.
+    mutable Events: Listeners option
 }
 
 /// One world's DOM binding state.
@@ -139,6 +233,25 @@ type World = {
     /// What a protected call returns when the callee threw (after reporting it).
     mutable Failed: JsValue
     mutable ReportAndFail: JsValue
+    // Events.
+    /// The window's listeners and handlers.
+    Window: TargetState
+    /// The key under which an object of the QuoteLang surface keeps its TargetState.
+    mutable TargetKey: JsValue
+    mutable EventTargetPrototype: JsValue
+    /// The constructors of the event interfaces, for the events the host fires.
+    mutable EventConstructors: (string * JsValue) list
+    mutable Performance: JsValue
+    mutable FunctionConstructor: JsValue
+    /// Set while an exception is reported (an error in an error handler is not reported again).
+    mutable ReportingError: bool
+    /// A function that returns undefined (what a call whose exception is dropped returns).
+    mutable Swallow: JsValue
+    /// Exceptions caught by `callReporting`, newest first, reported once the call has returned
+    /// (not from inside the catch, while the throwing frames are still being unwound).
+    mutable PendingErrors: JsValue list
+    /// Reports an exception (Events.reportError).
+    mutable Reporter: JsValue -> unit
 }
 
 let mutable private current: World option = None
@@ -165,7 +278,7 @@ let nodeState (node: DomNode) : NodeState =
             { AttributeOrder = []; AttributeNames = []; AttrObjects = []
               ChildNodes = None; Children = None; ClassList = None; Attributes = None
               Observers = []
-              CeState = CeState.unset; CeDefinition = None; CeReactions = []; IsValue = None }
+              CeState = CeState.unset; CeDefinition = None; CeReactions = []; IsValue = None; Events = None }
         node.bindingState <- Some (box state)
         state
 
@@ -223,7 +336,13 @@ let callReporting (fn: JsValue) (thisArg: JsValue) (values: JsValue list) : JsVa
     let w = world ()
     let array = JsInterop.newArray values.Length
     values |> List.iteri (fun i v -> JsInterop.setIndex array i v)
-    JsInterop.invokeCatching fn thisArg array w.ReportAndFail
+    let result = JsInterop.invokeCatching fn thisArg array w.ReportAndFail
+    if JsInterop.strictEquals result w.Failed then
+        while not w.PendingErrors.IsEmpty do
+            let error = List.head w.PendingErrors
+            w.PendingErrors <- List.tail w.PendingErrors
+            w.Reporter error
+    result
 
 let failed (value: JsValue) = JsInterop.strictEquals value (world ()).Failed
 

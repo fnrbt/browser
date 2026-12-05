@@ -7,12 +7,20 @@ open Browser
 open Browser.MutableDom
 open Browser.DomBindings.Types
 
+/// Event and the subclasses generated from their init dictionaries (tools/dom-bindgen
+/// `dictionaryEvents`): the constructors of the events the host fires.
+let private eventInterfaces =
+    [ "Event"; "CustomEvent"; "UIEvent"; "MouseEvent"; "PointerEvent"; "WheelEvent"; "KeyboardEvent"; "FocusEvent"
+      "InputEvent"; "CompositionEvent"; "ErrorEvent"; "PromiseRejectionEvent"; "MessageEvent"; "HashChangeEvent"
+      "PopStateEvent"; "PageTransitionEvent"; "ProgressEvent"; "AnimationEvent"; "TransitionEvent"; "SubmitEvent"; "CloseEvent" ]
+
 /// Interfaces F# creates even though the QuoteLang surface publishes a global of the name
 /// (it publishes one class as Text, CharacterData and Comment; its MutationObserver and
 /// CustomElementRegistry are replaced whole).
 let private owned =
     [ "CharacterData"; "Text"; "Comment"; "MutationObserver"; "MutationRecord"; "CustomElementRegistry"
-      "NodeList"; "HTMLCollection"; "NamedNodeMap"; "DOMTokenList"; "Attr" ]
+      "NodeList"; "HTMLCollection"; "NamedNodeMap"; "DOMTokenList"; "Attr"
+      "AbortController"; "AbortSignal" ] @ eventInterfaces
 
 /// Own properties the QuoteLang surface puts on the document node that would hide the
 /// Document, Node and ParentNode members F# now defines on the prototypes.
@@ -57,13 +65,10 @@ let private installDomException (realm: Binding.Realm) =
 /// The world's state, the per-world JS functions it calls, and the tree's hooks.
 let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
     let failedMarker = JsInterop.newObject ()
-    let reportError = JsInterop.get realm.Global "reportError"
     let reportAndFail =
         JsInterop.export1 "reportException" 1 (fun _ _ error ->
-            if JsInterop.isCallable reportError then
-                let args = JsInterop.newArray 1
-                JsInterop.setIndex args 0 error
-                JsInterop.invoke reportError realm.Global args |> ignore
+            let w = world ()
+            w.PendingErrors <- error :: w.PendingErrors
             failedMarker)
     let symbolCtor = JsInterop.get realm.Global "Symbol"
     let world =
@@ -74,7 +79,15 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
           ReactionStack = []; Backup = ResizeArray<DomNode>(); BackupQueued = false; BackupTask = JsInterop.undefined ()
           Version = 0; Prototypes = []; CollectionTraps = JsInterop.undefined ()
           CollectionKey = Binding.callWith symbolCtor (JsInterop.undefined ()) [ JsInterop.ofString "collection" ]
-          Failed = failedMarker; ReportAndFail = reportAndFail }
+          Failed = failedMarker; ReportAndFail = reportAndFail
+          Window = newTargetState realm.Global false
+          TargetKey = Binding.callWith symbolCtor (JsInterop.undefined ()) [ JsInterop.ofString "eventTarget" ]
+          EventTargetPrototype = JsInterop.undefined (); EventConstructors = []
+          Performance = JsInterop.get realm.Global "performance"
+          FunctionConstructor = JsInterop.get realm.Global "Function"
+          ReportingError = false
+          Swallow = JsInterop.export1 "swallow" 1 (fun _ _ _ -> JsInterop.undefined ())
+          PendingErrors = []; Reporter = Events.reportError }
     setWorld world
     world.NotifyTask <- Observers.createNotifyTask ()
     world.BackupTask <- Reactions.createBackupTask ()
@@ -102,6 +115,7 @@ let private installHooks (ctx: VmDom.Context) =
         | Some f -> f node attribute
         | None -> ()
         changed ())
+    hooks.attributeChanged <- Some (fun node name value -> Events.attributeChanged node name value)
     hooks.record <- Some (fun kind target attr oldValue added removed previous next ->
         Observers.fromPrimitive kind target attr oldValue added removed previous next
         match attr with
@@ -171,6 +185,29 @@ let private installCustomElements (realm: Binding.Realm) =
     Binding.setPrototype realm registry (Binding.prototypeOf realm "CustomElementRegistry")
     Binding.defineValue realm realm.Global "customElements" registry true false true
 
+/// The window is an event target (Window.prototype, under EventTarget.prototype, on the global
+/// object's prototype chain; addEventListener and co. also as its own properties, which ShadyDOM
+/// saves as the "native" ones, also under __shady_native_*); reportError reports through the
+/// window's error event; the host's events are made with the event constructors.
+let private installEvents (realm: Binding.Realm) =
+    let w = world ()
+    w.EventTargetPrototype <- Binding.prototypeOf realm "EventTarget"
+    w.EventConstructors <- eventInterfaces |> List.map (fun name -> name, JsInterop.get realm.Global name)
+    let objectPrototype = JsInterop.get realm.ObjectCtor "prototype"
+    let getPrototypeOf = JsInterop.get realm.ObjectCtor "getPrototypeOf"
+    if JsInterop.strictEquals (Binding.callWith getPrototypeOf realm.ObjectCtor [ realm.Global ]) objectPrototype then
+        Binding.setPrototype realm realm.Global (Binding.prototypeOf realm "Window")
+    for name in [ "addEventListener"; "removeEventListener"; "dispatchEvent" ] do
+        let fn = JsInterop.get w.EventTargetPrototype name
+        Binding.defineValue realm realm.Global name fn true true true
+        Binding.defineValue realm realm.Global ("__shady_native_" + name) fn true false true
+    Binding.defineValue realm realm.Global "reportError"
+        (JsInterop.export1 "reportError" 1 (fun _ argc error ->
+            Binding.requireArgumentCount "Window" "reportError" 1 argc
+            Events.reportError error
+            JsInterop.undefined ()))
+        true true true
+
 let install (ctx: VmDom.Context) =
     let realm = Binding.createRealm owned
     installDomException realm
@@ -178,6 +215,7 @@ let install (ctx: VmDom.Context) =
     All.install realm ctx
     installExtras realm
     installCustomElements realm
+    installEvents realm
     installHooks ctx
     let document = JsInterop.ofShared ctx.Document
     for name in shadowedDocumentMembers do JsInterop.delete document name |> ignore
@@ -187,6 +225,7 @@ let install (ctx: VmDom.Context) =
         match node.kind with
         | TextNode _ -> Binding.setPrototype realm (JsInterop.ofShared node) textPrototype
         | CommentNode _ -> Binding.setPrototype realm (JsInterop.ofShared node) commentPrototype
+        | ElementNode _ -> Events.elementCreated node
         | _ -> ()
     let previous = ctx.Factory.created
     ctx.Factory.created <- Some (fun node ->

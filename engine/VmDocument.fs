@@ -961,7 +961,7 @@ let resourceCheckpoint (doc: Document) =
        && doc.DeferredScripts.Count = 0 && doc.ResourceEvents.Count = 0
        && doc.LifecycleEvents.Count = 0 && not doc.DomContentLoaded then
         doc.DomContentLoaded <- true
-        doc.LifecycleEvents.Add { Target = Some doc.DocumentNode; EventType = "DOMContentLoaded"; Bubbles = false }
+        doc.LifecycleEvents.Add { Target = Some doc.DocumentNode; EventType = "DOMContentLoaded"; Bubbles = true }
     if doc.ParserFinished && doc.DomContentLoaded && doc.BlockingScript.IsNone
        && doc.RunningScript.IsNone && doc.AsyncScripts.Count = 0 && doc.DynamicScripts.Count = 0
        && doc.DeferredScripts.Count = 0 && doc.PendingImages.IsEmpty

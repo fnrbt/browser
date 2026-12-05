@@ -563,12 +563,9 @@ module private DocumentJs =
         invoke doc (if isModule then "executeModuleScript" else "executePageScript") arguments
         |> JsInterop.toBoolean
 
-    let private lifecycle doc target eventType bubbles =
-        let arguments = JsInterop.newArray 3
-        JsInterop.setIndex arguments 0 target
-        JsInterop.setIndex arguments 1 (JsInterop.ofString eventType)
-        JsInterop.setIndex arguments 2 (JsInterop.ofBoolean bubbles)
-        invoke doc "dispatchLifecycle" arguments |> ignore
+    let private lifecycle (doc: VmDocument.Document) target eventType bubbles =
+        ignore doc
+        Browser.DomBindings.Events.dispatchLifecycle target eventType bubbles
 
     let rec private containsNode id nodes =
         match nodes with
@@ -859,20 +856,13 @@ module private DocumentJs =
                 JsInterop.set details "shiftKey" (JsInterop.ofBoolean shift)
                 JsInterop.set details "ctrlKey" (JsInterop.ofBoolean ctrl)
             | _ -> ()
-            let arguments = JsInterop.newArray 2
-            JsInterop.setIndex arguments 0 (JsInterop.ofShared target)
-            JsInterop.setIndex arguments 1 details
-            invoke doc "dispatchInput" arguments |> JsInterop.toBoolean
+            Browser.DomBindings.Events.dispatchInput target details
         prepareLayout doc
         let result = VmDocument.inputWithEvents doc (fun () -> DocumentRuntime.mark 5) dispatch event
         if doc.HashChanged then
             doc.HashChanged <- false
             for eventType in [ "popstate"; "hashchange" ] do
-                let arguments = JsInterop.newArray 3
-                JsInterop.setIndex arguments 0 (JsInterop.globalThis())
-                JsInterop.setIndex arguments 1 (JsInterop.ofString eventType)
-                JsInterop.setIndex arguments 2 (JsInterop.ofBoolean false)
-                invoke doc "dispatchLifecycle" arguments |> ignore
+                lifecycle doc (JsInterop.globalThis()) eventType false
         DocumentRuntime.mark 6
         let version = doc.InvalidationVersion
         microtaskCheckpoint doc

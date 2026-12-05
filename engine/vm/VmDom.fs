@@ -539,14 +539,14 @@ let createOperations (ctx: Context) : JsValue =
     add "mediaMseAttach" 2 (fun args -> ctx.MediaMseAttach (element ctx args 0) (JsInterop.toInt (arg args 1)); doneValue ())
     table
 
-/// Install hooks after the runtime surface has supplied initializeNode and record.
+/// Install hooks after the runtime surface has supplied initializeNode and record. Attribute
+/// changes reach the DOM bindings (event handler content attributes), installed after this.
 /// No registry of detached nodes is kept; each node refers only to its world's hook cell.
 let finishInstall (ctx: Context) (table: JsValue) =
     let initializer = JsInterop.get table "initializeNode"
     let recorder = JsInterop.get table "record"
-    let attributeChanged = JsInterop.get table "attributeChanged"
-    if not (JsInterop.isCallable initializer && JsInterop.isCallable recorder && JsInterop.isCallable attributeChanged) then
-        JsInterop.typeError<unit> "DOM surface must install initializeNode, record, and attributeChanged callbacks"
+    if not (JsInterop.isCallable initializer && JsInterop.isCallable recorder) then
+        JsInterop.typeError<unit> "DOM surface must install initializeNode and record callbacks"
     let call fn argument =
         let args = JsInterop.newArray 1
         JsInterop.setIndex args 0 argument
@@ -572,12 +572,6 @@ let finishInstall (ctx: Context) (table: JsValue) =
                 if ctx.Factory.created.IsSome && JsInterop.toBoolean (arg arguments 0) then Some recordMutation
                 else None
             doneValue ()))
-    ctx.Factory.hooks.attributeChanged <- Some (fun target name value ->
-        let args = JsInterop.newArray 3
-        JsInterop.setIndex args 0 (jsNode target)
-        JsInterop.setIndex args 1 (JsInterop.ofString name)
-        JsInterop.setIndex args 2 (jsStringOption value)
-        JsInterop.invoke attributeChanged table args |> ignore)
     let rec initialize n =
         call initializer (jsNode n)
         ctx.ImageCreated n
