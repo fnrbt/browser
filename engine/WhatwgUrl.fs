@@ -1424,3 +1424,14 @@ let resolve (input: string) (baseUrl: string option) : string option =
     match b with
     | None -> None
     | Some b -> parse input b |> Option.map href
+
+/// What resource loading, links, forms and fetch resolve with: `url` parsed against `baseUrl`
+/// and serialized. With no base (empty) or a URL that does not parse, `url` comes back as it is
+/// (the load then fails as an invalid URL, as before).
+let resolveOrKeep (baseUrl: string) (url: string) : string =
+    match resolve url (if baseUrl = "" then None else Some baseUrl) with
+    | Some resolved -> resolved
+    | None -> url
+
+/// Whether `url` parses as an absolute URL.
+let isAbsolute (url: string) = (parse url None).IsSome

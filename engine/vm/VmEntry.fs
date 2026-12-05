@@ -124,12 +124,10 @@ module private DocumentRuntime =
             | 2 -> Error (failure r)
             | _ -> failwith "Unexpected text query response")
 
-    let resolve baseUrl url =
-        query (fun w -> w.Byte 1; writeString w baseUrl; writeString w url) (fun r ->
-            match r.Byte () with
-            | 1 -> readString r
-            | 2 -> failwith (failure r)
-            | _ -> failwith "Unexpected URL query response")
+    /// URL resolution, in the VM: the URL Standard parser (engine/WhatwgUrl.fs) the host's
+    /// resolver also uses; no host query.
+    let resolve (baseUrl: string) (url: string) =
+        if baseUrl.Trim() = "" then url else WhatwgUrl.resolveOrKeep baseUrl url
 
     /// A component of the document's URL (1 href, 2 protocol, 3 host, 4 hostname, 5 port,
     /// 6 pathname, 7 search, 8 hash, 9 origin), by the URL Standard (engine/WhatwgUrl.fs, the
@@ -659,7 +657,7 @@ module private DocumentJs =
           ScriptAttached = VmDocument.scriptAttached doc (executeScript doc)
           ScriptReadyState = VmDocument.scriptReadyState doc
           UrlChanged = fun relative ->
-              let absolute = DocumentRuntime.resolve doc.Url relative
+              let absolute = DocumentRuntime.resolve (VmDocument.documentBaseUrl doc) relative
               VmDocument.updateUrl doc absolute
               absolute
           LocationComponent = fun part -> DocumentRuntime.locationComponent doc part

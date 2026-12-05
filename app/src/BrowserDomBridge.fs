@@ -3805,6 +3805,51 @@ let private modernDomScrollBy (xBits: int64) (yBits: int64) =
     | None, None -> ()
     1
 
+/// HTML "document base URL": the first <base href> (outside templates) resolved against the page
+/// URL, else the page URL.
+let private modernDomDocumentBaseUrl () =
+    match modernDomContext with
+    | None -> ""
+    | Some ctx ->
+        let page = ctx.Location.Href
+        let rec first (node: Browser.MutableDom.DomNode) =
+            match node.kind with
+            | Browser.MutableDom.ElementNode ("template", _, _, _) -> None
+            | Browser.MutableDom.ElementNode ("base", attrs, _, _) when Map.containsKey "href" attrs -> Map.tryFind "href" attrs
+            | Browser.MutableDom.ElementNode _ -> node.children |> List.tryPick first
+            | _ -> None
+        match first ctx.Root with
+        | Some href -> Browser.WhatwgUrl.resolveOrKeep page href
+        | None -> page
+
+/// QuoteLang's URL on this engine (HostDom.urlParse): the URL Standard parser the VM's URL
+/// binding uses. Mode 0 parses alone, 1 against the given base, 2 against the document's base
+/// URL (the first <base href> resolved against the page URL, else the page URL).
+let private modernDomUrlParse (mode: int) (inputChainId: int) (baseChainId: int) =
+    let input = takeUtf8ChainString inputChainId
+    let baseText = takeUtf8ChainString baseChainId
+    let parsedBase =
+        match mode with
+        | 1 -> Some (Browser.WhatwgUrl.parse baseText None)
+        | 2 -> Some (Browser.WhatwgUrl.parse (modernDomDocumentBaseUrl ()) None)
+        | _ -> None
+    let result =
+        match parsedBase with
+        | Some None -> None
+        | Some (Some b) -> Browser.WhatwgUrl.parse input (Some b)
+        | None -> Browser.WhatwgUrl.parse input None
+    let text =
+        match result with
+        | None -> ""
+        | Some r ->
+            [ Browser.WhatwgUrl.href r; Browser.WhatwgUrl.getProtocol r; r.Username; r.Password
+              Browser.WhatwgUrl.getHost r; Browser.WhatwgUrl.getHostname r; Browser.WhatwgUrl.getPort r
+              Browser.WhatwgUrl.getPathname r; Browser.WhatwgUrl.getSearch r; Browser.WhatwgUrl.getHash r
+              Browser.WhatwgUrl.origin r ]
+            |> List.map (fun part -> part + "\n")
+            |> String.concat ""
+    modernDomStringChain text
+
 let private modernDomMatchMedia (queryChainId: int) =
     let query = takeUtf8ChainString queryChainId
     let vw = float (modernDomViewportWidth())
@@ -4765,6 +4810,8 @@ let private registerWindowPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
         (Js.Compile.Compile.DomBinaryDelegate(fun xBits yBits -> int64 (modernDomScrollTo xBits yBits)))
     Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "browser_dom_scroll_by"
         (Js.Compile.Compile.DomBinaryDelegate(fun xBits yBits -> int64 (modernDomScrollBy xBits yBits)))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_url_parse"
+        (Js.Compile.Compile.DomTernaryDelegate(fun mode input baseUrl -> int64 (modernDomUrlParse (int mode) (int input) (int baseUrl))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_dom_match_media"
         (Js.Compile.Compile.DomUnaryDelegate(fun queryChain -> int64 (modernDomMatchMedia (int queryChain))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_dom_navigate"

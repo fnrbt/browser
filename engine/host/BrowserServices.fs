@@ -21,21 +21,21 @@ module PageResourceService =
                 let mutable newAttrs = attrs
                 if tag = "img" then
                     match Map.tryFind "src" attrs with
-                    | Some src when not (Browser.UrlResolver.isAbsoluteUrl src) ->
+                    | Some src when Browser.UrlResolver.resolve baseUrl src <> src ->
                         newAttrs <- Map.add "src" (Browser.UrlResolver.resolve baseUrl src) newAttrs
                         changed <- true
                     | _ -> ()
                 if tag = "img" || tag = "source" then
                     match Map.tryFind "srcset" newAttrs with
                     | Some ss ->
-                        let resolved = Browser.ImageSource.mapSrcsetUrls (fun u -> if Browser.UrlResolver.isAbsoluteUrl u then u else Browser.UrlResolver.resolve baseUrl u) ss
+                        let resolved = Browser.ImageSource.mapSrcsetUrls (Browser.UrlResolver.resolve baseUrl) ss
                         if resolved <> ss then
                             newAttrs <- Map.add "srcset" resolved newAttrs
                             changed <- true
                     | None -> ()
                 if tag = "a" then
                     match Map.tryFind "href" attrs with
-                    | Some href when not (Browser.UrlResolver.isAbsoluteUrl href) && not (href.StartsWith("#")) ->
+                    | Some href when not (href.StartsWith("#")) && Browser.UrlResolver.resolve baseUrl href <> href ->
                         newAttrs <- Map.add "href" (Browser.UrlResolver.resolve baseUrl href) newAttrs
                         changed <- true
                     | _ -> ()
@@ -52,9 +52,7 @@ module PageResourceService =
             // Token-aware: a url() inside a string (an SVG data URI's url(#id)) is not rewritten;
             // the regex this replaces put quotes inside such a string and ended it early.
             cssText
-            |> Browser.CssParser.CssScan.rewriteUrls (fun url ->
-                if Browser.UrlResolver.isAbsoluteUrl url then url
-                else Browser.UrlResolver.resolve cssBaseUrl url)
+            |> Browser.CssParser.CssScan.rewriteUrls (Browser.UrlResolver.resolve cssBaseUrl)
 
     let parseImportPrelude (prelude: string) : Browser.CssParser.ImportLayer option * string option =
         let text = prelude.Trim()
@@ -102,9 +100,7 @@ module PageResourceService =
                     // width conditions, etc. are all honored rather than always-on).
                     let importLayer, mediaQuery = parseImportPrelude m.Groups.[3].Value
                     let imported =
-                        let resolvedUrl =
-                            if Browser.UrlResolver.isAbsoluteUrl url then url
-                            else Browser.UrlResolver.resolve currentBaseUrl url
+                        let resolvedUrl = Browser.UrlResolver.resolve currentBaseUrl url
                         let css =
                             try
                                 let css = fetchString resolvedUrl
@@ -353,10 +349,7 @@ module FormStateService =
             | None -> currentUrl
         let httpMethod =
             (Browser.MutableDom.getAttribute formNode "method" |> Option.defaultValue "GET").ToUpperInvariant()
-        let resolvedAction =
-            if Browser.UrlResolver.isAbsoluteUrl action then action
-            elif currentUrl <> "" then Browser.UrlResolver.resolve currentUrl action
-            else action
+        let resolvedAction = Browser.UrlResolver.resolve currentUrl action
         let encoded =
             data
             |> List.map (fun (k, v) -> System.Uri.EscapeDataString(k) + "=" + System.Uri.EscapeDataString(v))
