@@ -3512,6 +3512,9 @@ let private testHtmlParserMutableAfterHeadScript () =
     )
 
 let private testHtmlParserMutableTemplateInertness () =
+    // HTML "prepare the script element": a script in template contents is not connected, so the
+    // parser does not prepare it and its "already started" stays false; moved into a document it
+    // can run (the VM document runs it when it is inserted into the live tree).
     test "HtmlParser: template content is detached and its scripts never block" (fun () ->
         let parser = Browser.HtmlParser.startMutableDocument (Browser.MutableDom.createFactory())
                          "<body><template id='tpl'><p id='hidden'>inside</p><script>inert()</script></template><script>live()</script><p id='tail'>after</p>"
@@ -3536,11 +3539,11 @@ let private testHtmlParserMutableTemplateInertness () =
                 Browser.MutableDom.getElementById parser.DocumentNode "hidden" |> Option.isNone
             let tailAbsent = Browser.MutableDom.getElementById parser.DocumentNode "tail" |> Option.isNone
             let completed = Browser.HtmlParser.resumeMutableDocument parser
-            let staysInertAfterMove =
+            let notStartedAfterMove =
                 match inertScript, parser.Body with
                 | Some node, Some body ->
                     Browser.MutableDom.appendChild body node
-                    node.inertScript &&
+                    not node.inertScript &&
                     (node.parent |> Option.exists (fun parent -> obj.ReferenceEquals(parent, body)))
                 | _ -> false
             let passed =
@@ -3548,7 +3551,7 @@ let private testHtmlParserMutableTemplateInertness () =
                 && fragment.IsSome && fragment.Value.parent.IsNone
                 && hiddenInFragment.IsSome && hiddenFromDocument
                 && inertSource = Some "inert()" && live.Source = "live()"
-                && not live.Node.inertScript && staysInertAfterMove
+                && notStartedAfterMove
                 && tailAbsent && (match completed with Browser.HtmlParser.Complete -> true | _ -> false)
                 && (Browser.MutableDom.getElementById parser.DocumentNode "tail").IsSome
             passed, sprintf "template=%b fragment=%b inert=%A hidden=%b tail=%b" template.IsSome fragment.IsSome inertSource hiddenFromDocument tailAbsent

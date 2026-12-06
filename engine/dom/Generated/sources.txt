@@ -16,6 +16,8 @@ MutationObserver.fs
 MutationRecord.fs
 NamedNodeMap.fs
 NodeList.fs
+URL.fs
+URLSearchParams.fs
 Node.fs
 Attr.fs
 CharacterData.fs
@@ -26,5 +28,6 @@ Comment.fs
 Text.fs
 Generated/Dom.g.fs
 Generated/Html.g.fs
+Generated/Url.g.fs
 Generated/All.g.fs
 Install.fs

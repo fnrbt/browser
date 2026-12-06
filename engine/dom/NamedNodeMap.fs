@@ -20,7 +20,7 @@ let item (self: CollectionState) (index: int64) : JsValue =
     else JsInterop.nullValue ()
 
 let private key (element: DomNode) (qualifiedName: string) =
-    if isHtmlElement element then qualifiedName.ToLowerInvariant() else qualifiedName
+    if isHtmlElementInHtmlDocument element then qualifiedName.ToLowerInvariant() else qualifiedName
 
 let getNamedItem (self: CollectionState) (qualifiedName: string) : JsValue =
     let name = key self.Root qualifiedName

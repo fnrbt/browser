@@ -8,3 +8,4 @@ open Browser.DomBindings
 let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     Dom.install realm ctx
     Html.install realm ctx
+    Url.install realm ctx

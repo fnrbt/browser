@@ -98,7 +98,7 @@ let adopt (node: DomNode) (document: DomNode) =
     let oldDocument = documentOf node
     if (treeParent node).IsSome then remove node false
     if not (obj.ReferenceEquals(oldDocument, document)) then
-        VmDom.adopt document node
+        VmDom.adopt (world ()).Ctx document node
         Reactions.adopted node oldDocument document
 
 /// "Insert" `node` into `parent` before `child`; `suppress`: no mutation record.
@@ -207,7 +207,7 @@ let private copyOne (original: DomNode) (copy: DomNode) =
     | _ -> ()
     if nodeKind copy = 1 && Reactions.active () then
         let isValue = match tryNodeState copy with Some s -> s.IsValue | None -> None
-        match Reactions.lookup copy.namespaceUri (localNameOf copy) isValue with
+        match Reactions.lookup (documentOf copy) copy.namespaceUri (localNameOf copy) isValue with
         | Some definition ->
             (nodeState copy).CeState <- CeState.undefinedState
             Reactions.enqueueUpgrade copy definition
@@ -231,6 +231,7 @@ let clone (ctx: VmDom.Context) (node: DomNode) (document: DomNode) (deep: bool) 
         Binding.throwDomException<DomNode> "NotSupportedError" "Failed to execute 'cloneNode' on 'Node': ShadowRoot nodes are not clonable."
     elif nodeKind node = 9 then
         let copied = createDocument ctx.Factory
+        copied.xmlDocument <- node.xmlDocument
         if deep then
             VmDom.withOwner ctx copied (fun () ->
                 for child in node.children do

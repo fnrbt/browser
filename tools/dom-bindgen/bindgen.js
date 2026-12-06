@@ -9,6 +9,9 @@
 //   attribute x    get_x / set_x
 //   operation f    f
 //   constructor    construct
+//   static op f    static_f   (on the interface object; no receiver)
+//   stringifier    toString   (an anonymous `stringifier;`; a stringifier attribute's toString
+//                  is its getter)
 //   receiver       is : DomNode -> bool  (inherited from the nearest ancestor that has one), or,
 //                  for an interface whose objects are not nodes, receiver : JsValue -> T option
 //                  (its members take the T; arguments and results of the interface are JsValue)
@@ -34,6 +37,7 @@ const idlDir = path.join(__dirname, 'node_modules', '@webref', 'idl');
 const exposedOn = (def) => {
   const ext = (def.extAttrs || []).find(a => a.name === 'Exposed');
   if (!ext || !ext.rhs) return null;
+  if (ext.rhs.type === '*') return ['*'];
   return Array.isArray(ext.rhs.value) ? ext.rhs.value.map(v => v.value) : [ext.rhs.value];
 };
 const onWindow = (list) => !list || list.includes('Window') || list.includes('*');
@@ -117,6 +121,8 @@ function implFor(iface, member, fnName) {
 // ---- types ---------------------------------------------------------------------------------
 
 const stringTypes = new Set(['DOMString', 'USVString', 'ByteString', 'CSSOMString']);
+// USVString: lone surrogates become U+FFFD (WebIDL §3.2.11).
+const stringConversion = (name) => name === 'USVString' ? 'Binding.toUSVString' : 'Binding.toDOMString';
 const integerTypes = {  // name -> F# conversion; unsigned long and long long need int64
   'boolean': null,
   'byte': 'Binding.toByte', 'octet': 'Binding.toOctet',
@@ -133,7 +139,7 @@ function typeOf(t, extAttrs) {
   const name = t.idlType;
   let base;
   if (stringTypes.has(name)) {
-    base = { fs: 'string', from: legacyNull ? 'Binding.toDOMStringLegacyNull' : 'Binding.toDOMString', to: 'JsInterop.ofString' };
+    base = { fs: 'string', from: legacyNull ? 'Binding.toDOMStringLegacyNull' : stringConversion(name), to: 'JsInterop.ofString' };
   } else if (name === 'boolean') {
     base = { fs: 'bool', from: 'JsInterop.toBoolean', to: 'JsInterop.ofBoolean' };
   } else if (name in integerTypes) {
@@ -221,6 +227,34 @@ function emitInterface(iface) {
       out.push(`    Binding.constant realm target ${fsString(m.name)} (JsInterop.ofNumber ${Number(v).toFixed(1)})`);
       continue;
     }
+    if (m.type === 'operation' && m.special === 'stringifier' && !m.name) {
+      const impl = implFor(iface, m, 'toString');
+      if (!impl || seen.has('stringifier')) continue;
+      seen.add('stringifier');
+      out.push(`    Binding.operation0 realm target "toString" 0 (fun this argc ->`, `        argc |> ignore`);
+      out.push(`        JsInterop.ofString (${call(impl, 'toString', ['(' + recv + ')'])}))`);
+      bound++;
+      continue;
+    }
+    if (m.type === 'operation' && m.special === 'static' && m.name) {
+      const impl = implFor(iface, m, 'static_' + m.name);
+      if (!impl || seen.has('static ' + m.name)) continue;
+      seen.add('static ' + m.name);
+      const required = m.arguments.filter(a => !a.optional && !a.variadic).length;
+      const ret = typeOf(m.idlType, m.extAttrs);
+      const fixed = !m.arguments.some(a => a.variadic) && m.arguments.length <= 6;
+      if (!fixed) throw new Error(`${name}.${m.name}: variadic static operations are not generated yet`);
+      const argExprs = m.arguments.map((a, i) => argument(m, a, i, true));
+      const value = call(impl, 'static_' + m.name, argExprs.length ? argExprs : ['()']);
+      const params = m.arguments.map((_, i) => `a${i}`).join(' ');
+      out.push(`    Binding.operation${m.arguments.length} realm (JsInterop.get target "constructor") ${fsString(m.name)} ${required} (fun _ argc ${params}${params ? ' ' : ''}->`);
+      if (required > 0) out.push(`        Binding.requireArgumentCount ${fsString(name)} ${fsString(m.name)} ${required} argc`);
+      else out.push(`        argc |> ignore`);
+      if (ret.fs === 'unit') out.push(`        ${value}`, `        JsInterop.undefined ())`);
+      else out.push(`        ${ret.to ? `${ret.to} (${value})` : value})`);
+      bound++;
+      continue;
+    }
     if (!m.name || m.special === 'static' || seen.has(m.type + ' ' + m.name)) continue;
     if (m.type === 'attribute') {
       const getter = implFor(iface, m, 'get_' + m.name);
@@ -237,6 +271,11 @@ function emitInterface(iface) {
         out.push(`        (Some (fun this value -> ${ceReactions(m, call(setter, 'set_' + m.name, ['(' + recv + ')', conv]))}))`);
       } else {
         out.push(`        None`);
+      }
+      if (m.special === 'stringifier') {
+        seen.add('stringifier');
+        out.push(`    Binding.operation0 realm target "toString" 0 (fun this argc ->`, `        argc |> ignore`);
+        out.push(`        ${ty.to ? `${ty.to} (${value})` : value})`);
       }
       bound++;
     } else if (m.type === 'operation') {

@@ -57,9 +57,12 @@ let isDefined (element: DomNode) =
 /// Any definition exists: before the first one no element can be custom or upgraded.
 let active () = not (world ()).Definitions.IsEmpty
 
-/// "Look up a custom element definition".
-let lookup (ns: string option) (localName: string) (isValue: string option) : Definition option =
+/// "Look up a custom element definition" for `document`: none in a document without a browsing
+/// context (an inert template document, a DOMParser or createHTMLDocument document); in this
+/// world only the window's document has one.
+let lookup (document: DomNode) (ns: string option) (localName: string) (isValue: string option) : Definition option =
     if ns <> Some htmlNamespace then None
+    elif not (obj.ReferenceEquals(document, (world ()).Ctx.Document)) then None
     else
         let w = world ()
         match w.Definitions |> List.tryFind (fun d -> d.Name = localName && d.LocalName = localName) with
@@ -70,7 +73,7 @@ let lookup (ns: string option) (localName: string) (isValue: string option) : De
             | None -> None
 
 let private definitionOf (element: DomNode) =
-    lookup element.namespaceUri (localNameOf element) (match tryNodeState element with Some s -> s.IsValue | None -> None)
+    lookup (documentOf element) element.namespaceUri (localNameOf element) (match tryNodeState element with Some s -> s.IsValue | None -> None)
 
 // ---- queues ------------------------------------------------------------------------------------
 
@@ -303,7 +306,7 @@ let createElement (ctx: VmDom.Context) (document: DomNode) (qualifiedName: strin
     let localName =
         let colon = qualifiedName.IndexOf ':'
         if colon >= 0 && ns.IsSome then qualifiedName.Substring(colon + 1) else qualifiedName
-    let definition = if active () then lookup ns localName isValue else None
+    let definition = if active () then lookup document ns localName isValue else None
     match definition with
     | Some d when d.Name <> d.LocalName ->
         // A customized built-in element: the element, then its upgrade.

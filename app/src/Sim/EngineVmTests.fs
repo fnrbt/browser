@@ -418,8 +418,152 @@ let runSiblingWalks () =
 
 /// The DOM members bound from WebIDL in F# (engine/dom, docs/DOM-BINDINGS-DESIGN.md), each
 /// against the value a browser gives. The page puts the mismatches in its title.
+/// A page script's console output and its uncaught errors reach the host: inline and classic
+/// scripts, a task (timer), and the DOM change a script made after logging.
+let private runPageConsole () =
+    let source = """<!doctype html><title>console</title><body><p id=p>before</p>
+        <script>console.log('page-log', 1 + 2); console.warn('page-warn');</script>
+        <script>document.getElementById('p').textContent = 'after'; throw new TypeError('page-boom');</script>
+        <script>setTimeout(function () { console.log('timer-log'); null.x; }, 0);</script>
+        <script>document.title = document.getElementById('p').textContent;</script></body>"""
+    // As in the document worker: the page's console goes to the host's collection, not stdout.
+    let previousSink = Js.Runtime.Context.consoleOutputSink
+    Js.Runtime.Context.consoleOutputSink <- App.BrowserDomBridge.collectConsoleOutput
+    let doc =
+        match App.EngineVm.tryOpenDocument("https://example.invalid/console", source) with
+        | Ok d -> d
+        | Error why ->
+            Js.Runtime.Context.consoleOutputSink <- previousSink
+            failwith why
+    try
+        let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+        doc.Pump()
+        doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+        let raw, _ = doc.TakeDiagnostics()
+        let lines = App.EngineVm.presentConsoleLines false raw
+        let expected =
+            [ "page-log 3"; "page-warn"; "Uncaught TypeError: page-boom"; "timer-log"
+              "Uncaught TypeError: Cannot read properties of null" ]
+        let uncaught =
+            raw |> List.choose (fun line ->
+                match App.EngineVm.classifyConsoleLine line with
+                | App.EngineVm.PageConsoleLine.Uncaught (url, message) -> Some (url + " " + message)
+                | _ -> None)
+        let ok =
+            title = "after" && lines = expected
+            && uncaught = [ "https://example.invalid/console TypeError: page-boom"
+                            " TypeError: Cannot read properties of null" ]
+        if ok then printfn "PASS engine-vm page console: console output and uncaught errors reach the host"
+        else eprintfn "FAIL engine-vm page console: title=%s lines=%A uncaught=%A" title lines uncaught
+        ok
+    finally
+        try doc.Dispose()
+        finally Js.Runtime.Context.consoleOutputSink <- previousSink
+
+/// The URL Standard's web-platform-tests (tests/wpt-url, fetched from the web-platform-tests
+/// repository: url/resources/*.json) through the VM's URL and URLSearchParams: every case of
+/// urltestdata.json (as url-constructor.any.js), setters_tests.json (url-setters.any.js),
+/// toascii.json and IdnaTestV2.json (the host of "https://<input>/x", as toascii.window.js and
+/// IdnaTestV2.window.js, which skips the empty input). Prints the pass counts; passes when every
+/// case passes.
+let private runWptUrl () =
+    let dir = IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "tests", "wpt-url")
+    let read (name: string) = IO.File.ReadAllText(IO.Path.Combine(dir, name))
+    let source =
+        "<!doctype html><title>pending</title><body><script>\n"
+        + "var urltestdata = " + read "urltestdata.json" + ";\n"
+        + "var setters = " + read "setters_tests.json" + ";\n"
+        + "var toascii = " + read "toascii.json" + ";\n"
+        + "var idna = " + read "IdnaTestV2.json" + ";\n"
+        + """
+        var failures = [];
+        function count(name, cases, check) {
+            var pass = 0, total = 0;
+            cases.forEach(function (c) {
+                if (typeof c !== 'object') return;
+                // As IdnaTestV2.window.js: an empty input cannot be tested through new URL().
+                if (name === 'IdnaTestV2' && c.input === '') return;
+                total++;
+                var why;
+                try { why = check(c); } catch (e) { why = 'threw ' + e; }
+                if (why) { if (failures.length < 40) failures.push(name + ' ' + JSON.stringify(c.input) + ': ' + why); }
+                else pass++;
+            });
+            return name + ' ' + pass + '/' + total;
+        }
+        var props = ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'];
+        var a = count('urltestdata', urltestdata, function (c) {
+            var url;
+            try { url = c.base === null ? new URL(c.input) : new URL(c.input, c.base); }
+            catch (e) { return c.failure && e instanceof TypeError ? '' : 'threw ' + e; }
+            if (c.failure) return 'parsed ' + url.href;
+            if (URL.canParse(c.input, c.base === null ? undefined : c.base) !== true) return 'canParse';
+            for (var i = 0; i < props.length; i++) {
+                var p = props[i];
+                if (p in c && url[p] !== c[p]) return p + '=' + url[p] + ' want ' + c[p];
+            }
+            if ('searchParams' in c && url.searchParams.toString() !== c.searchParams) return 'searchParams=' + url.searchParams;
+            if (String(url) !== url.href || url.toJSON() !== url.href) return 'stringifier';
+            return '';
+        });
+        var setterCases = [];
+        Object.keys(setters).forEach(function (attr) {
+            if (attr === 'comment') return;
+            setters[attr].forEach(function (c) { setterCases.push({ attr: attr, input: attr + ' ' + c.href + ' <- ' + c.new_value, c: c }); });
+        });
+        var b = count('setters', setterCases, function (s) {
+            var url = new URL(s.c.href);
+            url[s.attr] = s.c.new_value;
+            for (var p in s.c.expected) if (url[p] !== s.c.expected[p]) return p + '=' + url[p] + ' want ' + s.c.expected[p];
+            return '';
+        });
+        function hostCheck(c) {
+            var url;
+            try { url = new URL('https://' + c.input + '/x'); }
+            catch (e) { return c.output === null ? '' : 'threw ' + e; }
+            if (c.output === null) return 'parsed ' + url.host;
+            return url.host === c.output && url.hostname === c.output && url.pathname === '/x' ? '' : 'host=' + url.host + ' want ' + c.output;
+        }
+        var d = count('toascii', toascii, hostCheck);
+        var e = count('IdnaTestV2', idna, hostCheck);
+        var sp = new URLSearchParams('?a=1&b=2&a=3');
+        sp.append('c', 'x y'); sp.delete('b'); sp.set('a', '\u00e9'); sp.sort();
+        var u = new URL('https://h/p?z=1');
+        u.searchParams.append('q', 'w');
+        var iter = []; for (var kv of new URLSearchParams([['k', 'v'], ['k2', 'v2']])) iter.push(kv.join(':'));
+        var params = [sp.toString(), sp.get('a'), sp.getAll('a').length, sp.has('c'), sp.size, u.href,
+            new URLSearchParams({ x: '1', y: '2' }).toString(), iter.join(','), Array.from(sp.keys()).join(),
+            Object.prototype.toString.call(sp.entries()), typeof webkitURL, URL.parse('nope') === null].join('|');
+        var wantParams = 'a=%C3%A9&c=x+y|\u00e9|1|true|2|https://h/p?z=1&q=w|x=1&y=2|k:v,k2:v2|a,c|[object URLSearchParams Iterator]|function|true';
+        if (params !== wantParams) failures.push('URLSearchParams: ' + params);
+        document.title = [a, b, d, e].join(', ') + (failures.length ? ' || ' + failures.join(' || ') : '');
+        </script></body>"""
+    let doc =
+        match App.EngineVm.tryOpenDocument("https://example.invalid/wpt-url", source) with
+        | Ok d -> d
+        | Error why -> failwith why
+    try
+        let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+        let parts = title.Split(" || ")
+        printfn "engine-vm WPT URL: %s" parts.[0]
+        let counts = parts.[0].Split(", ")
+        let allPass =
+            counts.Length = 4
+            && counts |> Array.forall (fun c ->
+                let n = c.Substring(c.LastIndexOf ' ' + 1).Split('/')
+                n.Length = 2 && n.[0] = n.[1])
+        if allPass && parts.Length = 1 then
+            printfn "PASS engine-vm WPT URL"
+            true
+        else
+            for failure in parts |> Array.skip 1 do eprintfn "FAIL engine-vm WPT URL: %s" failure
+            if parts.Length = 1 then eprintfn "FAIL engine-vm WPT URL: %s" title
+            false
+    finally doc.Dispose()
+
 let runDomBindings () =
     let source = """<!doctype html><title>pending</title><body><div id=host><p id=a>A</p><!--c--><p id=b>B</p></div>
+        <template id=tpl><x-t></x-t><span>s</span><script>window.tplRan = (window.tplRan || 0) + 1</script></template>
         <script>
         var failures = [];
         function t(name, expected, f) {
@@ -598,6 +742,77 @@ let runDomBindings () =
             r += '|' + [c.tagName, c instanceof XP].join();
             try { new (class extends HTMLDivElement {})(); r += '|none'; } catch (e) { r += '|THROW ' + e.name; }
             return r; });
+        // A special URL's empty path serializes as '/' (react.dev's hydration compared paths built from it).
+        t('URL empty special path', 'https://a.example/,/,https://a.example/?q#h,http://b.example:8/', function () {
+            return [new URL('https://a.example').href, new URL('https://a.example').pathname, new URL('https://a.example?q#h').href,
+                String(new URL('http://b.example:8'))].join(); });
+        // Template contents belong to the document's inert template document (HTML §4.12.3).
+        t('template inert document', 'true,true,true,9,true,true,true', function () {
+            var tp = document.createElement('template'); tp.innerHTML = '<p>x</p>'; var inert = tp.content.ownerDocument;
+            var parsed = document.getElementById('tpl').content;
+            return [inert !== document, tp.content.firstChild.ownerDocument === inert,
+                document.createElement('template').content.ownerDocument === inert, inert.nodeType,
+                inert.createElement('template').content.ownerDocument === inert, parsed.ownerDocument === inert,
+                parsed.querySelector('span').ownerDocument === inert].join(); });
+        // DOM "type" of a document: the template document is HTML like its document; an XML
+        // document (createDocument) keeps createElement's case and does not uppercase tagName.
+        t('document type html and xml', 'DIV,div,true,Root,Foo,Foo,null,p,A,null,X', function () {
+            var inert = document.createElement('template').content.ownerDocument;
+            var d = inert.createElement('DIV');
+            var x = document.implementation.createDocument(null, 'Root', null);
+            var e = x.createElement('Foo');
+            var c = x.cloneNode(false).createElement('A');
+            var h = x.createElementNS('http://www.w3.org/1999/xhtml', 'p');
+            h.setAttribute('X', '1');
+            return [d.tagName, d.localName, d.namespaceURI === 'http://www.w3.org/1999/xhtml',
+                x.documentElement.tagName, e.tagName, e.localName, String(e.namespaceURI), h.tagName,
+                c.tagName, String(h.getAttribute('x')), h.getAttributeNames()[0]].join(); });
+        t('template importNode and adoptNode', 'true,true,1,true,0', function () {
+            var tp = document.createElement('template'); tp.innerHTML = '<p>x</p><i></i>'; var inert = tp.content.ownerDocument;
+            var copy = document.importNode(tp.content, true);
+            var r = [copy.firstChild.ownerDocument === document, tp.content.firstChild.ownerDocument === inert];
+            var p = tp.content.firstChild; document.adoptNode(p);
+            r.push(tp.content.childNodes.length, p.ownerDocument === document);
+            var holder = document.body.appendChild(document.createElement('div')); holder.appendChild(tp.content);
+            r.push(tp.content.childNodes.length); holder.remove(); return r.join(); });
+        t('template clone and adopt', 'true,true,true,true,true', function () {
+            var tp = document.createElement('template'); tp.innerHTML = '<b>y</b>'; var inert = tp.content.ownerDocument;
+            var other = new DOMParser().parseFromString('', 'text/html');
+            var otherInert = other.createElement('template').content.ownerDocument;
+            var c = tp.cloneNode(true), imported = other.importNode(tp, true);
+            var r = [c.content.ownerDocument === inert, imported.content.ownerDocument === otherInert && otherInert !== inert,
+                imported.content.firstChild.ownerDocument === otherInert];
+            other.adoptNode(tp); r.push(tp.content.ownerDocument === otherInert, tp.content.firstChild.ownerDocument === otherInert);
+            return r.join(); });
+        class XT extends HTMLElement { constructor() { super(); this.up = true; } }
+        t('template custom elements wait for adoption', 'false,false,false,true,false,true', function () {
+            customElements.define('x-t', XT);
+            var parsed = document.getElementById('tpl').content.querySelector('x-t');
+            var tp = document.createElement('template'); tp.innerHTML = '<x-t></x-t>';
+            var made = tp.content.ownerDocument.createElement('x-t');
+            var copy = document.importNode(tp.content, true);
+            var r = [parsed instanceof XT, tp.content.firstChild instanceof XT, made instanceof XT, copy.firstChild instanceof XT];
+            var moved = tp.content.firstChild; document.adoptNode(moved); r.push(moved instanceof XT);
+            document.body.appendChild(moved); r.push(moved instanceof XT && moved.up === true); moved.remove();
+            return r.join(); });
+        // HTML "prepare the script element" / script cloning steps: a parsed template's script was never
+        // started, so its import and the original itself run once inserted; innerHTML scripts are
+        // "already started" (fragment parser), and so is a clone of a script that ran.
+        t('template scripts run once inserted', 'undefined,undefined,1,2,1', function () {
+            var before = typeof window.tplRan;
+            var tp = document.createElement('template'); tp.innerHTML = '<script>window.tplRan2 = 1<\/script>';
+            document.body.appendChild(tp);
+            var holder = document.body.appendChild(document.createElement('div'));
+            holder.appendChild(document.importNode(tp.content, true));
+            var parsed = document.getElementById('tpl').content;
+            holder.appendChild(document.importNode(parsed, true));
+            var afterImport = window.tplRan;
+            holder.appendChild(parsed);
+            var afterMove = window.tplRan;
+            var ran = document.createElement('script'); ran.textContent = 'window.tplRuns = (window.tplRuns || 0) + 1';
+            holder.appendChild(ran); holder.appendChild(ran.cloneNode(true));
+            holder.remove(); tp.remove();
+            return [before, typeof window.tplRan2, afterImport, afterMove, window.tplRuns].join(); });
         // Members whose QuoteLang VM implementation was removed: what a node, an element and the
         // document reach must be the F# binding, which rejects a foreign receiver with "Illegal
         // invocation" (the QuoteLang members answer otherwise: matchesSelector is the control).
@@ -726,15 +941,17 @@ let runDomBindings () =
             match App.EngineVm.tryOpenDocument("https://example.invalid/dom-bindings", source) with
             | Ok d -> d
             | Error why -> failwith why
-        try
-            let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
-            if title = "ok" then
-                printfn "PASS engine-vm dom bindings"
-                true
-            else
-                for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom bindings: %s" failure
-                false
-        finally doc.Dispose()
+        let bindings =
+            try
+                let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                if title = "ok" then
+                    printfn "PASS engine-vm dom bindings"
+                    true
+                else
+                    for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom bindings: %s" failure
+                    false
+            finally doc.Dispose()
+        bindings && runPageConsole () && runWptUrl ()
     with ex ->
         eprintfn "FAIL engine-vm dom bindings: %s" ex.Message
         false
@@ -746,7 +963,6 @@ let private checkLocationComponents () =
                                                   "tests", "rendering", "location-components.html"))
     let root = "https://location.invalid/page"
     let before, after = root + "?a#one", root + "?b#two"
-    let parts url = [ for part in [5; 6; 7; 8] -> url, part ]
     let sample url query hash = String.concat "|" [url; "/page"; query; hash; ""]
     let a, b = sample before "?a" "#one", sample after "?b" "#two"
     let exercise url change expectedSamples expectedKeys =
@@ -782,10 +998,11 @@ let private checkLocationComponents () =
             if actual <> List.sort expectedKeys then
                 failwithf "native location requests: expected %A, got %A" expectedKeys actual
         finally doc.Dispose()
-    exercise before true [a; a; b; b] (parts before @ parts after)
-    // Even the same URL in a fresh document starts with its own native answers.
-    exercise after false [b; b] (parts after)
-    printfn "PASS engine-vm location: repeated reads, synchronous history, fresh document, user getter; tag 17 once per distinct non-href part and URL"
+    // The VM computes the components with the URL Standard parser (engine/WhatwgUrl.fs): no
+    // tag-17 query reaches the host.
+    exercise before true [a; a; b; b] []
+    exercise after false [b; b] []
+    printfn "PASS engine-vm location: repeated reads, synchronous history, fresh document, user getter; components computed in the VM (no tag 17)"
 
 let runLocationComponents () =
     try

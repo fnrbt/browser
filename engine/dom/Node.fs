@@ -20,7 +20,7 @@ let get_nodeName (self: DomNode) =
     | ElementNode ("#document", _, _, _) -> "#document"
     | ElementNode (("#fragment" | "#shadow-root"), _, _, _) -> "#document-fragment"
     | ElementNode (tag, _, _, _) ->
-        if self.namespaceUri = Some "http://www.w3.org/1999/xhtml" then tag.ToUpperInvariant() else tag
+        if isHtmlElementInHtmlDocument self then tag.ToUpperInvariant() else tag
 
 let get_baseURI (ctx: VmDom.Context) (_self: DomNode) = ctx.ResolveUrl ""
 

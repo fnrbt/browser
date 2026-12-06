@@ -223,6 +223,9 @@ let ofNodeOption (node: DomNode option) =
 
 let toDOMString (value: JsValue) = JsInterop.toString value
 
+/// USVString (WebIDL §3.2.11): ToString, then every lone surrogate becomes U+FFFD.
+let toUSVString (value: JsValue) = Browser.WhatwgUrl.toScalarValues (JsInterop.toString value)
+
 let toDOMStringLegacyNull (value: JsValue) =
     if JsInterop.strictEquals value (JsInterop.nullValue ()) then "" else JsInterop.toString value
 
