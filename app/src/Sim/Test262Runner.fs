@@ -407,6 +407,7 @@ type private WorkerProc(tier: string, root: string, memLimitBytes: int64, budget
     let mutable proc: Process = null
     let lines = new BlockingCollection<string>()
     let stderrTail = Queue<string>()
+    let mutable fatal: string = null
     let mutable cases = 0
 
     member _.Cases = cases
@@ -430,12 +431,9 @@ type private WorkerProc(tier: string, root: string, memLimitBytes: int64, budget
             if isNull e.Data then (try col.Add null with _ -> ())
             else
                 let i = e.Data.IndexOf marker
-                if i >= 0 then (try col.Add(e.Data.Substring(i + marker.Length)) with _ -> ()))
-        p.ErrorDataReceived.Add(fun e ->
-            if not (isNull e.Data) then
-                lock stderrTail (fun () ->
-                    stderrTail.Enqueue e.Data
-                    while stderrTail.Count > 8 do stderrTail.Dequeue() |> ignore))
+                if i >= 0 then (try col.Add(e.Data.Substring(i + marker.Length)) with _ -> ())
+                else this.Note e.Data)
+        p.ErrorDataReceived.Add(fun e -> if not (isNull e.Data) then this.Note e.Data)
         p.Start() |> ignore
         p.BeginOutputReadLine()
         p.BeginErrorReadLine()
@@ -447,8 +445,17 @@ type private WorkerProc(tier: string, root: string, memLimitBytes: int64, budget
         | Choice1Of2 other -> failwithf "test262 worker: unexpected first line %s" other
         | Choice2Of2 why -> failwithf "test262 worker did not start: %s %s" why (this.Tail())
 
+    /// The last lines the worker wrote (stdout and stderr), and the first fatal message of the current case.
+    member _.Note(line: string) =
+        lock stderrTail (fun () ->
+            if isNull fatal && (line.Contains "FATAL" || line.Contains "Unhandled exception" || line.Contains "Stack overflow") then fatal <- line
+            stderrTail.Enqueue line
+            while stderrTail.Count > 6 do stderrTail.Dequeue() |> ignore)
+
     member _.Tail() =
-        lock stderrTail (fun () -> String.Join(" | ", stderrTail |> Seq.map flatten |> Seq.filter (fun s -> s <> "")))
+        lock stderrTail (fun () ->
+            let tail = String.Join(" | ", stderrTail |> Seq.map flatten |> Seq.filter (fun s -> s <> ""))
+            if isNull fatal then tail else flatten fatal + " || " + tail)
 
     /// A protocol line, or why none came (timeout / memory / exit).
     member _.Wait(seconds: float) : Choice<string, string> =
@@ -476,6 +483,7 @@ type private WorkerProc(tier: string, root: string, memLimitBytes: int64, budget
 
     member this.RunCase(rel: string, mode: string, timeout: float) : string * string =
         cases <- cases + 1
+        lock stderrTail (fun () -> fatal <- null)
         let ok =
             try proc.StandardInput.WriteLine(rel + "\t" + mode); proc.StandardInput.Flush(); true
             with _ -> false
@@ -644,6 +652,8 @@ let runSupervisor (argv: string list) : int =
 
 let private dirKey (depth: int) (rel: string) =
     let parts = rel.Split('/')
+    // built-ins/X/prototype/<method> is one unit: a three-level key would lump every method of X together.
+    let depth = if depth >= 3 && parts.Length > 3 && parts.[2] = "prototype" then depth + 1 else depth
     String.Join("/", parts |> Array.truncate (min depth (parts.Length - 1)))
 
 let runReport (argv: string list) : int =
@@ -715,7 +725,7 @@ let runReport (argv: string list) : int =
     for (d, fs) in groups 2 do
         line (sprintf "| %s | %d | %s | %s |" d fs.Length (pct (rate bf fs)) (pct (rate hf fs)))
     line ""
-    line "## Top 30 failing directories (baseline failures, three levels)"
+    line "## Top 30 failing directories (by baseline failures; three levels, four under a prototype)"
     line ""
     line "| directory | baseline failing | hl failing | files |"
     line "|---|---|---|---|"
