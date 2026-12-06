@@ -20,6 +20,7 @@ CustomElementRegistry.fs
 DOMTokenList.fs
 Event.fs
 EventTarget.fs
+FileList.fs
 FormData.fs
 HTMLCollection.fs
 MutationObserver.fs

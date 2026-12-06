@@ -15,6 +15,7 @@ let set_open (ctx: VmDom.Context) (self: DomNode) (value: bool) =
     else
         Attributes.remove ctx self "open"
         (nodeState self).Modal <- false
+        removeFromTopLayer self
 
 let get_returnValue (self: DomNode) = (nodeState self).ReturnValue
 let set_returnValue (self: DomNode) (value: string) = (nodeState self).ReturnValue <- value
@@ -39,6 +40,7 @@ let showModal (ctx: VmDom.Context) (self: DomNode) =
     else
         Attributes.set ctx self "open" "" None
         state.Modal <- true
+        addToTopLayer self
 
 let close (self: DomNode) (returnValue: string option) = Events.closeDialog self returnValue
 

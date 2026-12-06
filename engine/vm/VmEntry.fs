@@ -488,6 +488,7 @@ module private DocumentRuntime =
         let oldViewport = Paint.viewportPaintContext
         let oldTextNodes = Paint.selectionTextNodes
         let oldTextOffsets = Paint.selectionTextOffsets
+        let topLayer = VmDocument.topLayerForPaint doc
         let ops =
             try
                 Browser.Selection.currentSelection <- doc.Selection
@@ -497,6 +498,7 @@ module private DocumentRuntime =
                 Paint.setViewportPaintContext scrollX scrollY width height
                 Paint.selectionTextNodes <- Some doc.Nodes
                 Paint.selectionTextOffsets <- Map.empty
+                Paint.topLayer <- topLayer
                 bgOps @ Paint.paint root
             finally
                 Browser.Selection.currentSelection <- oldSelection
@@ -506,6 +508,7 @@ module private DocumentRuntime =
                 Paint.viewportPaintContext <- oldViewport
                 Paint.selectionTextNodes <- oldTextNodes
                 Paint.selectionTextOffsets <- oldTextOffsets
+                Paint.topLayer <- []
         mark 3
         max width w, max height h, background, ops
 

@@ -111,6 +111,91 @@ let utf8Decode (bytes: byte[]) : string =
                     i <- i + j
     sb.ToString()
 
+/// The encoding a label names (Encoding §4.2 "get an encoding"), as its canonical name, for the
+/// encodings this decoder has: UTF-8, UTF-16LE, UTF-16BE, windows-1252 (whose labels include
+/// latin1, iso-8859-1 and us-ascii), ISO-8859-15 and x-user-defined. None for any other label.
+let encodingOfLabel (label: string) : string option =
+    match label.Trim([| ' '; '\t'; '\n'; '\012'; '\r' |]).ToLowerInvariant() with
+    | "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "utf-8" | "utf8" | "x-unicode20utf8" -> Some "UTF-8"
+    | "csunicode" | "iso-10646-ucs-2" | "ucs-2" | "unicode" | "unicodefeff" | "utf-16" | "utf-16le" -> Some "UTF-16LE"
+    | "unicodefffe" | "utf-16be" -> Some "UTF-16BE"
+    | "ansi_x3.4-1968" | "ascii" | "cp1252" | "cp819" | "csisolatin1" | "ibm819" | "iso-8859-1" | "iso-ir-100"
+    | "iso8859-1" | "iso88591" | "iso_8859-1" | "iso_8859-1:1987" | "l1" | "latin1" | "us-ascii" | "windows-1252"
+    | "x-cp1252" -> Some "windows-1252"
+    | "csisolatin9" | "iso-8859-15" | "iso8859-15" | "iso885915" | "iso_8859-15" | "l9" -> Some "ISO-8859-15"
+    | "x-user-defined" -> Some "x-user-defined"
+    | _ -> None
+
+/// windows-1252's code points for the bytes 0x80 to 0x9F.
+let private windows1252High =
+    [| 0x20AC; 0x81; 0x201A; 0x192; 0x201E; 0x2026; 0x2020; 0x2021; 0x2C6; 0x2030; 0x160; 0x2039; 0x152; 0x8D; 0x17D; 0x8F
+       0x90; 0x2018; 0x2019; 0x201C; 0x201D; 0x2022; 0x2013; 0x2014; 0x2DC; 0x2122; 0x161; 0x203A; 0x153; 0x9D; 0x17E; 0x178 |]
+
+/// UTF-16 decode from `start` (little- or big-endian): a lone surrogate, or an odd last byte,
+/// becomes U+FFFD.
+let private utf16Decode (bytes: byte[]) (start: int) (bigEndian: bool) : string =
+    let sb = System.Text.StringBuilder()
+    let unitAt (i: int) =
+        if bigEndian then (int bytes.[i] <<< 8) ||| int bytes.[i + 1] else int bytes.[i] ||| (int bytes.[i + 1] <<< 8)
+    let mutable i = start
+    while i + 1 < bytes.Length do
+        let u = unitAt i
+        if u >= 0xD800 && u <= 0xDBFF then
+            let next = if i + 3 < bytes.Length then unitAt (i + 2) else -1
+            if next >= 0xDC00 && next <= 0xDFFF then
+                sb.Append(char u).Append(char (unitAt (i + 2))) |> ignore
+                i <- i + 4
+            else
+                sb.Append('\uFFFD') |> ignore
+                i <- i + 2
+        elif u >= 0xDC00 && u <= 0xDFFF then
+            sb.Append('\uFFFD') |> ignore
+            i <- i + 2
+        else
+            sb.Append(char u) |> ignore
+            i <- i + 2
+    if i < bytes.Length then sb.Append('\uFFFD') |> ignore
+    sb.ToString()
+
+/// Decode (Encoding §6 "decode"): a byte order mark picks UTF-8, UTF-16BE or UTF-16LE (and is
+/// not part of the text); otherwise the bytes are decoded as `encoding` (a canonical name).
+let decode (encoding: string) (bytes: byte[]) : string =
+    let n = bytes.Length
+    if n >= 3 && int bytes.[0] = 0xEF && int bytes.[1] = 0xBB && int bytes.[2] = 0xBF then utf8Decode bytes
+    elif n >= 2 && int bytes.[0] = 0xFE && int bytes.[1] = 0xFF then utf16Decode bytes 2 true
+    elif n >= 2 && int bytes.[0] = 0xFF && int bytes.[1] = 0xFE then utf16Decode bytes 2 false
+    else
+        match encoding with
+        | "UTF-16LE" -> utf16Decode bytes 0 false
+        | "UTF-16BE" -> utf16Decode bytes 0 true
+        | "windows-1252" | "ISO-8859-15" | "x-user-defined" ->
+            let sb = System.Text.StringBuilder(n)
+            for b in bytes do
+                let b = int b
+                let cp =
+                    if b < 0x80 then b
+                    elif encoding = "x-user-defined" then 0xF780 + b - 0x80
+                    elif encoding = "windows-1252" then (if b < 0xA0 then windows1252High.[b - 0x80] else b)
+                    else
+                        match b with
+                        | 0xA4 -> 0x20AC | 0xA6 -> 0x160 | 0xA8 -> 0x161 | 0xB4 -> 0x17D
+                        | 0xB8 -> 0x17E | 0xBC -> 0x152 | 0xBD -> 0x153 | 0xBE -> 0x178
+                        | _ -> b
+                sb.Append(char cp) |> ignore
+            sb.ToString()
+        | _ -> utf8Decode bytes
+
+/// The charset parameter of a MIME type ("text/plain;charset=utf-16"), if it has one.
+let charsetOf (mimeType: string) : string option =
+    let parameters = mimeType.Split([| ';' |])
+    let mutable found = None
+    for k in 1 .. parameters.Length - 1 do
+        let parameter = parameters.[k]
+        let i = parameter.IndexOf '='
+        if found.IsNone && i > 0 && parameter.Substring(0, i).Trim().ToLowerInvariant() = "charset" then
+            found <- Some (parameter.Substring(i + 1).Trim().Trim([| '"' |]))
+    found
+
 /// A type as Blob keeps it: lowercased, or "" when it has a character outside U+0020-U+007E.
 let normalizeType (value: string) =
     if value |> Seq.exists (fun c -> c < ' ' || c > '~') then "" else value.ToLowerInvariant()
@@ -277,6 +362,22 @@ let base64 (bytes: byte[]) : string =
         sb.Append(alphabet.[(n >>> 18) &&& 63]).Append(alphabet.[(n >>> 12) &&& 63])
           .Append(alphabet.[(n >>> 6) &&& 63]).Append('=') |> ignore
     sb.ToString()
+
+/// A FileList (File API §5): the files, in order. Its object has each file as a read-only,
+/// enumerable own property under its index.
+[<SharedJsObject>]
+type FileListState = { Items: BlobState list }
+
+let tryFileList (value: JsValue) = JsInterop.tryShared<FileListState> value
+
+/// A new FileList of the files.
+let newFileList (files: BlobState list) : JsValue =
+    let list = { Items = files }
+    let value = JsInterop.ofShared list
+    let realm = realm ()
+    Binding.setPrototype realm value (prototypeNamed "FileList")
+    files |> List.iteri (fun i file -> Binding.defineValue realm value (string i) (JsInterop.ofShared file) false true true)
+    value
 
 /// A FileReader (File API §6): its state (0 empty, 1 loading, 2 done), result and error; the
 /// event target its listeners are on, made when first needed; `Generation` counts the reads,

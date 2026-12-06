@@ -29,7 +29,7 @@ let private owned =
     [ "CharacterData"; "Text"; "Comment"; "MutationObserver"; "MutationRecord"; "CustomElementRegistry"
       "NodeList"; "HTMLCollection"; "NamedNodeMap"; "DOMTokenList"; "Attr"; "URL"; "URLSearchParams"
       "AbortController"; "AbortSignal"; "SVGElement"; "FormData"; "ValidityState"
-      "Blob"; "File"; "FileReader"; "HTMLOptionsCollection" ] @ htmlElementInterfaces @ eventInterfaces
+      "Blob"; "File"; "FileList"; "FileReader"; "HTMLOptionsCollection" ] @ htmlElementInterfaces @ eventInterfaces
 
 /// Own properties the QuoteLang surface puts on the document node that would hide the
 /// Document, Node and ParentNode members F# now defines on the prototypes.
@@ -99,7 +99,8 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
           ReportToConsole = (fun error _ -> Events.consoleError error)
           CurrentEvent = JsInterop.undefined (); HostTask = false; CallbackDepth = 0
           FollowHyperlink = ignore; MicrotaskCheckpoint = ignore; ClickInProgress = []
-          SubmitForm = (fun _ _ _ _ -> ()); FiringSubmission = []; ConstructingEntryList = [] }
+          SubmitForm = (fun _ _ _ _ -> ()); FiringSubmission = []; ConstructingEntryList = []
+          BlobUrls = []; BlobUrlSerial = 0; SelectIndexAccessors = ResizeArray<JsValue * JsValue>(); SurfaceCreateObjectUrl = JsInterop.undefined (); SurfaceRevokeObjectUrl = JsInterop.undefined () }
     setWorld world
     world.NotifyTask <- Observers.createNotifyTask ()
     world.BackupTask <- Reactions.createBackupTask ()
@@ -416,15 +417,14 @@ let install (ctx: VmDom.Context) =
     let realm = Binding.createRealm owned
     installDomException realm
     createWorld ctx realm
-    // The File API's static members of URL (createObjectURL, revokeObjectURL) stay with the
-    // surface that has blobs; F# defines the URL Standard's interface.
+    // The File API's static members of URL (createObjectURL, revokeObjectURL) are F#'s for a
+    // Blob or File; the surface keeps the object URLs of anything else (a MediaSource).
     let previousUrl = JsInterop.get realm.Global "URL"
+    if JsInterop.isCallable previousUrl then
+        let w = world ()
+        w.SurfaceCreateObjectUrl <- JsInterop.get previousUrl "createObjectURL"
+        w.SurfaceRevokeObjectUrl <- JsInterop.get previousUrl "revokeObjectURL"
     All.install realm ctx
-    let url = JsInterop.get realm.Global "URL"
-    if JsInterop.isCallable previousUrl && not (JsInterop.strictEquals previousUrl url) then
-        for name in [ "createObjectURL"; "revokeObjectURL" ] do
-            let f = JsInterop.get previousUrl name
-            if JsInterop.isCallable f then Binding.defineValue realm url name f true true true
     installExtras realm
     installCustomElements realm
     installEvents realm
@@ -450,6 +450,9 @@ let install (ctx: VmDom.Context) =
                 | Some (_, prototype) -> Binding.setPrototype realm (JsInterop.ofShared node) prototype
                 | None -> ()
             Events.elementCreated node
+            // A select's index properties (a new select has the append one, a parsed one
+            // its options').
+            if isHtmlElement node && localNameOf node = "select" then Collections.syncSelectIndices node
         | _ -> ()
     let previous = ctx.Factory.created
     ctx.Factory.created <- Some (fun node ->

@@ -127,6 +127,15 @@ type Entry = { Name: string; Value: string; File: Files.BlobState option }
 /// of type application/octet-stream.
 let emptyFile () = Files.newFile (Array.zeroCreate 0) "" "application/octet-stream" (Files.now ())
 
+/// A file input's selected files (none until a FileList is assigned to `files`).
+let selectedFiles (node: DomNode) : Files.BlobState list =
+    match tryNodeState node with
+    | Some state ->
+        match state.Files |> Option.bind Files.tryFileList with
+        | Some list -> list.Items
+        | None -> []
+    | None -> []
+
 /// Constructing the entry list (HTML §4.10.21.4) of a form submitted from `submitter` (a
 /// submit button, or the form itself).
 let entryList (form: DomNode) (submitter: DomNode) : Entry list =
@@ -158,7 +167,10 @@ let entryList (form: DomNode) (submitter: DomNode) : Entry list =
                 elif isElementNamed field "input" then
                     match inputType field with
                     | "checkbox" | "radio" -> add name (defaultArg (getAttribute field "value") "on")
-                    | "file" -> entries.Add { Name = name; Value = ""; File = Some (emptyFile ()) }
+                    | "file" ->
+                        match selectedFiles field with
+                        | [] -> entries.Add { Name = name; Value = ""; File = Some (emptyFile ()) }
+                        | files -> for file in files do entries.Add { Name = name; Value = ""; File = Some file }
                     | "hidden" when name.ToLowerInvariant() = "_charset_" -> add name "UTF-8"
                     | _ -> add name (controlValue field)
                 elif isElementNamed field "textarea" then add name (textareaValue field)
@@ -281,9 +293,15 @@ let enctypeOf (form: DomNode) (submitter: DomNode) =
 // ---- reset -----------------------------------------------------------------------------------------
 
 /// The reset algorithm of a control (HTML §4.10.21.9 "reset"): the dirty flags cleared, the
-/// value, checkedness and selectedness back to the defaults the attributes give.
+/// value, checkedness and selectedness back to the defaults the attributes give; a file input
+/// selects no file.
 let resetControl (control: DomNode) =
-    if isElementNamed control "input" || isElementNamed control "textarea" then resetControlState control
+    if isElementNamed control "input" || isElementNamed control "textarea" then
+        resetControlState control
+        if isElementNamed control "input" && inputType control = "file" then
+            match tryNodeState control with
+            | Some state when state.Files.IsSome -> state.Files <- Some (Files.newFileList [])
+            | _ -> ()
     elif isElementNamed control "select" then
         resetControlState control
         for option in optionsOf control do resetControlState option
@@ -341,8 +359,8 @@ let willValidate (node: DomNode) =
         not barred && not (isDisabled node) && not (inDatalist node)
 
 /// The validity states of a control (HTML §4.10.20.1). tooLong and tooShort apply only to a
-/// value the user edited last; badInput is a number input the user left with text that is not
-/// a number.
+/// value the user edited last; badInput is a number, date, month, week, time or local date and
+/// time input the user left with text that does not parse.
 type Validity = {
     ValueMissing: bool
     TypeMismatch: bool
@@ -432,7 +450,7 @@ let validity (node: DomNode) : Validity =
                 && (match t with
                     | "checkbox" -> not (isChecked node)
                     | "radio" -> not (isChecked node) && not (radioGroup node |> List.exists isChecked)
-                    | "file" -> true
+                    | "file" -> List.isEmpty (selectedFiles node)
                     | "submit" | "image" | "range" | "color" -> false
                     | _ -> value = "")
             // A radio button in a group with a required member is missing a value too.
@@ -491,7 +509,8 @@ let validity (node: DomNode) : Validity =
                 if List.contains t [ "text"; "search"; "url"; "tel"; "email"; "password" ] then lengthStates node value
                 else false, false
             let badInput =
-                t = "number" && (match userEditedText node with Some entered -> entered <> "" && value = "" | None -> false)
+                MutableDom.parsesValue t
+                && (match userEditedText node with Some entered -> entered <> "" && value = "" | None -> false)
             { none with
                 ValueMissing = missing; TypeMismatch = typeMismatch; PatternMismatch = patternMismatch
                 TooLong = tooLong; TooShort = tooShort; BadInput = badInput
@@ -545,7 +564,9 @@ let validationMessage (node: DomNode) =
         (if v.TooLong then "Please shorten this text to " + string bound + " characters or less"
          else "Please lengthen this text to " + string bound + " characters or more")
         + " (you are currently using " + string value.Length + " characters)."
-    elif v.BadInput then "Please enter a number."
+    elif v.BadInput then
+        if inputType node = "number" then "Please enter a number."
+        else "Please enter a valid value. The field is incomplete or has an invalid date."
     elif v.RangeUnderflow then "Value must be greater than or equal to " + defaultArg (getAttribute node "min") "" + "."
     elif v.RangeOverflow then "Value must be less than or equal to " + defaultArg (getAttribute node "max") "" + "."
     else "Please enter a valid value."

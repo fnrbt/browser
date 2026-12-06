@@ -22,7 +22,11 @@ let get_value (self: DomNode) =
     match valueMode self with
     | 0 -> defaultArg (getAttribute self "value") ""
     | 1 -> defaultArg (getAttribute self "value") "on"
-    | 2 -> "" // no file is ever selected
+    | 2 ->
+        // The first selected file's name, behind a fake path.
+        match Forms.selectedFiles self with
+        | first :: _ -> "C:\\fakepath\\" + first.Name
+        | [] -> ""
     | _ -> controlValue self
 
 let set_value (ctx: VmDom.Context) (self: DomNode) (value: string) =
@@ -33,6 +37,25 @@ let set_value (ctx: VmDom.Context) (self: DomNode) (value: string) =
             Binding.throwDomException<unit> "InvalidStateError"
                 "Failed to set the 'value' property on 'HTMLInputElement': This input element accepts a filename, which may only be programmatically set to the empty string."
     | _ -> setControlValue self value
+
+/// files (HTML §4.10.5.4): a file input's FileList ([SameObject] until it changes), null for
+/// any other type. Setting it to a FileList replaces a file input's selected files; null, or any
+/// other type, changes nothing.
+let get_files (self: DomNode) : JsValue =
+    if Forms.inputType self <> "file" then JsInterop.nullValue ()
+    else
+        let state = nodeState self
+        match state.Files with
+        | Some list -> list
+        | None ->
+            let list = Files.newFileList []
+            state.Files <- Some list
+            list
+
+let set_files (self: DomNode) (value: JsValue) =
+    if Forms.inputType self = "file" && (Files.tryFileList value).IsSome then
+        (nodeState self).Files <- Some value
+        self.hooks.selectorStateVersion <- self.hooks.selectorStateVersion + 1
 
 let get_defaultValue (self: DomNode) = defaultArg (getAttribute self "value") ""
 let set_defaultValue (ctx: VmDom.Context) (self: DomNode) (value: string) = Attributes.set ctx self "value" value None
