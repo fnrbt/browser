@@ -2562,6 +2562,8 @@ type private ImageElementEvent = {
     Node: Browser.MutableDom.DomNode
     Generation: int
     Loaded: bool
+    Width: int
+    Height: int
 }
 
 let private imageLock = obj()
@@ -2617,18 +2619,28 @@ let private settleImageUrl (url: string) (status: int, width: int, height: int) 
                 list.ToArray()
             | _ -> [||])
     let mutable queued = false
+    // The element's state changes in the task that fires its load / error event
+    // (sweepImageEventsToRing), as the spec's "update the image data" does: script
+    // never sees `complete` / naturalWidth / a decode() outcome before that event.
+    // A decode() called while the load is still pending waits for the event, so its
+    // promise settles after the event's listeners have run. A blocked load fires
+    // no event and is final at once.
+    let deferred = status <> 4 && currentRegion.IsSome && imageEventHandles.IsSome
     for node, generation in waiting do
         let fire =
             lock imageLock (fun () ->
                 match imageStates.TryGetValue node with
                 | true, state when state.Generation = generation && state.Status = 1 ->
-                    state.Status <- (if status = 2 then 2 else 3)
-                    state.Width <- (if status = 2 then width else 0)
-                    state.Height <- (if status = 2 then height else 0)
+                    if not deferred then
+                        state.Status <- (if status = 2 then 2 else 3)
+                        state.Width <- (if status = 2 then width else 0)
+                        state.Height <- (if status = 2 then height else 0)
                     status <> 4
                 | _ -> false)
         if fire then
-            imageEvents.Enqueue { Node = node; Generation = generation; Loaded = (status = 2) }
+            imageEvents.Enqueue
+                { Node = node; Generation = generation; Loaded = (status = 2)
+                  Width = (if status = 2 then width else 0); Height = (if status = 2 then height else 0) }
             queued <- true
     if queued then wakeHostWait ()
 
@@ -2771,6 +2783,14 @@ let sweepImageEventsToRing () : bool =
                 else
                     let handle = handles.GetOrAllocate ev.Node
                     if Browser.NativeBridge.sendMediaEvent region handle (if ev.Loaded then 8us else 9us) 0 0 0 "" then
+                        // The outcome becomes visible with its event (settleImageUrl).
+                        lock imageLock (fun () ->
+                            match imageStates.TryGetValue ev.Node with
+                            | true, state when state.Generation = ev.Generation && state.Status = 1 ->
+                                state.Status <- (if ev.Loaded then 2 else 3)
+                                state.Width <- ev.Width
+                                state.Height <- ev.Height
+                            | _ -> ())
                         let mutable dequeued = Unchecked.defaultof<ImageElementEvent>
                         imageEvents.TryDequeue(&dequeued) |> ignore
                         wrote <- true

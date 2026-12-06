@@ -48,8 +48,11 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
 - Run tests: `dotnet run --project app/App.fsproj -- --test` — runs every suite and prints a gate summary; exit 0 only when all pass.
   Baseline (exit 1, devbir1 2026-12-05): sim 340/343, chrome 59/61, dom-fixture 10/14, storage 44/44, jsruntime 473/473.
   A change must not lower any of these. Known failures: sim: grid minmax(0, fixed), nested flex rows linear in depth,
-  HtmlParser NULL replacement; chrome: timer host wake state, status bar hover text (and, now and then, `img via new Image()`: its error event and decode() rejection race); 4 DOM fixtures (modern quotelang
+  HtmlParser NULL replacement; chrome: timer host wake state, status bar hover text; 4 DOM fixtures (modern quotelang
   dom handle / css declaration / canvas, thin dom P1 document API). (The 2 named-write IC counter tests pass since js-engine-gaps-3: ic_populate_own_data had been lowered with a closure environment and read its arguments one slot off.)
+- Execution budget: a test runner (`--test`, every `--*-test`, `-probe` and `-diag` mode) ends the process with exit 124 when one
+  JIT execution runs longer than `JS_BASELINE_EXEC_TIMEOUT_MS` (default 5000; JsRuntimeTests 30000, the gate scripts 300000).
+  The browser (headed, `--browse`, `--webtest`) has no budget whatever the variable says: a long page script just runs.
 - JS runtime only: `-- --jsruntime-test` (473/473). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
 - Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 1006 cases checked against Node
   (`tools/suspend-conformance-oracle.sh`). Baseline 2026-12-05 (js-engine-gaps-3): total=1010 pass=973 xfail=37 skipped=0, exit 0, about 45 s. Cases of category
