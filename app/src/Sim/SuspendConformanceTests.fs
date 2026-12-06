@@ -1477,12 +1477,6 @@ module HlTierExpectations =
     /// Cases outside those categories, by name.
     let table : (string * HlStatus) list =
       [
-        yield! [ "private-cross-script-subclass"; "private-names-new-function-scripts" ]
-               |> List.map (fun name -> name, HlXfail "the second script is compiled at run time (indirect eval / new Function), which this tier hands to the baseline compiler (observed: TIER VIOLATION: the baseline compiler ran in SUSPEND_TIER=hl mode)")
-        yield! [ "function-constructor-parameters-and-body" ]
-               |> List.map (fun name -> name, HlXfail "the Function constructor's script compiles on this tier, which gives the function no name from its computed property key (NamedEvaluation: `f.name` is '') and does not honour a \"use strict\" directive of a function body for `this` (observed: '3,5,,true,[object Object],2,undefined,undefined,3,7')")
-        yield! [ "with-var-initializer-names-anonymous-functions" ]
-               |> List.map (fun name -> name, HlXfail "this tier gives functions no inferred names (NamedEvaluation): `var h = function(){}; h.name` and `({f: function(){}}).f.name` are '' (observed: ',,undefined')")
         yield! [ "undeclared-name-throws-reference-error" ]
                |> List.map (fun name -> name, HlXfail "reading an undeclared name yields undefined instead of throwing ReferenceError on the HL tier (observed: 'no')")
         // A suspendable function in a category that is not uniformly suspending (44 + 8 gc-stress).
