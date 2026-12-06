@@ -16,6 +16,7 @@
     <Compile Include="Dom.fs" />
     <Compile Include="UrlIdnaTable.fs" />
     <Compile Include="WhatwgUrl.fs" />
+    <Compile Include="ImportMap.fs" />
     <Compile Include="SharedJsObject.fs" />
     <Compile Include="JsInterop.fs" />
     <Compile Include="MutableDom.fs" />

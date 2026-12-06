@@ -421,6 +421,12 @@ let private classicScriptType (kind: string option) =
 
 type ScriptKind = Classic | Module | NoModuleClassic | DataBlock
 
+/// HTML "the script's type" is "importmap" (a data block for ScriptKind).
+let isImportMapType (kind: string option) =
+    match kind with
+    | Some value -> value.Trim().ToLowerInvariant() = "importmap"
+    | None -> false
+
 let scriptKind (kind: string option) noModule =
     match kind with
     | Some value when value.Trim().Equals("module", System.StringComparison.OrdinalIgnoreCase) -> Module
@@ -2304,6 +2310,8 @@ type MutableParseStep =
     | PausedScript of PendingScript
     | QueuedScript of PendingScript
     | ModuleScript of PendingScript
+    /// An import map (type="importmap"); HTML prepares it at once, without pausing the parser.
+    | ImportMapScript of PendingScript
     | Complete
 
 /// Per-document parser state: the only tree is DocumentNode's mutable DOM
@@ -2410,6 +2418,7 @@ let advanceMutableDocument (state: MutableParseState) : MutableParseStep =
                 let info = pendingScript script
                 match scriptKind info.Type ((Browser.MutableDom.getAttribute script "nomodule").IsSome) with
                 | Module -> result <- Some (ModuleScript info)
+                | DataBlock when isImportMapType info.Type -> result <- Some (ImportMapScript info)
                 | DataBlock -> ()
                 | NoModuleClassic ->
                     // Preparation has consumed this classic script even if its marker is later removed.

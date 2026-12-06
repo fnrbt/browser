@@ -460,6 +460,77 @@ let private runPageConsole () =
         try doc.Dispose()
         finally Js.Runtime.Context.consoleOutputSink <- previousSink
 
+/// WPT import-maps/data-driven (tests/wpt-import-maps, WPT commit d29e99be) against
+/// engine/ImportMap.fs: each leaf parses its import map against importMapBaseURL and checks
+/// expectedParsedImportMap (null: the parse throws) or resolves every specifier of
+/// expectedResults against baseURL (null: a TypeError). Prints the pass count; passes when every
+/// case passes.
+let private runWptImportMaps () =
+    let dir = IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "tests", "wpt-import-maps")
+    let mutable passed = 0
+    let failures = ResizeArray<string>()
+    let check name ok = if ok then passed <- passed + 1 else failures.Add name
+    let entries (e: Text.Json.JsonElement) =
+        if e.ValueKind = Text.Json.JsonValueKind.Object then
+            [ for p in e.EnumerateObject() -> p.Name, p.Value ]
+        else []
+    let specifierMap (e: Text.Json.JsonElement) =
+        entries e
+        |> List.map (fun (k, v) -> k, (if v.ValueKind = Text.Json.JsonValueKind.String then Some (v.GetString()) else None))
+        |> List.sort
+    let rec run (name: string) (inherited: Map<string, Text.Json.JsonElement>) (node: Text.Json.JsonElement) =
+        let props =
+            entries node |> List.fold (fun (m: Map<string, Text.Json.JsonElement>) (k, v) -> if k = "tests" then m else Map.add k v m) inherited
+        match node.TryGetProperty "tests" with
+        | true, children ->
+            for childName, child in entries children do run (name + ": " + childName) props child
+        | _ ->
+            let mapText =
+                let m = props.["importMap"]
+                if m.ValueKind = Text.Json.JsonValueKind.String then m.GetString() else m.GetRawText()
+            let parsed = Browser.ImportMap.parse mapText (props.["importMapBaseURL"].GetString())
+            match props.TryFind "expectedParsedImportMap" with
+            | Some expected when expected.ValueKind = Text.Json.JsonValueKind.Null ->
+                check (name + " (parse throws)") (Result.isError parsed)
+            | Some expected ->
+                match parsed with
+                | Ok map ->
+                    let imports = match expected.TryGetProperty "imports" with | true, i -> specifierMap i | _ -> []
+                    let scopes =
+                        match expected.TryGetProperty "scopes" with
+                        | true, s -> entries s |> List.map (fun (k, v) -> k, specifierMap v) |> List.sort
+                        | _ -> []
+                    let actualScopes = map.Scopes |> List.map (fun (k, v) -> k, List.sort v) |> List.sort
+                    check (sprintf "%s (parsed %A %A)" name map.Imports map.Scopes)
+                        (List.sort map.Imports = imports && actualScopes = scopes)
+                | Error e -> check (name + " (parse failed: " + e + ")") false
+            | None -> ()
+            match props.TryFind "expectedResults" with
+            | Some results ->
+                let baseUrl = props.["baseURL"].GetString()
+                for specifier, expected in entries results do
+                    let actual =
+                        match parsed with
+                        | Ok map -> Browser.ImportMap.resolveSpecifier map baseUrl specifier
+                        | Error e -> Error e
+                    let ok =
+                        match actual with
+                        | Ok url -> expected.ValueKind = Text.Json.JsonValueKind.String && expected.GetString() = url
+                        | Error e -> expected.ValueKind = Text.Json.JsonValueKind.Null && e.StartsWith "TypeError"
+                    check (sprintf "%s: %s -> %A" name specifier actual) ok
+            | None -> ()
+    let files = IO.Directory.GetFiles(dir, "*.json") |> Array.sort
+    for file in files do
+        use json = Text.Json.JsonDocument.Parse(IO.File.ReadAllText file)
+        run (IO.Path.GetFileNameWithoutExtension file) Map.empty json.RootElement
+    printfn "engine-vm wpt import maps: %d/%d (%d files)" passed (passed + failures.Count) files.Length
+    if failures.Count = 0 && files.Length > 0 then
+        printfn "PASS engine-vm wpt import maps"
+        true
+    else
+        for failure in failures do eprintfn "FAIL engine-vm wpt import maps: %s" failure
+        false
+
 /// The URL Standard's web-platform-tests (tests/wpt-url, fetched from the web-platform-tests
 /// repository: url/resources/*.json) through the VM's URL and URLSearchParams: every case of
 /// urltestdata.json (as url-constructor.any.js), setters_tests.json (url-setters.any.js),
@@ -951,7 +1022,7 @@ let runDomBindings () =
                     for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom bindings: %s" failure
                     false
             finally doc.Dispose()
-        bindings && runPageConsole () && runWptUrl ()
+        bindings && runPageConsole () && runWptUrl () && runWptImportMaps ()
     with ex ->
         eprintfn "FAIL engine-vm dom bindings: %s" ex.Message
         false
@@ -1593,6 +1664,30 @@ let runReplay () =
             moduleDoc.Pump()
             observe "module imports use recorded dependency bytes" "module:41" (frame moduleDoc).Title
         finally moduleDoc.Dispose()
+        let scopedUrl = "https://replay.invalid/modules/scoped.js"
+        let mapInputs =
+            App.EngineVmInputs.ReplayInputs(0L, [
+                dependencyUrl, response dependencyUrl "export const answer = 41;"
+                scopedUrl, response scopedUrl "import {answer} from 'dep'; export const scoped = 'scoped:' + answer;" ])
+        let mapDoc =
+            openReplay "https://replay.invalid/maps/page.html"
+                """<!doctype html><title>waiting</title><base href="/modules/">
+            <script>window.seen=[]; window.reportError=function(e){seen.push(e.name);};</script>
+            <script type="importmap">{"imports":{"dep":"./scoped.js","lib/":"./"},"scopes":{"./scoped.js":{"dep":"./dependency.js"}}}</script>
+            <script type="importmap">{"imports":{"dep":"/elsewhere.js","other":"./dependency.js"}}</script>
+            <script type="importmap">{imports: {}}</script>
+            <script type="importmap">[]</script>
+            <script type="module">
+            import {scoped} from 'dep';
+            import {answer} from 'lib/dependency.js';
+            import {answer as other} from 'other';
+            document.title=seen.join('|')+'|'+scoped+'|'+answer+'|'+other;
+            </script>""" mapInputs
+        try
+            mapDoc.Pump()
+            observe "import maps merge, scope by module URL, resolve against the base URL, report parse errors"
+                "SyntaxError|TypeError|scoped:41|41|41" (frame mapDoc).Title
+        finally mapDoc.Dispose()
         let entryUrl = resource "redirect.js"
         let effectiveEntry = "https://replay.invalid/modules/redirected.js"
         let redirectedInputs = App.EngineVmInputs.ReplayInputs(0L, [

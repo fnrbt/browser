@@ -156,6 +156,11 @@ type Document = {
     SeenScripts: HashSet<NodeId>
     ScriptStates: Dictionary<NodeId, ScriptCompletion>
     ScriptSources: Dictionary<string, Result<ScriptSource * string, string>>
+    /// The global's import map (HTML "register an import map" merges each one in).
+    mutable ImportMap: ImportMap.ImportMap
+    /// Import map scripts whose text failed to parse: the TypeError / SyntaxError messages
+    /// to report on the window ("report an exception").
+    ImportMapErrors: ResizeArray<string>
     StyleSources: Dictionary<string, Result<string * string, string>>
     IframeDescendants: Dictionary<string, Map<string, Result<ResourceStore.IframeDocument, string>>>
     /// The keys of the web font faces registered (Cascade.WebFontLoad.Key).
@@ -749,6 +754,7 @@ let create (host: Host) url html : Result<Document, string> =
         ParserFinished = false; BlockingScript = None; RunningScript = None
         AsyncScripts = ResizeArray(); DeferredScripts = ResizeArray(); DynamicScripts = ResizeArray()
         SeenScripts = HashSet(); ScriptStates = Dictionary(); ScriptSources = Dictionary(); StyleSources = Dictionary()
+        ImportMap = ImportMap.empty; ImportMapErrors = ResizeArray()
         IframeDescendants = Dictionary(); RegisteredFonts = HashSet()
         StyleKeys = []; FrameSources = []; LifecycleEvents = ResizeArray(); ResourceEvents = ResizeArray()
         ResumeParser = false; DomContentLoaded = false
@@ -797,6 +803,8 @@ let dispose (doc: Document) =
     doc.IframeDescendants.Clear()
     doc.StyleSources.Clear()
     doc.ScriptSources.Clear()
+    doc.ImportMap <- ImportMap.empty
+    doc.ImportMapErrors.Clear()
     doc.ScriptStates.Clear()
     doc.SeenScripts.Clear()
 
@@ -813,6 +821,24 @@ let private makeJob (doc: Document) blocking kind (script: HtmlParser.PendingScr
     { Script = script; Module = (kind = HtmlParser.Module); Blocking = blocking
       SourceUrl = script.Src |> Option.map (fun url -> doc.Host.Resolve (documentBaseUrl doc) url) }
 
+/// HTML prepare the script element for type "importmap": an external one fails with an error
+/// event; an inline one is parsed against the document base URL and registered at once
+/// ("register an import map": merged into the global's import map). The resolved module set
+/// stays empty here: module specifiers resolve in the host, which does not report them back.
+let private prepareImportMap (doc: Document) (script: HtmlParser.PendingScript) =
+    match script.Src with
+    | Some _ ->
+        script.Node.inertScript <- true
+        doc.SeenScripts.Add script.Node.id |> ignore
+        doc.ResourceEvents.Add { Target = Some script.Node; EventType = "error"; Bubbles = false }
+    | None when script.Source = "" -> ()
+    | None ->
+        script.Node.inertScript <- true
+        doc.SeenScripts.Add script.Node.id |> ignore
+        match ImportMap.parse script.Source (documentBaseUrl doc) with
+        | Ok map -> doc.ImportMap <- ImportMap.merge doc.ImportMap [] map
+        | Error message -> doc.ImportMapErrors.Add message
+
 /// Dynamic classic inline scripts run at their insertion point, before append
 /// returns. External and module scripts still enter the asynchronous scheduler.
 let scriptAttached (doc: Document) (executeInline: string -> bool) (node: DomNode) =
@@ -821,7 +847,9 @@ let scriptAttached (doc: Document) (executeInline: string -> bool) (node: DomNod
         | ElementNode ("script", _, _, _) ->
             let script = HtmlParser.pendingScript node
             let kind = HtmlParser.scriptKind script.Type ((MutableDom.getAttribute node "nomodule").IsSome)
-            if kind <> HtmlParser.DataBlock && (script.Src.IsSome || script.Source <> "") then
+            if HtmlParser.isImportMapType script.Type && (script.Src.IsSome || script.Source <> "") then
+                prepareImportMap doc script
+            elif kind <> HtmlParser.DataBlock && (script.Src.IsSome || script.Source <> "") then
                 doc.SeenScripts.Add node.id |> ignore
                 node.inertScript <- true
                 if kind = HtmlParser.NoModuleClassic then ()
@@ -952,6 +980,7 @@ let private handleParserStep (doc: Document) step =
         let job = makeJob doc false HtmlParser.Classic script
         if script.Async then doc.AsyncScripts.Add job else doc.DeferredScripts.Add job
         ignore (scriptSource doc job)
+    | HtmlParser.ImportMapScript script -> prepareImportMap doc script
     | HtmlParser.ModuleScript script ->
         doc.SeenScripts.Add script.Node.id |> ignore
         let job = makeJob doc false HtmlParser.Module script

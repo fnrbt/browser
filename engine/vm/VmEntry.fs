@@ -557,8 +557,8 @@ module private DocumentJs =
         JsInterop.setIndex arguments 0 (JsInterop.ofString source)
         invoke doc "executeScript" arguments |> JsInterop.toBoolean
 
-    let private executePageScript doc source isModule url =
-        let arguments = JsInterop.newArray 2
+    let private executePageScript (doc: VmDocument.Document) source isModule url =
+        let arguments = JsInterop.newArray (if isModule then 3 else 2)
         let value =
             match source with
             | VmDocument.ScriptText text -> JsInterop.ofString text
@@ -566,6 +566,13 @@ module private DocumentJs =
         JsInterop.setIndex arguments 0 value
         // The module's URL; for a classic script the URL its errors are reported with.
         JsInterop.setIndex arguments 1 (JsInterop.ofString url)
+        if isModule then
+            // What the host's module loader resolves specifiers with (HTML "resolve a module
+            // specifier"): the base URL of the entry's imports (the document base URL for an
+            // inline module script) and the import map, one line each.
+            let isInline = match doc.RunningScript with Some job -> job.SourceUrl.IsNone | None -> false
+            let baseUrl = if isInline then VmDocument.documentBaseUrl doc else url
+            JsInterop.setIndex arguments 2 (JsInterop.ofString (baseUrl + "\n" + ImportMap.serialize doc.ImportMap))
         // Custom element reactions waiting in the backup element queue run before a script
         // (HTML "execute the script element": the parser's "perform a microtask checkpoint").
         Browser.DomBindings.Reactions.flushBackup ()
@@ -813,6 +820,17 @@ module private DocumentJs =
         VmDocument.resourceCheckpoint doc
         microtaskCheckpoint doc
 
+    /// An import map that failed to parse is reported like an uncaught exception of a script
+    /// (HTML "register an import map": "report an exception").
+    let private reportImportMapErrors (doc: VmDocument.Document) =
+        while doc.ImportMapErrors.Count > 0 do
+            let message = doc.ImportMapErrors.[0]
+            doc.ImportMapErrors.RemoveAt 0
+            let split = message.IndexOf(": ")
+            let constructor, text =
+                if split > 0 then message.Substring(0, split), message.Substring(split + 2) else "TypeError", message
+            executeScript doc ("throw new " + constructor + "(" + ImportMap.stringLiteral text + ");") |> ignore
+
     /// Bound the ready async/defer/dynamic burst, not the tokenizer or a synchronous script.
     /// A checkpoint belongs to the script that queued its jobs and finishes before we yield.
     /// True asks the host for another turn even if no new resource or timer wakes it.
@@ -822,6 +840,7 @@ module private DocumentJs =
         while running && backgroundRemaining > 0 && not (invoke doc "navigationPending" (JsInterop.get (table doc) "emptyArguments") |> JsInterop.toBoolean) do
             DocumentRuntime.install doc.Resources doc.Fonts
             let step = VmDocument.advance doc
+            reportImportMapErrors doc
             lifecycleEvents doc
             match step with
             | VmDocument.RunScript (isModule, source, url) ->
