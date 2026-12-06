@@ -44,9 +44,8 @@ def has(reason, *needles):
 
 # (name, predicate(path, reason, meta)) in priority order.
 RULES = [
-    ('propertyHelper.js fails at load: no %TypedArray% intrinsic (baseline) / HL `delete obj[k]` primop',
-     lambda p, r, m: 'propertyHelper.js' in m['includes'] and (
-         'Cannot read properties of undefined' in r or 'obj_delete_by_key' in r or 'isConfigurable' in r)),
+    ('HL: propertyHelper.js does not compile (`delete obj[k]` primop); baseline fixed by the %TypedArray% intrinsic',
+     lambda p, r, m: 'propertyHelper.js' in m['includes'] and ('obj_delete_by_key' in r or 'isConfigurable' in r)),
     ('Parser: computed-key accessor in an object literal (`get [k]() {}`); blocks temporalHelpers.js / testIntl.js',
      lambda p, r, m: 'Expected TComma but got TLBracket' in r),
     ('HL: generators and async functions rejected ("suspendable function on HL tier")',

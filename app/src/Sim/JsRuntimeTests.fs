@@ -3032,8 +3032,8 @@ let runAll () =
         "7:8:9"
 
     testStrictBaselineV4 "strict v4 Uint8Array set stays non-enumerable"
-        "var a = new Uint8Array(2); typeof a.set + ':' + Object.getOwnPropertyDescriptor(a, 'set').enumerable"
-        "function:false"
+        "var a = new Uint8Array(2); var keys = []; for (var k in a) keys.push(k); typeof a.set + ':' + (keys.indexOf('set') < 0) + ':' + Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'set').enumerable"
+        "function:true:false"
 
     testStrictBaselineV4 "strict v4 Uint16Array uses element byte width"
         "var a = new Uint16Array(32768); a[1] = 0x1234; a[32767] = 0xffff; function clear(R) { for (var U = R.length; --U >= 0;) R[U] = 0; } clear(a); a[0] + ':' + a[1] + ':' + a[32767] + ':' + a.length + ':' + a.byteLength"
