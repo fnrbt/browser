@@ -186,6 +186,46 @@ A3. **VM by default.** The engine image is built by the default build;
 default; `--browse` lobste.rs, react.dev and the sites in `docs/STATUS.md`; headed
 screenshots of lobste.rs and one form page.
 
+**Status (2026-12-06): A1 and A2 done; A3 waits for the decision on the default engine.**
+- The test runtime: `BrowserDomBridge.vmTestReportRuntime` installs `__browserTestReport` in a
+  VM document's world. `--engine=vm` before a suite runs it on the VM:
+  - `ChromeTests` routes `TestHelpers.createTestBrowser(WithUrl)`, the pumps,
+    `waitForTestReport`, `globalString` and `renderContentToFb` to an in-process VM document
+    (`EngineVm.Document.InWorld` reads its globals);
+  - `DomFixtureTests` runs each fixture's script as the page's last parser script and its
+    queries as a probe script in the page's world.
+  - A fixture with a host action (ring tree / handle table) runs without it and says so; the
+    command-ring applier test is not run on the VM.
+- VM numbers (`--engine=vm`; ring numbers in CLAUDE.md):
+  - `--dom-fixture-test` 9/13. Failing: modern quotelang dom handle mutation (custom element
+    upgrade), generic css declaration, canvas through the primitive host boundary (these
+    three fail on the ring too), thin dom ImageData RGBA8. The ring's failing "thin dom P1
+    document API" passes on the VM.
+  - `--dombridge-network-test` 17/19. Failing: fetch with immutable-buffer request bodies
+    (header-less bytes), TextDecoder over UTF-8 byte views and streaming errors
+    (RangeError: Invalid array length).
+  - `--dombridge-surface-test` 37/50. Failing:
+    - the parser external script loader callback (readyState `complete`, not set);
+    - dynamic scripts (currentScript `null`);
+    - created elements (custom element upgrade);
+    - timer and Promise callbacks appending DOM (the tests look the node up in the ring's
+      tree);
+    - Range / Selection;
+    - the media element bootstrap and autoplay contract (presentation modes), the MediaSource
+      capability matrix and blob attach (`onsourceopen` handler);
+    - Web Animations;
+    - fetch request bodies (as above).
+  - `--chrome-jsruntime-test`: chrome 51/61, jsruntime 473/473. Failing:
+    - five render or input tests that read the browser's own content area, which on the VM
+      is a blank ring page: chrome above content, viewport-height root, later style blocks,
+      content click, embedded PDF;
+    - web fonts async;
+    - document.querySelector (a ring lookup);
+    - the parser loader callback and timer DOM (as above);
+    - img error on HTTP 404 (times out).
+- `tools/gc-stress-dom-gate.sh` runs every suite on both engines (`GC_STRESS_DOM_ENGINES`,
+  default `ring vm`) and compares each engine's stressed run with its own unstressed run.
+
 ### Phase B: delete the DOM command ring
 
 B1. **App side.** Remove the non-VM branches of `BrowserApp.fs` (section 2, "Default

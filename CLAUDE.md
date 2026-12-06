@@ -93,7 +93,8 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   730-byte script any interval from about 2168 up to the size where the first collection comes later). Not found: none of
   the statements of the case fails alone. Symbol keys are not involved (`strict v4 Symbol runtime stays jit-owned` passes).
 - DOM leg: `tools/gc-stress-dom-gate.sh [interval]` (default 65536, about 2.5 minutes; 4096 about 4) runs
-  `--dombridge-surface-test`, `--dombridge-network-test`, `--chrome-jsruntime-test` and `--dom-fixture-test` without the
+  `--dombridge-surface-test`, `--dombridge-network-test`, `--chrome-jsruntime-test` and `--dom-fixture-test` (on the ring and,
+  with `--engine=vm`, on the VM: `GC_STRESS_DOM_ENGINES`; VM numbers in docs/RING-REMOVAL-PLAN.md) without the
   knob and with `JS_GC_STRESS` + poisoning and compares the PASS / FAIL lines one by one (these suites have known failures:
   the gate is the difference). Green at 65536. At 4096 one difference, also on master before the GC gap work (90f8efca), in two suites:
   `Scheduler-style timer callback drains hot job records within budget` gets the right values but exceeds its inline-cache

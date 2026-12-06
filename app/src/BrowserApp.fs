@@ -2630,6 +2630,9 @@ let private loadUrlIntoTab (state: BrowserState) (tab: TabState) (resolvedUrl: s
             let html = Text.Encoding.UTF8.GetString(bytes)
             updateChromeState state resolvedUrl html
             loadDocumentContent state resolvedUrl html
+            // The tab's title comes from the document just loaded (tab.CurrentHtml); the list
+            // built above still had the previous page's.
+            state.Chrome.Tabs.Value <- buildChromeTabList state
 
 let private loadUrlIntoState state url = loadUrlIntoTab state (getActiveTab state) url
 

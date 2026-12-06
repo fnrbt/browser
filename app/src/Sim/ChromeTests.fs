@@ -42,7 +42,103 @@ let private test (name: string) (f: unit -> bool * string) =
 let private withBrowserQuoteLangDom (f: unit -> 'T) =
     f()
 
+/// `--engine=vm`: each test's page is a VM document in this process (App.EngineVm.Document)
+/// instead of the ring path's managed page. The test bodies are the same: TestHelpers below
+/// opens the page on the VM, the pumps drive it, and reports (`__browserTestReport`) and
+/// globals come from its world. A test that reaches into the ring (BrowserDomBridge, the
+/// handle table, the managed tree) still sees the ring and fails there: that list is the work
+/// of docs/RING-REMOVAL-PLAN.md, phase C.
+module private OnVm =
+    let enabled () = App.EngineVm.isRequested
+    let mutable private current: App.EngineVm.Document option = None
+    let mutable private viewport = 400.0, 300.0
+
+    let close () =
+        match current with
+        | Some doc ->
+            current <- None
+            try doc.Dispose() with ex -> eprintfn "[vm-test] dispose failed: %s" ex.Message
+        | None -> ()
+
+    let document () =
+        current |> Option.defaultWith (fun () -> failwith "no VM test document is open")
+
+    let tick () =
+        let w, h = viewport
+        (document ()).Tick(w, h, 1.0, 0.0, 0.0)
+
+    /// One turn of the page: its tasks, then a frame (layout, resize observers, rAF).
+    let pump iterations =
+        match current with
+        | Some doc ->
+            for _ in 1 .. iterations do
+                doc.Pump()
+                tick () |> ignore
+                System.Threading.Thread.Sleep(1)
+        | None -> ()
+
+    /// Opens the page; as the ring's loadContent does, its parser scripts (external ones
+    /// included) have run when this returns, and it has had a first frame.
+    let openPage (width: int) (height: int) (url: string) (html: string) =
+        close ()
+        App.BrowserDomBridge.vmTestReportRuntime <- true
+        let chromeH = int (App.Chrome.currentHeight ())
+        viewport <- float width, float (max 1 (height - chromeH))
+        let url = if url = "" then "https://example.test/" else url
+        let w, h = viewport
+        match App.EngineVm.tryOpenDocumentWithViewport(url, html, w, h, 1.0) with
+        | Ok doc ->
+            current <- Some doc
+            let mutable turns = 0
+            while doc.HasScriptContinuation && turns < 2000 do
+                doc.Pump()
+                turns <- turns + 1
+                if doc.HasScriptContinuation then System.Threading.Thread.Sleep(1)
+            tick () |> ignore
+        | Error why -> failwithf "VM document refused: %s" why
+
+    let globalString name =
+        (document ()).InWorld(fun () -> Js.Program.globalPropertyToString name)
+
+    /// The page as the content area shows it.
+    let contentFramebuffer () =
+        let frame = tick ()
+        let w, h = viewport
+        let window = App.Sim.SimWindow.SimWindow(int w, int h)
+        let background: Color = { R = frame.Background.R; G = frame.Background.G; B = frame.Background.B; A = frame.Background.A }
+        window.RenderSingle(fun _ _ -> [ Clear background ] @ Browser.RenderService.translate frame.Ops)
+
+/// The suites' view of App.BrowserApp.TestHelpers; on the VM the page is a VM document and the
+/// browser state a blank ring page that carries the chrome (tabs, keyboard, devtools).
+module private TestHelpers =
+    let private blank = "<html><body></body></html>"
+    let createTestBrowser (width: int) (height: int) (html: string) =
+        if OnVm.enabled () then
+            OnVm.close ()
+            let state = App.BrowserApp.TestHelpers.createTestBrowser width height blank
+            OnVm.openPage width height "" html
+            state
+        else App.BrowserApp.TestHelpers.createTestBrowser width height html
+    let createTestBrowserWithUrl (width: int) (height: int) (url: string) (html: string) =
+        if OnVm.enabled () then
+            OnVm.close ()
+            let state = App.BrowserApp.TestHelpers.createTestBrowserWithUrl width height url blank
+            OnVm.openPage width height url html
+            state
+        else App.BrowserApp.TestHelpers.createTestBrowserWithUrl width height url html
+    let getActiveTab state = App.BrowserApp.TestHelpers.getActiveTab state
+    let renderContentToFb state =
+        if OnVm.enabled () then OnVm.contentFramebuffer ()
+        else App.BrowserApp.TestHelpers.renderContentToFb state
+    let renderFull state = App.BrowserApp.TestHelpers.renderFull state
+    let renderToFb state = App.BrowserApp.TestHelpers.renderToFb state
+    let sendInput state ev = App.BrowserApp.TestHelpers.sendInput state ev
+    let renderBookmarksPage state = App.BrowserApp.TestHelpers.renderBookmarksPage state
+    let syncBookmarkBar state = App.BrowserApp.TestHelpers.syncBookmarkBar state
+
 let private pumpBridgeAsync (tab: App.BrowserApp.TabState) iterations =
+    if OnVm.enabled () then OnVm.pump iterations
+    else
     for _ in 1 .. iterations do
         App.BrowserDomBridge.sweepAsyncToRing() |> ignore
         App.BrowserDomBridge.runTick()
@@ -71,7 +167,8 @@ let private waitForTestReport (tab: App.BrowserApp.TabState) id iterations =
     passed, text
 
 let private globalString name =
-    Js.Program.globalPropertyToString name
+    if OnVm.enabled () then OnVm.globalString name
+    else Js.Program.globalPropertyToString name
 
 let private withOneShotHttpScript (scriptText: string) (f: string -> 'T) =
     let listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)

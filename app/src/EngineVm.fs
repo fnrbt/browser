@@ -509,6 +509,12 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     member _.Pump() =
         scriptContinuation <- this.Request(6, Browser.VmWire.readBool)
 
+    /// Runs `f` in this document's world (its JS globals and DOM), as a javascript: URL runs:
+    /// the test suites read globals and run probe scripts here.
+    member _.InWorld(f: unit -> 'T) : 'T =
+        Document.Activate this
+        App.EngineVmHost.withSession session f
+
     member _.TakeWindowCommands() =
         let current =
             if disposed then []
