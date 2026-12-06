@@ -42,16 +42,83 @@ error); on these engines that also counts parser failures on syntax it does not 
 overstate early-error support. A negative runtime test needs an uncaught exception whose `name` matches. Async tests
 pass when `print` (collected in-engine) reports `Test262:AsyncTestComplete`.
 
-## Harness-level blockers (not fixed here: engine bugs)
+## Root causes
+
+Every failing scenario of the full run (fail, timeout, crash) is put in the first root cause whose rule matches its
+failure reason, and for some causes its includes, features or path (`tools/test262-triage.py`, ordered rules; run
+`python3 -I tools/test262-triage.py results-baseline.tsv results-hl.tsv --area <prefix>...`). A count is of the
+scenarios whose *first* failure is that cause. Fixing the cause unblocks them, though some will then fail on something
+else. The last column counts the scenarios in the five areas triaged first: `language/statements/class/`,
+`language/expressions/class/`, `language/statements/for-await-of/`, `built-ins/Object/defineProperty/` and
+`built-ins/RegExp/`. The table is of the full run before the %TypedArray% / transfer work below; that work removes
+the first and the `transfer` rows on baseline (see "Harness-level blockers").
+
+Within the five areas, the big causes are parse failures, not wrong semantics:
+- async generators (`async *m() {}` in class bodies: 5,181 of the 17,642 failing scenarios);
+- propertyHelper.js, on baseline the missing %TypedArray% (1,814);
+- Unicode identifiers in the lexer (1,020);
+- private generator methods (1,208);
+- class fields and static blocks (680);
+- private names `#$` / `#_` (680);
+- `for await` (758);
+- RegExp `\p{...}` (897) and RegExp early errors (524).
+
+| root cause | failing scenarios, baseline | HL | baseline, in the triaged areas |
+|---|---|---|---|
+| Wrong value (assertion failed) | 8060 | 9642 | 939 |
+| propertyHelper.js fails at load: no %TypedArray% intrinsic (baseline) / HL `delete obj[k]` primop | 8021 | 7501 | 1814 |
+| Parser: computed-key accessor in an object literal (`get [k]() {}`); blocks temporalHelpers.js / testIntl.js | 7167 | 7167 | 630 |
+| Async generators not supported (async function*, async *m(), class bodies) | 7049 | 7049 | 5181 |
+| Temporal not implemented | 7004 | 6804 | 0 |
+| TypeError reading a property of undefined (engine internal) | 4288 | 6821 | 322 |
+| Missing TypeError (operation should throw, does not) | 1992 | 1925 | 141 |
+| Early errors not detected (negative parse test ran) | 1937 | 1511 | 570 |
+| BigInt64Array / BigUint64Array missing | 1613 | 0 | 8 |
+| Other parse failures of valid code | 1271 | 1342 | 46 |
+| Lexer: Unicode identifier characters / escapes rejected ("Unexpected character") | 1259 | 1259 | 1020 |
+| Private generator methods not supported in class bodies | 1248 | 1248 | 1208 |
+| Wrong error type thrown | 1213 | 495 | 338 |
+| Function name inference (NamedEvaluation) of anonymous functions / classes in defaults and destructuring | 1071 | 652 | 524 |
+| Iterator helpers (global Iterator) missing | 972 | 0 | 0 |
+| Other | 941 | 1565 | 82 |
+| RegExp Unicode property escapes (`\p{...}`) not supported | 897 | 898 | 897 |
+| RegExp pattern early errors not detected (invalid regex literal / pattern accepted) | 890 | 890 | 524 |
+| `for await (... of ...)` does not parse | 784 | 784 | 758 |
+| Class fields / static blocks / computed class element names do not parse | 778 | 778 | 680 |
+| Object.defineProperty: key coercion and descriptor semantics (wrong values) | 748 | 628 | 476 |
+| Lexer: private names starting with `$` or `_` (`#$`, `#_`) do not lex | 680 | 680 | 680 |
+| SharedArrayBuffer / Atomics missing | 590 | 0 | 4 |
+| Rest element with a nested pattern (`...[a, b]`, `...{a}`) does not parse | 578 | 578 | 288 |
+| Async test failed or $DONE never called | 515 | 306 | 12 |
+| Other missing globals (ReferenceError: X is not defined) | 454 | 97 | 77 |
+| Object.defineProperty / property attributes not enforced (no TypeError on a non-configurable / non-writable redefinition) | 434 | 434 | 270 |
+| `for (<assignment pattern> of ...)` head does not parse | 407 | 407 | 2 |
+| ArrayBuffer.prototype.transfer / detach missing ($262.detachArrayBuffer) | 332 | 318 | 0 |
+| Explicit resource management (DisposableStack, using) missing | 326 | 0 | 0 |
+| `import.defer` / `import.source` (import phases) do not parse | 271 | 271 | 0 |
+| Numeric separators (`1_000`) not supported | 132 | 132 | 12 |
+| Timeout | 124 | 102 | 10 |
+| RegExp pattern modifiers (`(?i:...)`) not supported | 104 | 104 | 104 |
+| Worker crash (process died: segfault, stack overflow, unhandled .NET exception) | 45 | 100 | 0 |
+| Negative test rejected for an unsupported construct (not an early error) | 44 | 52 | 0 |
+| Decorators do not parse | 25 | 25 | 25 |
+| HL: generators and async functions rejected ("suspendable function on HL tier") | 0 | 6744 | 0 |
+| HL: `delete` compiles to an invalid primop (obj_delete_by_name / by_key) | 0 | 1238 | 0 |
+| **total** | 64264 | 70547 | 17642 |
+
+## Harness-level blockers
 
 - **propertyHelper.js (5,242 files, about 8,000 scenarios).** Baseline: the harness reads
-  `Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength").get` at load. The engine
-  has no %TypedArray% intrinsic: `Uint8Array.prototype`'s prototype is `Array.prototype`, which has no `byteLength`, so
-  every including file fails with "TypeError: Cannot read properties of undefined" before its test runs. HL: the
-  harness does not compile ("Error compiling function 'isConfigurable' ...: Invalid primop: LowBuiltin
+  `Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength").get` at load, and the
+  engine had no %TypedArray% intrinsic: every including file failed with "TypeError: Cannot read properties of
+  undefined" before its test ran. **Fixed** (dd285c3f, compiler/QuoteLang/TypedArrayIntrinsicRuntime.fs). There is
+  now a real %TypedArray%: the constructors' [[Prototype]], with `from`, `of` and `@@species`. Its shared prototype
+  holds the getters, `set` / `subarray` / `slice`, `@@toStringTag`, `map` / `filter` / `fill` / `copyWithin` and the
+  generic Array methods. `BYTES_PER_ELEMENT` is on the constructors and prototypes. Instances no longer have own copies
+  of these properties.
+  HL: the harness still does not compile ("Error compiling function 'isConfigurable' ...: Invalid primop: LowBuiltin
   "obj_delete_by_key" with 2 args": `delete obj[name]` on the HL tier; `delete obj.name` fails the same way with
-  `obj_delete_by_name`, another 543 scenarios). Fixing these two would unblock the property-attribute checks of nearly
-  every built-in.
+  `obj_delete_by_name`, another 543 scenarios). That is owned by the js-semantics-unify branch.
 - **temporalHelpers.js (2,827 files), testIntl.js (186 files):** parse error "Expected TComma but got TLBracket": object
   literal accessors with computed keys (`get [Symbol.species]() {}`) do not parse. 7,167 scenarios in all fail on it.
 - **atomicsHelper.js:** fails at load on baseline (TypeError: Cannot read properties of undefined; the engine has no
@@ -64,7 +131,8 @@ pass when `print` (collected in-engine) reports `Test262:AsyncTestComplete`.
 
 `$262` has `global`, `gc` (`__forceMinorGC`), `evalScript` (indirect eval: a script's `let`/`const` do not reach
 the global lexical scope as a real evalScript's would) and `detachArrayBuffer` (through
-`ArrayBuffer.prototype.transfer`, which the engine lacks, so it throws: 194 baseline scenarios fail on it).
+`ArrayBuffer.prototype.transfer`, added in dd285c3f with `transferToFixedLength` and `detached`: a detached buffer
+has a null backing store).
 Missing: `createRealm`, `agent`, `IsHTMLDDA`, `AbstractModuleSource`. Files that use one are skipped (890 scenarios,
 459 files), as are CanBlockIsTrue files (a browser main thread cannot block). Module tests run (the module loader
 resolves imports from files) on both tiers; on HL the module body is not checked to be HL-compiled. Self-importing
