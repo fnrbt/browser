@@ -469,30 +469,44 @@ let private runPageConsole () =
 let private runWptUrl () =
     let dir = IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "tests", "wpt-url")
     let read (name: string) = IO.File.ReadAllText(IO.Path.Combine(dir, name))
+    // Each data file, and each chunk of cases, is its own classic script: every script stays well
+    // within the execution budget, also under GC stress.
+    let chunk = 100
+    let lengthOf (json: string) = (System.Text.Json.JsonDocument.Parse json).RootElement.GetArrayLength()
+    let setterCount (json: string) =
+        let root = (System.Text.Json.JsonDocument.Parse json).RootElement
+        root.EnumerateObject() |> Seq.filter (fun p -> p.Name <> "comment") |> Seq.sumBy (fun p -> p.Value.GetArrayLength())
+    let urltestdata, setters, toascii, idna =
+        read "urltestdata.json", read "setters_tests.json", read "toascii.json", read "IdnaTestV2.json"
+    let script (body: string) = "<script>\n" + body + "\n</script>\n"
+    let chunks (name: string) (array: string) (check: string) (count: int) =
+        [ for from in 0 .. chunk .. count - 1 ->
+            script (sprintf "count('%s', %s.slice(%d, %d), %s);" name array from (from + chunk) check) ]
+        |> String.concat ""
     let source =
-        "<!doctype html><title>pending</title><body><script>\n"
-        + "var urltestdata = " + read "urltestdata.json" + ";\n"
-        + "var setters = " + read "setters_tests.json" + ";\n"
-        + "var toascii = " + read "toascii.json" + ";\n"
-        + "var idna = " + read "IdnaTestV2.json" + ";\n"
-        + """
-        var failures = [];
+        "<!doctype html><title>pending</title><body>\n"
+        + script ("var urltestdata = " + urltestdata + ";")
+        + script ("var setters = " + setters + ";")
+        + script ("var toascii = " + toascii + ";")
+        + script ("var idna = " + idna + ";")
+        + script """
+        var failures = [], counts = {}, order = [];
         function count(name, cases, check) {
-            var pass = 0, total = 0;
+            if (!(name in counts)) { counts[name] = { pass: 0, total: 0 }; order.push(name); }
+            var n = counts[name];
             cases.forEach(function (c) {
                 if (typeof c !== 'object') return;
                 // As IdnaTestV2.window.js: an empty input cannot be tested through new URL().
                 if (name === 'IdnaTestV2' && c.input === '') return;
-                total++;
+                n.total++;
                 var why;
                 try { why = check(c); } catch (e) { why = 'threw ' + e; }
                 if (why) { if (failures.length < 40) failures.push(name + ' ' + JSON.stringify(c.input) + ': ' + why); }
-                else pass++;
+                else n.pass++;
             });
-            return name + ' ' + pass + '/' + total;
         }
         var props = ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'];
-        var a = count('urltestdata', urltestdata, function (c) {
+        function urlCheck(c) {
             var url;
             try { url = c.base === null ? new URL(c.input) : new URL(c.input, c.base); }
             catch (e) { return c.failure && e instanceof TypeError ? '' : 'threw ' + e; }
@@ -505,18 +519,18 @@ let private runWptUrl () =
             if ('searchParams' in c && url.searchParams.toString() !== c.searchParams) return 'searchParams=' + url.searchParams;
             if (String(url) !== url.href || url.toJSON() !== url.href) return 'stringifier';
             return '';
-        });
+        }
         var setterCases = [];
         Object.keys(setters).forEach(function (attr) {
             if (attr === 'comment') return;
             setters[attr].forEach(function (c) { setterCases.push({ attr: attr, input: attr + ' ' + c.href + ' <- ' + c.new_value, c: c }); });
         });
-        var b = count('setters', setterCases, function (s) {
+        function setterCheck(s) {
             var url = new URL(s.c.href);
             url[s.attr] = s.c.new_value;
             for (var p in s.c.expected) if (url[p] !== s.c.expected[p]) return p + '=' + url[p] + ' want ' + s.c.expected[p];
             return '';
-        });
+        }
         function hostCheck(c) {
             var url;
             try { url = new URL('https://' + c.input + '/x'); }
@@ -524,8 +538,12 @@ let private runWptUrl () =
             if (c.output === null) return 'parsed ' + url.host;
             return url.host === c.output && url.hostname === c.output && url.pathname === '/x' ? '' : 'host=' + url.host + ' want ' + c.output;
         }
-        var d = count('toascii', toascii, hostCheck);
-        var e = count('IdnaTestV2', idna, hostCheck);
+        """
+        + chunks "urltestdata" "urltestdata" "urlCheck" (lengthOf urltestdata)
+        + chunks "setters" "setterCases" "setterCheck" (setterCount setters)
+        + chunks "toascii" "toascii" "hostCheck" (lengthOf toascii)
+        + chunks "IdnaTestV2" "idna" "hostCheck" (lengthOf idna)
+        + script """
         var sp = new URLSearchParams('?a=1&b=2&a=3');
         sp.append('c', 'x y'); sp.delete('b'); sp.set('a', '\u00e9'); sp.sort();
         var u = new URL('https://h/p?z=1');
@@ -536,14 +554,21 @@ let private runWptUrl () =
             Object.prototype.toString.call(sp.entries()), typeof webkitURL, URL.parse('nope') === null].join('|');
         var wantParams = 'a=%C3%A9&c=x+y|\u00e9|1|true|2|https://h/p?z=1&q=w|x=1&y=2|k:v,k2:v2|a,c|[object URLSearchParams Iterator]|function|true';
         if (params !== wantParams) failures.push('URLSearchParams: ' + params);
-        document.title = [a, b, d, e].join(', ') + (failures.length ? ' || ' + failures.join(' || ') : '');
-        </script></body>"""
+        document.title = order.map(function (k) { return k + ' ' + counts[k].pass + '/' + counts[k].total; }).join(', ')
+            + (failures.length ? ' || ' + failures.join(' || ') : '');
+        """
+        + "</body>"
     let doc =
         match App.EngineVm.tryOpenDocument("https://example.invalid/wpt-url", source) with
         | Ok d -> d
         | Error why -> failwith why
     try
-        let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+        let mutable title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+        let mutable ticks = 1
+        while title = "pending" && ticks < 200 do
+            doc.Pump()
+            title <- (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            ticks <- ticks + 1
         let parts = title.Split(" || ")
         printfn "engine-vm WPT URL: %s" parts.[0]
         let counts = parts.[0].Split(", ")
