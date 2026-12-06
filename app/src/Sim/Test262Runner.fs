@@ -2,7 +2,7 @@
 ///
 ///   App --test262 [--tier baseline|hl] [--filter <path-substring>] [--jobs N] [--out <dir>]
 ///                 [--timeout <s>] [--mem-gib <GiB>] [--root <test262 checkout>] [--compare <pass list>]
-///                 [--write-pass-list <file>]
+///                 [--write-pass-list <file>] [--only <file of paths>] [--recycle N] [--any-commit]
 ///   App --test262-report --baseline <results.tsv> --hl <results.tsv> --out <status.md> [--disagree <file>]
 ///   App --test262-worker --tier baseline|hl --root <dir>      (internal: one engine process)
 ///
@@ -183,7 +183,8 @@ let enumerateFiles (root: string) (filter: string) : string list =
 let private marker = "@@T262 "
 
 let private flatten (s: string) =
-    let t = (if isNull s then "" else s).Replace("\r", " ").Replace("\n", " ").Replace("\t", " ")
+    // One line of the results file: no control characters (a NUL makes text tools treat the file as binary).
+    let t = String((if isNull s then "" else s).ToCharArray() |> Array.map (fun c -> if Char.IsControl c || c = '\u2028' || c = '\u2029' then ' ' else c))
     if t.Length > 400 then t.Substring(0, 400) + "..." else t
 
 /// Host definitions put before the harness. `print` collects into a string (not an array: tests
@@ -269,7 +270,7 @@ let private thrownText (msg: string) : string =
 let private isSyntaxRejection (msg: string) =
     not (System.Text.RegularExpressions.Regex.IsMatch(
             msg,
-            @"unsupported|not supported|not implemented|NotImplemented|NullReference|IndexOutOfRange|KeyNotFound|InvalidCast|StackOverflow",
+            @"unsupported|not supported|not implemented|NotImplemented|NullReference|IndexOutOfRange|KeyNotFound|InvalidCast|StackOverflow|Invalid primop|Error compiling function|TIER VIOLATION",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase))
 
 type private Worker(root: string, tier: string) =
@@ -346,7 +347,7 @@ type private Worker(root: string, tier: string) =
             | Some phase, Completed _ ->
                 "fail", sprintf "expected %s %s, but the script completed" phase (defaultArg meta.NegativeType "error")
             | Some ("parse" | "resolution" as phase), CompileError m ->
-                if isSyntaxRejection m then "pass", ""
+                if isSyntaxRejection m then "pass", "rejected at compile: " + flatten m
                 else "fail", sprintf "expected %s %s, compiler failed otherwise: %s" phase (defaultArg meta.NegativeType "") (flatten m)
             | Some ("parse" | "resolution" as phase), RuntimeError m ->
                 "fail", sprintf "expected %s-phase %s, thrown at runtime: %s" phase (defaultArg meta.NegativeType "") (flatten (thrownText m))
@@ -571,7 +572,25 @@ let runSupervisor (argv: string list) : int =
         exit 2
     | _ -> ()
 
-    let files = enumerateFiles root filter
+    // --only <file>: only these test paths (a path, or path<TAB>mode, per line; `#` comments), e.g. a pass list.
+    let only =
+        opt "--only" argv
+        |> Option.map (fun p ->
+            File.ReadAllLines p
+            |> Array.filter (fun l -> l.Trim() <> "" && not (l.StartsWith "#"))
+            |> Array.map (fun l -> let parts = l.Split('\t') in parts.[0].Trim(), (if parts.Length > 1 then Some (parts.[1].Trim()) else None))
+            |> Array.groupBy fst
+            |> Array.map (fun (path, xs) -> path, (if xs |> Array.exists (snd >> Option.isNone) then None else Some (xs |> Array.choose snd |> Set.ofArray)))
+            |> Map.ofArray)
+    let files =
+        let all = enumerateFiles root filter
+        match only with
+        | Some m -> all |> List.filter (fun f -> m.ContainsKey f)
+        | None -> all
+    let modeSelected rel mode =
+        match only with
+        | Some m -> (match Map.tryFind rel m with Some (Some modes) -> modes.Contains mode | Some None -> true | None -> false)
+        | None -> true
     printfn "test262 %s: %d files under %s/test (filter '%s'), tier %s, %d workers, %.0fs per case, %.1f GiB per worker"
         commit files.Length root filter tier jobs timeout memGiB
     // Scenarios; host skips are decided here without an engine.
@@ -580,11 +599,13 @@ let runSupervisor (argv: string list) : int =
     for rel in files do
         let source = File.ReadAllText(Path.Combine(root, "test", rel))
         let meta = parseMeta source
-        let modes = scenariosOf meta
+        let modes = scenariosOf meta |> List.filter (modeSelected rel)
         match hostSkipReason meta source with
         | Some why -> for m in modes do results.Add { Path = rel; Mode = m; Status = "skip"; Reason = why }
         | None -> for m in modes do work.Enqueue { Path = rel; Mode = m }
     let total = work.Count
+    // Every result is also appended as it comes, so a run that is killed keeps what it did.
+    let partial = new StreamWriter(Path.Combine(outDir, sprintf "results-%s.partial.tsv" tier), false, Text.UTF8Encoding(false))
     printfn "%d scenarios to run, %d skipped by the host" total results.Count
     Console.Out.Flush()
     let sw = Stopwatch.StartNew()
@@ -603,6 +624,7 @@ let runSupervisor (argv: string list) : int =
                             w.Start()
                         let status, reason = w.RunCase(sc.Path, sc.Mode, timeout)
                         results.Add { Path = sc.Path; Mode = sc.Mode; Status = status; Reason = reason }
+                        lock partial (fun () -> partial.WriteLine(sprintf "%s\t%s\t%s\t%s" sc.Path sc.Mode status reason); partial.Flush())
                         let n = Threading.Interlocked.Increment(&done')
                         if status = "timeout" || status = "crash" then
                             lock progress (fun () -> printfn "  %s %s [%s]: %s" status sc.Path sc.Mode reason)
@@ -614,6 +636,7 @@ let runSupervisor (argv: string list) : int =
             t.Start()
             t ]
     for t in threads do t.Join()
+    partial.Dispose()
     let all = results |> List.ofSeq
     let count s = all |> List.filter (fun r -> r.Status = s) |> List.length
     let resultsPath = Path.Combine(outDir, sprintf "results-%s.tsv" tier)
@@ -742,6 +765,19 @@ let runReport (argv: string list) : int =
         |> List.groupBy fst |> List.map (fun (t, xs) -> t, xs |> List.map snd) |> List.sortBy fst
     for (t, fs) in byFeature do
         line (sprintf "| %s | %d | %s | %s |" t fs.Length (pct (rate bf fs)) (pct (rate hf fs)))
+    line ""
+    line "## Host"
+    line ""
+    line "Every case runs in a fresh world (Js.Program.resetEngineForTesting) inside a worker process; the harness"
+    line "(assert.js, sta.js, doneprintHandle.js for async tests, then the listed includes) is concatenated before the"
+    line "test, with `\"use strict\";` in front for the strict run. Module tests run the harness as a classic script, then"
+    line "the test file through the engine's module loader (Js.Program.runModuleToString), which resolves imports from files."
+    line "On the HL tier a passing case must show an HL/CPS compile in its compile log (module tests excepted)."
+    line ""
+    line "`$262` provides `global`, `gc` (`__forceMinorGC`), `evalScript` (indirect eval: a script's `let`/`const` do"
+    line "not reach the global lexical scope as a real evalScript's would) and `detachArrayBuffer` (through"
+    line "`ArrayBuffer.prototype.transfer`, which the engine does not have yet, so it throws a TypeError)."
+    line "Missing: `createRealm`, `agent`, `IsHTMLDDA`, `AbstractModuleSource`; files that use them are skipped (below)."
     line ""
     line "## Skipped"
     line ""
