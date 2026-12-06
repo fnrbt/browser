@@ -512,6 +512,22 @@ module private DocumentRuntime =
         mark 3
         max width w, max height h, background, ops
 
+    let mutable unreadyFrames = 0
+
+    /// A document whose frames stay not ready says once, on stderr, what holds them: the shell
+    /// gives up on a ready frame after 30 s.
+    let noteReadiness (doc: VmDocument.Document) (ready: bool) =
+        if ready then unreadyFrames <- 0
+        else
+            unreadyFrames <- unreadyFrames + 1
+            if unreadyFrames = 200 then
+                let images = ResourceStore.pendingImages doc.Resources
+                let documents = ResourceStore.pendingDocuments doc.Resources
+                let first (urls: string list) = match urls with [] -> "" | url :: _ -> url
+                eprintfn "[vm-document] not ready after 200 frames: readyState=%s pendingImages=%d (%s) pendingDocuments=%d (%s) imageElements=%d resourceEvents=%d"
+                    doc.ReadyState images.Length (first images) documents.Length (first documents)
+                    doc.PendingImages.Length doc.ResourceEvents.Count
+
     /// The number of times a frame is laid out and painted again when loads complete at once
     /// (replayed or cached): the same bound as the .NET host (engine/host/EngineResources.fs).
     let maxSettleRounds = 4
@@ -1153,8 +1169,10 @@ let documentMain (iterations: int) : int64 =
                         output.Byte (int thumb.R); output.Byte (int thumb.G); output.Byte (int thumb.B); output.Byte (int thumb.A)
                         output.Byte (int track.R); output.Byte (int track.G); output.Byte (int track.B); output.Byte (int track.A)
                     | None -> ()
-                    Browser.VmWire.writeBool output
-                        (not DocumentRuntime.pending && doc.ReadyState = "complete" && doc.PendingImages.IsEmpty && doc.ResourceEvents.Count = 0)
+                    let ready =
+                        not DocumentRuntime.pending && doc.ReadyState = "complete" && doc.PendingImages.IsEmpty && doc.ResourceEvents.Count = 0
+                    DocumentRuntime.noteReadiness doc ready
+                    Browser.VmWire.writeBool output ready
                     Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops
                     flushOutput ()
                     DocumentRuntime.mark 4

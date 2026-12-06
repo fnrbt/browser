@@ -415,12 +415,15 @@ let main argv =
         if argv.Length <> 3 then exit 2
         try App.EngineProcessSupervisor.ColdWasm.compile argv.[1] argv.[2]; exit 0
         with ex -> eprintfn "[wasm-compiler] %O" ex; exit 1
+    // The VM is the page engine. `--engine=dotnet` reaches the ring path (the .NET DOM) until it
+    // is removed (docs/RING-REMOVAL-PLAN.md, B1); `--engine=vm` names the default.
     let engineFlags = argv |> Array.filter (fun value -> value.StartsWith("--engine=", System.StringComparison.Ordinal))
-    if engineFlags.Length > 1 || (engineFlags.Length = 1 && engineFlags.[0] <> "--engine=vm") then
-        eprintfn "Usage: browser [--engine=vm] [--browse URL | URL]"
+    if engineFlags.Length > 1 || (engineFlags.Length = 1 && engineFlags.[0] <> "--engine=vm" && engineFlags.[0] <> "--engine=dotnet") then
+        eprintfn "Usage: browser [--engine=vm|dotnet] [--browse URL | URL]"
         exit 2
-    let vmRequested = engineFlags.Length = 1
-    let argv = argv |> Array.filter (fun value -> value <> "--engine=vm")
+    let engineFlagGiven = engineFlags.Length = 1
+    let vmRequested = not (engineFlags = [| "--engine=dotnet" |])
+    let argv = argv |> Array.filter (fun value -> value <> "--engine=vm" && value <> "--engine=dotnet")
     let longWasmFlag = "--vm-long-wasm-test"
     let longWasmTest = Array.contains longWasmFlag argv
     // --vm-inproc-wasm: the same preparation, compiled in this process (a development measurement).
@@ -449,7 +452,7 @@ let main argv =
     let keepSpare = vmRequested && (argv.Length = 0 || argv.[0] = "--browse" || not (argv.[0].StartsWith "--"))
     if keepSpare then App.EngineVm.startSpareWorker ()
     if argv.Length > 0 && argv.[0] = "--engine-document-worker" then
-        if argv.Length <> 3 || vmRequested then
+        if argv.Length <> 3 || engineFlagGiven then
             eprintfn "Usage: browser --engine-document-worker PIPE SESSION"
             exit 2
         // Every request enters the VM: the request loop runs on a thread that enters it directly.
@@ -460,22 +463,22 @@ let main argv =
         worker.Join()
         exit code.Value
     if argv.Length > 0 && argv.[0] = "--engine-vm-wire-test" then
-        if argv.Length <> 1 || vmRequested then
+        if argv.Length <> 1 || engineFlagGiven then
             eprintfn "Usage: browser --engine-vm-wire-test"
             exit 2
         exit (if App.Sim.EngineVmTests.runWireTests() then 0 else 1)
     if argv.Length > 0 && argv.[0] = "--engine-native-services-test" then
-        if argv.Length <> 1 || vmRequested then
+        if argv.Length <> 1 || engineFlagGiven then
             eprintfn "Usage: browser --engine-native-services-test"
             exit 2
         exit (if App.Sim.EngineVmTests.runNativeServiceTests() then 0 else 1)
     if argv.Length > 0 && argv.[0] = "--engine-interactive-measure" then
-        if argv.Length <> 2 || vmRequested then
+        if argv.Length <> 2 || engineFlagGiven then
             eprintfn "Usage: browser --engine-interactive-measure <output-dir>"
             exit 2
         exit (runInteractiveParent argv.[1])
     if argv.Length > 0 && argv.[0] = "--engine-interactive-worker" then
-        if argv.Length <> 4 || vmRequested then
+        if argv.Length <> 4 || engineFlagGiven then
             eprintfn "Usage: browser --engine-interactive-worker <dotnet|vm> <scenario> <output-file>"
             exit 2
         exit (runInteractiveWorker argv.[1] argv.[2] argv.[3])
@@ -485,16 +488,23 @@ let main argv =
         let counts = if argv.Length > 1 then argv.[1..] |> Array.map int |> Array.toList else [ 1; 2; 4 ]
         exit (runWorkerSharingMeasure counts)
     if argv.Length > 0 && argv.[0] = "--engine-wasm-budget-test" then
-        if argv.Length <> 1 || vmRequested then
+        if argv.Length <> 1 || engineFlagGiven then
             eprintfn "Usage: browser --engine-wasm-budget-test"
             exit 2
         exit (if App.Sim.EngineVmTests.runWasmWorkerBudgetTests() then 0 else 1)
     if argv.Length > 0 && argv.[0] = "--engine-document-worker-test" then
-        if argv.Length <> 1 || vmRequested then
+        if argv.Length <> 1 || engineFlagGiven then
             eprintfn "Usage: browser --engine-document-worker-test"
             exit 2
         exit (if App.Sim.EngineVmTests.runWorkerTests() then 0 else 1)
-    if vmRequested then App.EngineVm.configureVm ()
+    // Browser runs and the suites that drive pages use the VM; the JS engine's own suites and
+    // tools (conformance, jsruntime, the GC gates, snapshots) need no page engine.
+    let pageCommand =
+        argv.Length = 0 || not (argv.[0].StartsWith "--")
+        || (match argv.[0] with
+            | "--browse" | "--webtest" | "--test" | "--dom-fixture-test" | "--webfont-async-test" -> true
+            | a -> a.StartsWith "--chrome-" || a.StartsWith "--dombridge-")
+    if vmRequested && pageCommand then App.EngineVm.configureVm ()
     // Test runners (and their probes and diagnostics) run under the execution
     // budget: a script past it ends the process with exit 124. The browser
     // (headed, --browse, --webtest) never does.

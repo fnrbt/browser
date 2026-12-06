@@ -46,10 +46,11 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
 
 - Build: `dotnet build app/App.fsproj`
 - Run tests: `dotnet run --project app/App.fsproj -- --test` — runs every suite and prints a gate summary; exit 0 only when all pass.
-  Baseline (exit 1, devbir1 2026-12-06): sim 340/343, chrome 59/61, dom-fixture 11/14, storage 44/44, jsruntime 473/473.
-  A change must not lower any of these. Known failures: sim: grid minmax(0, fixed), nested flex rows linear in depth,
-  HtmlParser NULL replacement; chrome: timer host wake state, status bar hover text; 4 DOM fixtures (modern quotelang
-  dom handle / css declaration / canvas, thin dom P1 document API). (The 2 named-write IC counter tests pass since js-engine-gaps-3: ic_populate_own_data had been lowered with a closure environment and read its arguments one slot off.)
+  Baseline (exit 1, vm-pages 2026-12-06, chrome and dom-fixture on the VM since the VM became the default): sim 340/343,
+  chrome 51/61, dom-fixture 9/13, storage 44/44, jsruntime 473/473. A change must not lower any of these. Known failures:
+  sim: grid minmax(0, fixed), nested flex rows linear in depth, HtmlParser NULL replacement; chrome and dom-fixture: the
+  VM's list in docs/RING-REMOVAL-PLAN.md (phase A status). The ring numbers (`--engine=dotnet`, until B1): chrome 59/61,
+  dom-fixture 11/14.
 - Execution budget: a test runner (`--test`, every `--*-test`, `-probe` and `-diag` mode) ends the process with exit 124 when one
   JIT execution runs longer than `JS_BASELINE_EXEC_TIMEOUT_MS` (default 5000; JsRuntimeTests 30000, the gate scripts 300000).
   The browser (headed, `--browse`, `--webtest`) has no budget whatever the variable says: a long page script just runs.
@@ -286,11 +287,12 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   `compiler/CodeGen` references a pack or a file's count of language names rises (`--update` lowers `tools/lang-names.baseline`,
   never raises it). `tools/heavy.sh ... tools/output-hash.sh <dir>` then `tools/output-hash.sh --compare <a> <b>`: code hashes
   of the runtime, the HL tier (all conformance cases) and six FCS rows, about 12 minutes; a mechanical commit must be identical.
-- VM engine: `--engine-vm-dom-test` and `--browse <url> --engine=vm` need the engine image, which only
-  `dotnet build app/App.fsproj -p:EngineSnapshot=true` builds (target EngineSnapshot; a fresh checkout first needs
-  `dotnet restore experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj`). Without it `--engine=vm`
-  prints `[engine-vm] WARNING ... using .NET engine` and runs .NET. `BROWSER_PAGE_CONSOLE=1` puts the VM page's
-  console on stderr (react.dev and lobste.rs print nothing there on master b1784b2f).
+- VM engine: the page engine. The headed browser, `--browse`, `--webtest`, `--test` (chrome, dom-fixture) and the
+  `--chrome-*`, `--dombridge-*` and `--dom-fixture-test` suites run on it; `--engine=dotnet` still reaches the ring path
+  (the .NET DOM) for comparison until it is removed (docs/RING-REMOVAL-PLAN.md). They need the engine image, which the
+  default build makes (target EngineSnapshot; `-p:EngineSnapshot=false` skips it; a fresh checkout first needs
+  `dotnet restore experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj`). Without a usable image
+  they stop with `[engine-vm] ERROR` (exit 3). `BROWSER_PAGE_CONSOLE=1` puts the VM page's console on stderr.
 - Run browser headed: `dotnet run --project app/App.fsproj -- <url>`
 - Headless browse: `dotnet run --project app/App.fsproj -- --browse <url>`
 

@@ -163,12 +163,12 @@
        both language packs, plus the engine's entry point (engine/vm/VmEntry.fs) compiled by the FCS
        front-end, which this step builds and loads; the app never references it. The snapshot's key
        sees the app's assemblies, so the inputs here add what it cannot see: the compiler and the
-       entry point's sources. Opt-in while it is slow (the FCS compile of the corpus takes minutes,
-       and the key sees App.dll, so any app change reruns it): -p:EngineSnapshot=true. Without it
-       the engine-diff mode reports the missing snapshot; the app never compiles the engine at
-       run time. -->
+       entry point's sources. The VM is the browser's engine, so the default build makes it (the
+       FCS compile of the corpus takes minutes, and the key sees App.dll, so any app change reruns
+       it); -p:EngineSnapshot=false skips it, and a browser run without the image then stops with
+       an error. The app never compiles the engine at run time. -->
   <PropertyGroup>
-    <EngineSnapshot Condition="'$(EngineSnapshot)' == ''">false</EngineSnapshot>
+    <EngineSnapshot Condition="'$(EngineSnapshot)' == ''">true</EngineSnapshot>
     <EngineCompilerProject>$(MSBuildProjectDirectory)/../experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj</EngineCompilerProject>
   </PropertyGroup>
   <Target Name="BuildEngineCompiler">

@@ -5201,10 +5201,12 @@ let private surfaceScripts = lazy (
 /// ring path's switch is BrowserState.EnableBrowserTestRuntime).
 let mutable vmTestReportRuntime = false
 
-let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) =
+/// `documentUrl`: the base of the page's requests (relative URLs, Origin, Referer and the
+/// Sec-Fetch-* headers), as the ring path's location.href is.
+let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) (documentUrl: string) =
     let jit = Js.Program.ensureJitInitialized()
     setCurrentRegion region
-    fetchBaseUrl <- ""
+    fetchBaseUrl <- documentUrl
     vmHasNavigationImpl <- fun () -> if vmWindowHasNavigation() then 1L else 0L
     vmWindowState <- Some { Commands = System.Collections.Generic.Queue() }
     vmTimerDeferralOwned <- true

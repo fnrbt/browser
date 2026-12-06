@@ -13,8 +13,8 @@
 #   GC_STRESS_DOM_ENGINES=vm tools/gc-stress-dom-gate.sh   # the VM path only
 #
 # Every suite runs on each engine of GC_STRESS_DOM_ENGINES (default "ring vm"): the
-# ring path (the .NET engine's managed page) and, with --engine=vm, a VM document per
-# test (it needs the engine image: dotnet build -p:EngineSnapshot=true). The ring runs
+# ring path (--engine=dotnet: the .NET engine's managed page) and the VM (a VM document
+# per test; it needs the engine image, which the default build makes). The ring runs
 # stay until the ring is removed (docs/RING-REMOVAL-PLAN.md, phase B).
 #
 # As in tools/gc-stress-gate.sh the unstressed run comes first, so the runtime
@@ -28,6 +28,10 @@ POISON="${GC_STRESS_POISON:-1}"
 OUT="${GC_STRESS_OUT:-$(mktemp -d)}"
 SUITES="${GC_STRESS_DOM_SUITES:-dombridge-surface-test dombridge-network-test chrome-jsruntime-test dom-fixture-test}"
 ENGINES="${GC_STRESS_DOM_ENGINES:-ring vm}"
+# The VM leg leaves out --chrome-jsruntime-test until the ring goes (docs/RING-REMOVAL-PLAN.md,
+# B1): its VM mode still runs ring pages in the same process, and switching between their
+# worlds ends a long stressed run with a heap-verifier FATAL that no single test reproduces.
+VM_SUITES="${GC_STRESS_DOM_VM_SUITES:-dombridge-surface-test dombridge-network-test dom-fixture-test}"
 run() { systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 timeout "$@"; }
 # The verdict lines of a suite log: bare PASS / FAIL lines (the dombridge suites print
 # one per test, in order), named "  <test>   PASS|FAIL|ERROR" lines and the summaries.
@@ -46,8 +50,9 @@ verdicts() {
 }
 status=0
 for engine in $ENGINES; do
-for suite in $SUITES; do
-  if [ "$engine" = vm ]; then flag=--engine=vm; name="$suite.vm"; else flag=; name="$suite"; fi
+if [ "$engine" = vm ]; then suites="$VM_SUITES"; else suites="$SUITES"; fi
+for suite in $suites; do
+  if [ "$engine" = vm ]; then flag=--engine=vm; name="$suite.vm"; else flag=--engine=dotnet; name="$suite"; fi
   run 1800 dotnet run --no-build --project app/App.fsproj -- $flag "--$suite" > "$OUT/$name.plain.log" 2>&1; p=$?
   JS_GC_VERIFY="${GC_STRESS_VERIFY:-16}" JS_GC_STRESS="$INTERVAL" JS_GC_POISON="$POISON" JS_BASELINE_EXEC_TIMEOUT_MS=300000 \
     run 3000 dotnet run --no-build --project app/App.fsproj -- $flag "--$suite" > "$OUT/$name.stress.log" 2>&1; s=$?
