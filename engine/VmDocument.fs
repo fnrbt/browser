@@ -1831,8 +1831,10 @@ let followHyperlink (doc: Document) (node: DomNode option) : string option * flo
 
 /// An input event. `domActivation`: the DOM's dispatch runs the activation behaviour of a click
 /// (a checkbox's toggle, a link) itself, and `implicitSubmit` a form's implicit submission
-/// (Enter in a field); otherwise this does what it can.
+/// (Enter in a field); otherwise this does what it can. `fillFileInput` gives a file input the
+/// files dropped on it.
 let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: bool) (implicitSubmit: DomNode -> unit)
+                    (fillFileInput: DomNode -> unit)
                     (dispatch: DomNode -> DomNode option -> string -> bool -> bool -> bool) event : VmWire.InputResult =
     ignore (ensureLayout "input" doc)
     layoutReady ()
@@ -2009,11 +2011,26 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
         // processing model at the drop): dragenter and dragover at the element under the
         // point; a canceled dragover accepts the drop and the element gets the drop event,
         // otherwise dragleave.
+        // A file input is a drop target of its own: not canceled, the drop gives it the files
+        // and it fires input and change, as when the user picks them.
         let node, _ = hit doc x y
         let eventTarget = target node
+        let fileInput =
+            match eventTarget.kind with
+            | ElementNode (tag, _, _, _) ->
+                tag.ToLowerInvariant() = "input"
+                && (MutableDom.getAttribute eventTarget "type" |> Option.map (fun t -> t.Trim().ToLowerInvariant())) = Some "file"
+                && (MutableDom.getAttribute eventTarget "disabled").IsNone
+            | _ -> false
         ignore (dispatch eventTarget None "dragenter" true true)
-        let accepted = not (dispatch eventTarget None "dragover" true true)
-        if accepted then ignore (dispatch eventTarget None "drop" true true)
+        let accepted = not (dispatch eventTarget None "dragover" true true) || fileInput
+        if accepted then
+            let dropAllowed = dispatch eventTarget None "drop" true true
+            if dropAllowed && fileInput then
+                fillFileInput eventTarget
+                ignore (dispatch eventTarget None "input" true false)
+                ignore (dispatch eventTarget None "change" true false)
+                changed true
         else ignore (dispatch eventTarget None "dragleave" true false)
         handled <- accepted
     | VmWire.KeyDown (key, shift, ctrl) ->
@@ -2104,4 +2121,4 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
       Navigate = navigate; ScrollY = scroll; Clipboard = clipboard }
 
 let input (doc: Document) event =
-    inputWithEvents doc ignore false ignore (fun _ _ _ _ _ -> true) event
+    inputWithEvents doc ignore false ignore ignore (fun _ _ _ _ _ -> true) event

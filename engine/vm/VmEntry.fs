@@ -957,11 +957,11 @@ module private DocumentJs =
         // The drag data store of a paste, copy or drop (HTML §6.11): made at its first event,
         // its mode set for each event (read/write for copy, read-only for paste and drop,
         // protected for the other drag events), disabled when the input is over.
-        let mutable transfer : Browser.DomBindings.Files.DataTransferState option = None
-        let mutable copyCanceled = false
+        let transfer : Browser.DomBindings.Files.DataTransferState option ref = ref None
+        let copyCanceled = ref false
         let transferFor (mode: int) =
             let t =
-                match transfer with
+                match transfer.Value with
                 | Some t -> t
                 | None ->
                     let t = Browser.DomBindings.Files.newDataTransfer mode "uninitialized"
@@ -973,11 +973,18 @@ module private DocumentJs =
                             let file = Browser.DomBindings.Files.newFile bytes name fileType (Browser.DomBindings.Files.now ())
                             Browser.DomBindings.Files.addTransferItem t.List "file" fileType "" (Some file) |> ignore
                     | _ -> ()
-                    transfer <- Some t
+                    transfer.Value <- Some t
                     t
             t.TransferStore.Mode <- mode
             t.List.FilesCache <- None
             t
+        // Files dropped on a file input become its selected files (only the first without `multiple`).
+        let fillFileInput (node: MutableDom.DomNode) =
+            match transfer.Value |> Option.bind (fun t -> Browser.DomBindings.Files.tryFileList (Browser.DomBindings.Files.transferFiles t)) with
+            | Some list ->
+                let picked = if (MutableDom.getAttribute node "multiple").IsSome then list.Items else List.truncate 1 list.Items
+                Browser.DomImpl.HTMLInputElement.set_files node (Browser.DomBindings.Files.newFileList picked)
+            | None -> ()
         let dispatch (target: MutableDom.DomNode) (related: MutableDom.DomNode option) eventType bubbles cancelable =
             let details = JsInterop.newObject()
             JsInterop.set details "type" (JsInterop.ofString eventType)
@@ -1005,7 +1012,7 @@ module private DocumentJs =
             | "dragenter" | "dragover" | "dragleave" -> JsInterop.set details "dataTransfer" (JsInterop.ofShared (transferFor 2))
             | _ -> ()
             let allowed = Browser.DomBindings.Events.dispatchInput target details
-            if eventType = "copy" && not allowed then copyCanceled <- true
+            if eventType = "copy" && not allowed then copyCanceled.Value <- true
             allowed
         prepareLayout doc
         let saved = Browser.DomBindings.Events.enterHostTask ()
@@ -1013,15 +1020,15 @@ module private DocumentJs =
         inputLinks <- []
         let mutable result =
             try VmDocument.inputWithEvents doc (fun () -> DocumentRuntime.mark 5) true
-                    Browser.DomBindings.Events.implicitSubmission dispatch event
+                    Browser.DomBindings.Events.implicitSubmission fillFileInput dispatch event
             finally
                 inInput <- false
                 Browser.DomBindings.Events.leaveHostTask saved
         // A canceled copy puts what the page set on its clipboardData on the clipboard
         // (Clipboard API §8.1.1 "write content to the clipboard").
-        match transfer with
+        match transfer.Value with
         | Some t ->
-            if copyCanceled then
+            if copyCanceled.Value then
                 let text = Browser.DomBindings.Files.getTransferData t "text/plain"
                 if text <> "" then result <- { result with Clipboard = Some text; Handled = true }
             Browser.DomBindings.Files.disableTransfer t

@@ -1789,6 +1789,7 @@ let runFormControls () =
         <select id=s><option>a</option><option>b</option></select>
         <input type=file id=fi><input type=file id=fi2><input id=tx>
         <input id=field style="position:absolute;left:10px;top:200px;width:200px;height:30px">
+        <input type=file id=dropin multiple style="position:absolute;left:300px;top:100px;width:100px;height:30px">
         <div style="position:relative;z-index:5;overflow:hidden;width:20px;height:20px"><dialog id=dlg><button id=inner>in</button></dialog></div>
         <button id=outside style="position:absolute;left:300px;top:250px;width:50px;height:30px">out</button>
         <script>
@@ -1920,6 +1921,7 @@ let runFormControls () =
         var drags = [], pastes = [], overs = 0, heldDrop = null, heldPaste = null;
         ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(function (type) {
             document.addEventListener(type, function (e) {
+              if (e.target.id === 'dropin') return;
               try {
                 var dt = e.dataTransfer;
                 if (type === 'dragover') { overs++; if (overs === 2) e.preventDefault(); }
@@ -1932,6 +1934,10 @@ let runFormControls () =
               } catch (x) { drags.push(type + ' THROW ' + x.message); }
             });
         });
+        var dropped = [];
+        $('dropin').addEventListener('input', function (e) { dropped.push('input:' + e.target.files.length); });
+        $('dropin').addEventListener('change', function (e) {
+            var f = e.target.files; dropped.push('change:' + f[0].name + '+' + f[1].name + ':' + e.target.value); });
         document.addEventListener('paste', function (e) {
             var cd = e.clipboardData;
             pastes.push(e.target.id + ':' + (e instanceof ClipboardEvent) + ':' + cd.types.join('+') + ':' + cd.getData('text') + ':' + cd.items[0].kind);
@@ -1960,6 +1966,7 @@ let runFormControls () =
             t('blob fetch', '1,200,TypeError,application/json', function () { return fetched.map(String).sort().join(); });
             t('drops', 'dragenter:true:Files:1:0,dragover:true:Files:1:0,dragleave:true:Files:1:0,dragenter:true:Files:1:0,dragover:true:Files:1:0,drop:true:Files:1:1:d.txt:3:file:|0,0,0', function () {
                 return drags.join() + '|' + (heldDrop && [heldDrop.items.length, heldDrop.files.length, heldDrop.types.length].join()); });
+            t('dropped on a file input', 'input:2,change:a.txt+b.png:C:\\fakepath\\a.txt', function () { return dropped.join(); });
             t('pastes', 'field:true:text/plain:blocked:string,field:true:text/plain:pq:string,input:xpq|,0', function () {
                 return pastes.join() + '|' + [heldPaste.getData('text'), heldPaste.items.length].join(); });
             t('text decoder', 'shift_jis,false,false,41 7c 3042 42,TypeError,RangeError,RangeError,iso-8859-2,windows-1252,gbk,1,2,3042 41', function () { return decoded; });
@@ -1987,6 +1994,7 @@ let runFormControls () =
             let dropped = [ "d.txt", "text/plain", Text.Encoding.ASCII.GetBytes "hi!" ]
             doc.Input(Browser.VmWire.DropFiles(30.0, 210.0, dropped)) |> ignore
             let accepted = (doc.Input(Browser.VmWire.DropFiles(30.0, 210.0, dropped))).Handled
+            doc.Input(Browser.VmWire.DropFiles(350.0, 115.0, [ "a.txt", "text/plain", [| 65uy |]; "b.png", "image/png", [| 1uy; 2uy |] ])) |> ignore
             doc.Input(Browser.VmWire.Paste "blocked") |> ignore
             doc.Input(Browser.VmWire.Paste "pq") |> ignore
             let copied = (doc.Input(Browser.VmWire.CopySelection)).Clipboard
