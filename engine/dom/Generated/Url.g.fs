@@ -6,7 +6,7 @@ open Browser.MutableDom
 open Browser.DomBindings
 
 let installURL (realm: Binding.Realm) (ctx: VmDom.Context) =
-    let target = Binding.defineInterface realm "URL" None 1 (Some (fun args -> JsInterop.ofShared (Browser.DomImpl.URL.construct (Binding.toUSVString (Binding.arg args 0)) (let v = (Binding.arg args 1) in if Binding.isUndefined v then None else Some (Binding.toUSVString v)))))
+    let target = Binding.defineInterface realm "URL" None 1 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.URL.construct (Binding.toUSVString (Binding.arg args 0)) (let v = (Binding.arg args 1) in if Binding.isUndefined v then None else Some (Binding.toUSVString v))))))
     ctx |> ignore
     Binding.operation2 realm (JsInterop.get target "constructor") "parse" 1 (fun _ argc a0 a1 ->
         Binding.requireArgumentCount "URL" "parse" 1 argc
@@ -58,7 +58,7 @@ let installURL (realm: Binding.Realm) (ctx: VmDom.Context) =
         JsInterop.ofString (Browser.DomImpl.URL.toJSON (Binding.receiverOf "URL" Browser.DomImpl.URL.receiver this)))
 
 let installURLSearchParams (realm: Binding.Realm) (ctx: VmDom.Context) =
-    let target = Binding.defineInterface realm "URLSearchParams" None 0 (Some (fun args -> JsInterop.ofShared (Browser.DomImpl.URLSearchParams.construct (Binding.arg args 0))))
+    let target = Binding.defineInterface realm "URLSearchParams" None 0 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.URLSearchParams.construct (Binding.arg args 0)))))
     ctx |> ignore
     Binding.attribute realm target "size"
         (fun this -> Binding.ofInt64 (Browser.DomImpl.URLSearchParams.get_size (Binding.receiverOf "URLSearchParams" Browser.DomImpl.URLSearchParams.receiver this)))

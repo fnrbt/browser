@@ -469,30 +469,44 @@ let private runPageConsole () =
 let private runWptUrl () =
     let dir = IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "tests", "wpt-url")
     let read (name: string) = IO.File.ReadAllText(IO.Path.Combine(dir, name))
+    // Each data file, and each chunk of cases, is its own classic script: every script stays well
+    // within the execution budget, also under GC stress.
+    let chunk = 100
+    let lengthOf (json: string) = (System.Text.Json.JsonDocument.Parse json).RootElement.GetArrayLength()
+    let setterCount (json: string) =
+        let root = (System.Text.Json.JsonDocument.Parse json).RootElement
+        root.EnumerateObject() |> Seq.filter (fun p -> p.Name <> "comment") |> Seq.sumBy (fun p -> p.Value.GetArrayLength())
+    let urltestdata, setters, toascii, idna =
+        read "urltestdata.json", read "setters_tests.json", read "toascii.json", read "IdnaTestV2.json"
+    let script (body: string) = "<script>\n" + body + "\n</script>\n"
+    let chunks (name: string) (array: string) (check: string) (count: int) =
+        [ for from in 0 .. chunk .. count - 1 ->
+            script (sprintf "count('%s', %s.slice(%d, %d), %s);" name array from (from + chunk) check) ]
+        |> String.concat ""
     let source =
-        "<!doctype html><title>pending</title><body><script>\n"
-        + "var urltestdata = " + read "urltestdata.json" + ";\n"
-        + "var setters = " + read "setters_tests.json" + ";\n"
-        + "var toascii = " + read "toascii.json" + ";\n"
-        + "var idna = " + read "IdnaTestV2.json" + ";\n"
-        + """
-        var failures = [];
+        "<!doctype html><title>pending</title><body>\n"
+        + script ("var urltestdata = " + urltestdata + ";")
+        + script ("var setters = " + setters + ";")
+        + script ("var toascii = " + toascii + ";")
+        + script ("var idna = " + idna + ";")
+        + script """
+        var failures = [], counts = {}, order = [];
         function count(name, cases, check) {
-            var pass = 0, total = 0;
+            if (!(name in counts)) { counts[name] = { pass: 0, total: 0 }; order.push(name); }
+            var n = counts[name];
             cases.forEach(function (c) {
                 if (typeof c !== 'object') return;
                 // As IdnaTestV2.window.js: an empty input cannot be tested through new URL().
                 if (name === 'IdnaTestV2' && c.input === '') return;
-                total++;
+                n.total++;
                 var why;
                 try { why = check(c); } catch (e) { why = 'threw ' + e; }
                 if (why) { if (failures.length < 40) failures.push(name + ' ' + JSON.stringify(c.input) + ': ' + why); }
-                else pass++;
+                else n.pass++;
             });
-            return name + ' ' + pass + '/' + total;
         }
         var props = ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'];
-        var a = count('urltestdata', urltestdata, function (c) {
+        function urlCheck(c) {
             var url;
             try { url = c.base === null ? new URL(c.input) : new URL(c.input, c.base); }
             catch (e) { return c.failure && e instanceof TypeError ? '' : 'threw ' + e; }
@@ -505,18 +519,18 @@ let private runWptUrl () =
             if ('searchParams' in c && url.searchParams.toString() !== c.searchParams) return 'searchParams=' + url.searchParams;
             if (String(url) !== url.href || url.toJSON() !== url.href) return 'stringifier';
             return '';
-        });
+        }
         var setterCases = [];
         Object.keys(setters).forEach(function (attr) {
             if (attr === 'comment') return;
             setters[attr].forEach(function (c) { setterCases.push({ attr: attr, input: attr + ' ' + c.href + ' <- ' + c.new_value, c: c }); });
         });
-        var b = count('setters', setterCases, function (s) {
+        function setterCheck(s) {
             var url = new URL(s.c.href);
             url[s.attr] = s.c.new_value;
             for (var p in s.c.expected) if (url[p] !== s.c.expected[p]) return p + '=' + url[p] + ' want ' + s.c.expected[p];
             return '';
-        });
+        }
         function hostCheck(c) {
             var url;
             try { url = new URL('https://' + c.input + '/x'); }
@@ -524,8 +538,12 @@ let private runWptUrl () =
             if (c.output === null) return 'parsed ' + url.host;
             return url.host === c.output && url.hostname === c.output && url.pathname === '/x' ? '' : 'host=' + url.host + ' want ' + c.output;
         }
-        var d = count('toascii', toascii, hostCheck);
-        var e = count('IdnaTestV2', idna, hostCheck);
+        """
+        + chunks "urltestdata" "urltestdata" "urlCheck" (lengthOf urltestdata)
+        + chunks "setters" "setterCases" "setterCheck" (setterCount setters)
+        + chunks "toascii" "toascii" "hostCheck" (lengthOf toascii)
+        + chunks "IdnaTestV2" "idna" "hostCheck" (lengthOf idna)
+        + script """
         var sp = new URLSearchParams('?a=1&b=2&a=3');
         sp.append('c', 'x y'); sp.delete('b'); sp.set('a', '\u00e9'); sp.sort();
         var u = new URL('https://h/p?z=1');
@@ -536,14 +554,21 @@ let private runWptUrl () =
             Object.prototype.toString.call(sp.entries()), typeof webkitURL, URL.parse('nope') === null].join('|');
         var wantParams = 'a=%C3%A9&c=x+y|\u00e9|1|true|2|https://h/p?z=1&q=w|x=1&y=2|k:v,k2:v2|a,c|[object URLSearchParams Iterator]|function|true';
         if (params !== wantParams) failures.push('URLSearchParams: ' + params);
-        document.title = [a, b, d, e].join(', ') + (failures.length ? ' || ' + failures.join(' || ') : '');
-        </script></body>"""
+        document.title = order.map(function (k) { return k + ' ' + counts[k].pass + '/' + counts[k].total; }).join(', ')
+            + (failures.length ? ' || ' + failures.join(' || ') : '');
+        """
+        + "</body>"
     let doc =
         match App.EngineVm.tryOpenDocument("https://example.invalid/wpt-url", source) with
         | Ok d -> d
         | Error why -> failwith why
     try
-        let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+        let mutable title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+        let mutable ticks = 1
+        while title = "pending" && ticks < 200 do
+            doc.Pump()
+            title <- (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            ticks <- ticks + 1
         let parts = title.Split(" || ")
         printfn "engine-vm WPT URL: %s" parts.[0]
         let counts = parts.[0].Split(", ")
@@ -954,6 +979,653 @@ let runDomBindings () =
         bindings && runPageConsole () && runWptUrl ()
     with ex ->
         eprintfn "FAIL engine-vm dom bindings: %s" ex.Message
+        false
+
+/// DOM events in F# (engine/dom/Events.fs): listeners, dispatch through the tree, shadow roots
+/// and the window, event handlers (IDL and content attributes), AbortSignal, the events the host
+/// fires (a click, a key, the lifecycle events).
+let runDomEvents () =
+    let source = """<!doctype html><title>pending</title>
+        <body onload="lifecycle.push('body-onload:' + (event.target === document) + ':' + (this === window))">
+        <div id=outer><div id=inner><button id=btn style="position:absolute;left:10px;top:10px;width:100px;height:40px"
+            onclick="clicks.push('attr:' + event.type + ':' + event.isTrusted + ':' + (this === btn))">B</button></div></div>
+        <a id=lnk href="https://example.invalid/next" style="position:absolute;left:10px;top:100px;width:100px;height:30px;display:block">L</a>
+        <a id=lnk2 href="https://example.invalid/blocked" onclick="return false" style="position:absolute;left:10px;top:150px;width:100px;height:30px;display:block">M</a>
+        <script>
+        var failures = [], lifecycle = [], clicks = [];
+        function t(name, expected, f) {
+            var r;
+            try { r = String(f()); } catch (e) { r = 'THROW ' + (e && e.name) + ' ' + (e && e.message); }
+            if (r !== expected) failures.push(name + ': got ' + r + ' expected ' + expected);
+        }
+        var btn = document.getElementById('btn'), outer = document.getElementById('outer'), inner = document.getElementById('inner');
+        document.addEventListener('DOMContentLoaded', function (e) { lifecycle.push('dcl:' + e.isTrusted + ':' + (e.target === document)); });
+        document.onreadystatechange = function () { lifecycle.push('rs:' + document.readyState); };
+        window.addEventListener('load', function (e) {
+            lifecycle.push('load:' + (e.target === document) + ':' + (e.currentTarget === window) + ':' + e.eventPhase); });
+        t('interfaces', 'function,function,true,true,true,true,true,2', function () {
+            return [typeof EventTarget, typeof CustomEvent, Object.getPrototypeOf(Node.prototype) === EventTarget.prototype,
+                new MouseEvent('x') instanceof UIEvent, new UIEvent('x') instanceof Event, window instanceof EventTarget,
+                document instanceof EventTarget, Event.AT_TARGET].join(); });
+        t('event defaults', 'x,false,false,false,false,0,null,null,true,false,number,false', function () { var e = new Event('x');
+            return [e.type, e.bubbles, e.cancelable, e.composed, e.defaultPrevented, e.eventPhase, String(e.target), String(e.currentTarget),
+                e.returnValue, e.isTrusted, typeof e.timeStamp, e.cancelBubble].join(); });
+        t('event init', 'true,true,true', function () { var e = new Event('x', { bubbles: 1, cancelable: 'y', composed: {} });
+            return [e.bubbles, e.cancelable, e.composed].join(); });
+        t('event constructor errors', 'THROW TypeError,THROW TypeError', function () { var r = [];
+            try { new Event(); r.push('none'); } catch (e) { r.push('THROW ' + e.name); }
+            try { Event('x'); r.push('none'); } catch (e) { r.push('THROW ' + e.name); }
+            return r.join(); });
+        t('capture/bubble order', 'w-c1,d-c1,o-c1,i-c2,i-b2,o-b3,d-b3,w-b3|w-c1,d-c1,o-c1,i-c2,i-b2', function () {
+            var r = [];
+            function on(target, name, capture) { target.addEventListener('order', function (e) { r.push(name + e.eventPhase); }, capture); }
+            on(window, 'w-c', true); on(window, 'w-b', false); on(document, 'd-c', true); on(document, 'd-b', false);
+            on(outer, 'o-c', true); on(outer, 'o-b', false); on(inner, 'i-b', false); on(inner, 'i-c', true);
+            inner.dispatchEvent(new Event('order', { bubbles: true })); r.push('|');
+            inner.dispatchEvent(new Event('order'));
+            return r.join().replace(',|,', '|'); });
+        t('composedPath', 'DIV,DIV,BODY,HTML,#document,window|0', function () { var p, e = new Event('cp');
+            inner.addEventListener('cp', function (ev) { p = ev.composedPath().map(function (n) { return n === window ? 'window' : n.nodeName; }); });
+            inner.dispatchEvent(e); return p.join() + '|' + e.composedPath().length; });
+        t('stopPropagation / stopImmediatePropagation', 'a,b,A|true,false', function () {
+            var d = document.createElement('div'), c = d.appendChild(document.createElement('span')), r = [];
+            c.addEventListener('y', function (e) { r.push('a'); e.stopPropagation(); });
+            c.addEventListener('y', function () { r.push('b'); });
+            d.addEventListener('y', function () { r.push('parent'); });
+            c.dispatchEvent(new Event('y', { bubbles: true }));
+            c.addEventListener('z', function (e) { r.push('A'); e.stopImmediatePropagation(); });
+            c.addEventListener('z', function () { r.push('B'); });
+            d.addEventListener('z', function () { r.push('P'); });
+            c.dispatchEvent(new Event('z', { bubbles: true }));
+            var during, e = new Event('w', { bubbles: true });
+            c.addEventListener('w', function (ev) { ev.cancelBubble = true; during = ev.cancelBubble; });
+            d.addEventListener('w', function () { r.push('W'); });
+            c.dispatchEvent(e);
+            return r.join() + '|' + during + ',' + e.cancelBubble; });
+        t('once', '1,1', function () { var n = 0, m = 0, et = new EventTarget();
+            et.addEventListener('o', function () { n++; }, { once: true });
+            et.dispatchEvent(new Event('o')); et.dispatchEvent(new Event('o'));
+            et.addEventListener('p', function () { m++; if (m < 3) et.dispatchEvent(new Event('p')); }, { once: true });
+            et.dispatchEvent(new Event('p'));
+            return [n, m].join(); });
+        t('duplicate listeners', '2', function () { var n = 0, et = new EventTarget(); function f() { n++; }
+            et.addEventListener('d', f); et.addEventListener('d', f, false); et.addEventListener('d', f, { capture: true });
+            et.dispatchEvent(new Event('d')); return n; });
+        t('passive ignores preventDefault', 'false,true|true,false,false', function () { var et = new EventTarget(), passive, active;
+            et.addEventListener('q', function (e) { e.preventDefault(); passive = e.defaultPrevented; }, { passive: true });
+            var notCanceled = et.dispatchEvent(new Event('q', { cancelable: true }));
+            et.addEventListener('r', function (e) { e.returnValue = false; active = e.defaultPrevented; });
+            var e = new Event('r', { cancelable: true }), result = et.dispatchEvent(e);
+            return [passive, notCanceled].join() + '|' + [active, result, e.returnValue].join(); });
+        t('signal abort', '1,true,AbortError,abort:true,0,r,THROW', function () { var ac = new AbortController(), k = 0, et = new EventTarget(), r = [];
+            et.addEventListener('s', function () { k++; }, { signal: ac.signal });
+            ac.signal.onabort = function (e) { r.push('abort:' + e.isTrusted); };
+            et.dispatchEvent(new Event('s')); ac.abort(); et.dispatchEvent(new Event('s'));
+            var late = 0; et.addEventListener('s', function () { late++; }, { signal: ac.signal }); et.dispatchEvent(new Event('s'));
+            var thrown; try { AbortSignal.abort('r').throwIfAborted(); } catch (x) { thrown = 'THROW'; }
+            return [k, ac.signal.aborted, ac.signal.reason.name, r.join(), late, AbortSignal.abort('r').reason, thrown].join(); });
+        t('AbortSignal.any', 'false,true,x', function () { var a = new AbortController(), b = new AbortController(), any = AbortSignal.any([a.signal, b.signal]);
+            var before = any.aborted; b.abort('x'); return [before, any.aborted, any.reason].join(); });
+        t('remove during dispatch', 'a,|,a,c', function () { var et = new EventTarget(), r = [];
+            function a() { r.push('a'); et.removeEventListener('x', b); et.addEventListener('x', c); }
+            function b() { r.push('b'); }
+            function c() { r.push('c'); }
+            et.addEventListener('x', a); et.addEventListener('x', b);
+            et.dispatchEvent(new Event('x')); r.push('|'); et.dispatchEvent(new Event('x'));
+            return r.join(); });
+        t('re-entrant dispatch', 'o1:2,i:inner,o2:outer:true,InvalidStateError', function () { var et = new EventTarget(), r = [];
+            et.addEventListener('outer', function (e) { r.push('o1:' + e.eventPhase); et.dispatchEvent(new Event('inner'));
+                r.push('o2:' + e.type + ':' + (e.currentTarget === et)); });
+            et.addEventListener('inner', function (e) { r.push('i:' + e.type); });
+            var ev = new Event('again');
+            et.addEventListener('again', function () { try { et.dispatchEvent(ev); r.push('no'); } catch (x) { r.push(x.name); } });
+            et.dispatchEvent(new Event('outer')); et.dispatchEvent(ev);
+            return r.join(); });
+        t('handleEvent objects', 'obj:true', function () { var et = new EventTarget(), r = [];
+            var o = { handleEvent: function (e) { r.push('obj:' + (this === o)); } };
+            et.addEventListener('h', o); et.dispatchEvent(new Event('h')); return r.join(); });
+        t('listener exceptions are reported', 'error:thrown:true,after,true', function () { var et = new EventTarget(), r = [];
+            et.addEventListener('e', function () { throw new Error('thrown'); });
+            et.addEventListener('e', function () { r.push('after'); });
+            window.addEventListener('error', function (e) { r.push('error:' + e.error.message + ':' + (e instanceof ErrorEvent)); e.preventDefault(); }, { once: true });
+            var result = et.dispatchEvent(new Event('e'));
+            return r.join() + ',' + result; });
+        t('handler position', 'L1,P2,L2|L1,L2,P3', function () { var h = document.createElement('div'), r = [];
+            h.addEventListener('click', function () { r.push('L1'); });
+            h.onclick = function () { r.push('P'); };
+            h.addEventListener('click', function () { r.push('L2'); });
+            h.onclick = function () { r.push('P2'); };
+            h.dispatchEvent(new MouseEvent('click')); r.push('|');
+            h.onclick = null; h.onclick = function () { r.push('P3'); };
+            h.dispatchEvent(new MouseEvent('click'));
+            return r.join().replace(',|,', '|'); });
+        t('content attribute handler', 'function,onclick,attr:true:click,false,true,null,null', function () {
+            var g = document.createElement('div'), r = [];
+            window.__r = r;
+            g.setAttribute('onclick', '__r.push("attr:" + (this === g2) + ":" + event.type); return false;');
+            window.g2 = g;
+            var kind = typeof g.onclick, name = g.onclick.name, e = new Event('click', { cancelable: true }), result = g.dispatchEvent(e);
+            g.removeAttribute('onclick'); var removed = g.onclick;
+            g.onclick = 'x';
+            return [kind, name, r.join(), result, e.defaultPrevented, String(removed), String(g.onclick)].join(); });
+        t('content attribute is lazy and ordered', 'L1,A,L2|L1,L2', function () { var g = document.createElement('div'), r = [];
+            window.__r2 = r;
+            g.addEventListener('x', function () { r.push('L1'); });
+            g.setAttribute('onx', 'bogus');
+            g.setAttribute('onclick', '__r2.push("A")');
+            g.addEventListener('click', function () { r.push('L1'); });
+            r.length = 0;
+            var h = document.createElement('div'); h.addEventListener('click', function () { r.push('L1'); });
+            h.setAttribute('onclick', '__r2.push("A")'); h.addEventListener('click', function () { r.push('L2'); });
+            h.dispatchEvent(new Event('click')); r.push('|');
+            h.removeAttribute('onclick'); h.dispatchEvent(new Event('click'));
+            return r.join().replace(',|,', '|'); });
+        t('content attribute scope', 'DIV,x', function () { var g = document.createElement('div'); g.id = 'x'; window.__s = [];
+            g.setAttribute('onclick', '__s.push(nodeName, id)'); g.dispatchEvent(new Event('click')); return __s.join(); });
+        t('window.event', 'undefined,true,true,true,undefined,undefined', function () {
+            var d = document.createElement('div'), seen = [];
+            d.addEventListener('x', function (e) {
+                seen.push(window.event === e);
+                d.addEventListener('y', function (f) { seen.push(window.event === f); });
+                d.dispatchEvent(new Event('y'));
+                seen.push(window.event === e); });
+            seen.push(String(window.event)); d.dispatchEvent(new Event('x')); seen.push(String(window.event));
+            var host = document.createElement('div'), sr = host.attachShadow({ mode: 'open' }), sp = sr.appendChild(document.createElement('span'));
+            sp.addEventListener('z', function () { seen.push(String(window.event)); });
+            sp.dispatchEvent(new Event('z'));
+            return seen.join(); });
+        t('slots in the event path', 'slot:true,root:true,host:true|SPAN>SLOT>#document-fragment>DIV>BODY>HTML>#document>window|true,true', function () {
+            var host = document.createElement('div'); document.body.appendChild(host);
+            var sr = host.attachShadow({ mode: 'open' }), slot = sr.appendChild(document.createElement('slot')), other = sr.appendChild(document.createElement('slot'));
+            slot.setAttribute('name', 'a');
+            var child = host.appendChild(document.createElement('span')); child.setAttribute('slot', 'a');
+            var r = [], path;
+            slot.addEventListener('e', function (e) { r.push('slot:' + (e.target === child)); });
+            sr.addEventListener('e', function (e) { r.push('root:' + (e.target === child)); });
+            host.addEventListener('e', function (e) { r.push('host:' + (e.target === child)); });
+            child.addEventListener('e', function (e) { path = e.composedPath().map(function (n) { return n.nodeName || 'window'; }).join('>'); });
+            child.dispatchEvent(new Event('e', { bubbles: true }));
+            var assigned = child.assignedSlot === slot, text = host.appendChild(document.createTextNode('t')).assignedSlot === other;
+            host.remove();
+            return r.join() + '|' + path + '|' + assigned + ',' + text; });
+        t('isTrusted unforgeable', 'true,false,false,true,true,boolean,false:boolean', function () {
+            var e = new Event('x'), d = Object.getOwnPropertyDescriptor(e, 'isTrusted'), c = new CustomEvent('y');
+            var threw = (delete e.isTrusted) + ':' + typeof e.isTrusted;
+            return [!!d && typeof d.get === 'function', d.configurable, 'isTrusted' in Event.prototype, d.enumerable,
+                Object.getOwnPropertyDescriptor(c, 'isTrusted').get === d.get, typeof c.isTrusted, threw].join(); });
+        t('no microtask checkpoint inside script dispatch', 'first,second', function () {
+            var d = document.createElement('div'), r = [];
+            d.addEventListener('m', function () { Promise.resolve().then(function () { r.push('micro'); }); r.push('first'); });
+            d.addEventListener('m', function () { r.push('second'); });
+            d.dispatchEvent(new Event('m'));
+            return r.join(); });
+        t('checkbox activation', 'true,input+change|false,true,', function () {
+            var cb = document.createElement('input'), ev = [], r = [];
+            cb.setAttribute('type', 'checkbox'); document.body.appendChild(cb);
+            cb.addEventListener('input', function (e) { ev.push(e.type); });
+            cb.addEventListener('change', function (e) { ev.push(e.type); });
+            cb.click(); r.push(cb.checked, ev.join('+')); ev = [];
+            var seen;
+            cb.addEventListener('click', function (e) { seen = cb.checked; e.preventDefault(); });
+            cb.click(); cb.remove();
+            return r.join() + '|' + [seen, cb.checked, ev.join('+')].join(); });
+        t('submit button activation', 'submit:true:true,|', function () {
+            var f = document.createElement('form'), b = f.appendChild(document.createElement('button')), r = [];
+            document.body.appendChild(f);
+            f.addEventListener('submit', function (e) { r.push('submit:' + (e.submitter === b) + ':' + e.isTrusted); e.preventDefault(); });
+            b.click(); r.push('|');
+            b.addEventListener('click', function (e) { e.preventDefault(); }); b.click();
+            f.remove(); return r.join(); });
+        t('svg and frameset handlers', 'function,true,true,true,true,true,true', function () {
+            var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), hit = 0;
+            svg.onclick = function () { hit++; }; svg.dispatchEvent(new Event('click'));
+            var r = [typeof svg.onclick, hit === 1, svg instanceof SVGElement, !(document.createElement('div') instanceof SVGElement)];
+            svg.setAttribute('onclick', 'window.__svgThis = this'); svg.dispatchEvent(new Event('click'));
+            var fs = document.createElement('frameset'), f = function () {};
+            fs.onhashchange = f; var same = window.onhashchange === f; window.onhashchange = null;
+            r.push(fs instanceof HTMLFrameSetElement, same, window.__svgThis === svg);
+            return r.join(); });
+        t('handler body cannot break out', 'null,0,null,0,null,0', function () { var g = document.createElement('div'), r = [];
+            window.__inj = 0;
+            var quiet = function (e) { e.preventDefault(); }; window.addEventListener('error', quiet);
+            ['}); __inj = 1; (function(){', '*/ __inj = 2; /*', '} __inj = 3; {'].forEach(function (body) {
+                g.setAttribute('onclick', body); r.push(String(g.onclick)); g.dispatchEvent(new Event('click')); r.push(__inj); });
+            window.removeEventListener('error', quiet);
+            return r.join(); });
+        t('handler scope order', 'input,form,doc|el,doc', function () {
+            var f = document.createElement('form'), i = f.appendChild(document.createElement('input')), d = document.createElement('div'), r = [];
+            window.__r3 = r; document.__s = 'doc'; f.__s = 'form'; i.__s = 'input'; f.__f = 'form'; document.__f = 'doc'; document.__d = 'doc'; d.__s = 'el';
+            i.setAttribute('onclick', '__r3.push(__s, __f, __d)'); i.dispatchEvent(new Event('click')); r.push('|');
+            d.setAttribute('onclick', '__r3.push(__s, __f)'); d.dispatchEvent(new Event('click'));
+            delete document.__s; delete document.__f; delete document.__d;
+            return r.join().replace(',|,', '|'); });
+        t('handler this and return false', 'true,false,true', function () { var g = document.createElement('div'), r = [];
+            window.__g4 = g; window.__r4 = r;
+            g.setAttribute('onclick', '__r4.push(this === __g4); return false;');
+            var e = new Event('click', { cancelable: true }), result = g.dispatchEvent(e);
+            return [r[0], result, e.defaultPrevented].join(); });
+        t('window onerror content attribute parameters', 'function,string,,0,0,x,true', function () {
+            document.body.setAttribute('onerror', 'window.__oe = [typeof event, source, lineno, colno, error && error.message].join(); return true;');
+            var kind = typeof window.onerror;
+            reportError(new Error('x'));
+            document.body.removeAttribute('onerror');
+            return [kind, window.__oe.split(',')[0] === 'string' ? 'string' : window.__oe].concat(window.__oe.split(',').slice(1)).concat([window.onerror === null]).join(); });
+        t('handler syntax error', 'null', function () { var g = document.createElement('div');
+            window.addEventListener('error', function (e) { e.preventDefault(); }, { once: true });
+            g.setAttribute('onclick', 'this is not javascript('); return g.onclick; });
+        t('body reflects window handlers', 'true,true,false', function () { var f = function () {};
+            document.body.onresize = f; var same = window.onresize === f; window.onresize = null;
+            document.body.onclick = f; return [same, document.body.onclick === f, window.onclick === f].join(); });
+        t('onerror arguments', 'string,boom,true', function () { var r = [];
+            window.onerror = function (msg, src, line, col, err) { r.push(typeof msg, err && err.message); return true; };
+            reportError(new Error('boom')); window.onerror = null;
+            return r.concat([typeof window.onerror === 'object']).join(); });
+        t('CustomEvent detail', '1,true,null,c,9', function () { var ce = new CustomEvent('c', { detail: { x: 1 } });
+            var old = new CustomEvent('o'); old.initCustomEvent('o', false, false, 9);
+            return [ce.detail.x, ce instanceof Event, String(new CustomEvent('c').detail), ce.type, old.detail].join(); });
+        t('new EventTarget and subclasses', 'true,7,true,my,3,true', function () {
+            class Emitter extends EventTarget { constructor() { super(); this.v = 7; } }
+            class MyEvent extends Event { constructor() { super('my'); this.extra = 3; } }
+            var em = new Emitter(), got;
+            em.addEventListener('my', function (e) { got = e.target === em && this === em && e instanceof MyEvent; });
+            var ev = new MyEvent(); em.dispatchEvent(ev);
+            return [em instanceof EventTarget, em.v, got, ev.type, ev.extra, ev instanceof Event].join(); });
+        t('detached tree', 'DIV1,I2,P3,DIV3|I,P,DIV', function () {
+            var root = document.createElement('div'), mid = root.appendChild(document.createElement('p')), leaf = mid.appendChild(document.createElement('i')), r = [], p;
+            root.addEventListener('d', function (e) { r.push(e.currentTarget.nodeName + e.eventPhase); }, true);
+            [leaf, mid, root].forEach(function (n) { n.addEventListener('d', function (e) { r.push(e.currentTarget.nodeName + e.eventPhase); }); });
+            document.addEventListener('d', function () { r.push('document'); });
+            leaf.addEventListener('d', function (e) { p = e.composedPath().map(function (n) { return n.nodeName; }); });
+            leaf.dispatchEvent(new Event('d', { bubbles: true }));
+            return r.join() + '|' + p.join(); });
+        t('shadow retargeting', 'span:true,host:true,doc:true|span:true', function () {
+            var host = document.createElement('div'); document.body.appendChild(host);
+            var sr = host.attachShadow({ mode: 'open' }), sp = document.createElement('span'); sr.appendChild(sp);
+            var r = [];
+            host.addEventListener('s', function (e) { r.push('host:' + (e.target === host)); });
+            sp.addEventListener('s', function (e) { r.push('span:' + (e.target === sp)); });
+            document.addEventListener('s', function (e) { r.push('doc:' + (e.target === host)); });
+            sp.dispatchEvent(new Event('s', { bubbles: true, composed: true })); r.push('|');
+            sp.dispatchEvent(new Event('s', { bubbles: true }));
+            host.remove();
+            return r.join().replace(',|,', '|'); });
+        t('MouseEvent init', '5,6,2,true,null,MouseEvent,13,0', function () {
+            var e = new MouseEvent('click', { clientX: 5, clientY: 6, button: 2, ctrlKey: true });
+            var k = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13 });
+            return [e.clientX, e.y, e.button, e.getModifierState('Control'), String(e.relatedTarget), e.constructor.name, k.keyCode, k.location].join(); });
+        document.addEventListener('mousedown', function (e) {
+            clicks.push('down:' + e.isTrusted + ':' + (e instanceof MouseEvent) + ':' + e.clientX + ':' + (e.target === btn) + ':' + e.composed); }, true);
+        btn.addEventListener('click', function (e) { clicks.push('click:' + e.isTrusted + ':' + e.eventPhase + ':' + e.button); });
+        var order = [];
+        btn.addEventListener('click', function () { Promise.resolve().then(function () { order.push('micro'); }); order.push('first'); });
+        btn.addEventListener('click', function () { order.push('second'); });
+        document.addEventListener('keydown', function (e) {
+            t('host click', 'down:true:true:30:true:true,attr:click:true:true,click:true:2:0', function () { return clicks.slice(0, 3).join(); });
+            t('host key', 'true,q,81,true', function () { return [e instanceof KeyboardEvent, e.key, e.keyCode, e.isTrusted].join(); });
+            t('microtask checkpoint after a host listener', 'first,micro,second', function () { return order.join(); });
+            t('lifecycle', 'dcl:true:true,rs:complete,body-onload:true:true,load:true:true:2', function () {
+                return lifecycle.filter(function (x) { return x !== 'rs:interactive'; }).join(); });
+            document.title = failures.length ? failures.join(' || ') : 'ok';
+        });
+        </script></body>"""
+    try
+        App.EngineVm.configureVm()
+        let doc =
+            match App.EngineVm.tryOpenDocument("https://example.invalid/dom-events", source) with
+            | Ok d -> d
+            | Error why -> failwith why
+        try
+            // Parsing, then the resource checkpoints that fire DOMContentLoaded and load.
+            for _ in 1 .. 3 do
+                doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                doc.Pump()
+            doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+            doc.Input(Browser.VmWire.PointerDown(30.0, 20.0)) |> ignore
+            doc.Input(Browser.VmWire.PointerUp(30.0, 20.0)) |> ignore
+            // A link's activation behaviour (followed in the input's result), and a canceled one.
+            let clickAt y =
+                doc.Input(Browser.VmWire.PointerDown(30.0, y)) |> ignore
+                (doc.Input(Browser.VmWire.PointerUp(30.0, y))).Navigate
+            let followed = clickAt 110.0
+            let blocked = clickAt 160.0
+            doc.Input(Browser.VmWire.KeyDown("q", false, false)) |> ignore
+            let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            let linkFailures =
+                [ if followed <> Some "https://example.invalid/next" then sprintf "link activation: got %A" followed
+                  if blocked.IsSome then sprintf "canceled link activation: got %A" blocked ]
+            for failure in linkFailures do eprintfn "FAIL engine-vm dom events: %s" failure
+            if title = "ok" && linkFailures.IsEmpty then
+                printfn "PASS engine-vm dom events"
+                true
+            else
+                if title <> "ok" then
+                    for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom events: %s" failure
+                false
+        finally doc.Dispose()
+    with ex ->
+        eprintfn "FAIL engine-vm dom events: %s" ex.Message
+        false
+
+/// Form submission (HTML §4.10.21), reset and label activation in the F# DOM: the entry list and
+/// its encodings reach the host as window commands (GET a navigation with the query, POST a
+/// submission with the body); implicit submission from the host's Enter.
+let runFormSubmission () =
+    let source = """<!doctype html><title>pending</title><body>
+        <form id=f1 action="/search?old=1#frag" method=get>
+          <input name=q value="a b&amp;c=é">
+          <input type=checkbox name=c1 value=v1 checked><input type=checkbox name=c2>
+          <input type=radio name=r value=r1><input type=radio name=r value=r2 checked>
+          <select name=s><option>one</option><option selected value=2>two</option></select>
+          <select name=m multiple><option selected>x</option><option selected> y </option><option>z</option></select>
+          <textarea name=t>line1
+line2</textarea>
+          <input name=d disabled value=no><fieldset disabled><input name=fd value=no></fieldset>
+          <input type=hidden name=_charset_><button name=b1 value=one>B1</button><button name=b2 value=two id=b2>B2</button>
+          <input type=reset id=rst>
+        </form>
+        <form id=f2 action="https://example.invalid/post" method=post><input name=a value="1&amp;2"><input name=n value="x y"></form>
+        <form id=f3 action="https://example.invalid/mp" method=post enctype="multipart/form-data"><input name='na"me' value=v><input type=file name=up></form>
+        <form id=f4 action="https://example.invalid/tp" method=post enctype="text/plain"><input name=k value=v><button id=b4 formmethod=get formaction="https://example.invalid/override">x</button></form>
+        <form id=f5 action="https://example.invalid/enter"><input id=field name=e value=typed style="position:absolute;left:10px;top:200px;width:200px;height:30px"><input type=submit name=go value=Go></form>
+        <form id=f6><label id=lab for=cbx>Label</label><input type=checkbox id=cbx name=cb></form>
+        <form id=f8><input name=a value=1><input type=file name=up><button id=b8 name=s value=go>go</button></form>
+        <form id=f9 action="https://example.invalid/v" method=post><input name=r required><button id=b9 formnovalidate>nv</button></form>
+        <dialog id=dlg><form method=dialog id=fdlg><button id=bd value=yes>ok</button></form></dialog>
+        <form id=f7><input id=v7 value=d><textarea id=t7>tt</textarea><select id=s7><option>o1</option><option selected>o2</option></select><input type=checkbox id=c7 checked></form>
+        <script>
+        var failures = [];
+        function t(name, expected, f) {
+            var r;
+            try { r = String(f()); } catch (e) { r = 'THROW ' + (e && e.name) + ' ' + (e && e.message); }
+            if (r !== expected) failures.push(name + ': got ' + r + ' expected ' + expected);
+        }
+        function $(id) { return document.getElementById(id); }
+        t('interfaces', 'true,false,function,function', function () {
+            return [$('f1') instanceof HTMLFormElement, $('b2') instanceof HTMLFormElement, typeof $('f1').requestSubmit, typeof $('b2').click].join(); });
+        t('reset restores the defaults', 'false,true|true,false|reset:true', function () {
+            var c1 = document.querySelector('[name=c1]'), c2 = document.querySelector('[name=c2]'), r = [];
+            c1.click(); c2.click(); r.push([c1.checked, c2.checked].join());
+            var cancel = function (e) { e.preventDefault(); };
+            $('f1').addEventListener('reset', cancel); $('rst').click(); $('f1').removeEventListener('reset', cancel);
+            var seen = '';
+            $('f1').addEventListener('reset', function (e) { seen = 'reset:' + e.isTrusted; });
+            $('rst').click();
+            r.push([c1.checked, c2.checked].join(), seen);
+            return r.join('|'); });
+        t('label activation', 'true,false,false', function () {
+            $('lab').click(); var a = $('cbx').checked;
+            $('cbx').click(); return [a, $('cbx').checked, $('cbx').hasAttribute('checked')].join(); });
+        t('value state', 'a,a,b,a,a,b,d,b,b', function () {
+            var i = document.createElement('input'); i.setAttribute('value', 'a');
+            var r = [i.value, i.defaultValue];
+            i.value = 'b'; r.push(i.value, i.getAttribute('value'), i.defaultValue);
+            i.setAttribute('value', 'c'); r.push(i.value);
+            i.defaultValue = 'd'; r.push(i.getAttribute('value'), i.value);
+            r.push(i.cloneNode().value);
+            return r.join(); });
+        t('value follows the default until set', 'x,y,on,v', function () {
+            var i = document.createElement('input'); i.setAttribute('value', 'x'); var a = i.value;
+            i.setAttribute('value', 'y');
+            var c = document.createElement('input'); c.type = 'checkbox'; var on = c.value; c.value = 'v';
+            return [a, i.value, on, c.getAttribute('value')].join(); });
+        t('checkedness', 'false,true,false,true,true,false', function () {
+            var c = document.createElement('input'); c.type = 'checkbox';
+            var r = [c.checked];
+            c.setAttribute('checked', ''); r.push(c.checked);
+            c.checked = false; r.push(c.checked, c.hasAttribute('checked'), c.defaultChecked);
+            c.removeAttribute('checked'); c.setAttribute('checked', ''); r.push(c.checked);
+            return r.join(); });
+        t('radio group', 'true,false|false,true|true,false', function () {
+            var f = document.createElement('form');
+            f.innerHTML = '<input type=radio name=g value=1 checked><input type=radio name=g value=2><input type=radio name=h value=3>';
+            var a = f.children[0], b = f.children[1], r = [[a.checked, b.checked].join()];
+            b.checked = true; r.push([a.checked, b.checked].join());
+            f.children[2].checked = true; a.checked = true; r.push([a.checked, b.checked].join());
+            return r.join('|'); });
+        t('textarea', 'abc,abc,xyz,abc,abc|def,xyz,3', function () {
+            var ta = document.createElement('textarea'); ta.textContent = 'abc';
+            var r = [ta.value, ta.defaultValue];
+            ta.value = 'xyz'; r.push(ta.value, ta.defaultValue, ta.textContent);
+            ta.defaultValue = 'def'; return r.join() + '|' + [ta.textContent, ta.value, ta.textLength].join(); });
+        t('selectedness', 'b,1,2,false,true,true,true,-1,a,true', function () {
+            var s = document.createElement('select');
+            s.innerHTML = '<option value=a>A</option><option value=b selected>B</option><option value=c>C</option>';
+            var r = [s.value, s.selectedIndex];
+            s.value = 'c'; r.push(s.selectedIndex, s.children[1].selected, s.children[1].defaultSelected, s.children[2].selected);
+            s.selectedIndex = -1; r.push(s.value === '', s.selectedIndex);
+            s.children[0].selected = true; r.push(s.value, s.children[0] instanceof HTMLOptionElement);
+            return r.join(); });
+        t('reset state', 'n,nt,o1,false|d,tt,o2,true', function () {
+            $('v7').value = 'n'; $('t7').value = 'nt'; $('s7').value = 'o1'; $('c7').checked = false;
+            var r = [$('v7').value, $('t7').value, $('s7').value, $('c7').checked].join();
+            $('f7').reset();
+            return r + '|' + [$('v7').value, $('t7').value, $('s7').value, $('c7').checked].join(); });
+        t(':checked', '2,1,2', function () {
+            var f = $('f7'), a = f.querySelectorAll(':checked').length;
+            $('c7').checked = false; var b = f.querySelectorAll(':checked').length;
+            $('c7').checked = true; return [a, b, f.querySelectorAll(':checked').length].join(); });
+        t('validity', 'true,true,false,false,1,true,true,true,bad,false,true,true,true,false', function () {
+            var i = document.createElement('input'); i.required = true;
+            var r = [i.willValidate, i.validity.valueMissing, i.validity.valid, i.checkValidity()];
+            var fired = 0; i.addEventListener('invalid', function (e) { if (e.cancelable && !e.bubbles) fired++; });
+            i.checkValidity(); r.push(fired);
+            i.value = 'x'; r.push(i.validity.valid, i.validity === i.validity);
+            i.setCustomValidity('bad'); r.push(i.validity.customError, i.validationMessage, i.checkValidity());
+            i.setCustomValidity('');
+            i.type = 'email'; r.push(i.validity.typeMismatch);
+            i.value = 'a@b.c'; r.push(i.validity.valid);
+            i.setAttribute('pattern', '[0-9]+'); r.push(i.validity.patternMismatch);
+            i.disabled = true; r.push(i.willValidate);
+            return r.join(); });
+        t('FormData from a form', 'a=1;up=[file:,application/octet-stream];|a=1;up=[file:,application/octet-stream];s=go;|added', function () {
+            var seen = '';
+            $('f8').addEventListener('formdata', function (e) {
+                if (e.formData instanceof FormData && e.bubbles && !e.cancelable && e.isTrusted) seen = 'added'; });
+            function dump(fd) {
+                var r = '';
+                fd.forEach(function (v, k) { r += k + '=' + (typeof v === 'string' ? v : '[file:' + v.name + ',' + v.type + ']') + ';'; });
+                return r; }
+            return [dump(new FormData($('f8'))), dump(new FormData($('f8'), $('b8'))), seen].join('|'); });
+        t('FormData methods', 'x,y,z|w|false,true|k=w|k|w', function () {
+            var fd = new FormData(); fd.append('k', 'x'); fd.append('k', 'y'); fd.set('j', 'z');
+            var r = [fd.getAll('k').join() + ',' + fd.get('j')];
+            fd.set('k', 'w'); r.push(fd.getAll('k').join());
+            fd.delete('j'); r.push([fd.has('j'), fd.has('k')].join());
+            var e = []; for (var p of fd) e.push(p[0] + '=' + p[1]); r.push(e.join());
+            r.push(Array.from(fd.keys()).join(), Array.from(fd.values()).join());
+            return r.join('|'); });
+        t('FormData errors', 'TypeError,NotFoundError,InvalidStateError', function () {
+            var r = [];
+            try { new FormData($('f8'), $('f8').querySelector('input')); } catch (e) { r.push(e.name); }
+            try { new FormData($('f8'), $('b2')); } catch (e) { r.push(e.name); }
+            var h = function () { try { new FormData($('f8')); } catch (e) { r.push(e.name); } };
+            $('f8').addEventListener('formdata', h); new FormData($('f8')); $('f8').removeEventListener('formdata', h);
+            return r.join(); });
+        t('form checkValidity', 'false,1,true,true', function () {
+            var f = document.createElement('form'); f.innerHTML = '<input required><input><button></button>';
+            var n = 0; f.firstChild.addEventListener('invalid', function () { n++; });
+            var a = f.checkValidity(); f.firstChild.value = 'v';
+            return [a, n, f.reportValidity(), f.lastChild.willValidate].join(); });
+        t('blob', '6,text/plain,3,,2,text/x,true,false,TypeError', function () {
+            var b = new Blob(['h\u00e9', new Uint8Array([108, 108]), new Blob(['o'])], { type: 'Text/Plain' });
+            var s = b.slice(1, 4), e = b.slice(-2, 100, 'TEXT/X');
+            var r = [b.size, b.type, s.size, s.type, e.size, e.type, b instanceof Blob, b instanceof File];
+            try { new Blob('x'); } catch (x) { r.push(x.name); }
+            return r.join(); });
+        t('file', 'n.txt,true,true,42,2,,application/octet-stream', function () {
+            var f = new File(['ab'], 'n.txt', { lastModified: 42 });
+            var g = new File([], '', { type: 'application/octet-stream' });
+            return [f.name, f instanceof Blob, f instanceof File, f.lastModified, f.size, g.name, g.type].join(); });
+        t('FormData blobs', 'blob,true,3|n,n,true|TypeError|f.bin', function () {
+            var fd = new FormData(); fd.append('a', new Blob(['xyz']));
+            var v = fd.get('a'), r = [[v.name, v instanceof File, v.size].join()];
+            var file = new File(['q'], 'n'); fd.append('b', file); fd.set('c', file);
+            r.push([fd.get('b').name, fd.get('c').name, fd.get('b') === file].join());
+            try { fd.append('d', 'text', 'name'); } catch (e) { r.push(e.name); }
+            fd.set('a', file, 'f.bin'); r.push(fd.get('a').name);
+            return r.join('|'); });
+        t('indeterminate', 'true,false|false,true|true,false', function () {
+            var c = document.createElement('input'); c.type = 'checkbox'; c.indeterminate = true;
+            var r = [[c.indeterminate, c.hasAttribute('indeterminate')].join()];
+            c.click(); r.push([c.indeterminate, c.checked].join());
+            c.indeterminate = true; c.addEventListener('click', function (e) { e.preventDefault(); }); c.click();
+            r.push([c.indeterminate, !c.checked].join());
+            return r.join('|'); });
+        t('select options', '2,2,true,true,0,a,1,a|2,cv|3,z|4,A|7,|2|0,-1', function () {
+            var s = document.createElement('select'); s.innerHTML = '<option>a</option><option>b</option>';
+            var o = s.options, r = [[o.length, s.length, o instanceof HTMLOptionsCollection, o === s.options, s.selectedIndex, s.value,
+                                    s.selectedOptions.length, s.selectedOptions[0].text].join()];
+            o.add(new Option('c', 'cv', false, true)); r.push([s.selectedIndex, s.value].join());
+            s.add(new Option('z'), 0); r.push([s.selectedIndex, o[0].text].join());
+            o[1] = new Option('A'); r.push([o.length, o[1].text].join());
+            o[6] = new Option('g'); r.push([o.length, o[5].text].join());
+            o.length = 2; r.push(o.length);
+            s.remove(0); o.remove(0); r.push([o.length, s.selectedIndex].join());
+            return r.join('|'); });
+        t('Option', 'function,true,true,false,true,t,v', function () {
+            var a = new Option('t', 'v', true), b = new Option('t', 'v', true, true);
+            return [typeof Option, Option.prototype === HTMLOptionElement.prototype, a.defaultSelected, a.selected, b.selected, a.text, a.value].join(); });
+        t('selectedness setting algorithm', '0|1|b,1', function () {
+            var s = document.createElement('select'); s.innerHTML = '<option>a</option><option>b</option>';
+            var o = document.createElement('option'); o.setAttribute('selected', ''); s.insertBefore(o, s.firstChild);
+            var r = [s.selectedIndex];
+            var t2 = document.createElement('select'); t2.innerHTML = '<option>a</option><option>b</option>';
+            t2.insertBefore(document.createElement('option'), t2.firstChild); r.push(t2.selectedIndex);
+            var u = document.createElement('select'); u.innerHTML = '<option>a</option><option>b</option>';
+            u.children[1].setAttribute('selected', ''); r.push([u.value, u.selectedOptions.length].join());
+            return r.join('|'); });
+        t('radio insertion', 'false,true|false,true', function () {
+            var f = document.createElement('form'); f.innerHTML = '<input type=radio name=g checked><input type=radio name=g>';
+            var c = document.createElement('input'); c.type = 'radio'; c.name = 'g'; c.checked = true; f.appendChild(c);
+            var r = [[f.children[0].checked, c.checked].join()];
+            var h = document.createElement('form'); h.innerHTML = '<input type=radio name=h checked><input type=radio name=h checked>';
+            r.push([h.children[0].checked, h.children[1].checked].join());
+            return r.join('|'); });
+        var asyncResults = [];
+        var blob = new Blob(['h\u00e9llo']);
+        blob.text().then(function (v) { asyncResults.push('text:' + v); });
+        blob.arrayBuffer().then(function (v) { asyncResults.push('ab:' + v.byteLength + ':' + new Uint8Array(v)[1]); });
+        blob.stream().getReader().read().then(function (x) { asyncResults.push('stream:' + x.value.length); });
+        var reader = new FileReader(), order = [];
+        ['loadstart', 'progress', 'load', 'loadend'].forEach(function (n) { reader.addEventListener(n, function (e) { order.push(n + (e instanceof ProgressEvent ? '' : '?')); }); });
+        reader.onload = function () { asyncResults.push('reader:' + order.join() + ':' + reader.result + ':' + reader.readyState); };
+        reader.readAsText(blob);
+        var urlReader = new FileReader();
+        urlReader.onloadend = function () { asyncResults.push('url:' + urlReader.result); };
+        urlReader.readAsDataURL(new Blob(['ab'], { type: 'text/plain' }));
+        var aborted = new FileReader(), abortOrder = [];
+        ['load', 'abort', 'loadend'].forEach(function (n) { aborted.addEventListener(n, function () { abortOrder.push(n); }); });
+        aborted.readAsArrayBuffer(blob); aborted.abort();
+        asyncResults.push('abort:' + abortOrder.join() + ':' + aborted.result + ':' + aborted.readyState);
+        var closes = 0, cancels = 0;
+        $('dlg').addEventListener('close', function (e) { if (!e.cancelable && !e.bubbles) closes++; });
+        $('dlg').addEventListener('cancel', function (e) { if (e.cancelable) cancels++; });
+        t('dialog', 'false,true,true,InvalidStateError,false,x,true,false,yes,true,false,n,true', function () {
+            var d = $('dlg'), r = [d.open, d.returnValue === ''];
+            d.show(); r.push(d.open);
+            try { d.showModal(); } catch (e) { r.push(e.name); }
+            d.close('x'); r.push(d.open, d.returnValue);
+            d.showModal(); r.push(d.open); $('bd').click(); r.push(d.open, d.returnValue);
+            d.showModal(); var h = function (e) { e.preventDefault(); };
+            d.addEventListener('cancel', h); d.requestClose('n'); r.push(d.open);
+            d.removeEventListener('cancel', h); d.requestClose('n'); r.push(d.open, d.returnValue);
+            r.push(d instanceof HTMLDialogElement);
+            d.showModal();
+            return r.join(); });
+        t('requestSubmit errors', 'NotFoundError,TypeError', function () {
+            var r = [];
+            try { $('f2').requestSubmit($('b2')); } catch (e) { r.push(e.name); }
+            try { $('f2').requestSubmit($('f2').querySelector('input')); } catch (e) { r.push(e.name); }
+            return r.join(); });
+        var submits = [];
+        ['f1', 'f2', 'f3', 'f4'].forEach(function (id) {
+            $(id).addEventListener('submit', function (e) { submits.push(id + ':' + (e.submitter ? e.submitter.id || e.submitter.tagName : 'null')); }); });
+        document.addEventListener('keydown', function (e) {
+            if (e.key !== 'q') return;
+            $('b2').click();
+            $('f2').requestSubmit();
+            $('b4').click();
+            $('f4').requestSubmit();
+            var cancel = function (e) { e.preventDefault(); };
+            $('f2').addEventListener('submit', cancel); $('f2').requestSubmit(); $('f2').removeEventListener('submit', cancel);
+            var invalids = 0;
+            $('f9').querySelector('input').addEventListener('invalid', function () { invalids++; });
+            $('f3').addEventListener('formdata', function (e) {
+                e.formData.append('x', '1'); e.formData.append('f', new File(['ab\u00e9'], 'n.txt', { type: 'text/plain' })); });
+            $('f3').submit();
+            $('f9').requestSubmit();
+            $('f9').submit();
+            $('b9').click();
+            $('f9').noValidate = true; $('f9').requestSubmit();
+            t('validation blocks submission', '1,true', function () { return [invalids, $('f9').noValidate].join(); });
+            t('escape closes the modal dialog', 'false,3,true', function () { return [$('dlg').open, cancels, closes >= 3].join(); });
+            t('submit events', 'f1:b2,f2:null,f4:b4,f4:null,f2:null', function () { return submits.join(); });
+            t('typing sets the value, not the attribute', 'typedx,typed', function () {
+                return [$('field').value, $('field').getAttribute('value')].join(); });
+            t('async blobs', 'ab:6:195|abort:abort,loadend:null:2|reader:loadstart,progress,load:h\u00e9llo:2|stream:6|text:h\u00e9llo|url:data:text/plain;base64,YWI=', function () {
+                return asyncResults.sort().join('|'); });
+            t('user edit states', 'true,false|true,false|true,|false', function () {
+                var f = $('field'), r = [];
+                f.maxLength = 3; r.push([f.validity.tooLong, f.checkValidity()].join()); f.removeAttribute('maxlength');
+                f.minLength = 10; r.push([f.validity.tooShort, f.validity.valid].join()); f.removeAttribute('minlength');
+                f.type = 'number'; r.push([f.validity.badInput, f.value].join()); f.type = 'text';
+                f.value = 'abcdef'; f.maxLength = 3; r.push(f.validity.tooLong); f.removeAttribute('maxlength');
+                return r.join('|'); });
+            document.title = failures.length ? failures.join(' || ') : 'ok';
+        });
+        </script></body>"""
+    try
+        App.EngineVm.configureVm()
+        let doc =
+            match App.EngineVm.tryOpenDocument("https://example.invalid/forms", source) with
+            | Ok d -> d
+            | Error why -> failwith why
+        try
+            for _ in 1 .. 3 do
+                doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                doc.Pump()
+            doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+            // Implicit submission: Enter in a field of a form with a submit button.
+            doc.Input(Browser.VmWire.PointerDown(30.0, 210.0)) |> ignore
+            doc.Input(Browser.VmWire.PointerUp(30.0, 210.0)) |> ignore
+            doc.Input(Browser.VmWire.KeyDown("x", false, false)) |> ignore
+            doc.Input(Browser.VmWire.KeyDown("Enter", false, false)) |> ignore
+            doc.Input(Browser.VmWire.KeyDown("Escape", false, false)) |> ignore
+            doc.Pump()
+            doc.Input(Browser.VmWire.KeyDown("q", false, false)) |> ignore
+            let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            let boundary = "----BrowserFormBoundary7MA4YWxkTrZu0gW"
+            let expected =
+                [ App.BrowserDomBridge.VmNavigate(1, "https://example.invalid/enter?e=typedx&go=Go")
+                  App.BrowserDomBridge.VmNavigate(1, "https://example.invalid/search?q=a+b%26c%3D%C3%A9&c1=v1&r=r2&s=2&m=x&m=y&t=line1%0D%0Aline2&_charset_=UTF-8&b2=two#frag")
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/post", "application/x-www-form-urlencoded", "a=1%262&n=x+y")
+                  App.BrowserDomBridge.VmNavigate(1, "https://example.invalid/override?k=v")
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/tp", "text/plain", "k=v\r\n")
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/mp", "multipart/form-data; boundary=" + boundary,
+                                                "--" + boundary + "\r\nContent-Disposition: form-data; name=\"na%22me\"\r\n\r\nv\r\n--"
+                                                + boundary + "\r\nContent-Disposition: form-data; name=\"up\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--"
+                                                + boundary + "\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n--"
+                                                + boundary + "\r\nContent-Disposition: form-data; name=\"f\"; filename=\"n.txt\"\r\nContent-Type: text/plain\r\n\r\nab\u00c3\u00a9\r\n--"
+                                                + boundary + "--\r\n")
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/v", "application/x-www-form-urlencoded", "r=")
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/v", "application/x-www-form-urlencoded", "r=")
+                  App.BrowserDomBridge.VmSubmit("https://example.invalid/v", "application/x-www-form-urlencoded", "r=") ]
+            let commands =
+                doc.TakeWindowCommands()
+                |> List.filter (function App.BrowserDomBridge.VmNavigate _ | App.BrowserDomBridge.VmSubmit _ -> true | _ -> false)
+            let failures =
+                [ if title <> "ok" then yield! title.Split(" || ")
+                  if commands <> expected then
+                      yield sprintf "window commands: got %A expected %A" commands expected ]
+            if failures.IsEmpty then
+                printfn "PASS engine-vm form submission"
+                true
+            else
+                for failure in failures do eprintfn "FAIL engine-vm form submission: %s" failure
+                false
+        finally doc.Dispose()
+    with ex ->
+        eprintfn "FAIL engine-vm form submission: %s" ex.Message
         false
 
 /// Observe the real tag-17 requests, not JS property access counts. Forward every

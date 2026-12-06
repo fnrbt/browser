@@ -765,6 +765,8 @@ let mutable private goBackRef : (BrowserState -> unit -> unit) = fun _ _ -> ()
 let mutable private goForwardRef : (BrowserState -> unit -> unit) = fun _ _ -> ()
 let mutable private reloadRef : (BrowserState -> unit -> unit) = fun _ _ -> ()
 let mutable private navigateVmRef : (BrowserState -> TabState -> int -> string -> unit) = fun _ _ _ _ -> ()
+/// Navigates a VM tab with a POST (a form submission): URL, content type, body.
+let mutable private submitVmRef : (BrowserState -> TabState -> string -> string -> string -> unit) = fun _ _ _ _ _ -> ()
 let mutable private vmFetchApplyRef :
     (BrowserState -> TabState -> int64 -> byte[] -> string option -> string -> string option) =
     fun _ _ _ _ _ _ -> None
@@ -806,6 +808,7 @@ let private processVmWindowCommands (state: BrowserState) (tab: TabState) (docum
             | BrowserDomBridge.VmNavigate (mode, url) -> recordMeasurementEffect (sprintf "navigate:%d:%s" mode url)
             | BrowserDomBridge.VmHistory (mode, delta, url) -> recordMeasurementEffect (sprintf "history:%d:%d:%s" mode delta url)
             | BrowserDomBridge.VmScroll (relative, x, y) -> recordMeasurementEffect (sprintf "scroll:%b:%g:%g" relative x y)
+            | BrowserDomBridge.VmSubmit (url, contentType, _) -> recordMeasurementEffect (sprintf "submit:%s:%s" contentType url)
             match command with
             | BrowserDomBridge.VmNavigate (mode, url) ->
                 navigating <- true
@@ -813,6 +816,9 @@ let private processVmWindowCommands (state: BrowserState) (tab: TabState) (docum
                 elif url.StartsWith("javascript:", System.StringComparison.OrdinalIgnoreCase) then
                     navigateVmJavascript state tab url
                 else navigateVmRef state tab 0 url
+            | BrowserDomBridge.VmSubmit (url, contentType, body) ->
+                navigating <- true
+                submitVmRef state tab url contentType body
             | BrowserDomBridge.VmHistory (mode, delta, url) ->
                 if mode = 1 || mode = 2 then
                     if url <> "" then
@@ -2974,6 +2980,25 @@ do navigateVmRef <- fun state tab mode url ->
             state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History
         loadUrlIntoTab state tab targetUrl
         state.WakeDriver()
+
+do submitVmRef <- fun state tab url contentType body ->
+    tab.History <- NavigationHistory.push url tab.History
+    tab.VmRedirectsRemaining <- 5
+    if isActiveTab state tab then
+        state.Chrome.IsLoading.Value <- true
+        state.Chrome.Url.Value <- url
+        state.Chrome.UrlInput.Value <- url
+        state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack tab.History
+        state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History
+    let fetch (_token: System.Threading.CancellationToken) =
+        System.Threading.Tasks.Task.FromResult(
+            let _status, bytes, responseType =
+                // The body is a binary string (one character per byte: Forms.multipart).
+                Browser.NetworkService.fetchBytesWithBinaryBody url "POST" [ "Content-Type", contentType ]
+                    (System.Text.Encoding.Latin1.GetBytes body)
+            bytes, responseType, url)
+    loadDocumentContentWithFetch state tab url "" (Some fetch)
+    state.WakeDriver()
 
 /// Switch active tab (saves current, restores new)
 let private switchToTab (state: BrowserState) (newTabId: int) =

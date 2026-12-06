@@ -23,6 +23,25 @@ type InteractiveState = {
     mutable IsActive: bool
 }
 
+/// A form control's state (HTML §4.10), kept apart from its content attributes, which are
+/// its defaults: the value and dirty value flag (input, textarea), the checkedness and dirty
+/// checkedness flag (input), the selectedness and dirtiness (option). A node without one has
+/// the state its defaults give (see controlValue / isChecked / isSelected).
+type ControlState = {
+    mutable Value: string
+    mutable DirtyValue: bool
+    mutable Checked: bool
+    mutable DirtyChecked: bool
+    mutable Selected: bool
+    mutable DirtySelected: bool
+    /// The value was last changed by a user edit (tooLong and tooShort apply only then); `Raw`
+    /// is what the user's edit left, before sanitization (badInput).
+    mutable UserEdited: bool
+    mutable Raw: string
+    /// A checkbox's indeterminate IDL attribute.
+    mutable Indeterminate: bool
+}
+
 /// A single document world's mutation observer hook, shared by its factory and nodes.
 /// Clearing the callback releases the world without retaining detached nodes.
 type MutationHooks = {
@@ -85,6 +104,8 @@ and [<Browser.SharedJsObject>] DomNode = {
     mutable beforeSplice: DomNode list option
     /// What the DOM bindings keep for the node in the VM (engine/dom/Types.fs NodeState).
     mutable bindingState: obj option
+    /// The form control state, once it differs from what the attributes give.
+    mutable control: ControlState option
 }
 with
     /// Stable traversal even when a caller reparents children while iterating.
@@ -213,6 +234,7 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       subtreeDirty = true
       beforeSplice = None
       bindingState = None
+      control = None
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
       focusedDescendants = 0
       shadowRoot = None
@@ -252,6 +274,7 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           subtreeDirty = true
           beforeSplice = None
           bindingState = None
+          control = None
           interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
           focusedDescendants = 0
           shadowRoot = None
@@ -338,6 +361,7 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       subtreeDirty = true
       beforeSplice = None
       bindingState = None
+      control = None
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
       focusedDescendants = 0
       shadowRoot = None
@@ -394,6 +418,7 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                subtreeDirty = true
                beforeSplice = None
                bindingState = None
+               control = None
                interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
                focusedDescendants = 0
                shadowRoot = None
@@ -455,6 +480,18 @@ let setCharacterData (node: DomNode) (text: string) =
 let setText (node: DomNode) (text: string) =
     setCharacterData node text
 
+/// A content attribute change on a control whose state is not dirty moves the state with it.
+let private syncControlAttribute (node: DomNode) (key: string) (present: bool) =
+    match node.control with
+    | Some c ->
+        if key = "checked" && not c.DirtyChecked && c.Checked <> present then
+            c.Checked <- present
+            node.hooks.selectorStateVersion <- node.hooks.selectorStateVersion + 1
+        elif key = "selected" && not c.DirtySelected && c.Selected <> present then
+            c.Selected <- present
+            node.hooks.selectorStateVersion <- node.hooks.selectorStateVersion + 1
+    | None -> ()
+
 let setAttribute (node: DomNode) (key: string) (value: string) =
     match node.kind with
     | ElementNode (tag, attrs, styles, listeners) ->
@@ -462,6 +499,7 @@ let setAttribute (node: DomNode) (key: string) (value: string) =
             if key.Equals("style", System.StringComparison.OrdinalIgnoreCase) then parseStyleAttr value
             else styles
         node.kind <- ElementNode (tag, Map.add key value attrs, nextStyles, listeners)
+        syncControlAttribute node key true
         markDirty node
         valueChanged node (Some key)
         if node.hooks.record.IsSome then
@@ -480,6 +518,7 @@ let removeAttribute (node: DomNode) (key: string) =
             let nextStyles =
                 if key.Equals("style", System.StringComparison.OrdinalIgnoreCase) then Map.empty else styles
             node.kind <- ElementNode (tag, Map.remove key attrs, nextStyles, listeners)
+            syncControlAttribute node key false
             markDirty node
             valueChanged node (Some key)
             if node.hooks.record.IsSome then
@@ -660,6 +699,203 @@ let getAttribute (node: DomNode) (key: string) : string option =
     | ElementNode (_, attrs, _, _) -> Map.tryFind key attrs
     | _ -> None
 
+// --- Form control state (HTML §4.10) ---
+
+let private isHtmlControl (node: DomNode) (name: string) =
+    match node.kind with
+    | ElementNode (tag, _, _, _) -> tag = name && node.namespaceKind = Dom.HTML
+    | _ -> false
+
+let private inputTypeOf (node: DomNode) =
+    (getAttribute node "type" |> Option.defaultValue "text").ToLowerInvariant()
+
+/// A textarea's default value: its child text content.
+let private childTextContent (node: DomNode) =
+    node.children
+    |> List.choose (fun c -> match c.kind with TextNode t -> Some t | _ -> None)
+    |> String.concat ""
+
+/// A valid floating-point number (HTML §2.3.4.3): an optional "-", digits with an optional
+/// fraction (or a fraction alone), an optional exponent.
+let isValidFloat (value: string) =
+    let n = value.Length
+    let skipDigits (from: int) =
+        let mutable j = from
+        while j < n && value.[j] >= '0' && value.[j] <= '9' do j <- j + 1
+        j
+    let mutable i = if n > 0 && value.[0] = '-' then 1 else 0
+    let afterWhole = skipDigits i
+    let whole = afterWhole > i
+    i <- afterWhole
+    let mutable ok = true
+    if i < n && value.[i] = '.' then
+        let afterFraction = skipDigits (i + 1)
+        if afterFraction = i + 1 then ok <- false
+        i <- afterFraction
+    elif not whole then ok <- false
+    if ok && i < n && (value.[i] = 'e' || value.[i] = 'E') then
+        let sign = if i + 1 < n && (value.[i + 1] = '-' || value.[i + 1] = '+') then i + 2 else i + 1
+        let afterExponent = skipDigits sign
+        if afterExponent = sign then ok <- false
+        i <- afterExponent
+    ok && i = n
+
+/// The value sanitization algorithm (HTML §4.10.5.1): the text-like types lose line breaks
+/// (url and email also leading and trailing white space); a number that is not a valid
+/// floating-point number becomes "".
+let private sanitize (node: DomNode) (value: string) =
+    if isHtmlControl node "input" then
+        match inputTypeOf node with
+        | "text" | "search" | "tel" | "password" ->
+            if value.Contains("\r") || value.Contains("\n") then value.Replace("\r", "").Replace("\n", "") else value
+        | "url" | "email" -> value.Replace("\r", "").Replace("\n", "").Trim()
+        | "number" -> if value = "" || isValidFloat value then value else ""
+        | _ -> value
+    else value
+
+/// The value a reset gives a control: a textarea's child text content, an input's value
+/// attribute.
+let defaultControlValue (node: DomNode) =
+    if isHtmlControl node "textarea" then childTextContent node
+    else getAttribute node "value" |> Option.defaultValue ""
+
+/// The control's value: what was set (the dirty value), or else its default; sanitized for the
+/// current type (a type change sanitizes the value).
+let controlValue (node: DomNode) =
+    match node.control with
+    | Some c when c.DirtyValue -> sanitize node c.Value
+    | _ -> sanitize node (defaultControlValue node)
+
+/// The dirty value flag.
+let isValueDirty (node: DomNode) =
+    match node.control with Some c -> c.DirtyValue | None -> false
+
+let private controlState (node: DomNode) =
+    match node.control with
+    | Some c -> c
+    | None ->
+        let c = { Value = ""; DirtyValue = false
+                  Checked = (getAttribute node "checked").IsSome; DirtyChecked = false
+                  Selected = (getAttribute node "selected").IsSome; DirtySelected = false
+                  UserEdited = false; Raw = ""; Indeterminate = false }
+        node.control <- Some c
+        c
+
+/// A state change: selectors (:checked) and the rendering read it.
+let private controlChanged (node: DomNode) =
+    node.hooks.selectorStateVersion <- node.hooks.selectorStateVersion + 1
+    markDirty node
+
+/// Sets the control's value and its dirty value flag (the value IDL attribute).
+let setControlValue (node: DomNode) (value: string) =
+    let c = controlState node
+    let value = sanitize node value
+    c.UserEdited <- false
+    c.Raw <- ""
+    if not c.DirtyValue || c.Value <> value then
+        c.Value <- value
+        c.DirtyValue <- true
+        controlChanged node
+
+/// A user edit: the value (sanitized) and its dirty flag, and what the user entered.
+let editControlValue (node: DomNode) (entered: string) =
+    let c = controlState node
+    let value = sanitize node entered
+    c.UserEdited <- true
+    c.Raw <- entered
+    if not c.DirtyValue || c.Value <> value then
+        c.Value <- value
+        c.DirtyValue <- true
+    controlChanged node
+
+/// What the user is editing: the text the last user edit left, or the value.
+let controlEditText (node: DomNode) =
+    match node.control with
+    | Some c when c.UserEdited -> c.Raw
+    | _ -> controlValue node
+
+/// Whether the value was last changed by a user edit (and the text the user entered).
+let userEditedText (node: DomNode) : string option =
+    match node.control with
+    | Some c when c.UserEdited && c.DirtyValue -> Some c.Raw
+    | _ -> None
+
+/// A checkbox's indeterminate IDL attribute.
+let isIndeterminate (node: DomNode) =
+    match node.control with
+    | Some c -> c.Indeterminate
+    | None -> false
+
+let setIndeterminate (node: DomNode) (value: bool) =
+    let c = controlState node
+    if c.Indeterminate <> value then
+        c.Indeterminate <- value
+        controlChanged node
+
+/// Checkedness (input).
+let isChecked (node: DomNode) =
+    match node.control with
+    | Some c -> c.Checked
+    | None -> (getAttribute node "checked").IsSome
+
+/// Sets the checkedness; `dirty` also sets the dirty checkedness flag.
+let setCheckedness (node: DomNode) (value: bool) (dirty: bool) =
+    let c = controlState node
+    if dirty then c.DirtyChecked <- true
+    if c.Checked <> value then
+        c.Checked <- value
+        controlChanged node
+
+/// Selectedness (option).
+let isSelected (node: DomNode) =
+    match node.control with
+    | Some c -> c.Selected
+    | None -> (getAttribute node "selected").IsSome
+
+/// Sets the selectedness; `dirty` also sets the dirtiness.
+let setSelectedness (node: DomNode) (value: bool) (dirty: bool) =
+    let c = controlState node
+    if dirty then c.DirtySelected <- true
+    if c.Selected <> value then
+        c.Selected <- value
+        controlChanged node
+
+/// The reset algorithm's state part: the dirty flags cleared, the value, checkedness and
+/// selectedness back to what the attributes give.
+let resetControlState (node: DomNode) =
+    match node.control with
+    | Some _ ->
+        node.control <- None
+        controlChanged node
+    | None -> ()
+
+/// What a clone gets (HTML: the cloning steps of input and textarea copy the value, the
+/// checkedness and the dirty flags; an option's selectedness is not copied).
+let copyControlState (source: DomNode) (copy: DomNode) =
+    match source.control with
+    | Some c when isHtmlControl source "input" || isHtmlControl source "textarea" ->
+        copy.control <- Some { c with Selected = (getAttribute copy "selected").IsSome; DirtySelected = false }
+    | _ -> ()
+
+/// The attributes the renderer sees: a control's value (when dirty) and checkedness in place
+/// of its value and checked attributes.
+let renderedAttrs (node: DomNode) (attrs: Map<string, string>) =
+    match node.control with
+    | None -> attrs
+    | Some c ->
+        let attrs = if c.DirtyValue then Map.add "value" c.Value attrs else attrs
+        if isHtmlControl node "input" then
+            if c.Checked then Map.add "checked" "" attrs else Map.remove "checked" attrs
+        else attrs
+
+/// The attributes selector matching sees: the element's, and for an input or option its
+/// checkedness or selectedness (what :checked matches) under " checked" ("1" or "0"; no
+/// attribute can have that name).
+let selectorAttrs (node: DomNode) (attrs: Map<string, string>) =
+    if isHtmlControl node "input" then Map.add " checked" (if isChecked node then "1" else "0") attrs
+    elif isHtmlControl node "option" then Map.add " checked" (if isSelected node then "1" else "0") attrs
+    else attrs
+
 /// Get style value
 let getStyle (node: DomNode) (prop: string) : string option =
     match node.kind with
@@ -786,6 +1022,7 @@ let rec cloneNode (factory: NodeFactory) (node: DomNode) (deep: bool) : DomNode 
         clone.inertScript <- node.inertScript
         // Copy styles but don't clone listeners (matches DOM spec)
         clone.kind <- ElementNode (tag, attrs, styles, [])
+        copyControlState node clone
         if deep then
             for child in node.children do
                 appendChild clone (cloneNode factory child true)

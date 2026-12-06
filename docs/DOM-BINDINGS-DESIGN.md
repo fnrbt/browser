@@ -81,7 +81,19 @@ engine/dom/Install.fs                runs every install at world creation
   `HTMLDivElement`, `h1` → `HTMLHeadingElement`, unknown → `HTMLUnknownElement`,
   custom names → `HTMLElement`). Text and Comment get their own prototypes.
 - Event handler IDL attributes (`onclick` …) are generated from the
-  `GlobalEventHandlers` mixin onto one shared implementation.
+  `GlobalEventHandlers` mixin onto one shared implementation (`engine/dom/Events.fs`:
+  `getHandler` / `setHandler`), on every emitted interface that has them, for the shipped
+  specifications in bindgen's `handlerSpecs` (touch events are left out: pages read
+  `ontouchstart` as a touch device). Content attributes (`<div onclick>`) set the same
+  handler, compiled when first read or run; `HandlerNames.g.fs` lists the names.
+- Events: `Event` and the subclasses in bindgen's `dictionaryEvents` get a generated
+  constructor that converts the init dictionary (members in WebIDL order, defaults, required
+  members) into the event's `Fields`, and every readonly attribute named like a member reads
+  it (`Events.field`), unless the interface's module implements it (`MouseEvent.relatedTarget`,
+  which dispatch retargets). A constructor gets the `this` of the call and the result takes
+  its prototype (`Binding.constructed`), so `class X extends EventTarget` works.
+- Static operations: `static_f` in the module. A `[Global]` interface (Window) has its
+  members on the global object.
 - Install runs once per world and is captured in the engine image, so it costs
   nothing at page start. The helpers that define properties are F# over
   `JsInterop.get` / `invoke` (`Object.defineProperty`); no new compiler intrinsics
