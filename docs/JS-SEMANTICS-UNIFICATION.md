@@ -214,10 +214,12 @@ each is a conformance case of category `plain-shared-semantics`, checked against
 | 38 | tagged template object: one per site, frozen | false,true,true | false,false,false | TemplateObject caches per site key and freezes (`LangIntrinsicsRuntime.templateObject`) |
 
 Left as they were: `arguments` is still an Array (`Object.prototype.toString` gives `[object Array]`, no
-`callee`), on both tiers. Found while testing, baseline only (master too): a method call through a
-literal index of a rest-parameter array, `function f(...r){ return r[0](2) }`, throws "Cannot read
-properties of undefined" (`r[k](2)` with a variable key, and the HL tier, are right); `arguments[0](x)`
-in a function with parameters is such a call.
+`callee`), on both tiers. Found while testing, baseline only (master too), now fixed: a method
+call through a literal index of a rest-parameter array, `function f(...r){ return r[0](2) }`, threw
+"Cannot read properties of undefined", and so did `arguments[0](x)` in a function with parameters. The
+rest-frame-read analysis (BaselineV4 `computeRestFrameReadNames`) took `r[0]` for an element read from
+the caller's argument area and did not allocate the array, but a method call passes the array as
+`this`. A method call on the rest array (or an alias of it) now keeps the array.
 
 Probe 8 (`(function(){}).hasOwnProperty('prototype')`) was wrong on both tiers on master; gaps-3 fixed it
 on baseline only, through the FuncTable bits HL functions do not get (row 29): a fix that landed in one
