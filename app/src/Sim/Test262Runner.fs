@@ -101,7 +101,7 @@ let parseMeta (source: string) : Meta =
     if stop < 0 then empty
     else
     let yaml = source.Substring(start + 5, stop - start - 5)
-    let lines = yaml.Replace("\r", "").Split('\n')
+    let lines = yaml.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n')
     let mutable includes = []
     let mutable flags = []
     let mutable features = []
