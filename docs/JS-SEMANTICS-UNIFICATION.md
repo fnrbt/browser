@@ -3,7 +3,8 @@
 Status: phase 2 in progress on branch js-semantics-unify. Phase 1 (the audit) measured master d13b0ecd
 and js-engine-gaps-3 ab4adf5b; gaps-3 is now on master (c3669b31), and the branch starts from master
 524bc666. Rows marked "gaps-3" describe what that merge brought. Done in phase 2: the seven semantics both
-tiers had wrong ("Differences both tiers share", below). Next: steps 1 to 3 and the tier-differential
+tiers had wrong ("Differences both tiers share", below), step 1, step 2, and the baseline rest-array
+method call. Next: a real Arguments object, TDZ in closures and `switch`, step 3, the tier-differential
 gate.
 
 ## The problem
@@ -265,6 +266,23 @@ classifiers of `jsRelational` are deleted, not moved. The remaining fast-path em
   count of `compiler/CodeGen`.
 
 ### Step 2. Function objects and metadata
+
+**Done** (js-semantics-unify). `JsIR.functionMeta fn` makes the metadata words of the function object
+a FuncDef produces (formal length, the no-prototype and sloppy-ordinary bits, the new
+`FuncTable.metaPresent` bit, source id and span) and `JsIR.setFunctionMeta` writes them to the FuncTable
+slot. Baseline calls them where it allocates the slot. JsIRToHL states the words on the function's
+binder (`Ident.FunctionMeta`, opaque words that travel with the binder like `FunctionName`), and
+LowerToLowIR hands them with the closure's slot to the front-end's hook (`funcTableSetMeta`). An HL
+function stays a closure record (magic 0x43, the runtime's layout). The readers (`fn_meta` length and
+source text, `fn_is_page_function`, the no-prototype gate of the function-prototype read, the own-keys
+bits) take a 0x43 closure for a page function when its slot has `metaPresent`; runtime functions' slots
+stay zero. Cleared on HL: 9 xfails (`function-length-with-defaults-and-rest`,
+`function-prototype-tostring-requires-function`, `fn-tostring-declaration` / `-native` / `-non-ascii` /
+`-nested-and-args`, `class-super-js-parent-returns-existing-instance`, `fn-prototype-property-attributes`,
+`fn-own-property-names`); probes 8, 9, 28. Not done: the rest array as one runtime operation, and
+Error-stack positions for HL frames.
+
+Plan as written:
 
 Rows 29-31, 36, 44. One description of a JS function object, produced from the FuncDef once:
 FormalLength, source span, the no-prototype / sloppy-ordinary bits, kind, page-function marker

@@ -1629,8 +1629,6 @@ module HlTierExpectations =
         yield! [ "let-captured-per-iteration" ]
                |> List.map (fun name -> name, HlXfail "a 'for (let ...)' header binding is one binding for the whole loop, not one per iteration (observed: '3+3+3')")
         // ---- generated block: cases added with the plain-JS baseline fixes (HL tier) ----
-        yield! [ "function-length-with-defaults-and-rest" ]
-               |> List.map (fun name -> name, HlXfail "wrong result on the HL tier, not investigated (the HL tier has its own property, accessor and number paths)")
         yield! [ "computed-accessor-names" ]
                |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Expected TComma but got TLBracket at line 2, column 25 near TLBracket")
         yield! [ "arguments-in-async-arrow-is-enclosing"
@@ -1683,8 +1681,6 @@ module HlTierExpectations =
                  "symbol-wrapper-json-stringify"
                  "promise-all-throwing-then-getter" ]
                |> List.map (fun name -> name, HlXfail "same gap as on baseline (the case is an xfail there)")
-        yield! [ "function-prototype-tostring-requires-function" ]
-               |> List.map (fun name -> name, HlXfail "the TypeErrors are thrown on this tier too; a function compiled by this tier has no source text (observed: 'function () { [native code] }' for the last value)")
         // function-meta / polyfill-detection (step "what polyfills detect").
         yield! [ "promise-combinators-iterable" ]
                |> List.map (fun name -> name, HlXfail "passes on this tier when run alone (SUSPEND_CATEGORY). In the full run it comes after `same-named-accessor-on-many-objects`: accessors are not invoked on this tier, so that case builds a long string in a loop, which fails once it has caused two collections (tests/repro/string-concat-loop-fails-after-two-collections.js, also on master and on the baseline tier), and every later case in the process then fails with a bare Error. The same happens on master to the cases that followed it there.")
@@ -1711,26 +1707,12 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "observed: got '/(?:)/,toString', expected '/a/b,toString'")
         yield! [ "corejs-json-symbols" ]
                |> List.map (fun name -> name, HlXfail "observed: got '[null],{},undefined', expected '[null],{},{}'")
-        yield! [ "fn-tostring-declaration" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'function () { [native code] },function () { [native code] },true,true', expected 'function f ( a, b ) { return a + b /* c */ },function f ( a, b ")
         yield! [ "fn-tostring-expressions" ]
                |> List.map (fun name -> name, HlXfail "observed: error: UnsupportedJsIrToHl 'suspendable function on HL tier: unsupported (generator function gen); suspension is baseline-only'")
         yield! [ "fn-tostring-methods" ]
                |> List.map (fun name -> name, HlXfail "observed: error: UnsupportedJsIrToHl 'suspendable function on HL tier: unsupported (async function <b4-fn-7>); suspension is baseline-only'")
         yield! [ "fn-tostring-class" ]
                |> List.map (fun name -> name, HlXfail "observed: error: UnsupportedJsIrToHl 'suspendable function on HL tier: unsupported (async function <b4-fn-6>); suspension is baseline-only'")
-        yield! [ "fn-tostring-native" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'function keys() { [native code] },function max() { [native code] },function map() { [native code] },function () { [native code] },function S...',")
-        yield! [ "fn-tostring-non-ascii" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'function () { [native code] },function () { [native code] }', expected 'function grüße(ä) { return 'ß→' + ä },function () { return 1 }'")
-        yield! [ "fn-tostring-nested-and-args" ]
-               |> List.map (fun name -> name, HlXfail "observed: error: Variable 'arguments$16' used but not defined in func 'inner$26' (ident=(arguments,16))")
-        yield! [ "class-super-js-parent-returns-existing-instance" ]
-               |> List.map (fun name -> name, HlXfail "this tier's functions do not carry the page-function header fn_is_page_function looks for (as a function's name reads empty here, fn-name-bound), so a JS parent counts as built-in and its returned instance gets the derived prototype (observed: got 'true,false,true,2')")
-        yield! [ "fn-prototype-property-attributes" ]
-               |> List.map (fun name -> name, HlXfail "this tier's functions carry no FuncTable metadata (FuncTable.metaNoPrototype): an arrow or a method gets a `prototype` when it is read (observed: 'w--' for the arrow and the methods, 'prototype' in A true)")
-        yield! [ "fn-own-property-names" ]
-               |> List.map (fun name -> name, HlXfail "this tier's functions carry no FuncTable metadata (FuncTable.metaSloppyOrdinary): a sloppy function has no own `arguments` / `caller` (observed: TypeError: Cannot read properties of undefined)")
         yield! [ "error-stack-frames-name-functions-and-lines"; "error-stack-leaves-out-returned-calls" ]
                |> List.map (fun name -> name, HlXfail "this tier records no source positions: its frames are not in an Error's stack")
         yield! [ "fn-own-keys-generators-and-async" ]
