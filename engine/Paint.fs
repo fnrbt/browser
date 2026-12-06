@@ -33,6 +33,10 @@ let private defaultViewportPaintContext =
 
 let mutable viewportPaintContext = defaultViewportPaintContext
 
+/// The top layer of the document being painted (CSS Position 4 §2), bottom first: each element's
+/// node id and the style of its ::backdrop (if one is given). Set by the caller for one paint.
+let mutable topLayer: (int * Browser.Style.Style option) list = []
+
 let setViewportPaintContext scrollX scrollY viewportWidth viewportHeight =
     viewportPaintContext <-
         { ScrollX = max 0.0 scrollX
@@ -981,6 +985,11 @@ let private hasImageMask (box: MLayoutBox) =
         | _ -> false
     [ "mask-image"; "-webkit-mask-image"; "mask"; "-webkit-mask" ]
     |> List.exists (fun prop -> match Map.tryFind prop box.computed with Some v -> isUrl v | None -> false)
+
+/// Top-layer boxes met while painting the tree, which are painted after it (with what painting
+/// them needs: their absolute origin, parent tag, index and SVG context).
+let private deferredTopLayer =
+    System.Collections.Generic.Dictionary<int, float * float * MLayoutBox * string * int * SvgContext>()
 
 let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (listMarkerValue: int option) (svgCtx: SvgContext) : DrawOp list =
     // Skip display:none elements entirely — layout gives them zero-size boxes
@@ -2843,7 +2852,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     match orderedListChildValues.TryGetValue idx with
                     | true, value -> Some value
                     | false, _ -> None
-                ops.AddRange(paintBoxWithContext childAbsX childAbsY child (Some box.tag) idx markerValue childSvgCtx)
+                // A box in the top layer is painted after the whole tree, out of its ancestors'
+                // clips and stacking (paintBox).
+                if not topLayer.IsEmpty && child.nodeId > 0 && topLayer |> List.exists (fun (id, _) -> id = child.nodeId)
+                   && not (deferredTopLayer.ContainsKey child.nodeId) then
+                    deferredTopLayer.[child.nodeId] <- (childAbsX, childAbsY, child, box.tag, idx, childSvgCtx)
+                else
+                    ops.AddRange(paintBoxWithContext childAbsX childAbsY child (Some box.tag) idx markerValue childSvgCtx)
         finally
             stickyContainingBlockCtx.Pop() |> ignore
         ignore childCount
@@ -2998,8 +3013,35 @@ let rec paintBox (absX: float) (absY: float) (box: MLayoutBox) : DrawOp list =
     stickyScrollCtx.Push((viewportPaintContext.ScrollX, viewportPaintContext.ScrollY,
                           0.0, 0.0, viewportPaintContext.ViewportWidth, viewportPaintContext.ViewportHeight))
     fixedDepth <- 0
+    deferredTopLayer.Clear()
     let ctx = { emptySvgCtx with UseScope = Some { Root = box; Parent = None; ById = None } }
-    paintBoxWithContext absX absY box None 0 None ctx
+    let ops = paintBoxWithContext absX absY box None 0 None ctx
+    if deferredTopLayer.Count = 0 then ops
+    else
+        // The top layer, bottom first: each element over its ::backdrop, which covers the
+        // viewport (its position is fixed, its inset 0).
+        let layered = ResizeArray<DrawOp>(ops)
+        for (id, backdrop) in topLayer do
+            match deferredTopLayer.TryGetValue id with
+            | true, (x, y, child, parentTag, idx, svgCtx) ->
+                match backdrop with
+                | Some style ->
+                    let opacity = style.Opacity |> Option.defaultValue 1.0
+                    match style.BackgroundColor with
+                    | Some color when color.A > 0uy && opacity > 0.0 ->
+                        let v = viewportPaintContext
+                        layered.Add(Save)
+                        if opacity < 1.0 then layered.Add(SetOpacity opacity)
+                        layered.Add(SetFillColor color)
+                        layered.Add(FillRect(v.ScrollX, v.ScrollY, v.ViewportWidth, v.ViewportHeight))
+                        layered.Add(Restore)
+                    | _ -> ()
+                | None -> ()
+                fixedDepth <- 0
+                layered.AddRange(paintBoxWithContext x y child (Some parentTag) idx None svgCtx)
+            | _ -> ()
+        deferredTopLayer.Clear()
+        List.ofSeq layered
 
 /// Paint a layout box and its children
 let paint (box: MLayoutBox) : DrawOp list =

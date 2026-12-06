@@ -30,6 +30,16 @@ let installBlob (realm: Binding.Realm) (ctx: VmDom.Context) =
         argc |> ignore
         Browser.DomImpl.Blob.bytes (Binding.receiverOf "Blob" Browser.DomImpl.Blob.receiver this))
 
+let installFileList (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "FileList" None 0 (None)
+    ctx |> ignore
+    Binding.operation1 realm target "item" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "FileList" "item" 1 argc
+        Browser.DomImpl.FileList.item (Binding.receiverOf "FileList" Browser.DomImpl.FileList.receiver this) (Binding.toUnsignedLong a0))
+    Binding.attribute realm target "length"
+        (fun this -> Binding.ofInt64 (Browser.DomImpl.FileList.get_length (Binding.receiverOf "FileList" Browser.DomImpl.FileList.receiver this)))
+        None
+
 let installFile (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "File" (Some "Blob") 2 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.File.construct (Binding.arg args 0) (Binding.toUSVString (Binding.arg args 1)) (Binding.arg args 2)))))
     ctx |> ignore
@@ -97,5 +107,6 @@ let installFileReader (realm: Binding.Realm) (ctx: VmDom.Context) =
 /// Installs the interfaces of this specification, parents first.
 let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installBlob realm ctx
+    installFileList realm ctx
     installFile realm ctx
     installFileReader realm ctx

@@ -1734,12 +1734,16 @@ line2</textarea>
                 doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
                 doc.Pump()
             doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
-            // Implicit submission: Enter in a field of a form with a submit button.
+            // Escape closes the modal dialog the script left open (the rest of the document is
+            // inert while it is open). Then implicit submission: Enter in a field of a form with a
+            // submit button.
+            doc.Input(Browser.VmWire.KeyDown("Escape", false, false)) |> ignore
+            doc.Pump()
+            doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
             doc.Input(Browser.VmWire.PointerDown(30.0, 210.0)) |> ignore
             doc.Input(Browser.VmWire.PointerUp(30.0, 210.0)) |> ignore
             doc.Input(Browser.VmWire.KeyDown("x", false, false)) |> ignore
             doc.Input(Browser.VmWire.KeyDown("Enter", false, false)) |> ignore
-            doc.Input(Browser.VmWire.KeyDown("Escape", false, false)) |> ignore
             doc.Pump()
             doc.Input(Browser.VmWire.KeyDown("q", false, false)) |> ignore
             let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
@@ -1775,6 +1779,145 @@ line2</textarea>
         finally doc.Dispose()
     with ex ->
         eprintfn "FAIL engine-vm form submission: %s" ex.Message
+        false
+
+/// Form controls and files on the VM path: a select's indexed getter and setter, FileList and
+/// input.files, blob URLs, FileReader.readAsText encodings, value sanitization of the date and
+/// time types and their badInput.
+let runFormControls () =
+    let source = """<!doctype html><title>pending</title><body>
+        <select id=s><option>a</option><option>b</option></select>
+        <input type=file id=fi><input type=file id=fi2><input id=tx>
+        <input id=field style="position:absolute;left:10px;top:200px;width:200px;height:30px">
+        <div style="position:relative;z-index:5;overflow:hidden;width:20px;height:20px"><dialog id=dlg><button id=inner>in</button></dialog></div>
+        <button id=outside style="position:absolute;left:300px;top:250px;width:50px;height:30px">out</button>
+        <script>
+        var failures = [];
+        function t(name, expected, f) {
+            var r;
+            try { r = String(f()); } catch (e) { r = 'THROW ' + (e && e.name) + ' ' + (e && e.message); }
+            if (r !== expected) failures.push(name + ': got ' + r + ' expected ' + expected);
+        }
+        function $(id) { return document.getElementById(id); }
+        t('select indices', 'A,B,undefined,true,2,x,3,c,2', function () {
+            var s = $('s'), r = [s[0].text.toUpperCase(), s[1].text.toUpperCase(), String(s[2]), s[0] === s.options[0], s.length];
+            var o = document.createElement('option'); o.text = 'x'; s[2] = o; r.push(s[2].text, s.length);
+            var c = document.createElement('option'); c.text = 'c'; s[0] = c; r.push(s[0].text);
+            s[2] = null; r.push(s.length);
+            return r.join(); });
+        t('select prototype', 'true,true,function,b,true', function () {
+            var s = $('s');
+            return [s instanceof HTMLSelectElement, Object.getPrototypeOf(s) === HTMLSelectElement.prototype, typeof s.item,
+                    s.item(1).text, HTMLSelectElement.prototype[0] === undefined].join(); });
+        </script><script>
+        t('files', 'object,0,true,,,,true,,TypeError,true,true', function () {
+            var f = $('fi'), r = [typeof f.files, f.files.length, f.files === f.files, f.files.item(0), f.files[0], $('tx').files];
+            var other = $('fi2').files; f.files = other; r.push(f.files === other, f.value);
+            try { new FileList(); r.push('no'); } catch (e) { r.push(e.name); }
+            f.files = null; r.push(f.files === other, f.files instanceof FileList);
+            return r.join(); });
+        t('blob urls', 'true,true,,true,true', function () {
+            var u = URL.createObjectURL(new Blob(['x']));
+            var v = URL.createObjectURL(new File(['y'], 'n.txt'));
+            return [/^blob:https:\/\/example\.invalid\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u),
+                    v.indexOf('blob:https://example.invalid/') === 0, URL.revokeObjectURL(u), u !== v, Math.random() !== Math.random()].join(); });
+        </script><script>
+        t('sanitization', ',2024-02-29,,2024-02,2020-W53,,,12:30:05.5,2024-01-02T03:04,2024-01-02T03:04:05,#000000,#abcdef', function () {
+            var d = document.createElement('input'), r = [];
+            function v(type, value) { d.type = type; d.value = value; r.push(d.value); }
+            v('date', '2024-02-30'); v('date', '2024-02-29'); v('month', '2024-13'); v('month', '2024-02');
+            v('week', '2020-W53'); v('week', '2021-W53'); v('time', '23:59:60'); v('time', '12:30:05.5');
+            v('datetime-local', '2024-01-02 03:04:00'); v('datetime-local', '2024-01-02T03:04:05');
+            v('color', 'red'); v('color', '#ABCDEF');
+            return r.join(); });
+        </script><script>
+        t('modal', 'false,true,true,false,false,true', function () {
+            var d = $('dlg'), home = d.parentNode, r = [d.matches(':modal')];
+            d.showModal(); r.push(d.matches(':modal'), document.querySelector(':modal') === d);
+            d.close(); r.push(d.matches(':modal'));
+            d.show(); r.push(d.matches(':modal')); d.close();
+            d.showModal(); d.remove(); r.push(!d.matches(':modal') && !d.open === false);
+            home.appendChild(d); d.close();
+            return r.join(); });
+        var clicks = [];
+        $('outside').addEventListener('click', function () { clicks.push('outside'); });
+        $('dlg').addEventListener('click', function (e) { clicks.push('dialog:' + e.target.id); });
+        </script><script>
+        var reads = [];
+        function read(name, bytes, label, type) {
+            var reader = new FileReader();
+            reader.onload = function () {
+                var codes = [];
+                for (var i = 0; i < reader.result.length; i++) codes.push(reader.result.charCodeAt(i).toString(16));
+                reads.push(name + ':' + codes.join(' '));
+            };
+            var blob = new Blob([new Uint8Array(bytes)], type ? { type: type } : undefined);
+            if (label === undefined) reader.readAsText(blob); else reader.readAsText(blob, label);
+        }
+        read('1252', [0xe9, 0x80, 0x41], 'windows-1252');
+        read('latin1-label', [0x80], ' Latin1 ');
+        read('utf16le', [0x68, 0, 0x69, 0], 'utf-16le');
+        read('utf16be', [0, 0x68, 0, 0x69], 'utf-16be');
+        read('utf16-odd', [0x41, 0, 0x42], 'utf-16');
+        read('bom', [0xef, 0xbb, 0xbf, 0x41], 'windows-1252');
+        read('bom16', [0xfe, 0xff, 0, 0x42], 'utf-8');
+        read('charset', [0xe9], undefined, 'text/plain;charset=iso-8859-1');
+        read('unknown', [0xc3, 0xa9], 'bogus');
+        read('user-defined', [0x80, 0x41], 'x-user-defined');
+        read('8859-15', [0xa4, 0xe9], 'iso-8859-15');
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'm') { e.preventDefault(); $('dlg').showModal(); return; }
+            if (e.key !== 'q') return;
+            e.preventDefault();
+            // The modal dialog is laid out by now (the host ticked after 'm').
+            t('modal dialog is fixed', 'true', function () { return getComputedStyle($('dlg')).position === 'fixed'; });
+            $('dlg').close();
+            var f = $('field'), r = [];
+            ['date', 'month', 'week', 'time', 'datetime-local', 'number', 'color', 'text'].forEach(function (type) {
+                f.type = type; r.push(type + ':' + f.validity.badInput + ':' + f.value);
+            });
+            f.type = 'date';
+            t('bad input', 'date:true:,month:true:,week:true:,time:true:,datetime-local:true:,number:true:,color:false:#000000,text:false:x|Please enter a valid value. The field is incomplete or has an invalid date.', function () {
+                return r.join() + '|' + f.validationMessage; });
+            f.type = 'text';
+            t('inert outside the modal dialog', 'dialog:dlg', function () { return clicks.join(); });
+            t('reads', '1252:e9 20ac 41|8859-15:20ac e9|bom16:42|bom:41|charset:e9|latin1-label:20ac|unknown:e9|user-defined:f780 41|utf16-odd:41 fffd|utf16be:68 69|utf16le:68 69', function () {
+                return reads.sort().join('|'); });
+            document.title = failures.length ? failures.join(' || ') : 'ok';
+        });
+        </script></body>"""
+    try
+        App.EngineVm.configureVm()
+        let doc =
+            match App.EngineVm.tryOpenDocument("https://example.invalid/controls", source) with
+            | Ok d -> d
+            | Error why -> failwith why
+        try
+            for _ in 1 .. 3 do
+                doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                doc.Pump()
+            doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+            doc.Input(Browser.VmWire.PointerDown(30.0, 210.0)) |> ignore
+            doc.Input(Browser.VmWire.PointerUp(30.0, 210.0)) |> ignore
+            doc.Input(Browser.VmWire.KeyDown("x", false, false)) |> ignore
+            doc.Pump()
+            // A modal dialog: a click on the button outside it lands on the dialog (backdrop).
+            doc.Input(Browser.VmWire.KeyDown("m", false, false)) |> ignore
+            doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+            doc.Input(Browser.VmWire.PointerDown(320.0, 260.0)) |> ignore
+            doc.Input(Browser.VmWire.PointerUp(320.0, 260.0)) |> ignore
+            doc.Pump()
+            doc.Input(Browser.VmWire.KeyDown("q", false, false)) |> ignore
+            let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            if title = "ok" then
+                printfn "PASS engine-vm form controls"
+                true
+            else
+                for failure in title.Split(" || ") do eprintfn "FAIL engine-vm form controls: %s" failure
+                false
+        finally doc.Dispose()
+    with ex ->
+        eprintfn "FAIL engine-vm form controls: %s" ex.Message
         false
 
 /// Observe the real tag-17 requests, not JS property access counts. Forward every

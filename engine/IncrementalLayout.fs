@@ -1581,7 +1581,10 @@ let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBloc
             // CSS 2.1 §10.3.7: with left, right and an explicit width, the slack
             // goes to auto margins — both auto centers, one auto absorbs; otherwise
             // it is over-constrained and `right` is ignored (LTR, left+width win).
-            match style.Width with
+            // An intrinsic width keyword (fit-content, as on a modal dialog) keeps the
+            // shrink-to-fit width layout gave the box, as an explicit width would.
+            let intrinsicW = if style.Width.IsNone && style.WidthKeyword.IsSome then Some child.width else None
+            match (match style.Width with Some w -> Some w | None -> intrinsicW) with
             | Some w ->
                 let slack = cbWidth - left - right - w
                 if mLAuto && mRAuto then (cbX + left + slack / 2.0, Some w)
@@ -1595,7 +1598,8 @@ let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBloc
     let (y, newHeight) =
         match style.Top, style.Bottom with
         | Some top, Some bottom ->
-            match style.Height with
+            let intrinsicH = if style.Height.IsNone && style.HeightKeyword.IsSome then Some child.height else None
+            match (match style.Height with Some h -> Some h | None -> intrinsicH) with
             | Some h ->
                 let slack = cbHeight - top - bottom - h
                 if style.BoxModel.MarginTopAuto && style.BoxModel.MarginBottomAuto then (cbY + top + slack / 2.0, Some h)

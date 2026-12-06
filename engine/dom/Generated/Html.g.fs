@@ -1169,6 +1169,9 @@ let installHTMLInputElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "form"
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLInputElement.get_form (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
         None
+    Binding.attribute realm target "files"
+        (fun this -> Browser.DomImpl.HTMLInputElement.get_files (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this))
+        (Some (fun this value -> Browser.DomImpl.HTMLInputElement.set_files (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) value))
     Binding.attribute realm target "formNoValidate"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_formNoValidate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
         (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_formNoValidate ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value))))

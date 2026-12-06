@@ -1481,6 +1481,29 @@ let private readLaidOutStyle name (entry: IncrementalLayout.CacheEntry) =
         Cascade.valueToString (CssParser.Length (px, "px"))
     else entry.box.computed |> Map.tryFind name |> Option.map Cascade.valueToString |> Option.defaultValue ""
 
+/// The document's top layer, bottom first, for painting (Paint.topLayer): each connected
+/// element's node id and the style of its ::backdrop.
+let topLayerForPaint (doc: Document) : (int * Style.Style option) list =
+    if MutableDom.topLayerSize () = 0 then []
+    else
+        let members =
+            doc.Nodes |> Map.toList |> List.map snd
+            |> List.filter (fun n -> n.topLayer <> 0 && connected doc n)
+            |> List.sortBy (fun n -> n.topLayer)
+        if members.IsEmpty then []
+        else
+            useUserAgentOrigin ()
+            let indexed = Cascade.indexStylesheetWithOriginsReused doc.Sheet Cascade.documentUaRuleCount Cascade.documentUserRuleCount
+            let ctx = { Units.Context.defaults with ViewportWidth = doc.ViewWidth; ViewportHeight = doc.ViewHeight; QuirksMode = doc.QuirksMode }
+            members |> List.map (fun n ->
+                let backdrop =
+                    match n.kind with
+                    | ElementNode (tag, attrs, _, _) ->
+                        let elem = Dom.Element (tag, n.namespaceKind, Map.toList (MutableDom.selectorAttrs n attrs), [])
+                        Cascade.computeBackdropStyle ctx indexed elem
+                    | _ -> None
+                n.id, backdrop)
+
 let computedStyle (doc: Document) (node: DomNode) (property: string) =
     match doc.TraceLayout with
     | Some trace ->
@@ -1560,6 +1583,21 @@ let private hit (doc: Document) vx vy =
     let mutable nearestText: Selection.TextPosition option = None
     let mutable localDistance = System.Double.MaxValue
     let mutable localText: Selection.TextPosition option = None
+    // With a modal dialog in the top layer the rest of the document is inert: only the topmost
+    // top-layer element's subtree takes the pointer, and a point outside it (on its ::backdrop)
+    // hits the element itself.
+    let topmost =
+        if MutableDom.topLayerSize () = 0 then None
+        else
+            doc.Nodes |> Map.toList |> List.map snd
+            |> List.filter (fun n -> n.topLayer <> 0 && connected doc n)
+            |> List.sortBy (fun n -> -n.topLayer) |> List.tryHead
+    let rec isWithin (ancestor: MutableDom.DomNode) (node: MutableDom.DomNode) =
+        obj.ReferenceEquals(node, ancestor) || (match node.parent with Some p -> isWithin ancestor p | None -> false)
+    let accepts (node: MutableDom.DomNode) =
+        match topmost with
+        | Some top -> isWithin top node
+        | None -> true
     let rec withinTarget (node: MutableDom.DomNode) =
         match target with
         | Some owner when owner.id = node.id -> true
@@ -1599,12 +1637,12 @@ let private hit (doc: Document) vx vy =
             let acceptsPointer = box.style.PointerEvents <> Some "none" && visible
             if not clipped && inside && box.nodeId > 0 && acceptsPointer then
                 match Map.tryFind box.nodeId doc.Nodes with
-                | Some node ->
+                | Some node when accepts node ->
                     target <- Some node
                     textHit <- None
                     localDistance <- System.Double.MaxValue
                     localText <- None
-                | None -> ()
+                | _ -> ()
             if not clipped && acceptsPointer && box.style.UserSelect <> Some "none" && box.tag = "text" && box.nodeId > 0 then
                 match box.text with
                 | Some text when text.Length > 0 ->
@@ -1660,12 +1698,12 @@ let private hit (doc: Document) vx vy =
                     match SvgLayout.hit (svgScene doc box) (px-x) (py-y) with
                     | Some shape ->
                         match Map.tryFind shape.nodeId doc.Nodes with
-                        | Some node ->
+                        | Some node when accepts node ->
                             target <- Some node
                             textHit <- None
                             localDistance <- System.Double.MaxValue
                             localText <- None
-                        | None -> ()
+                        | _ -> ()
                     | None -> ()
             elif box.children |> List.exists (fun child -> bucket child <> 0) then
                 let ordered = box.children |> List.mapi (fun i child -> i, child)
@@ -1674,6 +1712,7 @@ let private hit (doc: Document) vx vy =
             else
                 for child in box.children do walk (x - sx) (y - sy) (fixedAncestor || fixedHere) childClipped px py child
     match doc.Layout with Some root -> walk 0.0 0.0 false false px py root | None -> ()
+    if target.IsNone && topmost.IsSome then target <- topmost
     target, (if textHit.IsSome then textHit
              elif doc.Selecting then if localText.IsSome then localText else nearestText
              else None)

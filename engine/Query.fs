@@ -31,6 +31,7 @@ type PseudoClass =
     | LastOfType
     | Root
     | Checked                            // :checked (checkedness, selectedness)
+    | Modal                              // :modal (an element in the top layer)
 
 and SimpleSelector =
     | Universal                           // *
@@ -303,6 +304,7 @@ and private parsePseudoInner (tokens: Token list) : (SimpleSelector * Token list
     | Ident "last-of-type" :: rest -> Some (Pseudo LastOfType, rest)
     | Ident "root" :: rest -> Some (Pseudo Root, rest)
     | Ident "checked" :: rest -> Some (Pseudo Checked, rest)
+    | Ident "modal" :: rest -> Some (Pseudo Modal, rest)
     | Ident "nth-child" :: LParen :: rest ->
         match parseNthArg rest with
         | Some (pseudo, rest') -> Some (Pseudo pseudo, rest')
@@ -583,6 +585,7 @@ let rec private matchesPseudo (node: DomNode) (pseudo: PseudoClass) : bool =
                 match List.tryLast sameType with Some last -> last.id = node.id | None -> false
         | None -> false
 
+    | Modal -> node.topLayer <> 0
     | Checked ->
         match node.kind with
         | ElementNode (("input" | "option") as tag, _, _, _) when node.namespaceKind = Dom.HTML ->

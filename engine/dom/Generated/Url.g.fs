@@ -8,6 +8,13 @@ open Browser.DomBindings
 let installURL (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "URL" None 1 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.URL.construct (Binding.toUSVString (Binding.arg args 0)) (let v = (Binding.arg args 1) in if Binding.isUndefined v then None else Some (Binding.toUSVString v))))))
     ctx |> ignore
+    Binding.operation1 realm (JsInterop.get target "constructor") "createObjectURL" 1 (fun _ argc a0 ->
+        Binding.requireArgumentCount "URL" "createObjectURL" 1 argc
+        JsInterop.ofString (Browser.DomImpl.URL.static_createObjectURL a0))
+    Binding.operation1 realm (JsInterop.get target "constructor") "revokeObjectURL" 1 (fun _ argc a0 ->
+        Binding.requireArgumentCount "URL" "revokeObjectURL" 1 argc
+        Browser.DomImpl.URL.static_revokeObjectURL (Binding.toDOMString a0)
+        JsInterop.undefined ())
     Binding.operation2 realm (JsInterop.get target "constructor") "parse" 1 (fun _ argc a0 a1 ->
         Binding.requireArgumentCount "URL" "parse" 1 argc
         Browser.DomImpl.URL.static_parse (Binding.toUSVString a0) (let v = a1 in if Binding.isUndefined v then None else Some (Binding.toUSVString v)))

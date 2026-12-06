@@ -1,5 +1,5 @@
 /// FileReader (File API §6): reads a Blob in tasks, firing loadstart, progress, load and
-/// loadend (abort when aborted). Text is decoded as UTF-8.
+/// loadend (abort when aborted). Text is decoded in the encoding asked for (Files.decode).
 module Browser.DomImpl.FileReader
 
 open Browser
@@ -63,8 +63,17 @@ let readAsArrayBuffer (self: FileReaderState) (blob: JsValue) = read self "readA
 let readAsBinaryString (self: FileReaderState) (blob: JsValue) =
     read self "readAsBinaryString" blob (fun bytes -> JsInterop.ofString (binaryString bytes))
 
-let readAsText (self: FileReaderState) (blob: JsValue) (_encoding: string option) =
-    read self "readAsText" blob (fun bytes -> JsInterop.ofString (utf8Decode bytes))
+/// readAsText (File API §6.2.3, "package data" for Text): the encoding the label names, else
+/// the one the blob's type's charset names, else UTF-8; a byte order mark overrides it.
+let readAsText (self: FileReaderState) (blob: JsValue) (encoding: string option) =
+    let chosen =
+        match encoding |> Option.bind encodingOfLabel with
+        | Some e -> e
+        | None ->
+            match tryBlob blob |> Option.bind (fun b -> charsetOf b.Type) |> Option.bind encodingOfLabel with
+            | Some e -> e
+            | None -> "UTF-8"
+    read self "readAsText" blob (fun bytes -> JsInterop.ofString (decode chosen bytes))
 
 let readAsDataURL (self: FileReaderState) (blob: JsValue) =
     let contentType =

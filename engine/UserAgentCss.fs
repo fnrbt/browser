@@ -25,9 +25,13 @@ blockquote, pre, hr, address, details, center,
 fieldset, legend, form, menu, dir, listing, xmp, plaintext, search, dialog { display: block; }
 summary { display: list-item; list-style-type: disclosure-closed; }
 details[open] > summary { list-style-type: disclosure-open; }
-/* dialog (HTML §15.3.12; no top layer: an open dialog stays in its place in the flow) */
+/* dialog (HTML §15.3.12). A non-modal open dialog stays in its place in the flow; a modal one
+   is in the top layer, fixed and centred in the viewport, over its ::backdrop. */
 dialog:not([open]) { display: none; }
 dialog { border: 3px solid black; padding: 1em; background-color: white; color: black; }
+dialog:modal { position: fixed; top: 0; right: 0; bottom: 0; left: 0; margin: auto; width: fit-content; height: fit-content;
+               overflow: auto; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); }
+::backdrop { position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: rgba(0, 0, 0, 0.1); }
 center { text-align: center; }
 address { font-style: italic; }
 
