@@ -5894,6 +5894,11 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
             return HL.Let([ messageId ], lowered, HL.Let([ errorId ], js "obj_create" [ prototype ],
                 emitIgnored (jsValue "obj_define_own_data_by_name" [ HL.Var errorId; stringLit "message"; HL.Var messageId ])
                     (HL.Throw(0, [ HL.Var errorId ]))))
+        | "dynamicFunctionCreator", _ ->
+            // The realm intrinsic (LangIntrinsicsRuntime.createDynamicFunction).
+            let offset = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics * 8L
+            let intrinsics = HL.Load(W32, LoadKind.stated ValueKind.Value, HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit offset ]))
+            return! unitArg (HL.JsPropGetDyn(intrinsics, intLit (smi Js.QuoteLang.JsHeap.IteratorIntrinsic.createDynamicFunction)))
         | "invoke", [ fn; receiver; arguments ] ->
             let! operands = Lowering.mapList (lower env) [ fn; receiver; arguments ]
             return js "fn_apply" operands

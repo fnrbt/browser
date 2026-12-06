@@ -877,7 +877,20 @@ and private TbChildren(owner: TbNode) =
     member self.InsertBefore(reference: TbNode, child: TbNode) =
         match self.Container with
         | Some parent ->
-            child.Bind(owner.Context.Value)
+            // A node is made in its intended parent's node document: inside a template, the
+            // content's inert document (HTML §13.2.6.1, "create an element for a token").
+            let tree = owner.Context.Value
+            let document =
+                if Browser.MutableDom.nodeKind parent = 9 then Some parent else parent.ownerDocument
+            if child.Context.IsNone then
+                Browser.MutableDom.withFactoryOwner tree.Factory
+                    (match document with Some _ -> document | None -> tree.Factory.ownerDocument)
+                    (fun () -> child.Bind tree)
+            else child.Bind tree
+            match document, child.Backing with
+            | Some doc, Some node when not (node.ownerDocument |> Option.exists (fun d -> obj.ReferenceEquals(d, doc))) ->
+                Browser.MutableDom.adoptInto tree.Factory doc node
+            | _ -> ()
             if isNull reference then Browser.MutableDom.appendChild parent child.Backing.Value
             else Browser.MutableDom.insertBefore parent child.Backing.Value reference.Backing.Value
         | None ->
@@ -1057,15 +1070,9 @@ let private insertElementNs (b: Builder) (name: string) (ns: Namespace) (attrs: 
             attrs |> List.map (fun (k, v) -> (if k = "definitionurl" then "definitionURL" else k), v)
         else attrs
     let node = tbElem name ns attrs
-    // Script-created notifications run when the node is inserted. A script
-    // parsed inside template.content must be marked inert before that insert,
-    // and stays inert even if script later moves into the document tree.
-    if ns = HTML && name = "script" && stackHas b "template" then
-        match b.Doc.Context with
-        | Some ctx ->
-            node.Bind ctx
-            node.Backing.Value.inertScript <- true
-        | None -> ()
+    // A script parsed inside template contents is not prepared (it is not connected; HTML
+    // "prepare the script element" step 7 returns before "already started" is set), so a clone or
+    // import of it, or the node itself, runs once inserted into a document with a browsing context.
     let parent, reference = appropriatePlace b
     parent.Children.InsertBefore(reference, node)
     push b node

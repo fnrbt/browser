@@ -360,7 +360,7 @@ let rec private toCascadeElement includeDescendants (node: DomNode) : Dom.Node =
                 MutableDom.effectiveChildren node |> List.map (toCascadeElement true)
             else
                 []
-        Dom.Element (tag, node.namespaceKind, Map.toList attrs, children)
+        Dom.Element (tag, node.namespaceKind, Map.toList (MutableDom.selectorAttrs node attrs), children)
 
 /// Intrinsic boxes never enter the document's published layout cache. The memo
 /// lives only for one synchronous layout, including its scrollbar negotiation.
@@ -391,7 +391,7 @@ let rec private projectDeep memo (node: DomNode) =
         let elem =
             match node.kind with
             | ElementNode (tag, attrs, _, _) ->
-                Dom.Element (tag, node.namespaceKind, Map.toList attrs, MutableDom.effectiveChildren node |> List.map (projectDeep memo))
+                Dom.Element (tag, node.namespaceKind, Map.toList (MutableDom.selectorAttrs node attrs), MutableDom.effectiveChildren node |> List.map (projectDeep memo))
             | _ -> toCascadeElement false node
         memo.Deep.[node.id] <- elem
         elem
@@ -2097,6 +2097,8 @@ let rec private layoutNodeInContext canonical projection
             // text from the selected <option> child (or the first one if none
             // explicitly selected). Our UA stylesheet hides <option> elements
             // so the select chrome must paint the chosen text itself.
+            // A form control renders its state (value, checkedness), not its default.
+            let attrs = MutableDom.renderedAttrs node attrs
             let attrs =
                 if tag = "select" && not (Map.containsKey "value" attrs) then
                     let rec optionText (n: DomNode) : string =
@@ -2111,7 +2113,7 @@ let rec private layoutNodeInContext canonical projection
                             | ElementNode (t, a, _, _) when t = "option" -> Some (a, c)
                             | _ -> None)
                     let chosen =
-                        options |> List.tryFind (fun (a, _) -> Map.containsKey "selected" a)
+                        options |> List.tryFind (fun (_, o) -> MutableDom.isSelected o)
                         |> Option.orElseWith (fun () -> List.tryHead options)
                     match chosen with
                     | Some (_, optNode) -> Map.add "value" ((optionText optNode).Trim()) attrs
@@ -2321,7 +2323,7 @@ let rec private layoutNodeInContext canonical projection
                     fun n ->
                         match n.kind with
                         | ElementNode (tag, attrs, _, _) ->
-                            Dom.Element (tag, n.namespaceKind, Map.toList attrs, MutableDom.effectiveChildren n |> List.map (toCascadeElement false))
+                            Dom.Element (tag, n.namespaceKind, Map.toList (MutableDom.selectorAttrs n attrs), MutableDom.effectiveChildren n |> List.map (toCascadeElement false))
                         | _ -> toCascadeElement false n
                 else toCascadeElement false
             let cascadeChildren = nodeChildren |> List.map projectSibling |> Array.ofList

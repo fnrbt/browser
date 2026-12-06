@@ -57,6 +57,30 @@ type MutationObserverState = {
     mutable Records: MutationRecordState list
 }
 
+/// A URLSearchParams object (URL Standard §6.2): its list of name-value pairs, and the update
+/// steps of the URL object it belongs to (None for one made by its constructor).
+[<SharedJsObject>]
+type UrlSearchParamsState = {
+    mutable List: (string * string) list
+    mutable Update: (unit -> unit) option
+}
+
+/// A URL object (URL Standard §6.1): its URL record and its query object.
+[<SharedJsObject>]
+type UrlState = {
+    mutable Url: WhatwgUrl.UrlRecord
+    Query: UrlSearchParamsState
+}
+
+/// A URLSearchParams iterator (WebIDL default iterator object): `Kind` 0 entries, 1 keys,
+/// 2 values; it reads the list as it is at each step.
+[<SharedJsObject>]
+type UrlSearchParamsIteratorState = {
+    Target: UrlSearchParamsState
+    Kind: int
+    mutable Index: int
+}
+
 /// A registered observer (DOM §4.3); a transient one has the registration it came from.
 type Registration = {
     Observer: MutationObserverState
@@ -89,6 +113,103 @@ module CeState =
     let precustomized = 4
     let custom = 5
 
+// ---- events (DOM §2, HTML §8.1.8) ------------------------------------------------------------
+
+/// An event listener (DOM §2.7). An event handler's listener (HTML §8.1.8.1) has `Handler` set
+/// and no callback: it runs the handler of its type of the target it is registered on.
+type Listener = {
+    Type: string
+    Callback: JsValue
+    Capture: bool
+    Passive: bool
+    Once: bool
+    Handler: bool
+    mutable Removed: bool
+}
+
+/// An entry of an event handler map (HTML §8.1.8.1): the handler's value (null or a callback),
+/// or the body of a content attribute not compiled yet, and the listener that runs it.
+type HandlerEntry = {
+    Name: string
+    mutable Value: JsValue
+    mutable Source: string option
+    /// The element whose content attribute `Source` is (the body or frameset for a handler
+    /// it reflects onto the window): its scope chain is the handler's.
+    mutable SourceElement: DomNode option
+    mutable Listener: Listener option
+}
+
+/// An event target's listener list, in registration order, and its event handler map.
+type Listeners = {
+    mutable List: Listener list
+    mutable Handlers: HandlerEntry list
+}
+
+/// The state of an event target that is not a node: an object of EventTarget or of AbortSignal
+/// (its own JS object), the window, and an object of the QuoteLang surface whose prototype chain
+/// reaches EventTarget.prototype (MediaSource, ...; its `Owner`).
+[<SharedJsObject>]
+type TargetState = {
+    Events: Listeners
+    /// The object the state is for; null when it is this record's own JS object.
+    Owner: JsValue
+    // AbortSignal (DOM §3.2).
+    IsSignal: bool
+    mutable Aborted: bool
+    mutable Reason: JsValue
+    mutable AbortAlgorithms: (unit -> unit) list
+    mutable Dependent: bool
+    mutable SourceSignals: TargetState list
+    mutable DependentSignals: TargetState list
+}
+
+let newTargetState (owner: JsValue) (isSignal: bool) : TargetState =
+    { Events = { List = []; Handlers = [] }; Owner = owner; IsSignal = isSignal
+      Aborted = false; Reason = JsInterop.undefined (); AbortAlgorithms = []
+      Dependent = false; SourceSignals = []; DependentSignals = [] }
+
+/// An event target.
+type Target =
+    | NodeTarget of DomNode
+    | ObjectTarget of TargetState
+
+/// An entry of an event's path (DOM §2.9): null stands for an absent target.
+type PathEntry = {
+    Item: Target
+    InvocationTarget: JsValue
+    InShadowTree: bool
+    ShadowAdjustedTarget: JsValue
+    RelatedTarget: JsValue
+    RootOfClosedTree: bool
+    /// The entry is the slot the event's target is assigned to, in a closed shadow tree.
+    SlotInClosedTree: bool
+}
+
+/// An Event (DOM §2.2). `Interfaces` are those it implements, most derived first; `Fields` the
+/// members of its init dictionary, converted (Event's subclasses answer their attributes from
+/// them).
+[<SharedJsObject>]
+type EventState = {
+    Interfaces: string list
+    mutable Type: string
+    mutable Target: JsValue
+    mutable RelatedTarget: JsValue
+    mutable CurrentTarget: JsValue
+    mutable Phase: int
+    mutable Bubbles: bool
+    mutable Cancelable: bool
+    Composed: bool
+    mutable StopPropagation: bool
+    mutable StopImmediate: bool
+    mutable Canceled: bool
+    mutable InPassiveListener: bool
+    mutable Dispatching: bool
+    mutable Trusted: bool
+    TimeStamp: float
+    Path: ResizeArray<PathEntry>
+    Fields: JsValue
+}
+
 type NodeState = {
     /// Names of attributes the bindings added, newest first: they follow the attributes the
     /// node was created with (which keep the tree's order).
@@ -99,6 +220,9 @@ type NodeState = {
     mutable ChildNodes: JsValue option
     mutable Children: JsValue option
     mutable ClassList: JsValue option
+    /// A select's options and selectedOptions.
+    mutable Options: JsValue option
+    mutable SelectedOptions: JsValue option
     mutable Attributes: JsValue option
     mutable Observers: Registration list
     mutable CeState: int
@@ -106,6 +230,15 @@ type NodeState = {
     /// The custom element reaction queue, oldest first.
     mutable CeReactions: Reaction list
     mutable IsValue: string option
+    /// Event listeners and handlers.
+    mutable Events: Listeners option
+    /// A form control's custom validity error message (HTML §4.10.20.3).
+    mutable CustomValidity: string
+    /// The control's ValidityState ([SameObject]).
+    mutable Validity: JsValue option
+    /// A dialog's return value and is-modal flag (HTML §4.11.4).
+    mutable ReturnValue: string
+    mutable Modal: bool
 }
 
 /// One world's DOM binding state.
@@ -139,6 +272,47 @@ type World = {
     /// What a protected call returns when the callee threw (after reporting it).
     mutable Failed: JsValue
     mutable ReportAndFail: JsValue
+    // Events.
+    /// The window's listeners and handlers.
+    Window: TargetState
+    /// The key under which an object of the QuoteLang surface keeps its TargetState.
+    mutable TargetKey: JsValue
+    mutable EventTargetPrototype: JsValue
+    /// The constructors of the event interfaces, for the events the host fires.
+    mutable EventConstructors: (string * JsValue) list
+    mutable Performance: JsValue
+    /// Set while an exception is reported (an error in an error handler is not reported again).
+    mutable ReportingError: bool
+    /// A function that returns undefined (what a call whose exception is dropped returns).
+    mutable Swallow: JsValue
+    /// Exceptions caught by `callReporting`, newest first, reported once the call has returned
+    /// (not from inside the catch, while the throwing frames are still being unwound).
+    mutable PendingErrors: JsValue list
+    /// Reports an exception (Events.reportError).
+    mutable Reporter: JsValue -> unit
+    /// The window's current event (HTML window.event): the event whose listener runs, or
+    /// undefined.
+    mutable CurrentEvent: JsValue
+    /// Set while the host runs a task (input, a lifecycle event): the JavaScript execution
+    /// context stack is empty outside the callbacks it calls, so a microtask checkpoint follows
+    /// each of them ("clean up after running script").
+    mutable HostTask: bool
+    /// Callbacks of listeners running, outermost first counted.
+    mutable CallbackDepth: int
+    /// Follows a hyperlink (the activation behaviour of an `a` or `area` element with href):
+    /// set by the host.
+    mutable FollowHyperlink: DomNode -> unit
+    /// Performs a microtask checkpoint: set by the host.
+    mutable MicrotaskCheckpoint: unit -> unit
+    /// The elements whose click() runs (HTML "click in progress flag").
+    mutable ClickInProgress: DomNode list
+    /// Navigates for a form submission (method "get" or "post", the action as the form gives
+    /// it, the content type and the body; for get the body is the query): set by the host.
+    mutable SubmitForm: string -> string -> string -> string -> unit
+    /// Forms whose submit event is being fired ("firing submission events").
+    mutable FiringSubmission: DomNode list
+    /// Forms whose entry list is being constructed ("constructing entry list").
+    mutable ConstructingEntryList: DomNode list
 }
 
 let mutable private current: World option = None
@@ -152,6 +326,12 @@ let prototypeNamed (name: string) : JsValue =
     | Some (_, p) -> p
     | None -> Binding.prototypeOf (world ()).Realm name
 
+/// A URLSearchParams object with the list (no URL object yet).
+let newUrlSearchParams (list: (string * string) list) : UrlSearchParamsState =
+    let state = { List = list; Update = None }
+    Binding.setPrototype (world ()).Realm (JsInterop.ofShared state) (prototypeNamed "URLSearchParams")
+    state
+
 let tryNodeState (node: DomNode) : NodeState option =
     match node.bindingState with
     | Some state -> Some (unbox<NodeState> state)
@@ -163,9 +343,10 @@ let nodeState (node: DomNode) : NodeState =
     | None ->
         let state =
             { AttributeOrder = []; AttributeNames = []; AttrObjects = []
-              ChildNodes = None; Children = None; ClassList = None; Attributes = None
+              ChildNodes = None; Children = None; ClassList = None; Options = None; SelectedOptions = None; Attributes = None
               Observers = []
-              CeState = CeState.unset; CeDefinition = None; CeReactions = []; IsValue = None }
+              CeState = CeState.unset; CeDefinition = None; CeReactions = []; IsValue = None; Events = None
+              CustomValidity = ""; Validity = None; ReturnValue = ""; Modal = false }
         node.bindingState <- Some (box state)
         state
 
@@ -212,6 +393,14 @@ let documentOf (node: DomNode) =
         | Some document -> document
         | None -> node
 
+/// DOM "is an HTML document": a document whose type is "html" (every document but one
+/// DOMImplementation.createDocument made, and the copies and template documents of such).
+let isHtmlDocument (document: DomNode) = not document.xmlDocument
+
+/// "In the HTML namespace and its node document is an HTML document": the elements whose tag and
+/// attribute names fold case (tagName, getAttribute, getElementsByTagName).
+let isHtmlElementInHtmlDocument (node: DomNode) = isHtmlElement node && isHtmlDocument (documentOf node)
+
 /// Advances the collections' version (their cached items are recomputed when next read).
 let changed () =
     let w = world ()
@@ -223,7 +412,13 @@ let callReporting (fn: JsValue) (thisArg: JsValue) (values: JsValue list) : JsVa
     let w = world ()
     let array = JsInterop.newArray values.Length
     values |> List.iteri (fun i v -> JsInterop.setIndex array i v)
-    JsInterop.invokeCatching fn thisArg array w.ReportAndFail
+    let result = JsInterop.invokeCatching fn thisArg array w.ReportAndFail
+    if JsInterop.strictEquals result w.Failed then
+        while not w.PendingErrors.IsEmpty do
+            let error = List.head w.PendingErrors
+            w.PendingErrors <- List.tail w.PendingErrors
+            w.Reporter error
+    result
 
 let failed (value: JsValue) = JsInterop.strictEquals value (world ()).Failed
 

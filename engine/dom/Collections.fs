@@ -22,6 +22,9 @@ module Kind =
     let byName = 6
     let attributes = 7
     let tokens = 8
+    /// HTMLOptionsCollection (a select's options) and a select's selectedOptions.
+    let options = 9
+    let selectedOptions = 10
 
 [<SharedJsObject>]
 type CollectionState = {
@@ -71,7 +74,8 @@ let private attributeOf (element: DomNode) (name: string) = getAttribute element
 
 let private refresh (state: CollectionState) =
     let w = world ()
-    if state.Version <> w.Version && state.Kind <> Kind.staticList then
+    // selectedOptions follows the options' selectedness, which no tree version counts.
+    if (state.Version <> w.Version || state.Kind = Kind.selectedOptions) && state.Kind <> Kind.staticList then
         state.Version <- w.Version
         let items = ResizeArray<DomNode>()
         let root = state.Root
@@ -92,7 +96,7 @@ let private refresh (state: CollectionState) =
             else
                 let lower = key.ToLowerInvariant()
                 descendants root (fun e ->
-                    if isHtmlElement e then qualifiedNameOf e = lower else qualifiedNameOf e = key) items
+                    if isHtmlElementInHtmlDocument e then qualifiedNameOf e = lower else qualifiedNameOf e = key) items
         elif kind = Kind.byTagNameNS then
             let key = state.Key
             descendants root (fun e ->
@@ -112,6 +116,10 @@ let private refresh (state: CollectionState) =
             descendants root (fun e -> isHtmlElement e && attributeOf e "name" = Some key) items
         elif kind = Kind.tokens then
             state.Tokens <- orderedSet (attributeOf root state.Key |> Option.defaultValue "")
+        elif kind = Kind.options then
+            for o in Selects.optionsOf root do items.Add o
+        elif kind = Kind.selectedOptions then
+            for o in Selects.selectedOptions root do items.Add o
         state.Items <- items
 
 let length (state: CollectionState) =
@@ -183,6 +191,11 @@ let private indexed (state: CollectionState) (index: int) : JsValue =
         | Some node -> JsInterop.ofShared node
         | None -> JsInterop.undefined ()
 
+/// An HTMLCollection (or HTMLOptionsCollection).
+let isHtmlCollection (state: CollectionState) =
+    state.Kind = Kind.children || state.Kind = Kind.byTagName || state.Kind = Kind.byTagNameNS
+    || state.Kind = Kind.byClassName || state.Kind = Kind.options || state.Kind = Kind.selectedOptions
+
 /// The value a (non-index) name of the collection has, or undefined: HTMLCollection's named
 /// items, NamedNodeMap's attributes by qualified name.
 let private named (state: CollectionState) (target: JsValue) (key: JsValue) : JsValue =
@@ -192,8 +205,7 @@ let private named (state: CollectionState) (target: JsValue) (key: JsValue) : Js
         if List.contains name (Attributes.names state.Root) && not (JsInterop.has target name) then
             Attributes.attrNode state.Root name
         else JsInterop.undefined ()
-    elif state.Kind = Kind.children || state.Kind = Kind.byTagName || state.Kind = Kind.byTagNameNS
-         || state.Kind = Kind.byClassName then
+    elif isHtmlCollection state then
         let name = JsInterop.toString key
         if JsInterop.has target name then JsInterop.undefined ()
         else
@@ -216,6 +228,44 @@ let private descriptor (value: JsValue) (enumerable: bool) =
     JsInterop.set d "enumerable" (JsInterop.ofBoolean enumerable)
     JsInterop.set d "configurable" (JsInterop.ofBoolean true)
     d
+
+/// The select of an HTMLOptionsCollection gets `count` new option elements, at its end.
+let appendNewOptions (state: CollectionState) (count: int) =
+    let w = world ()
+    let ctx = w.Ctx
+    let document = documentOf state.Root
+    for _ in 1 .. count do
+        let option = Reactions.createElement ctx document "option" (Some htmlNamespace) None true
+        Tree.insert ctx option state.Root None false
+
+/// Removes the option at the index (if any) from its parent.
+let removeOptionAt (state: CollectionState) (index: int) =
+    match itemAt state index with
+    | Some option -> Tree.remove option false
+    | None -> ()
+
+/// HTMLOptionsCollection's indexed setter (HTML §2.6.4.2): null removes the option at the
+/// index; an option past the end is appended after new empty options filling the gap; one
+/// within replaces the option there.
+let private setOption (state: CollectionState) (index: int) (value: JsValue) =
+    if JsInterop.isNullOrUndefined value then removeOptionAt state index
+    else
+        match JsInterop.tryShared<DomNode> value with
+        | Some option when isHtmlElement option && localNameOf option = "option" ->
+            let count = length state
+            let n = index - count
+            if n > 0 then appendNewOptions state n
+            if n >= 0 then Tree.preInsert (world ()).Ctx "appendChild" option state.Root None |> ignore
+            else
+                match itemAt state index with
+                | Some existing ->
+                    match treeParent existing with
+                    | Some parent -> Tree.replace (world ()).Ctx existing option parent |> ignore
+                    | None -> ()
+                | None -> ()
+        | _ ->
+            Binding.typeError<unit>
+                "Failed to set an indexed property on 'HTMLOptionsCollection': parameter 2 is not of type 'HTMLOptionElement'."
 
 /// The handler prototype: get, has, ownKeys, getOwnPropertyDescriptor, set, defineProperty,
 /// deleteProperty.
@@ -255,8 +305,7 @@ let createTraps () : JsValue =
         let count = length state
         let names =
             if state.Kind = Kind.attributes then Attributes.names state.Root
-            elif state.Kind = Kind.children || state.Kind = Kind.byTagName || state.Kind = Kind.byTagNameNS
-                 || state.Kind = Kind.byClassName then supportedNames state
+            elif isHtmlCollection state then supportedNames state
             else []
         let own = Binding.callWith (reflect "ownKeys") (JsInterop.undefined ()) [ target ]
         let ownCount = JsInterop.arrayLength own
@@ -272,10 +321,15 @@ let createTraps () : JsValue =
             JsInterop.setIndex keys n (JsInterop.getIndex own i)
             n <- n + 1
         keys))
-    // Indices and names are read-only: assigning one does nothing (a TypeError in strict code).
+    // Indices and names are read-only: assigning one does nothing (a TypeError in strict code);
+    // an HTMLOptionsCollection's indices have a setter.
     JsInterop.set traps "set" (JsInterop.export4 "set" 4 (fun handler _ target key value receiver ->
         let state = stateOfHandler handler
-        if indexOfKey key >= 0 || not (Binding.isUndefined (named state target key)) then JsInterop.ofBoolean false
+        let index = indexOfKey key
+        if index >= 0 && state.Kind = Kind.options then
+            Reactions.scope (fun () -> setOption state index value)
+            JsInterop.ofBoolean true
+        elif index >= 0 || not (Binding.isUndefined (named state target key)) then JsInterop.ofBoolean false
         else Binding.callWith (reflect "set") (JsInterop.undefined ()) [ target; key; value; receiver ]))
     JsInterop.set traps "defineProperty" (JsInterop.export3 "defineProperty" 3 (fun handler _ target key desc ->
         let state = stateOfHandler handler
@@ -348,6 +402,26 @@ let byClassName (root: DomNode) (classNames: string) =
 
 let byName (root: DomNode) (name: string) =
     create "NodeList" Kind.byName root name None (ResizeArray<DomNode>())
+
+/// A select's options ([SameObject]: an HTMLOptionsCollection).
+let options (select: DomNode) : JsValue =
+    let state = nodeState select
+    match state.Options with
+    | Some list -> list
+    | None ->
+        let list = create "HTMLOptionsCollection" Kind.options select "" None (ResizeArray<DomNode>())
+        state.Options <- Some list
+        list
+
+/// A select's selectedOptions ([SameObject]).
+let selectedOptions (select: DomNode) : JsValue =
+    let state = nodeState select
+    match state.SelectedOptions with
+    | Some list -> list
+    | None ->
+        let list = create "HTMLCollection" Kind.selectedOptions select "" None (ResizeArray<DomNode>())
+        state.SelectedOptions <- Some list
+        list
 
 /// attributes ([SameObject]).
 let attributes (element: DomNode) : JsValue =

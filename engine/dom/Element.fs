@@ -22,13 +22,13 @@ let get_localName (self: DomNode) = localNameOf self
 
 let get_tagName (self: DomNode) =
     let tag = qualifiedNameOf self
-    if isHtmlElement self then tag.ToUpperInvariant() else tag
+    if isHtmlElementInHtmlDocument self then tag.ToUpperInvariant() else tag
 
 // ---- attributes ---------------------------------------------------------------------------------
 
 /// The name an attribute method looks for: lowercased on an HTML element.
 let private attributeKey (self: DomNode) (qualifiedName: string) =
-    if isHtmlElement self then qualifiedName.ToLowerInvariant() else qualifiedName
+    if isHtmlElementInHtmlDocument self then qualifiedName.ToLowerInvariant() else qualifiedName
 
 let hasAttributes (self: DomNode) = not (Attributes.names self).IsEmpty
 
@@ -254,3 +254,6 @@ let insertAdjacentHTML (ctx: VmDom.Context) (self: DomNode) (position: string) (
     let nodes = fragment.children
     Tree.preInsert ctx "insertAdjacentHTML" fragment parent reference |> ignore
     upgradeDisconnected nodes
+
+/// assignedSlot (DOM §4.2.9, Slottable): the slot it is assigned to, unless in a closed tree.
+let get_assignedSlot (self: DomNode) = Events.slotOf self

@@ -17,6 +17,9 @@ type Realm = {
     /// Interfaces whose interface object and prototype F# creates even when a global of the
     /// name exists (the QuoteLang surface publishes one class under several names).
     Owned: string list
+    /// [LegacyUnforgeable] attributes (WebIDL §3.7.6): interface, name, accessor descriptor;
+    /// defined on every instance (`applyUnforgeable`), not on the prototype.
+    Unforgeable: ResizeArray<string * string * JsValue>
 }
 
 let private call (fn: JsValue) (receiver: JsValue) (values: JsValue list) =
@@ -65,7 +68,8 @@ let createRealm (owned: string list) : Realm =
       DefineProperty = JsInterop.get objectCtor "defineProperty"
       SetPrototypeOf = JsInterop.get objectCtor "setPrototypeOf"
       ToStringTag = JsInterop.get (JsInterop.get globalObject "Symbol") "toStringTag"
-      Owned = owned }
+      Owned = owned
+      Unforgeable = ResizeArray<string * string * JsValue>() }
 
 let setPrototype (realm: Realm) (target: JsValue) (prototype: JsValue) =
     call realm.SetPrototypeOf realm.ObjectCtor [ target; prototype ] |> ignore
@@ -81,21 +85,39 @@ let defineValueKey (realm: Realm) (target: JsValue) (key: JsValue) (value: JsVal
 let defineValue realm target (name: string) value writable enumerable configurable =
     defineValueKey realm target (JsInterop.ofString name) value writable enumerable configurable
 
+let private isObject (value: JsValue) =
+    let kind = JsInterop.valueKind value
+    kind = 6 || kind = 7 || kind = 8
+
+let private getPrototypeOf (realm: Realm) (value: JsValue) =
+    call (JsInterop.get realm.ObjectCtor "getPrototypeOf") realm.ObjectCtor [ value ]
+
 /// The interface object and prototype of an interface; returns the prototype. An existing
 /// global of the name (an interface the QuoteLang surface still defines) is reused unless the
 /// realm owns the name, so prototype chains and identities the rest of that surface relies on
-/// stay as they are while the interface moves member by member.
+/// stay as they are while the interface moves member by member; when F# has the constructor,
+/// a new interface object takes the existing one's place, with the existing prototype.
+/// `construct` gets the constructor's `this` (the object `new` made, whose prototype is that of
+/// the new target) and the arguments array.
 let defineInterface (realm: Realm) (name: string) (parent: string option) (length: int)
-                    (construct: (JsValue -> JsValue) option) : JsValue =
+                    (construct: (JsValue -> JsValue -> JsValue) option) : JsValue =
     let existing = JsInterop.get realm.Global name
+    let makeCtor () =
+        JsInterop.export name length (fun this args ->
+            match construct with
+            | Some make -> make this args
+            | None -> typeError<JsValue> "Illegal constructor")
     if JsInterop.isCallable existing && not (List.contains name realm.Owned) then
-        JsInterop.get existing "prototype"
+        let prototype = JsInterop.get existing "prototype"
+        if construct.IsSome then
+            let ctor = makeCtor ()
+            setPrototype realm ctor (getPrototypeOf realm existing)
+            defineValue realm ctor "prototype" prototype false false false
+            defineValue realm prototype "constructor" ctor true false true
+            defineValue realm realm.Global name ctor true false true
+        prototype
     else
-        let ctor =
-            JsInterop.export name length (fun _ args ->
-                match construct with
-                | Some make -> make args
-                | None -> typeError<JsValue> "Illegal constructor")
+        let ctor = makeCtor ()
         let prototype = JsInterop.newObject ()
         match parent with
         | Some parentName ->
@@ -109,6 +131,26 @@ let defineInterface (realm: Realm) (name: string) (parent: string option) (lengt
         defineValueKey realm prototype realm.ToStringTag (JsInterop.ofString name) false false true
         defineValue realm realm.Global name ctor true false true
         prototype
+
+/// What a constructor returns: the object its implementation made, with the prototype of the
+/// new target (a subclass's, for `class X extends Event`). Called without `new`, a TypeError.
+let constructed (realm: Realm) (this: JsValue) (value: JsValue) : JsValue =
+    if not (isObject this) || JsInterop.strictEquals this realm.Global then
+        typeError<JsValue> "Please use the 'new' operator, this DOM object constructor cannot be called as a function."
+    else
+        let prototype = getPrototypeOf realm this
+        if not (JsInterop.strictEquals (getPrototypeOf realm value) prototype) then setPrototype realm value prototype
+        value
+
+/// A dictionary argument (WebIDL §3.2.18): undefined, null or an object.
+let dictionary (iface: string) (value: JsValue) : JsValue =
+    let kind = JsInterop.valueKind value
+    if kind <= 1 || isObject value then value
+    else typeError<JsValue> ("Failed to construct '" + iface + "': The provided value is not of type '" + iface + "Init'.")
+
+/// A member of a dictionary argument; undefined when absent.
+let dictionaryValue (init: JsValue) (name: string) : JsValue =
+    if isObject init then JsInterop.get init name else JsInterop.undefined ()
 
 /// The prototype of an installed interface.
 let prototypeOf (realm: Realm) (name: string) =
@@ -156,6 +198,21 @@ let attribute (realm: Realm) (prototype: JsValue) (name: string)
     JsInterop.set descriptor "enumerable" (JsInterop.ofBoolean true)
     JsInterop.set descriptor "configurable" (JsInterop.ofBoolean true)
     call realm.DefineProperty realm.ObjectCtor [ prototype; JsInterop.ofString name; descriptor ] |> ignore
+
+/// A [LegacyUnforgeable] attribute of `iface`: an accessor (enumerable, not configurable) each
+/// instance gets as an own property when it is made (`applyUnforgeable`); one getter for all.
+let unforgeableAttribute (realm: Realm) (iface: string) (name: string) (getter: JsValue -> JsValue) =
+    let descriptor = JsInterop.newObject ()
+    JsInterop.set descriptor "get" (JsInterop.export0 ("get " + name) 0 (fun this _ -> getter this))
+    JsInterop.set descriptor "enumerable" (JsInterop.ofBoolean true)
+    JsInterop.set descriptor "configurable" (JsInterop.ofBoolean false)
+    realm.Unforgeable.Add((iface, name, descriptor))
+
+/// Defines the [LegacyUnforgeable] attributes of the interfaces an instance implements on it.
+let applyUnforgeable (realm: Realm) (interfaces: string list) (instance: JsValue) =
+    for (iface, name, descriptor) in realm.Unforgeable do
+        if List.contains iface interfaces then
+            call realm.DefineProperty realm.ObjectCtor [ instance; JsInterop.ofString name; descriptor ] |> ignore
 
 // ---- arguments ----------------------------------------------------------------------------
 
@@ -222,6 +279,9 @@ let ofNodeOption (node: DomNode option) =
 // ---- WebIDL conversions ---------------------------------------------------------------------
 
 let toDOMString (value: JsValue) = JsInterop.toString value
+
+/// USVString (WebIDL §3.2.11): ToString, then every lone surrogate becomes U+FFFD.
+let toUSVString (value: JsValue) = Browser.WhatwgUrl.toScalarValues (JsInterop.toString value)
 
 let toDOMStringLegacyNull (value: JsValue) =
     if JsInterop.strictEquals value (JsInterop.nullValue ()) then "" else JsInterop.toString value

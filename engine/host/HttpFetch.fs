@@ -1458,12 +1458,15 @@ let private fetchByteSegmentsWithRequestBody (url: string) (httpMethod: string) 
 let fetchBytesWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * byte[] * string option =
     fetchBytesWithRequestBody url httpMethod headers (body |> Option.map TextRequestBody)
 
+/// A request with a body of bytes (a form submission's multipart body).
+let fetchBytesWithBinaryBody (url: string) (httpMethod: string) (headers: (string*string) list) (body: byte[]) : int * byte[] * string option =
+    fetchBytesWithRequestBody url httpMethod headers (Some (SegmentedRequestBody [ ArraySegment<byte>(body) ]))
+
 let fetchByteSegmentsWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * ArraySegment<byte> list * string option =
     fetchByteSegmentsWithRequestBody url httpMethod headers (body |> Option.map TextRequestBody) CancellationToken.None
 
 let private resolveAbstractRequestUrl (baseUrl: string option) (url: string) : string =
     if String.IsNullOrWhiteSpace url then url
-    elif Browser.UrlResolver.isAbsoluteUrl url then url
     else
         match baseUrl with
         | Some baseUrl when not (String.IsNullOrWhiteSpace baseUrl) ->

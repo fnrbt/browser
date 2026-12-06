@@ -31,7 +31,10 @@ run() { systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 timeout
 # Such a line counts as a pass in both runs, as in tools/gc-stress-gate.sh; the
 # "Results:" totals are not compared for the same reason (every test line is).
 verdicts() {
-  grep -a '^PASS$\|^FAIL\|^ERROR\|  PASS$\|  FAIL\|  ERROR' "$1" \
+  # A verdict is printed after the test name, on its line or on a line of its own when the
+  # test wrote output first; keep only the verdict so the two runs compare line by line.
+  grep -a '^PASS$\|^FAIL\|^ERROR\|^  .* PASS$\|  FAIL\|  ERROR' "$1" \
+    | sed -E 's/^  .* PASS$/PASS/; s/^  .*  (FAIL|ERROR)/\1/' \
     | sed -E 's/^(.*)FAIL: expected (.*), got \2; ic_slow_get=.*$/\1PASS/; s/0x[0-9A-Fa-f]+/0x?/g; s/[0-9]+(\.[0-9]+)? ?ms/?ms/g' | cut -c1-240
 }
 status=0

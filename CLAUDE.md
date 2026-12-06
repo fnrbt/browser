@@ -151,7 +151,9 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   old space (outside the nursery the previous collection evacuated) must start an object (FATAL reason 10, with the
   root frame, its frame pointer and return address, and the value's first words). An object this collection already
   copied (its header is the forwarding marker 7: another root reached it first) counts as an object start when its
-  copy is one. The stress gates set it.
+  copy is one. On a nursery collection it also scans every shape block below the shape-scan mark and reports a
+  property name in the nursery there (FATAL reason 11, with the block, the name slot and the value; see "Shape blocks"
+  below). The stress gates set it.
   What keeps code safe, and how each rule is enforced:
   * Value kinds: roots are precise by construction. A LowIR register is `VReg = { Id; Kind; Source }`
     (compiler/IR/LowIR.fs): Kind Value / Ref / Int / RawAddr / Float, Source Stated (Pending until its label is built).
@@ -246,6 +248,17 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     expandos live in a plain object (null prototype) in the expando slot after its bytecode; internal properties
     (`JsHeap.internalGet` / `internalSet`: the index tables of a Map / Set with 8 keys or more) in the object's own dyn map.
     Symbol keys are `@@s<id>`: the id comes from `symbol_alloc` (a counter in a context slot), never from an address.
+  * Shape blocks. A descriptor's property name is written only into a shape block created since the last collection
+    (a block just taken from ShapeCount; names copied from a parent shape included), never into an existing block.
+    After every collection the collector stores ShapeCount in counter slot 184 (`gcShapeScanFromSlot`, the shape-scan
+    mark); a nursery collection scans the name slots of the blocks from the mark up to ShapeCount only, since the
+    blocks below it can hold no young name. A full collection scans every block, and rewinding the shape table
+    (`clearShapeTableRange`: a world reset, `ResetForNavigation`; the table reset) sets the mark to 0
+    (`Builtins.shapeTableRewound`), so the next collection scans everything. `JS_GC_VERIFY` scans every block and
+    ends the process with FATAL reason 11 on a young name below the mark. Code that writes a name into an existing
+    block must call `Builtins.shapeTableRewound ()` (or this rule changes). Before the mark, every nursery collection
+    read all blocks: 3.5 MB with the DOM bindings' 3492 shapes, 280 us of a 298 us median pause under
+    `JS_GC_STRESS=4096` (21 us of 39 us with the mark).
 - Gates on branch `gc-gaps-2` (2026-11-02): conformance total=861 pass=817 xfail=44; HL pass=403 xfail=453 skipped=5;
   --test sim 259/262, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 434/436; stress gate 4096, 16384, 65536
   status=0; DOM leg 65536 status=0 (4096: see the DOM leg); small-heap 11/11; test-cps 0 FAIL; FCS sweep rows=155 WRONG=0; --browse

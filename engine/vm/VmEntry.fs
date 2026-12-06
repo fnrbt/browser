@@ -124,26 +124,34 @@ module private DocumentRuntime =
             | 2 -> Error (failure r)
             | _ -> failwith "Unexpected text query response")
 
-    let resolve baseUrl url =
-        query (fun w -> w.Byte 1; writeString w baseUrl; writeString w url) (fun r ->
-            match r.Byte () with
-            | 1 -> readString r
-            | 2 -> failwith (failure r)
-            | _ -> failwith "Unexpected URL query response")
+    /// URL resolution, in the VM: the URL Standard parser (engine/WhatwgUrl.fs) the host's
+    /// resolver also uses; no host query.
+    let resolve (baseUrl: string) (url: string) =
+        if baseUrl.Trim() = "" then url else WhatwgUrl.resolveOrKeep baseUrl url
 
-    let private queryLocationComponent url part =
-        query (fun w -> w.Byte 17; writeString w url; writeInt w part) (fun r ->
-            match r.Byte () with
-            | 1 -> readString r
-            | 2 -> failwith (failure r)
-            | _ -> failwith "Unexpected URL component response")
+    /// A component of the document's URL (1 href, 2 protocol, 3 host, 4 hostname, 5 port,
+    /// 6 pathname, 7 search, 8 hash, 9 origin), by the URL Standard (engine/WhatwgUrl.fs, the
+    /// parser of the URL binding), in the VM.
+    let private urlComponent (url: string) part =
+        match WhatwgUrl.parse url None with
+        | None -> ""
+        | Some r ->
+            match part with
+            | 2 -> WhatwgUrl.getProtocol r
+            | 3 -> WhatwgUrl.getHost r
+            | 4 -> WhatwgUrl.getHostname r
+            | 5 -> WhatwgUrl.getPort r
+            | 6 -> WhatwgUrl.getPathname r
+            | 7 -> WhatwgUrl.getSearch r
+            | 8 -> WhatwgUrl.getHash r
+            | 9 -> WhatwgUrl.origin r
+            | _ -> ""
 
     let locationComponent (doc: VmDocument.Document) part =
-        // Query 17 returns the URL itself for href; all other supported parts use
-        // the host's URI parser. Cache only its answers, below JS getter dispatch.
         if part = 1 then doc.Url
-        elif part < 2 || part > 9 then queryLocationComponent doc.Url part
+        elif part < 2 || part > 9 then ""
         else
+            // Cached per URL (VmDocument.updateUrl clears it).
             let parts =
                 match doc.LocationParts with
                 | Some parts -> parts
@@ -155,7 +163,7 @@ module private DocumentRuntime =
             match parts.[slot] with
             | Some value -> value
             | None ->
-                let value = queryLocationComponent doc.Url part
+                let value = urlComponent doc.Url part
                 parts.[slot] <- Some value
                 value
 
@@ -550,25 +558,25 @@ module private DocumentJs =
         invoke doc "executeScript" arguments |> JsInterop.toBoolean
 
     let private executePageScript doc source isModule url =
-        let arguments = JsInterop.newArray (if isModule then 2 else 1)
+        let arguments = JsInterop.newArray 2
         let value =
             match source with
             | VmDocument.ScriptText text -> JsInterop.ofString text
             | VmDocument.ScriptBuffer chain -> JsInterop.ofInt chain
         JsInterop.setIndex arguments 0 value
-        if isModule then JsInterop.setIndex arguments 1 (JsInterop.ofString url)
+        // The module's URL; for a classic script the URL its errors are reported with.
+        JsInterop.setIndex arguments 1 (JsInterop.ofString url)
         // Custom element reactions waiting in the backup element queue run before a script
         // (HTML "execute the script element": the parser's "perform a microtask checkpoint").
         Browser.DomBindings.Reactions.flushBackup ()
         invoke doc (if isModule then "executeModuleScript" else "executePageScript") arguments
         |> JsInterop.toBoolean
 
-    let private lifecycle doc target eventType bubbles =
-        let arguments = JsInterop.newArray 3
-        JsInterop.setIndex arguments 0 target
-        JsInterop.setIndex arguments 1 (JsInterop.ofString eventType)
-        JsInterop.setIndex arguments 2 (JsInterop.ofBoolean bubbles)
-        invoke doc "dispatchLifecycle" arguments |> ignore
+    let private lifecycle (doc: VmDocument.Document) target eventType bubbles =
+        ignore doc
+        let saved = Browser.DomBindings.Events.enterHostTask ()
+        try Browser.DomBindings.Events.dispatchLifecycle target eventType bubbles
+        finally Browser.DomBindings.Events.leaveHostTask saved
 
     let rec private containsNode id nodes =
         match nodes with
@@ -648,7 +656,7 @@ module private DocumentJs =
           ScriptAttached = VmDocument.scriptAttached doc (executeScript doc)
           ScriptReadyState = VmDocument.scriptReadyState doc
           UrlChanged = fun relative ->
-              let absolute = DocumentRuntime.resolve doc.Url relative
+              let absolute = DocumentRuntime.resolve (VmDocument.documentBaseUrl doc) relative
               VmDocument.updateUrl doc absolute
               absolute
           LocationComponent = fun part -> DocumentRuntime.locationComponent doc part
@@ -669,10 +677,61 @@ module private DocumentJs =
         doc.Operations <- Some operations
         JsInterop.set (JsInterop.globalThis()) "__browserVmDomOperations" operations
 
+    /// Set while the host dispatches an input event: a link the DOM activates meanwhile is
+    /// followed in the input's result.
+    let mutable private inInput = false
+    let mutable private inputLinks : MutableDom.DomNode list = []
+
+    /// The activation behaviour of a link (Events.fs): in an input, the input's result follows
+    /// it; otherwise (a script's click) location.assign does.
+    let private followHyperlink (doc: VmDocument.Document) (node: MutableDom.DomNode) =
+        if inInput then inputLinks <- node :: inputLinks
+        else
+            match MutableDom.getAttribute node "href" with
+            | Some href ->
+                let url = doc.Host.Resolve (VmDocument.documentBaseUrl doc) href
+                let location = JsInterop.get (JsInterop.globalThis()) "location"
+                let assign = JsInterop.get location "assign"
+                if JsInterop.isCallable assign then
+                    let arguments = JsInterop.newArray 1
+                    JsInterop.setIndex arguments 0 (JsInterop.ofString url)
+                    JsInterop.invoke assign location arguments |> ignore
+            | None -> ()
+
+    /// A form submission (Events.submitForm): the action resolved against the document's base
+    /// URL (empty: the document's URL); GET replaces the URL's query with the entry list, POST
+    /// sends it as the body. The host navigates (query 23).
+    let private submitForm (doc: VmDocument.Document) (httpMethod: string) (action: string) (contentType: string) (body: string) =
+        let resolved = if action = "" then doc.Url else doc.Host.Resolve (VmDocument.documentBaseUrl doc) action
+        let url =
+            if httpMethod = "get" && not (resolved.StartsWith("javascript:", System.StringComparison.OrdinalIgnoreCase)) then
+                let hashAt = resolved.IndexOf('#')
+                let withoutFragment = if hashAt >= 0 then resolved.Substring(0, hashAt) else resolved
+                let fragment = if hashAt >= 0 then resolved.Substring(hashAt) else ""
+                let queryAt = withoutFragment.IndexOf('?')
+                (if queryAt >= 0 then withoutFragment.Substring(0, queryAt) else withoutFragment) + "?" + body + fragment
+            else resolved
+        DocumentRuntime.query
+            (fun w ->
+                w.Byte 23
+                VmWire.writeString w httpMethod
+                VmWire.writeString w url
+                VmWire.writeString w contentType
+                VmWire.writeString w body)
+            (fun r ->
+                match r.Byte () with
+                | 9 -> ()
+                | 2 -> failwith (VmWire.readString r)
+                | _ -> failwith "Unexpected form submission response")
+
     let finishInstall doc =
         let ctx = context doc
         VmDom.finishInstall ctx (table doc)
         Browser.DomBindings.Install.install ctx
+        let world = Browser.DomBindings.Types.world ()
+        world.MicrotaskCheckpoint <- fun () -> invoke0 doc "drainMicrotasks"
+        world.FollowHyperlink <- followHyperlink doc
+        world.SubmitForm <- submitForm doc
         JsInterop.delete (JsInterop.globalThis()) "__browserVmDomOperations" |> ignore
 
     let lifecycleEvents (doc: VmDocument.Document) =
@@ -859,20 +918,28 @@ module private DocumentJs =
                 JsInterop.set details "shiftKey" (JsInterop.ofBoolean shift)
                 JsInterop.set details "ctrlKey" (JsInterop.ofBoolean ctrl)
             | _ -> ()
-            let arguments = JsInterop.newArray 2
-            JsInterop.setIndex arguments 0 (JsInterop.ofShared target)
-            JsInterop.setIndex arguments 1 details
-            invoke doc "dispatchInput" arguments |> JsInterop.toBoolean
+            Browser.DomBindings.Events.dispatchInput target details
         prepareLayout doc
-        let result = VmDocument.inputWithEvents doc (fun () -> DocumentRuntime.mark 5) dispatch event
+        let saved = Browser.DomBindings.Events.enterHostTask ()
+        inInput <- true
+        inputLinks <- []
+        let mutable result =
+            try VmDocument.inputWithEvents doc (fun () -> DocumentRuntime.mark 5) true
+                    Browser.DomBindings.Events.implicitSubmission dispatch event
+            finally
+                inInput <- false
+                Browser.DomBindings.Events.leaveHostTask saved
+        // The links the clicks activated.
+        for node in List.rev inputLinks do
+            match VmDocument.followHyperlink doc (Some node) with
+            | Some url, _ -> result <- { result with Navigate = Some url; Handled = true }
+            | None, Some y -> result <- { result with ScrollY = Some y; Handled = true }
+            | None, None -> ()
+        inputLinks <- []
         if doc.HashChanged then
             doc.HashChanged <- false
             for eventType in [ "popstate"; "hashchange" ] do
-                let arguments = JsInterop.newArray 3
-                JsInterop.setIndex arguments 0 (JsInterop.globalThis())
-                JsInterop.setIndex arguments 1 (JsInterop.ofString eventType)
-                JsInterop.setIndex arguments 2 (JsInterop.ofBoolean false)
-                invoke doc "dispatchLifecycle" arguments |> ignore
+                lifecycle doc (JsInterop.globalThis()) eventType false
         DocumentRuntime.mark 6
         let version = doc.InvalidationVersion
         microtaskCheckpoint doc

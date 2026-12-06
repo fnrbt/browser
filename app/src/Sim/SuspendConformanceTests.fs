@@ -1384,6 +1384,28 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     c "class-private" "private-cross-script-subclass" """class Base{#x=1; getX(){return this.#x} static hasX(o){return #x in o}} globalThis.Base=Base; (0,eval)("class D extends Base{#y=2; getY(){return this.#y}} globalThis.D=D; class S{#z=3} globalThis.S=S"); var d=new D(); var r=[d.getX(),d.getY(),Base.hasX(d),Base.hasX(new S())]; try{Base.prototype.getX.call(new S()); r.push('no')}catch(e){r.push(e instanceof TypeError)} log(r.join())""" "1,2,true,false,true"
     c "class-private" "private-names-per-class-evaluation" """function mk(){return class{#p=1; static has(o){return #p in o} static get(o){return o.#p}}} var A=mk(),B=mk(); var r=[B.has(new A()),A.has(new A()),B.has(new B())]; try{B.get(new A()); r.push('no')}catch(e){r.push(e instanceof TypeError)} log(r.join())""" "false,true,true,true"
     c "class-private" "private-names-new-function-scripts" """var mkA=new Function("return class A{#v='a'; v(){return this.#v}}"); var mkB=new Function("Base","return class B extends Base{#w='b'; w(){return this.#w}}"); var A=mkA(); var B=mkB(A); var b=new B(); log(b.v()+b.w())""" "ab"
+    // ---- `with` and CreateDynamicFunction (Function constructor) ----
+    c "ordinary-js" "with-nested-innermost-wins"
+        """var o={x:'o',y:'oy'}, p={x:'p'}; var r=[]; with(o){ with(p){ r.push(x, y) } } with(o){ var f=function(){ with(p){ return x+y } }; r.push(f()) } with(p){ (function(){ with(o){ r.push(x) } })() } with(o){ with({}){ r.push(x) } } var x='g'; with(o){ with(p){ x='set' } } r.push(p.x, o.x); function h(x){ with(p){ return x } } r.push(h('param')); with(o){ let z='lz'; with({z:'oz'}){ r.push(z) } } log(r.join())"""
+        "p,oy,poy,o,o,set,o,set,oz"
+    c "ordinary-js" "with-var-initializer-assigns-through-object"
+        """var o={x:1}; with(o){ var x=2; var y=3; } log(o.x); log(typeof x); log(y); log('y' in o); function g(){ var p={a:'pa'}; with(p){ var a='set', b='lb'; } return [p.a, typeof a, b].join(':'); } log(g())"""
+        "2,undefined,3,false,set:undefined:lb"
+    c "ordinary-js" "with-var-initializer-names-anonymous-functions"
+        """var o2={}; with(o2){ var f=function(){}; } var q={h:0}; with(q){ var h=function(){}; } log(f.name); log(q.h.name); log(typeof h)"""
+        "f,h,undefined"
+    c "ordinary-js" "with-any-statement-body"
+        """var o={x:1}; with(o) x = 2; with(o) if (x===2) log('if'); var n=0; with({a:3}) for(var i=0;i<a;i++) n++; log(o.x); log(n); with(o) log(x); with({k:'v'}) with({}) log(k)"""
+        "if,2,3,2,v"
+    c "ordinary-js" "function-constructor-injection-is-syntax-error"
+        """var r=[]; globalThis.evil=function(){r.push('evil')}; function t(f){try{f(); r.push('created')}catch(e){r.push(e.constructor.name)}} t(function(){new Function("a","}); evil(); (function(){")}); t(function(){new Function("a) { evil(); } (function(b", "return a")}); t(function(){new Function("/*", "*/){")}); t(function(){new Function("a", "}\n{")}); t(function(){new Function("a = (", ") => 1", "return a")}); log(r.join())"""
+        "SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError"
+    c "ordinary-js" "runtime-scripts-keep-the-callers-functions"
+        """function a(){return 'a'} function b(){return a()+'b'} var f=new Function('x','return x+1'); var g=new Function('return function(){return 7}')(); log(b()); log(f(1)); log(g()); var h=(0,eval)('(function(){return b()+"e"})'); log(h()); function c(){return new Function('return 3')()+b()} log(c()); log(b())"""
+        "ab,2,7,abe,3ab,ab"
+    c "ordinary-js" "function-constructor-parameters-and-body"
+        """var f=new Function('a','b','return a+b'); var g=new Function('a, b = 2', '...c', 'return a+b+c.length'); log(f(1,2)); log(g(1,undefined,3,4)); log(f.name); log(new Function('return this')()===globalThis); log(new Function('"use strict"; return this')()); log(f.length); log(new Function('return typeof anonymous')()); log(new Function('a', '// comment')(1)); log(new Function('{a, b}', 'return a + b')({a: 1, b: 2})); log(Function('return 7')())"""
+        "3,5,anonymous,true,undefined,2,undefined,undefined,3,7"
     c "ordinary-js" "rest-parameters-collect-extra-arguments"
         """function f(a, ...r){ return r.length + ':' + r.join('|') } log(f()); log(f(1)); log(f(1,2,3)); var g = (...xs) => xs.length; log(g(1,2,3,4,5,6,7,8,9,10)); class L extends Array{}; log(new L().length); log(new L(3).length); log(new L(1,2,3).join()); class B { constructor(...a){ this.n = a.length } } class D extends B {} log(new D().n); log(new D(1,2,3,4,5,6,7,8,9,10).n); var o = { m(x, ...rest){ return this.k + rest.length } , k: 'k' }; log(o.m(1,2,3)); function h(...r){ var inner = function(){ return r.length }; return inner() } log(h(1,2));"""
         "0:,0:,2:2|3,10,0,3,1,2,3,0,10,k2,2"
@@ -1457,6 +1479,10 @@ module HlTierExpectations =
       [
         yield! [ "private-cross-script-subclass"; "private-names-new-function-scripts" ]
                |> List.map (fun name -> name, HlXfail "the second script is compiled at run time (indirect eval / new Function), which this tier hands to the baseline compiler (observed: TIER VIOLATION: the baseline compiler ran in SUSPEND_TIER=hl mode)")
+        yield! [ "function-constructor-parameters-and-body" ]
+               |> List.map (fun name -> name, HlXfail "the Function constructor's script compiles on this tier, which gives the function no name from its computed property key (NamedEvaluation: `f.name` is '') and does not honour a \"use strict\" directive of a function body for `this` (observed: '3,5,,true,[object Object],2,undefined,undefined,3,7')")
+        yield! [ "with-var-initializer-names-anonymous-functions" ]
+               |> List.map (fun name -> name, HlXfail "this tier gives functions no inferred names (NamedEvaluation): `var h = function(){}; h.name` and `({f: function(){}}).f.name` are '' (observed: ',,undefined')")
         yield! [ "undeclared-name-throws-reference-error" ]
                |> List.map (fun name -> name, HlXfail "reading an undeclared name yields undefined instead of throwing ReferenceError on the HL tier (observed: 'no')")
         // A suspendable function in a category that is not uniformly suspending (44 + 8 gc-stress).
