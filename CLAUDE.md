@@ -55,15 +55,26 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   The browser (headed, `--browse`, `--webtest`) has no budget whatever the variable says: a long page script just runs.
 - JS runtime only: `-- --jsruntime-test` (473/473). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
 - Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 1006 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-12-06 (js-engine-gaps-3 after dom-events): total=1029 pass=1000 xfail=29 skipped=0, exit 0, about 45 s. Cases of category
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-12-06 (js-engine-gaps-3, items 2, 3 and 5): total=1033 pass=1004 xfail=29 skipped=0, exit 0, about 45 s. Cases of category
   `gc-stress` run with a collection every 4 KB and poisoning in the ordinary gate. Every case starts from a fresh runtime world;
   global object properties and declarative bindings cannot leak between cases. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every
   suspend and resume. An xfail that starts passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
   The summary also prints the maximum per-case entry count of the accessor-setter overflow table: it must be 0 (the runtime image
   has no entry, `JS_RUNTIME_IMAGE_STATS=1` prints the count at capture; a case must not add one).
+- Error stacks: the parser records each statement's line and column beside the AST (`Ast.StatementPositions`, keyed by
+  the statement object), the lowering copies them to JsIR, and the baseline tier keeps a (code offset -> position)
+  table per compiled block (`FuncTable.registerCodePositions`); nothing runs for it. Creating an Error calls
+  `error_capture_stack`, which scans the stack for return addresses into those blocks (`FuncTable.describeStack`,
+  10 frames) and appends V8-style `    at name (url:line:col)` lines to `stack`; beyond the innermost frame a return
+  address counts only if a baseline value-stack root frame (kind -3) lies right below it (its call is running; a
+  stale word of a returned call does not). The pre-built TypeErrors of a property read of null / undefined and the
+  missing-global ReferenceError describe the frames at their throw (`FuncTable.lastEngineErrorFrames`, through the
+  import slot `error:engine_error_frames`) and read them in their `stack` getter. Line and column are the
+  statement's, not the expression's. The URL is the one `executePageScript` is given. `Events.reportError` takes the
+  ErrorEvent's filename / lineno / colno from the first frame. HL-tier frames and builtins are not described.
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
-  expectations in `HlTierExpectations`: pass=662 xfail=364 fail=0 skipped=3, exit 0, about 60 s). Generators and async functions are
+  expectations in `HlTierExpectations`: pass=663 xfail=367 fail=0 skipped=3, exit 0, about 60 s). Generators and async functions are
   baseline-only: the HL front-end rejects them ("suspendable function on HL tier: unsupported").
 - GC stress gate: `tools/gc-stress-gate.sh [interval]` (default 4096, about 5.5 minutes; 16384 about 2, 65536 about 1.5).
   It makes sure a runtime snapshot exists WITHOUT the knob, then runs the isolated conformance cases and

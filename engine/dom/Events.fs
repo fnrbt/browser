@@ -1259,6 +1259,43 @@ let private consoleError (error: JsValue) =
             JsInterop.setIndex args 0 error
             JsInterop.invokeCatching errorFn console args w.Swallow |> ignore
 
+/// Where an error was made, from the first frame of its `stack` ("    at f (url:line:col)" or
+/// "    at url:line:col", as the engine writes it): (url, line, column).
+let private errorPosition (error: JsValue) : (string * int * int) option =
+    if JsInterop.valueKind error <> 7 then None
+    else
+        let stack = JsInterop.get error "stack"
+        if JsInterop.valueKind stack <> 5 then None
+        else
+            let text = JsInterop.toString stack
+            let marker = "\n    at "
+            let at = text.IndexOf marker
+            if at < 0 then None
+            else
+                let start = at + marker.Length
+                let mutable stop = start
+                while stop < text.Length && text.[stop] <> '\n' do stop <- stop + 1
+                let mutable line = text.Substring(start, stop - start)
+                if line.EndsWith ")" then
+                    let open' = line.LastIndexOf '('
+                    if open' >= 0 then line <- line.Substring(open' + 1, line.Length - open' - 2)
+                // url:line:column, the url possibly holding colons itself.
+                let number (s: string) =
+                    let mutable value = 0
+                    let mutable ok = s.Length > 0
+                    for c in s do
+                        if c >= '0' && c <= '9' then value <- value * 10 + int c - int '0' else ok <- false
+                    if ok then Some value else None
+                let lastColon = line.LastIndexOf ':'
+                if lastColon <= 0 then None
+                else
+                    let beforeColon = line.LastIndexOf(':', lastColon - 1)
+                    if beforeColon < 0 then None
+                    else
+                        match number (line.Substring(beforeColon + 1, lastColon - beforeColon - 1)), number (line.Substring(lastColon + 1)) with
+                        | Some l, Some c -> Some (line.Substring(0, beforeColon), l, c)
+                        | _ -> None
+
 /// "Report an exception" (HTML §8.1.4.6): an ErrorEvent at the window; not canceled, the error
 /// goes to the console. An exception in an error handler is not reported to the handlers again.
 let reportError (error: JsValue) =
@@ -1274,6 +1311,12 @@ let reportError (error: JsValue) =
             JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
             JsInterop.set init "message" (JsInterop.ofString message)
             JsInterop.set init "error" error
+            match errorPosition error with
+            | Some (filename, line, column) ->
+                JsInterop.set init "filename" (JsInterop.ofString filename)
+                JsInterop.set init "lineno" (JsInterop.ofInt line)
+                JsInterop.set init "colno" (JsInterop.ofInt column)
+            | None -> ()
             let event = construct "ErrorEvent" "error" init
             event.Trusted <- true
             if dispatch event (ObjectTarget w.Window) then consoleError error

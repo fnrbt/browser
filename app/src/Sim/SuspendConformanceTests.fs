@@ -1452,6 +1452,34 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     c "function-meta" "fn-name-destructuring-defaults"
         """var o = []; var { p = function () {}, q: [r = () => 1] = [] } = {}; o.push(p.name, r.name); var [s = function () {}, t = class {}] = []; o.push(s.name, t.name); function d({ u = () => 1 } = {}, [v = function () {}] = []) { return u.name + '+' + v.name } o.push(d()); var named = function own() {}; var { w = named } = {}; o.push(w.name); log(o.join())"""
         "p,r,s,t,u+v,own"
+    c "plain-coercion" "bigint-arithmetic-and-strict-equality"
+        """var r=[]; function t(f){ try { var v=f(); r.push(typeof v+':'+String(v)) } catch(e) { r.push('E:'+e.constructor.name) } } t(function(){ return 5n === 5n }); t(function(){ return 5n !== 5n }); t(function(){ var a=2n**64n, b=18446744073709551616n; return a === b }); t(function(){ return -9223372036854775808n }); t(function(){ var x=1n; return -x }); t(function(){ return 0n - 1n }); t(function(){ return 3n * 4n + 1n }); t(function(){ return 7n / 2n }); t(function(){ return 7n % 3n }); t(function(){ return BigInt.asUintN(64, -1n) }); t(function(){ return 1n + 1 }); t(function(){ return 5n === 5 }); t(function(){ return 5n == 5 }); t(function(){ var o={valueOf:function(){return 2n}}; return o * 3n }); log(r.join(' '));"""
+        "boolean:true boolean:false boolean:true bigint:-9223372036854775808 bigint:-1 bigint:-1 bigint:13 bigint:3 bigint:1 bigint:18446744073709551615 E:TypeError boolean:false boolean:true bigint:6"
+    c "plain-reported" "error-stack-frames-name-functions-and-lines"
+        """function where() { return new Error('w').stack.split('\n') }
+function outer() { return where() }
+var a = where();
+var b = outer();
+function lineOf(s) { var m = /:(\d+):(\d+)\)?$/.exec(s); return m ? +m[1] : -1 }
+function nameOf(s) { var m = /^\s+at (\S+) \(/.exec(s); return m ? m[1] : '' }
+var r = [a[0], nameOf(a[1]), nameOf(b[1]), nameOf(b[2]), lineOf(b[2]) - lineOf(a[2]), lineOf(b[1]) === lineOf(a[1])];
+try { undefined.x } catch (e) { var s = e.stack.split('\n'); r.push(/^\s+at /.test(s[1]), lineOf(s[1]) - lineOf(a[2])) }
+try { (function inner() { null.y })() } catch (e) { r.push(nameOf(e.stack.split('\n')[1])) }
+log(r.join());"""
+        "Error: w,where,where,outer,-1,true,true,5,inner"
+    c "plain-reported" "error-stack-leaves-out-returned-calls"
+        """var o = { m() { return new Error('m') }, get g() { return new Error('g') } };
+function viaMethod() { return o.m() }
+function viaGetter() { return o.g }
+function viaCallback() { var r; [1].forEach(function cb() { r = new Error('f') }); return r }
+viaMethod();
+var g = viaGetter().stack, f = viaCallback().stack;
+log([/^\s+at viaGetter /.test(g.split('\n')[2]), !/ at (Object\.)?m \(/.test(g),
+     f.indexOf(' at cb ') > 0, f.indexOf(' at cb ') < f.indexOf(' at viaCallback ')].join());"""
+        "true,true,true,true"
+    c "plain-keys" "object-constructor-own-keys-order"
+        """log(Object.getOwnPropertyNames(Object).join());"""
+        "length,name,prototype,assign,getOwnPropertyDescriptor,getOwnPropertyDescriptors,getOwnPropertyNames,getOwnPropertySymbols,hasOwn,is,preventExtensions,seal,create,defineProperties,defineProperty,freeze,getPrototypeOf,setPrototypeOf,isExtensible,isFrozen,isSealed,keys,entries,fromEntries,values,groupBy"
   ]
 
 /// Expectations of the HL/CPS tier (`SUSPEND_TIER=hl`), kept apart from the case table: the
@@ -1654,6 +1682,10 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "this tier's functions carry no FuncTable metadata (FuncTable.metaNoPrototype): an arrow or a method gets a `prototype` when it is read (observed: 'w--' for the arrow and the methods, 'prototype' in A true)")
         yield! [ "fn-own-property-names" ]
                |> List.map (fun name -> name, HlXfail "this tier's functions carry no FuncTable metadata (FuncTable.metaSloppyOrdinary): a sloppy function has no own `arguments` / `caller` (observed: TypeError: Cannot read properties of undefined)")
+        yield! [ "bigint-arithmetic-and-strict-equality" ]
+               |> List.map (fun name -> name, HlXfail "this tier's own operator paths (LowCodeGen JsStrictEq / JsNeg / arithmetic slow paths, ToPrimitive) treat a BigInt as an object or a number; left to the shared-operation work (js-semantics-unify)")
+        yield! [ "error-stack-frames-name-functions-and-lines"; "error-stack-leaves-out-returned-calls" ]
+               |> List.map (fun name -> name, HlXfail "this tier records no source positions: its frames are not in an Error's stack")
         yield! [ "fn-own-keys-generators-and-async" ]
                |> List.map (fun name -> name, HlXfail unsupportedSuspension)
         yield! [ "fn-length-forms" ]
