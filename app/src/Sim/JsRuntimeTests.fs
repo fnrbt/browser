@@ -1806,6 +1806,21 @@ let runAll () =
         None
         (Some 64L)
 
+    // A method that increments a field in a loop, called twice (the scaled-down form of two
+    // 10M-iteration calls that ran past the execution budget): every write used to miss its
+    // inline cache, because the populate builtin read its arguments one slot off.
+    testStrictBaselineV4PerfMax "strict v4 named write IC hits for a field incremented in a method called twice"
+        "(function(){class Q { constructor(){ this._x = 0 } run(n){ for (let i = 0; i < n; i++) this._x++; return this._x } } var a = new Q().run(20000); var b = new Q().run(20000); return a + ':' + b;})()"
+        "20000:20000"
+        None
+        (Some 64L)
+
+    testStrictBaselineV4PerfMax "strict v4 named write IC hits for a class field incremented in a method called twice"
+        "(function(){class Q { _x = 0; run(n){ for (let i = 0; i < n; i++) this._x++; return this._x } } var a = new Q().run(20000); var b = new Q().run(20000); return a + ':' + b;})()"
+        "20000:20000"
+        None
+        (Some 64L)
+
     testStrictBaselineV4PerfMax "strict v4 computed write IC caches dynamic-map fields"
         "(function(){var o={base:1}; var k='dyn'+'Key'; o[k]=0; function write(v){o[k]=v;} for(var i=0;i<50000;i=i+1){write(i);} return o.dynKey+':'+Object.keys(o).sort().join(',');})()"
         "49999:base,dynKey"
@@ -1957,8 +1972,9 @@ let runAll () =
 
     testStrictBaselineV4 "strict v4 function lazy prototype preserves existing statics"
         "function F(){}; F.x = 1; var p1 = F.prototype; var p2 = F.prototype; var d = Object.getOwnPropertyDescriptor(F, 'prototype'); var dx = Object.getOwnPropertyDescriptor(F, 'x'); (p1 === p2) + ':' + Object.getOwnPropertyNames(F).join(',') + ':' + F.x + ':' + (d && d.value === p1) + ':' + (dx && dx.value)"
-        // Node (strict): a function's own names start with `length` and `name`.
-        "true:length,name,prototype,x:1:true:1"
+        // Node: a sloppy function's own names are `length`, `name`, `arguments`, `caller`,
+        // `prototype`, then the rest ("strict" is this harness's mode, not the code's).
+        "true:length,name,arguments,caller,prototype,x:1:true:1"
 
     testStrictBaselineV4PerfMaxGet "strict v4 function companion IC caches lazy prototype"
         "(function(){function F(){} F.x=1; var p=F.prototype; var s=0; for(var i=0;i<50000;i=i+1){ if(F.prototype===p)s=s+1; } return s;})()"

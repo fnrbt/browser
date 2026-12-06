@@ -378,9 +378,9 @@ let runSiblingWalks () =
                 c.nextSibling !== null || b.previousSibling !== null || b.nextSibling !== a ||
                 a.previousSibling !== b || a.nextSibling !== null) return false;
             p.textContent = '';
+            // childNodes and children are live (DOM): empty once the children are gone.
             return p.firstChild === null && a.previousSibling === null && b.nextSibling === null &&
-                all.length === 4 && all[0] === a && all[1] === t && all[2] === c && all[3] === b &&
-                elements.length === 2 && elements[0] === a && elements[1] === b;
+                all.length === 0 && all[0] === undefined && elements.length === 0 && elements[0] === undefined;
         }
         document.title = linksOK() ? 'links-ok' : 'links-failed';
         </script></body>"""
@@ -459,6 +459,155 @@ let private runPageConsole () =
     finally
         try doc.Dispose()
         finally Js.Runtime.Context.consoleOutputSink <- previousSink
+
+/// HTML "report an exception" and unhandled rejections on the VM: an uncaught script error fires
+/// an ErrorEvent at the window (message, filename, lineno, colno, error) and calls window.onerror
+/// with five arguments; returning true cancels it and the host gets no report. A rejection no
+/// handler takes by the end of the microtask checkpoint fires unhandledrejection (a
+/// PromiseRejectionEvent, cancelable; not canceled, the host reports "(in promise)"); a handler
+/// added later fires rejectionhandled.
+let private runErrorEvents () =
+    let url = "https://example.invalid/errors"
+    let source = """<!doctype html><title>pending</title><body>
+        <script>
+        window.log = [];
+        window.addEventListener('error', function (e) {
+            log.push(['listener', e instanceof ErrorEvent, e.message, e.filename, e.lineno, e.colno,
+                      e.error && e.error.message, e.cancelable, e.isTrusted].join(','));
+        });
+        window.onerror = function (msg, src, line, col, err) {
+            log.push(['onerror', msg, src, line, col, err && err.message].join(','));
+            return err && err.message === 'quiet';
+        };
+        window.addEventListener('unhandledrejection', function (e) {
+            log.push(['unhandled', e instanceof PromiseRejectionEvent, e.reason, e.promise instanceof Promise, e.cancelable].join(','));
+            if (e.reason === 'quiet') e.preventDefault();
+        });
+        window.addEventListener('rejectionhandled', function (e) {
+            log.push(['handled', e.reason, e.cancelable].join(','));
+            document.title = log.join('|');
+        });
+        </script>
+        <script>throw new Error('loud');</script>
+        <script>throw new Error('quiet');</script>
+        <script>
+        Promise.reject('quiet');
+        window.late = Promise.reject('late');
+        Promise.reject('caught-at-once').catch(function () {});
+        var chained = Promise.reject('caught-in-a-job');
+        Promise.resolve().then(function () { chained.catch(function () {}); });
+        setTimeout(function () { window.late.catch(function () {}); }, 0);
+        </script></body>"""
+    let previousSink = Js.Runtime.Context.consoleOutputSink
+    Js.Runtime.Context.consoleOutputSink <- App.BrowserDomBridge.collectConsoleOutput
+    let doc =
+        match App.EngineVm.tryOpenDocument(url, source) with
+        | Ok d -> d
+        | Error why ->
+            Js.Runtime.Context.consoleOutputSink <- previousSink
+            failwith why
+    try
+        doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+        doc.Pump()
+        doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+        doc.Pump()
+        let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+        let raw, _ = doc.TakeDiagnostics()
+        let uncaught =
+            raw |> List.choose (fun line ->
+                match App.EngineVm.classifyConsoleLine line with
+                | App.EngineVm.PageConsoleLine.Uncaught (source, message) -> Some (source + " " + message)
+                | _ -> None)
+        // lineno / colno: the throwing statement's line and column within its script
+        // (from the error's stack; Events.reportException).
+        let expectedTitle =
+            String.concat "|" [
+                sprintf "listener,true,Uncaught Error: loud,%s,1,1,loud,true,true" url
+                sprintf "onerror,Uncaught Error: loud,%s,1,1,loud" url
+                sprintf "listener,true,Uncaught Error: quiet,%s,1,1,quiet,true,true" url
+                sprintf "onerror,Uncaught Error: quiet,%s,1,1,quiet" url
+                "unhandled,true,quiet,true,true"
+                "unhandled,true,late,true,true"
+                "handled,late,false" ]
+        let expectedUncaught = [ url + " Error: loud"; " (in promise) late" ]
+        let ok = title = expectedTitle && uncaught = expectedUncaught
+        if ok then printfn "PASS engine-vm error events: ErrorEvent, onerror, unhandledrejection, rejectionhandled"
+        else eprintfn "FAIL engine-vm error events: title=%s uncaught=%A" title uncaught
+        ok
+    finally
+        try doc.Dispose()
+        finally Js.Runtime.Context.consoleOutputSink <- previousSink
+
+/// WPT import-maps/data-driven (tests/wpt-import-maps, WPT commit d29e99be) against
+/// engine/ImportMap.fs: each leaf parses its import map against importMapBaseURL and checks
+/// expectedParsedImportMap (null: the parse throws) or resolves every specifier of
+/// expectedResults against baseURL (null: a TypeError). Prints the pass count; passes when every
+/// case passes.
+let private runWptImportMaps () =
+    let dir = IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "tests", "wpt-import-maps")
+    let mutable passed = 0
+    let failures = ResizeArray<string>()
+    let check name ok = if ok then passed <- passed + 1 else failures.Add name
+    let entries (e: Text.Json.JsonElement) =
+        if e.ValueKind = Text.Json.JsonValueKind.Object then
+            [ for p in e.EnumerateObject() -> p.Name, p.Value ]
+        else []
+    let specifierMap (e: Text.Json.JsonElement) =
+        entries e
+        |> List.map (fun (k, v) -> k, (if v.ValueKind = Text.Json.JsonValueKind.String then Some (v.GetString()) else None))
+        |> List.sort
+    let rec run (name: string) (inherited: Map<string, Text.Json.JsonElement>) (node: Text.Json.JsonElement) =
+        let props =
+            entries node |> List.fold (fun (m: Map<string, Text.Json.JsonElement>) (k, v) -> if k = "tests" then m else Map.add k v m) inherited
+        match node.TryGetProperty "tests" with
+        | true, children ->
+            for childName, child in entries children do run (name + ": " + childName) props child
+        | _ ->
+            let mapText =
+                let m = props.["importMap"]
+                if m.ValueKind = Text.Json.JsonValueKind.String then m.GetString() else m.GetRawText()
+            let parsed = Browser.ImportMap.parse mapText (props.["importMapBaseURL"].GetString())
+            match props.TryFind "expectedParsedImportMap" with
+            | Some expected when expected.ValueKind = Text.Json.JsonValueKind.Null ->
+                check (name + " (parse throws)") (Result.isError parsed)
+            | Some expected ->
+                match parsed with
+                | Ok map ->
+                    let imports = match expected.TryGetProperty "imports" with | true, i -> specifierMap i | _ -> []
+                    let scopes =
+                        match expected.TryGetProperty "scopes" with
+                        | true, s -> entries s |> List.map (fun (k, v) -> k, specifierMap v) |> List.sort
+                        | _ -> []
+                    let actualScopes = map.Scopes |> List.map (fun (k, v) -> k, List.sort v) |> List.sort
+                    check (sprintf "%s (parsed %A %A)" name map.Imports map.Scopes)
+                        (List.sort map.Imports = imports && actualScopes = scopes)
+                | Error e -> check (name + " (parse failed: " + e + ")") false
+            | None -> ()
+            match props.TryFind "expectedResults" with
+            | Some results ->
+                let baseUrl = props.["baseURL"].GetString()
+                for specifier, expected in entries results do
+                    let actual =
+                        match parsed with
+                        | Ok map -> Browser.ImportMap.resolveSpecifier map baseUrl specifier
+                        | Error e -> Error e
+                    let ok =
+                        match actual with
+                        | Ok url -> expected.ValueKind = Text.Json.JsonValueKind.String && expected.GetString() = url
+                        | Error e -> expected.ValueKind = Text.Json.JsonValueKind.Null && e.StartsWith "TypeError"
+                    check (sprintf "%s: %s -> %A" name specifier actual) ok
+            | None -> ()
+    let files = IO.Directory.GetFiles(dir, "*.json") |> Array.sort
+    for file in files do
+        use json = Text.Json.JsonDocument.Parse(IO.File.ReadAllText file)
+        run (IO.Path.GetFileNameWithoutExtension file) Map.empty json.RootElement
+    printfn "engine-vm wpt import maps: %d/%d (%d files)" passed (passed + failures.Count) files.Length
+    if failures.Count = 0 && files.Length > 0 then
+        printfn "PASS engine-vm wpt import maps"
+        true
+    else
+        for failure in failures do eprintfn "FAIL engine-vm wpt import maps: %s" failure
+        false
 
 /// The URL Standard's web-platform-tests (tests/wpt-url, fetched from the web-platform-tests
 /// repository: url/resources/*.json) through the VM's URL and URLSearchParams: every case of
@@ -976,7 +1125,7 @@ let runDomBindings () =
                     for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom bindings: %s" failure
                     false
             finally doc.Dispose()
-        bindings && runPageConsole () && runWptUrl ()
+        bindings && runPageConsole () && runErrorEvents () && runWptUrl () && runWptImportMaps ()
     with ex ->
         eprintfn "FAIL engine-vm dom bindings: %s" ex.Message
         false
@@ -1826,7 +1975,7 @@ let run () =
                 <script>
                     var timerError = {message:'timer failure'};
                     window.timerErrorSeen = false;
-                    window.reportError = function(error) { window.timerErrorSeen = error === timerError; };
+                    window.addEventListener('error', function(event) { window.timerErrorSeen = event.error === timerError; });
                     setTimeout(function(){throw timerError;}, 0);
                     setTimeout(function(){
                         document.title = window.timerErrorSeen ? 'timer-recovered' : 'timer-unreported';
@@ -1902,11 +2051,12 @@ let run () =
                 window.SyntaxError = function FakeSyntaxError() {};
                 window.thrownReported = false;
                 window.syntaxReported = false;
-                window.reportError = function(error) {
+                window.addEventListener('error', function(event) {
+                    var error = event.error;
                     if (error === 'nested-failure') window.thrownReported = true;
                     else if (error instanceof OriginalSyntaxError && error.name === 'SyntaxError')
                         window.syntaxReported = true;
-                };
+                });
                 function insert(source) {
                     var script = document.createElement('script');
                     script.textContent = source;
@@ -2157,7 +2307,7 @@ let runReplay () =
         let inputs = App.EngineVmInputs.ReplayInputs(0L, scripts)
         let html =
             """<!doctype html><html><head><title>waiting</title></head><body>
-            <script>window.order=['start'];window.reportError=function(error){order.push(error.message==='boom'?'reported':'wrong-error');};</script>
+            <script>window.order=['start'];window.addEventListener('error',function(event){order.push(event.error.message==='boom'?'reported':'wrong-error');});</script>
             <script defer src="defer.js"></script><script async src="async.js"></script>
             <script src="blocking.js"></script><div id="later"></div>
             <script>order.push(document.getElementById('later')?'body':'bad-body');document.title=order.join('|');</script>
@@ -2211,7 +2361,7 @@ let runReplay () =
         let sourceInputs = App.EngineVmInputs.ReplayInputs(0L, [
             codeUrl, { code with Bytes = bytes }; badUrl, response badUrl "function {"; emptyUrl, response emptyUrl "" ])
         let sources = openReplay parserUrl """<!doctype html><title>sources</title><body><script>
-            window.seen=[]; window.reportError=function(e){seen.push(e.name);};
+            window.seen=[]; window.addEventListener('error',function(event){seen.push(event.error.name);});
             var s=document.createElement('script');
             s.textContent="seen.push('" + String.fromCharCode(55296) + "'.charCodeAt(0));";
             document.body.appendChild(s);
@@ -2265,6 +2415,59 @@ let runReplay () =
             moduleDoc.Pump()
             observe "module imports use recorded dependency bytes" "module:41" (frame moduleDoc).Title
         finally moduleDoc.Dispose()
+        let scopedUrl = "https://replay.invalid/modules/scoped.js"
+        let mapInputs =
+            App.EngineVmInputs.ReplayInputs(0L, [
+                dependencyUrl, response dependencyUrl "export const answer = 41;"
+                scopedUrl, response scopedUrl "import {answer} from 'dep'; export const scoped = 'scoped:' + answer;" ])
+        let mapDoc =
+            openReplay "https://replay.invalid/maps/page.html"
+                """<!doctype html><title>waiting</title><base href="/modules/">
+            <script>window.seen=[]; window.addEventListener('error',function(event){seen.push(event.error.name);});</script>
+            <script type="importmap">{"imports":{"dep":"./scoped.js","lib/":"./"},"scopes":{"./scoped.js":{"dep":"./dependency.js"}}}</script>
+            <script type="importmap">{"imports":{"dep":"/elsewhere.js","other":"./dependency.js"}}</script>
+            <script type="importmap">{imports: {}}</script>
+            <script type="importmap">[]</script>
+            <script type="module">
+            import {scoped} from 'dep';
+            import {answer} from 'lib/dependency.js';
+            import {answer as other} from 'other';
+            document.title=seen.join('|')+'|'+scoped+'|'+answer+'|'+other;
+            </script>""" mapInputs
+        try
+            mapDoc.Pump()
+            observe "import maps merge, scope by module URL, resolve against the base URL, report parse errors"
+                "SyntaxError|TypeError|scoped:41|41|41" (frame mapDoc).Title
+        finally mapDoc.Dispose()
+        let resolvedInputs =
+            App.EngineVmInputs.ReplayInputs(0L, [
+                dependencyUrl, response dependencyUrl "export const answer = 41;"
+                scopedUrl, response scopedUrl "export const scoped = 'wrong';" ])
+        let resolvedDoc =
+            openReplay "https://replay.invalid/maps/resolved.html"
+                """<!doctype html><title>waiting</title><base href="/modules/">
+            <script>window.seen=[];</script>
+            <script type="importmap">{"imports":{"dep":"./dependency.js"}}</script>
+            <script type="module">
+            import {answer} from 'dep';
+            import {answer as direct} from './dependency.js';
+            seen.push('first:'+answer+':'+direct);
+            var map=document.createElement('script'); map.type='importmap';
+            map.textContent=JSON.stringify({
+              imports:{"./dependency.js":"./scoped.js","/modules/":"./elsewhere/","fresh":"./dependency.js"},
+              scopes:{"./":{"./dependency.js":"./scoped.js","other":"./dependency.js"}}});
+            document.head.appendChild(map);
+            var second=document.createElement('script'); second.type='module';
+            second.textContent="import {answer} from 'fresh'; import {answer as direct} from './dependency.js';"
+              + "import {answer as other} from 'other'; seen.push('second:'+answer+':'+direct+':'+other);"
+              + "document.title=seen.join('|');";
+            document.head.appendChild(second);
+            </script>""" resolvedInputs
+        try
+            resolvedDoc.Pump()
+            observe "a later import map loses the rules that would change an already resolved specifier"
+                "first:41:41|second:41:41:41" (frame resolvedDoc).Title
+        finally resolvedDoc.Dispose()
         let entryUrl = resource "redirect.js"
         let effectiveEntry = "https://replay.invalid/modules/redirected.js"
         let redirectedInputs = App.EngineVmInputs.ReplayInputs(0L, [

@@ -1351,6 +1351,13 @@ let private takeScriptSource chainId =
             | _ -> None
         finally Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
 
+/// HTML "resolve a module specifier" for the JS engine's module loader; a failure throws the
+/// TypeError's message.
+let resolveModuleSpecifier (importMap: Browser.ImportMap.ImportMap) (record: Browser.ImportMap.ResolvedRecord -> unit) (baseUrl: string) (specifier: string) =
+    match Browser.ImportMap.resolveSpecifierRecording importMap record baseUrl specifier with
+    | Ok url -> url
+    | Error message -> failwith message
+
 let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerManagedHostBuiltin jit "browser_buffer_from_string"
         [ Js.Compile.Compile.HostArg.Ref ] Js.Compile.Compile.HostResult.Smi
@@ -1425,6 +1432,15 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
         (fun () -> Js.Program.beginBaselineExecutionTimeout "native-classic-script")
         Js.Program.endBaselineExecutionTimeout
     let preparedGraphs = Dictionary<int, Js.Compile.ModuleLoader.ResolvedModule list>()
+    // The resolved-module-set entries of the graphs resolved since the VM document last took
+    // them (HostDom.takeResolvedModules): it keeps the set and merges later import maps with it.
+    let resolvedModules = ResizeArray<Browser.ImportMap.ResolvedRecord>()
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_take_resolved_modules"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            let text = Browser.ImportMap.serializeRecords (List.ofSeq resolvedModules)
+            resolvedModules.Clear()
+            let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer (System.Text.Encoding.UTF8.GetBytes text)
+            int64 (Browser.SharedMemory.createImmutableBufferChain [ segmentId ])))
     Js.Compile.Compile.registerModuleGraphProvider jit
         (fun chainId ->
             if chainId <= 0 then None
@@ -1432,12 +1448,24 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
                 match takeScriptSource chainId with
                 | None -> None
                 | Some text ->
-                    let split = text.IndexOf('\n')
-                    if split < 0 then None
+                    // Three header lines (ThinDomRuntime executeModuleScript): the module's URL,
+                    // the base URL of its imports and the page's import map.
+                    let first = text.IndexOf('\n')
+                    let second = if first < 0 then -1 else text.IndexOf('\n', first + 1)
+                    let third = if second < 0 then -1 else text.IndexOf('\n', second + 1)
+                    if third < 0 then None
                     else
-                        let url = text.Substring(0, split)
-                        let source = text.Substring(split + 1)
-                        let graph = Js.Compile.ModuleLoader.resolveModulesFromUrl url source fetchDocumentString
+                        let url = text.Substring(0, first)
+                        let baseUrl = text.Substring(first + 1, second - first - 1)
+                        let importMap =
+                            match Browser.ImportMap.parse (text.Substring(second + 1, third - second - 1)) "" with
+                            | Ok map -> map
+                            | Error _ -> Browser.ImportMap.empty
+                        let source = text.Substring(third + 1)
+                        let graph =
+                            Js.Compile.ModuleLoader.resolveModulesFromUrl
+                                (resolveModuleSpecifier importMap resolvedModules.Add)
+                                url baseUrl source fetchDocumentString
                         preparedGraphs.Add(chainId, graph)
                         Some chainId)
         (fun token ->
@@ -2564,6 +2592,8 @@ type private ImageElementEvent = {
     Node: Browser.MutableDom.DomNode
     Generation: int
     Loaded: bool
+    Width: int
+    Height: int
 }
 
 let private imageLock = obj()
@@ -2619,18 +2649,28 @@ let private settleImageUrl (url: string) (status: int, width: int, height: int) 
                 list.ToArray()
             | _ -> [||])
     let mutable queued = false
+    // The element's state changes in the task that fires its load / error event
+    // (sweepImageEventsToRing), as the spec's "update the image data" does: script
+    // never sees `complete` / naturalWidth / a decode() outcome before that event.
+    // A decode() called while the load is still pending waits for the event, so its
+    // promise settles after the event's listeners have run. A blocked load fires
+    // no event and is final at once.
+    let deferred = status <> 4 && currentRegion.IsSome && imageEventHandles.IsSome
     for node, generation in waiting do
         let fire =
             lock imageLock (fun () ->
                 match imageStates.TryGetValue node with
                 | true, state when state.Generation = generation && state.Status = 1 ->
-                    state.Status <- (if status = 2 then 2 else 3)
-                    state.Width <- (if status = 2 then width else 0)
-                    state.Height <- (if status = 2 then height else 0)
+                    if not deferred then
+                        state.Status <- (if status = 2 then 2 else 3)
+                        state.Width <- (if status = 2 then width else 0)
+                        state.Height <- (if status = 2 then height else 0)
                     status <> 4
                 | _ -> false)
         if fire then
-            imageEvents.Enqueue { Node = node; Generation = generation; Loaded = (status = 2) }
+            imageEvents.Enqueue
+                { Node = node; Generation = generation; Loaded = (status = 2)
+                  Width = (if status = 2 then width else 0); Height = (if status = 2 then height else 0) }
             queued <- true
     if queued then wakeHostWait ()
 
@@ -2773,6 +2813,14 @@ let sweepImageEventsToRing () : bool =
                 else
                     let handle = handles.GetOrAllocate ev.Node
                     if Browser.NativeBridge.sendMediaEvent region handle (if ev.Loaded then 8us else 9us) 0 0 0 "" then
+                        // The outcome becomes visible with its event (settleImageUrl).
+                        lock imageLock (fun () ->
+                            match imageStates.TryGetValue ev.Node with
+                            | true, state when state.Generation = ev.Generation && state.Status = 1 ->
+                                state.Status <- (if ev.Loaded then 2 else 3)
+                                state.Width <- ev.Width
+                                state.Height <- ev.Height
+                            | _ -> ())
                         let mutable dequeued = Unchecked.defaultof<ImageElementEvent>
                         imageEvents.TryDequeue(&dequeued) |> ignore
                         wrote <- true
@@ -5279,6 +5327,41 @@ let private inlineHandlerAttributeScripts (root: Browser.MutableDom.DomNode) : s
     walk root
     List.ofSeq scripts
 
+/// HTML "document base URL" of a parsed document: its first <base href> (outside templates)
+/// resolved against the page URL, else the page URL.
+let private documentBaseUrlOf (root: Browser.MutableDom.DomNode) (pageUrl: string) =
+    let rec first (node: Browser.MutableDom.DomNode) =
+        match node.kind with
+        | Browser.MutableDom.ElementNode ("template", _, _, _) -> None
+        | Browser.MutableDom.ElementNode ("base", attrs, _, _) when Map.containsKey "href" attrs -> Map.tryFind "href" attrs
+        | _ -> node.children |> List.tryPick first
+    match first root with
+    | Some href -> Browser.WhatwgUrl.resolveOrKeep pageUrl href
+    | None -> pageUrl
+
+/// The page's import map on this engine: every inline <script type="importmap"> of the parsed
+/// document (outside templates), merged in document order before any module runs. One that does
+/// not parse is reported and skipped.
+let private pageImportMapOf (root: Browser.MutableDom.DomNode) (pageUrl: string) =
+    let baseUrl = documentBaseUrlOf root pageUrl
+    let mutable map = Browser.ImportMap.empty
+    let rec walk (node: Browser.MutableDom.DomNode) =
+        match node.kind with
+        | Browser.MutableDom.ElementNode ("template", _, _, _) -> ()
+        | Browser.MutableDom.ElementNode ("script", attrs, _, _)
+            when Browser.HtmlParser.isImportMapType (Map.tryFind "type" attrs) && not (Map.containsKey "src" attrs) ->
+            let text =
+                node.children
+                |> List.choose (fun child -> match child.kind with Browser.MutableDom.TextNode t -> Some t | _ -> None)
+                |> String.concat ""
+            if text <> "" then
+                match Browser.ImportMap.parse text baseUrl with
+                | Ok parsed -> map <- Browser.ImportMap.merge map [] parsed
+                | Error message -> eprintfn "[importmap] %s" message
+        | _ -> for child in node.children do walk child
+    walk root
+    map
+
 let applyInlineScripts
     (mutableRoot: Browser.MutableDom.DomNode)
     (scripts: (string * bool * string * string) list)
@@ -5577,6 +5660,7 @@ let applyInlineScripts
             let mutable jsShapeCompileDelta = 0L
             let mutable jsShapeExecDelta = 0L
             let mutable jsShapeTransitionDelta = 0L
+            let pageImportMap = pageImportMapOf mutableRoot (defaultArg pageUrl "")
             for handlerScript in inlineHandlerAttributeScripts mutableRoot do
                 try Js.Program.runPageScriptForEffectsTimed handlerScript |> ignore
                 with ex -> eprintfn "[inline-handler] compile/run failed: %s" ex.Message
@@ -5609,7 +5693,12 @@ let applyInlineScripts
                     if isModule then
                         jsModuleCount <- jsModuleCount + 1
                         jsChars <- jsChars + int64 script.Length
-                        let modules = Js.Compile.ModuleLoader.resolveModulesFromUrl sourceUrl script moduleFetcher
+                        // An inline module's imports resolve against the document base URL.
+                        let entryBase =
+                            if pageUrl = Some sourceUrl then documentBaseUrlOf mutableRoot sourceUrl else sourceUrl
+                        let modules =
+                            Js.Compile.ModuleLoader.resolveModulesFromUrl (resolveModuleSpecifier pageImportMap ignore)
+                                sourceUrl entryBase script moduleFetcher
                         Js.Program.runModuleGraphForEffects modules
                         let totalMs = elapsedMs scriptRunStart
                         jsModuleTotalMs <- jsModuleTotalMs + totalMs

@@ -290,6 +290,10 @@ type World = {
     mutable PendingErrors: JsValue list
     /// Reports an exception (Events.reportError).
     mutable Reporter: JsValue -> unit
+    /// "Report an exception" when the ErrorEvent was not canceled: to the developer console,
+    /// with the script URL of the error ("" when not known). On the VM the host's uncaught-error
+    /// report (VmEntry).
+    mutable ReportToConsole: JsValue -> string -> unit
     /// The window's current event (HTML window.event): the event whose listener runs, or
     /// undefined.
     mutable CurrentEvent: JsValue
