@@ -27,6 +27,7 @@
 // its members on the global object.
 // A function whose first parameter is named `ctx` receives the world's VmDom.Context.
 // Members of a mixin come from the interface's module first, then the mixin's.
+// An overloaded operation's implementation takes the arguments array and picks the overload.
 //
 // Output (never edited by hand): engine/dom/Generated/<spec>.g.fs, and
 // engine/dom/Generated/sources.txt, the ordered F# sources the engine image compiles.
@@ -221,7 +222,7 @@ const handlerTypes = new Set(['EventHandler', 'OnErrorEventHandler', 'OnBeforeUn
 const handlerSpecs = new Set(['html', 'dom', 'uievents', 'pointerevents', 'pointerlock', 'css-animations',
   'css-transitions', 'selection-api', 'fullscreen', 'cssom-view', 'clipboard-apis', 'gamepad', 'xhr', 'websockets', 'FileAPI']);
 // Event and the subclasses constructed from their init dictionary (see the header).
-const dictionaryEvents = new Set(['Event', 'CustomEvent', 'UIEvent', 'MouseEvent', 'PointerEvent', 'WheelEvent',
+const dictionaryEvents = new Set(['Event', 'CustomEvent', 'UIEvent', 'MouseEvent', 'PointerEvent', 'WheelEvent', 'DragEvent', 'ClipboardEvent',
   'KeyboardEvent', 'FocusEvent', 'InputEvent', 'CompositionEvent', 'ErrorEvent', 'PromiseRejectionEvent',
   'MessageEvent', 'HashChangeEvent', 'PopStateEvent', 'PageTransitionEvent', 'ProgressEvent', 'AnimationEvent',
   'TransitionEvent', 'SubmitEvent', 'CloseEvent', 'FormDataEvent']);
@@ -401,7 +402,15 @@ function emitInterface(iface) {
       if (!impl) continue;
       seen.add(m.type + ' ' + m.name);
       const ops = members.filter(o => o.type === 'operation' && o.name === m.name && o.special !== 'static');
-      if (ops.length > 1) throw new Error(`${name}.${m.name}: overloads are not generated yet`);
+      if (ops.length > 1) {
+        // Overloads: the implementation takes the arguments array and picks the overload itself.
+        const required = Math.min(...ops.map(o => o.arguments.filter(a => !a.optional && !a.variadic).length));
+        out.push(`    Binding.operation realm target ${fsString(m.name)} ${required} (fun this args ->`);
+        if (required > 0) out.push(`        Binding.requireArguments ${fsString(name)} ${fsString(m.name)} ${required} args`);
+        out.push(`        ${ceReactions(m, call(impl, m.name, ['(' + recv + ')', 'args']))})`);
+        bound++;
+        continue;
+      }
       const required = m.arguments.filter(a => !a.optional && !a.variadic).length;
       const ret = typeOf(m.idlType, m.extAttrs);
       // Without a variadic argument the callback takes the arguments themselves (no array).
@@ -473,7 +482,7 @@ for (const spec of specOrder) {
 const mixinImpls = [...impls.keys()].filter(m => mixins.has(m)).sort();
 const ifaceImpls = emitted.map(i => i.name).filter(n => impls.has(n));
 // Support modules (not interfaces): what the implementation modules share, in dependency order.
-const support = ['Types.fs', 'Attributes.fs', 'Observers.fs', 'Reactions.fs', 'Tree.fs', 'Selects.fs', 'Collections.fs', 'Files.fs', 'Forms.fs', 'Events.fs'];
+const support = ['Types.fs', 'Attributes.fs', 'Observers.fs', 'Reactions.fs', 'Tree.fs', 'Selects.fs', 'Collections.fs', 'EncodingIndexes.fs', 'Encodings.fs', 'Files.fs', 'Forms.fs', 'Events.fs'];
 // The names of the event handlers content attributes can set (without "on"): an element's
 // (GlobalEventHandlers, DocumentAndElementEventHandlers) and those of the body and frameset
 // elements that act on the window (WindowEventHandlers).
@@ -502,9 +511,10 @@ fs.writeFileSync(path.join(outDir, 'All.g.fs'), [
   'open Browser',
   'open Browser.DomBindings',
   '',
-  '/// Every generated interface, parents first.',
+  '/// Every generated interface, parents first across specifications (DragEvent, in HTML,',
+  '/// extends MouseEvent, in UI Events).',
   'let install (realm: Binding.Realm) (ctx: VmDom.Context) =',
-  ...(generated.length ? generated.map(g => `    ${g.module}.install realm ctx`) : ['    ()']),
+  ...(emitted.length ? emitted.map(i => `    ${specModule(i.spec)}.install${i.name} realm ctx`) : ['    ()']),
   ''].join('\n'));
 fs.writeFileSync(path.join(outDir, 'sources.txt'), order.join('\n') + '\n');
 console.log(`${emitted.length} interfaces, ${total} members bound: ${emitted.map(i => i.name).join(', ')}`);

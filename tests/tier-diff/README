@@ -1,0 +1,8 @@
+Tier-differential probes (docs/JS-SEMANTICS-UNIFICATION.md, "Differential probe").
+Each .js file is a conformance-style probe (it calls log()); expected.tsv holds what Node 22 prints
+for it as a classic script (p10 corrected by hand: script-level var/function bindings are
+non-configurable, which Node's CommonJS wrapper does not show).
+Run on a tier:
+  SUSPEND_PROBE=$(ls tests/tier-diff/*.js | tr '\n' ,) [SUSPEND_TIER=hl] \
+    tools/heavy.sh dotnet run --no-build --project app/App.fsproj -- --suspend-conformance-test
+p37 crashes the HL tier (null property read inside try, an HlSkip on the conformance table).

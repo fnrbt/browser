@@ -9,6 +9,7 @@
     <!-- Key mapping -->
     <Compile Include="src/KeyMap.fs" />
     <Compile Include="src/Shell/Pointer.fs" />
+    <Compile Include="src/Shell/Xdnd.fs" />
     <!-- Browser chrome -->
     <Compile Include="src/Shell/TextField.fs" />
     <Compile Include="src/Chrome.fs" />

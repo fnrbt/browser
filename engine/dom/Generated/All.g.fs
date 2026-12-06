@@ -4,16 +4,73 @@ module Browser.DomBindings.All
 open Browser
 open Browser.DomBindings
 
-/// Every generated interface, parents first.
+/// Every generated interface, parents first across specifications (DragEvent, in HTML,
+/// extends MouseEvent, in UI Events).
 let install (realm: Binding.Realm) (ctx: VmDom.Context) =
-    Dom.install realm ctx
-    FileAPI.install realm ctx
-    Html.install realm ctx
-    Url.install realm ctx
-    Xhr.install realm ctx
-    CssAnimations.install realm ctx
-    CssTransitions.install realm ctx
-    Uievents.install realm ctx
-    Websockets.install realm ctx
-    Pointerevents.install realm ctx
-    SVG.install realm ctx
+    Dom.installAbortController realm ctx
+    FileAPI.installBlob realm ctx
+    Html.installCustomElementRegistry realm ctx
+    Html.installDataTransfer realm ctx
+    Html.installDataTransferItem realm ctx
+    Html.installDataTransferItemList realm ctx
+    Dom.installDOMTokenList realm ctx
+    Dom.installEvent realm ctx
+    Dom.installEventTarget realm ctx
+    FileAPI.installFileList realm ctx
+    Xhr.installFormData realm ctx
+    Dom.installHTMLCollection realm ctx
+    Dom.installMutationObserver realm ctx
+    Dom.installMutationRecord realm ctx
+    Dom.installNamedNodeMap realm ctx
+    Dom.installNodeList realm ctx
+    Encoding.installTextDecoder realm ctx
+    Url.installURL realm ctx
+    Url.installURLSearchParams realm ctx
+    Html.installValidityState realm ctx
+    Dom.installAbortSignal realm ctx
+    CssAnimations.installAnimationEvent realm ctx
+    ClipboardApis.installClipboardEvent realm ctx
+    Websockets.installCloseEvent realm ctx
+    Dom.installCustomEvent realm ctx
+    Html.installErrorEvent realm ctx
+    FileAPI.installFile realm ctx
+    FileAPI.installFileReader realm ctx
+    Html.installFormDataEvent realm ctx
+    Html.installHashChangeEvent realm ctx
+    Html.installHTMLOptionsCollection realm ctx
+    Html.installMessageEvent realm ctx
+    Dom.installNode realm ctx
+    Html.installPageTransitionEvent realm ctx
+    Html.installPopStateEvent realm ctx
+    Xhr.installProgressEvent realm ctx
+    Html.installPromiseRejectionEvent realm ctx
+    Html.installSubmitEvent realm ctx
+    CssTransitions.installTransitionEvent realm ctx
+    Uievents.installUIEvent realm ctx
+    Html.installWindow realm ctx
+    Dom.installAttr realm ctx
+    Dom.installCharacterData realm ctx
+    Uievents.installCompositionEvent realm ctx
+    Dom.installDocument realm ctx
+    Dom.installDocumentFragment realm ctx
+    Dom.installElement realm ctx
+    Uievents.installFocusEvent realm ctx
+    Uievents.installInputEvent realm ctx
+    Uievents.installKeyboardEvent realm ctx
+    Pointerevents.installMouseEvent realm ctx
+    Dom.installComment realm ctx
+    Html.installDragEvent realm ctx
+    Html.installHTMLElement realm ctx
+    Pointerevents.installPointerEvent realm ctx
+    SVG.installSVGElement realm ctx
+    Dom.installText realm ctx
+    Pointerevents.installWheelEvent realm ctx
+    Html.installHTMLBodyElement realm ctx
+    Html.installHTMLButtonElement realm ctx
+    Html.installHTMLDialogElement realm ctx
+    Html.installHTMLFormElement realm ctx
+    Html.installHTMLFrameSetElement realm ctx
+    Html.installHTMLInputElement realm ctx
+    Html.installHTMLOptionElement realm ctx
+    Html.installHTMLSelectElement realm ctx
+    Html.installHTMLTextAreaElement realm ctx

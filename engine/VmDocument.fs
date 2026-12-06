@@ -1481,6 +1481,29 @@ let private readLaidOutStyle name (entry: IncrementalLayout.CacheEntry) =
         Cascade.valueToString (CssParser.Length (px, "px"))
     else entry.box.computed |> Map.tryFind name |> Option.map Cascade.valueToString |> Option.defaultValue ""
 
+/// The document's top layer, bottom first, for painting (Paint.topLayer): each connected
+/// element's node id and the style of its ::backdrop.
+let topLayerForPaint (doc: Document) : (int * Style.Style option) list =
+    if MutableDom.topLayerSize () = 0 then []
+    else
+        let members =
+            doc.Nodes |> Map.toList |> List.map snd
+            |> List.filter (fun n -> n.topLayer <> 0 && connected doc n)
+            |> List.sortBy (fun n -> n.topLayer)
+        if members.IsEmpty then []
+        else
+            useUserAgentOrigin ()
+            let indexed = Cascade.indexStylesheetWithOriginsReused doc.Sheet Cascade.documentUaRuleCount Cascade.documentUserRuleCount
+            let ctx = { Units.Context.defaults with ViewportWidth = doc.ViewWidth; ViewportHeight = doc.ViewHeight; QuirksMode = doc.QuirksMode }
+            members |> List.map (fun n ->
+                let backdrop =
+                    match n.kind with
+                    | ElementNode (tag, attrs, _, _) ->
+                        let elem = Dom.Element (tag, n.namespaceKind, Map.toList (MutableDom.selectorAttrs n attrs), [])
+                        Cascade.computeBackdropStyle ctx indexed elem
+                    | _ -> None
+                n.id, backdrop)
+
 let computedStyle (doc: Document) (node: DomNode) (property: string) =
     match doc.TraceLayout with
     | Some trace ->
@@ -1551,6 +1574,24 @@ let computedStyle (doc: Document) (node: DomNode) (property: string) =
 // Layout coordinates are local to the parent, exactly as in Paint.paintBoxWithContext.
 // The traversal follows painter stacking order and visits overflow-visible descendants
 // even when the parent itself does not contain the point.
+/// The topmost element of the document's top layer (a modal dialog): the rest of the
+/// document is inert while it is there.
+let private modalTop (doc: Document) : MutableDom.DomNode option =
+    if MutableDom.topLayerSize () = 0 then None
+    else
+        doc.Nodes |> Map.toList |> List.map snd
+        |> List.filter (fun n -> n.topLayer <> 0 && connected doc n)
+        |> List.sortBy (fun n -> -n.topLayer) |> List.tryHead
+
+/// `node` lies outside the modal element `top` (inert: no pointer, focus or key events).
+let private inertUnder (top: MutableDom.DomNode option) (node: MutableDom.DomNode) =
+    match top with
+    | Some t ->
+        let rec within (n: MutableDom.DomNode) =
+            obj.ReferenceEquals(n, t) || (match n.parent with Some p -> within p | None -> false)
+        not (within node)
+    | None -> false
+
 let private hit (doc: Document) vx vy =
     let px, py = vx + doc.ScrollX, vy + doc.ScrollY
     let mutable target: MutableDom.DomNode option = None
@@ -1560,6 +1601,11 @@ let private hit (doc: Document) vx vy =
     let mutable nearestText: Selection.TextPosition option = None
     let mutable localDistance = System.Double.MaxValue
     let mutable localText: Selection.TextPosition option = None
+    // With a modal dialog in the top layer the rest of the document is inert: only the topmost
+    // top-layer element's subtree takes the pointer, and a point outside it (on its ::backdrop)
+    // hits the element itself.
+    let topmost = modalTop doc
+    let accepts (node: MutableDom.DomNode) = not (inertUnder topmost node)
     let rec withinTarget (node: MutableDom.DomNode) =
         match target with
         | Some owner when owner.id = node.id -> true
@@ -1599,12 +1645,12 @@ let private hit (doc: Document) vx vy =
             let acceptsPointer = box.style.PointerEvents <> Some "none" && visible
             if not clipped && inside && box.nodeId > 0 && acceptsPointer then
                 match Map.tryFind box.nodeId doc.Nodes with
-                | Some node ->
+                | Some node when accepts node ->
                     target <- Some node
                     textHit <- None
                     localDistance <- System.Double.MaxValue
                     localText <- None
-                | None -> ()
+                | _ -> ()
             if not clipped && acceptsPointer && box.style.UserSelect <> Some "none" && box.tag = "text" && box.nodeId > 0 then
                 match box.text with
                 | Some text when text.Length > 0 ->
@@ -1660,12 +1706,12 @@ let private hit (doc: Document) vx vy =
                     match SvgLayout.hit (svgScene doc box) (px-x) (py-y) with
                     | Some shape ->
                         match Map.tryFind shape.nodeId doc.Nodes with
-                        | Some node ->
+                        | Some node when accepts node ->
                             target <- Some node
                             textHit <- None
                             localDistance <- System.Double.MaxValue
                             localText <- None
-                        | None -> ()
+                        | _ -> ()
                     | None -> ()
             elif box.children |> List.exists (fun child -> bucket child <> 0) then
                 let ordered = box.children |> List.mapi (fun i child -> i, child)
@@ -1674,6 +1720,7 @@ let private hit (doc: Document) vx vy =
             else
                 for child in box.children do walk (x - sx) (y - sy) (fixedAncestor || fixedHere) childClipped px py child
     match doc.Layout with Some root -> walk 0.0 0.0 false false px py root | None -> ()
+    if target.IsNone && topmost.IsSome then target <- topmost
     target, (if textHit.IsSome then textHit
              elif doc.Selecting then if localText.IsSome then localText else nearestText
              else None)
@@ -1784,8 +1831,10 @@ let followHyperlink (doc: Document) (node: DomNode option) : string option * flo
 
 /// An input event. `domActivation`: the DOM's dispatch runs the activation behaviour of a click
 /// (a checkbox's toggle, a link) itself, and `implicitSubmit` a form's implicit submission
-/// (Enter in a field); otherwise this does what it can.
+/// (Enter in a field); otherwise this does what it can. `fillFileInput` gives a file input the
+/// files dropped on it.
 let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: bool) (implicitSubmit: DomNode -> unit)
+                    (fillFileInput: DomNode -> unit)
                     (dispatch: DomNode -> DomNode option -> string -> bool -> bool -> bool) event : VmWire.InputResult =
     ignore (ensureLayout "input" doc)
     layoutReady ()
@@ -1868,7 +1917,9 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
         let pointerDefault = dispatch eventTarget None "pointerdown" true true
         let mouseDefault = dispatch eventTarget None "mousedown" true true
         changed (setHover doc node)
-        if pointerDefault && mouseDefault then changed (setFocus doc dispatch (focusTarget node))
+        // An inert element (outside a modal dialog) takes no focus.
+        if pointerDefault && mouseDefault then
+            changed (setFocus doc dispatch (focusTarget node |> Option.filter (fun n -> not (inertUnder (modalTop doc) n))))
         clearActive ()
         doc.Active <- node
         node |> Option.iter (fun n -> activeChain true n; changed true)
@@ -1945,8 +1996,56 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
                 let text = Browser.Selection.extractText doc.Root (Browser.Selection.normalize doc.Root selection)
                 if text <> "" then clipboard <- Some text; handled <- true
             | None -> ()
+    | VmWire.Paste text ->
+        // The paste event (its clipboardData holds the text); not canceled, a focused text
+        // control gets the text at its end.
+        let allowPaste = dispatch (target doc.Focused) None "paste" true true
+        if allowPaste && text <> "" && isTextInput doc.Focused then
+            let node = doc.Focused.Value
+            MutableDom.editControlValue node (MutableDom.controlEditText node + text)
+            ignore (dispatch node None "input" true false)
+            changed true
+        handled <- true
+    | VmWire.DropFiles (x, y, _) ->
+        // Files dragged in from outside and dropped (HTML §6.11.5, the drag-and-drop
+        // processing model at the drop): dragenter and dragover at the element under the
+        // point; a canceled dragover accepts the drop and the element gets the drop event,
+        // otherwise dragleave.
+        // A file input is a drop target of its own: not canceled, the drop gives it the files
+        // and it fires input and change, as when the user picks them.
+        let node, _ = hit doc x y
+        let eventTarget = target node
+        let fileInput =
+            match eventTarget.kind with
+            | ElementNode (tag, _, _, _) ->
+                tag.ToLowerInvariant() = "input"
+                && (MutableDom.getAttribute eventTarget "type" |> Option.map (fun t -> t.Trim().ToLowerInvariant())) = Some "file"
+                && (MutableDom.getAttribute eventTarget "disabled").IsNone
+            | _ -> false
+        ignore (dispatch eventTarget None "dragenter" true true)
+        let accepted = not (dispatch eventTarget None "dragover" true true) || fileInput
+        if accepted then
+            let dropAllowed = dispatch eventTarget None "drop" true true
+            if dropAllowed && fileInput then
+                fillFileInput eventTarget
+                ignore (dispatch eventTarget None "input" true false)
+                ignore (dispatch eventTarget None "change" true false)
+                changed true
+        else ignore (dispatch eventTarget None "dragleave" true false)
+        handled <- accepted
     | VmWire.KeyDown (key, shift, ctrl) ->
-        let allowDefault = dispatch (target doc.Focused) None "keydown" true true
+        // A modal dialog makes the rest of the document inert: focus left outside it moves to
+        // its first focusable descendant (the dialog focusing steps, run here at the next key),
+        // and with nothing in it focused the keys go to the dialog.
+        let top = modalTop doc
+        let rec firstFocusable (n: MutableDom.DomNode) =
+            if focusable n then Some n else n.children |> List.tryPick firstFocusable
+        match top, doc.Focused with
+        | Some t, focused when (match focused with Some f -> inertUnder top f | None -> true) ->
+            changed (setFocus doc dispatch (t.children |> List.tryPick firstFocusable))
+        | _ -> ()
+        let keyTarget = match doc.Focused with None -> top | focused -> focused
+        let allowDefault = dispatch (target keyTarget) None "keydown" true true
         handled <- not allowDefault
         doc.CopyBlocked <- ctrl && key.Equals("c", System.StringComparison.OrdinalIgnoreCase) && not allowDefault
         if allowDefault && key = "Tab" && not ctrl then
@@ -1957,7 +2056,7 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
                 | Some entry ->
                     let visibility = entry.box.style.Visibility
                     let visible = visibility <> Some Style.VisibilityHidden && visibility <> Some Style.VisibilityCollapse
-                    (if visible && focusable node then [node] else []) @ (node.children |> List.collect collect)
+                    (if visible && focusable node && not (inertUnder top node) then [node] else []) @ (node.children |> List.collect collect)
             let nodes =
                 collect doc.Root
                 |> List.mapi (fun i node ->
@@ -2022,4 +2121,4 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
       Navigate = navigate; ScrollY = scroll; Clipboard = clipboard }
 
 let input (doc: Document) event =
-    inputWithEvents doc ignore false ignore (fun _ _ _ _ _ -> true) event
+    inputWithEvents doc ignore false ignore ignore (fun _ _ _ _ _ -> true) event

@@ -12,7 +12,8 @@ open Browser.DomBindings.Types
 let private eventInterfaces =
     [ "Event"; "CustomEvent"; "UIEvent"; "MouseEvent"; "PointerEvent"; "WheelEvent"; "KeyboardEvent"; "FocusEvent"
       "InputEvent"; "CompositionEvent"; "ErrorEvent"; "PromiseRejectionEvent"; "MessageEvent"; "HashChangeEvent"
-      "PopStateEvent"; "PageTransitionEvent"; "ProgressEvent"; "AnimationEvent"; "TransitionEvent"; "SubmitEvent"; "CloseEvent"; "FormDataEvent" ]
+      "PopStateEvent"; "PageTransitionEvent"; "ProgressEvent"; "AnimationEvent"; "TransitionEvent"; "SubmitEvent"; "CloseEvent"; "FormDataEvent"
+      "DragEvent"; "ClipboardEvent" ]
 
 /// HTML element interfaces F# defines, by local name: an element of the name gets the prototype.
 let private htmlElements =
@@ -29,7 +30,8 @@ let private owned =
     [ "CharacterData"; "Text"; "Comment"; "MutationObserver"; "MutationRecord"; "CustomElementRegistry"
       "NodeList"; "HTMLCollection"; "NamedNodeMap"; "DOMTokenList"; "Attr"; "URL"; "URLSearchParams"
       "AbortController"; "AbortSignal"; "SVGElement"; "FormData"; "ValidityState"
-      "Blob"; "File"; "FileReader"; "HTMLOptionsCollection" ] @ htmlElementInterfaces @ eventInterfaces
+      "Blob"; "File"; "FileList"; "FileReader"; "HTMLOptionsCollection"; "TextDecoder"
+      "DataTransfer"; "DataTransferItemList"; "DataTransferItem" ] @ htmlElementInterfaces @ eventInterfaces
 
 /// Own properties the QuoteLang surface puts on the document node that would hide the
 /// Document, Node and ParentNode members F# now defines on the prototypes.
@@ -99,7 +101,8 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
           ReportToConsole = (fun error _ -> Events.consoleError error)
           CurrentEvent = JsInterop.undefined (); HostTask = false; CallbackDepth = 0
           FollowHyperlink = ignore; MicrotaskCheckpoint = ignore; ClickInProgress = []
-          SubmitForm = (fun _ _ _ _ -> ()); FiringSubmission = []; ConstructingEntryList = [] }
+          SubmitForm = (fun _ _ _ _ -> ()); FiringSubmission = []; ConstructingEntryList = []
+          BlobUrls = []; BlobUrlSerial = 0; SelectIndexAccessors = ResizeArray<JsValue * JsValue>(); SurfaceCreateObjectUrl = JsInterop.undefined (); SurfaceRevokeObjectUrl = JsInterop.undefined () }
     setWorld world
     world.NotifyTask <- Observers.createNotifyTask ()
     world.BackupTask <- Reactions.createBackupTask ()
@@ -320,6 +323,47 @@ let private installEvents (realm: Binding.Realm) =
 /// The pair iterator of URLSearchParams (WebIDL §3.7.9, iterable<USVString, USVString>):
 /// entries, keys, values, forEach and @@iterator, and its iterator prototype ("URLSearchParams
 /// Iterator", inheriting %IteratorPrototype%); and webkitURL, URL's legacy window alias.
+/// fetch of a blob: URL (Fetch, "scheme fetch" for blob): the URL's Blob or File answers as
+/// a 200 Response with its type and size; a blob: URL that names nothing (revoked) rejects
+/// with a TypeError. Every other URL goes to the surface's fetch. The Response body is the
+/// blob's bytes as UTF-8 text (the surface's Response holds text): text() and json() are
+/// exact, arrayBuffer() of bytes that are not UTF-8 is not.
+let private installBlobFetch (realm: Binding.Realm) =
+    let original = JsInterop.get realm.Global "fetch"
+    if JsInterop.isCallable original then
+        let promise = JsInterop.get realm.Global "Promise"
+        let wrapped =
+            JsInterop.export "fetch" 1 (fun this args ->
+                let input = if JsInterop.arrayLength args > 0 then JsInterop.getIndex args 0 else JsInterop.undefined ()
+                let url =
+                    match JsInterop.valueKind input with
+                    | 5 -> JsInterop.toString input
+                    | 7 when not (JsInterop.isNullOrUndefined (JsInterop.get input "url")) -> JsInterop.toString (JsInterop.get input "url")
+                    | 7 -> JsInterop.toString input
+                    | _ -> ""
+                if url.StartsWith("blob:", System.StringComparison.OrdinalIgnoreCase) then
+                    let target = match url.IndexOf('#') with -1 -> url | i -> url.Substring(0, i)
+                    match Browser.DomImpl.URL.resolveBlobUrl target |> Option.bind Files.tryBlob with
+                    | Some blob ->
+                        let headers = JsInterop.newObject ()
+                        if blob.Type <> "" then JsInterop.set headers "Content-Type" (JsInterop.ofString blob.Type)
+                        JsInterop.set headers "Content-Length" (JsInterop.ofString (string blob.Bytes.Length))
+                        let init = JsInterop.newObject ()
+                        JsInterop.set init "status" (JsInterop.ofInt 200)
+                        JsInterop.set init "statusText" (JsInterop.ofString "OK")
+                        JsInterop.set init "url" (JsInterop.ofString target)
+                        JsInterop.set init "headers" headers
+                        let response =
+                            Binding.construct realm (JsInterop.get realm.Global "Response")
+                                [ JsInterop.ofString (Files.utf8Decode blob.Bytes); init ]
+                        Binding.callMethod promise "resolve" [ response ]
+                    | None ->
+                        let error =
+                            Binding.construct realm (JsInterop.get realm.Global "TypeError") [ JsInterop.ofString "Failed to fetch" ]
+                        Binding.callMethod promise "reject" [ error ]
+                else JsInterop.invoke original this args)
+        JsInterop.set realm.Global "fetch" wrapped
+
 let private installUrlExtras (realm: Binding.Realm) =
     let symbol = JsInterop.get realm.Global "Symbol"
     let iteratorKey = JsInterop.get symbol "iterator"
@@ -416,21 +460,21 @@ let install (ctx: VmDom.Context) =
     let realm = Binding.createRealm owned
     installDomException realm
     createWorld ctx realm
-    // The File API's static members of URL (createObjectURL, revokeObjectURL) stay with the
-    // surface that has blobs; F# defines the URL Standard's interface.
+    // The File API's static members of URL (createObjectURL, revokeObjectURL) are F#'s for a
+    // Blob or File; the surface keeps the object URLs of anything else (a MediaSource).
     let previousUrl = JsInterop.get realm.Global "URL"
+    if JsInterop.isCallable previousUrl then
+        let w = world ()
+        w.SurfaceCreateObjectUrl <- JsInterop.get previousUrl "createObjectURL"
+        w.SurfaceRevokeObjectUrl <- JsInterop.get previousUrl "revokeObjectURL"
     All.install realm ctx
-    let url = JsInterop.get realm.Global "URL"
-    if JsInterop.isCallable previousUrl && not (JsInterop.strictEquals previousUrl url) then
-        for name in [ "createObjectURL"; "revokeObjectURL" ] do
-            let f = JsInterop.get previousUrl name
-            if JsInterop.isCallable f then Binding.defineValue realm url name f true true true
     installExtras realm
     installCustomElements realm
     installEvents realm
     installHooks ctx
     installCreateDocument realm ctx
     installUrlExtras realm
+    installBlobFetch realm
     let document = JsInterop.ofShared ctx.Document
     for name in shadowedDocumentMembers do JsInterop.delete document name |> ignore
     let textPrototype = Binding.prototypeOf realm "Text"
@@ -450,6 +494,8 @@ let install (ctx: VmDom.Context) =
                 | Some (_, prototype) -> Binding.setPrototype realm (JsInterop.ofShared node) prototype
                 | None -> ()
             Events.elementCreated node
+            // A select's index properties (a select parsed before the bindings has options).
+            if isHtmlElement node && localNameOf node = "select" then Collections.syncSelectIndices node
         | _ -> ()
     let previous = ctx.Factory.created
     ctx.Factory.created <- Some (fun node ->

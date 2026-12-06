@@ -1,0 +1,1 @@
+var gv=1; function gf(){} var d=Object.getOwnPropertyDescriptor(globalThis,"gv"); var e=Object.getOwnPropertyDescriptor(globalThis,"gf"); log([d&&d.configurable, e&&e.configurable, delete globalThis.gv].join())

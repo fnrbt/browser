@@ -92,6 +92,7 @@ type AttributeOp =
 type PseudoElement =
     | Before
     | After
+    | Backdrop                         // ::backdrop - the box under an element in the top layer
     | UnknownPseudoElement of string   // unrecognized pseudo-element; generates no box (never matches)
 
 type Combinator =
@@ -135,6 +136,7 @@ type PseudoClass =
     | Empty                            // :empty - element has no children
     | Root                             // :root - matches root element (html)
     | Checked                          // :checked - matches checked checkboxes/radios
+    | Modal                            // :modal - an element in the top layer (a modal dialog)
     | Indeterminate                    // :indeterminate - matches indeterminate checkboxes/radios/progress
     | Target                           // :target - matches element with ID matching URL fragment
     | FocusVisible                     // :focus-visible - matches focused elements via keyboard navigation
@@ -3865,6 +3867,7 @@ and private parsePseudoClass (name: string) =
     | "enabled" -> Enabled
     | "disabled" -> Disabled
     | "placeholder-shown" -> PlaceholderShown
+    | "modal" -> Modal
     | "read-only" -> ReadOnly
     | "read-write" -> ReadWrite
     | "required" -> Required
@@ -3950,6 +3953,7 @@ and private parsePseudoElement (name: string) =
     match name.ToLowerInvariant() with  // pseudo-element names are ASCII case-insensitive
     | "before" -> Before
     | "after" -> After
+    | "backdrop" -> Backdrop
     | other -> UnknownPseudoElement other  // tolerate ::first-line/::marker/etc. (don't drop the rule)
 
 and private parseNthPseudoClass state name =
@@ -4963,6 +4967,7 @@ let rec selectorProfileLabel sel =
     | WithPseudoClass (inner, Root) -> selectorProfileLabel inner + ":root"
     | WithPseudoElement (inner, Before) -> selectorProfileLabel inner + "::before"
     | WithPseudoElement (inner, After) -> selectorProfileLabel inner + "::after"
+    | WithPseudoElement (inner, Backdrop) -> selectorProfileLabel inner + "::backdrop"
     | WithPseudoElement (inner, UnknownPseudoElement s) -> selectorProfileLabel inner + "::" + s
     | _ -> serializeSelector sel
 

@@ -111,6 +111,27 @@ let utf8Decode (bytes: byte[]) : string =
                     i <- i + j
     sb.ToString()
 
+/// The encoding a label names (Encoding §4.2 "get an encoding"), as its canonical name; None
+/// for a label of no encoding.
+let encodingOfLabel (label: string) : string option =
+    match Encodings.nameOfLabel label with
+    | "" -> None
+    | name -> Some name
+
+/// Decode (Encoding §6): a byte order mark picks UTF-8 or UTF-16, otherwise `encoding`.
+let decode (encoding: string) (bytes: byte[]) : string = Encodings.decode encoding bytes
+
+/// The charset parameter of a MIME type ("text/plain;charset=utf-16"), if it has one.
+let charsetOf (mimeType: string) : string option =
+    let parameters = mimeType.Split([| ';' |])
+    let mutable found = None
+    for k in 1 .. parameters.Length - 1 do
+        let parameter = parameters.[k]
+        let i = parameter.IndexOf '='
+        if found.IsNone && i > 0 && parameter.Substring(0, i).Trim().ToLowerInvariant() = "charset" then
+            found <- Some (parameter.Substring(i + 1).Trim().Trim([| '"' |]))
+    found
+
 /// A type as Blob keeps it: lowercased, or "" when it has a character outside U+0020-U+007E.
 let normalizeType (value: string) =
     if value |> Seq.exists (fun c -> c < ' ' || c > '~') then "" else value.ToLowerInvariant()
@@ -278,6 +299,22 @@ let base64 (bytes: byte[]) : string =
           .Append(alphabet.[(n >>> 6) &&& 63]).Append('=') |> ignore
     sb.ToString()
 
+/// A FileList (File API §5): the files, in order. Its object has each file as a read-only,
+/// enumerable own property under its index.
+[<SharedJsObject>]
+type FileListState = { Items: BlobState list }
+
+let tryFileList (value: JsValue) = JsInterop.tryShared<FileListState> value
+
+/// A new FileList of the files.
+let newFileList (files: BlobState list) : JsValue =
+    let list = { Items = files }
+    let value = JsInterop.ofShared list
+    let realm = realm ()
+    Binding.setPrototype realm value (prototypeNamed "FileList")
+    files |> List.iteri (fun i file -> Binding.defineValue realm value (string i) (JsInterop.ofShared file) false true true)
+    value
+
 /// A FileReader (File API §6): its state (0 empty, 1 loading, 2 done), result and error; the
 /// event target its listeners are on, made when first needed; `Generation` counts the reads,
 /// so a read's queued tasks see that it was aborted or replaced.
@@ -298,3 +335,145 @@ let readerTarget (reader: FileReaderState) : TargetState =
         let t = newTargetState (JsInterop.ofShared reader) false
         reader.Target <- Some t
         t
+
+// ---- the drag data store (HTML §6.11.2) ----------------------------------------------------
+
+/// The mode of a drag data store, which a DataTransfer and its items share: 0 read/write (a
+/// DataTransfer made by script, dragstart, copy), 1 read-only (drop, paste), 2 protected (the
+/// other drag events: types and kinds only), 3 disabled (the event it came with is over).
+type DragStoreMode = { mutable Mode: int }
+
+/// An item of a drag data store: a string of a type, or a file.
+[<SharedJsObject>]
+type DataTransferItemState = {
+    Kind: string
+    Type: string
+    Data: string
+    File: BlobState option
+    Store: DragStoreMode
+    mutable Removed: bool
+}
+
+/// A DataTransferItemList: the store's items. Its object has each item as an own property
+/// under its index, kept in step with the list.
+[<SharedJsObject>]
+type DataTransferItemListState = {
+    ListStore: DragStoreMode
+    Items: ResizeArray<DataTransferItemState>
+    mutable Shown: int
+    mutable FilesCache: JsValue option
+}
+
+/// A DataTransfer: its store's items, drop effect and allowed effects.
+[<SharedJsObject>]
+type DataTransferState = {
+    TransferStore: DragStoreMode
+    List: DataTransferItemListState
+    mutable DropEffect: string
+    mutable EffectAllowed: string
+}
+
+let tryDataTransfer (value: JsValue) = JsInterop.tryShared<DataTransferState> value
+
+/// The item list's index properties for its current items (none when disabled).
+let syncTransferItems (list: DataTransferItemListState) =
+    let realm = realm ()
+    let value = JsInterop.ofShared list
+    let count = if list.ListStore.Mode = 3 then 0 else list.Items.Count
+    for i in 0 .. count - 1 do
+        Binding.defineValue realm value (string i) (JsInterop.ofShared list.Items.[i]) false true true
+    for i in count .. list.Shown - 1 do
+        JsInterop.delete value (string i) |> ignore
+    list.Shown <- count
+    list.FilesCache <- None
+
+/// A new DataTransfer whose store is in `mode` (its item list's prototype set; a constructed
+/// DataTransfer gets its own prototype from new.target).
+let newDataTransferState (mode: int) (effectAllowed: string) : DataTransferState =
+    let store = { Mode = mode }
+    let list = { ListStore = store; Items = ResizeArray<DataTransferItemState>(); Shown = 0; FilesCache = None }
+    Binding.setPrototype (realm ()) (JsInterop.ofShared list) (prototypeNamed "DataTransferItemList")
+    { TransferStore = store; List = list; DropEffect = "none"; EffectAllowed = effectAllowed }
+
+/// A DataTransfer the host makes for an event (its prototype set).
+let newDataTransfer (mode: int) (effectAllowed: string) : DataTransferState =
+    let state = newDataTransferState mode effectAllowed
+    Binding.setPrototype (realm ()) (JsInterop.ofShared state) (prototypeNamed "DataTransfer")
+    state
+
+let private asciiLowercase (text: string) =
+    let sb = System.Text.StringBuilder(text.Length)
+    for c in text do
+        sb.Append(if c >= 'A' && c <= 'Z' then char (int c + 32) else c) |> ignore
+    sb.ToString()
+
+/// A format as setData / getData / clearData take it: lowercased, "text" and "url" mapped.
+let transferFormat (format: string) =
+    match asciiLowercase format with
+    | "text" -> "text/plain"
+    | "url" -> "text/uri-list"
+    | f -> f
+
+/// A new item of the list (its prototype set), appended.
+let addTransferItem (list: DataTransferItemListState) (kind: string) (itemType: string) (data: string) (file: BlobState option) =
+    let item = { Kind = kind; Type = itemType; Data = data; File = file; Store = list.ListStore; Removed = false }
+    Binding.setPrototype (realm ()) (JsInterop.ofShared item) (prototypeNamed "DataTransferItem")
+    list.Items.Add item
+    syncTransferItems list
+    item
+
+/// Removes the items the predicate selects.
+let removeTransferItems (list: DataTransferItemListState) (pick: DataTransferItemState -> bool) =
+    let mutable i = 0
+    while i < list.Items.Count do
+        if pick list.Items.[i] then
+            list.Items.[i].Removed <- true
+            list.Items.RemoveAt i
+        else i <- i + 1
+    syncTransferItems list
+
+/// setData (HTML §6.11.3): replaces the string item of the format.
+let setTransferData (transfer: DataTransferState) (format: string) (data: string) =
+    if transfer.TransferStore.Mode = 0 then
+        let format = transferFormat format
+        removeTransferItems transfer.List (fun item -> item.Kind = "string" && item.Type = format)
+        addTransferItem transfer.List "string" format data None |> ignore
+
+/// getData: the string item of the format, "" when protected or there is none.
+let getTransferData (transfer: DataTransferState) (format: string) : string =
+    let mode = transfer.TransferStore.Mode
+    if mode >= 2 then ""
+    else
+        let format = transferFormat format
+        let mutable found = ""
+        let mutable i = transfer.List.Items.Count - 1
+        while i >= 0 do
+            let item = transfer.List.Items.[i]
+            if item.Kind = "string" && item.Type = format then found <- item.Data
+            i <- i - 1
+        found
+
+/// The files of the store, as a FileList (empty when protected or disabled), kept until the
+/// items change.
+let transferFiles (transfer: DataTransferState) : JsValue =
+    let list = transfer.List
+    match list.FilesCache with
+    | Some files -> files
+    | None ->
+        let files =
+            if list.ListStore.Mode >= 2 then []
+            else
+                let mutable acc = []
+                for i in list.Items.Count - 1 .. -1 .. 0 do
+                    match list.Items.[i].File with
+                    | Some f when list.Items.[i].Kind = "file" -> acc <- f :: acc
+                    | _ -> ()
+                acc
+        let value = newFileList files
+        list.FilesCache <- Some value
+        value
+
+/// Ends the event a host-made DataTransfer came with: the store is disabled.
+let disableTransfer (transfer: DataTransferState) =
+    transfer.TransferStore.Mode <- 3
+    syncTransferItems transfer.List

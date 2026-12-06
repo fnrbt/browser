@@ -413,6 +413,53 @@ let options (select: DomNode) : JsValue =
         state.Options <- Some list
         list
 
+/// The index properties of a select (WebIDL indexed getter and setter of HTMLSelectElement):
+/// own accessors 0 .. length - 1 on the element, kept in step with its options by
+/// `syncSelectIndices` (the JS engine has no Proxy in a prototype chain, and the element is
+/// the node itself), so `i in select` holds exactly for the indices. Setting `select[length]`
+/// therefore makes an ordinary property instead of appending. The getter and setter of an
+/// index are shared by every select and find theirs through `this`.
+let private selectIndexAccessor (index: int) : JsValue * JsValue =
+    let w = world ()
+    while w.SelectIndexAccessors.Count <= index do
+        let i = w.SelectIndexAccessors.Count
+        let getter =
+            JsInterop.export0 "get" 0 (fun this _ ->
+                match JsInterop.tryShared<DomNode> this with
+                | Some select ->
+                    match stateOf (options select) with
+                    | Some state -> indexed state i
+                    | None -> JsInterop.undefined ()
+                | None -> JsInterop.undefined ())
+        let setter =
+            JsInterop.export1 "set" 1 (fun this _ value ->
+                match JsInterop.tryShared<DomNode> this with
+                | Some select ->
+                    match stateOf (options select) with
+                    | Some state -> Reactions.scope (fun () -> setOption state i value)
+                    | None -> ()
+                | None -> ()
+                JsInterop.undefined ())
+        w.SelectIndexAccessors.Add((getter, setter))
+    w.SelectIndexAccessors.[index]
+
+let syncSelectIndices (select: DomNode) =
+    let w = world ()
+    let state = nodeState select
+    let target = JsInterop.ofShared select
+    let count = Selects.optionsOf select |> List.length
+    for i in state.SelectIndexCount .. count - 1 do
+        let (getter, setter) = selectIndexAccessor i
+        let descriptor = JsInterop.newObject ()
+        JsInterop.set descriptor "get" getter
+        JsInterop.set descriptor "set" setter
+        JsInterop.set descriptor "enumerable" (JsInterop.ofBoolean true)
+        JsInterop.set descriptor "configurable" (JsInterop.ofBoolean true)
+        Binding.callWith w.Realm.DefineProperty w.Realm.ObjectCtor [ target; JsInterop.ofString (string i); descriptor ] |> ignore
+    for i in count .. state.SelectIndexCount - 1 do
+        JsInterop.delete target (string i) |> ignore
+    state.SelectIndexCount <- count
+
 /// A select's selectedOptions ([SameObject]).
 let selectedOptions (select: DomNode) : JsValue =
     let state = nodeState select

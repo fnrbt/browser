@@ -388,6 +388,24 @@ let cases : Case list =
     c "plain-baseline-gaps" "array-index-own-property-hasown-and-in" """var a=[1,2,3]; log(a.hasOwnProperty(0)+':'+a.hasOwnProperty(2)+':'+a.hasOwnProperty(3)+':'+a.hasOwnProperty('1')+':'+a.hasOwnProperty('length')); var h=[,1]; log(h.hasOwnProperty(0)+':'+h.hasOwnProperty(1)); var h=[,1]; log((0 in h)+':'+(1 in h)+':'+(2 in h)+':'+('1' in h)+':'+('length' in h)+':'+('push' in h)); var d=[1,2,3]; delete d[1]; log((1 in d)+':'+d.hasOwnProperty(1)+':'+d.length);""" "true:true:false:true:true,false:true,false:true:false:true:true:true,false:false:3"
     c "plain-baseline-gaps" "array-index-own-property-descriptors" """var a=[1,2,3]; var g=Object.getOwnPropertyDescriptor(a,0); log(g.value+':'+g.writable+g.enumerable+g.configurable); log(Object.getOwnPropertyDescriptor(a,'1').value); var l=Object.getOwnPropertyDescriptor(a,'length'); log(l.value+':'+l.writable+l.enumerable+l.configurable); log(Object.getOwnPropertyDescriptor([,1],0)===undefined); var a=[1,2,3]; a.foo=1; log(a.hasOwnProperty('foo')+':'+a.hasOwnProperty('bar')); log([1].propertyIsEnumerable(0)+':'+[1].propertyIsEnumerable(1))""" "1:truetruetrue,2,3:truefalsefalse,true,true:false,true:false"
 
+    // ---- semantics both tiers had wrong, fixed once above the split (docs/JS-SEMANTICS-UNIFICATION.md,
+    //      "Differences both tiers share"; expectations from Node) ----
+    c "plain-shared-semantics" "prefix-update-applies-to-numeric" """var x="5"; ++x; var o={a:"5"}; ++o.a; var y="5"; y++; var k={b:"5"}; k.b++; var s="5"; s+=1; log([x,o.a,y,k.b,s].join())""" "6,6,6,6,51"
+    c "plain-shared-semantics" "update-of-bigint-objects-and-non-numbers" """var r=[]; var b=5n; b++; ++b; var c=b--; r.push(String(b), String(c), typeof c); var o={valueOf(){return 7}}; var p=o; p++; r.push(p); var u; u++; r.push(u); var s="x"; s++; r.push(s); var i=1073741823; i++; ++i; r.push(i); var k=-0; k--; r.push(k); var m=0.5; m++; r.push(m); log(r.join())""" "6,7,bigint,8,NaN,NaN,1073741825,-1,1.5"
+    c "plain-shared-semantics" "rest-and-arguments-element-method-call" """function f(...r){ return r[0](2) } function g(...r){ var o=r; return o["1"](3) } function h(a){ return arguments[0](4) } function t(...r){ return r[0]() === r } function n(...r){ return r[0] + r.length } log([f(x=>x+1), g(0, x=>x*2), h(x=>x-1), t(function(){ return this }), n(5, 6)].join())""" "3,6,3,true,7"
+    c "plain-shared-semantics" "let-read-before-declaration-throws" """try{ tdz; let tdz=1; log("no") }catch(e){ log(e.name) }""" "ReferenceError"
+    c "plain-shared-semantics" "let-dead-zone-in-functions-and-closures" """var r=[]; function f(){ const g=()=>x; let x=3; return g() } r.push(f()); function h(){ function inner(){ return y } let y=4; return inner() } r.push(h()); try { (function(){ z=1; let z; })(); r.push("no") } catch(e){ r.push(e.name) } try { (function(){ typeof q; let q; })(); r.push("no") } catch(e){ r.push(e.name) } function loop(){ var t=0; for(var i=0;i<3;i++){ let v=i; t+=v } return t } r.push(loop()); function sw(){ let a=1; { let a2=a+1; return a2 } } r.push(sw()); log(r.join())""" "3,4,ReferenceError,ReferenceError,3,2"
+    c "plain-shared-semantics" "sloppy-arguments-mapped-to-parameters" """function f(a){arguments[0]=2; return a} function g(a){ a=3; return arguments[0]} log([f(1), g(1)].join())""" "2,3"
+    c "plain-shared-semantics" "arguments-mapping-closures-strict-defaults" """var r=[]; function f(a,b){ arguments[1]=9; var g=function(){ return a }; a=5; return [a,b,arguments[0],g(),arguments.length].join("|") } r.push(f(1,2)); function h(a){ return arguments.length } r.push(h(), h(1,2,3)); function k(a){ "use strict"; a=2; return arguments[0] } r.push(k(1)); function d(a=1){ a=2; return arguments[0] } r.push(d(7)); function cl(a){ var fn=function(){ return arguments[0] }; return fn(8)+a } r.push(cl(1)); function cs(a){ return a(1) } r.push(cs(function(x){ return this===undefined||this===globalThis ? x : -100 })); log(r.join())""" "5|9|5|5|2,0,3,1,7,9,1"
+    c "plain-shared-semantics" "with-respects-unscopables" """var o={x:1, y:2, [Symbol.unscopables]:{y:true}}; var y=9; with(o){ log([x,y].join()) } var keys="outer"; with([1]){ log(typeof keys+" "+typeof push) } log(Array.prototype[Symbol.unscopables].flat+":"+Object.getPrototypeOf(Array.prototype[Symbol.unscopables]))""" "1,9,string function,true:null"
+    c "plain-shared-semantics" "sloppy-this-of-a-primitive-is-boxed" """Number.prototype.me2=function(){ return typeof this }; Number.prototype.me3=function(){"use strict"; return typeof this}; var n=5; log([n.me2(), n.me3()].join()); String.prototype.me=function(){ return typeof this }; log("s".me()); Boolean.prototype.me=function(){ return this instanceof Boolean }; log(true.me()); log((function(){ return this===globalThis })())""" "object,number,object,true,true"
+    c "plain-shared-semantics" "template-object-per-site-and-frozen" """function t(s){ return s } var a=t`x`, b=t`x`; function g(){ return t`y` } log([a===b, g()===g(), Object.isFrozen(a), a.raw[0]].join()); var objs=[]; for(var i=0;i<2;i++) objs.push(t`a${i}b`); log([objs[0]===objs[1], Object.isFrozen(objs[0].raw), Object.getOwnPropertyDescriptor(objs[0],"raw").enumerable].join())""" "false,true,true,x,true,true,false"
+    c "plain-shared-semantics" "script-var-and-function-are-non-configurable" """var gv=1; function gf(){} var d=Object.getOwnPropertyDescriptor(globalThis,"gv"); var e=Object.getOwnPropertyDescriptor(globalThis,"gf"); log([d&&d.configurable, e&&e.configurable, delete globalThis.gv].join())""" "false,false,false"
+
+    // Operators whose general case both tiers now send to the same runtime operation (step 1).
+    c "plain-shared-semantics" "not-of-heap-falsy-values" """var z=0.5-0.5, nz=-z, nan=0/0, e="", big=0n; log([!e, !nan, !z, !nz, !big, !"a", e?1:2, nan?1:2].join())""" "true,true,true,true,true,false,2,2"
+    c "plain-shared-semantics" "bigint-strict-equality-switch-and-negation" """var a=5n, b=5n; var r=[a===b, a!==b, -a === -b, 5n === BigInt(5), typeof -1n]; switch(a){case 5n: r.push("hit"); break; default: r.push("miss")} log(r.join()); log(String(-a)+":"+typeof -a)""" "true,false,true,true,bigint,hit,-5:bigint"
+
     // ---- array runtime contracts: validation, HasProperty and abstract conversions ----
     c "plain-array-runtime" "array-runtime-contract-constructor-invalid-length" """var bad=[-1,1.5,NaN,Infinity,-Infinity,4294967296,1e100]; var out=[]; for(var i=0;i<bad.length;i++){ try{ new Array(bad[i]); out.push(false) }catch(e){ out.push(e instanceof RangeError) } } log(out.join('|')); try{ Array(-1); log(false) }catch(e){ log(e instanceof RangeError) }""" "true|true|true|true|true|true|true,true"
     c "plain-array-runtime" "array-runtime-contract-constructor-valid-and-capacity" """var a=new Array(3); log(a.length+':'+a.hasOwnProperty(0)); log(new Array(0).length+':'+new Array(-0).length); var s=new Array('3'); log(s.length+':'+s[0]); var o={valueOf:function(){ throw 'coerced' }}; log(new Array(o)[0]===o); var large=[268435456,536870912,4294967295]; for(var i=0;i<large.length;i++){ try{ var b=new Array(large[i]); log(b.length===large[i]) }catch(e){ log(e instanceof RangeError) } }""" "3:false,0:0,1:3,true,true,true,true"
@@ -1513,6 +1531,41 @@ var m = {}; for (var i = 0; i < 40; i++) m['p' + i] = i; Object.defineProperty(m
 function G() {} G.prototype; var gd = Object.getOwnPropertyDescriptor(G, 'prototype'); Object.defineProperty(G, 'prototype', {value: 5, writable: false}); r.push(G.prototype, gd.writable, gd.configurable);
 log(r.join());"""
         "true,false,true,1,2,2,3,9,5,true,false"
+    c "plain-keys" "accessor-on-index-like-key-runs-its-setter"
+        """var r = [];
+var s = function (v) { r.push('s' + v); };
+function mk(key, extra) { var o = {}; Object.defineProperty(o, key, {get: function () { return 'g'; }, set: s, configurable: true, enumerable: !!extra}); return o; }
+var a = mk('0'); a[0] = 'A'; var k = 0; a[k] = 'B'; a['0'] = 'C';
+var b = mk('12a', true); b['12a'] = 'E';
+var c = {}; Object.defineProperty(c, '3', {get: function () { return 'g3'; }}); c[3] = 'F';
+var p = Object.create(mk('7')); p[7] = 'G';
+r.push(a[0], b['12a'], c[3], Object.keys(a).length, Object.keys(b).join());
+log(r.join());"""
+        "sA,sB,sC,sE,sG,g,g,g3,0,12a"
+    c "plain-keys" "reflect-set-and-generic-descriptor-on-accessors"
+        """var r = [];
+var s = function (v) { r.push('s' + v); };
+var g = function () { return 'g'; };
+var o = {}; Object.defineProperty(o, '0', {get: g, set: s, configurable: true});
+r.push(Reflect.set(o, 0, 'A'), Reflect.set(o, '0', 'B'));
+var p = {}; Object.defineProperty(p, 'x', {get: g, set: s, enumerable: true, configurable: true});
+Object.defineProperty(p, 'x', {enumerable: false});
+var d = Object.getOwnPropertyDescriptor(p, 'x');
+r.push(p.x, typeof d.get, typeof d.set, d.enumerable, d.configurable, 'value' in d); p.x = 'C';
+var q = {}; Object.defineProperty(q, '1', {get: g, enumerable: true, configurable: true});
+Object.defineProperty(q, '1', {configurable: false});
+var e = Object.getOwnPropertyDescriptor(q, '1');
+r.push(q[1], typeof e.get, e.set, e.enumerable, e.configurable, Object.keys(q).join());
+var t = {}; Object.defineProperty(t, 'y', {get: g, set: s, configurable: true});
+Object.defineProperties(t, {y: {enumerable: true}});
+Reflect.defineProperty(t, 'y', {configurable: true});
+var f = Object.getOwnPropertyDescriptor(t, 'y'); t.y = 'D';
+r.push(t.y, typeof f.get, typeof f.set, f.enumerable, f.configurable);
+var u = {}; Object.defineProperty(u, 'z', {value: 1, writable: true, configurable: true});
+Object.defineProperty(u, 'z', {enumerable: true}); var h = Object.getOwnPropertyDescriptor(u, 'z');
+r.push(h.value, h.writable, h.enumerable);
+log(r.join());"""
+        "sA,sB,true,true,g,function,function,false,true,false,sC,g,function,,true,false,1,sD,g,function,function,true,true,1,true,true"
     c "plain-keys" "object-constructor-own-keys-order"
         """log(Object.getOwnPropertyNames(Object).join());"""
         "length,name,prototype,assign,getOwnPropertyDescriptor,getOwnPropertyDescriptors,getOwnPropertyNames,getOwnPropertySymbols,hasOwn,is,preventExtensions,seal,create,defineProperties,defineProperty,freeze,getPrototypeOf,setPrototypeOf,isExtensible,isFrozen,isSealed,keys,entries,fromEntries,values,groupBy"
@@ -1609,13 +1662,6 @@ module HlTierExpectations =
         yield! [ "let-captured-per-iteration" ]
                |> List.map (fun name -> name, HlXfail "a 'for (let ...)' header binding is one binding for the whole loop, not one per iteration (observed: '3+3+3')")
         // ---- generated block: cases added with the plain-JS baseline fixes (HL tier) ----
-        yield! [ "boolean-contexts-do-not-call-valueof"
-                 "date-prefers-string-in-addition"
-                 "function-length-with-defaults-and-rest"
-                 "relational-and-equality-with-objects"
-                 "symbol-toprimitive-hints"
-                 "valueof-returning-object-falls-back" ]
-               |> List.map (fun name -> name, HlXfail "wrong result on the HL tier, not investigated (the HL tier has its own property, accessor and number paths)")
         yield! [ "arguments-in-async-arrow-is-enclosing"
                  "async-method-with-keyword-name"
                  "generator-parameter-defaults-run-at-call"
@@ -1662,13 +1708,9 @@ module HlTierExpectations =
                  "then-getter-throws-async-and-await"
                  "async-arrow-this-in-class-method" ]
                |> List.map (fun name -> name, HlXfail unsupportedSuspension)
-        yield! [ "symbol-to-string-coercion-throws" ]
-               |> List.map (fun name -> name, HlXfail "this tier has its own `+` and unary-plus paths, which do not reach the coercing builtins: `''+sym`, `sym+''` and `sym*2` do not throw (observed: got 'no,no,true,true,true,true,true,no,true,true,true,true')")
         yield! [ "symbol-wrapper-json-stringify"
                  "promise-all-throwing-then-getter" ]
                |> List.map (fun name -> name, HlXfail "same gap as on baseline (the case is an xfail there)")
-        yield! [ "function-prototype-tostring-requires-function" ]
-               |> List.map (fun name -> name, HlXfail "the TypeErrors are thrown on this tier too; a function compiled by this tier has no source text (observed: 'function () { [native code] }' for the last value)")
         // function-meta / polyfill-detection (step "what polyfills detect").
         yield! [ "promise-combinators-iterable" ]
                |> List.map (fun name -> name, HlXfail "passes on this tier when run alone (SUSPEND_CATEGORY). In the full run it comes after `same-named-accessor-on-many-objects`: accessors are not invoked on this tier, so that case builds a long string in a loop, which fails once it has caused two collections (tests/repro/string-concat-loop-fails-after-two-collections.js, also on master and on the baseline tier), and every later case in the process then fails with a bare Error. The same happens on master to the cases that followed it there.")
@@ -1676,8 +1718,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "observed: error: UnsupportedJsIrToHl 'suspendable function on HL tier: unsupported (generator function static); suspension is baseline-only'")
         yield! [ "corejs-symbol-ctor" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'true,@@s269912,true,symbol', expected 'true,Symbol(symbol detection),true,object'")
-        yield! [ "corejs-trim-forced" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'trim:true:true:trim,trimStart:true:true:trimStart,trimEnd:true:true:trimEnd,trimLeft:true:true:trimStart,trimRight:true:true:trimEnd', expected '")
         yield! [ "corejs-symbol-delegation" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'match:null,replace:,search:-1,split:', expected 'match:7,replace:7,search:7,split:7'")
         yield! [ "corejs-symbol-exec-delegation"
@@ -1697,28 +1737,12 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "observed: got '/(?:)/,toString', expected '/a/b,toString'")
         yield! [ "corejs-json-symbols" ]
                |> List.map (fun name -> name, HlXfail "observed: got '[null],{},undefined', expected '[null],{},{}'")
-        yield! [ "fn-tostring-declaration" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'function () { [native code] },function () { [native code] },true,true', expected 'function f ( a, b ) { return a + b /* c */ },function f ( a, b ")
         yield! [ "fn-tostring-expressions" ]
                |> List.map (fun name -> name, HlXfail "observed: error: UnsupportedJsIrToHl 'suspendable function on HL tier: unsupported (generator function gen); suspension is baseline-only'")
         yield! [ "fn-tostring-methods" ]
                |> List.map (fun name -> name, HlXfail "observed: error: UnsupportedJsIrToHl 'suspendable function on HL tier: unsupported (async function <b4-fn-7>); suspension is baseline-only'")
         yield! [ "fn-tostring-class" ]
                |> List.map (fun name -> name, HlXfail "observed: error: UnsupportedJsIrToHl 'suspendable function on HL tier: unsupported (async function <b4-fn-6>); suspension is baseline-only'")
-        yield! [ "fn-tostring-native" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'function keys() { [native code] },function max() { [native code] },function map() { [native code] },function () { [native code] },function S...',")
-        yield! [ "fn-tostring-non-ascii" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'function () { [native code] },function () { [native code] }', expected 'function grüße(ä) { return 'ß→' + ä },function () { return 1 }'")
-        yield! [ "fn-tostring-nested-and-args" ]
-               |> List.map (fun name -> name, HlXfail "observed: error: Variable 'arguments$16' used but not defined in func 'inner$26' (ident=(arguments,16))")
-        yield! [ "class-super-js-parent-returns-existing-instance" ]
-               |> List.map (fun name -> name, HlXfail "this tier's functions do not carry the page-function header fn_is_page_function looks for (as a function's name reads empty here, fn-name-bound), so a JS parent counts as built-in and its returned instance gets the derived prototype (observed: got 'true,false,true,2')")
-        yield! [ "fn-prototype-property-attributes" ]
-               |> List.map (fun name -> name, HlXfail "this tier's functions carry no FuncTable metadata (FuncTable.metaNoPrototype): an arrow or a method gets a `prototype` when it is read (observed: 'w--' for the arrow and the methods, 'prototype' in A true)")
-        yield! [ "fn-own-property-names" ]
-               |> List.map (fun name -> name, HlXfail "this tier's functions carry no FuncTable metadata (FuncTable.metaSloppyOrdinary): a sloppy function has no own `arguments` / `caller` (observed: TypeError: Cannot read properties of undefined)")
-        yield! [ "bigint-arithmetic-and-strict-equality" ]
-               |> List.map (fun name -> name, HlXfail "this tier's own operator paths (LowCodeGen JsStrictEq / JsNeg / arithmetic slow paths, ToPrimitive) treat a BigInt as an object or a number; left to the shared-operation work (js-semantics-unify)")
         yield! [ "error-stack-frames-name-functions-and-lines"; "error-stack-leaves-out-returned-calls" ]
                |> List.map (fun name -> name, HlXfail "this tier records no source positions: its frames are not in an Error's stack")
         yield! [ "fn-own-keys-generators-and-async" ]

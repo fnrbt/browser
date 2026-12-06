@@ -1581,7 +1581,10 @@ let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBloc
             // CSS 2.1 §10.3.7: with left, right and an explicit width, the slack
             // goes to auto margins — both auto centers, one auto absorbs; otherwise
             // it is over-constrained and `right` is ignored (LTR, left+width win).
-            match style.Width with
+            // An intrinsic width keyword (fit-content, as on a modal dialog) keeps the
+            // shrink-to-fit width layout gave the box, as an explicit width would.
+            let intrinsicW = if style.Width.IsNone && style.WidthKeyword.IsSome then Some child.width else None
+            match (match style.Width with Some w -> Some w | None -> intrinsicW) with
             | Some w ->
                 let slack = cbWidth - left - right - w
                 if mLAuto && mRAuto then (cbX + left + slack / 2.0, Some w)
@@ -1595,7 +1598,8 @@ let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBloc
     let (y, newHeight) =
         match style.Top, style.Bottom with
         | Some top, Some bottom ->
-            match style.Height with
+            let intrinsicH = if style.Height.IsNone && style.HeightKeyword.IsSome then Some child.height else None
+            match (match style.Height with Some h -> Some h | None -> intrinsicH) with
             | Some h ->
                 let slack = cbHeight - top - bottom - h
                 if style.BoxModel.MarginTopAuto && style.BoxModel.MarginBottomAuto then (cbY + top + slack / 2.0, Some h)
@@ -2148,6 +2152,18 @@ let rec private layoutNodeInContext canonical projection
             // Otherwise use parent's available width minus own margins, padding, and border
             // Absolute/fixed elements without explicit width use shrink-to-fit sizing
             let margin = style.BoxModel.Margin
+            // An absolutely positioned block of auto width with a max-width (a modal dialog, a
+            // tooltip) is shrink-to-fit: its children are measured with no width limit
+            // (max-content), and laid out again at the max-width only when they are wider
+            // (see after the children). Measuring them at the max-width made every such box as
+            // wide as its max-width.
+            let shrinkChildLimit =
+                match style.Width, style.Position, style.BoxModel.MaxWidth with
+                | None, (Absolute | Fixed), Some maxW when style.Display = Block ->
+                    match style.BoxModel.BoxSizing with
+                    | ContentBox -> Some (max 0.0 maxW)
+                    | BorderBox -> Some (max 0.0 (maxW - padding.Left - padding.Right - borderH))
+                | _ -> None
             let ownWidth =
                 let raw =
                     match style.Width with
@@ -2168,6 +2184,7 @@ let rec private layoutNodeInContext canonical projection
                 // width, which must not flow negative available space to children.
                 let clamped =
                     match style.BoxModel.MaxWidth with
+                    | Some _ when shrinkChildLimit.IsSome -> raw
                     | Some maxW ->
                         let maxContent =
                             match style.BoxModel.BoxSizing with
@@ -2397,6 +2414,28 @@ let rec private layoutNodeInContext canonical projection
                 let childElem = cascadeChildren.[idx]
                 prevSiblings <- childElem :: prevSiblings
                 if isElement then elementIdx <- elementIdx + 1
+
+            // A shrink-to-fit box with a max-width (shrinkChildLimit) measured its children
+            // with no limit: wider than the max-width, they are laid out again at it.
+            let childAvailWidth =
+                match shrinkChildLimit with
+                | Some limit when childAvailWidth >= 50000.0 && not isFlexRow ->
+                    let mutable measured = 0.0
+                    for b in childBoxes do
+                        if b.style.Position <> Absolute && b.style.Position <> Fixed && b.style.Display <> DisplayNone then
+                            measured <- max measured (b.width + b.style.BoxModel.Margin.Left + b.style.BoxModel.Margin.Right)
+                    if measured > limit + 0.5 then
+                        for i in 0 .. childBoxes.Count - 1 do
+                            let b = childBoxes.[i]
+                            match relayoutChildAt.TryGetValue b.nodeId with
+                            | true, relayout ->
+                                let relaid, newCache = relayout limit cache
+                                cache <- newCache
+                                childBoxes.[i] <- relaid
+                            | _ -> ()
+                        limit
+                    else childAvailWidth
+                | _ -> childAvailWidth
 
             // Generate ::before and ::after pseudo-elements if they have content
             let pseudoStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
