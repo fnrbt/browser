@@ -578,8 +578,7 @@ let cases : Case list =
     x "plain-array-symbol" "symbol-keyed-function-names" """var s=Symbol('desc'); var e=Symbol(); var o={ [s]: function(){}, [e]: function(){}, m(){} }; log(o[s].name); log('<'+o[e].name+'>'); class C { [s](){} static [s](){} } log(C.prototype[s].name+':'+C[s].name); var o2={ [s]: ()=>1, get [s](){ return 1 } }; log(Object.getOwnPropertyDescriptor(o2,s).get.name); var o3={ [Symbol.iterator]: function(){} }; log(o3[Symbol.iterator].name)""" "[desc],<>,[desc]:[desc],get [desc],[Symbol.iterator]"
     c "plain-array-symbol" "symbol-keys-many-after-collection" """var syms=[]; var o={}; for(var i=0;i<40;i++){ var s=Symbol('k'+i); syms.push(s); o[s]=i } gc(); var junk=[]; for(var j=0;j<5000;j++) junk.push([j]); gc(); var sum=0; for(var i=0;i<40;i++) sum+=o[syms[i]]; log(sum); var g=Object.getOwnPropertySymbols(o); log(g.length+':'+(g[39]===syms[39])+':'+g[7].description)""" "780,40:true:k7"
     c "plain-array-symbol" "symbol-own-property-queries" """var s=Symbol('p'); var o={}; Object.defineProperty(o,s,{value:3,enumerable:false,configurable:true}); log(o.hasOwnProperty(s)); log(Object.getOwnPropertyDescriptor(o,s).value+':'+Object.getOwnPropertyDescriptor(o,s).enumerable); var t={a:1}; t[s]=7; log(t.hasOwnProperty(s)+':'+t.hasOwnProperty(Symbol('p'))+':'+Object.prototype.propertyIsEnumerable.call(t,s)); for(var k in t) log(k); log(Reflect.has(o,s)+':'+Reflect.has(o,Symbol.iterator)); var a=[1]; a[s]='arr'; log(a[s]+':'+a.length+':'+Object.keys(a).join()); log([].hasOwnProperty(Symbol.iterator)+':'+Array.prototype.hasOwnProperty(Symbol.iterator))""" "true,3:false,true:false:true,a,true:false,arr:1:0,false:true"
-    // observed: 'undefined:0,undefined,true:false' - Object.assign and object spread copy string keys only
-    x "plain-array-symbol" "symbol-keys-copied-by-assign-and-spread" """var s=Symbol('p'); var t=Object.assign({},{[s]:7,a:1}); log(t[s]+':'+Object.getOwnPropertySymbols(t).length); var c={...t}; log(c[s]); var o={}; o[s]=1; log(Reflect.deleteProperty(o,s)+':'+Reflect.has(o,s))""" "7:1,7,true:false"
+    c "plain-array-symbol" "symbol-keys-copied-by-assign-and-spread" """var s=Symbol('p'); var t=Object.assign({},{[s]:7,a:1}); log(t[s]+':'+Object.getOwnPropertySymbols(t).length); var c={...t}; log(c[s]); var o={}; o[s]=1; log(Reflect.deleteProperty(o,s)+':'+Reflect.has(o,s))""" "7:1,7,true:false"
     c "plain-array-symbol" "symbol-json-stringify" """var s=Symbol('x'); log(JSON.stringify([s])); log(JSON.stringify({a:s,b:1})); var o={}; o[s]=1; log(JSON.stringify(o)); log(JSON.stringify(s)); log(JSON.stringify({k:[s,1]}))""" "[null],{\"b\":1},{},undefined,{\"k\":[null,1]}"
     // observed: 'undefined,[null]' - JSON.stringify treats a Symbol wrapper object as a symbol
     x "plain-array-symbol" "symbol-wrapper-json-stringify" """log(JSON.stringify(Object(Symbol('x')))); log(JSON.stringify([Object(Symbol.iterator)]))""" "{},[{}]"
@@ -958,7 +957,8 @@ let cases : Case list =
     c "shadowed-intrinsics" "array-rest-of-string-and-own-slice" """var [a,...r]='xyz'; var src=[1,2,3]; src.slice=function(){ return 'own' }; var [b,...t]=src; log(a+':'+Array.isArray(r)+':'+r.join('|')+':'+b+':'+Array.isArray(t)+':'+t.join('|'))""" "x:true:y|z:1:true:2|3"
     c "shadowed-intrinsics" "object-spread-object-assign-null" """var as=Object.assign; var out; try{ Object.assign=null; var o={a:1}; var r={...o, x:1, ...{y:2}}; out=JSON.stringify(r) }catch(e){ out='threw '+(e instanceof TypeError) } finally{ Object.assign=as } log(out)""" """{"a":1,"x":1,"y":2}"""
     c "shadowed-intrinsics" "object-spread-local-object" """function f(Object){ var o={a:1,b:2}; return {z:0, ...o, b:3} } log(JSON.stringify(f(function(){})))""" """{"z":0,"a":1,"b":3}"""
-    x "shadowed-intrinsics" "object-spread-defines-not-sets" """var hit=0; Object.defineProperty(Object.prototype,'zz',{ set:function(v){ hit++ }, get:function(){ return 'proto' }, configurable:true }); var out; try{ var r={...{zz:1}}; out=r.zz+':'+Object.prototype.hasOwnProperty.call(r,'zz') } finally{ delete Object.prototype.zz } log(out+':'+hit)""" "1:true:0"
+    c "shadowed-intrinsics" "object-spread-defines-not-sets" """var hit=0; Object.defineProperty(Object.prototype,'zz',{ set:function(v){ hit++ }, get:function(){ return 'proto' }, configurable:true }); var out; try{ var r={...{zz:1}}; out=r.zz+':'+Object.prototype.hasOwnProperty.call(r,'zz') } finally{ delete Object.prototype.zz } log(out+':'+hit)""" "1:true:0"
+    c "shadowed-intrinsics" "object-spread-keys-symbols-strings-getters" """var s = Symbol('k'); var src = { a: 1, b: 2 }; src[s] = 3; var g = { get x() { return 'gx' } }; var r = { a: 0, ...src, ...'hi', ...g, ...null, ...[7] }; log([Object.keys(r).join(','), r[s], r.x, r[0], r[1], r.a].join('|'))""" "0,1,a,b,x|3|gx|7|i|1"
     c "shadowed-intrinsics" "object-rest-object-assign-patched" """var as=Object.assign, n=0; Object.assign=function(){ n++; return {patched:1} }; var out; try{ var {a,...rest}={a:1,b:2,c:3}; var p,q; ({p,...q}={p:1,r:2}); function f({k,...others}){ return k+JSON.stringify(others) } out=a+JSON.stringify(rest)+p+JSON.stringify(q)+f({k:5,l:6}) }catch(e){ out='threw '+e.message } finally{ Object.assign=as } log(out+':'+n)""" """1{"b":2,"c":3}1{"r":2}5{"l":6}:0"""
     c "shadowed-intrinsics" "object-rest-local-object" """(function(){ var Object={ assign:function(){ return 'mine' } }; var {a,...rest}={a:1,b:2}; log(a+':'+JSON.stringify(rest)) })()""" """1:{"b":2}"""
     c "shadowed-intrinsics" "object-literal-accessors-defineproperty-patched" """var d=Object.defineProperty, n=0; Object.defineProperty=function(){ n++; throw new Error('patched') }; var out; try{ var o={ _v:1, get v(){ return this._v }, set v(x){ this._v=x*2 }, w:3 }; o.v=5; out=o.v+':'+o.w+':'+Object.keys(o).join('') }catch(e){ out='threw '+e.message } finally{ Object.defineProperty=d } log(out+':'+n)""" "10:3:_vvw:0"
@@ -1506,13 +1506,10 @@ module HlTierExpectations =
         yield! [ "let-captured-per-iteration" ]
                |> List.map (fun name -> name, HlXfail "a 'for (let ...)' header binding is one binding for the whole loop, not one per iteration (observed: '3+3+3')")
         // ---- generated block: cases added with the plain-JS baseline fixes (HL tier) ----
-        yield! [ "compound-and-update-on-nullish-throw"
-                 "for-in-mutation-during"
+        yield! [ "for-in-mutation-during"
                  "keys-delete-readd" ]
-               |> List.map (fun name -> name, HlXfail "property order and for-in after delete differ from the baseline tier: a re-added key keeps its old position, a key deleted during for-in is still visited; and a compound assignment to a nullish base evaluates its right side (observed: 'a|b|c,a|c' for 'b|c|a,c|a', 'a|b|c' for 'a|c', 'true,true,true,no' for 'true,true,true,true')")
+               |> List.map (fun name -> name, HlXfail "as on the baseline tier: a re-added key keeps its old position, a key deleted during for-in is still visited (observed: 'a|b|c,a|c' for 'b|c|a,c|a', 'a|b|c' for 'a|c')")
         yield! [ "boolean-contexts-do-not-call-valueof"
-                 "computed-write-on-nullish-evaluation-order"
-                 "computed-write-on-undefined-throws"
                  "date-prefers-string-in-addition"
                  "function-length-with-defaults-and-rest"
                  "relational-and-equality-with-objects"
@@ -1534,7 +1531,7 @@ module HlTierExpectations =
         // ---- shadowed-intrinsics: gaps of the HL tier itself, none of them in the
         // intrinsic calls (which this tier lowers: JsIRToHL `EIntrinsic`). ----
         yield! [ "object-spread-defines-not-sets" ]
-               |> List.map (fun name -> name, HlXfail "object spread sets through the prototype instead of defining own properties (observed: got 'proto:false:1', expected '1:true:0')")
+               |> List.map (fun name -> name, HlXfail "an object literal's members are stored with [[Set]] on this tier, so an inherited setter runs while the spread's source literal is built (observed: got 'proto:false:1', expected '1:true:0')")
         yield! [ "new-target-with-patched-constructor-property" ]
                |> List.map (fun name -> name, HlXfail "same gap as on baseline (new.target is this.constructor); observed: got 'false:true', expected 'true:true'")
         yield! [ "async-function-with-promise-shadowed-locally"
@@ -1564,9 +1561,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "same gap as on baseline (Iterator helpers are not implemented); observed: got 'undefined:undefined:undefined', expected 'function:function:function'")
         // ---- real-site-regressions: gaps of the HL tier itself (each reduced on that tier). ----
         // Cases added with the symbol-identity / spec-gap work.
-        yield! [ "nullish-named-write-order"
-                 "nullish-computed-write-order" ]
-               |> List.map (fun name -> name, HlXfail "the receiver, key and right side of an assignment to a nullish base are evaluated in another order than the spec's (observed: nullish-computed-write-order got 'no,key,rhs,true,...', expected 'true,key,rhs,true,...')")
         yield! [ "arguments-in-nested-async-arrows"
                  "generator-and-async-parameter-binding-at-call"
                  "then-getter-throws-async-and-await"
@@ -1575,7 +1569,6 @@ module HlTierExpectations =
         yield! [ "symbol-to-string-coercion-throws" ]
                |> List.map (fun name -> name, HlXfail "this tier has its own `+` and unary-plus paths, which do not reach the coercing builtins: `''+sym`, `sym+''` and `sym*2` do not throw (observed: got 'no,no,true,true,true,true,true,no,true,true,true,true')")
         yield! [ "symbol-keyed-function-names"
-                 "symbol-keys-copied-by-assign-and-spread"
                  "symbol-wrapper-json-stringify"
                  "promise-all-throwing-then-getter" ]
                |> List.map (fun name -> name, HlXfail "same gap as on baseline (the case is an xfail there)")
