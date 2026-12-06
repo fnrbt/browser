@@ -1415,6 +1415,21 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     c "function-meta" "fn-name-declarations-and-inferred"
         """function f(a){} var a = function(){}; var o = { m(){}, p: () => {} }; class K { m(){} } log([f.name, a.name, o.m.name, o.p.name, K.name, K.prototype.m.name, (function(){}).name].join('|'))"""
         "f|a|m|p|K|m|"
+    c "plain-accessor" "integrity-covers-computed-key-properties"
+        """var r = []; var dm = {}; dm['a' + 1] = 1; dm['x' + 1] = { y: 1 }; Object.freeze(dm); dm.a1 = 2; dm['a' + 1] = 3; dm['b' + 1] = 3; r.push(dm.a1, dm.b1, Object.isFrozen(dm), JSON.stringify(Object.getOwnPropertyDescriptor(dm, 'a1')), delete dm.a1); (function () { 'use strict'; try { dm.a1 = 4; r.push('nothrow') } catch (e) { r.push(e.constructor.name) } })(); var sm = {}; sm['c' + 1] = 1; Object.seal(sm); sm.c1 = 5; r.push(delete sm.c1, sm.c1, Object.isSealed(sm), Object.isFrozen(sm), JSON.stringify(Object.getOwnPropertyDescriptor(sm, 'c1'))); var pm = {}; pm['d' + 1] = 1; Object.preventExtensions(pm); r.push(Object.isSealed(pm), Object.isFrozen(pm)); log(r.join('/'))"""
+        """1//true/{"value":1,"writable":false,"enumerable":true,"configurable":false}/false/TypeError/false/5/true/false/{"value":5,"writable":true,"enumerable":true,"configurable":false}/false/false"""
+    c "function-meta" "fn-prototype-property-attributes"
+        """var o = []; function F() {} class C { m() {} } function S() { 'use strict' } var A = () => 1; var d = function (f, k) { var x = Object.getOwnPropertyDescriptor(f, k); return x ? '' + (x.writable ? 'w' : '-') + (x.enumerable ? 'e' : '-') + (x.configurable ? 'c' : '-') : 'none' }; o.push(Object.keys(F).join() + '/', d(F, 'prototype'), d(C, 'prototype'), d(Object, 'prototype'), d(Function, 'prototype'), d(Array, 'prototype'), d(A, 'prototype'), d(C.prototype.m, 'prototype'), d({ m() {} }.m, 'prototype'), 'prototype' in A); o.push(delete F.prototype, typeof F.prototype, delete Object.prototype, delete C.prototype); C.prototype = 1; o.push(typeof C.prototype); F.prototype = { a: 1 }; o.push(new F().a); Object.prototype = 5; o.push(typeof Object.prototype); var s = []; for (var k in F) s.push(k); o.push(s.join() + '/'); try { (function () { 'use strict'; delete Object.prototype })(); o.push('nothrow') } catch (e) { o.push(e instanceof TypeError) } try { (function () { 'use strict'; C.prototype = 2 })(); o.push('nothrow') } catch (e) { o.push(e instanceof TypeError) } log(o.join())"""
+        "/,w--,---,---,---,---,none,none,none,false,false,object,false,false,object,1,object,/,true,true"
+    c "function-meta" "fn-own-property-names"
+        """function F() {} class C { m() {} static s() {} } function S() { 'use strict' } var A = () => 1; var o = { m() {}, get g() { return 1 } }; var fe = function () {}; var r = [F, C, S, A, C.prototype.m, C.s, o.m, Object.getOwnPropertyDescriptor(o, 'g').get, fe, function () {}.bind(null)].map(function (f) { return Object.getOwnPropertyNames(f).join('|') }); var d = Object.getOwnPropertyDescriptor(F, 'arguments'); r.push(d.value, d.writable, d.enumerable, d.configurable, F.hasOwnProperty('caller'), S.hasOwnProperty('arguments'), A.hasOwnProperty('caller')); log(r.join(' '))"""
+        "length|name|arguments|caller|prototype length|name|prototype|s length|name|prototype length|name length|name length|name length|name length|name length|name|arguments|caller|prototype length|name  false false false true false false"
+    c "function-meta" "fn-own-keys-generators-and-async"
+        """function* G() {} async function AF() {} var AA = async () => 1; var o = { *g() {}, async a() {} }; var d = function (f) { var x = Object.getOwnPropertyDescriptor(f, 'prototype'); return x ? '' + (x.writable ? 'w' : '-') + (x.enumerable ? 'e' : '-') + (x.configurable ? 'c' : '-') : 'none' }; log([G, AF, AA, o.g, o.a].map(function (f) { return Object.getOwnPropertyNames(f).join('|') + ':' + d(f) }).join(' '))"""
+        "length|name|prototype:w-- length|name:none length|name:none length|name|prototype:w-- length|name:none"
+    c "function-meta" "fn-name-destructuring-defaults"
+        """var o = []; var { p = function () {}, q: [r = () => 1] = [] } = {}; o.push(p.name, r.name); var [s = function () {}, t = class {}] = []; o.push(s.name, t.name); function d({ u = () => 1 } = {}, [v = function () {}] = []) { return u.name + '+' + v.name } o.push(d()); var named = function own() {}; var { w = named } = {}; o.push(w.name); log(o.join())"""
+        "p,r,s,t,u+v,own"
   ]
 
 /// Expectations of the HL/CPS tier (`SUSPEND_TIER=hl`), kept apart from the case table: the
@@ -1615,6 +1630,12 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "observed: error: Variable 'arguments$16' used but not defined in func 'inner$26' (ident=(arguments,16))")
         yield! [ "class-super-js-parent-returns-existing-instance" ]
                |> List.map (fun name -> name, HlXfail "this tier's functions do not carry the page-function header fn_is_page_function looks for (as a function's name reads empty here, fn-name-bound), so a JS parent counts as built-in and its returned instance gets the derived prototype (observed: got 'true,false,true,2')")
+        yield! [ "fn-prototype-property-attributes" ]
+               |> List.map (fun name -> name, HlXfail "this tier's functions carry no FuncTable metadata (FuncTable.metaNoPrototype): an arrow or a method gets a `prototype` when it is read (observed: 'w--' for the arrow and the methods, 'prototype' in A true)")
+        yield! [ "fn-own-property-names" ]
+               |> List.map (fun name -> name, HlXfail "this tier's functions carry no FuncTable metadata (FuncTable.metaSloppyOrdinary): a sloppy function has no own `arguments` / `caller` (observed: TypeError: Cannot read properties of undefined)")
+        yield! [ "fn-own-keys-generators-and-async" ]
+               |> List.map (fun name -> name, HlXfail unsupportedSuspension)
         yield! [ "fn-length-forms" ]
                |> List.map (fun name -> name, HlXfail "observed: error: UnsupportedJsIrToHl 'suspendable function on HL tier: unsupported (async function <b4-fn-10>); suspension is baseline-only'")
       ]

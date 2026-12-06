@@ -1972,8 +1972,9 @@ let runAll () =
 
     testStrictBaselineV4 "strict v4 function lazy prototype preserves existing statics"
         "function F(){}; F.x = 1; var p1 = F.prototype; var p2 = F.prototype; var d = Object.getOwnPropertyDescriptor(F, 'prototype'); var dx = Object.getOwnPropertyDescriptor(F, 'x'); (p1 === p2) + ':' + Object.getOwnPropertyNames(F).join(',') + ':' + F.x + ':' + (d && d.value === p1) + ':' + (dx && dx.value)"
-        // Node (strict): a function's own names start with `length` and `name`.
-        "true:length,name,prototype,x:1:true:1"
+        // Node: a sloppy function's own names are `length`, `name`, `arguments`, `caller`,
+        // `prototype`, then the rest ("strict" is this harness's mode, not the code's).
+        "true:length,name,arguments,caller,prototype,x:1:true:1"
 
     testStrictBaselineV4PerfMaxGet "strict v4 function companion IC caches lazy prototype"
         "(function(){function F(){} F.x=1; var p=F.prototype; var s=0; for(var i=0;i<50000;i=i+1){ if(F.prototype===p)s=s+1; } return s;})()"
