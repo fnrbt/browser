@@ -214,8 +214,29 @@ each is a conformance case of category `plain-shared-semantics`, checked against
 | 31 | sloppy method called on a primitive: `typeof this` | object | number | `js_sloppy_this` in both prologues (ToObject through the realm's toObject) |
 | 38 | tagged template object: one per site, frozen | false,true,true | false,false,false | TemplateObject caches per site key and freezes (`LangIntrinsicsRuntime.templateObject`) |
 
-Left as they were: `arguments` is still an Array (`Object.prototype.toString` gives `[object Array]`, no
-`callee`), on both tiers. Found while testing, baseline only (master too), now fixed: a method
+The Arguments object (done after the seven, one change above the split). The parser's `injectArguments`
+puts `makeArguments(arguments, callee, strict)` (Ast.Intrinsic.MakeArguments, a realm-intrinsics entry,
+SpecGapsRuntime) first in the body: the arguments array (the `...arguments` rest parameter both tiers
+already bind) becomes the Arguments object in place. Its [[Prototype]] is %Object.prototype%, a hidden
+slot (`HiddenSlot.argumentsObject`) marks it, and it has own @@iterator %Array.prototype.values% and own
+`callee`: the function, or for a strict function the %ThrowTypeError% accessor pair. The function
+object reaches the statement through a binding JsAstToJsIR adds (`FuncDef.CalleeBinding`,
+`Ast.CalleeBindingName`), which baseline sets at entry like a self binding and HL binds to the
+function's LetRec binder. What the marker changes: IsArray (`Array.isArray`, concat spreading, flat,
+ArraySpeciesCreate: ArrayRuntime `isArraySpec`, SpecGapsRuntime `isArrayValue`),
+`Object.prototype.toString` (`[object Arguments]`) and JSON.stringify (an object). The element fast
+paths still treat it as array storage. Cost: when baseline reads the arguments only as `arguments[i]` /
+`arguments.length` from the caller's area (the rest-frame reads), the statement is dropped with the
+array. `Object.defineProperty` of an accessor on an array used to be ignored. Now an accessor on a
+non-index key goes to the array's expando companion when it has one; an array without a companion
+still ignores it.
+
+The parameter mapping (row 17) is skipped when it cannot be observed (`argumentsMappingUnobservable`):
+no parameter is written anywhere in the function or a nested one, and `arguments` is only read as
+`arguments[i]` / `arguments.length`. The mapped rewrite now also maps a `for (a in o)` / `for (var a of
+xs)` head that names a parameter (it was left unmapped).
+
+Found while testing, baseline only (master too), now fixed: a method
 call through a literal index of a rest-parameter array, `function f(...r){ return r[0](2) }`, threw
 "Cannot read properties of undefined", and so did `arguments[0](x)` in a function with parameters. The
 rest-frame-read analysis (BaselineV4 `computeRestFrameReadNames`) took `r[0]` for an element read from
