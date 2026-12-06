@@ -1,8 +1,10 @@
 # JS semantics unification: baseline tier and HL/CPS tier
 
-Status: audit and plan (phase 1). No engine change accompanies this document.
-Audited: master d13b0ecd and js-engine-gaps-3 ab4adf5b, both built and measured (see "State of the
-audit" at the end). Rows marked "gaps-3" describe that branch; it is about to be merged into master.
+Status: phase 2 in progress on branch js-semantics-unify. Phase 1 (the audit) measured master d13b0ecd
+and js-engine-gaps-3 ab4adf5b; gaps-3 is now on master (c3669b31), and the branch starts from master
+524bc666. Rows marked "gaps-3" describe what that merge brought. Done in phase 2: the seven semantics both
+tiers had wrong ("Differences both tiers share", below). Next: steps 1 to 3 and the tier-differential
+gate.
 
 ## The problem
 
@@ -63,18 +65,21 @@ Desugarings, or calls of intrinsics/builtins written into JsIR; both tiers see t
 | Classes (heritage, members, call check, derived-constructor checks, `super`) | Parser `parseClassBody`, `rewriteClassSuper` | intrinsics ClassInherit, ClassDefineMembers, ClassCallCheck, DerivedConstructorCheck / Return |
 | Private names | Parser; JsAstToJsIR `privateRead` / `privateWrite` | `js_private_get` / `js_private_set`; PrivateDefine / Has / NameAlloc |
 | Destructuring (patterns, defaults, array and object rest) | Parser `desugarDestructRecursive` | `iter_take`, ArrayRest; object rest = copy, then `delete` per excluded key |
-| Parameter defaults, `arguments` | Parser `parseParametersWithDefaults`, `injectArguments` | a `...arguments` rest parameter, formals read `arguments[i]` |
+| Parameter defaults, `arguments` | Parser `parseParametersWithDefaults`, `injectArguments`, `Ast.mapParametersToArguments` | a `...arguments` rest parameter; formals copied from `arguments[i]`, or (sloppy, simple parameters, no direct eval) every use of a formal is `arguments[i]` itself (mapped) |
 | Spread in calls, arrays, `new` | JsAstToJsIR `lowerSpreadArray` | SpreadAppend, ArrayAppend, `fn_apply`, `js_construct_apply` |
 | Object literal members after the first non-plain one; object spread; `__proto__:` | JsAstToJsIR `lowerObject` | DefineAccessor, DefineData (with NamedEvaluation flag), CopyDataProperties, ObjectLiteralProto (gaps-3; master used `js_object_assign`, a Set) |
 | NamedEvaluation | JsAstToJsIR `inferredName`, NamedEvaluation intrinsic form (gaps-3) | `FuncDef.InferredName`, `JsIR.jsVisibleName` |
 | Function kind facts | Parser `FunctionInfo`, `FuncDef` | FormalLength, IsStrict, IsArrow / IsMethod (gaps-3), SourceId / Start / End |
 | Strict `delete` failure | JsAstToJsIR `strictDelete` (gaps-3) | `delete ... ? true : StrictFailure(6, key, obj)` |
-| Template literals | JsAstToJsIR | `to_string` and `+`; tagged: TemplateObject |
+| Template literals | JsAstToJsIR | `to_string` and `+`; tagged: TemplateObject with a site key from the parser (source id and offset): cached per site in the realm's template registry, `raw` and the object frozen |
 | Regex literals | JsAstToJsIR `leaf` | `regex_compile` |
 | Optional chaining | Parser | `x == null ? undefined : ...` |
-| Compound assignment, `++` / `--` | JsAstToJsIR `lowerCompound`, `lowerPostUpdate` | binary operators (prefix form lacks ToNumeric: shared bug below) |
+| Compound assignment, `++` / `--` | JsAstToJsIR `lowerCompound`, `lowerPreUpdate`, `lowerPostUpdate` | compound: binary operators; update: `EUnary(PreInc/PreDec)` is the value operation ToNumeric(v) ± 1 (`js_increment` / `js_decrement`, Smi fast path on both tiers), postfix keeps `EUnary(ToNumeric)` (`to_numeric`) as the old value |
+| Temporal dead zone (static part) | JsAstToJsIR `LowerScope.Pending` | a use of a `let` / `const` lowered before its declaration in the same function: the TdzError realm intrinsic (ReferenceError). Uses from a closure or a later `switch` case are not checked |
+| `this` of sloppy functions | BaselineV4 prologue, JsIRToHL prologues | both call `js_sloppy_this` (undefined / null -> globalThis, a primitive -> ToObject through the realm's toObject) for a `this` that is not an object |
+| Script `var` / function bindings | BaselineV4 `compileGlobalVarDeclareWord`, JsIRToHL `scriptVarNames` | `baseline_global_var_create`: a non-configurable property of the global object, created once |
 | Logical assignment | JsAstToJsIR `compoundToBinary` | `&&`, `||`, `??` |
-| `with` | `Ast.desugarWithBody` | `"x" in o ? o.x : x` for each free name |
+| `with` | `Ast.desugarWithBody` | `WithHasBinding(o, "x") ? o.x : x` for each free name (HasProperty, then `@@unscopables`; `Array.prototype[@@unscopables]` exists) |
 | Direct eval | JsAstToJsIR `lowerCall` | realm intrinsics directEval / originalEval |
 | Explicit receiver calls | Parser CallWithThis | a call with an explicit `this` |
 | Evaluation order of member assignment | JsAstToJsIR `lowerAssignment` | receiver, key, value in source order (probe 16: both tiers right) |
@@ -195,17 +200,24 @@ does not throw, 28 no source text from `toString`.
 Fixed by gaps-3 (HL-only on master): 7 / 21 strict `this` and class methods, 20 inferred names, the four
 probes using `delete` (10, 13, 24, 30), 37 (a null read inside `try` crashed the HL process).
 
-**Differences both tiers share** (fix once, above the split or in the runtime; not tier drift):
+**Differences both tiers shared** (fixed once, above the split or in the runtime, on js-semantics-unify;
+each is a conformance case of category `plain-shared-semantics`, checked against Node):
 
-| Probe | Script | Node | Both tiers | Where |
+| Probe | Script | Node | Both tiers before | Fix |
 |---|---|---|---|---|
-| 3 | `var x="5"; ++x` and `++o.a` | 6 | 51 | JsAstToJsIR `lowerCompound`: prefix update is `x = x + 1` without ToNumeric (postfix applies unary `+`) |
-| 10 | script `var` / function bindings, `delete globalThis.gv` | false,false,false | true,true,true | global declarations are configurable on both tiers (`expected.tsv` is corrected by hand for script semantics) |
-| 11 | read of a `let` before its declaration | ReferenceError | no error | no TDZ on either tier |
-| 17 | sloppy `arguments` mapped to formals | 2,3 | 1,1 | parser `injectArguments` copies the arguments |
-| 25 | `with` and `@@unscopables` | 1,9 | 1,2 | `desugarWithBody` |
-| 31 | sloppy method called on a primitive: `typeof this` | object | number | no ToObject of `this` |
-| 38 | tagged template object: one per site, frozen | false,true,true | false,false,false | TemplateObject neither caches per site nor freezes |
+| 3 | `var x="5"; ++x` and `++o.a` | 6 | 51 | prefix update lowered as the value operation ToNumeric(v) ± 1 (`js_increment` / `js_decrement`), postfix through `to_numeric`; BigInt included |
+| 10 | script `var` / function bindings, `delete globalThis.gv` | false,false,false | true,true,true | `baseline_global_var_create` on both tiers (HL: per script `var` / function name before the body) |
+| 11 | read of a `let` before its declaration | ReferenceError | no error | static TDZ in JsAstToJsIR (TdzError intrinsic); closures and later `switch` cases unchecked |
+| 17 | sloppy `arguments` mapped to formals | 2,3 | 1,1 | `Ast.mapParametersToArguments`: a formal IS `arguments[i]` (a compiler binding reaches the array from nested functions; a call of a formal passes `this` undefined) |
+| 25 | `with` and `@@unscopables` | 1,9 | 1,2 | the WithHasBinding realm intrinsic in the guard; `Array.prototype[@@unscopables]` added |
+| 31 | sloppy method called on a primitive: `typeof this` | object | number | `js_sloppy_this` in both prologues (ToObject through the realm's toObject) |
+| 38 | tagged template object: one per site, frozen | false,true,true | false,false,false | TemplateObject caches per site key and freezes (`LangIntrinsicsRuntime.templateObject`) |
+
+Left as they were: `arguments` is still an Array (`Object.prototype.toString` gives `[object Array]`, no
+`callee`), on both tiers. Found while testing, baseline only (master too): a method call through a
+literal index of a rest-parameter array, `function f(...r){ return r[0](2) }`, throws "Cannot read
+properties of undefined" (`r[k](2)` with a variable key, and the HL tier, are right); `arguments[0](x)`
+in a function with parameters is such a call.
 
 Probe 8 (`(function(){}).hasOwnProperty('prototype')`) was wrong on both tiers on master; gaps-3 fixed it
 on baseline only, through the FuncTable bits HL functions do not get (row 29): a fix that landed in one
@@ -335,3 +347,13 @@ runtime (`compiler/QuoteLang/CoroutineRuntime.fs`) is already shared; the tier w
 - js-engine-gaps-3 ab4adf5b: source diff read for JsIRToHL, BaselineV4, JsAstToJsIR, JsIR, LowerToLowIR
   and the runtime builtins it adds; built in a separate worktree, HL conformance run, the probes on
   both tiers (p37 excluded).
+- js-semantics-unify, the seven shared semantics (2026-12-06, on master 524bc666): conformance baseline
+  total=1071 pass=1042 xfail=29, HL total=1071 pass=688 xfail=380 skipped=3 (master: 1061 / 1032 / 29 and
+  1061 / 678 / 380 / 3; the 10 new cases pass on both tiers); `--test` sim 340/343, chrome 59/61,
+  dom-fixture 11/14, storage 44/44, jsruntime 473/473; the five `--engine-vm-*` suites, the lang-name gate,
+  stress 16384 and 4096 green. Baseline micro-benchmarks (docs/BASELINE-SPEED-PLAN.md loops, 5 runs):
+  unchanged or faster (`++` on a local Smi 10.5 -> 7.8 ms, the empty local loop 14.5 -> 12.4 ms). All 39
+  probes (p37 excluded) now match Node on baseline; the HL-only differences are those of steps 1 to 3
+  (probes 1, 2, 4, 5, 6, 8, 9, 23, 27, 28). The test262 harness's propertyHelper.js no longer reaches
+  `obj_delete_by_key` on HL (gaps-3 moved `delete` to `reflect_delete_property`); it now stops on both
+  tiers at the `%TypedArray%` byteLength getter, which the test262-runner branch adds.
