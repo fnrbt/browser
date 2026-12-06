@@ -40,6 +40,9 @@ let set_defaultValue (ctx: VmDom.Context) (self: DomNode) (value: string) = Attr
 let get_checked (self: DomNode) = isChecked self
 let set_checked (self: DomNode) (value: bool) = Events.setCheckedness self value
 
+let get_indeterminate (self: DomNode) = isIndeterminate self
+let set_indeterminate (self: DomNode) (value: bool) = setIndeterminate self value
+
 let get_defaultChecked (self: DomNode) = (getAttribute self "checked").IsSome
 let set_defaultChecked (ctx: VmDom.Context) (self: DomNode) (value: bool) =
     if value then Attributes.set ctx self "checked" "" None else Attributes.remove ctx self "checked"
@@ -49,6 +52,11 @@ let get_form (self: DomNode) = Forms.formOwnerNode self
 let get_formNoValidate (self: DomNode) = (getAttribute self "formnovalidate").IsSome
 let set_formNoValidate (ctx: VmDom.Context) (self: DomNode) (value: bool) =
     if value then Attributes.set ctx self "formnovalidate" "" None else Attributes.remove ctx self "formnovalidate"
+
+let get_maxLength (self: DomNode) = defaultArg (Forms.nonNegativeAttribute self "maxlength") -1
+let set_maxLength (ctx: VmDom.Context) (self: DomNode) (value: int) = Forms.setNonNegativeAttribute ctx self "HTMLInputElement" "maxlength" value
+let get_minLength (self: DomNode) = defaultArg (Forms.nonNegativeAttribute self "minlength") -1
+let set_minLength (ctx: VmDom.Context) (self: DomNode) (value: int) = Forms.setNonNegativeAttribute ctx self "HTMLInputElement" "minlength" value
 
 let get_willValidate (self: DomNode) = Forms.willValidate self
 let get_validity (self: DomNode) = Forms.validityObject self

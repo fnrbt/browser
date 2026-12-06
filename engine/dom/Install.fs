@@ -28,7 +28,8 @@ let private htmlElementInterfaces = htmlElements |> List.map snd
 let private owned =
     [ "CharacterData"; "Text"; "Comment"; "MutationObserver"; "MutationRecord"; "CustomElementRegistry"
       "NodeList"; "HTMLCollection"; "NamedNodeMap"; "DOMTokenList"; "Attr"
-      "AbortController"; "AbortSignal"; "SVGElement"; "FormData"; "ValidityState" ] @ htmlElementInterfaces @ eventInterfaces
+      "AbortController"; "AbortSignal"; "SVGElement"; "FormData"; "ValidityState"
+      "Blob"; "File"; "FileReader"; "HTMLOptionsCollection" ] @ htmlElementInterfaces @ eventInterfaces
 
 /// Own properties the QuoteLang surface puts on the document node that would hide the
 /// Document, Node and ParentNode members F# now defines on the prototypes.
@@ -118,7 +119,8 @@ let private installHooks (ctx: VmDom.Context) =
         if not removed.IsEmpty then
             Observers.addTransientObservers parent removed
             Reactions.removed parent removed
-        if not added.IsEmpty then Reactions.inserted parent added)
+        if not added.IsEmpty then Reactions.inserted parent added
+        Events.childrenChanged parent added removed)
     let previousValue = hooks.valueChanged
     hooks.valueChanged <- Some (fun node attribute ->
         match previousValue with
@@ -134,27 +136,35 @@ let private installHooks (ctx: VmDom.Context) =
             Reactions.attributeChanged target name.Local oldValue (getAttribute target qualified) name.Namespace
         | _ -> ())
 
-/// FormData's overloaded append and set (a string value; the world has no Blob) and its pair
-/// iterator methods (entries, keys, values, forEach, @@iterator), over a snapshot of its entries.
+/// FormData's overloaded append and set (a string, or a Blob with an optional file name) and
+/// its pair iterator methods (entries, keys, values, forEach, @@iterator), over a snapshot of
+/// its entries.
 let private installFormData (realm: Binding.Realm) =
     let prototype = Binding.prototypeOf realm "FormData"
     let self this = Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this
-    let entryOf (args: JsValue) : Forms.FormDataEntry =
-        { Key = Binding.toDOMString (Binding.arg args 0)
-          Item = JsInterop.ofString (Binding.toDOMString (Binding.arg args 1))
-          IsFileEntry = false }
+    let entryOf (operation: string) (args: JsValue) : Forms.FormDataEntry =
+        let value = Binding.arg args 1
+        let isBlob = (Files.tryBlob value).IsSome
+        if JsInterop.arrayLength args > 2 && not isBlob then
+            Binding.typeError<unit>
+                ("Failed to execute '" + operation + "' on 'FormData': parameter 2 is not of type 'Blob'.")
+        let filename =
+            if isBlob && JsInterop.arrayLength args > 2 && not (Binding.isUndefined (Binding.arg args 2)) then
+                Some (Binding.toDOMString (Binding.arg args 2))
+            else None
+        Forms.createEntry (Binding.toDOMString (Binding.arg args 0)) value filename
     Binding.defineValue realm prototype "append"
         (JsInterop.export "append" 2 (fun this args ->
             let state = self this
             Binding.requireArguments "FormData" "append" 2 args
-            state.Entries <- state.Entries @ [ entryOf args ]
+            state.Entries <- state.Entries @ [ entryOf "append" args ]
             JsInterop.undefined ()))
         true true true
     Binding.defineValue realm prototype "set"
         (JsInterop.export "set" 2 (fun this args ->
             let state = self this
             Binding.requireArguments "FormData" "set" 2 args
-            let entry = entryOf args
+            let entry = entryOf "set" args
             match state.Entries |> List.tryFindIndex (fun e -> e.Key = entry.Key) with
             | Some first ->
                 state.Entries <-
@@ -193,6 +203,38 @@ let private installFormData (realm: Binding.Realm) =
         true true true
     Binding.defineValueKey realm prototype (JsInterop.get (JsInterop.get realm.Global "Symbol") "iterator") entries true false true
 
+/// HTMLSelectElement's overloaded remove (no argument: ChildNode's; an index: the option's) and
+/// the Option legacy factory function (HTML §4.10.10).
+let private installSelect (realm: Binding.Realm) =
+    let prototype = Binding.prototypeOf realm "HTMLSelectElement"
+    Binding.defineValue realm prototype "remove"
+        (JsInterop.export "remove" 0 (fun this args ->
+            let self = Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this
+            Reactions.scope (fun () ->
+                if JsInterop.arrayLength args = 0 then Browser.DomImpl.ChildNode.remove self
+                else Browser.DomImpl.HTMLSelectElement.removeOption self (Binding.toLong (Binding.arg args 0)))
+            JsInterop.undefined ()))
+        true true true
+    let optionPrototype = Binding.prototypeOf realm "HTMLOptionElement"
+    let option =
+        JsInterop.export "Option" 0 (fun this args ->
+            if JsInterop.valueKind this < 6 || JsInterop.strictEquals this realm.Global then
+                Binding.typeError<unit> "Failed to construct 'Option': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
+            let w = world ()
+            Reactions.scope (fun () ->
+                let document = w.Ctx.Document
+                let element = Reactions.createElement w.Ctx document "option" (Some htmlNamespace) None true
+                let text = Binding.arg args 0
+                let text = if Binding.isUndefined text then "" else Binding.toDOMString text
+                if text <> "" then Tree.stringReplaceAll w.Ctx text element
+                let value = Binding.arg args 1
+                if not (Binding.isUndefined value) then Attributes.set w.Ctx element "value" (Binding.toDOMString value) None
+                if JsInterop.toBoolean (Binding.arg args 2) then Attributes.set w.Ctx element "selected" "" None
+                MutableDom.setSelectedness element (JsInterop.toBoolean (Binding.arg args 3)) false
+                JsInterop.ofShared element))
+    Binding.defineValue realm option "prototype" optionPrototype false false false
+    Binding.defineValue realm realm.Global "Option" option true false true
+
 /// What WebIDL gives interfaces with an indexed getter or a value iterator: the iteration
 /// methods of %Array.prototype%; and the members the generator does not make (the stringifier
 /// of DOMTokenList, classList's [PutForwards=value], the Node members an Attr answers).
@@ -217,6 +259,7 @@ let private installExtras (realm: Binding.Realm) =
             let list = Collections.tokenList (Binding.receiver "Element" Browser.DomImpl.Element.is this) "class"
             JsInterop.set list "value" value))
     installFormData realm
+    installSelect realm
     let attr = Binding.prototypeOf realm "Attr"
     let self this = Binding.receiverOf "Attr" Browser.DomImpl.Attr.receiver this
     Binding.attribute realm attr "nodeType" (fun _ -> JsInterop.ofInt 2) None

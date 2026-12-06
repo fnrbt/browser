@@ -1943,7 +1943,7 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
             // Text entry sets the control's value (and its dirty value flag), what the page's
             // input.value reads. The caret is at the end.
             let node = doc.Focused.Value
-            let current = MutableDom.controlValue node
+            let current = MutableDom.controlEditText node
             let edited =
                 if key = "Backspace" then
                     if current.Length = 0 then None
@@ -1953,7 +1953,7 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
                 else None
             match edited with
             | Some value ->
-                MutableDom.setControlValue node value
+                MutableDom.editControlValue node value
                 ignore (dispatch node None "input" true false)
                 changed true
                 handled <- true

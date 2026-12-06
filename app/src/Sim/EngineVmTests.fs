@@ -1204,6 +1204,77 @@ line2</textarea>
             var n = 0; f.firstChild.addEventListener('invalid', function () { n++; });
             var a = f.checkValidity(); f.firstChild.value = 'v';
             return [a, n, f.reportValidity(), f.lastChild.willValidate].join(); });
+        t('blob', '6,text/plain,3,,2,text/x,true,false,TypeError', function () {
+            var b = new Blob(['h\u00e9', new Uint8Array([108, 108]), new Blob(['o'])], { type: 'Text/Plain' });
+            var s = b.slice(1, 4), e = b.slice(-2, 100, 'TEXT/X');
+            var r = [b.size, b.type, s.size, s.type, e.size, e.type, b instanceof Blob, b instanceof File];
+            try { new Blob('x'); } catch (x) { r.push(x.name); }
+            return r.join(); });
+        t('file', 'n.txt,true,true,42,2,,application/octet-stream', function () {
+            var f = new File(['ab'], 'n.txt', { lastModified: 42 });
+            var g = new File([], '', { type: 'application/octet-stream' });
+            return [f.name, f instanceof Blob, f instanceof File, f.lastModified, f.size, g.name, g.type].join(); });
+        t('FormData blobs', 'blob,true,3|n,n,true|TypeError|f.bin', function () {
+            var fd = new FormData(); fd.append('a', new Blob(['xyz']));
+            var v = fd.get('a'), r = [[v.name, v instanceof File, v.size].join()];
+            var file = new File(['q'], 'n'); fd.append('b', file); fd.set('c', file);
+            r.push([fd.get('b').name, fd.get('c').name, fd.get('b') === file].join());
+            try { fd.append('d', 'text', 'name'); } catch (e) { r.push(e.name); }
+            fd.set('a', file, 'f.bin'); r.push(fd.get('a').name);
+            return r.join('|'); });
+        t('indeterminate', 'true,false|false,true|true,false', function () {
+            var c = document.createElement('input'); c.type = 'checkbox'; c.indeterminate = true;
+            var r = [[c.indeterminate, c.hasAttribute('indeterminate')].join()];
+            c.click(); r.push([c.indeterminate, c.checked].join());
+            c.indeterminate = true; c.addEventListener('click', function (e) { e.preventDefault(); }); c.click();
+            r.push([c.indeterminate, !c.checked].join());
+            return r.join('|'); });
+        t('select options', '2,2,true,true,0,a,1,a|2,cv|3,z|4,A|7,|2|0,-1', function () {
+            var s = document.createElement('select'); s.innerHTML = '<option>a</option><option>b</option>';
+            var o = s.options, r = [[o.length, s.length, o instanceof HTMLOptionsCollection, o === s.options, s.selectedIndex, s.value,
+                                    s.selectedOptions.length, s.selectedOptions[0].text].join()];
+            o.add(new Option('c', 'cv', false, true)); r.push([s.selectedIndex, s.value].join());
+            s.add(new Option('z'), 0); r.push([s.selectedIndex, o[0].text].join());
+            o[1] = new Option('A'); r.push([o.length, o[1].text].join());
+            o[6] = new Option('g'); r.push([o.length, o[5].text].join());
+            o.length = 2; r.push(o.length);
+            s.remove(0); o.remove(0); r.push([o.length, s.selectedIndex].join());
+            return r.join('|'); });
+        t('Option', 'function,true,true,false,true,t,v', function () {
+            var a = new Option('t', 'v', true), b = new Option('t', 'v', true, true);
+            return [typeof Option, Option.prototype === HTMLOptionElement.prototype, a.defaultSelected, a.selected, b.selected, a.text, a.value].join(); });
+        t('selectedness setting algorithm', '0|1|b,1', function () {
+            var s = document.createElement('select'); s.innerHTML = '<option>a</option><option>b</option>';
+            var o = document.createElement('option'); o.setAttribute('selected', ''); s.insertBefore(o, s.firstChild);
+            var r = [s.selectedIndex];
+            var t2 = document.createElement('select'); t2.innerHTML = '<option>a</option><option>b</option>';
+            t2.insertBefore(document.createElement('option'), t2.firstChild); r.push(t2.selectedIndex);
+            var u = document.createElement('select'); u.innerHTML = '<option>a</option><option>b</option>';
+            u.children[1].setAttribute('selected', ''); r.push([u.value, u.selectedOptions.length].join());
+            return r.join('|'); });
+        t('radio insertion', 'false,true|false,true', function () {
+            var f = document.createElement('form'); f.innerHTML = '<input type=radio name=g checked><input type=radio name=g>';
+            var c = document.createElement('input'); c.type = 'radio'; c.name = 'g'; c.checked = true; f.appendChild(c);
+            var r = [[f.children[0].checked, c.checked].join()];
+            var h = document.createElement('form'); h.innerHTML = '<input type=radio name=h checked><input type=radio name=h checked>';
+            r.push([h.children[0].checked, h.children[1].checked].join());
+            return r.join('|'); });
+        var asyncResults = [];
+        var blob = new Blob(['h\u00e9llo']);
+        blob.text().then(function (v) { asyncResults.push('text:' + v); });
+        blob.arrayBuffer().then(function (v) { asyncResults.push('ab:' + v.byteLength + ':' + new Uint8Array(v)[1]); });
+        blob.stream().getReader().read().then(function (x) { asyncResults.push('stream:' + x.value.length); });
+        var reader = new FileReader(), order = [];
+        ['loadstart', 'progress', 'load', 'loadend'].forEach(function (n) { reader.addEventListener(n, function (e) { order.push(n + (e instanceof ProgressEvent ? '' : '?')); }); });
+        reader.onload = function () { asyncResults.push('reader:' + order.join() + ':' + reader.result + ':' + reader.readyState); };
+        reader.readAsText(blob);
+        var urlReader = new FileReader();
+        urlReader.onloadend = function () { asyncResults.push('url:' + urlReader.result); };
+        urlReader.readAsDataURL(new Blob(['ab'], { type: 'text/plain' }));
+        var aborted = new FileReader(), abortOrder = [];
+        ['load', 'abort', 'loadend'].forEach(function (n) { aborted.addEventListener(n, function () { abortOrder.push(n); }); });
+        aborted.readAsArrayBuffer(blob); aborted.abort();
+        asyncResults.push('abort:' + abortOrder.join() + ':' + aborted.result + ':' + aborted.readyState);
         var closes = 0, cancels = 0;
         $('dlg').addEventListener('close', function (e) { if (!e.cancelable && !e.bubbles) closes++; });
         $('dlg').addEventListener('cancel', function (e) { if (e.cancelable) cancels++; });
@@ -1237,7 +1308,8 @@ line2</textarea>
             $('f2').addEventListener('submit', cancel); $('f2').requestSubmit(); $('f2').removeEventListener('submit', cancel);
             var invalids = 0;
             $('f9').querySelector('input').addEventListener('invalid', function () { invalids++; });
-            $('f3').addEventListener('formdata', function (e) { e.formData.append('x', '1'); });
+            $('f3').addEventListener('formdata', function (e) {
+                e.formData.append('x', '1'); e.formData.append('f', new File(['ab\u00e9'], 'n.txt', { type: 'text/plain' })); });
             $('f3').submit();
             $('f9').requestSubmit();
             $('f9').submit();
@@ -1248,6 +1320,15 @@ line2</textarea>
             t('submit events', 'f1:b2,f2:null,f4:b4,f4:null,f2:null', function () { return submits.join(); });
             t('typing sets the value, not the attribute', 'typedx,typed', function () {
                 return [$('field').value, $('field').getAttribute('value')].join(); });
+            t('async blobs', 'ab:6:195|abort:abort,loadend:null:2|reader:loadstart,progress,load:h\u00e9llo:2|stream:6|text:h\u00e9llo|url:data:text/plain;base64,YWI=', function () {
+                return asyncResults.sort().join('|'); });
+            t('user edit states', 'true,false|true,false|true,|false', function () {
+                var f = $('field'), r = [];
+                f.maxLength = 3; r.push([f.validity.tooLong, f.checkValidity()].join()); f.removeAttribute('maxlength');
+                f.minLength = 10; r.push([f.validity.tooShort, f.validity.valid].join()); f.removeAttribute('minlength');
+                f.type = 'number'; r.push([f.validity.badInput, f.value].join()); f.type = 'text';
+                f.value = 'abcdef'; f.maxLength = 3; r.push(f.validity.tooLong); f.removeAttribute('maxlength');
+                return r.join('|'); });
             document.title = failures.length ? failures.join(' || ') : 'ok';
         });
         </script></body>"""
@@ -1281,7 +1362,9 @@ line2</textarea>
                   App.BrowserDomBridge.VmSubmit("https://example.invalid/mp", "multipart/form-data; boundary=" + boundary,
                                                 "--" + boundary + "\r\nContent-Disposition: form-data; name=\"na%22me\"\r\n\r\nv\r\n--"
                                                 + boundary + "\r\nContent-Disposition: form-data; name=\"up\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--"
-                                                + boundary + "\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n--" + boundary + "--\r\n")
+                                                + boundary + "\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n--"
+                                                + boundary + "\r\nContent-Disposition: form-data; name=\"f\"; filename=\"n.txt\"\r\nContent-Type: text/plain\r\n\r\nab\u00c3\u00a9\r\n--"
+                                                + boundary + "--\r\n")
                   App.BrowserDomBridge.VmSubmit("https://example.invalid/v", "application/x-www-form-urlencoded", "r=")
                   App.BrowserDomBridge.VmSubmit("https://example.invalid/v", "application/x-www-form-urlencoded", "r=")
                   App.BrowserDomBridge.VmSubmit("https://example.invalid/v", "application/x-www-form-urlencoded", "r=") ]

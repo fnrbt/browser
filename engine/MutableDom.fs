@@ -34,6 +34,12 @@ type ControlState = {
     mutable DirtyChecked: bool
     mutable Selected: bool
     mutable DirtySelected: bool
+    /// The value was last changed by a user edit (tooLong and tooShort apply only then); `Raw`
+    /// is what the user's edit left, before sanitization (badInput).
+    mutable UserEdited: bool
+    mutable Raw: string
+    /// A checkbox's indeterminate IDL attribute.
+    mutable Indeterminate: bool
 }
 
 /// A single document world's mutation observer hook, shared by its factory and nodes.
@@ -659,14 +665,41 @@ let private childTextContent (node: DomNode) =
     |> List.choose (fun c -> match c.kind with TextNode t -> Some t | _ -> None)
     |> String.concat ""
 
-/// The value sanitization algorithm of the text-like input types (HTML §4.10.5.1): no line
-/// breaks (url and email also lose leading and trailing white space).
+/// A valid floating-point number (HTML §2.3.4.3): an optional "-", digits with an optional
+/// fraction (or a fraction alone), an optional exponent.
+let isValidFloat (value: string) =
+    let n = value.Length
+    let skipDigits (from: int) =
+        let mutable j = from
+        while j < n && value.[j] >= '0' && value.[j] <= '9' do j <- j + 1
+        j
+    let mutable i = if n > 0 && value.[0] = '-' then 1 else 0
+    let afterWhole = skipDigits i
+    let whole = afterWhole > i
+    i <- afterWhole
+    let mutable ok = true
+    if i < n && value.[i] = '.' then
+        let afterFraction = skipDigits (i + 1)
+        if afterFraction = i + 1 then ok <- false
+        i <- afterFraction
+    elif not whole then ok <- false
+    if ok && i < n && (value.[i] = 'e' || value.[i] = 'E') then
+        let sign = if i + 1 < n && (value.[i + 1] = '-' || value.[i + 1] = '+') then i + 2 else i + 1
+        let afterExponent = skipDigits sign
+        if afterExponent = sign then ok <- false
+        i <- afterExponent
+    ok && i = n
+
+/// The value sanitization algorithm (HTML §4.10.5.1): the text-like types lose line breaks
+/// (url and email also leading and trailing white space); a number that is not a valid
+/// floating-point number becomes "".
 let private sanitize (node: DomNode) (value: string) =
     if isHtmlControl node "input" then
         match inputTypeOf node with
         | "text" | "search" | "tel" | "password" ->
             if value.Contains("\r") || value.Contains("\n") then value.Replace("\r", "").Replace("\n", "") else value
         | "url" | "email" -> value.Replace("\r", "").Replace("\n", "").Trim()
+        | "number" -> if value = "" || isValidFloat value then value else ""
         | _ -> value
     else value
 
@@ -676,10 +709,11 @@ let defaultControlValue (node: DomNode) =
     if isHtmlControl node "textarea" then childTextContent node
     else getAttribute node "value" |> Option.defaultValue ""
 
-/// The control's value: what was set (the dirty value), or else its default.
+/// The control's value: what was set (the dirty value), or else its default; sanitized for the
+/// current type (a type change sanitizes the value).
 let controlValue (node: DomNode) =
     match node.control with
-    | Some c when c.DirtyValue -> c.Value
+    | Some c when c.DirtyValue -> sanitize node c.Value
     | _ -> sanitize node (defaultControlValue node)
 
 /// The dirty value flag.
@@ -692,7 +726,8 @@ let private controlState (node: DomNode) =
     | None ->
         let c = { Value = ""; DirtyValue = false
                   Checked = (getAttribute node "checked").IsSome; DirtyChecked = false
-                  Selected = (getAttribute node "selected").IsSome; DirtySelected = false }
+                  Selected = (getAttribute node "selected").IsSome; DirtySelected = false
+                  UserEdited = false; Raw = ""; Indeterminate = false }
         node.control <- Some c
         c
 
@@ -701,13 +736,50 @@ let private controlChanged (node: DomNode) =
     node.hooks.selectorStateVersion <- node.hooks.selectorStateVersion + 1
     markDirty node
 
-/// Sets the control's value and its dirty value flag (the value IDL attribute, the user's edits).
+/// Sets the control's value and its dirty value flag (the value IDL attribute).
 let setControlValue (node: DomNode) (value: string) =
     let c = controlState node
     let value = sanitize node value
+    c.UserEdited <- false
+    c.Raw <- ""
     if not c.DirtyValue || c.Value <> value then
         c.Value <- value
         c.DirtyValue <- true
+        controlChanged node
+
+/// A user edit: the value (sanitized) and its dirty flag, and what the user entered.
+let editControlValue (node: DomNode) (entered: string) =
+    let c = controlState node
+    let value = sanitize node entered
+    c.UserEdited <- true
+    c.Raw <- entered
+    if not c.DirtyValue || c.Value <> value then
+        c.Value <- value
+        c.DirtyValue <- true
+    controlChanged node
+
+/// What the user is editing: the text the last user edit left, or the value.
+let controlEditText (node: DomNode) =
+    match node.control with
+    | Some c when c.UserEdited -> c.Raw
+    | _ -> controlValue node
+
+/// Whether the value was last changed by a user edit (and the text the user entered).
+let userEditedText (node: DomNode) : string option =
+    match node.control with
+    | Some c when c.UserEdited && c.DirtyValue -> Some c.Raw
+    | _ -> None
+
+/// A checkbox's indeterminate IDL attribute.
+let isIndeterminate (node: DomNode) =
+    match node.control with
+    | Some c -> c.Indeterminate
+    | None -> false
+
+let setIndeterminate (node: DomNode) (value: bool) =
+    let c = controlState node
+    if c.Indeterminate <> value then
+        c.Indeterminate <- value
         controlChanged node
 
 /// Checkedness (input).

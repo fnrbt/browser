@@ -146,6 +146,24 @@ let installHashChangeEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> Events.field "HashChangeEvent" this "newURL")
         None
 
+let installHTMLOptionsCollection (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLOptionsCollection" (Some "HTMLCollection") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "length"
+        (fun this -> Binding.ofInt64 (Browser.DomImpl.HTMLOptionsCollection.get_length (Binding.receiverOf "HTMLOptionsCollection" Browser.DomImpl.HTMLOptionsCollection.receiver this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionsCollection.set_length (Binding.receiverOf "HTMLOptionsCollection" Browser.DomImpl.HTMLOptionsCollection.receiver this) (Binding.toUnsignedLong value))))
+    Binding.operation2 realm target "add" 1 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "HTMLOptionsCollection" "add" 1 argc
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionsCollection.add (Binding.receiverOf "HTMLOptionsCollection" Browser.DomImpl.HTMLOptionsCollection.receiver this) a0 a1)
+        JsInterop.undefined ())
+    Binding.operation1 realm target "remove" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLOptionsCollection" "remove" 1 argc
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionsCollection.remove (Binding.receiverOf "HTMLOptionsCollection" Browser.DomImpl.HTMLOptionsCollection.receiver this) (Binding.toLong a0))
+        JsInterop.undefined ())
+    Binding.attribute realm target "selectedIndex"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLOptionsCollection.get_selectedIndex (Binding.receiverOf "HTMLOptionsCollection" Browser.DomImpl.HTMLOptionsCollection.receiver this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionsCollection.set_selectedIndex (Binding.receiverOf "HTMLOptionsCollection" Browser.DomImpl.HTMLOptionsCollection.receiver this) (Binding.toLong value))))
+
 let installMessageEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "MessageEvent" (Some "Event") 1 (Some (fun this args ->
         Binding.requireArguments "MessageEvent" "constructor" 1 args
@@ -1154,6 +1172,15 @@ let installHTMLInputElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "formNoValidate"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_formNoValidate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
         (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_formNoValidate ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "indeterminate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_indeterminate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Browser.DomImpl.HTMLInputElement.set_indeterminate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value)))
+    Binding.attribute realm target "maxLength"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLInputElement.get_maxLength (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_maxLength ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toLong value))))
+    Binding.attribute realm target "minLength"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLInputElement.get_minLength (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_minLength ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toLong value))))
     Binding.attribute realm target "defaultValue"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLInputElement.get_defaultValue (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
         (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_defaultValue ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toDOMString value))))
@@ -1214,12 +1241,25 @@ let installHTMLSelectElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "type"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLSelectElement.get_type (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
         None
+    Binding.attribute realm target "options"
+        (fun this -> Browser.DomImpl.HTMLSelectElement.get_options (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this))
+        None
+    Binding.attribute realm target "length"
+        (fun this -> Binding.ofInt64 (Browser.DomImpl.HTMLSelectElement.get_length (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLSelectElement.set_length (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toUnsignedLong value))))
     Binding.operation1 realm target "item" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "HTMLSelectElement" "item" 1 argc
         Binding.ofNodeOption (Browser.DomImpl.HTMLSelectElement.item (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toUnsignedLong a0)))
     Binding.operation1 realm target "namedItem" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "HTMLSelectElement" "namedItem" 1 argc
         Binding.ofNodeOption (Browser.DomImpl.HTMLSelectElement.namedItem (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toDOMString a0)))
+    Binding.operation2 realm target "add" 1 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "HTMLSelectElement" "add" 1 argc
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLSelectElement.add (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) a0 a1)
+        JsInterop.undefined ())
+    Binding.attribute realm target "selectedOptions"
+        (fun this -> Browser.DomImpl.HTMLSelectElement.get_selectedOptions (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this))
+        None
     Binding.attribute realm target "selectedIndex"
         (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLSelectElement.get_selectedIndex (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
         (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLSelectElement.set_selectedIndex (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toLong value))))
@@ -1252,6 +1292,12 @@ let installHTMLTextAreaElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "form"
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLTextAreaElement.get_form (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
         None
+    Binding.attribute realm target "maxLength"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLTextAreaElement.get_maxLength (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLTextAreaElement.set_maxLength ctx (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toLong value))))
+    Binding.attribute realm target "minLength"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLTextAreaElement.get_minLength (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLTextAreaElement.set_minLength ctx (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toLong value))))
     Binding.attribute realm target "type"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLTextAreaElement.get_type (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
         None
@@ -1291,6 +1337,7 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installErrorEvent realm ctx
     installFormDataEvent realm ctx
     installHashChangeEvent realm ctx
+    installHTMLOptionsCollection realm ctx
     installMessageEvent realm ctx
     installPageTransitionEvent realm ctx
     installPopStateEvent realm ctx

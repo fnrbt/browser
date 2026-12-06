@@ -2995,7 +2995,9 @@ do submitVmRef <- fun state tab url contentType body ->
     let fetch (_token: System.Threading.CancellationToken) =
         System.Threading.Tasks.Task.FromResult(
             let _status, bytes, responseType =
-                Browser.NetworkService.fetchBytesWithOptions url "POST" [ "Content-Type", contentType ] (Some body)
+                // The body is a binary string (one character per byte: Forms.multipart).
+                Browser.NetworkService.fetchBytesWithBinaryBody url "POST" [ "Content-Type", contentType ]
+                    (System.Text.Encoding.Latin1.GetBytes body)
             bytes, responseType, url)
     loadDocumentContentWithFetch state tab url "" (Some fetch)
     state.WakeDriver()

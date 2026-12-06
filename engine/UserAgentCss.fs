@@ -25,6 +25,9 @@ blockquote, pre, hr, address, details, center,
 fieldset, legend, form, menu, dir, listing, xmp, plaintext, search, dialog { display: block; }
 summary { display: list-item; list-style-type: disclosure-closed; }
 details[open] > summary { list-style-type: disclosure-open; }
+/* dialog (HTML §15.3.12; no top layer: an open dialog stays in its place in the flow) */
+dialog:not([open]) { display: none; }
+dialog { border: 3px solid black; padding: 1em; background-color: white; color: black; }
 center { text-align: center; }
 address { font-style: italic; }
 

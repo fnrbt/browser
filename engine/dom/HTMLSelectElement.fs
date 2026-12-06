@@ -11,6 +11,25 @@ let is (node: DomNode) = isHtmlElement node && localNameOf node = "select"
 
 let get_type (self: DomNode) = if (getAttribute self "multiple").IsSome then "select-multiple" else "select-one"
 
+let get_options (self: DomNode) = Collections.options self
+let get_selectedOptions (self: DomNode) = Collections.selectedOptions self
+
+let private optionsCollection (self: DomNode) =
+    match Collections.stateOf (Collections.options self) with
+    | Some state -> state
+    | None -> Binding.typeError<Collections.CollectionState> "Illegal invocation"
+
+let get_length (self: DomNode) = int64 (Forms.optionsOf self).Length
+let set_length (self: DomNode) (value: int64) =
+    Browser.DomImpl.HTMLOptionsCollection.set_length (optionsCollection self) value
+
+let add (self: DomNode) (element: JsValue) (before: JsValue) =
+    Browser.DomImpl.HTMLOptionsCollection.add (optionsCollection self) element before
+
+/// remove(index) (remove() with no argument is ChildNode's: Install.fs).
+let removeOption (self: DomNode) (index: int) =
+    Browser.DomImpl.HTMLOptionsCollection.remove (optionsCollection self) index
+
 let item (self: DomNode) (index: int64) : DomNode option =
     let options = Forms.optionsOf self
     if index < int64 options.Length then Some (List.item (int index) options) else None

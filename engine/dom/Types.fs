@@ -196,6 +196,9 @@ type NodeState = {
     mutable ChildNodes: JsValue option
     mutable Children: JsValue option
     mutable ClassList: JsValue option
+    /// A select's options and selectedOptions.
+    mutable Options: JsValue option
+    mutable SelectedOptions: JsValue option
     mutable Attributes: JsValue option
     mutable Observers: Registration list
     mutable CeState: int
@@ -310,7 +313,7 @@ let nodeState (node: DomNode) : NodeState =
     | None ->
         let state =
             { AttributeOrder = []; AttributeNames = []; AttrObjects = []
-              ChildNodes = None; Children = None; ClassList = None; Attributes = None
+              ChildNodes = None; Children = None; ClassList = None; Options = None; SelectedOptions = None; Attributes = None
               Observers = []
               CeState = CeState.unset; CeDefinition = None; CeReactions = []; IsValue = None; Events = None
               CustomValidity = ""; Validity = None; ReturnValue = ""; Modal = false }

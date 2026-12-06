@@ -44,9 +44,9 @@ let private sideState (value: JsValue) : TargetState =
         Binding.defineValueKey w.Realm value w.TargetKey (JsInterop.ofShared state) false false true
         state
 
-/// The event target a JS value is: a node, an EventTarget or AbortSignal, the window (also for
-/// undefined and null, the `this` of a call of a global function), or an object whose prototype
-/// chain reaches EventTarget.prototype.
+/// The event target a JS value is: a node, an EventTarget or AbortSignal, a FileReader, the
+/// window (also for undefined and null, the `this` of a call of a global function), or an
+/// object whose prototype chain reaches EventTarget.prototype.
 let targetOf (value: JsValue) : Target option =
     match JsInterop.tryShared<DomNode> value with
     | Some node -> Some (NodeTarget node)
@@ -54,13 +54,16 @@ let targetOf (value: JsValue) : Target option =
         match JsInterop.tryShared<TargetState> value with
         | Some state -> Some (ObjectTarget state)
         | None ->
-            let w = world ()
-            if isWindow value then Some (ObjectTarget w.Window)
-            elif isObject value
-                 && JsInterop.toBoolean
-                        (Binding.callWith (JsInterop.get w.EventTargetPrototype "isPrototypeOf") w.EventTargetPrototype [ value ]) then
-                Some (ObjectTarget (sideState value))
-            else None
+            match JsInterop.tryShared<Files.FileReaderState> value with
+            | Some reader -> Some (ObjectTarget (Files.readerTarget reader))
+            | None ->
+                let w = world ()
+                if isWindow value then Some (ObjectTarget w.Window)
+                elif isObject value
+                     && JsInterop.toBoolean
+                            (Binding.callWith (JsInterop.get w.EventTargetPrototype "isPrototypeOf") w.EventTargetPrototype [ value ]) then
+                    Some (ObjectTarget (sideState value))
+                else None
 
 let private listenersOf (target: Target) : Listeners =
     match target with
@@ -531,25 +534,28 @@ let private setChecked (node: DomNode) (value: bool) = setCheckedness node value
 
 /// What the legacy-pre-activation behaviour changed, for the legacy-canceled-activation
 /// behaviour to restore: the element's checkedness and the radio button it unchecked.
-type private PreActivation = { WasChecked: bool; Unchecked: DomNode option }
+type private PreActivation = { WasChecked: bool; WasIndeterminate: bool; Unchecked: DomNode option }
 
 let private legacyPreActivation (node: DomNode) : PreActivation option =
     if isElementNamed node "input" then
         let wasChecked = MutableDom.isChecked node
+        let wasIndeterminate = MutableDom.isIndeterminate node
         match inputType node with
         | "checkbox" ->
             setChecked node (not wasChecked)
-            Some { WasChecked = wasChecked; Unchecked = None }
+            MutableDom.setIndeterminate node false
+            Some { WasChecked = wasChecked; WasIndeterminate = wasIndeterminate; Unchecked = None }
         | "radio" ->
             let previous = radioGroup node |> List.tryFind MutableDom.isChecked
             previous |> Option.iter (fun n -> setChecked n false)
             setChecked node true
-            Some { WasChecked = wasChecked; Unchecked = previous }
+            Some { WasChecked = wasChecked; WasIndeterminate = wasIndeterminate; Unchecked = previous }
         | _ -> None
     else None
 
 let private legacyCanceledActivation (node: DomNode) (saved: PreActivation) =
     setChecked node saved.WasChecked
+    MutableDom.setIndeterminate node saved.WasIndeterminate
     saved.Unchecked |> Option.iter (fun n -> setChecked n true)
 
 // ---- dispatch -------------------------------------------------------------------------------------
@@ -1137,6 +1143,7 @@ let attributeChanged (element: DomNode) (attribute: string) (value: string optio
     if attribute = "checked" && value.IsSome && isElementNamed element "input" && inputType element = "radio"
        && MutableDom.isChecked element then
         for other in radioGroup element do MutableDom.setCheckedness other false false
+    if attribute = "selected" && isElementNamed element "option" then Selects.selectedAttributeChanged element
     if attribute.Length > 2 && attribute.StartsWith "on" && nodeKind element = 1 then
         let name = attribute.Substring 2
         if List.contains name HandlerNames.element || actsOnWindow element name then
@@ -1149,6 +1156,23 @@ let attributeChanged (element: DomNode) (attribute: string) (value: string optio
                 entry.SourceElement <- Some element
                 activate target entry
             | None -> deactivate target entry
+
+/// Nodes were inserted into or removed from `parent`: an inserted radio button that is checked
+/// unchecks the others of its group (the input element's insertion steps); a select's list of
+/// options runs the selectedness setting algorithm.
+let childrenChanged (parent: DomNode) (added: DomNode list) (removed: DomNode list) =
+    let rec checkedRadios (node: DomNode) (into: ResizeArray<DomNode>) =
+        if nodeKind node = 1 then
+            if isElementNamed node "input" && inputType node = "radio" && MutableDom.isChecked node then into.Add node
+            for child in node.children do checkedRadios child into
+    let radios = ResizeArray<DomNode>()
+    for node in added do checkedRadios node radios
+    // In tree order each insertion unchecks the group's earlier members: the last checked wins.
+    for i in radios.Count - 1 .. -1 .. 0 do
+        let radio = radios.[i]
+        if MutableDom.isChecked radio then
+            for other in radioGroup radio do MutableDom.setCheckedness other false false
+    Selects.childrenChanged parent added removed
 
 /// The event handler content attributes of a new element.
 let elementCreated (element: DomNode) =

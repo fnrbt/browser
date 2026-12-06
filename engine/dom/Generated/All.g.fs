@@ -7,6 +7,7 @@ open Browser.DomBindings
 /// Every generated interface, parents first.
 let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     Dom.install realm ctx
+    FileAPI.install realm ctx
     Html.install realm ctx
     Xhr.install realm ctx
     CssAnimations.install realm ctx

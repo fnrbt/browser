@@ -214,7 +214,7 @@ const handlerTypes = new Set(['EventHandler', 'OnErrorEventHandler', 'OnBeforeUn
 // ones. Left out: incubations, and touch events (desktop browsers expose ontouchstart only on a
 // touch device, and pages read its presence as one).
 const handlerSpecs = new Set(['html', 'dom', 'uievents', 'pointerevents', 'pointerlock', 'css-animations',
-  'css-transitions', 'selection-api', 'fullscreen', 'cssom-view', 'clipboard-apis', 'gamepad', 'xhr', 'websockets']);
+  'css-transitions', 'selection-api', 'fullscreen', 'cssom-view', 'clipboard-apis', 'gamepad', 'xhr', 'websockets', 'FileAPI']);
 // Event and the subclasses constructed from their init dictionary (see the header).
 const dictionaryEvents = new Set(['Event', 'CustomEvent', 'UIEvent', 'MouseEvent', 'PointerEvent', 'WheelEvent',
   'KeyboardEvent', 'FocusEvent', 'InputEvent', 'CompositionEvent', 'ErrorEvent', 'PromiseRejectionEvent',
@@ -453,7 +453,7 @@ for (const spec of specOrder) {
 const mixinImpls = [...impls.keys()].filter(m => mixins.has(m)).sort();
 const ifaceImpls = emitted.map(i => i.name).filter(n => impls.has(n));
 // Support modules (not interfaces): what the implementation modules share, in dependency order.
-const support = ['Types.fs', 'Attributes.fs', 'Observers.fs', 'Reactions.fs', 'Tree.fs', 'Collections.fs', 'Forms.fs', 'Events.fs'];
+const support = ['Types.fs', 'Attributes.fs', 'Observers.fs', 'Reactions.fs', 'Tree.fs', 'Selects.fs', 'Collections.fs', 'Files.fs', 'Forms.fs', 'Events.fs'];
 // The names of the event handlers content attributes can set (without "on"): an element's
 // (GlobalEventHandlers, DocumentAndElementEventHandlers) and those of the body and frameset
 // elements that act on the window (WindowEventHandlers).

@@ -108,99 +108,30 @@ let controlsOf (form: DomNode) : DomNode list =
         isHtmlElement n && List.contains (localNameOf n) [ "button"; "fieldset"; "input"; "object"; "output"; "select"; "textarea" ]
         && (match formOwnerNode n with Some f -> obj.ReferenceEquals(f, form) | None -> false))
 
-/// The options of a select, in tree order (children and optgroup children).
-let optionsOf (select: DomNode) : DomNode list =
-    [ for child in select.children do
-        if isElementNamed child "option" then yield child
-        elif isElementNamed child "optgroup" then
-            for grandchild in child.children do
-                if isElementNamed grandchild "option" then yield grandchild ]
-
-/// An option's text: its descendant text (not in script elements), white space stripped and
-/// collapsed.
-let optionText (option: DomNode) =
-    let rec text (node: DomNode) : string =
-        match node.kind with
-        | TextNode t -> t
-        | _ when isElementNamed node "script" -> ""
-        | _ -> node.children |> Seq.map text |> String.concat ""
-    (text option).Split([| ' '; '\t'; '\n'; '\r'; '\012' |], System.StringSplitOptions.RemoveEmptyEntries)
-    |> String.concat " "
-
-/// An option's value: its value attribute, or its text.
-let optionValue (option: DomNode) =
-    match getAttribute option "value" with
-    | Some value -> value
-    | None -> optionText option
-
-/// The select an option belongs to: its parent, or its optgroup parent's parent.
-let selectOf (option: DomNode) : DomNode option =
-    match option.parent with
-    | Some p when isElementNamed p "select" -> Some p
-    | Some p when isElementNamed p "optgroup" ->
-        match p.parent with
-        | Some s when isElementNamed s "select" -> Some s
-        | _ -> None
-    | _ -> None
-
-/// A select whose options script deselected all of them (selectedIndex = -1, a value no option
-/// has): it shows none until an option is selected or the select is reset. Kept as the
-/// select's own selectedness.
-let private noneChosen (select: DomNode) =
-    match select.control with
-    | Some c -> c.DirtySelected && c.Selected
-    | None -> false
-
-let markNoneSelected (select: DomNode) = setSelectedness select true true
-
-/// Sets an option's selectedness and dirtiness; selecting one in a single-choice select
-/// deselects the others.
-let setOptionSelected (option: DomNode) (value: bool) =
-    setSelectedness option value true
-    match selectOf option with
-    | Some select ->
-        if noneChosen select then setSelectedness select false true
-        if value && (getAttribute select "multiple").IsNone then
-            for other in optionsOf select do
-                if not (obj.ReferenceEquals(other, option)) then setSelectedness other false false
-    | None -> ()
-
-/// The display size of a select: its size attribute, or 4 for a multiple select, 1 otherwise.
-let displaySize (select: DomNode) =
-    match getAttribute select "size" with
-    | Some v ->
-        match System.Int32.TryParse (v.Trim()) with
-        | true, n when n > 0 -> n
-        | _ -> if (getAttribute select "multiple").IsSome then 4 else 1
-    | None -> if (getAttribute select "multiple").IsSome then 4 else 1
-
-/// The selected options of a select: the options whose selectedness is set (for a
-/// single-choice select the last of them, or, when its display size is 1, its first option that
-/// is not disabled: the selectedness setting algorithm).
-let selectedOptions (select: DomNode) : DomNode list =
-    let options = optionsOf select
-    let selected = options |> List.filter isSelected
-    if (getAttribute select "multiple").IsSome then selected
-    else
-        match List.tryLast selected with
-        | Some o -> [ o ]
-        | None when displaySize select = 1 && not (noneChosen select) ->
-            match options |> List.tryFind (fun o -> (getAttribute o "disabled").IsNone) with
-            | Some o -> [ o ]
-            | None -> []
-        | None -> []
+let optionsOf (select: DomNode) = Selects.optionsOf select
+let optionText (option: DomNode) = Selects.optionText option
+let optionValue (option: DomNode) = Selects.optionValue option
+let selectOf (option: DomNode) = Selects.selectOf option
+let markNoneSelected (select: DomNode) = Selects.markNoneSelected select
+let setOptionSelected (option: DomNode) (value: bool) = Selects.setOptionSelected option value
+let displaySize (select: DomNode) = Selects.displaySize select
+let selectedOptions (select: DomNode) = Selects.selectedOptions select
 
 /// A textarea's value (its raw value): what was set or typed, or its child text content.
 let textareaValue (textarea: DomNode) = controlValue textarea
 
-/// An entry of the entry list: a name and a string value, or a file (always empty here).
-type Entry = { Name: string; Value: string; IsFile: bool }
+/// An entry of the entry list: a name and a string value, or a name and a file.
+type Entry = { Name: string; Value: string; File: Files.BlobState option }
+
+/// The file an empty file input submits (HTML §4.10.21.4): a File with an empty name and body,
+/// of type application/octet-stream.
+let emptyFile () = Files.newFile (Array.zeroCreate 0) "" "application/octet-stream" (Files.now ())
 
 /// Constructing the entry list (HTML §4.10.21.4) of a form submitted from `submitter` (a
 /// submit button, or the form itself).
 let entryList (form: DomNode) (submitter: DomNode) : Entry list =
     let entries = ResizeArray<Entry>()
-    let add name value = entries.Add { Name = name; Value = value; IsFile = false }
+    let add name value = entries.Add { Name = name; Value = value; File = None }
     for field in controlsOf form do
         let name = defaultArg (getAttribute field "name") ""
         let skipped =
@@ -227,7 +158,7 @@ let entryList (form: DomNode) (submitter: DomNode) : Entry list =
                 elif isElementNamed field "input" then
                     match inputType field with
                     | "checkbox" | "radio" -> add name (defaultArg (getAttribute field "value") "on")
-                    | "file" -> entries.Add { Name = name; Value = ""; IsFile = true }
+                    | "file" -> entries.Add { Name = name; Value = ""; File = Some (emptyFile ()) }
                     | "hidden" when name.ToLowerInvariant() = "_charset_" -> add name "UTF-8"
                     | _ -> add name (controlValue field)
                 elif isElementNamed field "textarea" then add name (textareaValue field)
@@ -282,31 +213,43 @@ let private urlencode (text: string) =
             sb.Append('%').Append(hex.[int b >>> 4]).Append(hex.[int b &&& 15]) |> ignore
     sb.ToString()
 
-/// application/x-www-form-urlencoded (a file is its name, empty here).
+/// An entry's value as the urlencoded and text/plain encodings see it: a file's name.
+let private textValue (e: Entry) =
+    match e.File with
+    | Some file -> file.Name
+    | None -> e.Value
+
+/// application/x-www-form-urlencoded (a file is its name).
 let urlencoded (entries: Entry list) =
     entries
-    |> List.map (fun e -> urlencode (normalizeNewlines e.Name) + "=" + urlencode (normalizeNewlines e.Value))
+    |> List.map (fun e -> urlencode (normalizeNewlines e.Name) + "=" + urlencode (normalizeNewlines (textValue e)))
     |> String.concat "&"
 
-/// text/plain: `name=value` lines, CRLF-terminated.
+/// text/plain: `name=value` lines, CRLF-terminated, as UTF-8 (a binary string: one character
+/// per byte).
 let textPlain (entries: Entry list) =
-    entries |> List.map (fun e -> normalizeNewlines e.Name + "=" + normalizeNewlines e.Value + "\r\n") |> String.concat ""
+    entries |> List.map (fun e -> normalizeNewlines e.Name + "=" + normalizeNewlines (textValue e) + "\r\n") |> String.concat ""
+    |> Files.utf8Encode |> Files.binaryString
 
 /// The boundary of the multipart/form-data bodies this engine makes.
 let multipartBoundary = "----BrowserFormBoundary7MA4YWxkTrZu0gW"
 
-/// multipart/form-data (RFC 7578, HTML §4.10.21.8): names (and file names) escape `"`, CR and LF.
+/// multipart/form-data (RFC 7578, HTML §4.10.21.8), a binary string (one character per byte):
+/// the text as UTF-8, a file's bytes as they are; names and file names escape `"`, CR and LF.
 let multipart (entries: Entry list) =
     let escape (s: string) = s.Replace("\"", "%22").Replace("\r", "%0D").Replace("\n", "%0A")
     let sb = System.Text.StringBuilder()
+    let text (value: string) = sb.Append(Files.binaryString (Files.utf8Encode value)) |> ignore
     for e in entries do
-        sb.Append("--").Append(multipartBoundary).Append("\r\n") |> ignore
-        sb.Append("Content-Disposition: form-data; name=\"").Append(escape (normalizeNewlines e.Name)).Append("\"") |> ignore
-        if e.IsFile then
-            sb.Append("; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n") |> ignore
-        else
-            sb.Append("\r\n\r\n").Append(normalizeNewlines e.Value).Append("\r\n") |> ignore
-    sb.Append("--").Append(multipartBoundary).Append("--\r\n") |> ignore
+        text ("--" + multipartBoundary + "\r\nContent-Disposition: form-data; name=\"" + escape (normalizeNewlines e.Name) + "\"")
+        match e.File with
+        | Some file ->
+            let contentType = if file.Type = "" then "application/octet-stream" else file.Type
+            text ("; filename=\"" + escape file.Name + "\"\r\nContent-Type: " + contentType + "\r\n\r\n")
+            sb.Append(Files.binaryString file.Bytes) |> ignore
+            text "\r\n"
+        | None -> text ("\r\n\r\n" + normalizeNewlines e.Value + "\r\n")
+    text ("--" + multipartBoundary + "--\r\n")
     sb.ToString()
 
 /// A form submission's parameters: the submitter's formmethod / formaction / formenctype
@@ -397,12 +340,16 @@ let willValidate (node: DomNode) =
             | _ -> true
         not barred && not (isDisabled node) && not (inDatalist node)
 
-/// The validity states of a control (HTML §4.10.20.1). tooLong / tooShort apply only to values
-/// the user edited, and no value here is a bad input: those are false.
+/// The validity states of a control (HTML §4.10.20.1). tooLong and tooShort apply only to a
+/// value the user edited last; badInput is a number input the user left with text that is not
+/// a number.
 type Validity = {
     ValueMissing: bool
     TypeMismatch: bool
     PatternMismatch: bool
+    TooLong: bool
+    TooShort: bool
+    BadInput: bool
     RangeUnderflow: bool
     RangeOverflow: bool
     StepMismatch: bool
@@ -436,11 +383,42 @@ let private parseNumber (value: string) : float option =
         Some (JsInterop.toNumber (JsInterop.ofString value))
     else None
 
+/// A non-negative integer attribute (HTML §2.3.4.2), if it parses.
+let nonNegativeAttribute (node: DomNode) (name: string) : int option =
+    match getAttribute node name with
+    | Some v ->
+        let t = v.Trim([| ' '; '\t'; '\n'; '\r'; '\012' |])
+        let mutable i = if t.StartsWith "+" then 1 else 0
+        let start = i
+        let mutable n = 0L
+        while i < t.Length && t.[i] >= '0' && t.[i] <= '9' && n < 2147483647L do
+            n <- n * 10L + int64 (int t.[i] - int '0')
+            i <- i + 1
+        if i > start && n <= 2147483647L then Some (int n) else None
+    | None -> None
+
+/// A limited-to-only-non-negative-numbers reflection's setter (maxLength, minLength).
+let setNonNegativeAttribute (ctx: VmDom.Context) (node: DomNode) (iface: string) (name: string) (value: int) =
+    if value < 0 then
+        Binding.throwDomException<unit> "IndexSizeError"
+            ("Failed to set the '" + (if name = "maxlength" then "maxLength" else "minLength") + "' property on '" + iface
+             + "': The value provided (" + string value + ") is negative.")
+    Attributes.set ctx node name (string value) None
+
+/// tooLong and tooShort (maxlength, minlength) of a value the user edited last.
+let private lengthStates (node: DomNode) (value: string) : bool * bool =
+    match userEditedText node with
+    | Some _ when value <> "" ->
+        let length = value.Length
+        (match nonNegativeAttribute node "maxlength" with Some m -> length > m | None -> false),
+        (match nonNegativeAttribute node "minlength" with Some m -> length < m | None -> false)
+    | _ -> false, false
+
 /// The validity states of an element (all false for one that is not a candidate).
 let validity (node: DomNode) : Validity =
     let none =
-        { ValueMissing = false; TypeMismatch = false; PatternMismatch = false; RangeUnderflow = false
-          RangeOverflow = false; StepMismatch = false; CustomError = false }
+        { ValueMissing = false; TypeMismatch = false; PatternMismatch = false; TooLong = false; TooShort = false
+          BadInput = false; RangeUnderflow = false; RangeOverflow = false; StepMismatch = false; CustomError = false }
     if not (willValidate node) then none
     else
         let custom = customMessage node <> ""
@@ -509,10 +487,19 @@ let validity (node: DomNode) : Validity =
                         let r = q - System.Math.Floor(q + 0.5)
                         r > 1e-9 || r < -1e-9
                 | None -> false
+            let tooLong, tooShort =
+                if List.contains t [ "text"; "search"; "url"; "tel"; "email"; "password" ] then lengthStates node value
+                else false, false
+            let badInput =
+                t = "number" && (match userEditedText node with Some entered -> entered <> "" && value = "" | None -> false)
             { none with
                 ValueMissing = missing; TypeMismatch = typeMismatch; PatternMismatch = patternMismatch
+                TooLong = tooLong; TooShort = tooShort; BadInput = badInput
                 RangeUnderflow = underflow; RangeOverflow = overflow; StepMismatch = stepMismatch; CustomError = custom }
-        | "textarea" -> { none with ValueMissing = required && controlValue node = ""; CustomError = custom }
+        | "textarea" ->
+            let value = controlValue node
+            let tooLong, tooShort = lengthStates node (value.Replace("\r\n", "\n").Replace("\r", "\n"))
+            { none with ValueMissing = required && value = ""; TooLong = tooLong; TooShort = tooShort; CustomError = custom }
         | "select" ->
             // The placeholder label option (the first option, empty value, of a required
             // single-choice select of display size 1) does not count.
@@ -529,8 +516,8 @@ let validity (node: DomNode) : Validity =
         | _ -> { none with CustomError = custom }
 
 let isValid (v: Validity) =
-    not (v.ValueMissing || v.TypeMismatch || v.PatternMismatch || v.RangeUnderflow || v.RangeOverflow
-         || v.StepMismatch || v.CustomError)
+    not (v.ValueMissing || v.TypeMismatch || v.PatternMismatch || v.TooLong || v.TooShort || v.BadInput
+         || v.RangeUnderflow || v.RangeOverflow || v.StepMismatch || v.CustomError)
 
 /// Satisfies its constraints: not a candidate, or valid.
 let satisfiesConstraints (node: DomNode) = isValid (validity node)
@@ -551,6 +538,14 @@ let validationMessage (node: DomNode) =
     elif v.TypeMismatch then
         if inputType node = "email" then "Please enter an email address." else "Please enter a URL."
     elif v.PatternMismatch then "Please match the requested format."
+    elif v.TooLong || v.TooShort then
+        let value = controlValue node
+        let limit = if v.TooLong then "maxlength" else "minlength"
+        let bound = defaultArg (nonNegativeAttribute node limit) 0
+        (if v.TooLong then "Please shorten this text to " + string bound + " characters or less"
+         else "Please lengthen this text to " + string bound + " characters or more")
+        + " (you are currently using " + string value.Length + " characters)."
+    elif v.BadInput then "Please enter a number."
     elif v.RangeUnderflow then "Value must be greater than or equal to " + defaultArg (getAttribute node "min") "" + "."
     elif v.RangeOverflow then "Value must be less than or equal to " + defaultArg (getAttribute node "max") "" + "."
     else "Please enter a valid value."
@@ -577,40 +572,39 @@ let validityObject (node: DomNode) : JsValue =
 
 // ---- FormData (XHR §5) --------------------------------------------------------------------------
 
-/// An entry of a FormData: a name and a string, or a file (the empty selection of a file input).
+/// An entry of a FormData: a name and a string, or a name and a File (`Item`).
 type FormDataEntry = { Key: string; Item: JsValue; IsFileEntry: bool }
 
 [<SharedJsObject>]
 type FormDataState = { mutable Entries: FormDataEntry list }
-
-/// The file an empty file input submits: a File named "" of type application/octet-stream (an
-/// object with those properties while the world has no File).
-let emptyFile () : JsValue =
-    let w = world ()
-    let fileCtor = JsInterop.get w.Realm.Global "File"
-    if JsInterop.isCallable fileCtor then
-        let options = JsInterop.newObject ()
-        JsInterop.set options "type" (JsInterop.ofString "application/octet-stream")
-        Binding.construct w.Realm fileCtor [ JsInterop.newArray 0; JsInterop.ofString ""; options ]
-    else
-        let file = JsInterop.newObject ()
-        JsInterop.set file "name" (JsInterop.ofString "")
-        JsInterop.set file "type" (JsInterop.ofString "application/octet-stream")
-        JsInterop.set file "size" (JsInterop.ofInt 0)
-        file
 
 /// A FormData of the entry list.
 let newFormDataState (entries: Entry list) : FormDataState =
     let state =
         { Entries =
             entries |> List.map (fun e ->
-                if e.IsFile then { Key = e.Name; Item = emptyFile (); IsFileEntry = true }
-                else { Key = e.Name; Item = JsInterop.ofString e.Value; IsFileEntry = false }) }
+                match e.File with
+                | Some file -> { Key = e.Name; Item = JsInterop.ofShared file; IsFileEntry = true }
+                | None -> { Key = e.Name; Item = JsInterop.ofString e.Value; IsFileEntry = false }) }
     Binding.setPrototype (world ()).Realm (JsInterop.ofShared state) (prototypeNamed "FormData")
     state
 
-/// The entry list a FormData holds (a file's value is its name).
+/// "Create an entry" (XHR §5): a string value, or a Blob as a File (named "blob" when it is
+/// not a File, or the filename when one is given).
+let createEntry (name: string) (value: JsValue) (filename: string option) : FormDataEntry =
+    match Files.tryBlob value with
+    | Some blob ->
+        let file =
+            if blob.IsFile && filename.IsNone then blob
+            else
+                let lastModified = if blob.IsFile then blob.LastModified else Files.now ()
+                Files.newFile blob.Bytes (defaultArg filename (if blob.IsFile then blob.Name else "blob")) blob.Type lastModified
+        { Key = name; Item = JsInterop.ofShared file; IsFileEntry = true }
+    | None -> { Key = name; Item = JsInterop.ofString (JsInterop.toString value); IsFileEntry = false }
+
+/// The entry list a FormData holds.
 let entriesOf (state: FormDataState) : Entry list =
     state.Entries |> List.map (fun e ->
-        if e.IsFileEntry then { Name = e.Key; Value = JsInterop.toString (JsInterop.get e.Item "name"); IsFile = true }
-        else { Name = e.Key; Value = JsInterop.toString e.Item; IsFile = false })
+        match (if e.IsFileEntry then Files.tryBlob e.Item else None) with
+        | Some file -> { Name = e.Key; Value = file.Name; File = Some file }
+        | None -> { Name = e.Key; Value = JsInterop.toString e.Item; File = None })

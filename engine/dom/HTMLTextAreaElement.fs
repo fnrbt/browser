@@ -23,6 +23,11 @@ let get_textLength (self: DomNode) = int64 (get_value self).Length
 
 let get_form (self: DomNode) = Forms.formOwnerNode self
 
+let get_maxLength (self: DomNode) = defaultArg (Forms.nonNegativeAttribute self "maxlength") -1
+let set_maxLength (ctx: VmDom.Context) (self: DomNode) (value: int) = Forms.setNonNegativeAttribute ctx self "HTMLTextAreaElement" "maxlength" value
+let get_minLength (self: DomNode) = defaultArg (Forms.nonNegativeAttribute self "minlength") -1
+let set_minLength (ctx: VmDom.Context) (self: DomNode) (value: int) = Forms.setNonNegativeAttribute ctx self "HTMLTextAreaElement" "minlength" value
+
 let get_willValidate (self: DomNode) = Forms.willValidate self
 let get_validity (self: DomNode) = Forms.validityObject self
 let get_validationMessage (self: DomNode) = Forms.validationMessage self

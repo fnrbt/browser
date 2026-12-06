@@ -515,6 +515,7 @@ module NetworkService =
     let fetchBytesWithContentType = Browser.HttpFetch.fetchBytesWithContentType
     let fetchBytesWithContentTypeAndEffectiveUrl = Browser.HttpFetch.fetchBytesWithContentTypeAndEffectiveUrl
     let fetchBytesWithOptions = Browser.HttpFetch.fetchBytesWithOptions
+    let fetchBytesWithBinaryBody = Browser.HttpFetch.fetchBytesWithBinaryBody
     let fetchByteSegmentsWithOptions = Browser.HttpFetch.fetchByteSegmentsWithOptions
     let fetchByteSegmentsWithAbstractMessage = Browser.HttpFetch.fetchByteSegmentsWithAbstractMessage
     let fetchByteSegmentsWithAbstractMessageResolved = Browser.HttpFetch.fetchByteSegmentsWithAbstractMessageResolved
