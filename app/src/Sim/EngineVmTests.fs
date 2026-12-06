@@ -1789,6 +1789,7 @@ let runFormControls () =
         <select id=s><option>a</option><option>b</option></select>
         <input type=file id=fi><input type=file id=fi2><input id=tx>
         <input id=field style="position:absolute;left:10px;top:200px;width:200px;height:30px">
+        <input type=file id=dropin multiple style="position:absolute;left:300px;top:100px;width:100px;height:30px">
         <div style="position:relative;z-index:5;overflow:hidden;width:20px;height:20px"><dialog id=dlg><button id=inner>in</button></dialog></div>
         <button id=outside style="position:absolute;left:300px;top:250px;width:50px;height:30px">out</button>
         <script>
@@ -1799,11 +1800,12 @@ let runFormControls () =
             if (r !== expected) failures.push(name + ': got ' + r + ' expected ' + expected);
         }
         function $(id) { return document.getElementById(id); }
-        t('select indices', 'A,B,undefined,true,2,x,3,c,2', function () {
-            var s = $('s'), r = [s[0].text.toUpperCase(), s[1].text.toUpperCase(), String(s[2]), s[0] === s.options[0], s.length];
-            var o = document.createElement('option'); o.text = 'x'; s[2] = o; r.push(s[2].text, s.length);
+        t('select indices', 'A,B,undefined,true,2,true,true,false,0:1,x,3,true,c,2,false', function () {
+            var s = $('s'), r = [s[0].text.toUpperCase(), s[1].text.toUpperCase(), String(s[2]), s[0] === s.options[0], s.length,
+                                 0 in s, '1' in s, 2 in s, Object.keys(s).filter(function (k) { return /^[0-9]+$/.test(k); }).join(':')];
+            var o = document.createElement('option'); o.text = 'x'; s.add(o); r.push(s[2].text, s.length, 2 in s);
             var c = document.createElement('option'); c.text = 'c'; s[0] = c; r.push(s[0].text);
-            s[2] = null; r.push(s.length);
+            s[2] = null; r.push(s.length, 2 in s);
             return r.join(); });
         t('select prototype', 'true,true,function,b,true', function () {
             var s = $('s');
@@ -1842,7 +1844,16 @@ let runFormControls () =
         var clicks = [];
         $('outside').addEventListener('click', function () { clicks.push('outside'); });
         $('dlg').addEventListener('click', function (e) { clicks.push('dialog:' + e.target.id); });
+        var keys = [], focuses = [];
+        document.addEventListener('keydown', function (e) { if (e.key === 'k' || e.key === 'Tab') keys.push(e.key + ':' + e.target.id); });
+        document.addEventListener('focus', function (e) { focuses.push(e.target.id); }, true);
         </script><script>
+        var fetched = [];
+        var fu = URL.createObjectURL(new Blob(['{"a":1}'], { type: 'application/json' }));
+        fetch(fu).then(function (r) { fetched.push(r.status, r.headers.get('content-type')); return r.json(); })
+                 .then(function (j) { fetched.push(j.a); }, function (e) { fetched.push('json ' + e); });
+        var gone = URL.createObjectURL(new Blob(['x'])); URL.revokeObjectURL(gone);
+        fetch(gone).then(function () { fetched.push('no'); }, function (e) { fetched.push(e.name); });
         var reads = [];
         function read(name, bytes, label, type) {
             var reader = new FileReader();
@@ -1865,6 +1876,76 @@ let runFormControls () =
         read('unknown', [0xc3, 0xa9], 'bogus');
         read('user-defined', [0x80, 0x41], 'x-user-defined');
         read('8859-15', [0xa4, 0xe9], 'iso-8859-15');
+        read('sjis', [0x82, 0xa0], 'shift_jis');
+        read('eucjp', [0xa4, 0xa2], 'euc-jp');
+        read('gbk', [0xc4, 0xe3], 'gbk');
+        read('gb4', [0x81, 0x30, 0x81, 0x30], 'gb18030');
+        read('big5', [0xa4, 0x40, 0x87, 0x40, 0x87, 0x45], 'big5');
+        read('euckr', [0xb0, 0xa1], 'euc-kr');
+        read('koi8', [0xc1], 'koi8-r');
+        </script><script>
+        var decoded = (function () {
+            var r = [], hexes = function (s) { var o = []; for (var i = 0; i < s.length; i++) o.push(s.charCodeAt(i).toString(16)); return o.join(' '); };
+            var d = new TextDecoder('Shift_JIS'); r.push(d.encoding, d.fatal, d.ignoreBOM);
+            r.push(hexes(d.decode(new Uint8Array([0x41, 0x82]), { stream: true }) + '|' + d.decode(new Uint8Array([0xa0, 0x42]))));
+            try { new TextDecoder('euc-kr', { fatal: true }).decode(new Uint8Array([0xff])); r.push('nothrow'); } catch (e) { r.push(e.name); }
+            try { new TextDecoder('bogus'); } catch (e) { r.push(e.name); }
+            try { new TextDecoder('iso-2022-kr'); } catch (e) { r.push(e.name); }
+            r.push(new TextDecoder('latin2').encoding, new TextDecoder(' ascii ').encoding, new TextDecoder('x-gbk').encoding);
+            r.push(new TextDecoder().decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x61])).length,
+                   new TextDecoder('utf-8', { ignoreBOM: true }).decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x61])).length);
+            r.push(hexes(new TextDecoder('iso-2022-jp').decode(new Uint8Array([0x1b, 0x24, 0x42, 0x24, 0x22, 0x1b, 0x28, 0x42, 0x41]))));
+            return r.join();
+        })();
+        </script><script>
+        t('data transfer', 'none,none,0,0,text/plain+text/html,hello,hello,text/html+text/plain,again,file,text/plain,3,text/html+text/plain+Files,1,a.txt,true,a.txt,NotSupportedError,text/plain+Files,Files,1,0,0,true,copy,copyMove,1,b.bin,true,true,', function () {
+            var r = [], dt = new DataTransfer();
+            r.push(dt.dropEffect, dt.effectAllowed, dt.items.length, dt.types.length);
+            dt.setData('Text', 'hello'); dt.setData('text/html', '<b>');
+            r.push(dt.types.join('+'), dt.getData('text/plain'), dt.getData('TEXT'));
+            dt.setData('text', 'again'); r.push(dt.types.join('+'), dt.getData('text'));
+            var f = new File(['abc'], 'a.txt', { type: 'Text/Plain' });
+            var item = dt.items.add(f);
+            r.push(item.kind, item.type, dt.items.length, dt.types.join('+'), dt.files.length, dt.files[0].name, dt.items[2] === item, item.getAsFile().name);
+            try { dt.items.add('x', 'text/html'); r.push('no'); } catch (e) { r.push(e.name); }
+            dt.clearData('text/html'); r.push(dt.types.join('+'));
+            dt.clearData(); r.push(dt.types.join('+'), dt.items.length);
+            dt.items.remove(0); r.push(dt.items.length, dt.files.length, dt.items[0] === undefined);
+            dt.dropEffect = 'bogus'; dt.dropEffect = 'copy'; dt.effectAllowed = 'copyMove'; r.push(dt.dropEffect, dt.effectAllowed);
+            dt.items.add(new File(['zz'], 'b.bin'));
+            var inp = document.createElement('input'); inp.type = 'file'; inp.files = dt.files; r.push(inp.files.length, inp.files[0].name);
+            var de = new DragEvent('drop', { dataTransfer: dt }); r.push(de.dataTransfer === dt, de instanceof MouseEvent);
+            r.push(new ClipboardEvent('paste').clipboardData);
+            return r.join(); });
+        // Files dropped by the host, a paste and a copy the page fills in.
+        var drags = [], pastes = [], overs = 0, heldDrop = null, heldPaste = null;
+        ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(function (type) {
+            document.addEventListener(type, function (e) {
+              if (e.target.id === 'dropin') return;
+              try {
+                var dt = e.dataTransfer;
+                if (type === 'dragover') { overs++; if (overs === 2) e.preventDefault(); }
+                var s = type + ':' + (e instanceof DragEvent) + ':' + dt.types.join('+') + ':' + dt.items.length + ':' + dt.files.length;
+                if (type === 'drop') {
+                    s += ':' + dt.files[0].name + ':' + dt.files[0].size + ':' + dt.items[0].kind + ':' + dt.getData('text/plain');
+                    e.preventDefault(); heldDrop = dt;
+                }
+                drags.push(s);
+              } catch (x) { drags.push(type + ' THROW ' + x.message); }
+            });
+        });
+        var dropped = [];
+        $('dropin').addEventListener('input', function (e) { dropped.push('input:' + e.target.files.length); });
+        $('dropin').addEventListener('change', function (e) {
+            var f = e.target.files; dropped.push('change:' + f[0].name + '+' + f[1].name + ':' + e.target.value); });
+        document.addEventListener('paste', function (e) {
+            var cd = e.clipboardData;
+            pastes.push(e.target.id + ':' + (e instanceof ClipboardEvent) + ':' + cd.types.join('+') + ':' + cd.getData('text') + ':' + cd.items[0].kind);
+            if (cd.getData('text') === 'blocked') e.preventDefault();
+            heldPaste = cd;
+        });
+        $('field').addEventListener('input', function () { if (pastes.length) pastes.push('input:' + $('field').value); });
+        document.addEventListener('copy', function (e) { e.clipboardData.setData('text/plain', 'custom'); e.preventDefault(); });
         document.addEventListener('keydown', function (e) {
             if (e.key === 'm') { e.preventDefault(); $('dlg').showModal(); return; }
             if (e.key !== 'q') return;
@@ -1877,11 +1958,19 @@ let runFormControls () =
                 f.type = type; r.push(type + ':' + f.validity.badInput + ':' + f.value);
             });
             f.type = 'date';
-            t('bad input', 'date:true:,month:true:,week:true:,time:true:,datetime-local:true:,number:true:,color:false:#000000,text:false:x|Please enter a valid value. The field is incomplete or has an invalid date.', function () {
+            t('bad input', 'date:true:,month:true:,week:true:,time:true:,datetime-local:true:,number:true:,color:false:#000000,text:false:xpq|Please enter a valid value. The field is incomplete or has an invalid date.', function () {
                 return r.join() + '|' + f.validationMessage; });
             f.type = 'text';
             t('inert outside the modal dialog', 'dialog:dlg', function () { return clicks.join(); });
-            t('reads', '1252:e9 20ac 41|8859-15:20ac e9|bom16:42|bom:41|charset:e9|latin1-label:20ac|unknown:e9|user-defined:f780 41|utf16-odd:41 fffd|utf16be:68 69|utf16le:68 69', function () {
+            t('keys and focus stay in the modal dialog', 'k:inner,Tab:inner|field,inner', function () { return keys.join() + '|' + focuses.join(); });
+            t('blob fetch', '1,200,TypeError,application/json', function () { return fetched.map(String).sort().join(); });
+            t('drops', 'dragenter:true:Files:1:0,dragover:true:Files:1:0,dragleave:true:Files:1:0,dragenter:true:Files:1:0,dragover:true:Files:1:0,drop:true:Files:1:1:d.txt:3:file:|0,0,0', function () {
+                return drags.join() + '|' + (heldDrop && [heldDrop.items.length, heldDrop.files.length, heldDrop.types.length].join()); });
+            t('dropped on a file input', 'input:2,change:a.txt+b.png:C:\\fakepath\\a.txt', function () { return dropped.join(); });
+            t('pastes', 'field:true:text/plain:blocked:string,field:true:text/plain:pq:string,input:xpq|,0', function () {
+                return pastes.join() + '|' + [heldPaste.getData('text'), heldPaste.items.length].join(); });
+            t('text decoder', 'shift_jis,false,false,41 7c 3042 42,TypeError,RangeError,RangeError,iso-8859-2,windows-1252,gbk,1,2,3042 41', function () { return decoded; });
+            t('reads', '1252:e9 20ac 41|8859-15:20ac e9|big5:4e00 43f0 d85c de67|bom16:42|bom:41|charset:e9|eucjp:3042|euckr:ac00|gb4:80|gbk:4f60|koi8:430|latin1-label:20ac|sjis:3042|unknown:e9|user-defined:f780 41|utf16-odd:41 fffd|utf16be:68 69|utf16le:68 69', function () {
                 return reads.sort().join('|'); });
             document.title = failures.length ? failures.join(' || ') : 'ok';
         });
@@ -1900,6 +1989,17 @@ let runFormControls () =
             doc.Input(Browser.VmWire.PointerDown(30.0, 210.0)) |> ignore
             doc.Input(Browser.VmWire.PointerUp(30.0, 210.0)) |> ignore
             doc.Input(Browser.VmWire.KeyDown("x", false, false)) |> ignore
+            // A file dragged in and not accepted, then accepted and dropped; two pastes (the
+            // page cancels the first); a copy the page fills in.
+            let dropped = [ "d.txt", "text/plain", Text.Encoding.ASCII.GetBytes "hi!" ]
+            doc.Input(Browser.VmWire.DropFiles(30.0, 210.0, dropped)) |> ignore
+            let accepted = (doc.Input(Browser.VmWire.DropFiles(30.0, 210.0, dropped))).Handled
+            doc.Input(Browser.VmWire.DropFiles(350.0, 115.0, [ "a.txt", "text/plain", [| 65uy |]; "b.png", "image/png", [| 1uy; 2uy |] ])) |> ignore
+            doc.Input(Browser.VmWire.Paste "blocked") |> ignore
+            doc.Input(Browser.VmWire.Paste "pq") |> ignore
+            let copied = (doc.Input(Browser.VmWire.CopySelection)).Clipboard
+            if not accepted then eprintfn "FAIL engine-vm form controls: the accepted drop is not handled"
+            if copied <> Some "custom" then eprintfn "FAIL engine-vm form controls: copy gave %A" copied
             doc.Pump()
             // A modal dialog: a click on the button outside it lands on the dialog (backdrop).
             doc.Input(Browser.VmWire.KeyDown("m", false, false)) |> ignore
@@ -1907,9 +2007,14 @@ let runFormControls () =
             doc.Input(Browser.VmWire.PointerDown(320.0, 260.0)) |> ignore
             doc.Input(Browser.VmWire.PointerUp(320.0, 260.0)) |> ignore
             doc.Pump()
+            // Keys: the focused field is inert now; focus moves into the dialog, and Tab
+            // cycles only through the dialog's focusable elements.
+            doc.Input(Browser.VmWire.KeyDown("k", false, false)) |> ignore
+            doc.Input(Browser.VmWire.KeyDown("Tab", false, false)) |> ignore
+            doc.Pump()
             doc.Input(Browser.VmWire.KeyDown("q", false, false)) |> ignore
             let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
-            if title = "ok" then
+            if title = "ok" && accepted && copied = Some "custom" then
                 printfn "PASS engine-vm form controls"
                 true
             else

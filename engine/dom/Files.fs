@@ -111,79 +111,15 @@ let utf8Decode (bytes: byte[]) : string =
                     i <- i + j
     sb.ToString()
 
-/// The encoding a label names (Encoding §4.2 "get an encoding"), as its canonical name, for the
-/// encodings this decoder has: UTF-8, UTF-16LE, UTF-16BE, windows-1252 (whose labels include
-/// latin1, iso-8859-1 and us-ascii), ISO-8859-15 and x-user-defined. None for any other label.
+/// The encoding a label names (Encoding §4.2 "get an encoding"), as its canonical name; None
+/// for a label of no encoding.
 let encodingOfLabel (label: string) : string option =
-    match label.Trim([| ' '; '\t'; '\n'; '\012'; '\r' |]).ToLowerInvariant() with
-    | "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "utf-8" | "utf8" | "x-unicode20utf8" -> Some "UTF-8"
-    | "csunicode" | "iso-10646-ucs-2" | "ucs-2" | "unicode" | "unicodefeff" | "utf-16" | "utf-16le" -> Some "UTF-16LE"
-    | "unicodefffe" | "utf-16be" -> Some "UTF-16BE"
-    | "ansi_x3.4-1968" | "ascii" | "cp1252" | "cp819" | "csisolatin1" | "ibm819" | "iso-8859-1" | "iso-ir-100"
-    | "iso8859-1" | "iso88591" | "iso_8859-1" | "iso_8859-1:1987" | "l1" | "latin1" | "us-ascii" | "windows-1252"
-    | "x-cp1252" -> Some "windows-1252"
-    | "csisolatin9" | "iso-8859-15" | "iso8859-15" | "iso885915" | "iso_8859-15" | "l9" -> Some "ISO-8859-15"
-    | "x-user-defined" -> Some "x-user-defined"
-    | _ -> None
+    match Encodings.nameOfLabel label with
+    | "" -> None
+    | name -> Some name
 
-/// windows-1252's code points for the bytes 0x80 to 0x9F.
-let private windows1252High =
-    [| 0x20AC; 0x81; 0x201A; 0x192; 0x201E; 0x2026; 0x2020; 0x2021; 0x2C6; 0x2030; 0x160; 0x2039; 0x152; 0x8D; 0x17D; 0x8F
-       0x90; 0x2018; 0x2019; 0x201C; 0x201D; 0x2022; 0x2013; 0x2014; 0x2DC; 0x2122; 0x161; 0x203A; 0x153; 0x9D; 0x17E; 0x178 |]
-
-/// UTF-16 decode from `start` (little- or big-endian): a lone surrogate, or an odd last byte,
-/// becomes U+FFFD.
-let private utf16Decode (bytes: byte[]) (start: int) (bigEndian: bool) : string =
-    let sb = System.Text.StringBuilder()
-    let unitAt (i: int) =
-        if bigEndian then (int bytes.[i] <<< 8) ||| int bytes.[i + 1] else int bytes.[i] ||| (int bytes.[i + 1] <<< 8)
-    let mutable i = start
-    while i + 1 < bytes.Length do
-        let u = unitAt i
-        if u >= 0xD800 && u <= 0xDBFF then
-            let next = if i + 3 < bytes.Length then unitAt (i + 2) else -1
-            if next >= 0xDC00 && next <= 0xDFFF then
-                sb.Append(char u).Append(char (unitAt (i + 2))) |> ignore
-                i <- i + 4
-            else
-                sb.Append('\uFFFD') |> ignore
-                i <- i + 2
-        elif u >= 0xDC00 && u <= 0xDFFF then
-            sb.Append('\uFFFD') |> ignore
-            i <- i + 2
-        else
-            sb.Append(char u) |> ignore
-            i <- i + 2
-    if i < bytes.Length then sb.Append('\uFFFD') |> ignore
-    sb.ToString()
-
-/// Decode (Encoding §6 "decode"): a byte order mark picks UTF-8, UTF-16BE or UTF-16LE (and is
-/// not part of the text); otherwise the bytes are decoded as `encoding` (a canonical name).
-let decode (encoding: string) (bytes: byte[]) : string =
-    let n = bytes.Length
-    if n >= 3 && int bytes.[0] = 0xEF && int bytes.[1] = 0xBB && int bytes.[2] = 0xBF then utf8Decode bytes
-    elif n >= 2 && int bytes.[0] = 0xFE && int bytes.[1] = 0xFF then utf16Decode bytes 2 true
-    elif n >= 2 && int bytes.[0] = 0xFF && int bytes.[1] = 0xFE then utf16Decode bytes 2 false
-    else
-        match encoding with
-        | "UTF-16LE" -> utf16Decode bytes 0 false
-        | "UTF-16BE" -> utf16Decode bytes 0 true
-        | "windows-1252" | "ISO-8859-15" | "x-user-defined" ->
-            let sb = System.Text.StringBuilder(n)
-            for b in bytes do
-                let b = int b
-                let cp =
-                    if b < 0x80 then b
-                    elif encoding = "x-user-defined" then 0xF780 + b - 0x80
-                    elif encoding = "windows-1252" then (if b < 0xA0 then windows1252High.[b - 0x80] else b)
-                    else
-                        match b with
-                        | 0xA4 -> 0x20AC | 0xA6 -> 0x160 | 0xA8 -> 0x161 | 0xB4 -> 0x17D
-                        | 0xB8 -> 0x17E | 0xBC -> 0x152 | 0xBD -> 0x153 | 0xBE -> 0x178
-                        | _ -> b
-                sb.Append(char cp) |> ignore
-            sb.ToString()
-        | _ -> utf8Decode bytes
+/// Decode (Encoding §6): a byte order mark picks UTF-8 or UTF-16, otherwise `encoding`.
+let decode (encoding: string) (bytes: byte[]) : string = Encodings.decode encoding bytes
 
 /// The charset parameter of a MIME type ("text/plain;charset=utf-16"), if it has one.
 let charsetOf (mimeType: string) : string option =
@@ -399,3 +335,145 @@ let readerTarget (reader: FileReaderState) : TargetState =
         let t = newTargetState (JsInterop.ofShared reader) false
         reader.Target <- Some t
         t
+
+// ---- the drag data store (HTML §6.11.2) ----------------------------------------------------
+
+/// The mode of a drag data store, which a DataTransfer and its items share: 0 read/write (a
+/// DataTransfer made by script, dragstart, copy), 1 read-only (drop, paste), 2 protected (the
+/// other drag events: types and kinds only), 3 disabled (the event it came with is over).
+type DragStoreMode = { mutable Mode: int }
+
+/// An item of a drag data store: a string of a type, or a file.
+[<SharedJsObject>]
+type DataTransferItemState = {
+    Kind: string
+    Type: string
+    Data: string
+    File: BlobState option
+    Store: DragStoreMode
+    mutable Removed: bool
+}
+
+/// A DataTransferItemList: the store's items. Its object has each item as an own property
+/// under its index, kept in step with the list.
+[<SharedJsObject>]
+type DataTransferItemListState = {
+    ListStore: DragStoreMode
+    Items: ResizeArray<DataTransferItemState>
+    mutable Shown: int
+    mutable FilesCache: JsValue option
+}
+
+/// A DataTransfer: its store's items, drop effect and allowed effects.
+[<SharedJsObject>]
+type DataTransferState = {
+    TransferStore: DragStoreMode
+    List: DataTransferItemListState
+    mutable DropEffect: string
+    mutable EffectAllowed: string
+}
+
+let tryDataTransfer (value: JsValue) = JsInterop.tryShared<DataTransferState> value
+
+/// The item list's index properties for its current items (none when disabled).
+let syncTransferItems (list: DataTransferItemListState) =
+    let realm = realm ()
+    let value = JsInterop.ofShared list
+    let count = if list.ListStore.Mode = 3 then 0 else list.Items.Count
+    for i in 0 .. count - 1 do
+        Binding.defineValue realm value (string i) (JsInterop.ofShared list.Items.[i]) false true true
+    for i in count .. list.Shown - 1 do
+        JsInterop.delete value (string i) |> ignore
+    list.Shown <- count
+    list.FilesCache <- None
+
+/// A new DataTransfer whose store is in `mode` (its item list's prototype set; a constructed
+/// DataTransfer gets its own prototype from new.target).
+let newDataTransferState (mode: int) (effectAllowed: string) : DataTransferState =
+    let store = { Mode = mode }
+    let list = { ListStore = store; Items = ResizeArray<DataTransferItemState>(); Shown = 0; FilesCache = None }
+    Binding.setPrototype (realm ()) (JsInterop.ofShared list) (prototypeNamed "DataTransferItemList")
+    { TransferStore = store; List = list; DropEffect = "none"; EffectAllowed = effectAllowed }
+
+/// A DataTransfer the host makes for an event (its prototype set).
+let newDataTransfer (mode: int) (effectAllowed: string) : DataTransferState =
+    let state = newDataTransferState mode effectAllowed
+    Binding.setPrototype (realm ()) (JsInterop.ofShared state) (prototypeNamed "DataTransfer")
+    state
+
+let private asciiLowercase (text: string) =
+    let sb = System.Text.StringBuilder(text.Length)
+    for c in text do
+        sb.Append(if c >= 'A' && c <= 'Z' then char (int c + 32) else c) |> ignore
+    sb.ToString()
+
+/// A format as setData / getData / clearData take it: lowercased, "text" and "url" mapped.
+let transferFormat (format: string) =
+    match asciiLowercase format with
+    | "text" -> "text/plain"
+    | "url" -> "text/uri-list"
+    | f -> f
+
+/// A new item of the list (its prototype set), appended.
+let addTransferItem (list: DataTransferItemListState) (kind: string) (itemType: string) (data: string) (file: BlobState option) =
+    let item = { Kind = kind; Type = itemType; Data = data; File = file; Store = list.ListStore; Removed = false }
+    Binding.setPrototype (realm ()) (JsInterop.ofShared item) (prototypeNamed "DataTransferItem")
+    list.Items.Add item
+    syncTransferItems list
+    item
+
+/// Removes the items the predicate selects.
+let removeTransferItems (list: DataTransferItemListState) (pick: DataTransferItemState -> bool) =
+    let mutable i = 0
+    while i < list.Items.Count do
+        if pick list.Items.[i] then
+            list.Items.[i].Removed <- true
+            list.Items.RemoveAt i
+        else i <- i + 1
+    syncTransferItems list
+
+/// setData (HTML §6.11.3): replaces the string item of the format.
+let setTransferData (transfer: DataTransferState) (format: string) (data: string) =
+    if transfer.TransferStore.Mode = 0 then
+        let format = transferFormat format
+        removeTransferItems transfer.List (fun item -> item.Kind = "string" && item.Type = format)
+        addTransferItem transfer.List "string" format data None |> ignore
+
+/// getData: the string item of the format, "" when protected or there is none.
+let getTransferData (transfer: DataTransferState) (format: string) : string =
+    let mode = transfer.TransferStore.Mode
+    if mode >= 2 then ""
+    else
+        let format = transferFormat format
+        let mutable found = ""
+        let mutable i = transfer.List.Items.Count - 1
+        while i >= 0 do
+            let item = transfer.List.Items.[i]
+            if item.Kind = "string" && item.Type = format then found <- item.Data
+            i <- i - 1
+        found
+
+/// The files of the store, as a FileList (empty when protected or disabled), kept until the
+/// items change.
+let transferFiles (transfer: DataTransferState) : JsValue =
+    let list = transfer.List
+    match list.FilesCache with
+    | Some files -> files
+    | None ->
+        let files =
+            if list.ListStore.Mode >= 2 then []
+            else
+                let mutable acc = []
+                for i in list.Items.Count - 1 .. -1 .. 0 do
+                    match list.Items.[i].File with
+                    | Some f when list.Items.[i].Kind = "file" -> acc <- f :: acc
+                    | _ -> ()
+                acc
+        let value = newFileList files
+        list.FilesCache <- Some value
+        value
+
+/// Ends the event a host-made DataTransfer came with: the store is disabled.
+let disableTransfer (transfer: DataTransferState) =
+    transfer.TransferStore.Mode <- 3
+    syncTransferItems transfer.List

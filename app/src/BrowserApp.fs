@@ -109,6 +109,10 @@ let private traceCmdStats (label: string) (cmds: Cmd list) =
 // Display server detection
 // =============================================================================
 
+/// What the window does with files dropped on it from another application (window
+/// coordinates, file paths); set once the browser state exists.
+let mutable private fileDropHandler : float -> float -> string list -> unit = fun _ _ _ -> ()
+
 // The X11 backend creates its native window in Run, before its first render.
 // Preserve existing pixels across resize instead of clearing them to black.
 let private createX11Window title width height : IWindow =
@@ -132,6 +136,8 @@ let private createX11Window title width height : IWindow =
                     X11Client.X11.writeU32 buffer (pos + 16) 1u
                     client.Send(20)
                     configured <- true
+                    App.Shell.Xdnd.install x11 (fun delay callback -> window.SetTimeout(delay, callback) |> ignore)
+                        (fun x y paths -> fileDropHandler x y paths)
                 onRender w h)
         member _.RequestRedraw() = window.RequestRedraw()
         member _.SetTimeout(delay, callback) = window.SetTimeout(delay, callback)
@@ -2464,8 +2470,11 @@ let private vmKeyInput (state: BrowserState) (key: string) =
     let vmKey, shift, ctrl =
         if key = "Shift+Tab" then "Tab", true, state.CtrlDown
         elif key.Equals("Ctrl+c", StringComparison.OrdinalIgnoreCase) then "c", state.ShiftDown, true
+        elif key.Equals("Ctrl+v", StringComparison.OrdinalIgnoreCase) then "v", state.ShiftDown, true
         else key, state.ShiftDown, state.CtrlDown
     if ctrl && vmKey.Equals("c", StringComparison.OrdinalIgnoreCase) then Browser.VmWire.CopySelection
+    elif ctrl && vmKey.Equals("v", StringComparison.OrdinalIgnoreCase) then
+        Browser.VmWire.Paste (defaultArg (App.Shell.TextField.clipboardGet ()) "")
     else Browser.VmWire.KeyDown(vmKey, shift, ctrl)
 
 let private pressKeyInPageAsync (state: BrowserState) (key: string) =
@@ -4965,6 +4974,21 @@ let run (argv: string array) longWasmTest coldWasm =
     // Create window
     let window = createWindow "Browser" width height
     state.WakeDriver <- fun () -> window.RequestRedraw()
+    // Files dropped from another application go to the page (a VM document) as DropFiles.
+    fileDropHandler <- fun x y paths ->
+        let tab = getActiveTab state
+        if tab.VmDocument.IsSome then
+            let px, py = vmContentPoint state x y
+            let files =
+                paths |> List.choose (fun path ->
+                    try
+                        let info = IO.FileInfo path
+                        if info.Exists && info.Length <= 64L * 1024L * 1024L then
+                            Some (info.Name, App.Shell.Xdnd.mimeTypeOf info.Name, IO.File.ReadAllBytes path)
+                        else None
+                    with _ -> None)
+            if not files.IsEmpty && py >= 0.0 then
+                ignore (sendVmInput state tab (Browser.VmWire.DropFiles(px, py, files)))
     // Scripts read and write form control state (`input.value`, `checked`) through the DOM ring.
     Browser.DomCommandRing.formValueReader <- fun node ->
         Map.tryFind node.id (getActiveTab state).FormValues
