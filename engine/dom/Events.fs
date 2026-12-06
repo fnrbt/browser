@@ -773,6 +773,7 @@ and closeDialog (dialog: DomNode) (result: string option) =
         let state = nodeState dialog
         Attributes.remove w.Ctx dialog "open"
         state.Modal <- false
+        MutableDom.removeFromTopLayer dialog
         match result with
         | Some r -> state.ReturnValue <- r
         | None -> ()
@@ -1173,6 +1174,20 @@ let childrenChanged (parent: DomNode) (added: DomNode list) (removed: DomNode li
         if MutableDom.isChecked radio then
             for other in radioGroup radio do MutableDom.setCheckedness other false false
     Selects.childrenChanged parent added removed
+    match Selects.affectedSelect parent with
+    | Some select -> Collections.syncSelectIndices select
+    | None -> ()
+    // A removed modal dialog leaves the top layer and is no longer modal (HTML dialog removing
+    // steps).
+    let rec leaveTopLayer (node: DomNode) =
+        if node.topLayer <> 0 then
+            MutableDom.removeFromTopLayer node
+            match tryNodeState node with
+            | Some state -> state.Modal <- false
+            | None -> ()
+        for child in node.children do leaveTopLayer child
+    if MutableDom.topLayerSize () > 0 then
+        for node in removed do leaveTopLayer node
 
 /// The event handler content attributes of a new element.
 let elementCreated (element: DomNode) =

@@ -1167,6 +1167,7 @@ let matchesSimpleSelectorCtx (elem: Element) (interactiveState: MutableDom.Inter
         | CssParser.Active ->
             match interactiveState with Some state -> state.IsActive | None -> false
         | CssParser.Checked -> matchesChecked elem
+        | CssParser.Modal -> htmlAttr " modal" elem |> Option.isSome
         | CssParser.Disabled ->
             htmlAttr "disabled" elem |> Option.isSome
         | CssParser.Enabled ->
@@ -1488,6 +1489,7 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 let hasHref = htmlAttr "href" elem |> Option.isSome
                 tag = "a" && hasHref
             | CssParser.Checked -> matchesChecked elem
+            | CssParser.Modal -> htmlAttr " modal" elem |> Option.isSome
             | CssParser.Indeterminate ->
                 // :indeterminate matches indeterminate checkboxes, radios without a selected option, or progress without value
                 let tag = Dom.Node.tagName elem
@@ -7636,6 +7638,41 @@ let private pseudoContentRules (indexed: IndexedStylesheet) (pseudoElem: CssPars
                 pseudoContentRulesCache.Clear()
             pseudoContentRulesCache.[box indexed] <- (key, rules) :: List.truncate 7 built
             rules)
+
+/// The style of an element's ::backdrop (CSS Position 4 §2.1: the box under an element in the
+/// top layer). Unlike ::before and ::after it needs no `content`, and it inherits from nothing
+/// (its parent style is the initial one). None when no rule gives the element one.
+let computeBackdropStyle (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) : Style.Style option =
+    let seen = System.Collections.Generic.HashSet<int>()
+    let topLevel =
+        [ for KeyValue(_, rs) in indexed.ById do yield! rs
+          for KeyValue(_, rs) in indexed.ByClass do yield! rs
+          for KeyValue(_, rs) in indexed.ByTag do yield! rs
+          yield! indexed.Universal ]
+        |> List.filter (fun r -> seen.Add r.RuleIndex)
+        |> List.sortBy (fun r -> r.RuleIndex)
+        |> List.map (fun r -> r.Rule)
+    let grouped =
+        (groupedRuleIndexFor indexed ctx.ViewportWidth ctx.ViewportHeight 100000 1000).Rules
+        |> Array.toList |> List.map (fun r -> r.Rule)
+    let declarations =
+        topLevel @ grouped
+        |> List.mapi (fun ruleIdx (rule: CssParser.Rule) ->
+            rule.Selectors
+            |> List.tryPick (fun selector ->
+                match selector with
+                | WithPseudoElement (baseSelector, CssParser.Backdrop) when baseMatches elem baseSelector ->
+                    let spec = specificity selector
+                    Some (rule.Declarations |> List.mapi (fun declIdx decl ->
+                        { Property = decl.Property; Value = decl.Value; Specificity = spec
+                          Order = ruleIdx * 1000 + declIdx; Important = decl.Important; LayerOrder = -1; Origin = Author }))
+                | _ -> None)
+            |> Option.defaultValue [])
+        |> List.concat
+    if List.isEmpty declarations then None
+    else
+        let computed = computeStyle (cascade declarations) initialValues "div" None |> resolvePendingShorthands initialValues
+        Some (valueToStyle ctx computed)
 
 let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) : Style.Style option =
     // No box without a `content` declaration (it does not inherit; its initial value, `normal`,

@@ -139,7 +139,7 @@ let private optionsIn (node: DomNode) : DomNode list =
     else []
 
 /// The select whose list of options a change of `parent`'s children affects.
-let private affectedSelect (parent: DomNode) : DomNode option =
+let affectedSelect (parent: DomNode) : DomNode option =
     if isElementNamed parent "select" then Some parent
     elif isElementNamed parent "optgroup" then
         match parent.parent with

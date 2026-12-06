@@ -106,6 +106,9 @@ and [<Browser.SharedJsObject>] DomNode = {
     mutable bindingState: obj option
     /// The form control state, once it differs from what the attributes give.
     mutable control: ControlState option
+    /// In the top layer (HTML §6.2 / CSS Position 4 §2): 0 when not; otherwise the order it was
+    /// added in (a later one is above an earlier one). A modal dialog is (:modal).
+    mutable topLayer: int
 }
 with
     /// Stable traversal even when a caller reparents children while iterating.
@@ -235,6 +238,7 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       beforeSplice = None
       bindingState = None
       control = None
+      topLayer = 0
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
       focusedDescendants = 0
       shadowRoot = None
@@ -275,6 +279,7 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           beforeSplice = None
           bindingState = None
           control = None
+          topLayer = 0
           interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
           focusedDescendants = 0
           shadowRoot = None
@@ -362,6 +367,7 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       beforeSplice = None
       bindingState = None
       control = None
+      topLayer = 0
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
       focusedDescendants = 0
       shadowRoot = None
@@ -419,6 +425,7 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                beforeSplice = None
                bindingState = None
                control = None
+               topLayer = 0
                interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
                focusedDescendants = 0
                shadowRoot = None
@@ -740,9 +747,122 @@ let isValidFloat (value: string) =
         i <- afterExponent
     ok && i = n
 
+/// The digits of value.[start .. start + count - 1] as a number, or -1 when one is not a digit.
+let private digitsAt (value: string) (start: int) (count: int) =
+    if start < 0 || start + count > value.Length then -1
+    else
+        let mutable n = 0
+        let mutable ok = true
+        for i in start .. start + count - 1 do
+            let c = value.[i]
+            if c >= '0' && c <= '9' then n <- n * 10 + (int c - int '0') else ok <- false
+        if ok then n else -1
+
+/// The length of the year at the start of a date-like string (four digits or more), or 0.
+let private yearLength (value: string) =
+    let mutable i = 0
+    while i < value.Length && value.[i] >= '0' && value.[i] <= '9' do i <- i + 1
+    if i >= 4 then i else 0
+
+let private daysInMonth (year: int) (month: int) =
+    match month with
+    | 2 -> if (year % 4 = 0 && year % 100 <> 0) || year % 400 = 0 then 29 else 28
+    | 4 | 6 | 9 | 11 -> 30
+    | _ -> 31
+
+/// A valid month string (HTML §2.3.5.1, "YYYY-MM"): the year and month, if it is one.
+let private parseMonth (value: string) : (int * int) option =
+    let y = yearLength value
+    if y = 0 || value.Length <> y + 3 || value.[y] <> '-' then None
+    else
+        let year = digitsAt value 0 y
+        let month = digitsAt value (y + 1) 2
+        if year > 0 && month >= 1 && month <= 12 then Some (year, month) else None
+
+/// A valid date string (HTML §2.3.5.2, "YYYY-MM-DD").
+let isValidDate (value: string) =
+    let y = yearLength value
+    y > 0 && value.Length = y + 6 && value.[y + 3] = '-'
+    && (match parseMonth (value.Substring(0, y + 3)) with
+        | Some (year, month) ->
+            let day = digitsAt value (y + 4) 2
+            day >= 1 && day <= daysInMonth year month
+        | None -> false)
+
+/// A valid time string (HTML §2.3.5.4): "HH:MM", optionally ":SS" and a fraction of one to
+/// three digits.
+let isValidTime (value: string) =
+    let hour = digitsAt value 0 2
+    let minute = digitsAt value 3 2
+    let shape =
+        value.Length >= 5 && value.[2] = ':' && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59
+    if not shape then false
+    elif value.Length = 5 then true
+    else
+        let second = digitsAt value 6 2
+        if value.[5] <> ':' || second < 0 || second > 59 then false
+        elif value.Length = 8 then true
+        else
+            let fraction = value.Length - 9
+            value.[8] = '.' && fraction >= 1 && fraction <= 3 && digitsAt value 9 fraction >= 0
+
+/// A valid week string (HTML §2.3.5.8, "YYYY-Www"): week 1 to 52, or 53 in a year that has one
+/// (one that starts on a Thursday, or a leap year that starts on a Wednesday).
+let isValidWeek (value: string) =
+    let y = yearLength value
+    if y = 0 || value.Length <> y + 4 || value.[y] <> '-' || value.[y + 1] <> 'W' then false
+    else
+        let year = digitsAt value 0 y
+        let week = digitsAt value (y + 2) 2
+        // The weekday of January 1 (0 = Sunday), by Gauss's algorithm.
+        let p = year - 1
+        let jan1 = (1 + 5 * (p % 4) + 4 * (p % 100) + 6 * (p % 400)) % 7
+        let leap = daysInMonth year 2 = 29
+        let weeks = if jan1 = 4 || (leap && jan1 = 3) then 53 else 52
+        year > 0 && week >= 1 && week <= weeks
+
+/// The shortest time string for a valid time string (HTML §2.3.5.4): no seconds when they are
+/// zero, no fraction when it is zero, and no trailing zeros in it.
+let private normalizedTime (value: string) =
+    if value.Length = 5 then value
+    else
+        let fraction = if value.Length > 9 then value.Substring(9).TrimEnd([| '0' |]) else ""
+        if fraction <> "" then value.Substring(0, 8) + "." + fraction
+        elif value.Substring(6, 2) = "00" then value.Substring(0, 5)
+        else value.Substring(0, 8)
+
+/// A local date and time string (HTML §2.3.5.5: a date, "T" or a space, a time) in its
+/// normalized form ("T" and the shortest time), if it is one.
+let private normalizedLocalDateTime (value: string) : string option =
+    let mutable separator = -1
+    for i in value.Length - 1 .. -1 .. 0 do
+        if value.[i] = 'T' || value.[i] = ' ' then separator <- i
+    if separator < 0 then None
+    else
+        let date = value.Substring(0, separator)
+        let time = value.Substring(separator + 1)
+        if isValidDate date && isValidTime time then Some (date + "T" + normalizedTime time) else None
+
+/// A valid simple colour (HTML §2.3.6, "#rrggbb"), lowercased.
+let private simpleColor (value: string) : string option =
+    let hex (c: char) = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+    let mutable ok = value.Length = 7 && value.[0] = '#'
+    for i in 1 .. value.Length - 1 do
+        if not (hex value.[i]) then ok <- false
+    if ok then Some (value.ToLowerInvariant())
+    else None
+
+/// The input types whose value sanitization empties what does not parse, so that text the user
+/// entered and that became "" is bad input (badInput).
+let parsesValue (inputType: string) =
+    match inputType with
+    | "number" | "date" | "month" | "week" | "time" | "datetime-local" -> true
+    | _ -> false
+
 /// The value sanitization algorithm (HTML §4.10.5.1): the text-like types lose line breaks
-/// (url and email also leading and trailing white space); a number that is not a valid
-/// floating-point number becomes "".
+/// (url and email also leading and trailing white space); a number, date, month, week, time or
+/// local date and time that does not parse becomes "" (a local date and time is normalized); a
+/// colour that is not a simple colour becomes "#000000".
 let private sanitize (node: DomNode) (value: string) =
     if isHtmlControl node "input" then
         match inputTypeOf node with
@@ -750,6 +870,12 @@ let private sanitize (node: DomNode) (value: string) =
             if value.Contains("\r") || value.Contains("\n") then value.Replace("\r", "").Replace("\n", "") else value
         | "url" | "email" -> value.Replace("\r", "").Replace("\n", "").Trim()
         | "number" -> if value = "" || isValidFloat value then value else ""
+        | "date" -> if isValidDate value then value else ""
+        | "month" -> if (parseMonth value).IsSome then value else ""
+        | "week" -> if isValidWeek value then value else ""
+        | "time" -> if isValidTime value then value else ""
+        | "datetime-local" -> defaultArg (normalizedLocalDateTime value) ""
+        | "color" -> defaultArg (simpleColor value) "#000000"
         | _ -> value
     else value
 
@@ -785,6 +911,27 @@ let private controlState (node: DomNode) =
 let private controlChanged (node: DomNode) =
     node.hooks.selectorStateVersion <- node.hooks.selectorStateVersion + 1
     markDirty node
+
+let mutable private topLayerCounter = 0
+let mutable private topLayerElements = 0
+
+/// How many elements are in a top layer (any document's).
+let topLayerSize () = topLayerElements
+
+/// Adds an element to the top layer, above everything in it (HTML "add an element to the top
+/// layer"); its style (:modal) and the rendering change.
+let addToTopLayer (node: DomNode) =
+    topLayerCounter <- topLayerCounter + 1
+    if node.topLayer = 0 then topLayerElements <- topLayerElements + 1
+    node.topLayer <- topLayerCounter
+    controlChanged node
+
+/// Removes an element from the top layer (if it is there).
+let removeFromTopLayer (node: DomNode) =
+    if node.topLayer <> 0 then
+        node.topLayer <- 0
+        topLayerElements <- topLayerElements - 1
+        controlChanged node
 
 /// Sets the control's value and its dirty value flag (the value IDL attribute).
 let setControlValue (node: DomNode) (value: string) =
@@ -890,8 +1037,9 @@ let renderedAttrs (node: DomNode) (attrs: Map<string, string>) =
 
 /// The attributes selector matching sees: the element's, and for an input or option its
 /// checkedness or selectedness (what :checked matches) under " checked" ("1" or "0"; no
-/// attribute can have that name).
+/// attribute can have that name); " modal" on an element in the top layer (:modal).
 let selectorAttrs (node: DomNode) (attrs: Map<string, string>) =
+    let attrs = if node.topLayer <> 0 then Map.add " modal" "1" attrs else attrs
     if isHtmlControl node "input" then Map.add " checked" (if isChecked node then "1" else "0") attrs
     elif isHtmlControl node "option" then Map.add " checked" (if isSelected node then "1" else "0") attrs
     else attrs

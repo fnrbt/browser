@@ -1515,6 +1515,17 @@ var m = {}; for (var i = 0; i < 40; i++) m['p' + i] = i; Object.defineProperty(m
 function G() {} G.prototype; var gd = Object.getOwnPropertyDescriptor(G, 'prototype'); Object.defineProperty(G, 'prototype', {value: 5, writable: false}); r.push(G.prototype, gd.writable, gd.configurable);
 log(r.join());"""
         "true,false,true,1,2,2,3,9,5,true,false"
+    c "plain-keys" "accessor-on-index-like-key-runs-its-setter"
+        """var r = [];
+var s = function (v) { r.push('s' + v); };
+function mk(key, extra) { var o = {}; Object.defineProperty(o, key, {get: function () { return 'g'; }, set: s, configurable: true, enumerable: !!extra}); return o; }
+var a = mk('0'); a[0] = 'A'; var k = 0; a[k] = 'B'; a['0'] = 'C';
+var b = mk('12a', true); b['12a'] = 'E';
+var c = {}; Object.defineProperty(c, '3', {get: function () { return 'g3'; }}); c[3] = 'F';
+var p = Object.create(mk('7')); p[7] = 'G';
+r.push(a[0], b['12a'], c[3], Object.keys(a).length, Object.keys(b).join());
+log(r.join());"""
+        "sA,sB,sC,sE,sG,g,g,g3,0,12a"
     c "plain-keys" "object-constructor-own-keys-order"
         """log(Object.getOwnPropertyNames(Object).join());"""
         "length,name,prototype,assign,getOwnPropertyDescriptor,getOwnPropertyDescriptors,getOwnPropertyNames,getOwnPropertySymbols,hasOwn,is,preventExtensions,seal,create,defineProperties,defineProperty,freeze,getPrototypeOf,setPrototypeOf,isExtensible,isFrozen,isSealed,keys,entries,fromEntries,values,groupBy"

@@ -223,6 +223,8 @@ type NodeState = {
     /// A select's options and selectedOptions.
     mutable Options: JsValue option
     mutable SelectedOptions: JsValue option
+    /// How many index properties (0, 1, ...) the select element has as own accessors.
+    mutable SelectIndexCount: int
     mutable Attributes: JsValue option
     mutable Observers: Registration list
     mutable CeState: int
@@ -239,6 +241,8 @@ type NodeState = {
     /// A dialog's return value and is-modal flag (HTML §4.11.4).
     mutable ReturnValue: string
     mutable Modal: bool
+    /// A file input's selected files: its FileList (HTML §4.10.5.1.18), once asked for or set.
+    mutable Files: JsValue option
 }
 
 /// One world's DOM binding state.
@@ -317,6 +321,16 @@ type World = {
     mutable FiringSubmission: DomNode list
     /// Forms whose entry list is being constructed ("constructing entry list").
     mutable ConstructingEntryList: DomNode list
+    /// The blob URL store (File API §8.3): each blob URL URL.createObjectURL made for a Blob or
+    /// File and not yet revoked, with the object.
+    mutable BlobUrls: (string * JsValue) list
+    mutable BlobUrlSerial: int
+    /// The getter / setter pairs of a select's index properties, by index (shared by all selects).
+    SelectIndexAccessors: ResizeArray<JsValue * JsValue>
+    /// URL.createObjectURL and revokeObjectURL of the QuoteLang surface, which keeps the object
+    /// URLs of what is not a Blob (a MediaSource); undefined when it has none.
+    mutable SurfaceCreateObjectUrl: JsValue
+    mutable SurfaceRevokeObjectUrl: JsValue
 }
 
 let mutable private current: World option = None
@@ -347,10 +361,10 @@ let nodeState (node: DomNode) : NodeState =
     | None ->
         let state =
             { AttributeOrder = []; AttributeNames = []; AttrObjects = []
-              ChildNodes = None; Children = None; ClassList = None; Options = None; SelectedOptions = None; Attributes = None
+              ChildNodes = None; Children = None; ClassList = None; Options = None; SelectedOptions = None; SelectIndexCount = 0; Attributes = None
               Observers = []
               CeState = CeState.unset; CeDefinition = None; CeReactions = []; IsValue = None; Events = None
-              CustomValidity = ""; Validity = None; ReturnValue = ""; Modal = false }
+              CustomValidity = ""; Validity = None; ReturnValue = ""; Modal = false; Files = None }
         node.bindingState <- Some (box state)
         state
 
