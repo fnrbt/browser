@@ -557,8 +557,14 @@ module private DocumentJs =
         JsInterop.setIndex arguments 0 (JsInterop.ofString source)
         invoke doc "executeScript" arguments |> JsInterop.toBoolean
 
-    let private executePageScript doc source isModule url =
-        let arguments = JsInterop.newArray 2
+    /// The specifiers the host resolved for module graphs since the last call join the
+    /// document's resolved module set (HTML "add module to resolved module set").
+    let private takeResolvedModules (doc: VmDocument.Document) =
+        let taken = invoke doc "takeResolvedModules" (JsInterop.get (table doc) "emptyArguments")
+        doc.ResolvedModules.AddRange(ImportMap.parseRecords (JsInterop.toString taken))
+
+    let private executePageScript (doc: VmDocument.Document) source isModule url =
+        let arguments = JsInterop.newArray (if isModule then 3 else 2)
         let value =
             match source with
             | VmDocument.ScriptText text -> JsInterop.ofString text
@@ -566,11 +572,21 @@ module private DocumentJs =
         JsInterop.setIndex arguments 0 value
         // The module's URL; for a classic script the URL its errors are reported with.
         JsInterop.setIndex arguments 1 (JsInterop.ofString url)
+        if isModule then
+            // What the host's module loader resolves specifiers with (HTML "resolve a module
+            // specifier"): the base URL of the entry's imports (the document base URL for an
+            // inline module script) and the import map, one line each.
+            let isInline = match doc.RunningScript with Some job -> job.SourceUrl.IsNone | None -> false
+            let baseUrl = if isInline then VmDocument.documentBaseUrl doc else url
+            JsInterop.setIndex arguments 2 (JsInterop.ofString (baseUrl + "\n" + ImportMap.serialize doc.ImportMap))
         // Custom element reactions waiting in the backup element queue run before a script
         // (HTML "execute the script element": the parser's "perform a microtask checkpoint").
         Browser.DomBindings.Reactions.flushBackup ()
-        invoke doc (if isModule then "executeModuleScript" else "executePageScript") arguments
-        |> JsInterop.toBoolean
+        let succeeded =
+            invoke doc (if isModule then "executeModuleScript" else "executePageScript") arguments
+            |> JsInterop.toBoolean
+        if isModule then takeResolvedModules doc
+        succeeded
 
     let private lifecycle (doc: VmDocument.Document) target eventType bubbles =
         ignore doc
@@ -653,7 +669,14 @@ module private DocumentJs =
           IntersectionBoxes = fun ids -> (doc.ViewWidth, doc.ViewHeight), VmDocument.intersectionBoxes doc ids
           ComputedStyle = fun node name -> prepareLayout doc; VmDocument.computedStyle doc node name
           ImageState = fun node -> imageStateFor doc (selectedImage doc node)
-          ScriptAttached = VmDocument.scriptAttached doc (executeScript doc)
+          ScriptAttached = fun node ->
+              // A module running now resolved its graph before its body: an import map it
+              // inserts merges against those specifiers too.
+              match node.kind with
+              | MutableDom.ElementNode ("script", attrs, _, _) when HtmlParser.isImportMapType (Map.tryFind "type" attrs) ->
+                  takeResolvedModules doc
+              | _ -> ()
+              VmDocument.scriptAttached doc (executeScript doc) node
           ScriptReadyState = VmDocument.scriptReadyState doc
           UrlChanged = fun relative ->
               let absolute = DocumentRuntime.resolve (VmDocument.documentBaseUrl doc) relative
@@ -732,6 +755,21 @@ module private DocumentJs =
         world.MicrotaskCheckpoint <- fun () -> invoke0 doc "drainMicrotasks"
         world.FollowHyperlink <- followHyperlink doc
         world.SubmitForm <- submitForm doc
+        // Not canceled, a reported exception is the host's uncaught error (ThinDomRuntime
+        // noteUncaught: the marked console line).
+        world.ReportToConsole <- fun error filename ->
+            let arguments = JsInterop.newArray 3
+            JsInterop.setIndex arguments 0 error
+            JsInterop.setIndex arguments 1 (JsInterop.ofString filename)
+            JsInterop.setIndex arguments 2 (JsInterop.ofString "")
+            invoke doc "noteUncaught" arguments |> ignore
+        // The runtime's uncaught script and task errors (ThinDomRuntime / BrowserVmTurnRuntime):
+        // "report an exception" with the script's URL.
+        JsInterop.set (table doc) "reportException"
+            (JsInterop.export "reportException" 2 (fun _ arguments ->
+                let source = JsInterop.getIndex arguments 1
+                let filename = if JsInterop.valueKind source = 5 then JsInterop.toString source else ""
+                JsInterop.ofBoolean (Browser.DomBindings.Events.reportException (JsInterop.getIndex arguments 0) filename 0 0)))
         JsInterop.delete (JsInterop.globalThis()) "__browserVmDomOperations" |> ignore
 
     let lifecycleEvents (doc: VmDocument.Document) =
@@ -863,6 +901,17 @@ module private DocumentJs =
         VmDocument.resourceCheckpoint doc
         microtaskCheckpoint doc
 
+    /// An import map that failed to parse is reported like an uncaught exception of a script
+    /// (HTML "register an import map": "report an exception").
+    let private reportImportMapErrors (doc: VmDocument.Document) =
+        while doc.ImportMapErrors.Count > 0 do
+            let message = doc.ImportMapErrors.[0]
+            doc.ImportMapErrors.RemoveAt 0
+            let split = message.IndexOf(": ")
+            let constructor, text =
+                if split > 0 then message.Substring(0, split), message.Substring(split + 2) else "TypeError", message
+            executeScript doc ("throw new " + constructor + "(" + ImportMap.stringLiteral text + ");") |> ignore
+
     /// Bound the ready async/defer/dynamic burst, not the tokenizer or a synchronous script.
     /// A checkpoint belongs to the script that queued its jobs and finishes before we yield.
     /// True asks the host for another turn even if no new resource or timer wakes it.
@@ -872,6 +921,7 @@ module private DocumentJs =
         while running && backgroundRemaining > 0 && not (invoke doc "navigationPending" (JsInterop.get (table doc) "emptyArguments") |> JsInterop.toBoolean) do
             DocumentRuntime.install doc.Resources doc.Fonts
             let step = VmDocument.advance doc
+            reportImportMapErrors doc
             lifecycleEvents doc
             match step with
             | VmDocument.RunScript (isModule, source, url) ->

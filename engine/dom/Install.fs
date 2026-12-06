@@ -96,6 +96,7 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
           ReportingError = false
           Swallow = JsInterop.export1 "swallow" 1 (fun _ _ _ -> JsInterop.undefined ())
           PendingErrors = []; Reporter = Events.reportError
+          ReportToConsole = (fun error _ -> Events.consoleError error)
           CurrentEvent = JsInterop.undefined (); HostTask = false; CallbackDepth = 0
           FollowHyperlink = ignore; MicrotaskCheckpoint = ignore; ClickInProgress = []
           SubmitForm = (fun _ _ _ _ -> ()); FiringSubmission = []; ConstructingEntryList = [] }

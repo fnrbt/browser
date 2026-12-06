@@ -1,4 +1,4 @@
-(function () {
+log((function () {
     function check(ok, where) { if (!ok) throw new Error(where); }
     function rejects(fn, kind) { try { fn(); } catch (e) { return e instanceof kind; } return false; }
     function wire(v) {
@@ -31,4 +31,4 @@
     check((min & 0xffffn) === 0n && ((1n << 63n) | 1n).toString(16) === '8000000000000001', 'limbs');
     check(Number(BigInt('9007199254740995')) === 9007199254740996 && 9007199254740993n > 9007199254740992, 'rounding');
     return 'bigint-wire-ok';
-})()
+})());

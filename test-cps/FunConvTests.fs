@@ -557,7 +557,7 @@ let private testCurrentStackModuleEntry () =
             if id = 203 then failwith "resolution failed"
             let url = sprintf "https://module-entry.test/%d/main.js" id
             let modules =
-                Js.Compile.ModuleLoader.resolveModulesFromUrl url (source id) (fun _ ->
+                Js.Compile.ModuleLoader.resolveModulesFromUrl (fun b s -> System.Uri(System.Uri b, s).AbsoluteUri) url url (source id) (fun _ ->
                     "globalThis.__moduleOrder = 'dep'; export const value = 7; export function bump(x) { return x + 1; }")
             graphs.Add(id, modules)
             Some id)

@@ -495,6 +495,14 @@ let main argv =
             exit 2
         exit (if App.Sim.EngineVmTests.runWorkerTests() then 0 else 1)
     if vmRequested then App.EngineVm.configureVm ()
+    // Test runners (and their probes and diagnostics) run under the execution
+    // budget: a script past it ends the process with exit 124. The browser
+    // (headed, --browse, --webtest) never does.
+    let testRunner =
+        argv.Length > 0
+        && (argv.[0] = "--test" || argv.[0].EndsWith "-test" || argv.[0].EndsWith "-probe"
+            || argv.[0].EndsWith "-diag" || argv.[0] = "--suspend-conformance-dump")
+    if testRunner then Js.Program.enableExecutionBudget ()
     if argv.Length > 0 && argv.[0] = "--test" then
         let outcomes =
             [ runGateSuite "sim" App.Sim.SimTests.runAll
