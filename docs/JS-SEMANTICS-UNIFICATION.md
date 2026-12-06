@@ -4,8 +4,8 @@ Status: phase 2 in progress on branch js-semantics-unify. Phase 1 (the audit) me
 and js-engine-gaps-3 ab4adf5b; gaps-3 is now on master (c3669b31), and the branch starts from master
 524bc666. Rows marked "gaps-3" describe what that merge brought. Done in phase 2: the seven semantics both
 tiers had wrong ("Differences both tiers share", below), step 1, step 2, and the baseline rest-array
-method call. Next: a real Arguments object, TDZ in closures and `switch`, step 3, the tier-differential
-gate.
+method call, the Arguments object, TDZ in closures and `switch` (baseline; HL xfail, below). Next: the
+cost of mapped arguments, step 3, the tier-differential gate.
 
 ## The problem
 
@@ -76,7 +76,7 @@ Desugarings, or calls of intrinsics/builtins written into JsIR; both tiers see t
 | Regex literals | JsAstToJsIR `leaf` | `regex_compile` |
 | Optional chaining | Parser | `x == null ? undefined : ...` |
 | Compound assignment, `++` / `--` | JsAstToJsIR `lowerCompound`, `lowerPreUpdate`, `lowerPostUpdate` | compound: binary operators; update: `EUnary(PreInc/PreDec)` is the value operation ToNumeric(v) ± 1 (`js_increment` / `js_decrement`, Smi fast path on both tiers), postfix keeps `EUnary(ToNumeric)` (`to_numeric`) as the old value |
-| Temporal dead zone (static part) | JsAstToJsIR `LowerScope.Pending` | a use of a `let` / `const` lowered before its declaration in the same function: the TdzError realm intrinsic (ReferenceError). Uses from a closure or a later `switch` case are not checked |
+| Temporal dead zone (static part) | JsAstToJsIR `LowerScope.Pending` | a use of a `let` / `const` lowered before its declaration in the same function: the TdzError realm intrinsic (ReferenceError). Uses from a closure or another `switch` case: the dynamic part, below |
 | `this` of sloppy functions | BaselineV4 prologue, JsIRToHL prologues | both call `js_sloppy_this` (undefined / null -> globalThis, a primitive -> ToObject through the realm's toObject) for a `this` that is not an object |
 | Script `var` / function bindings | BaselineV4 `compileGlobalVarDeclareWord`, JsIRToHL `scriptVarNames` | `baseline_global_var_create`: a non-configurable property of the global object, created once |
 | Logical assignment | JsAstToJsIR `compoundToBinary` | `&&`, `||`, `??` |
@@ -208,7 +208,7 @@ each is a conformance case of category `plain-shared-semantics`, checked against
 |---|---|---|---|---|
 | 3 | `var x="5"; ++x` and `++o.a` | 6 | 51 | prefix update lowered as the value operation ToNumeric(v) ± 1 (`js_increment` / `js_decrement`), postfix through `to_numeric`; BigInt included |
 | 10 | script `var` / function bindings, `delete globalThis.gv` | false,false,false | true,true,true | `baseline_global_var_create` on both tiers (HL: per script `var` / function name before the body) |
-| 11 | read of a `let` before its declaration | ReferenceError | no error | static TDZ in JsAstToJsIR (TdzError intrinsic); closures and later `switch` cases unchecked |
+| 11 | read of a `let` before its declaration | ReferenceError | no error | static TDZ in JsAstToJsIR (TdzError intrinsic); closures and other `switch` cases checked at run time (baseline; HL xfail) |
 | 17 | sloppy `arguments` mapped to formals | 2,3 | 1,1 | `Ast.mapParametersToArguments`: a formal IS `arguments[i]` (a compiler binding reaches the array from nested functions; a call of a formal passes `this` undefined) |
 | 25 | `with` and `@@unscopables` | 1,9 | 1,2 | the WithHasBinding realm intrinsic in the guard; `Array.prototype[@@unscopables]` added |
 | 31 | sloppy method called on a primitive: `typeof this` | object | number | `js_sloppy_this` in both prologues (ToObject through the realm's toObject) |
@@ -230,6 +230,24 @@ paths still treat it as array storage. Cost: when baseline reads the arguments o
 array. `Object.defineProperty` of an accessor on an array used to be ignored. Now an accessor on a
 non-index key goes to the array's expando companion when it has one; an array without a companion
 still ignores it.
+
+The dynamic dead zone (done after the Arguments object, one change above the split, JsAstToJsIR
+`markPendingCases`). A `let` / `const` gets a check at run time only where lowering cannot decide: a
+function created before its declaration completes mentions it (a function declaration of the block is
+created on entry, a function expression or arrow textually before the end of the declaration), or another
+case of its `switch` mentions it (the cases of a switch are now one scope; each case used to be its own
+block). Such a binding is declared at the start of its block holding the hole marker (`LHole`, the value 7),
+its declaration becomes an assignment, and a read from another function or another case is
+`x === hole ? TdzError : x`; a write computes its value first, then checks (`tdzWrite`). Reads in the
+declaring function and case are not checked: static `Pending` already throws for a use before the
+declaration there. Not covered: destructuring assignment targets and `delete`, module top level, and a
+`switch` case test expression. Script top level keeps the global lexical cells, which check in the runtime.
+HL: a function that has such a binding and a closure capturing it throws TypeError "Cannot read
+properties of undefined" before its first statement runs. Its JsIR and linearity IR (box, store 7,
+closure, assignment) look right, and the same binding read from another `switch` case without a closure
+works. The two dead-zone cases are HL xfails until this is found. Found while testing, also on master:
+baseline `for (...) { let v = ...; fns.push(() => v) }` shares one `v` between iterations (closures see
+the last value, Node gives one per iteration); HL is right.
 
 The parameter mapping (row 17) is skipped when it cannot be observed (`argumentsMappingUnobservable`):
 no parameter is written anywhere in the function or a nested one, and `arguments` is only read as
