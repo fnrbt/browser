@@ -1398,6 +1398,9 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     c "ordinary-js" "function-constructor-injection-is-syntax-error"
         """var r=[]; globalThis.evil=function(){r.push('evil')}; function t(f){try{f(); r.push('created')}catch(e){r.push(e.constructor.name)}} t(function(){new Function("a","}); evil(); (function(){")}); t(function(){new Function("a) { evil(); } (function(b", "return a")}); t(function(){new Function("/*", "*/){")}); t(function(){new Function("a", "}\n{")}); t(function(){new Function("a = (", ") => 1", "return a")}); log(r.join())"""
         "SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError"
+    c "ordinary-js" "runtime-scripts-keep-the-callers-functions"
+        """function a(){return 'a'} function b(){return a()+'b'} var f=new Function('x','return x+1'); var g=new Function('return function(){return 7}')(); log(b()); log(f(1)); log(g()); var h=(0,eval)('(function(){return b()+"e"})'); log(h()); function c(){return new Function('return 3')()+b()} log(c()); log(b())"""
+        "ab,2,7,abe,3ab,ab"
     c "ordinary-js" "function-constructor-parameters-and-body"
         """var f=new Function('a','b','return a+b'); var g=new Function('a, b = 2', '...c', 'return a+b+c.length'); log(f(1,2)); log(g(1,undefined,3,4)); log(f.name); log(new Function('return this')()===globalThis); log(new Function('"use strict"; return this')()); log(f.length); log(new Function('return typeof anonymous')()); log(new Function('a', '// comment')(1)); log(new Function('{a, b}', 'return a + b')({a: 1, b: 2})); log(Function('return 7')())"""
         "3,5,anonymous,true,undefined,2,undefined,undefined,3,7"
@@ -1452,9 +1455,8 @@ module HlTierExpectations =
                  "ic-data-holder-delete"
                  "ic-getter-deleted" ]
                |> List.map (fun name -> name, HlXfail "'delete obj.name' (also object rest patterns): builtin obj_delete_by_name has no implementation (observed: Invalid primop: LowBuiltin obj_delete_by_name with 2 args)")
-        yield! [ "private-cross-script-subclass"; "private-names-new-function-scripts"
-                 "function-constructor-parameters-and-body" ]
-               |> List.map (fun name -> name, HlXfail "the second script is compiled at run time (indirect eval / new Function), which this tier hands to the baseline compiler (observed: TIER VIOLATION: the baseline compiler ran in SUSPEND_TIER=hl mode)")
+        yield! [ "function-constructor-parameters-and-body" ]
+               |> List.map (fun name -> name, HlXfail "the Function constructor's script compiles on this tier, which gives the function no name from its computed property key (NamedEvaluation: `f.name` is '') and does not honour a \"use strict\" directive of a function body for `this` (observed: '3,5,,true,[object Object],2,undefined,undefined,3,7')")
         yield! [ "with-var-initializer-names-anonymous-functions" ]
                |> List.map (fun name -> name, HlXfail "this tier gives functions no inferred names (NamedEvaluation): `var h = function(){}; h.name` and `({f: function(){}}).f.name` are '' (observed: ',,undefined')")
         yield! [ "undeclared-name-throws-reference-error" ]
