@@ -1688,6 +1688,35 @@ let runReplay () =
             observe "import maps merge, scope by module URL, resolve against the base URL, report parse errors"
                 "SyntaxError|TypeError|scoped:41|41|41" (frame mapDoc).Title
         finally mapDoc.Dispose()
+        let resolvedInputs =
+            App.EngineVmInputs.ReplayInputs(0L, [
+                dependencyUrl, response dependencyUrl "export const answer = 41;"
+                scopedUrl, response scopedUrl "export const scoped = 'wrong';" ])
+        let resolvedDoc =
+            openReplay "https://replay.invalid/maps/resolved.html"
+                """<!doctype html><title>waiting</title><base href="/modules/">
+            <script>window.seen=[];</script>
+            <script type="importmap">{"imports":{"dep":"./dependency.js"}}</script>
+            <script type="module">
+            import {answer} from 'dep';
+            import {answer as direct} from './dependency.js';
+            seen.push('first:'+answer+':'+direct);
+            var map=document.createElement('script'); map.type='importmap';
+            map.textContent=JSON.stringify({
+              imports:{"./dependency.js":"./scoped.js","/modules/":"./elsewhere/","fresh":"./dependency.js"},
+              scopes:{"./":{"./dependency.js":"./scoped.js","other":"./dependency.js"}}});
+            document.head.appendChild(map);
+            var second=document.createElement('script'); second.type='module';
+            second.textContent="import {answer} from 'fresh'; import {answer as direct} from './dependency.js';"
+              + "import {answer as other} from 'other'; seen.push('second:'+answer+':'+direct+':'+other);"
+              + "document.title=seen.join('|');";
+            document.head.appendChild(second);
+            </script>""" resolvedInputs
+        try
+            resolvedDoc.Pump()
+            observe "a later import map loses the rules that would change an already resolved specifier"
+                "first:41:41|second:41:41:41" (frame resolvedDoc).Title
+        finally resolvedDoc.Dispose()
         let entryUrl = resource "redirect.js"
         let effectiveEntry = "https://replay.invalid/modules/redirected.js"
         let redirectedInputs = App.EngineVmInputs.ReplayInputs(0L, [

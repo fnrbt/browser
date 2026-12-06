@@ -557,6 +557,12 @@ module private DocumentJs =
         JsInterop.setIndex arguments 0 (JsInterop.ofString source)
         invoke doc "executeScript" arguments |> JsInterop.toBoolean
 
+    /// The specifiers the host resolved for module graphs since the last call join the
+    /// document's resolved module set (HTML "add module to resolved module set").
+    let private takeResolvedModules (doc: VmDocument.Document) =
+        let taken = invoke doc "takeResolvedModules" (JsInterop.get (table doc) "emptyArguments")
+        doc.ResolvedModules.AddRange(ImportMap.parseRecords (JsInterop.toString taken))
+
     let private executePageScript (doc: VmDocument.Document) source isModule url =
         let arguments = JsInterop.newArray (if isModule then 3 else 2)
         let value =
@@ -576,8 +582,11 @@ module private DocumentJs =
         // Custom element reactions waiting in the backup element queue run before a script
         // (HTML "execute the script element": the parser's "perform a microtask checkpoint").
         Browser.DomBindings.Reactions.flushBackup ()
-        invoke doc (if isModule then "executeModuleScript" else "executePageScript") arguments
-        |> JsInterop.toBoolean
+        let succeeded =
+            invoke doc (if isModule then "executeModuleScript" else "executePageScript") arguments
+            |> JsInterop.toBoolean
+        if isModule then takeResolvedModules doc
+        succeeded
 
     let private lifecycle doc target eventType bubbles =
         let arguments = JsInterop.newArray 3
@@ -661,7 +670,14 @@ module private DocumentJs =
           IntersectionBoxes = fun ids -> (doc.ViewWidth, doc.ViewHeight), VmDocument.intersectionBoxes doc ids
           ComputedStyle = fun node name -> prepareLayout doc; VmDocument.computedStyle doc node name
           ImageState = fun node -> imageStateFor doc (selectedImage doc node)
-          ScriptAttached = VmDocument.scriptAttached doc (executeScript doc)
+          ScriptAttached = fun node ->
+              // A module running now resolved its graph before its body: an import map it
+              // inserts merges against those specifiers too.
+              match node.kind with
+              | MutableDom.ElementNode ("script", attrs, _, _) when HtmlParser.isImportMapType (Map.tryFind "type" attrs) ->
+                  takeResolvedModules doc
+              | _ -> ()
+              VmDocument.scriptAttached doc (executeScript doc) node
           ScriptReadyState = VmDocument.scriptReadyState doc
           UrlChanged = fun relative ->
               let absolute = DocumentRuntime.resolve (VmDocument.documentBaseUrl doc) relative

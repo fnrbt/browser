@@ -484,3 +484,36 @@ let serialize (map: ImportMap) =
         writeJsonString sb metadata)
     sb.Append("}}") |> ignore
     sb.ToString()
+
+/// Resolved-module-set entries as JSON, for the host to hand them to the VM document:
+/// [[serializedBaseUrl, specifier, null | true | false (asURL is special)], ...].
+let serializeRecords (records: ResolvedRecord list) =
+    let sb = StringBuilder()
+    sb.Append('[') |> ignore
+    records |> List.iteri (fun i r ->
+        if i > 0 then sb.Append(',') |> ignore
+        sb.Append('[') |> ignore
+        writeJsonString sb r.SerializedBaseUrl
+        sb.Append(',') |> ignore
+        writeJsonString sb r.Specifier
+        sb.Append(',') |> ignore
+        sb.Append(match r.AsUrlIsSpecial with None -> "null" | Some true -> "true" | Some false -> "false") |> ignore
+        sb.Append(']') |> ignore)
+    sb.Append(']') |> ignore
+    sb.ToString()
+
+/// The entries `serializeRecords` wrote; an empty list for text that is not such an array.
+let parseRecords (text: string) : ResolvedRecord list =
+    if text = "" then []
+    else
+        try
+            match parseJson text with
+            | JArray items ->
+                items |> List.choose (fun item ->
+                    match item with
+                    | JArray [ JString baseUrl; JString specifier; special ] ->
+                        let asUrl = match special with JBool b -> Some b | _ -> None
+                        Some { SerializedBaseUrl = baseUrl; Specifier = specifier; AsUrlIsSpecial = asUrl }
+                    | _ -> None)
+            | _ -> []
+        with JsonError _ -> []

@@ -1353,8 +1353,8 @@ let private takeScriptSource chainId =
 
 /// HTML "resolve a module specifier" for the JS engine's module loader; a failure throws the
 /// TypeError's message.
-let resolveModuleSpecifier (importMap: Browser.ImportMap.ImportMap) (baseUrl: string) (specifier: string) =
-    match Browser.ImportMap.resolveSpecifier importMap baseUrl specifier with
+let resolveModuleSpecifier (importMap: Browser.ImportMap.ImportMap) (record: Browser.ImportMap.ResolvedRecord -> unit) (baseUrl: string) (specifier: string) =
+    match Browser.ImportMap.resolveSpecifierRecording importMap record baseUrl specifier with
     | Ok url -> url
     | Error message -> failwith message
 
@@ -1432,6 +1432,15 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
         (fun () -> Js.Program.beginBaselineExecutionTimeout "native-classic-script")
         Js.Program.endBaselineExecutionTimeout
     let preparedGraphs = Dictionary<int, Js.Compile.ModuleLoader.ResolvedModule list>()
+    // The resolved-module-set entries of the graphs resolved since the VM document last took
+    // them (HostDom.takeResolvedModules): it keeps the set and merges later import maps with it.
+    let resolvedModules = ResizeArray<Browser.ImportMap.ResolvedRecord>()
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_take_resolved_modules"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            let text = Browser.ImportMap.serializeRecords (List.ofSeq resolvedModules)
+            resolvedModules.Clear()
+            let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer (System.Text.Encoding.UTF8.GetBytes text)
+            int64 (Browser.SharedMemory.createImmutableBufferChain [ segmentId ])))
     Js.Compile.Compile.registerModuleGraphProvider jit
         (fun chainId ->
             if chainId <= 0 then None
@@ -1454,7 +1463,8 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
                             | Error _ -> Browser.ImportMap.empty
                         let source = text.Substring(third + 1)
                         let graph =
-                            Js.Compile.ModuleLoader.resolveModulesFromUrl (resolveModuleSpecifier importMap)
+                            Js.Compile.ModuleLoader.resolveModulesFromUrl
+                                (resolveModuleSpecifier importMap resolvedModules.Add)
                                 url baseUrl source fetchDocumentString
                         preparedGraphs.Add(chainId, graph)
                         Some chainId)
@@ -5656,7 +5666,7 @@ let applyInlineScripts
                         let entryBase =
                             if pageUrl = Some sourceUrl then documentBaseUrlOf mutableRoot sourceUrl else sourceUrl
                         let modules =
-                            Js.Compile.ModuleLoader.resolveModulesFromUrl (resolveModuleSpecifier pageImportMap)
+                            Js.Compile.ModuleLoader.resolveModulesFromUrl (resolveModuleSpecifier pageImportMap ignore)
                                 sourceUrl entryBase script moduleFetcher
                         Js.Program.runModuleGraphForEffects modules
                         let totalMs = elapsedMs scriptRunStart

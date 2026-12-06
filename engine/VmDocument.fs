@@ -161,6 +161,9 @@ type Document = {
     /// Import map scripts whose text failed to parse: the TypeError / SyntaxError messages
     /// to report on the window ("report an exception").
     ImportMapErrors: ResizeArray<string>
+    /// The global's resolved module set: every specifier a module script resolved (the host
+    /// resolves them and hands the entries back after each module script).
+    ResolvedModules: ResizeArray<ImportMap.ResolvedRecord>
     StyleSources: Dictionary<string, Result<string * string, string>>
     IframeDescendants: Dictionary<string, Map<string, Result<ResourceStore.IframeDocument, string>>>
     /// The keys of the web font faces registered (Cascade.WebFontLoad.Key).
@@ -754,7 +757,7 @@ let create (host: Host) url html : Result<Document, string> =
         ParserFinished = false; BlockingScript = None; RunningScript = None
         AsyncScripts = ResizeArray(); DeferredScripts = ResizeArray(); DynamicScripts = ResizeArray()
         SeenScripts = HashSet(); ScriptStates = Dictionary(); ScriptSources = Dictionary(); StyleSources = Dictionary()
-        ImportMap = ImportMap.empty; ImportMapErrors = ResizeArray()
+        ImportMap = ImportMap.empty; ImportMapErrors = ResizeArray(); ResolvedModules = ResizeArray()
         IframeDescendants = Dictionary(); RegisteredFonts = HashSet()
         StyleKeys = []; FrameSources = []; LifecycleEvents = ResizeArray(); ResourceEvents = ResizeArray()
         ResumeParser = false; DomContentLoaded = false
@@ -805,6 +808,7 @@ let dispose (doc: Document) =
     doc.ScriptSources.Clear()
     doc.ImportMap <- ImportMap.empty
     doc.ImportMapErrors.Clear()
+    doc.ResolvedModules.Clear()
     doc.ScriptStates.Clear()
     doc.SeenScripts.Clear()
 
@@ -823,8 +827,8 @@ let private makeJob (doc: Document) blocking kind (script: HtmlParser.PendingScr
 
 /// HTML prepare the script element for type "importmap": an external one fails with an error
 /// event; an inline one is parsed against the document base URL and registered at once
-/// ("register an import map": merged into the global's import map). The resolved module set
-/// stays empty here: module specifiers resolve in the host, which does not report them back.
+/// ("register an import map": merged into the global's import map, without the rules that
+/// would change how a specifier in the resolved module set resolves).
 let private prepareImportMap (doc: Document) (script: HtmlParser.PendingScript) =
     match script.Src with
     | Some _ ->
@@ -836,7 +840,7 @@ let private prepareImportMap (doc: Document) (script: HtmlParser.PendingScript) 
         script.Node.inertScript <- true
         doc.SeenScripts.Add script.Node.id |> ignore
         match ImportMap.parse script.Source (documentBaseUrl doc) with
-        | Ok map -> doc.ImportMap <- ImportMap.merge doc.ImportMap [] map
+        | Ok map -> doc.ImportMap <- ImportMap.merge doc.ImportMap (List.ofSeq doc.ResolvedModules) map
         | Error message -> doc.ImportMapErrors.Add message
 
 /// Dynamic classic inline scripts run at their insertion point, before append
