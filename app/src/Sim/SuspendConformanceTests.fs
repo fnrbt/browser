@@ -434,7 +434,7 @@ let cases : Case list =
     c "plain-keys" "keys-many-objects-same-shape" """function mk(i){ var o={}; o.b=i; o.a=i; o[i]=i; return o } var r=[]; for(var i=0;i<3;i++) r.push(Object.keys(mk(i)).join('')); log(r.join('|'))""" "0ba|1ba|2ba"
     c "plain-keys" "define-property-order" """var o={}; Object.defineProperty(o,'b',{value:1,enumerable:true}); Object.defineProperty(o,'a',{get(){return 1},enumerable:true}); o.c=1; log(Object.keys(o).join('|'))""" "b|a|c"
     // baseline: got 'a|b|c', expected 'a|c'
-    x "plain-keys" "for-in-mutation-during" """var o={a:1,b:2,c:3}; var s=[]; for(var k in o){ s.push(k); delete o.b; o.d=4 } log(s.join('|'))""" "a|c"
+    c "plain-keys" "for-in-mutation-during" """var o={a:1,b:2,c:3}; var s=[]; for(var k in o){ s.push(k); delete o.b; o.d=4 } log(s.join('|'))""" "a|c"
     c "plain-keys" "keys-literal-duplicate-and-computed" """var k='b'; var o={a:1,[k]:2,a:3,c:4,[k]:5}; log(Object.keys(o).join('|')+':'+o.a+o.b)""" "a|b|c:35"
     c "plain-keys" "named-and-computed-interleaved" """var o={a:1}; var k='x'; o[k+1]=2; o.b=3; o[k+2]=4; o.c=5; log(Object.keys(o).join('|')); log(JSON.stringify(o))""" "a|x1|b|x2|c,{\"a\":1,\"x1\":2,\"b\":3,\"x2\":4,\"c\":5}"
     c "plain-keys" "computed-delete-readd-moves-to-end" """var o={}; var ks=['p','q','r']; for(var i=0;i<3;i++) o[ks[i]+'_']=i; delete o[ks[0]+'_']; o[ks[0]+'_']=9; log(Object.keys(o).join('|')); log(JSON.stringify(o))""" "q_|r_|p_,{\"q_\":1,\"r_\":2,\"p_\":9}"
@@ -1192,7 +1192,7 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     c "function-meta" "fn-name-redefine" """function f(a, b) {} Object.defineProperty(f, 'name', { value: 'renamed', configurable: true }); Object.defineProperty(f, 'length', { value: 7 }); log(f.name + ':' + f.length); var d = Object.getOwnPropertyDescriptor(f, 'name'); log(d.writable + ',' + d.enumerable + ',' + d.configurable); Object.defineProperty(Math.min, 'name', { value: 'smallest', configurable: true }); log(Math.min.name); log(Math.min.toString()); delete Math.min.name""" "renamed:7,false,false,true,smallest,function min() { [native code] }"
     c "function-meta" "fn-name-static-wins" """class A { static name = 'custom' } class B { static name() { return 1 } } class C { static get length() { return 42 } } log(A.name + '|' + typeof B.name + '|' + C.length)""" "custom|function|42"
     // baseline: got 'x:9,nothrow'
-    x "function-meta" "fn-name-assign-ignored" """function f(a) {} f.name = 'x'; f.length = 9; log(f.name + ':' + f.length); (function () { 'use strict'; try { f.name = 'y'; log('nothrow') } catch (e) { log(e instanceof TypeError) } })()""" "f:1,true"
+    c "function-meta" "fn-name-assign-ignored" """function f(a) {} f.name = 'x'; f.length = 9; log(f.name + ':' + f.length); (function () { 'use strict'; try { f.name = 'y'; log('nothrow') } catch (e) { log(e instanceof TypeError) } })()""" "f:1,true"
     // baseline: got 'true,false,true,true,1'
     x "function-meta" "fn-name-delete" """function f(a) {} log(delete f.name); log(f.name === ''); log(f.hasOwnProperty('name')); log(delete f.length); log(f.length)""" "true,true,false,true,0"
     c "function-meta" "fn-length-forms" """log([function (a, b = 1, c) {}, function (...r) {}, function (a, ...r) {}, function ({ a, b }, [c]) {}, function ({ a } = {}, b) {}, (a, b) => {}, async (a) => {}, function* (a, b, c) {}, async function (a, b) {}].map(function (f) { return f.length }).join()); var o = { m(a, b) {}, set s(v) {}, get g() { return 1 } }; log(o.m.length + ',' + Object.getOwnPropertyDescriptor(o, 's').set.length + ',' + Object.getOwnPropertyDescriptor(o, 's').get); log((function (a, b) { return arguments.length }).length)""" "1,0,1,2,0,2,1,3,2,2,1,undefined,2"
@@ -1506,9 +1506,8 @@ module HlTierExpectations =
         yield! [ "let-captured-per-iteration" ]
                |> List.map (fun name -> name, HlXfail "a 'for (let ...)' header binding is one binding for the whole loop, not one per iteration (observed: '3+3+3')")
         // ---- generated block: cases added with the plain-JS baseline fixes (HL tier) ----
-        yield! [ "for-in-mutation-during"
-                 "keys-delete-readd" ]
-               |> List.map (fun name -> name, HlXfail "as on the baseline tier: a re-added key keeps its old position, a key deleted during for-in is still visited (observed: 'a|b|c,a|c' for 'b|c|a,c|a', 'a|b|c' for 'a|c')")
+        yield! [ "keys-delete-readd" ]
+               |> List.map (fun name -> name, HlXfail "as on the baseline tier: a re-added key keeps its old position (observed: 'a|b|c,a|c' for 'b|c|a,c|a')")
         yield! [ "boolean-contexts-do-not-call-valueof"
                  "date-prefers-string-in-addition"
                  "function-length-with-defaults-and-rest"
@@ -1530,8 +1529,6 @@ module HlTierExpectations =
         // ---- end of generated block ----
         // ---- shadowed-intrinsics: gaps of the HL tier itself, none of them in the
         // intrinsic calls (which this tier lowers: JsIRToHL `EIntrinsic`). ----
-        yield! [ "object-spread-defines-not-sets" ]
-               |> List.map (fun name -> name, HlXfail "an object literal's members are stored with [[Set]] on this tier, so an inherited setter runs while the spread's source literal is built (observed: got 'proto:false:1', expected '1:true:0')")
         yield! [ "new-target-with-patched-constructor-property" ]
                |> List.map (fun name -> name, HlXfail "same gap as on baseline (new.target is this.constructor); observed: got 'false:true', expected 'true:true'")
         yield! [ "async-function-with-promise-shadowed-locally"
@@ -1620,8 +1617,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "this tier's functions do not carry the page-function header fn_is_page_function looks for (as a function's name reads empty here, fn-name-bound), so a JS parent counts as built-in and its returned instance gets the derived prototype (observed: got 'true,false,true,2')")
         yield! [ "fn-name-delete" ]
                |> List.map (fun name -> name, HlXfail "a function's name and length are not configurable own properties on this tier: delete leaves them (observed: got 'true,false,true,true,1', expected 'true,true,false,true,0')")
-        yield! [ "fn-name-assign-ignored" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'x:9,nothrow', expected 'f:1,true'")
         yield! [ "fn-length-forms" ]
                |> List.map (fun name -> name, HlXfail "observed: error: UnsupportedJsIrToHl 'suspendable function on HL tier: unsupported (async function <b4-fn-10>); suspension is baseline-only'")
       ]
