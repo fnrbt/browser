@@ -1,8 +1,8 @@
 # JS semantics unification: baseline tier and HL/CPS tier
 
 Status: audit and plan (phase 1). No engine change accompanies this document.
-Audited: master d13b0ecd (measured), and js-engine-gaps-3 ab4adf5b (source read, HL expectation table
-counted; see "State of the audit" at the end for what was measured on which revision).
+Audited: master d13b0ecd and js-engine-gaps-3 ab4adf5b, both built and measured (see "State of the
+audit" at the end). Rows marked "gaps-3" describe that branch; it is about to be merged into master.
 
 ## The problem
 
@@ -19,8 +19,9 @@ JS reaches machine code on two paths that start from the same JsIR (`js/Compile/
 Every observable semantic a tier implements by itself, instead of calling an operation both tiers call, is
 a place where the tiers can disagree, and they do. On master d13b0ecd the HL tier has 408 expected failures
 (1013 cases): 319 are the owner decision that suspension is baseline-only, 34 are gaps both tiers share,
-and **55 are HL-only drift**. js-engine-gaps-3 brings the drift to **19** (delete, names, object literals,
-receivers), and what is left falls into three families: operators/coercion, function objects, bindings.
+and **55 are HL-only drift**. js-engine-gaps-3 brings the drift to **18** (it fixes delete, names, object
+literals, receivers), and what is left falls into three families: operators and coercion (7), function
+objects and metadata (9), bindings (2).
 
 The tier-up path makes this more than a test problem: a hot function that moves from baseline code to HL
 code in the middle of a page must keep its meaning.
@@ -99,7 +100,7 @@ conformance case exists. State as of js-engine-gaps-3 unless marked "master".
 | 8 | `delete x` | `compileGlobalBindingDeleteWord` | `reflect_delete_property(globalThis, "x")` | no | |
 | 9 | Global name read | `compileGlobalBindingReadICWordCore`: global lexical cells, IC, ReferenceError when missing | `JsPropGet(globalThis, name)`; never a ReferenceError | no | baseline (probe 6) |
 | 10 | `typeof` of an undeclared name | `compileGlobalBindingTypeofReadICWord` | `JsPropGet`, then `js_typeof` | no | both right (HL because it never throws) |
-| 11 | Global `var` / function declarations, global writes | `compileGlobalVarDeclareWord`, `compileGlobalDeclarationWord`, `compileGlobalNamedWriteICWord`, `baseline_global_lex_store` | `JsPropSet(globalThis, ...)` | no | neither: baseline's `var` is configurable (probe 10); HL's is an ordinary Set |
+| 11 | Global `var` / function declarations, global writes | `compileGlobalVarDeclareWord`, `compileGlobalDeclarationWord`, `compileGlobalNamedWriteICWord`, `baseline_global_lex_store` | `JsPropSet(globalThis, ...)` | no | neither: the bindings are configurable on both (probe 10) |
 | 12 | Script `let` / `const` / `class` across scripts | global lexical cells (`baseline_global_lex_cell`) | locals of the program function, invisible to later scripts | no | baseline |
 | 13 | `typeof v` | `js_typeof`; `typeof v === "lit"` decodes heap tags inline (`emitTypeofCodeFromRdi`) | `JsTypeOf` -> `js_typeof` | partial | both right (probe 22); the inline decoder is a second copy of `js_typeof`'s table |
 | 14 | ToBoolean in conditions | `emitFalsyJumpPatches`: immediates inline, heap values `js_not` | `truthyIf`: `js_not(js_not(v))` | yes | |
@@ -119,7 +120,7 @@ conformance case exists. State as of js-engine-gaps-3 unless marked "master".
 | 28 | Array literal | `compileArrayFromStackWord` (inline allocation) | `JsNewArray` (LowCodeGen) | no | equivalent today; two allocators |
 | 29 | Function object creation and metadata | `compileFunctionObjectWord` (inline) + `FuncTable.setMeta` (FormalLength, source span; gaps-3: no-prototype and sloppy-ordinary bits computed in BaselineV4 from IsArrow / IsMethod / Kind / IsStrict) | closure record in LowerToLowIR (`LLetMakeClosure`): `callMeta` = number of parameters, no `setMeta` | no | baseline: HL `length` counts every parameter (probe 9), has no source text (probe 28), no page-function marker, an arrow or method gets a `prototype`, a sloppy function lacks `arguments` / `caller` |
 | 30 | `fn.name` | `jsVisibleName fn` into the function object | gaps-3: `withFunctionName (jsVisibleName fn)` on the ident; master: the ident's own name, inferred names lost (probe 20) | yes (gaps-3) | |
-| 31 | `prototype` own property | lazy `objGetFunctionPrototype`, gated by the setMeta bits | same lazy path, no bits | no | see 29; both answer `hasOwnProperty('prototype')` false before the first read (probe 8, master) |
+| 31 | `prototype` own property | lazy `objGetFunctionPrototype`, gated by the setMeta bits | same lazy path, no bits | no | baseline (gaps-3); HL: a function expression has no own `prototype` before it is read, an arrow gets one when read (probe 8, `fn-prototype-property-attributes`) |
 | 32 | Generator function objects | `coroInitFunction` | refused | n/a | owner decision |
 | 33 | `this` of a plain call | caller passes undefined; a sloppy callee's prologue substitutes globalThis (`compileFunctionBodyIntoSlot`) | gaps-3: the same rule in `lowerFuncDef` (and `tryTierEntry`); master: caller passed globalThis, strictness ignored (probes 7, 21) | same rule, three copies | both lack ToObject of a primitive `this` (probe 31) |
 | 34 | Calls | call words -> `b4:call-rooted-stack` adapter (Compile.fs) | `fn_apply(callee, this, array)` | no | equivalent; HL allocates an argument array per call |
@@ -158,50 +159,57 @@ equivalent today in 7 (6, 8, 10, 28, 34-36), where the risk is future drift, not
 
 ## HL expected failures, grouped by root cause
 
-Measured on master d13b0ecd (`SUSPEND_TIER=hl --suspend-conformance-test`: total=1013 pass=600 xfail=408
-fail=0 skipped=5, exit 0). js-engine-gaps-3 column: its `HlTierExpectations` table, counted (its
-CLAUDE.md reports pass=663 xfail=367 skipped=3 of 1033; the table plus the suspension categories give
-364 xfails of the 1029 cases the counting script finds, the difference is cases it does not parse).
+Both columns measured (`SUSPEND_TIER=hl --suspend-conformance-test`, exit 0 on both):
+master d13b0ecd total=1013 pass=600 xfail=408 fail=0 skipped=5; js-engine-gaps-3 ab4adf5b total=1029
+pass=662 xfail=364 fail=0 skipped=3. Groups come from the observed failure each xfail prints, and from
+whether the case is also an xfail on baseline.
 
 | Group | master | gaps-3 | Inventory rows | Cases |
 |---|---|---|---|---|
-| S. Suspension refused on HL (owner decision) | 319 | 327 | 32, 42 | every case of gen-*, async*, yield-star, ordering, mixed, and suspending cases in other categories |
-| B. Same gap on both tiers (also xfail on baseline) | 34 | 18 | shared gaps | async generators do not parse (8), core-js RegExp / Symbol detection (10 on master), `new.target`, iterator helpers, ... |
+| S. Suspension refused on HL (owner decision) | 319 | 320 | 32, 42 | every case of gen-*, async*, yield-star, ordering, mixed, and suspending cases in other categories |
+| B. Same gap on both tiers (also xfail on baseline) | 34 | 26 | shared gaps | async generators do not parse (8), core-js RegExp / Symbol detection (10 on master), `new.target`, iterator helpers, ... |
 | D1. `delete` | 29 | 0 | 7 | `*-delete-*`, every object rest (the rest desugaring deletes), `define-property-defaults-false`, IC cases with deletes |
 | D2. Operators and coercion | 7 | 7 | 15, 16, 17, 23 | `symbol-toprimitive-hints`, `date-prefers-string-in-addition`, `valueof-returning-object-falls-back`, `relational-and-equality-with-objects`, `boolean-contexts-do-not-call-valueof`, `symbol-to-string-coercion-throws`, `corejs-trim-forced` (`!!""`) |
-| D3. Function objects and metadata | 13 | 9 | 29, 30, 31, 39 | `fn-tostring-declaration`, `-native`, `-non-ascii`, `-nested-and-args`, `function-prototype-tostring-requires-function`, `function-length-with-defaults-and-rest`, `class-super-js-parent-returns-existing-instance`, `fn-prototype-property-attributes`, `fn-own-property-names` (gaps-3); master also the four name cases gaps-3 fixed |
+| D3. Function objects and metadata | 13 | 9 | 29, 30, 31, 39 | `fn-tostring-declaration`, `-native`, `-non-ascii`, `-nested-and-args`, `function-prototype-tostring-requires-function`, `function-length-with-defaults-and-rest`, `class-super-js-parent-returns-existing-instance`, `fn-prototype-property-attributes`, `fn-own-property-names` (new in gaps-3; the `fn-tostring-*` cases now print `function f() { [native code] }`: the name is there, the source is not); master also `fn-name-bound`, `fn-name-length-descriptors`, `class-method-attributes-and-names`, `ic-getter-on-function-prototype`, `with-var-initializer-names-anonymous-functions`, `function-constructor-parameters-and-body` |
 | D4. `this` and strictness | 2 | 0 | 33 | `class-methods-are-strict`, `static-method-this-and-inheritance` |
 | D5. Writes to a nullish base | 2 | 0 | 6 | `computed-write-on-undefined-throws`, `computed-write-on-nullish-evaluation-order` |
 | D6. Bindings | 2 | 2 | 9, 37 | `undeclared-name-throws-reference-error`, `let-captured-per-iteration` |
-| D7. Run-order artifact | 0 | 1 | 1 (accessors) | `promise-combinators-iterable` (passes alone) |
 | Skipped (crash / nondeterministic) | 5 | 3 | 22, 41 | `f == null` crash (2), `large-arrays`; master also null read in `try` (2) |
 
-master: 408 = 319 + 34 + 55. gaps-3: 364 = 327 + 18 + 19.
+master: 408 = 319 + 34 + 55. gaps-3: 364 = 320 + 26 + 18.
+
+Group S counts the cases whose observed failure is the suspension refusal; async generators fail to
+parse on both tiers and are counted in B. The 18 remaining HL-only failures on gaps-3 are three
+families: operators and coercion (7), function objects and metadata (9), bindings (2).
 
 ## Differential probe
 
 40 small scripts (`tests/tier-diff/`, expected values from Node 22 in `expected.tsv`), run with
-`SUSPEND_PROBE` on both tiers of master d13b0ecd.
+`SUSPEND_PROBE` on both tiers of master d13b0ecd and of js-engine-gaps-3 ab4adf5b (p37 excluded there).
 
-**HL-only differences:** 1 `!` on heap falsy values, 2 BigInt `===` and `switch`, 4 unary minus of a BigInt,
-5 `@@toPrimitive` hints and Date in `+`, 6 ReferenceError for an undeclared name, 7 / 21 `this` of strict
-functions and class methods, 9 `length` with defaults, 20 inferred names, 23 per-iteration `let`,
-27 Symbol in `+` / `*`, 28 `toString` source text; every probe using `delete` (10, 13, 24, 30) did not
-compile; 37 (null read in `try`) crashed the HL process, so 38-40 have no HL result on master.
-Of these, gaps-3 addresses 7 / 21, 20 and the `delete` ones; 1, 2, 4, 5, 6, 9, 23, 27, 28 remain.
+**HL-only differences on gaps-3** (10): 1 `!` of heap falsy values (`""`, NaN, -0, 0n), 2 BigInt `===`
+and `switch`, 4 unary minus of a BigInt gives a number, 5 `@@toPrimitive` hint and Date in `+`,
+6 no ReferenceError for an undeclared name, 8 a function expression has no own `prototype`, 9 `length`
+counts parameters after a default, 23 one `let` binding for the whole `for` loop, 27 Symbol in `+` / `*`
+does not throw, 28 no source text from `toString`.
+Fixed by gaps-3 (HL-only on master): 7 / 21 strict `this` and class methods, 20 inferred names, the four
+probes using `delete` (10, 13, 24, 30), 37 (a null read inside `try` crashed the HL process).
 
 **Differences both tiers share** (fix once, above the split or in the runtime; not tier drift):
 
 | Probe | Script | Node | Both tiers | Where |
 |---|---|---|---|---|
 | 3 | `var x="5"; ++x` and `++o.a` | 6 | 51 | JsAstToJsIR `lowerCompound`: prefix update is `x = x + 1` without ToNumeric (postfix applies unary `+`) |
-| 8 | `(function(){}).hasOwnProperty('prototype')` | true | false | lazy `prototype` invisible to own-property queries (re-check after gaps-3) |
+| 10 | script `var` / function bindings, `delete globalThis.gv` | false,false,false | true,true,true | global declarations are configurable on both tiers (`expected.tsv` is corrected by hand for script semantics) |
 | 11 | read of a `let` before its declaration | ReferenceError | no error | no TDZ on either tier |
 | 17 | sloppy `arguments` mapped to formals | 2,3 | 1,1 | parser `injectArguments` copies the arguments |
 | 25 | `with` and `@@unscopables` | 1,9 | 1,2 | `desugarWithBody` |
 | 31 | sloppy method called on a primitive: `typeof this` | object | number | no ToObject of `this` |
-| 38 | tagged template object: one per site, frozen | false,true,true | false,false,false (baseline) | TemplateObject neither caches per site nor freezes |
-| 10 | script `var` / function bindings are non-configurable | false,false,false | true,true,true (baseline) | global declaration words |
+| 38 | tagged template object: one per site, frozen | false,true,true | false,false,false | TemplateObject neither caches per site nor freezes |
+
+Probe 8 (`(function(){}).hasOwnProperty('prototype')`) was wrong on both tiers on master; gaps-3 fixed it
+on baseline only, through the FuncTable bits HL functions do not get (row 29): a fix that landed in one
+tier because the rule lives in that tier.
 
 ## Plan: operation families to unify, in order
 
@@ -240,7 +248,7 @@ Rest-parameter arrays become one runtime operation (`args_rest_array(from)`) bot
 inline copy loop only as a fast path. Error-stack positions for HL frames come later (they need a
 code-position table from LowCodeGen).
 
-- Clears: D3 (9), probes 9, 28; prerequisite for tier-up preserving `fn.toString()` and `length`.
+- Clears: D3 (9), probes 8, 9, 28; prerequisite for tier-up preserving `fn.toString()` and `length`.
 - Risk. GC rooting: low (metadata is compile time; the allocation does not change). IC interaction: the
   function-prototype IC guard (`functionPrototypeICGuardId`) reads the same bits. Performance: none.
 
@@ -253,7 +261,7 @@ and OrdinaryCallBindThis (undefined for strict code, globalThis or ToObject for 
 prologue fragment generated from `FuncDef.IsStrict` for both tiers. HL drops its program-frame script
 lexicals in favour of the global lexical cells, and its second `with` lookup (`chooseWith`).
 
-- Clears: D6 `undeclared-name-throws-reference-error`, probes 6, 10, 31; removes the "non-local binding"
+- Clears: D6 `undeclared-name-throws-reference-error`, probes 6, 10, 31 (10 and 31 are wrong on both tiers); removes the "non-local binding"
   refusal of `tryTierEntry`, which is what keeps most page functions from tiering up.
 - Risk. IC interaction: medium; baseline's global-binding ICs keep their fast hit, their miss path calls
   the new operation. GC rooting: low. Performance: HL global reads become cached; the sloppy-`this`
@@ -290,11 +298,11 @@ form for the `arguments` object (mapped in sloppy functions with simple paramete
 One place each: ToNumeric in prefix update (probe 3), `@@unscopables` in `desugarWithBody` (probe 25),
 per-site frozen template objects (probe 38), object rest as CopyDataProperties with excluded keys (no
 `delete`, no getter call on excluded keys), non-configurable global `var` (probe 10, if step 3 has not
-already). Not tier drift, but cheap once the rule is in place.
+already done it). Not tier drift, but cheap once the rule is in place.
 
 ### Not in this plan
 
-Suspension on HL (327 xfails on gaps-3) stays an owner decision. If it is ever lifted, the coroutine
+Suspension on HL (320 xfails on gaps-3) stays an owner decision. If it is ever lifted, the coroutine
 runtime (`compiler/QuoteLang/CoroutineRuntime.fs`) is already shared; the tier work is the frame layout.
 
 ## Enforcement
@@ -325,4 +333,5 @@ runtime (`compiler/QuoteLang/CoroutineRuntime.fs`) is already shared; the tier w
 
 - master d13b0ecd: built, HL conformance run (numbers above), 40 probes on both tiers.
 - js-engine-gaps-3 ab4adf5b: source diff read for JsIRToHL, BaselineV4, JsAstToJsIR, JsIR, LowerToLowIR
-  and the runtime builtins it adds; HlTierExpectations counted. RESULT-OF-MERGED-RUN
+  and the runtime builtins it adds; built in a separate worktree, HL conformance run, the probes on
+  both tiers (p37 excluded).
