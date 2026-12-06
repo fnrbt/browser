@@ -201,6 +201,13 @@ let private fileModules depth =
     finally
         dir.Delete(true)
 
+// The host resolves module specifiers; these tests use relative and absolute URLs only.
+let private testResolveSpecifier (baseUrl: string) (specifier: string) =
+    if specifier.StartsWith "./" || specifier.StartsWith "../" || specifier.StartsWith "/" then
+        System.Uri(System.Uri baseUrl, specifier).AbsoluteUri
+    elif specifier.StartsWith "http://" || specifier.StartsWith "https://" then specifier
+    else failwithf "Bare module specifier '%s'" specifier
+
 let private urlModules depth =
     let root = "https://modules.invalid/"
     let path i = root + fileName i
@@ -209,7 +216,7 @@ let private urlModules depth =
         count <- count + 1
         if url <> path count then failwithf "out-of-order fetch %d" count
         moduleSource count depth
-    Modules.resolveModulesFromUrl (path 0) (moduleSource 0 depth) fetch |> checkOrder depth path
+    Modules.resolveModulesFromUrl testResolveSpecifier (path 0) (path 0) (moduleSource 0 depth) fetch |> checkOrder depth path
     if count <> depth then failwith "wrong number of chain fetches"
 
     // A failed child's *resolution* (not just a throwing fetch) is caught by
@@ -228,7 +235,7 @@ let private urlModules depth =
         | "sibling.js" -> "import './leaf.js'; import './absent.js';"
         | "absent.js" -> failwith "missing source"
         | _ -> failwith "unexpected fetch"
-    let result = Modules.resolveModulesFromUrl entry src fetchFailure
+    let result = Modules.resolveModulesFromUrl testResolveSpecifier entry entry src fetchFailure
     if List.ofSeq names <> ["bad.js";"leaf.js";"entry.js";"bad.js";"sibling.js";"absent.js"] then
         failwith "wrong fetch/cycle/failure order"
     if List.map (fun (m:Modules.ResolvedModule) -> m.Path) result <> [root+"leaf.js";root+"sibling.js";entry] then
