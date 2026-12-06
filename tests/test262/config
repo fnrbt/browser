@@ -1,0 +1,5 @@
+# test262 (https://github.com/tc39/test262), checked out outside the repository.
+# App --test262 refuses a checkout at another commit (--any-commit overrides).
+url=https://github.com/tc39/test262
+root=~/Dev/test262
+commit=b0f0d0972a66d8d35665c16edba725889faef15b

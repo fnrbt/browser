@@ -52,6 +52,7 @@
     <!-- JS runtime regression tests -->
     <Compile Include="src/Sim/JsRuntimeTests.fs" />
     <Compile Include="src/Sim/SuspendConformanceTests.fs" />
+    <Compile Include="src/Sim/Test262Runner.fs" />
     <Compile Include="src/Sim/EngineVmTests.fs" />
     <!-- Entry point -->
     <Compile Include="src/Main.fs" />
