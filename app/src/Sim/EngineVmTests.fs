@@ -518,12 +518,14 @@ let private runErrorEvents () =
                 match App.EngineVm.classifyConsoleLine line with
                 | App.EngineVm.PageConsoleLine.Uncaught (source, message) -> Some (source + " " + message)
                 | _ -> None)
+        // lineno / colno: the throwing statement's line and column within its script
+        // (from the error's stack; Events.reportException).
         let expectedTitle =
             String.concat "|" [
-                sprintf "listener,true,Uncaught Error: loud,%s,0,0,loud,true,true" url
-                sprintf "onerror,Uncaught Error: loud,%s,0,0,loud" url
-                sprintf "listener,true,Uncaught Error: quiet,%s,0,0,quiet,true,true" url
-                sprintf "onerror,Uncaught Error: quiet,%s,0,0,quiet" url
+                sprintf "listener,true,Uncaught Error: loud,%s,1,1,loud,true,true" url
+                sprintf "onerror,Uncaught Error: loud,%s,1,1,loud" url
+                sprintf "listener,true,Uncaught Error: quiet,%s,1,1,quiet,true,true" url
+                sprintf "onerror,Uncaught Error: quiet,%s,1,1,quiet" url
                 "unhandled,true,quiet,true,true"
                 "unhandled,true,late,true,true"
                 "handled,late,false" ]

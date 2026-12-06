@@ -1480,6 +1480,17 @@ var g = viaGetter().stack, f = viaCallback().stack;
 log([/^\s+at viaGetter /.test(g.split('\n')[2]), !/ at (Object\.)?m \(/.test(g),
      f.indexOf(' at cb ') > 0, f.indexOf(' at cb ') < f.indexOf(' at viaCallback ')].join());"""
         "true,true,true,true"
+    c "plain-keys" "define-property-read-only-and-writable-only-with-a-value"
+        """var r = [];
+function F() {} var P = {p: 1};
+Object.defineProperty(F, 'prototype', {value: P, writable: false, enumerable: false, configurable: false});
+var d = Object.getOwnPropertyDescriptor(F, 'prototype'); r.push(d.value === P, d.writable, F.prototype === P);
+var o = {}; Object.defineProperty(o, 'k', {value: 1, writable: false, enumerable: false, configurable: false}); Object.defineProperty(o, 'w', {value: 1, writable: true}); o.w = 2; r.push(o.k, o.w);
+var a = []; Object.defineProperty(a, 'x', {value: 1, writable: true}); a.x = 2; r.push(a.x);
+var m = {}; for (var i = 0; i < 40; i++) m['p' + i] = i; Object.defineProperty(m, 'q', {value: 1, writable: true}); m.q = 3; Object.defineProperty(m, 'p3', {value: 9, writable: false, enumerable: false, configurable: false}); m.p3 = 4; r.push(m.q, m.p3);
+function G() {} G.prototype; var gd = Object.getOwnPropertyDescriptor(G, 'prototype'); Object.defineProperty(G, 'prototype', {value: 5, writable: false}); r.push(G.prototype, gd.writable, gd.configurable);
+log(r.join());"""
+        "true,false,true,1,2,2,3,9,5,true,false"
     c "plain-keys" "object-constructor-own-keys-order"
         """log(Object.getOwnPropertyNames(Object).join());"""
         "length,name,prototype,assign,getOwnPropertyDescriptor,getOwnPropertyDescriptors,getOwnPropertyNames,getOwnPropertySymbols,hasOwn,is,preventExtensions,seal,create,defineProperties,defineProperty,freeze,getPrototypeOf,setPrototypeOf,isExtensible,isFrozen,isSealed,keys,entries,fromEntries,values,groupBy"
