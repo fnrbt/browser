@@ -2464,8 +2464,11 @@ let private vmKeyInput (state: BrowserState) (key: string) =
     let vmKey, shift, ctrl =
         if key = "Shift+Tab" then "Tab", true, state.CtrlDown
         elif key.Equals("Ctrl+c", StringComparison.OrdinalIgnoreCase) then "c", state.ShiftDown, true
+        elif key.Equals("Ctrl+v", StringComparison.OrdinalIgnoreCase) then "v", state.ShiftDown, true
         else key, state.ShiftDown, state.CtrlDown
     if ctrl && vmKey.Equals("c", StringComparison.OrdinalIgnoreCase) then Browser.VmWire.CopySelection
+    elif ctrl && vmKey.Equals("v", StringComparison.OrdinalIgnoreCase) then
+        Browser.VmWire.Paste (defaultArg (App.Shell.TextField.clipboardGet ()) "")
     else Browser.VmWire.KeyDown(vmKey, shift, ctrl)
 
 let private pressKeyInPageAsync (state: BrowserState) (key: string) =

@@ -207,6 +207,10 @@ type InputEvent =
     | CopySelection
     | LinkAt of float * float
     | Wheel of float * float * float
+    /// Paste of the clipboard's text into the focused element.
+    | Paste of string
+    /// Files dropped at a point: name, type and bytes of each.
+    | DropFiles of float * float * (string * string * byte[]) list
 
 type InputResult = {
     Handled: bool
@@ -229,6 +233,17 @@ let writeInputEvent (w: Writer) event =
     | CopySelection -> w.Byte 6
     | LinkAt (x, y) -> w.Byte 7; writeFloat w x; writeFloat w y
     | Wheel (x, y, dy) -> w.Byte 8; writeFloat w x; writeFloat w y; writeFloat w dy
+    | Paste text -> w.Byte 9; writeString w text
+    | DropFiles (x, y, files) ->
+        w.Byte 10; writeFloat w x; writeFloat w y; writeInt w files.Length
+        for (name, fileType, bytes) in files do
+            writeString w name; writeString w fileType; writeInt w bytes.Length; writeBytes w bytes 0 bytes.Length
+
+let private readByteArray (r: Reader) =
+    let length = readInt r
+    let bytes : byte[] = Array.zeroCreate length
+    for i in 0 .. length - 1 do bytes.[i] <- byte (byteFrom r)
+    bytes
 
 let readInputEvent (r: Reader) =
     match byteFrom r with
@@ -241,6 +256,13 @@ let readInputEvent (r: Reader) =
     | 6 -> CopySelection
     | 7 -> LinkAt (readFloat r, readFloat r)
     | 8 -> Wheel (readFloat r, readFloat r, readFloat r)
+    | 9 -> Paste (readString r)
+    | 10 ->
+        let x = readFloat r
+        let y = readFloat r
+        let count = readInt r
+        let files = [ for _ in 1 .. count -> (let name = readString r in let fileType = readString r in name, fileType, readByteArray r) ]
+        DropFiles (x, y, files)
     | _ -> failwith "Invalid input event"
 
 let writeInputResult w (r: InputResult) =

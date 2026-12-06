@@ -471,6 +471,8 @@ let private interfaceFor (eventType: string) =
     | "focus" | "blur" | "focusin" | "focusout" -> "FocusEvent"
     | "input" | "beforeinput" -> "InputEvent"
     | "wheel" -> "WheelEvent"
+    | "drag" | "dragstart" | "dragend" | "dragenter" | "dragleave" | "dragover" | "drop" -> "DragEvent"
+    | "copy" | "cut" | "paste" -> "ClipboardEvent"
     | "popstate" -> "PopStateEvent"
     | "hashchange" -> "HashChangeEvent"
     | "pageshow" | "pagehide" -> "PageTransitionEvent"

@@ -1526,6 +1526,30 @@ var p = Object.create(mk('7')); p[7] = 'G';
 r.push(a[0], b['12a'], c[3], Object.keys(a).length, Object.keys(b).join());
 log(r.join());"""
         "sA,sB,sC,sE,sG,g,g,g3,0,12a"
+    c "plain-keys" "reflect-set-and-generic-descriptor-on-accessors"
+        """var r = [];
+var s = function (v) { r.push('s' + v); };
+var g = function () { return 'g'; };
+var o = {}; Object.defineProperty(o, '0', {get: g, set: s, configurable: true});
+r.push(Reflect.set(o, 0, 'A'), Reflect.set(o, '0', 'B'));
+var p = {}; Object.defineProperty(p, 'x', {get: g, set: s, enumerable: true, configurable: true});
+Object.defineProperty(p, 'x', {enumerable: false});
+var d = Object.getOwnPropertyDescriptor(p, 'x');
+r.push(p.x, typeof d.get, typeof d.set, d.enumerable, d.configurable, 'value' in d); p.x = 'C';
+var q = {}; Object.defineProperty(q, '1', {get: g, enumerable: true, configurable: true});
+Object.defineProperty(q, '1', {configurable: false});
+var e = Object.getOwnPropertyDescriptor(q, '1');
+r.push(q[1], typeof e.get, e.set, e.enumerable, e.configurable, Object.keys(q).join());
+var t = {}; Object.defineProperty(t, 'y', {get: g, set: s, configurable: true});
+Object.defineProperties(t, {y: {enumerable: true}});
+Reflect.defineProperty(t, 'y', {configurable: true});
+var f = Object.getOwnPropertyDescriptor(t, 'y'); t.y = 'D';
+r.push(t.y, typeof f.get, typeof f.set, f.enumerable, f.configurable);
+var u = {}; Object.defineProperty(u, 'z', {value: 1, writable: true, configurable: true});
+Object.defineProperty(u, 'z', {enumerable: true}); var h = Object.getOwnPropertyDescriptor(u, 'z');
+r.push(h.value, h.writable, h.enumerable);
+log(r.join());"""
+        "sA,sB,true,true,g,function,function,false,true,false,sC,g,function,,true,false,1,sD,g,function,function,true,true,1,true,true"
     c "plain-keys" "object-constructor-own-keys-order"
         """log(Object.getOwnPropertyNames(Object).join());"""
         "length,name,prototype,assign,getOwnPropertyDescriptor,getOwnPropertyDescriptors,getOwnPropertyNames,getOwnPropertySymbols,hasOwn,is,preventExtensions,seal,create,defineProperties,defineProperty,freeze,getPrototypeOf,setPrototypeOf,isExtensible,isFrozen,isSealed,keys,entries,fromEntries,values,groupBy"

@@ -26,6 +26,75 @@ let installCustomElementRegistry (realm: Binding.Realm) (ctx: VmDom.Context) =
         Reactions.scope (fun () -> Browser.DomImpl.CustomElementRegistry.upgrade (Binding.receiverOf "CustomElementRegistry" Browser.DomImpl.CustomElementRegistry.receiver this) (Binding.toNode "Node" Binding.anyNode a0))
         JsInterop.undefined ())
 
+let installDataTransfer (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "DataTransfer" None 0 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.DataTransfer.construct ()))))
+    ctx |> ignore
+    Binding.attribute realm target "dropEffect"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.DataTransfer.get_dropEffect (Binding.receiverOf "DataTransfer" Browser.DomImpl.DataTransfer.receiver this)))
+        (Some (fun this value -> Browser.DomImpl.DataTransfer.set_dropEffect (Binding.receiverOf "DataTransfer" Browser.DomImpl.DataTransfer.receiver this) (Binding.toDOMString value)))
+    Binding.attribute realm target "effectAllowed"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.DataTransfer.get_effectAllowed (Binding.receiverOf "DataTransfer" Browser.DomImpl.DataTransfer.receiver this)))
+        (Some (fun this value -> Browser.DomImpl.DataTransfer.set_effectAllowed (Binding.receiverOf "DataTransfer" Browser.DomImpl.DataTransfer.receiver this) (Binding.toDOMString value)))
+    Binding.attribute realm target "items"
+        (fun this -> Browser.DomImpl.DataTransfer.get_items (Binding.receiverOf "DataTransfer" Browser.DomImpl.DataTransfer.receiver this))
+        None
+    Binding.operation3 realm target "setDragImage" 3 (fun this argc a0 a1 a2 ->
+        Binding.requireArgumentCount "DataTransfer" "setDragImage" 3 argc
+        Browser.DomImpl.DataTransfer.setDragImage (Binding.receiverOf "DataTransfer" Browser.DomImpl.DataTransfer.receiver this) (Binding.toNode "Element" Browser.DomImpl.Element.is a0) (Binding.toLong a1) (Binding.toLong a2)
+        JsInterop.undefined ())
+    Binding.attribute realm target "types"
+        (fun this -> Browser.DomImpl.DataTransfer.get_types (Binding.receiverOf "DataTransfer" Browser.DomImpl.DataTransfer.receiver this))
+        None
+    Binding.operation1 realm target "getData" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "DataTransfer" "getData" 1 argc
+        JsInterop.ofString (Browser.DomImpl.DataTransfer.getData (Binding.receiverOf "DataTransfer" Browser.DomImpl.DataTransfer.receiver this) (Binding.toDOMString a0)))
+    Binding.operation2 realm target "setData" 2 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "DataTransfer" "setData" 2 argc
+        Browser.DomImpl.DataTransfer.setData (Binding.receiverOf "DataTransfer" Browser.DomImpl.DataTransfer.receiver this) (Binding.toDOMString a0) (Binding.toDOMString a1)
+        JsInterop.undefined ())
+    Binding.operation1 realm target "clearData" 0 (fun this argc a0 ->
+        argc |> ignore
+        Browser.DomImpl.DataTransfer.clearData (Binding.receiverOf "DataTransfer" Browser.DomImpl.DataTransfer.receiver this) (let v = a0 in if Binding.isUndefined v then None else Some (Binding.toDOMString v))
+        JsInterop.undefined ())
+    Binding.attribute realm target "files"
+        (fun this -> Browser.DomImpl.DataTransfer.get_files (Binding.receiverOf "DataTransfer" Browser.DomImpl.DataTransfer.receiver this))
+        None
+
+let installDataTransferItem (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "DataTransferItem" None 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "kind"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.DataTransferItem.get_kind (Binding.receiverOf "DataTransferItem" Browser.DomImpl.DataTransferItem.receiver this)))
+        None
+    Binding.attribute realm target "type"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.DataTransferItem.get_type (Binding.receiverOf "DataTransferItem" Browser.DomImpl.DataTransferItem.receiver this)))
+        None
+    Binding.operation1 realm target "getAsString" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "DataTransferItem" "getAsString" 1 argc
+        Browser.DomImpl.DataTransferItem.getAsString (Binding.receiverOf "DataTransferItem" Browser.DomImpl.DataTransferItem.receiver this) a0
+        JsInterop.undefined ())
+    Binding.operation0 realm target "getAsFile" 0 (fun this argc ->
+        argc |> ignore
+        Browser.DomImpl.DataTransferItem.getAsFile (Binding.receiverOf "DataTransferItem" Browser.DomImpl.DataTransferItem.receiver this))
+
+let installDataTransferItemList (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "DataTransferItemList" None 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "length"
+        (fun this -> Binding.ofInt64 (Browser.DomImpl.DataTransferItemList.get_length (Binding.receiverOf "DataTransferItemList" Browser.DomImpl.DataTransferItemList.receiver this)))
+        None
+    Binding.operation realm target "add" 1 (fun this args ->
+        Binding.requireArguments "DataTransferItemList" "add" 1 args
+        Browser.DomImpl.DataTransferItemList.add (Binding.receiverOf "DataTransferItemList" Browser.DomImpl.DataTransferItemList.receiver this) args)
+    Binding.operation1 realm target "remove" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "DataTransferItemList" "remove" 1 argc
+        Browser.DomImpl.DataTransferItemList.remove (Binding.receiverOf "DataTransferItemList" Browser.DomImpl.DataTransferItemList.receiver this) (Binding.toUnsignedLong a0)
+        JsInterop.undefined ())
+    Binding.operation0 realm target "clear" 0 (fun this argc ->
+        argc |> ignore
+        Browser.DomImpl.DataTransferItemList.clear (Binding.receiverOf "DataTransferItemList" Browser.DomImpl.DataTransferItemList.receiver this)
+        JsInterop.undefined ())
+
 let installValidityState (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "ValidityState" None 0 (None)
     ctx |> ignore
@@ -649,6 +718,77 @@ let installWindow (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "onunload"
         (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "unload")
         (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "unload" value))
+
+let installDragEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "DragEvent" (Some "MouseEvent") 1 (Some (fun this args ->
+        Binding.requireArguments "DragEvent" "constructor" 1 args
+        let init = Binding.dictionary "DragEvent" (Binding.arg args 1)
+        let fields = JsInterop.newObject ()
+        let v = Binding.dictionaryValue init "bubbles"
+        JsInterop.set fields "bubbles" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "cancelable"
+        JsInterop.set fields "cancelable" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "composed"
+        JsInterop.set fields "composed" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "detail"
+        JsInterop.set fields "detail" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else JsInterop.ofInt (Binding.toLong v))
+        let v = Binding.dictionaryValue init "view"
+        JsInterop.set fields "view" (if Binding.isUndefined v then JsInterop.nullValue () else v)
+        let v = Binding.dictionaryValue init "which"
+        JsInterop.set fields "which" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else Binding.ofInt64 (Binding.toUnsignedLong v))
+        let v = Binding.dictionaryValue init "altKey"
+        JsInterop.set fields "altKey" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "ctrlKey"
+        JsInterop.set fields "ctrlKey" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "metaKey"
+        JsInterop.set fields "metaKey" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "modifierAltGraph"
+        JsInterop.set fields "modifierAltGraph" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "modifierCapsLock"
+        JsInterop.set fields "modifierCapsLock" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "modifierFn"
+        JsInterop.set fields "modifierFn" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "modifierFnLock"
+        JsInterop.set fields "modifierFnLock" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "modifierHyper"
+        JsInterop.set fields "modifierHyper" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "modifierNumLock"
+        JsInterop.set fields "modifierNumLock" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "modifierScrollLock"
+        JsInterop.set fields "modifierScrollLock" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "modifierSuper"
+        JsInterop.set fields "modifierSuper" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "modifierSymbol"
+        JsInterop.set fields "modifierSymbol" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "modifierSymbolLock"
+        JsInterop.set fields "modifierSymbolLock" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "shiftKey"
+        JsInterop.set fields "shiftKey" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "button"
+        JsInterop.set fields "button" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else JsInterop.ofInt (Binding.toShort v))
+        let v = Binding.dictionaryValue init "buttons"
+        JsInterop.set fields "buttons" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else JsInterop.ofInt (Binding.toUnsignedShort v))
+        let v = Binding.dictionaryValue init "clientX"
+        JsInterop.set fields "clientX" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else JsInterop.ofInt (Binding.toLong v))
+        let v = Binding.dictionaryValue init "clientY"
+        JsInterop.set fields "clientY" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else JsInterop.ofInt (Binding.toLong v))
+        let v = Binding.dictionaryValue init "movementX"
+        JsInterop.set fields "movementX" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else JsInterop.ofNumber (Binding.toFiniteDouble v))
+        let v = Binding.dictionaryValue init "movementY"
+        JsInterop.set fields "movementY" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else JsInterop.ofNumber (Binding.toFiniteDouble v))
+        let v = Binding.dictionaryValue init "relatedTarget"
+        JsInterop.set fields "relatedTarget" (if Binding.isUndefined v then JsInterop.nullValue () else v)
+        let v = Binding.dictionaryValue init "screenX"
+        JsInterop.set fields "screenX" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else JsInterop.ofInt (Binding.toLong v))
+        let v = Binding.dictionaryValue init "screenY"
+        JsInterop.set fields "screenY" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else JsInterop.ofInt (Binding.toLong v))
+        let v = Binding.dictionaryValue init "dataTransfer"
+        JsInterop.set fields "dataTransfer" (if Binding.isUndefined v then JsInterop.nullValue () else v)
+        Binding.constructed realm this (JsInterop.ofShared (Events.create [ "DragEvent"; "MouseEvent"; "UIEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))
+    ctx |> ignore
+    Binding.attribute realm target "dataTransfer"
+        (fun this -> Events.field "DragEvent" this "dataTransfer")
+        None
 
 let installHTMLElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "HTMLElement" (Some "Element") 0 (None)
@@ -1336,6 +1476,9 @@ let installHTMLTextAreaElement (realm: Binding.Realm) (ctx: VmDom.Context) =
 /// Installs the interfaces of this specification, parents first.
 let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installCustomElementRegistry realm ctx
+    installDataTransfer realm ctx
+    installDataTransferItem realm ctx
+    installDataTransferItemList realm ctx
     installValidityState realm ctx
     installErrorEvent realm ctx
     installFormDataEvent realm ctx
@@ -1347,6 +1490,7 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installPromiseRejectionEvent realm ctx
     installSubmitEvent realm ctx
     installWindow realm ctx
+    installDragEvent realm ctx
     installHTMLElement realm ctx
     installHTMLBodyElement realm ctx
     installHTMLButtonElement realm ctx
