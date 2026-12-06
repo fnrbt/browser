@@ -26,6 +26,1331 @@ let installCustomElementRegistry (realm: Binding.Realm) (ctx: VmDom.Context) =
         Reactions.scope (fun () -> Browser.DomImpl.CustomElementRegistry.upgrade (Binding.receiverOf "CustomElementRegistry" Browser.DomImpl.CustomElementRegistry.receiver this) (Binding.toNode "Node" Binding.anyNode a0))
         JsInterop.undefined ())
 
+let installValidityState (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "ValidityState" None 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "valueMissing"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_valueMissing (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "typeMismatch"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_typeMismatch (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "patternMismatch"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_patternMismatch (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "tooLong"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_tooLong (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "tooShort"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_tooShort (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "rangeUnderflow"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_rangeUnderflow (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "rangeOverflow"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_rangeOverflow (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "stepMismatch"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_stepMismatch (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "badInput"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_badInput (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "customError"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_customError (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+    Binding.attribute realm target "valid"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.ValidityState.get_valid (Binding.receiverOf "ValidityState" Browser.DomImpl.ValidityState.receiver this)))
+        None
+
+let installErrorEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "ErrorEvent" (Some "Event") 1 (Some (fun this args ->
+        Binding.requireArguments "ErrorEvent" "constructor" 1 args
+        let init = Binding.dictionary "ErrorEvent" (Binding.arg args 1)
+        let fields = JsInterop.newObject ()
+        let v = Binding.dictionaryValue init "bubbles"
+        JsInterop.set fields "bubbles" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "cancelable"
+        JsInterop.set fields "cancelable" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "composed"
+        JsInterop.set fields "composed" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "colno"
+        JsInterop.set fields "colno" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else Binding.ofInt64 (Binding.toUnsignedLong v))
+        let v = Binding.dictionaryValue init "error"
+        if not (Binding.isUndefined v) then JsInterop.set fields "error" (v)
+        let v = Binding.dictionaryValue init "filename"
+        JsInterop.set fields "filename" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toUSVString v))
+        let v = Binding.dictionaryValue init "lineno"
+        JsInterop.set fields "lineno" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else Binding.ofInt64 (Binding.toUnsignedLong v))
+        let v = Binding.dictionaryValue init "message"
+        JsInterop.set fields "message" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toDOMString v))
+        Binding.constructed realm this (JsInterop.ofShared (Events.create [ "ErrorEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))
+    ctx |> ignore
+    Binding.attribute realm target "message"
+        (fun this -> Events.field "ErrorEvent" this "message")
+        None
+    Binding.attribute realm target "filename"
+        (fun this -> Events.field "ErrorEvent" this "filename")
+        None
+    Binding.attribute realm target "lineno"
+        (fun this -> Events.field "ErrorEvent" this "lineno")
+        None
+    Binding.attribute realm target "colno"
+        (fun this -> Events.field "ErrorEvent" this "colno")
+        None
+    Binding.attribute realm target "error"
+        (fun this -> Events.field "ErrorEvent" this "error")
+        None
+
+let installFormDataEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "FormDataEvent" (Some "Event") 2 (Some (fun this args ->
+        Binding.requireArguments "FormDataEvent" "constructor" 1 args
+        let init = Binding.dictionary "FormDataEvent" (Binding.arg args 1)
+        let fields = JsInterop.newObject ()
+        let v = Binding.dictionaryValue init "bubbles"
+        JsInterop.set fields "bubbles" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "cancelable"
+        JsInterop.set fields "cancelable" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "composed"
+        JsInterop.set fields "composed" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "formData"
+        if Binding.isUndefined v then Binding.typeError<unit> "Failed to construct 'FormDataEvent': required member formData is undefined."
+        JsInterop.set fields "formData" (v)
+        Binding.constructed realm this (JsInterop.ofShared (Events.create [ "FormDataEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))
+    ctx |> ignore
+    Binding.attribute realm target "formData"
+        (fun this -> Events.field "FormDataEvent" this "formData")
+        None
+
+let installHashChangeEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HashChangeEvent" (Some "Event") 1 (Some (fun this args ->
+        Binding.requireArguments "HashChangeEvent" "constructor" 1 args
+        let init = Binding.dictionary "HashChangeEvent" (Binding.arg args 1)
+        let fields = JsInterop.newObject ()
+        let v = Binding.dictionaryValue init "bubbles"
+        JsInterop.set fields "bubbles" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "cancelable"
+        JsInterop.set fields "cancelable" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "composed"
+        JsInterop.set fields "composed" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "newURL"
+        JsInterop.set fields "newURL" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toUSVString v))
+        let v = Binding.dictionaryValue init "oldURL"
+        JsInterop.set fields "oldURL" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toUSVString v))
+        Binding.constructed realm this (JsInterop.ofShared (Events.create [ "HashChangeEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))
+    ctx |> ignore
+    Binding.attribute realm target "oldURL"
+        (fun this -> Events.field "HashChangeEvent" this "oldURL")
+        None
+    Binding.attribute realm target "newURL"
+        (fun this -> Events.field "HashChangeEvent" this "newURL")
+        None
+
+let installHTMLOptionsCollection (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLOptionsCollection" (Some "HTMLCollection") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "length"
+        (fun this -> Binding.ofInt64 (Browser.DomImpl.HTMLOptionsCollection.get_length (Binding.receiverOf "HTMLOptionsCollection" Browser.DomImpl.HTMLOptionsCollection.receiver this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionsCollection.set_length (Binding.receiverOf "HTMLOptionsCollection" Browser.DomImpl.HTMLOptionsCollection.receiver this) (Binding.toUnsignedLong value))))
+    Binding.operation2 realm target "add" 1 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "HTMLOptionsCollection" "add" 1 argc
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionsCollection.add (Binding.receiverOf "HTMLOptionsCollection" Browser.DomImpl.HTMLOptionsCollection.receiver this) a0 a1)
+        JsInterop.undefined ())
+    Binding.operation1 realm target "remove" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLOptionsCollection" "remove" 1 argc
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionsCollection.remove (Binding.receiverOf "HTMLOptionsCollection" Browser.DomImpl.HTMLOptionsCollection.receiver this) (Binding.toLong a0))
+        JsInterop.undefined ())
+    Binding.attribute realm target "selectedIndex"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLOptionsCollection.get_selectedIndex (Binding.receiverOf "HTMLOptionsCollection" Browser.DomImpl.HTMLOptionsCollection.receiver this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionsCollection.set_selectedIndex (Binding.receiverOf "HTMLOptionsCollection" Browser.DomImpl.HTMLOptionsCollection.receiver this) (Binding.toLong value))))
+
+let installMessageEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "MessageEvent" (Some "Event") 1 (Some (fun this args ->
+        Binding.requireArguments "MessageEvent" "constructor" 1 args
+        let init = Binding.dictionary "MessageEvent" (Binding.arg args 1)
+        let fields = JsInterop.newObject ()
+        let v = Binding.dictionaryValue init "bubbles"
+        JsInterop.set fields "bubbles" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "cancelable"
+        JsInterop.set fields "cancelable" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "composed"
+        JsInterop.set fields "composed" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "data"
+        JsInterop.set fields "data" (if Binding.isUndefined v then JsInterop.nullValue () else v)
+        let v = Binding.dictionaryValue init "lastEventId"
+        JsInterop.set fields "lastEventId" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toDOMString v))
+        let v = Binding.dictionaryValue init "origin"
+        JsInterop.set fields "origin" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toUSVString v))
+        let v = Binding.dictionaryValue init "ports"
+        JsInterop.set fields "ports" (if Binding.isUndefined v then JsInterop.newArray 0 else v)
+        let v = Binding.dictionaryValue init "source"
+        JsInterop.set fields "source" (if Binding.isUndefined v then JsInterop.nullValue () else v)
+        Binding.constructed realm this (JsInterop.ofShared (Events.create [ "MessageEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))
+    ctx |> ignore
+    Binding.attribute realm target "data"
+        (fun this -> Events.field "MessageEvent" this "data")
+        None
+    Binding.attribute realm target "origin"
+        (fun this -> Events.field "MessageEvent" this "origin")
+        None
+    Binding.attribute realm target "lastEventId"
+        (fun this -> Events.field "MessageEvent" this "lastEventId")
+        None
+    Binding.attribute realm target "source"
+        (fun this -> Events.field "MessageEvent" this "source")
+        None
+    Binding.attribute realm target "ports"
+        (fun this -> Events.field "MessageEvent" this "ports")
+        None
+
+let installPageTransitionEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "PageTransitionEvent" (Some "Event") 1 (Some (fun this args ->
+        Binding.requireArguments "PageTransitionEvent" "constructor" 1 args
+        let init = Binding.dictionary "PageTransitionEvent" (Binding.arg args 1)
+        let fields = JsInterop.newObject ()
+        let v = Binding.dictionaryValue init "bubbles"
+        JsInterop.set fields "bubbles" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "cancelable"
+        JsInterop.set fields "cancelable" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "composed"
+        JsInterop.set fields "composed" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "persisted"
+        JsInterop.set fields "persisted" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        Binding.constructed realm this (JsInterop.ofShared (Events.create [ "PageTransitionEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))
+    ctx |> ignore
+    Binding.attribute realm target "persisted"
+        (fun this -> Events.field "PageTransitionEvent" this "persisted")
+        None
+
+let installPopStateEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "PopStateEvent" (Some "Event") 1 (Some (fun this args ->
+        Binding.requireArguments "PopStateEvent" "constructor" 1 args
+        let init = Binding.dictionary "PopStateEvent" (Binding.arg args 1)
+        let fields = JsInterop.newObject ()
+        let v = Binding.dictionaryValue init "bubbles"
+        JsInterop.set fields "bubbles" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "cancelable"
+        JsInterop.set fields "cancelable" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "composed"
+        JsInterop.set fields "composed" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "hasUAVisualTransition"
+        JsInterop.set fields "hasUAVisualTransition" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "state"
+        JsInterop.set fields "state" (if Binding.isUndefined v then JsInterop.nullValue () else v)
+        Binding.constructed realm this (JsInterop.ofShared (Events.create [ "PopStateEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))
+    ctx |> ignore
+    Binding.attribute realm target "state"
+        (fun this -> Events.field "PopStateEvent" this "state")
+        None
+    Binding.attribute realm target "hasUAVisualTransition"
+        (fun this -> Events.field "PopStateEvent" this "hasUAVisualTransition")
+        None
+
+let installPromiseRejectionEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "PromiseRejectionEvent" (Some "Event") 2 (Some (fun this args ->
+        Binding.requireArguments "PromiseRejectionEvent" "constructor" 1 args
+        let init = Binding.dictionary "PromiseRejectionEvent" (Binding.arg args 1)
+        let fields = JsInterop.newObject ()
+        let v = Binding.dictionaryValue init "bubbles"
+        JsInterop.set fields "bubbles" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "cancelable"
+        JsInterop.set fields "cancelable" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "composed"
+        JsInterop.set fields "composed" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "promise"
+        if Binding.isUndefined v then Binding.typeError<unit> "Failed to construct 'PromiseRejectionEvent': required member promise is undefined."
+        JsInterop.set fields "promise" (v)
+        let v = Binding.dictionaryValue init "reason"
+        if not (Binding.isUndefined v) then JsInterop.set fields "reason" (v)
+        Binding.constructed realm this (JsInterop.ofShared (Events.create [ "PromiseRejectionEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))
+    ctx |> ignore
+    Binding.attribute realm target "promise"
+        (fun this -> Events.field "PromiseRejectionEvent" this "promise")
+        None
+    Binding.attribute realm target "reason"
+        (fun this -> Events.field "PromiseRejectionEvent" this "reason")
+        None
+
+let installSubmitEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "SubmitEvent" (Some "Event") 1 (Some (fun this args ->
+        Binding.requireArguments "SubmitEvent" "constructor" 1 args
+        let init = Binding.dictionary "SubmitEvent" (Binding.arg args 1)
+        let fields = JsInterop.newObject ()
+        let v = Binding.dictionaryValue init "bubbles"
+        JsInterop.set fields "bubbles" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "cancelable"
+        JsInterop.set fields "cancelable" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "composed"
+        JsInterop.set fields "composed" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
+        let v = Binding.dictionaryValue init "submitter"
+        JsInterop.set fields "submitter" (if Binding.isUndefined v then JsInterop.nullValue () else Binding.ofNodeOption (Binding.toNullableNode "HTMLElement" Browser.DomImpl.HTMLElement.is v))
+        Binding.constructed realm this (JsInterop.ofShared (Events.create [ "SubmitEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))
+    ctx |> ignore
+    Binding.attribute realm target "submitter"
+        (fun this -> Events.field "SubmitEvent" this "submitter")
+        None
+
+let installWindow (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let prototype = Binding.defineInterface realm "Window" (Some "EventTarget") 0 (None)
+    let target = realm.Global
+    prototype |> ignore
+    ctx |> ignore
+    Binding.attribute realm target "event"
+        (fun this -> Browser.DomImpl.Window.get_event (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this))
+        (Some (fun this value -> Binding.defineValue realm this "event" value true true true))
+    Binding.attribute realm target "onanimationstart"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "animationstart")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "animationstart" value))
+    Binding.attribute realm target "onanimationiteration"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "animationiteration")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "animationiteration" value))
+    Binding.attribute realm target "onanimationend"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "animationend")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "animationend" value))
+    Binding.attribute realm target "onanimationcancel"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "animationcancel")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "animationcancel" value))
+    Binding.attribute realm target "ontransitionrun"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "transitionrun")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "transitionrun" value))
+    Binding.attribute realm target "ontransitionstart"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "transitionstart")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "transitionstart" value))
+    Binding.attribute realm target "ontransitionend"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "transitionend")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "transitionend" value))
+    Binding.attribute realm target "ontransitioncancel"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "transitioncancel")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "transitioncancel" value))
+    Binding.attribute realm target "onabort"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "abort")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "abort" value))
+    Binding.attribute realm target "onauxclick"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "auxclick")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "auxclick" value))
+    Binding.attribute realm target "onbeforeinput"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "beforeinput")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "beforeinput" value))
+    Binding.attribute realm target "onbeforematch"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "beforematch")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "beforematch" value))
+    Binding.attribute realm target "onbeforetoggle"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "beforetoggle")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "beforetoggle" value))
+    Binding.attribute realm target "onblur"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "blur")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "blur" value))
+    Binding.attribute realm target "oncancel"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "cancel")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "cancel" value))
+    Binding.attribute realm target "oncanplay"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "canplay")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "canplay" value))
+    Binding.attribute realm target "oncanplaythrough"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "canplaythrough")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "canplaythrough" value))
+    Binding.attribute realm target "onchange"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "change")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "change" value))
+    Binding.attribute realm target "onclick"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "click")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "click" value))
+    Binding.attribute realm target "onclose"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "close")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "close" value))
+    Binding.attribute realm target "oncommand"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "command")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "command" value))
+    Binding.attribute realm target "oncontextlost"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "contextlost")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "contextlost" value))
+    Binding.attribute realm target "oncontextmenu"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "contextmenu")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "contextmenu" value))
+    Binding.attribute realm target "oncontextrestored"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "contextrestored")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "contextrestored" value))
+    Binding.attribute realm target "oncopy"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "copy")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "copy" value))
+    Binding.attribute realm target "oncuechange"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "cuechange")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "cuechange" value))
+    Binding.attribute realm target "oncut"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "cut")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "cut" value))
+    Binding.attribute realm target "ondblclick"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "dblclick")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "dblclick" value))
+    Binding.attribute realm target "ondrag"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "drag")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "drag" value))
+    Binding.attribute realm target "ondragend"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "dragend")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "dragend" value))
+    Binding.attribute realm target "ondragenter"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "dragenter")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "dragenter" value))
+    Binding.attribute realm target "ondragleave"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "dragleave")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "dragleave" value))
+    Binding.attribute realm target "ondragover"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "dragover")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "dragover" value))
+    Binding.attribute realm target "ondragstart"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "dragstart")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "dragstart" value))
+    Binding.attribute realm target "ondrop"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "drop")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "drop" value))
+    Binding.attribute realm target "ondurationchange"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "durationchange")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "durationchange" value))
+    Binding.attribute realm target "onemptied"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "emptied")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "emptied" value))
+    Binding.attribute realm target "onended"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "ended")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "ended" value))
+    Binding.attribute realm target "onerror"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "error")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "error" value))
+    Binding.attribute realm target "onfocus"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "focus")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "focus" value))
+    Binding.attribute realm target "onformdata"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "formdata")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "formdata" value))
+    Binding.attribute realm target "oninput"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "input")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "input" value))
+    Binding.attribute realm target "oninvalid"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "invalid")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "invalid" value))
+    Binding.attribute realm target "onkeydown"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "keydown")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "keydown" value))
+    Binding.attribute realm target "onkeypress"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "keypress")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "keypress" value))
+    Binding.attribute realm target "onkeyup"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "keyup")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "keyup" value))
+    Binding.attribute realm target "onload"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "load")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "load" value))
+    Binding.attribute realm target "onloadeddata"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "loadeddata")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "loadeddata" value))
+    Binding.attribute realm target "onloadedmetadata"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "loadedmetadata")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "loadedmetadata" value))
+    Binding.attribute realm target "onloadstart"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "loadstart")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "loadstart" value))
+    Binding.attribute realm target "onmousedown"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "mousedown")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "mousedown" value))
+    Binding.attribute realm target "onmouseenter"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "mouseenter")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "mouseenter" value))
+    Binding.attribute realm target "onmouseleave"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "mouseleave")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "mouseleave" value))
+    Binding.attribute realm target "onmousemove"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "mousemove")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "mousemove" value))
+    Binding.attribute realm target "onmouseout"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "mouseout")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "mouseout" value))
+    Binding.attribute realm target "onmouseover"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "mouseover")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "mouseover" value))
+    Binding.attribute realm target "onmouseup"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "mouseup")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "mouseup" value))
+    Binding.attribute realm target "onpaste"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "paste")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "paste" value))
+    Binding.attribute realm target "onpause"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pause")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pause" value))
+    Binding.attribute realm target "onplay"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "play")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "play" value))
+    Binding.attribute realm target "onplaying"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "playing")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "playing" value))
+    Binding.attribute realm target "onprogress"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "progress")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "progress" value))
+    Binding.attribute realm target "onratechange"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "ratechange")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "ratechange" value))
+    Binding.attribute realm target "onreset"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "reset")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "reset" value))
+    Binding.attribute realm target "onresize"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "resize")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "resize" value))
+    Binding.attribute realm target "onscroll"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "scroll")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "scroll" value))
+    Binding.attribute realm target "onscrollend"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "scrollend")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "scrollend" value))
+    Binding.attribute realm target "onsecuritypolicyviolation"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "securitypolicyviolation")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "securitypolicyviolation" value))
+    Binding.attribute realm target "onseeked"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "seeked")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "seeked" value))
+    Binding.attribute realm target "onseeking"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "seeking")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "seeking" value))
+    Binding.attribute realm target "onselect"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "select")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "select" value))
+    Binding.attribute realm target "onslotchange"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "slotchange")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "slotchange" value))
+    Binding.attribute realm target "onstalled"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "stalled")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "stalled" value))
+    Binding.attribute realm target "onsubmit"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "submit")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "submit" value))
+    Binding.attribute realm target "onsuspend"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "suspend")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "suspend" value))
+    Binding.attribute realm target "ontimeupdate"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "timeupdate")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "timeupdate" value))
+    Binding.attribute realm target "ontoggle"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "toggle")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "toggle" value))
+    Binding.attribute realm target "onvolumechange"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "volumechange")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "volumechange" value))
+    Binding.attribute realm target "onwaiting"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "waiting")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "waiting" value))
+    Binding.attribute realm target "onwebkitanimationend"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "webkitanimationend")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "webkitanimationend" value))
+    Binding.attribute realm target "onwebkitanimationiteration"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "webkitanimationiteration")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "webkitanimationiteration" value))
+    Binding.attribute realm target "onwebkitanimationstart"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "webkitanimationstart")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "webkitanimationstart" value))
+    Binding.attribute realm target "onwebkittransitionend"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "webkittransitionend")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "webkittransitionend" value))
+    Binding.attribute realm target "onwheel"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "wheel")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "wheel" value))
+    Binding.attribute realm target "onpointerover"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pointerover")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pointerover" value))
+    Binding.attribute realm target "onpointerenter"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pointerenter")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pointerenter" value))
+    Binding.attribute realm target "onpointerdown"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pointerdown")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pointerdown" value))
+    Binding.attribute realm target "onpointermove"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pointermove")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pointermove" value))
+    Binding.attribute realm target "onpointerrawupdate"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pointerrawupdate")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pointerrawupdate" value))
+    Binding.attribute realm target "onpointerup"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pointerup")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pointerup" value))
+    Binding.attribute realm target "onpointercancel"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pointercancel")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pointercancel" value))
+    Binding.attribute realm target "onpointerout"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pointerout")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pointerout" value))
+    Binding.attribute realm target "onpointerleave"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pointerleave")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pointerleave" value))
+    Binding.attribute realm target "ongotpointercapture"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "gotpointercapture")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "gotpointercapture" value))
+    Binding.attribute realm target "onlostpointercapture"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "lostpointercapture")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "lostpointercapture" value))
+    Binding.attribute realm target "onselectstart"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "selectstart")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "selectstart" value))
+    Binding.attribute realm target "onselectionchange"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "selectionchange")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "selectionchange" value))
+    Binding.attribute realm target "ongamepadconnected"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "gamepadconnected")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "gamepadconnected" value))
+    Binding.attribute realm target "ongamepaddisconnected"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "gamepaddisconnected")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "gamepaddisconnected" value))
+    Binding.attribute realm target "onafterprint"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "afterprint")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "afterprint" value))
+    Binding.attribute realm target "onbeforeprint"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "beforeprint")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "beforeprint" value))
+    Binding.attribute realm target "onbeforeunload"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "beforeunload")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "beforeunload" value))
+    Binding.attribute realm target "onhashchange"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "hashchange")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "hashchange" value))
+    Binding.attribute realm target "onlanguagechange"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "languagechange")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "languagechange" value))
+    Binding.attribute realm target "onmessage"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "message")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "message" value))
+    Binding.attribute realm target "onmessageerror"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "messageerror")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "messageerror" value))
+    Binding.attribute realm target "onoffline"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "offline")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "offline" value))
+    Binding.attribute realm target "ononline"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "online")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "online" value))
+    Binding.attribute realm target "onpagehide"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pagehide")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pagehide" value))
+    Binding.attribute realm target "onpagereveal"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pagereveal")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pagereveal" value))
+    Binding.attribute realm target "onpageshow"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pageshow")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pageshow" value))
+    Binding.attribute realm target "onpageswap"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "pageswap")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "pageswap" value))
+    Binding.attribute realm target "onpopstate"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "popstate")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "popstate" value))
+    Binding.attribute realm target "onrejectionhandled"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "rejectionhandled")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "rejectionhandled" value))
+    Binding.attribute realm target "onstorage"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "storage")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "storage" value))
+    Binding.attribute realm target "onunhandledrejection"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "unhandledrejection")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "unhandledrejection" value))
+    Binding.attribute realm target "onunload"
+        (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "unload")
+        (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "unload" value))
+
+let installHTMLElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLElement" (Some "Element") 0 (None)
+    ctx |> ignore
+    Binding.operation0 realm target "click" 0 (fun this argc ->
+        argc |> ignore
+        Browser.DomImpl.HTMLElement.click (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)
+        JsInterop.undefined ())
+    Binding.attribute realm target "onanimationstart"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "animationstart")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "animationstart" value))
+    Binding.attribute realm target "onanimationiteration"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "animationiteration")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "animationiteration" value))
+    Binding.attribute realm target "onanimationend"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "animationend")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "animationend" value))
+    Binding.attribute realm target "onanimationcancel"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "animationcancel")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "animationcancel" value))
+    Binding.attribute realm target "ontransitionrun"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "transitionrun")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "transitionrun" value))
+    Binding.attribute realm target "ontransitionstart"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "transitionstart")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "transitionstart" value))
+    Binding.attribute realm target "ontransitionend"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "transitionend")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "transitionend" value))
+    Binding.attribute realm target "ontransitioncancel"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "transitioncancel")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "transitioncancel" value))
+    Binding.attribute realm target "onabort"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "abort")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "abort" value))
+    Binding.attribute realm target "onauxclick"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "auxclick")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "auxclick" value))
+    Binding.attribute realm target "onbeforeinput"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "beforeinput")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "beforeinput" value))
+    Binding.attribute realm target "onbeforematch"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "beforematch")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "beforematch" value))
+    Binding.attribute realm target "onbeforetoggle"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "beforetoggle")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "beforetoggle" value))
+    Binding.attribute realm target "onblur"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "blur")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "blur" value))
+    Binding.attribute realm target "oncancel"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "cancel")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "cancel" value))
+    Binding.attribute realm target "oncanplay"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "canplay")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "canplay" value))
+    Binding.attribute realm target "oncanplaythrough"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "canplaythrough")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "canplaythrough" value))
+    Binding.attribute realm target "onchange"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "change")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "change" value))
+    Binding.attribute realm target "onclick"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "click")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "click" value))
+    Binding.attribute realm target "onclose"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "close")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "close" value))
+    Binding.attribute realm target "oncommand"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "command")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "command" value))
+    Binding.attribute realm target "oncontextlost"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "contextlost")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "contextlost" value))
+    Binding.attribute realm target "oncontextmenu"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "contextmenu")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "contextmenu" value))
+    Binding.attribute realm target "oncontextrestored"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "contextrestored")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "contextrestored" value))
+    Binding.attribute realm target "oncopy"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "copy")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "copy" value))
+    Binding.attribute realm target "oncuechange"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "cuechange")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "cuechange" value))
+    Binding.attribute realm target "oncut"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "cut")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "cut" value))
+    Binding.attribute realm target "ondblclick"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "dblclick")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "dblclick" value))
+    Binding.attribute realm target "ondrag"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "drag")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "drag" value))
+    Binding.attribute realm target "ondragend"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "dragend")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "dragend" value))
+    Binding.attribute realm target "ondragenter"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "dragenter")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "dragenter" value))
+    Binding.attribute realm target "ondragleave"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "dragleave")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "dragleave" value))
+    Binding.attribute realm target "ondragover"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "dragover")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "dragover" value))
+    Binding.attribute realm target "ondragstart"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "dragstart")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "dragstart" value))
+    Binding.attribute realm target "ondrop"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "drop")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "drop" value))
+    Binding.attribute realm target "ondurationchange"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "durationchange")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "durationchange" value))
+    Binding.attribute realm target "onemptied"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "emptied")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "emptied" value))
+    Binding.attribute realm target "onended"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "ended")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "ended" value))
+    Binding.attribute realm target "onerror"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "error")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "error" value))
+    Binding.attribute realm target "onfocus"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "focus")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "focus" value))
+    Binding.attribute realm target "onformdata"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "formdata")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "formdata" value))
+    Binding.attribute realm target "oninput"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "input")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "input" value))
+    Binding.attribute realm target "oninvalid"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "invalid")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "invalid" value))
+    Binding.attribute realm target "onkeydown"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "keydown")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "keydown" value))
+    Binding.attribute realm target "onkeypress"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "keypress")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "keypress" value))
+    Binding.attribute realm target "onkeyup"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "keyup")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "keyup" value))
+    Binding.attribute realm target "onload"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "load")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "load" value))
+    Binding.attribute realm target "onloadeddata"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "loadeddata")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "loadeddata" value))
+    Binding.attribute realm target "onloadedmetadata"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "loadedmetadata")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "loadedmetadata" value))
+    Binding.attribute realm target "onloadstart"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "loadstart")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "loadstart" value))
+    Binding.attribute realm target "onmousedown"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "mousedown")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "mousedown" value))
+    Binding.attribute realm target "onmouseenter"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "mouseenter")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "mouseenter" value))
+    Binding.attribute realm target "onmouseleave"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "mouseleave")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "mouseleave" value))
+    Binding.attribute realm target "onmousemove"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "mousemove")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "mousemove" value))
+    Binding.attribute realm target "onmouseout"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "mouseout")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "mouseout" value))
+    Binding.attribute realm target "onmouseover"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "mouseover")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "mouseover" value))
+    Binding.attribute realm target "onmouseup"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "mouseup")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "mouseup" value))
+    Binding.attribute realm target "onpaste"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "paste")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "paste" value))
+    Binding.attribute realm target "onpause"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "pause")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "pause" value))
+    Binding.attribute realm target "onplay"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "play")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "play" value))
+    Binding.attribute realm target "onplaying"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "playing")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "playing" value))
+    Binding.attribute realm target "onprogress"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "progress")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "progress" value))
+    Binding.attribute realm target "onratechange"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "ratechange")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "ratechange" value))
+    Binding.attribute realm target "onreset"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "reset")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "reset" value))
+    Binding.attribute realm target "onresize"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "resize")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "resize" value))
+    Binding.attribute realm target "onscroll"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "scroll")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "scroll" value))
+    Binding.attribute realm target "onscrollend"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "scrollend")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "scrollend" value))
+    Binding.attribute realm target "onsecuritypolicyviolation"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "securitypolicyviolation")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "securitypolicyviolation" value))
+    Binding.attribute realm target "onseeked"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "seeked")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "seeked" value))
+    Binding.attribute realm target "onseeking"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "seeking")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "seeking" value))
+    Binding.attribute realm target "onselect"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "select")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "select" value))
+    Binding.attribute realm target "onslotchange"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "slotchange")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "slotchange" value))
+    Binding.attribute realm target "onstalled"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "stalled")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "stalled" value))
+    Binding.attribute realm target "onsubmit"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "submit")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "submit" value))
+    Binding.attribute realm target "onsuspend"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "suspend")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "suspend" value))
+    Binding.attribute realm target "ontimeupdate"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "timeupdate")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "timeupdate" value))
+    Binding.attribute realm target "ontoggle"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "toggle")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "toggle" value))
+    Binding.attribute realm target "onvolumechange"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "volumechange")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "volumechange" value))
+    Binding.attribute realm target "onwaiting"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "waiting")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "waiting" value))
+    Binding.attribute realm target "onwebkitanimationend"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "webkitanimationend")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "webkitanimationend" value))
+    Binding.attribute realm target "onwebkitanimationiteration"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "webkitanimationiteration")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "webkitanimationiteration" value))
+    Binding.attribute realm target "onwebkitanimationstart"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "webkitanimationstart")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "webkitanimationstart" value))
+    Binding.attribute realm target "onwebkittransitionend"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "webkittransitionend")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "webkittransitionend" value))
+    Binding.attribute realm target "onwheel"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "wheel")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "wheel" value))
+    Binding.attribute realm target "onpointerover"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "pointerover")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "pointerover" value))
+    Binding.attribute realm target "onpointerenter"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "pointerenter")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "pointerenter" value))
+    Binding.attribute realm target "onpointerdown"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "pointerdown")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "pointerdown" value))
+    Binding.attribute realm target "onpointermove"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "pointermove")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "pointermove" value))
+    Binding.attribute realm target "onpointerrawupdate"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "pointerrawupdate")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "pointerrawupdate" value))
+    Binding.attribute realm target "onpointerup"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "pointerup")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "pointerup" value))
+    Binding.attribute realm target "onpointercancel"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "pointercancel")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "pointercancel" value))
+    Binding.attribute realm target "onpointerout"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "pointerout")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "pointerout" value))
+    Binding.attribute realm target "onpointerleave"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "pointerleave")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "pointerleave" value))
+    Binding.attribute realm target "ongotpointercapture"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "gotpointercapture")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "gotpointercapture" value))
+    Binding.attribute realm target "onlostpointercapture"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "lostpointercapture")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "lostpointercapture" value))
+    Binding.attribute realm target "onselectstart"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "selectstart")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "selectstart" value))
+    Binding.attribute realm target "onselectionchange"
+        (fun this -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.getHandler this "selectionchange")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this); Events.setHandler this "selectionchange" value))
+
+let installHTMLBodyElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLBodyElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "ongamepadconnected"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "gamepadconnected")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "gamepadconnected" value))
+    Binding.attribute realm target "ongamepaddisconnected"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "gamepaddisconnected")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "gamepaddisconnected" value))
+    Binding.attribute realm target "onafterprint"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "afterprint")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "afterprint" value))
+    Binding.attribute realm target "onbeforeprint"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "beforeprint")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "beforeprint" value))
+    Binding.attribute realm target "onbeforeunload"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "beforeunload")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "beforeunload" value))
+    Binding.attribute realm target "onhashchange"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "hashchange")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "hashchange" value))
+    Binding.attribute realm target "onlanguagechange"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "languagechange")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "languagechange" value))
+    Binding.attribute realm target "onmessage"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "message")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "message" value))
+    Binding.attribute realm target "onmessageerror"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "messageerror")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "messageerror" value))
+    Binding.attribute realm target "onoffline"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "offline")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "offline" value))
+    Binding.attribute realm target "ononline"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "online")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "online" value))
+    Binding.attribute realm target "onpagehide"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "pagehide")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "pagehide" value))
+    Binding.attribute realm target "onpagereveal"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "pagereveal")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "pagereveal" value))
+    Binding.attribute realm target "onpageshow"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "pageshow")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "pageshow" value))
+    Binding.attribute realm target "onpageswap"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "pageswap")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "pageswap" value))
+    Binding.attribute realm target "onpopstate"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "popstate")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "popstate" value))
+    Binding.attribute realm target "onrejectionhandled"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "rejectionhandled")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "rejectionhandled" value))
+    Binding.attribute realm target "onstorage"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "storage")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "storage" value))
+    Binding.attribute realm target "onunhandledrejection"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "unhandledrejection")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "unhandledrejection" value))
+    Binding.attribute realm target "onunload"
+        (fun this -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.getHandler this "unload")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLBodyElement" Browser.DomImpl.HTMLBodyElement.is this); Events.setHandler this "unload" value))
+
+let installHTMLButtonElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLButtonElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "form"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLButtonElement.get_form (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
+        None
+    Binding.attribute realm target "formNoValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLButtonElement.get_formNoValidate (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLButtonElement.set_formNoValidate ctx (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "willValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLButtonElement.get_willValidate (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
+        None
+    Binding.attribute realm target "validity"
+        (fun this -> Browser.DomImpl.HTMLButtonElement.get_validity (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this))
+        None
+    Binding.attribute realm target "validationMessage"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLButtonElement.get_validationMessage (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
+        None
+    Binding.operation0 realm target "checkValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLButtonElement.checkValidity (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
+    Binding.operation0 realm target "reportValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLButtonElement.reportValidity (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
+    Binding.operation1 realm target "setCustomValidity" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLButtonElement" "setCustomValidity" 1 argc
+        Browser.DomImpl.HTMLButtonElement.setCustomValidity (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this) (Binding.toDOMString a0)
+        JsInterop.undefined ())
+
+let installHTMLDialogElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLDialogElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "open"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLDialogElement.get_open (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.set_open ctx (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "returnValue"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLDialogElement.get_returnValue (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this)))
+        (Some (fun this value -> Browser.DomImpl.HTMLDialogElement.set_returnValue (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this) (Binding.toDOMString value)))
+    Binding.operation0 realm target "show" 0 (fun this argc ->
+        argc |> ignore
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.show ctx (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this))
+        JsInterop.undefined ())
+    Binding.operation0 realm target "showModal" 0 (fun this argc ->
+        argc |> ignore
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.showModal ctx (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this))
+        JsInterop.undefined ())
+    Binding.operation1 realm target "close" 0 (fun this argc a0 ->
+        argc |> ignore
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.close (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this) (let v = a0 in if Binding.isUndefined v then None else Some (Binding.toDOMString v)))
+        JsInterop.undefined ())
+    Binding.operation1 realm target "requestClose" 0 (fun this argc a0 ->
+        argc |> ignore
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.requestClose (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this) (let v = a0 in if Binding.isUndefined v then None else Some (Binding.toDOMString v)))
+        JsInterop.undefined ())
+
+let installHTMLFormElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLFormElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "noValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLFormElement.get_noValidate (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_noValidate ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (JsInterop.toBoolean value))))
+    Binding.operation0 realm target "submit" 0 (fun this argc ->
+        argc |> ignore
+        Browser.DomImpl.HTMLFormElement.submit (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)
+        JsInterop.undefined ())
+    Binding.operation1 realm target "requestSubmit" 0 (fun this argc a0 ->
+        argc |> ignore
+        Browser.DomImpl.HTMLFormElement.requestSubmit (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (let v = a0 in if Binding.isUndefined v then None else (Binding.toNullableNode "HTMLElement" Browser.DomImpl.HTMLElement.is v))
+        JsInterop.undefined ())
+    Binding.operation0 realm target "reset" 0 (fun this argc ->
+        argc |> ignore
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.reset (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this))
+        JsInterop.undefined ())
+    Binding.operation0 realm target "checkValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLFormElement.checkValidity (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+    Binding.operation0 realm target "reportValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLFormElement.reportValidity (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+
+let installHTMLFrameSetElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLFrameSetElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "ongamepadconnected"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "gamepadconnected")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "gamepadconnected" value))
+    Binding.attribute realm target "ongamepaddisconnected"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "gamepaddisconnected")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "gamepaddisconnected" value))
+    Binding.attribute realm target "onafterprint"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "afterprint")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "afterprint" value))
+    Binding.attribute realm target "onbeforeprint"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "beforeprint")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "beforeprint" value))
+    Binding.attribute realm target "onbeforeunload"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "beforeunload")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "beforeunload" value))
+    Binding.attribute realm target "onhashchange"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "hashchange")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "hashchange" value))
+    Binding.attribute realm target "onlanguagechange"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "languagechange")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "languagechange" value))
+    Binding.attribute realm target "onmessage"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "message")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "message" value))
+    Binding.attribute realm target "onmessageerror"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "messageerror")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "messageerror" value))
+    Binding.attribute realm target "onoffline"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "offline")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "offline" value))
+    Binding.attribute realm target "ononline"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "online")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "online" value))
+    Binding.attribute realm target "onpagehide"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "pagehide")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "pagehide" value))
+    Binding.attribute realm target "onpagereveal"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "pagereveal")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "pagereveal" value))
+    Binding.attribute realm target "onpageshow"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "pageshow")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "pageshow" value))
+    Binding.attribute realm target "onpageswap"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "pageswap")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "pageswap" value))
+    Binding.attribute realm target "onpopstate"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "popstate")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "popstate" value))
+    Binding.attribute realm target "onrejectionhandled"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "rejectionhandled")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "rejectionhandled" value))
+    Binding.attribute realm target "onstorage"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "storage")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "storage" value))
+    Binding.attribute realm target "onunhandledrejection"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "unhandledrejection")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "unhandledrejection" value))
+    Binding.attribute realm target "onunload"
+        (fun this -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.getHandler this "unload")
+        (Some (fun this value -> ignore (Binding.receiver "HTMLFrameSetElement" Browser.DomImpl.HTMLFrameSetElement.is this); Events.setHandler this "unload" value))
+
+let installHTMLInputElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLInputElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "defaultChecked"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_defaultChecked (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_defaultChecked ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "checked"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_checked (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Browser.DomImpl.HTMLInputElement.set_checked (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value)))
+    Binding.attribute realm target "form"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLInputElement.get_form (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        None
+    Binding.attribute realm target "formNoValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_formNoValidate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_formNoValidate ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "indeterminate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_indeterminate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Browser.DomImpl.HTMLInputElement.set_indeterminate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value)))
+    Binding.attribute realm target "maxLength"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLInputElement.get_maxLength (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_maxLength ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toLong value))))
+    Binding.attribute realm target "minLength"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLInputElement.get_minLength (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_minLength ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toLong value))))
+    Binding.attribute realm target "defaultValue"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLInputElement.get_defaultValue (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_defaultValue ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "value"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLInputElement.get_value (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_value ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toDOMStringLegacyNull value))))
+    Binding.attribute realm target "willValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_willValidate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        None
+    Binding.attribute realm target "validity"
+        (fun this -> Browser.DomImpl.HTMLInputElement.get_validity (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this))
+        None
+    Binding.attribute realm target "validationMessage"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLInputElement.get_validationMessage (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+        None
+    Binding.operation0 realm target "checkValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.checkValidity (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+    Binding.operation0 realm target "reportValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.reportValidity (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
+    Binding.operation1 realm target "setCustomValidity" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLInputElement" "setCustomValidity" 1 argc
+        Browser.DomImpl.HTMLInputElement.setCustomValidity (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toDOMString a0)
+        JsInterop.undefined ())
+
+let installHTMLOptionElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLOptionElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "form"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLOptionElement.get_form (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        None
+    Binding.attribute realm target "label"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLOptionElement.get_label (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_label ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "defaultSelected"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLOptionElement.get_defaultSelected (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_defaultSelected ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "selected"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLOptionElement.get_selected (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_selected (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "value"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLOptionElement.get_value (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_value ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "text"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLOptionElement.get_text (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_text ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "index"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLOptionElement.get_index (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
+        None
+
+let installHTMLSelectElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLSelectElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "form"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLSelectElement.get_form (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        None
+    Binding.attribute realm target "type"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLSelectElement.get_type (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        None
+    Binding.attribute realm target "options"
+        (fun this -> Browser.DomImpl.HTMLSelectElement.get_options (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this))
+        None
+    Binding.attribute realm target "length"
+        (fun this -> Binding.ofInt64 (Browser.DomImpl.HTMLSelectElement.get_length (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLSelectElement.set_length (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toUnsignedLong value))))
+    Binding.operation1 realm target "item" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLSelectElement" "item" 1 argc
+        Binding.ofNodeOption (Browser.DomImpl.HTMLSelectElement.item (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toUnsignedLong a0)))
+    Binding.operation1 realm target "namedItem" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLSelectElement" "namedItem" 1 argc
+        Binding.ofNodeOption (Browser.DomImpl.HTMLSelectElement.namedItem (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toDOMString a0)))
+    Binding.operation2 realm target "add" 1 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "HTMLSelectElement" "add" 1 argc
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLSelectElement.add (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) a0 a1)
+        JsInterop.undefined ())
+    Binding.attribute realm target "selectedOptions"
+        (fun this -> Browser.DomImpl.HTMLSelectElement.get_selectedOptions (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this))
+        None
+    Binding.attribute realm target "selectedIndex"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLSelectElement.get_selectedIndex (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLSelectElement.set_selectedIndex (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toLong value))))
+    Binding.attribute realm target "value"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLSelectElement.get_value (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLSelectElement.set_value (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "willValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLSelectElement.get_willValidate (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        None
+    Binding.attribute realm target "validity"
+        (fun this -> Browser.DomImpl.HTMLSelectElement.get_validity (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this))
+        None
+    Binding.attribute realm target "validationMessage"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLSelectElement.get_validationMessage (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+        None
+    Binding.operation0 realm target "checkValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLSelectElement.checkValidity (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+    Binding.operation0 realm target "reportValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLSelectElement.reportValidity (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this)))
+    Binding.operation1 realm target "setCustomValidity" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLSelectElement" "setCustomValidity" 1 argc
+        Browser.DomImpl.HTMLSelectElement.setCustomValidity (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toDOMString a0)
+        JsInterop.undefined ())
+
+let installHTMLTextAreaElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLTextAreaElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "form"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLTextAreaElement.get_form (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        None
+    Binding.attribute realm target "maxLength"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLTextAreaElement.get_maxLength (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLTextAreaElement.set_maxLength ctx (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toLong value))))
+    Binding.attribute realm target "minLength"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLTextAreaElement.get_minLength (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLTextAreaElement.set_minLength ctx (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toLong value))))
+    Binding.attribute realm target "type"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLTextAreaElement.get_type (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        None
+    Binding.attribute realm target "defaultValue"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLTextAreaElement.get_defaultValue (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLTextAreaElement.set_defaultValue ctx (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "value"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLTextAreaElement.get_value (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        (Some (fun this value -> Browser.DomImpl.HTMLTextAreaElement.set_value (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toDOMStringLegacyNull value)))
+    Binding.attribute realm target "textLength"
+        (fun this -> Binding.ofInt64 (Browser.DomImpl.HTMLTextAreaElement.get_textLength (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        None
+    Binding.attribute realm target "willValidate"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLTextAreaElement.get_willValidate (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        None
+    Binding.attribute realm target "validity"
+        (fun this -> Browser.DomImpl.HTMLTextAreaElement.get_validity (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this))
+        None
+    Binding.attribute realm target "validationMessage"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLTextAreaElement.get_validationMessage (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+        None
+    Binding.operation0 realm target "checkValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLTextAreaElement.checkValidity (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+    Binding.operation0 realm target "reportValidity" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofBoolean (Browser.DomImpl.HTMLTextAreaElement.reportValidity (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
+    Binding.operation1 realm target "setCustomValidity" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "HTMLTextAreaElement" "setCustomValidity" 1 argc
+        Browser.DomImpl.HTMLTextAreaElement.setCustomValidity (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toDOMString a0)
+        JsInterop.undefined ())
+
 /// Installs the interfaces of this specification, parents first.
 let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installCustomElementRegistry realm ctx
+    installValidityState realm ctx
+    installErrorEvent realm ctx
+    installFormDataEvent realm ctx
+    installHashChangeEvent realm ctx
+    installHTMLOptionsCollection realm ctx
+    installMessageEvent realm ctx
+    installPageTransitionEvent realm ctx
+    installPopStateEvent realm ctx
+    installPromiseRejectionEvent realm ctx
+    installSubmitEvent realm ctx
+    installWindow realm ctx
+    installHTMLElement realm ctx
+    installHTMLBodyElement realm ctx
+    installHTMLButtonElement realm ctx
+    installHTMLDialogElement realm ctx
+    installHTMLFormElement realm ctx
+    installHTMLFrameSetElement realm ctx
+    installHTMLInputElement realm ctx
+    installHTMLOptionElement realm ctx
+    installHTMLSelectElement realm ctx
+    installHTMLTextAreaElement realm ctx

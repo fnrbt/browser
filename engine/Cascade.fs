@@ -1129,6 +1129,21 @@ let private hasClassToken (classes: string) (token: string) =
 /// pseudo-classes (:nth-child, :first-child, :empty, :root, …) work inside these
 /// functional pseudos; pass None/None where that context is unavailable (e.g. when
 /// scanning :has() descendants, whose positions are not tracked).
+/// :checked: checked checkboxes and radio buttons, selected options. The control's state is
+/// under " checked" in an element projected from the live tree (MutableDom.selectorAttrs); an
+/// element without it has its defaults (the checked and selected attributes).
+let private matchesChecked (elem: Element) =
+    let tag = Dom.Node.tagName elem
+    let state flag =
+        match htmlAttr " checked" elem with
+        | Some v -> v = "1"
+        | None -> htmlAttr flag elem |> Option.isSome
+    if tag = "option" then state "selected"
+    elif tag = "input" then
+        let inputType = (htmlAttr "type" elem |> Option.defaultValue "").ToLowerInvariant()
+        (inputType = "checkbox" || inputType = "radio") && state "checked"
+    else false
+
 let matchesSimpleSelectorCtx (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (simpleSelector: CssParser.SimpleSelector) : bool =
     match simpleSelector with
     | CssParser.SElement tag -> matchesSimple elem tag
@@ -1151,11 +1166,7 @@ let matchesSimpleSelectorCtx (elem: Element) (interactiveState: MutableDom.Inter
             match interactiveState with Some state -> state.IsFocused | None -> false
         | CssParser.Active ->
             match interactiveState with Some state -> state.IsActive | None -> false
-        | CssParser.Checked ->
-            let tag = Dom.Node.tagName elem
-            let inputType = htmlAttr "type" elem |> Option.defaultValue ""
-            let hasChecked = htmlAttr "checked" elem |> Option.isSome
-            tag = "input" && (inputType = "checkbox" || inputType = "radio") && hasChecked
+        | CssParser.Checked -> matchesChecked elem
         | CssParser.Disabled ->
             htmlAttr "disabled" elem |> Option.isSome
         | CssParser.Enabled ->
@@ -1476,12 +1487,7 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 let tag = Dom.Node.tagName elem
                 let hasHref = htmlAttr "href" elem |> Option.isSome
                 tag = "a" && hasHref
-            | CssParser.Checked ->
-                // :checked matches checked checkboxes and radios
-                let tag = Dom.Node.tagName elem
-                let inputType = htmlAttr "type" elem |> Option.defaultValue ""
-                let hasChecked = htmlAttr "checked" elem |> Option.isSome
-                tag = "input" && (inputType = "checkbox" || inputType = "radio") && hasChecked
+            | CssParser.Checked -> matchesChecked elem
             | CssParser.Indeterminate ->
                 // :indeterminate matches indeterminate checkboxes, radios without a selected option, or progress without value
                 let tag = Dom.Node.tagName elem

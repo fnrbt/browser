@@ -8,7 +8,7 @@ open Browser.DomBindings.Collections
 
 let receiver (value: JsValue) =
     match stateOf value with
-    | Some state when state.Kind >= Kind.children && state.Kind <= Kind.byClassName -> Some state
+    | Some state when isHtmlCollection state -> Some state
     | _ -> None
 
 let get_length (self: CollectionState) = int64 (length self)

@@ -997,7 +997,7 @@ let resourceCheckpoint (doc: Document) =
        && doc.DeferredScripts.Count = 0 && doc.ResourceEvents.Count = 0
        && doc.LifecycleEvents.Count = 0 && not doc.DomContentLoaded then
         doc.DomContentLoaded <- true
-        doc.LifecycleEvents.Add { Target = Some doc.DocumentNode; EventType = "DOMContentLoaded"; Bubbles = false }
+        doc.LifecycleEvents.Add { Target = Some doc.DocumentNode; EventType = "DOMContentLoaded"; Bubbles = true }
     if doc.ParserFinished && doc.DomContentLoaded && doc.BlockingScript.IsNone
        && doc.RunningScript.IsNone && doc.AsyncScripts.Count = 0 && doc.DynamicScripts.Count = 0
        && doc.DeferredScripts.Count = 0 && doc.PendingImages.IsEmpty
@@ -1397,7 +1397,7 @@ let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) la
                 | CommentNode text -> Dom.Comment text
                 | ElementNode (tag, attrs, _, _) ->
                     let children = if deep then MutableDom.effectiveChildren node |> List.map project else []
-                    Dom.Element (tag, node.namespaceKind, Map.toList attrs, children)
+                    Dom.Element (tag, node.namespaceKind, Map.toList (MutableDom.selectorAttrs node attrs), children)
             projections.[node.id] <- elem
             elem
     let tag (node: DomNode) =
@@ -1764,7 +1764,29 @@ let private fragmentPosition (doc: Document) fragment =
     match doc.Layout with Some root -> walk 0.0 0.0 root | None -> ()
     found
 
-let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (dispatch: DomNode -> DomNode option -> string -> bool -> bool -> bool) event : VmWire.InputResult =
+/// Follows a link's href: a fragment scrolls (and becomes the URL's fragment), anything else is
+/// a navigation. What it asks of the host: the URL to navigate to, the position to scroll to.
+let followHyperlink (doc: Document) (node: DomNode option) : string option * float option =
+    let url = href node
+    if url = "" then None, None
+    elif url.StartsWith("#") then
+        let scroll = if url.Length = 1 then Some 0.0 else fragmentPosition doc (url.Substring(1))
+        // Same-document navigation: the URL takes the new fragment (hash routers
+        // such as TodoMVC's read location.hash on hashchange).
+        let hashAt = doc.Url.IndexOf('#')
+        let absolute = (if hashAt >= 0 then doc.Url.Substring(0, hashAt) else doc.Url) + url
+        if absolute <> doc.Url then
+            doc.Url <- absolute
+            doc.LocationParts <- None
+            doc.HashChanged <- true
+        None, scroll
+    else Some (doc.Host.Resolve (documentBaseUrl doc) url), None
+
+/// An input event. `domActivation`: the DOM's dispatch runs the activation behaviour of a click
+/// (a checkbox's toggle, a link) itself, and `implicitSubmit` a form's implicit submission
+/// (Enter in a field); otherwise this does what it can.
+let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: bool) (implicitSubmit: DomNode -> unit)
+                    (dispatch: DomNode -> DomNode option -> string -> bool -> bool -> bool) event : VmWire.InputResult =
     ignore (ensureLayout "input" doc)
     layoutReady ()
     let invalidationVersion = doc.InvalidationVersion
@@ -1780,20 +1802,10 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (dispatch: DomNo
             | _ -> n
         | None -> doc.DocumentNode
     let activate node =
-        let url = href node
-        if url <> "" then
-            if url.StartsWith("#") then
-                if url.Length = 1 then scroll <- Some 0.0
-                else scroll <- fragmentPosition doc (url.Substring(1))
-                // Same-document navigation: the URL takes the new fragment (hash routers
-                // such as TodoMVC's read location.hash on hashchange).
-                let hashAt = doc.Url.IndexOf('#')
-                let absolute = (if hashAt >= 0 then doc.Url.Substring(0, hashAt) else doc.Url) + url
-                if absolute <> doc.Url then
-                    doc.Url <- absolute
-                    doc.LocationParts <- None
-                    doc.HashChanged <- true
-            else navigate <- Some (doc.Host.Resolve (documentBaseUrl doc) url)
+        match followHyperlink doc node with
+        | Some url, _ -> navigate <- Some url
+        | None, Some y -> scroll <- Some y
+        | None, None -> ()
     let rec activeChain value (node: MutableDom.DomNode) =
         MutableDom.setActive node value
         match node.parent with
@@ -1886,14 +1898,14 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (dispatch: DomNo
             // listener sees the new state) and back if the click is cancelled.
             let toggled =
                 match clickNode.kind with
-                | MutableDom.ElementNode ("input", attrs, _, _) when not (Map.containsKey "disabled" attrs) ->
+                | MutableDom.ElementNode ("input", attrs, _, _) when not domActivation && not (Map.containsKey "disabled" attrs) ->
                     let kind = (Map.tryFind "type" attrs |> Option.defaultValue "").ToLowerInvariant()
-                    let was = Map.containsKey "checked" attrs
+                    let was = MutableDom.isChecked clickNode
                     if kind = "checkbox" then
-                        (if was then MutableDom.removeAttribute clickNode "checked" else MutableDom.setAttribute clickNode "checked" "")
+                        MutableDom.setCheckedness clickNode (not was) true
                         Some was
                     elif kind = "radio" && not was then
-                        MutableDom.setAttribute clickNode "checked" ""
+                        MutableDom.setCheckedness clickNode true true
                         Some was
                     else None
                 | _ -> None
@@ -1901,13 +1913,13 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (dispatch: DomNo
             match toggled with
             | Some was ->
                 if not allowed then
-                    (if was then MutableDom.setAttribute clickNode "checked" "" else MutableDom.removeAttribute clickNode "checked")
+                    MutableDom.setCheckedness clickNode was true
                 else
                     ignore (dispatch clickNode None "input" true false)
                     ignore (dispatch clickNode None "change" true false)
                 changed true
             | None -> ()
-            if allowed && doc.PressedLink.IsSome && sameNode doc.PressedLink linkTarget then
+            if not domActivation && allowed && doc.PressedLink.IsSome && sameNode doc.PressedLink linkTarget then
                 activate linkTarget
         doc.PressedTarget <- None
         doc.PressedLink <- None
@@ -1964,10 +1976,10 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (dispatch: DomNo
                 changed (setFocus doc dispatch (Some (List.item next nodes)))
                 handled <- true
         elif allowDefault && not ctrl && isTextInput doc.Focused then
-            // Text entry: the VM DOM has no separate form state, the value attribute is the
-            // value (what the page's input.value reads and writes). The caret is at the end.
+            // Text entry sets the control's value (and its dirty value flag), what the page's
+            // input.value reads. The caret is at the end.
             let node = doc.Focused.Value
-            let current = MutableDom.getAttribute node "value" |> Option.defaultValue ""
+            let current = MutableDom.controlEditText node
             let edited =
                 if key = "Backspace" then
                     if current.Length = 0 then None
@@ -1977,7 +1989,7 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (dispatch: DomNo
                 else None
             match edited with
             | Some value ->
-                MutableDom.setAttribute node "value" value
+                MutableDom.editControlValue node value
                 ignore (dispatch node None "input" true false)
                 changed true
                 handled <- true
@@ -1990,11 +2002,13 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (dispatch: DomNo
                         | Some v -> form v.parent
                         | None -> None
                     match form node.parent with
+                    | Some f when domActivation -> implicitSubmit f; handled <- true
                     | Some f -> ignore (dispatch f None "submit" true true); handled <- true
                     | None -> ()
         elif allowDefault && key = "Enter" then
             let target = link doc.Focused
             match target with
+            | Some n when domActivation -> ignore (dispatch n None "click" true true); handled <- true
             | Some n when dispatch n None "click" true true -> activate target; handled <- true
             | _ -> ()
     if doc.InvalidationVersion <> invalidationVersion then
@@ -2008,4 +2022,4 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (dispatch: DomNo
       Navigate = navigate; ScrollY = scroll; Clipboard = clipboard }
 
 let input (doc: Document) event =
-    inputWithEvents doc ignore (fun _ _ _ _ _ -> true) event
+    inputWithEvents doc ignore false ignore (fun _ _ _ _ _ -> true) event
