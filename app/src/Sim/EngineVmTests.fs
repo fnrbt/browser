@@ -378,9 +378,9 @@ let runSiblingWalks () =
                 c.nextSibling !== null || b.previousSibling !== null || b.nextSibling !== a ||
                 a.previousSibling !== b || a.nextSibling !== null) return false;
             p.textContent = '';
+            // childNodes and children are live (DOM): empty once the children are gone.
             return p.firstChild === null && a.previousSibling === null && b.nextSibling === null &&
-                all.length === 4 && all[0] === a && all[1] === t && all[2] === c && all[3] === b &&
-                elements.length === 2 && elements[0] === a && elements[1] === b;
+                all.length === 0 && all[0] === undefined && elements.length === 0 && elements[0] === undefined;
         }
         document.title = linksOK() ? 'links-ok' : 'links-failed';
         </script></body>"""
