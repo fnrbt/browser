@@ -1,0 +1,22 @@
+heavy: slot 2, cap 8 GiB: dotnet app/bin/Debug/net10.0/App.dll --suspend-conformance-test
+
+Suspension conformance gate (tier: HL/CPS optimizing)
+==========================================
+[snapshot] shared code image: 1 segment(s), 5.7 MB mapped read-only at 0x560000000000 from /home/dizzy/Dev/browser-jsgaps3/app/bin/Debug/net10.0/js-runtime-blv4.snap; private code at 0x560000600000; 198 import slots (175 filled at registration)
+[snapshot] loaded /home/dizzy/Dev/browser-jsgaps3/app/bin/Debug/net10.0/js-runtime-blv4.snap
+Heap initialized. AllocPtr = 0x5000000005D8, HeapBase = 0x5000000005D0, ContextBase = 0x500000000000
+[jit-region] exec base = 0x560000600000
+  compiled native_microtask_checkpoint_managed (459 bytes) @ 0x560000600000
+  compiled microtask_checkpoint (443 bytes) @ 0x5600006001CB
+[init] heap+jit=49ms builtins=0ms ic=10ms prelude=0ms total=59ms
+[snapshot] restored QuoteLang runtime extension thunks=15
+Unhandled exception. System.IO.FileNotFoundException: Could not find file '/home/dizzy/Dev/browser-jsgaps3/ext.js'.
+File name: '/home/dizzy/Dev/browser-jsgaps3/ext.js'
+   at Interop.ThrowExceptionForIoErrno(ErrorInfo errorInfo, String path, Boolean isDirError)
+   at Microsoft.Win32.SafeHandles.SafeFileHandle.Open(String path, OpenFlags flags, Int32 mode, Boolean failForSymlink, Boolean& wasSymlink, Func`4 createOpenException)
+   at Microsoft.Win32.SafeHandles.SafeFileHandle.Open(String fullPath, FileMode mode, FileAccess access, FileShare share, FileOptions options, Int64 preallocationSize, UnixFileMode openPermissions, Int64& fileLength, UnixFileMode& filePermissions, Boolean failForSymlink, Boolean& wasSymlink, Func`4 createOpenException)
+   at System.IO.Strategies.OSFileStreamStrategy..ctor(String path, FileMode mode, FileAccess access, FileShare share, FileOptions options, Int64 preallocationSize, Nullable`1 unixCreateMode)
+   at System.IO.StreamReader.ValidateArgsAndOpenPath(String path, Int32 bufferSize)
+   at System.IO.File.ReadAllText(String path, Encoding encoding)
+   at App.Sim.SuspendConformanceTests.runAll() in /home/dizzy/Dev/browser-jsgaps3/app/src/Sim/SuspendConformanceTests.fs:line 1858
+   at App.Main.main(String[] argv) in /home/dizzy/Dev/browser-jsgaps3/app/src/Main.fs:line 550

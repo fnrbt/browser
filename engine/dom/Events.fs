@@ -1259,6 +1259,52 @@ let consoleError (error: JsValue) =
             JsInterop.setIndex args 0 error
             JsInterop.invokeCatching errorFn console args w.Swallow |> ignore
 
+/// Where an error was made, from the first frame of its `stack` ("    at f (url:line:col)" or
+/// "    at url:line:col", as the engine writes it): (url, line, column).
+let private errorPosition (error: JsValue) : (string * int * int) option =
+    if JsInterop.valueKind error <> 7 then None
+    else
+        let stack = JsInterop.get error "stack"
+        if JsInterop.valueKind stack <> 5 then None
+        else
+            let text = JsInterop.toString stack
+            // The first frame line: after the first "\n    at ".
+            let mutable start = -1
+            let mutable i = 0
+            while start < 0 && i + 8 <= text.Length do
+                if text.[i] = '\n' && text.[i + 1] = ' ' && text.[i + 2] = ' ' && text.[i + 3] = ' ' && text.[i + 4] = ' '
+                   && text.[i + 5] = 'a' && text.[i + 6] = 't' && text.[i + 7] = ' ' then start <- i + 8
+                i <- i + 1
+            if start < 0 then None
+            else
+                let mutable stop = start
+                while stop < text.Length && text.[stop] <> '\n' do stop <- stop + 1
+                // "name (place)" or "place"; place is url:line:column, the url possibly holding colons.
+                let mutable first = start
+                let mutable last = stop
+                if last > first && text.[last - 1] = ')' then
+                    let mutable p = last - 1
+                    while p > first && text.[p] <> '(' do p <- p - 1
+                    if text.[p] = '(' then
+                        first <- p + 1
+                        last <- last - 1
+                let mutable lastColon = last - 1
+                while lastColon > first && text.[lastColon] <> ':' do lastColon <- lastColon - 1
+                let mutable beforeColon = lastColon - 1
+                while beforeColon > first && text.[beforeColon] <> ':' do beforeColon <- beforeColon - 1
+                let number (from: int) (until: int) =
+                    let mutable value = 0
+                    let mutable ok = until > from
+                    for k in from .. until - 1 do
+                        let c = text.[k]
+                        if c >= '0' && c <= '9' then value <- value * 10 + (int c - int '0') else ok <- false
+                    if ok then Some value else None
+                if beforeColon <= first || text.[beforeColon] <> ':' || text.[lastColon] <> ':' then None
+                else
+                    match number (beforeColon + 1) lastColon, number (lastColon + 1) last with
+                    | Some l, Some c -> Some (text.Substring(first, beforeColon - first), l, c)
+                    | _ -> None
+
 /// "Report an exception" (HTML §8.1.4.6): an ErrorEvent at the window with the error's
 /// message, the script's URL and position (0 when not known) and the error; window.onerror
 /// gets them as its five arguments and cancels the event by returning true. Not canceled, the
@@ -1278,6 +1324,15 @@ let reportException (error: JsValue) (filename: string) (lineno: int) (colno: in
             let init = JsInterop.newObject ()
             JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
             JsInterop.set init "message" (JsInterop.ofString message)
+            // A script's error with no position given (0): where in that script the error was
+            // made, from the first frame of its stack (errorPosition). reportError has no
+            // script location ("", 0, 0).
+            let lineno, colno =
+                if lineno <> 0 || filename = "" then lineno, colno
+                else
+                    match errorPosition error with
+                    | Some (url, line, column) when url = filename -> line, column
+                    | _ -> lineno, colno
             JsInterop.set init "filename" (JsInterop.ofString filename)
             JsInterop.set init "lineno" (JsInterop.ofInt lineno)
             JsInterop.set init "colno" (JsInterop.ofInt colno)
