@@ -401,6 +401,10 @@ let cases : Case list =
     c "plain-shared-semantics" "template-object-per-site-and-frozen" """function t(s){ return s } var a=t`x`, b=t`x`; function g(){ return t`y` } log([a===b, g()===g(), Object.isFrozen(a), a.raw[0]].join()); var objs=[]; for(var i=0;i<2;i++) objs.push(t`a${i}b`); log([objs[0]===objs[1], Object.isFrozen(objs[0].raw), Object.getOwnPropertyDescriptor(objs[0],"raw").enumerable].join())""" "false,true,true,x,true,true,false"
     c "plain-shared-semantics" "script-var-and-function-are-non-configurable" """var gv=1; function gf(){} var d=Object.getOwnPropertyDescriptor(globalThis,"gv"); var e=Object.getOwnPropertyDescriptor(globalThis,"gf"); log([d&&d.configurable, e&&e.configurable, delete globalThis.gv].join())""" "false,false,false"
 
+    // Operators whose general case both tiers now send to the same runtime operation (step 1).
+    c "plain-shared-semantics" "not-of-heap-falsy-values" """var z=0.5-0.5, nz=-z, nan=0/0, e="", big=0n; log([!e, !nan, !z, !nz, !big, !"a", e?1:2, nan?1:2].join())""" "true,true,true,true,true,false,2,2"
+    c "plain-shared-semantics" "bigint-strict-equality-switch-and-negation" """var a=5n, b=5n; var r=[a===b, a!==b, -a === -b, 5n === BigInt(5), typeof -1n]; switch(a){case 5n: r.push("hit"); break; default: r.push("miss")} log(r.join()); log(String(-a)+":"+typeof -a)""" "true,false,true,true,bigint,hit,-5:bigint"
+
     // ---- array runtime contracts: validation, HasProperty and abstract conversions ----
     c "plain-array-runtime" "array-runtime-contract-constructor-invalid-length" """var bad=[-1,1.5,NaN,Infinity,-Infinity,4294967296,1e100]; var out=[]; for(var i=0;i<bad.length;i++){ try{ new Array(bad[i]); out.push(false) }catch(e){ out.push(e instanceof RangeError) } } log(out.join('|')); try{ Array(-1); log(false) }catch(e){ log(e instanceof RangeError) }""" "true|true|true|true|true|true|true,true"
     c "plain-array-runtime" "array-runtime-contract-constructor-valid-and-capacity" """var a=new Array(3); log(a.length+':'+a.hasOwnProperty(0)); log(new Array(0).length+':'+new Array(-0).length); var s=new Array('3'); log(s.length+':'+s[0]); var o={valueOf:function(){ throw 'coerced' }}; log(new Array(o)[0]===o); var large=[268435456,536870912,4294967295]; for(var i=0;i<large.length;i++){ try{ var b=new Array(large[i]); log(b.length===large[i]) }catch(e){ log(e instanceof RangeError) } }""" "3:false,0:0,1:3,true,true,true,true"
@@ -1624,12 +1628,7 @@ module HlTierExpectations =
         yield! [ "let-captured-per-iteration" ]
                |> List.map (fun name -> name, HlXfail "a 'for (let ...)' header binding is one binding for the whole loop, not one per iteration (observed: '3+3+3')")
         // ---- generated block: cases added with the plain-JS baseline fixes (HL tier) ----
-        yield! [ "boolean-contexts-do-not-call-valueof"
-                 "date-prefers-string-in-addition"
-                 "function-length-with-defaults-and-rest"
-                 "relational-and-equality-with-objects"
-                 "symbol-toprimitive-hints"
-                 "valueof-returning-object-falls-back" ]
+        yield! [ "function-length-with-defaults-and-rest" ]
                |> List.map (fun name -> name, HlXfail "wrong result on the HL tier, not investigated (the HL tier has its own property, accessor and number paths)")
         yield! [ "computed-accessor-names" ]
                |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Expected TComma but got TLBracket at line 2, column 25 near TLBracket")
@@ -1679,8 +1678,6 @@ module HlTierExpectations =
                  "then-getter-throws-async-and-await"
                  "async-arrow-this-in-class-method" ]
                |> List.map (fun name -> name, HlXfail unsupportedSuspension)
-        yield! [ "symbol-to-string-coercion-throws" ]
-               |> List.map (fun name -> name, HlXfail "this tier has its own `+` and unary-plus paths, which do not reach the coercing builtins: `''+sym`, `sym+''` and `sym*2` do not throw (observed: got 'no,no,true,true,true,true,true,no,true,true,true,true')")
         yield! [ "symbol-keyed-function-names"
                  "symbol-wrapper-json-stringify"
                  "promise-all-throwing-then-getter" ]
@@ -1694,8 +1691,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "observed: error: UnsupportedJsIrToHl 'suspendable function on HL tier: unsupported (generator function static); suspension is baseline-only'")
         yield! [ "corejs-symbol-ctor" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'true,@@s269912,true,symbol', expected 'true,Symbol(symbol detection),true,object'")
-        yield! [ "corejs-trim-forced" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'trim:true:true:trim,trimStart:true:true:trimStart,trimEnd:true:true:trimEnd,trimLeft:true:true:trimStart,trimRight:true:true:trimEnd', expected '")
         yield! [ "corejs-symbol-delegation" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'match:null,replace:,search:-1,split:', expected 'match:7,replace:7,search:7,split:7'")
         yield! [ "corejs-symbol-exec-delegation"
@@ -1735,8 +1730,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "this tier's functions carry no FuncTable metadata (FuncTable.metaNoPrototype): an arrow or a method gets a `prototype` when it is read (observed: 'w--' for the arrow and the methods, 'prototype' in A true)")
         yield! [ "fn-own-property-names" ]
                |> List.map (fun name -> name, HlXfail "this tier's functions carry no FuncTable metadata (FuncTable.metaSloppyOrdinary): a sloppy function has no own `arguments` / `caller` (observed: TypeError: Cannot read properties of undefined)")
-        yield! [ "bigint-arithmetic-and-strict-equality" ]
-               |> List.map (fun name -> name, HlXfail "this tier's own operator paths (LowCodeGen JsStrictEq / JsNeg / arithmetic slow paths, ToPrimitive) treat a BigInt as an object or a number; left to the shared-operation work (js-semantics-unify)")
         yield! [ "error-stack-frames-name-functions-and-lines"; "error-stack-leaves-out-returned-calls" ]
                |> List.map (fun name -> name, HlXfail "this tier records no source positions: its frames are not in an Error's stack")
         yield! [ "fn-own-keys-generators-and-async" ]

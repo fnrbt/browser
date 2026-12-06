@@ -233,6 +233,20 @@ cases. Gates for every step: `--test`, conformance on both tiers, `tools/gc-stre
 
 ### Step 1. Operators and coercion out of the shared code generator
 
+**Done** (js-semantics-unify). Every `LowJsOp` arm keeps its inline fast path and calls the operation
+the baseline tier calls for the rest, with the original operands, in the JS-operator frame: `+ - * / %`
+-> `js_*_slow_runtime`, unary `-` -> `js_neg_runtime`, `< <= > >=` -> `jsLessThan` / `jsLessOrEqual`
+(`>` and `>=` with swapped operands, as on baseline), `==` / `!=` -> `loose_eq`, `===` / `!==` ->
+`strictEqual` (inline only for equal immediates, unequal immediates and two small integers), `!` ->
+`js_not` for a heap value; HL's unary `+` calls `to_number_runtime`. `jsOpToPrimitive` and
+`jsOpIfObject` are deleted, and so is the `js_relcmp` slow path. Not done: the fast-path emitters are
+still in `compiler/CodeGen` (moving them to the JS pack is separation work; the language-name count of
+LowCodeGen did not rise). Cleared on HL: D2 (7) and `bigint-arithmetic-and-strict-equality`, probes 1,
+2, 4, 5, 27. HL's inline string and float comparisons of `jsRelational` stay as fast paths (two heap
+numbers, two flat strings, a small integer against a heap number); anything else reaches `jsLessThan`.
+
+Plan as written:
+
 Rows 13-23. HL's `JsAdd`, `JsSub`, `JsMul`, `JsDiv`, `JsMod`, `JsNeg`, `JsLt`..`JsGe`, `JsEq` / `JsNe`,
 `JsStrictEq` / `JsStrictNe` and `JsNot` keep their Smi (and heap-number) fast paths and call what baseline
 calls for everything else: `js_add_slow_runtime`, `js_*_slow_runtime`, `js_neg_runtime`, `jsLessThan` /
