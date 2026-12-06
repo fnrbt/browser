@@ -124,26 +124,34 @@ module private DocumentRuntime =
             | 2 -> Error (failure r)
             | _ -> failwith "Unexpected text query response")
 
-    let resolve baseUrl url =
-        query (fun w -> w.Byte 1; writeString w baseUrl; writeString w url) (fun r ->
-            match r.Byte () with
-            | 1 -> readString r
-            | 2 -> failwith (failure r)
-            | _ -> failwith "Unexpected URL query response")
+    /// URL resolution, in the VM: the URL Standard parser (engine/WhatwgUrl.fs) the host's
+    /// resolver also uses; no host query.
+    let resolve (baseUrl: string) (url: string) =
+        if baseUrl.Trim() = "" then url else WhatwgUrl.resolveOrKeep baseUrl url
 
-    let private queryLocationComponent url part =
-        query (fun w -> w.Byte 17; writeString w url; writeInt w part) (fun r ->
-            match r.Byte () with
-            | 1 -> readString r
-            | 2 -> failwith (failure r)
-            | _ -> failwith "Unexpected URL component response")
+    /// A component of the document's URL (1 href, 2 protocol, 3 host, 4 hostname, 5 port,
+    /// 6 pathname, 7 search, 8 hash, 9 origin), by the URL Standard (engine/WhatwgUrl.fs, the
+    /// parser of the URL binding), in the VM.
+    let private urlComponent (url: string) part =
+        match WhatwgUrl.parse url None with
+        | None -> ""
+        | Some r ->
+            match part with
+            | 2 -> WhatwgUrl.getProtocol r
+            | 3 -> WhatwgUrl.getHost r
+            | 4 -> WhatwgUrl.getHostname r
+            | 5 -> WhatwgUrl.getPort r
+            | 6 -> WhatwgUrl.getPathname r
+            | 7 -> WhatwgUrl.getSearch r
+            | 8 -> WhatwgUrl.getHash r
+            | 9 -> WhatwgUrl.origin r
+            | _ -> ""
 
     let locationComponent (doc: VmDocument.Document) part =
-        // Query 17 returns the URL itself for href; all other supported parts use
-        // the host's URI parser. Cache only its answers, below JS getter dispatch.
         if part = 1 then doc.Url
-        elif part < 2 || part > 9 then queryLocationComponent doc.Url part
+        elif part < 2 || part > 9 then ""
         else
+            // Cached per URL (VmDocument.updateUrl clears it).
             let parts =
                 match doc.LocationParts with
                 | Some parts -> parts
@@ -155,7 +163,7 @@ module private DocumentRuntime =
             match parts.[slot] with
             | Some value -> value
             | None ->
-                let value = queryLocationComponent doc.Url part
+                let value = urlComponent doc.Url part
                 parts.[slot] <- Some value
                 value
 
@@ -550,13 +558,14 @@ module private DocumentJs =
         invoke doc "executeScript" arguments |> JsInterop.toBoolean
 
     let private executePageScript doc source isModule url =
-        let arguments = JsInterop.newArray (if isModule then 2 else 1)
+        let arguments = JsInterop.newArray 2
         let value =
             match source with
             | VmDocument.ScriptText text -> JsInterop.ofString text
             | VmDocument.ScriptBuffer chain -> JsInterop.ofInt chain
         JsInterop.setIndex arguments 0 value
-        if isModule then JsInterop.setIndex arguments 1 (JsInterop.ofString url)
+        // The module's URL; for a classic script the URL its errors are reported with.
+        JsInterop.setIndex arguments 1 (JsInterop.ofString url)
         // Custom element reactions waiting in the backup element queue run before a script
         // (HTML "execute the script element": the parser's "perform a microtask checkpoint").
         Browser.DomBindings.Reactions.flushBackup ()
@@ -647,7 +656,7 @@ module private DocumentJs =
           ScriptAttached = VmDocument.scriptAttached doc (executeScript doc)
           ScriptReadyState = VmDocument.scriptReadyState doc
           UrlChanged = fun relative ->
-              let absolute = DocumentRuntime.resolve doc.Url relative
+              let absolute = DocumentRuntime.resolve (VmDocument.documentBaseUrl doc) relative
               VmDocument.updateUrl doc absolute
               absolute
           LocationComponent = fun part -> DocumentRuntime.locationComponent doc part

@@ -807,6 +807,8 @@ let private changeReadyState (doc: Document) state =
         doc.LifecycleEvents.Add { Target = Some doc.DocumentNode; EventType = "readystatechange"; Bubbles = false }
 
 let private makeJob (doc: Document) blocking kind (script: HtmlParser.PendingScript) =
+    // Prepared: "already started" (a clone of this script does not run).
+    script.Node.inertScript <- true
     doc.ScriptStates.[script.Node.id] <- ScriptPending
     { Script = script; Module = (kind = HtmlParser.Module); Blocking = blocking
       SourceUrl = script.Src |> Option.map (fun url -> doc.Host.Resolve (documentBaseUrl doc) url) }
@@ -821,6 +823,7 @@ let scriptAttached (doc: Document) (executeInline: string -> bool) (node: DomNod
             let kind = HtmlParser.scriptKind script.Type ((MutableDom.getAttribute node "nomodule").IsSome)
             if kind <> HtmlParser.DataBlock && (script.Src.IsSome || script.Source <> "") then
                 doc.SeenScripts.Add node.id |> ignore
+                node.inertScript <- true
                 if kind = HtmlParser.NoModuleClassic then ()
                 elif kind = HtmlParser.Classic && script.Src.IsNone then
                     let enclosing = doc.CurrentScript

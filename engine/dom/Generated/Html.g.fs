@@ -79,7 +79,7 @@ let installErrorEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
         let v = Binding.dictionaryValue init "error"
         if not (Binding.isUndefined v) then JsInterop.set fields "error" (v)
         let v = Binding.dictionaryValue init "filename"
-        JsInterop.set fields "filename" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toDOMString v))
+        JsInterop.set fields "filename" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toUSVString v))
         let v = Binding.dictionaryValue init "lineno"
         JsInterop.set fields "lineno" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else Binding.ofInt64 (Binding.toUnsignedLong v))
         let v = Binding.dictionaryValue init "message"
@@ -134,9 +134,9 @@ let installHashChangeEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
         let v = Binding.dictionaryValue init "composed"
         JsInterop.set fields "composed" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
         let v = Binding.dictionaryValue init "newURL"
-        JsInterop.set fields "newURL" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toDOMString v))
+        JsInterop.set fields "newURL" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toUSVString v))
         let v = Binding.dictionaryValue init "oldURL"
-        JsInterop.set fields "oldURL" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toDOMString v))
+        JsInterop.set fields "oldURL" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toUSVString v))
         Binding.constructed realm this (JsInterop.ofShared (Events.create [ "HashChangeEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))
     ctx |> ignore
     Binding.attribute realm target "oldURL"
@@ -180,7 +180,7 @@ let installMessageEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
         let v = Binding.dictionaryValue init "lastEventId"
         JsInterop.set fields "lastEventId" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toDOMString v))
         let v = Binding.dictionaryValue init "origin"
-        JsInterop.set fields "origin" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toDOMString v))
+        JsInterop.set fields "origin" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toUSVString v))
         let v = Binding.dictionaryValue init "ports"
         JsInterop.set fields "ports" (if Binding.isUndefined v then JsInterop.newArray 0 else v)
         let v = Binding.dictionaryValue init "source"

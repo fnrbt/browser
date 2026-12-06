@@ -9,6 +9,7 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     Dom.install realm ctx
     FileAPI.install realm ctx
     Html.install realm ctx
+    Url.install realm ctx
     Xhr.install realm ctx
     CssAnimations.install realm ctx
     CssTransitions.install realm ctx

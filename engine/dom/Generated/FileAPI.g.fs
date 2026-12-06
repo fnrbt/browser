@@ -31,7 +31,7 @@ let installBlob (realm: Binding.Realm) (ctx: VmDom.Context) =
         Browser.DomImpl.Blob.bytes (Binding.receiverOf "Blob" Browser.DomImpl.Blob.receiver this))
 
 let installFile (realm: Binding.Realm) (ctx: VmDom.Context) =
-    let target = Binding.defineInterface realm "File" (Some "Blob") 2 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.File.construct (Binding.arg args 0) (Binding.toDOMString (Binding.arg args 1)) (Binding.arg args 2)))))
+    let target = Binding.defineInterface realm "File" (Some "Blob") 2 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.File.construct (Binding.arg args 0) (Binding.toUSVString (Binding.arg args 1)) (Binding.arg args 2)))))
     ctx |> ignore
     Binding.attribute realm target "name"
         (fun this -> JsInterop.ofString (Browser.DomImpl.File.get_name (Binding.receiverOf "File" Browser.DomImpl.File.receiver this)))

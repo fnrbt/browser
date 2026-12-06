@@ -19,7 +19,7 @@ let installCloseEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
         let v = Binding.dictionaryValue init "code"
         JsInterop.set fields "code" (if Binding.isUndefined v then JsInterop.ofNumber 0.0 else JsInterop.ofInt (Binding.toUnsignedShort v))
         let v = Binding.dictionaryValue init "reason"
-        JsInterop.set fields "reason" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toDOMString v))
+        JsInterop.set fields "reason" (if Binding.isUndefined v then JsInterop.ofString "" else JsInterop.ofString (Binding.toUSVString v))
         let v = Binding.dictionaryValue init "wasClean"
         JsInterop.set fields "wasClean" (if Binding.isUndefined v then JsInterop.ofBoolean false else JsInterop.ofBoolean (JsInterop.toBoolean v))
         Binding.constructed realm this (JsInterop.ofShared (Events.create [ "CloseEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))

@@ -96,7 +96,7 @@ let private refresh (state: CollectionState) =
             else
                 let lower = key.ToLowerInvariant()
                 descendants root (fun e ->
-                    if isHtmlElement e then qualifiedNameOf e = lower else qualifiedNameOf e = key) items
+                    if isHtmlElementInHtmlDocument e then qualifiedNameOf e = lower else qualifiedNameOf e = key) items
         elif kind = Kind.byTagNameNS then
             let key = state.Key
             descendants root (fun e ->

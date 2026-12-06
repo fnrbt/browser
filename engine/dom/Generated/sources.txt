@@ -26,6 +26,8 @@ MutationObserver.fs
 MutationRecord.fs
 NamedNodeMap.fs
 NodeList.fs
+URL.fs
+URLSearchParams.fs
 ValidityState.fs
 AbortSignal.fs
 CustomEvent.fs
@@ -58,6 +60,7 @@ HTMLTextAreaElement.fs
 Generated/Dom.g.fs
 Generated/FileAPI.g.fs
 Generated/Html.g.fs
+Generated/Url.g.fs
 Generated/Xhr.g.fs
 Generated/CssAnimations.g.fs
 Generated/CssTransitions.g.fs

@@ -1467,7 +1467,6 @@ let fetchByteSegmentsWithOptions (url: string) (httpMethod: string) (headers: (s
 
 let private resolveAbstractRequestUrl (baseUrl: string option) (url: string) : string =
     if String.IsNullOrWhiteSpace url then url
-    elif Browser.UrlResolver.isAbsoluteUrl url then url
     else
         match baseUrl with
         | Some baseUrl when not (String.IsNullOrWhiteSpace baseUrl) ->

@@ -22,13 +22,13 @@ let get_localName (self: DomNode) = localNameOf self
 
 let get_tagName (self: DomNode) =
     let tag = qualifiedNameOf self
-    if isHtmlElement self then tag.ToUpperInvariant() else tag
+    if isHtmlElementInHtmlDocument self then tag.ToUpperInvariant() else tag
 
 // ---- attributes ---------------------------------------------------------------------------------
 
 /// The name an attribute method looks for: lowercased on an HTML element.
 let private attributeKey (self: DomNode) (qualifiedName: string) =
-    if isHtmlElement self then qualifiedName.ToLowerInvariant() else qualifiedName
+    if isHtmlElementInHtmlDocument self then qualifiedName.ToLowerInvariant() else qualifiedName
 
 let hasAttributes (self: DomNode) = not (Attributes.names self).IsEmpty
 

@@ -81,12 +81,22 @@ and [<Browser.SharedJsObject>] DomNode = {
     mutable shadowRoot: DomNode option
     mutable shadowStyles: obj option
     mutable templateContent: DomNode option
+    /// On a document: its associated inert template document (HTML "appropriate template
+    /// contents owner document"), made when its first template is. On that inert document:
+    /// itself (a document made by that algorithm owns its templates' contents).
+    mutable templateOwner: DomNode option
+    /// On a document: DOM "type" is "xml" (false: an HTML document). Decides createElement's
+    /// case folding and the uppercase tagName of HTML elements it owns.
+    mutable xmlDocument: bool
     mutable mediaResource: int
     mutable imageSource: string option
     mutable imageRequestKey: string option
     mutable imageCurrentKey: string option
     mutable imageCurrentDensity: float
     mutable imageStatus: int
+    /// HTML "already started" of a script element: set when the script is prepared (it ran or was
+    /// queued) and by the fragment parser (innerHTML, DOMParser); a clone copies it (HTML "cloning
+    /// steps" of script). A script with it set never runs again.
     mutable inertScript: bool
     hooks: MutationHooks
     /// First pre-splice order since layout. None on a fully dirty node: direct
@@ -230,6 +240,8 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       shadowRoot = None
       shadowStyles = None
       templateContent = None
+      templateOwner = None
+      xmlDocument = false
       mediaResource = 0
       imageSource = None
       imageRequestKey = None
@@ -268,6 +280,8 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           shadowRoot = None
           shadowStyles = None
           templateContent = None
+          templateOwner = None
+          xmlDocument = false
           mediaResource = 0
           imageSource = None
           imageRequestKey = None
@@ -278,8 +292,40 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           hooks = f.hooks }
     if namespaceUri = Some "http://www.w3.org/1999/xhtml"
        && tag.Equals("template", System.StringComparison.OrdinalIgnoreCase) then
-        node.templateContent <- Some (createElementWithNamespace f "#fragment" Dom.HTML None [])
+        // The content belongs to the template document's inert template document (HTML §4.12.3).
+        match f.ownerDocument with
+        | None -> node.templateContent <- Some (createElementWithNamespace f "#fragment" Dom.HTML None [])
+        | Some document ->
+            let inert = templateContentsOwner f document
+            f.ownerDocument <- Some inert
+            try node.templateContent <- Some (createElementWithNamespace f "#fragment" Dom.HTML None [])
+            finally f.ownerDocument <- Some document
     finishNode f node
+
+/// HTML "appropriate template contents owner document": the inert document (no browsing context)
+/// that owns the contents of `document`'s templates, one per document and made on first use; an
+/// inert template document owns its own templates' contents.
+and templateContentsOwner (f: NodeFactory) (document: DomNode) : DomNode =
+    match document.templateOwner with
+    | Some inert -> inert
+    | None ->
+        let previous = f.ownerDocument
+        f.ownerDocument <- None
+        let inert =
+            try createElementWithNamespace f "#document" Dom.HTML None []
+            finally f.ownerDocument <- previous
+        inert.templateOwner <- Some inert
+        // "If doc is an HTML document, mark new doc as an HTML document also."
+        inert.xmlDocument <- document.xmlDocument
+        document.templateOwner <- Some inert
+        inert
+
+/// Runs `create` with `f` making nodes owned by `owner`.
+let withFactoryOwner (f: NodeFactory) (owner: DomNode option) (create: unit -> 'T) : 'T =
+    let previous = f.ownerDocument
+    f.ownerDocument <- owner
+    try create ()
+    finally f.ownerDocument <- previous
 
 let createElementNs (f: NodeFactory) (tag: string) (ns: Dom.Namespace) (attrs: (string * string) list) : DomNode =
     let uri =
@@ -321,6 +367,8 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       shadowRoot = None
       shadowStyles = None
       templateContent = None
+      templateOwner = None
+      xmlDocument = false
       mediaResource = 0
       imageSource = None
       imageRequestKey = None
@@ -376,6 +424,8 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                shadowRoot = None
                shadowStyles = None
                templateContent = None
+               templateOwner = None
+               xmlDocument = false
                mediaResource = 0
                imageSource = None
                imageRequestKey = None
@@ -920,10 +970,13 @@ let rec fromDomNode (factory: NodeFactory) (elem: Dom.Node) : DomNode =
     | Dom.Comment text -> createComment factory text
     | Dom.Element (tag, ns, attrs, children) ->
         let node = createElementNs factory tag ns attrs
-        let container = node.templateContent |> Option.defaultValue node
-        for child in children do
-            let childNode = fromDomNode factory child
-            appendChild container childNode
+        match node.templateContent with
+        | Some content ->
+            // A template's children are made in its content's (inert) document.
+            withFactoryOwner factory content.ownerDocument (fun () ->
+                for child in children do appendChild content (fromDomNode factory child))
+        | None ->
+            for child in children do appendChild node (fromDomNode factory child)
         node
 
 // --- Tree traversal helpers ---
@@ -975,10 +1028,26 @@ let rec cloneNode (factory: NodeFactory) (node: DomNode) (deep: bool) : DomNode 
                 appendChild clone (cloneNode factory child true)
             match node.templateContent, clone.templateContent with
             | Some content, Some fragment ->
-                for child in content.children do
-                    appendChild fragment (cloneNode factory child true)
+                // The copy's content children belong to the copy's content document.
+                withFactoryOwner factory fragment.ownerDocument (fun () ->
+                    for child in content.children do
+                        appendChild fragment (cloneNode factory child true))
             | _ -> ()
         clone
+
+/// Sets the node document of `node` and its shadow-including descendants to `owner` (DOM "adopt",
+/// step 3.1); a template's content goes to `owner`'s template contents owner document (the
+/// template's adopting steps, HTML §4.12.3).
+let rec adoptInto (f: NodeFactory) (owner: DomNode) (node: DomNode) =
+    node.ownerDocument <- Some owner
+    for child in node.children do adoptInto f owner child
+    match node.shadowRoot with Some shadow -> adoptInto f owner shadow | None -> ()
+    match node.templateContent with
+    | Some content ->
+        let inert = templateContentsOwner f owner
+        if not (content.ownerDocument |> Option.exists (fun d -> obj.ReferenceEquals(d, inert))) then
+            adoptInto f inert content
+    | None -> ()
 
 // --- className helpers ---
 

@@ -91,11 +91,10 @@ let withOwner (ctx: Context) (owner: DomNode) (create: unit -> 'T) : 'T =
     try create ()
     finally ctx.Factory.ownerDocument <- previous
 
-let rec adopt (owner: DomNode) (child: DomNode) =
-    child.ownerDocument <- Some owner
-    for descendant in child.children do adopt owner descendant
-    match child.shadowRoot with Some shadow -> adopt owner shadow | None -> ()
-    match child.templateContent with Some fragment -> adopt owner fragment | None -> ()
+/// `child` and its shadow-including descendants now belong to `owner`; a template's content to
+/// `owner`'s inert template document.
+let adopt (ctx: Context) (owner: DomNode) (child: DomNode) =
+    MutableDom.adoptInto ctx.Factory owner child
 
 let private isConnectedTree (node: DomNode) =
     let mutable current = Some node
@@ -499,7 +498,7 @@ let createOperations (ctx: Context) : JsValue =
         match template.templateContent with
         | Some fragment -> jsNode fragment
         | None ->
-            let owner = template.ownerDocument.Value
+            let owner = MutableDom.templateContentsOwner ctx.Factory template.ownerDocument.Value
             let fragment = withOwner ctx owner (fun () -> MutableDom.createElement ctx.Factory "#fragment" [])
             template.templateContent <- Some fragment
             let children = template.children

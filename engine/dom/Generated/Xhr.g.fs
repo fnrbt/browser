@@ -10,17 +10,17 @@ let installFormData (realm: Binding.Realm) (ctx: VmDom.Context) =
     ctx |> ignore
     Binding.operation1 realm target "delete" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "FormData" "delete" 1 argc
-        Browser.DomImpl.FormData.delete (Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this) (Binding.toDOMString a0)
+        Browser.DomImpl.FormData.delete (Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this) (Binding.toUSVString a0)
         JsInterop.undefined ())
     Binding.operation1 realm target "get" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "FormData" "get" 1 argc
-        Browser.DomImpl.FormData.get (Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this) (Binding.toDOMString a0))
+        Browser.DomImpl.FormData.get (Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this) (Binding.toUSVString a0))
     Binding.operation1 realm target "getAll" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "FormData" "getAll" 1 argc
-        Browser.DomImpl.FormData.getAll (Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this) (Binding.toDOMString a0))
+        Browser.DomImpl.FormData.getAll (Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this) (Binding.toUSVString a0))
     Binding.operation1 realm target "has" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "FormData" "has" 1 argc
-        JsInterop.ofBoolean (Browser.DomImpl.FormData.has (Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this) (Binding.toDOMString a0)))
+        JsInterop.ofBoolean (Browser.DomImpl.FormData.has (Binding.receiverOf "FormData" Browser.DomImpl.FormData.receiver this) (Binding.toUSVString a0)))
 
 let installProgressEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "ProgressEvent" (Some "Event") 1 (Some (fun this args ->
