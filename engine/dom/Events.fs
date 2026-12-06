@@ -1249,7 +1249,7 @@ let dispatchLifecycle (target: JsValue) (eventType: string) (bubbles: bool) =
     fire target eventType init targetOverride |> ignore
 
 /// console.error(error); an exception it throws is dropped.
-let private consoleError (error: JsValue) =
+let consoleError (error: JsValue) =
     let w = world ()
     let console = JsInterop.get w.Realm.Global "console"
     if isObject console then
@@ -1259,11 +1259,16 @@ let private consoleError (error: JsValue) =
             JsInterop.setIndex args 0 error
             JsInterop.invokeCatching errorFn console args w.Swallow |> ignore
 
-/// "Report an exception" (HTML §8.1.4.6): an ErrorEvent at the window; not canceled, the error
-/// goes to the console. An exception in an error handler is not reported to the handlers again.
-let reportError (error: JsValue) =
+/// "Report an exception" (HTML §8.1.4.6): an ErrorEvent at the window with the error's
+/// message, the script's URL and position (0 when not known) and the error; window.onerror
+/// gets them as its five arguments and cancels the event by returning true. Not canceled, the
+/// error goes to the console (World.ReportToConsole). An exception in an error handler is not
+/// reported to the handlers again. True when the event was not canceled.
+let reportException (error: JsValue) (filename: string) (lineno: int) (colno: int) : bool =
     let w = world ()
-    if w.ReportingError then consoleError error
+    if w.ReportingError then
+        w.ReportToConsole error filename
+        true
     else
         w.ReportingError <- true
         try
@@ -1273,8 +1278,17 @@ let reportError (error: JsValue) =
             let init = JsInterop.newObject ()
             JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
             JsInterop.set init "message" (JsInterop.ofString message)
+            JsInterop.set init "filename" (JsInterop.ofString filename)
+            JsInterop.set init "lineno" (JsInterop.ofInt lineno)
+            JsInterop.set init "colno" (JsInterop.ofInt colno)
             JsInterop.set init "error" error
             let event = construct "ErrorEvent" "error" init
             event.Trusted <- true
-            if dispatch event (ObjectTarget w.Window) then consoleError error
+            let notCanceled = dispatch event (ObjectTarget w.Window)
+            if notCanceled then w.ReportToConsole error filename
+            notCanceled
         finally w.ReportingError <- false
+
+/// "Report an exception" for an error with no known script location (window.reportError, a
+/// callback's exception).
+let reportError (error: JsValue) = reportException error "" 0 0 |> ignore

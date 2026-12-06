@@ -755,6 +755,21 @@ module private DocumentJs =
         world.MicrotaskCheckpoint <- fun () -> invoke0 doc "drainMicrotasks"
         world.FollowHyperlink <- followHyperlink doc
         world.SubmitForm <- submitForm doc
+        // Not canceled, a reported exception is the host's uncaught error (ThinDomRuntime
+        // noteUncaught: the marked console line).
+        world.ReportToConsole <- fun error filename ->
+            let arguments = JsInterop.newArray 3
+            JsInterop.setIndex arguments 0 error
+            JsInterop.setIndex arguments 1 (JsInterop.ofString filename)
+            JsInterop.setIndex arguments 2 (JsInterop.ofString "")
+            invoke doc "noteUncaught" arguments |> ignore
+        // The runtime's uncaught script and task errors (ThinDomRuntime / BrowserVmTurnRuntime):
+        // "report an exception" with the script's URL.
+        JsInterop.set (table doc) "reportException"
+            (JsInterop.export "reportException" 2 (fun _ arguments ->
+                let source = JsInterop.getIndex arguments 1
+                let filename = if JsInterop.valueKind source = 5 then JsInterop.toString source else ""
+                JsInterop.ofBoolean (Browser.DomBindings.Events.reportException (JsInterop.getIndex arguments 0) filename 0 0)))
         JsInterop.delete (JsInterop.globalThis()) "__browserVmDomOperations" |> ignore
 
     let lifecycleEvents (doc: VmDocument.Document) =

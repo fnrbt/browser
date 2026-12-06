@@ -460,6 +460,82 @@ let private runPageConsole () =
         try doc.Dispose()
         finally Js.Runtime.Context.consoleOutputSink <- previousSink
 
+/// HTML "report an exception" and unhandled rejections on the VM: an uncaught script error fires
+/// an ErrorEvent at the window (message, filename, lineno, colno, error) and calls window.onerror
+/// with five arguments; returning true cancels it and the host gets no report. A rejection no
+/// handler takes by the end of the microtask checkpoint fires unhandledrejection (a
+/// PromiseRejectionEvent, cancelable; not canceled, the host reports "(in promise)"); a handler
+/// added later fires rejectionhandled.
+let private runErrorEvents () =
+    let url = "https://example.invalid/errors"
+    let source = """<!doctype html><title>pending</title><body>
+        <script>
+        window.log = [];
+        window.addEventListener('error', function (e) {
+            log.push(['listener', e instanceof ErrorEvent, e.message, e.filename, e.lineno, e.colno,
+                      e.error && e.error.message, e.cancelable, e.isTrusted].join(','));
+        });
+        window.onerror = function (msg, src, line, col, err) {
+            log.push(['onerror', msg, src, line, col, err && err.message].join(','));
+            return err && err.message === 'quiet';
+        };
+        window.addEventListener('unhandledrejection', function (e) {
+            log.push(['unhandled', e instanceof PromiseRejectionEvent, e.reason, e.promise instanceof Promise, e.cancelable].join(','));
+            if (e.reason === 'quiet') e.preventDefault();
+        });
+        window.addEventListener('rejectionhandled', function (e) {
+            log.push(['handled', e.reason, e.cancelable].join(','));
+            document.title = log.join('|');
+        });
+        </script>
+        <script>throw new Error('loud');</script>
+        <script>throw new Error('quiet');</script>
+        <script>
+        Promise.reject('quiet');
+        window.late = Promise.reject('late');
+        Promise.reject('caught-at-once').catch(function () {});
+        var chained = Promise.reject('caught-in-a-job');
+        Promise.resolve().then(function () { chained.catch(function () {}); });
+        setTimeout(function () { window.late.catch(function () {}); }, 0);
+        </script></body>"""
+    let previousSink = Js.Runtime.Context.consoleOutputSink
+    Js.Runtime.Context.consoleOutputSink <- App.BrowserDomBridge.collectConsoleOutput
+    let doc =
+        match App.EngineVm.tryOpenDocument(url, source) with
+        | Ok d -> d
+        | Error why ->
+            Js.Runtime.Context.consoleOutputSink <- previousSink
+            failwith why
+    try
+        doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+        doc.Pump()
+        doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+        doc.Pump()
+        let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+        let raw, _ = doc.TakeDiagnostics()
+        let uncaught =
+            raw |> List.choose (fun line ->
+                match App.EngineVm.classifyConsoleLine line with
+                | App.EngineVm.PageConsoleLine.Uncaught (source, message) -> Some (source + " " + message)
+                | _ -> None)
+        let expectedTitle =
+            String.concat "|" [
+                sprintf "listener,true,Uncaught Error: loud,%s,0,0,loud,true,true" url
+                sprintf "onerror,Uncaught Error: loud,%s,0,0,loud" url
+                sprintf "listener,true,Uncaught Error: quiet,%s,0,0,quiet,true,true" url
+                sprintf "onerror,Uncaught Error: quiet,%s,0,0,quiet" url
+                "unhandled,true,quiet,true,true"
+                "unhandled,true,late,true,true"
+                "handled,late,false" ]
+        let expectedUncaught = [ url + " Error: loud"; " (in promise) late" ]
+        let ok = title = expectedTitle && uncaught = expectedUncaught
+        if ok then printfn "PASS engine-vm error events: ErrorEvent, onerror, unhandledrejection, rejectionhandled"
+        else eprintfn "FAIL engine-vm error events: title=%s uncaught=%A" title uncaught
+        ok
+    finally
+        try doc.Dispose()
+        finally Js.Runtime.Context.consoleOutputSink <- previousSink
+
 /// WPT import-maps/data-driven (tests/wpt-import-maps, WPT commit d29e99be) against
 /// engine/ImportMap.fs: each leaf parses its import map against importMapBaseURL and checks
 /// expectedParsedImportMap (null: the parse throws) or resolves every specifier of
@@ -1047,7 +1123,7 @@ let runDomBindings () =
                     for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom bindings: %s" failure
                     false
             finally doc.Dispose()
-        bindings && runPageConsole () && runWptUrl () && runWptImportMaps ()
+        bindings && runPageConsole () && runErrorEvents () && runWptUrl () && runWptImportMaps ()
     with ex ->
         eprintfn "FAIL engine-vm dom bindings: %s" ex.Message
         false
@@ -1897,7 +1973,7 @@ let run () =
                 <script>
                     var timerError = {message:'timer failure'};
                     window.timerErrorSeen = false;
-                    window.reportError = function(error) { window.timerErrorSeen = error === timerError; };
+                    window.addEventListener('error', function(event) { window.timerErrorSeen = event.error === timerError; });
                     setTimeout(function(){throw timerError;}, 0);
                     setTimeout(function(){
                         document.title = window.timerErrorSeen ? 'timer-recovered' : 'timer-unreported';
@@ -1973,11 +2049,12 @@ let run () =
                 window.SyntaxError = function FakeSyntaxError() {};
                 window.thrownReported = false;
                 window.syntaxReported = false;
-                window.reportError = function(error) {
+                window.addEventListener('error', function(event) {
+                    var error = event.error;
                     if (error === 'nested-failure') window.thrownReported = true;
                     else if (error instanceof OriginalSyntaxError && error.name === 'SyntaxError')
                         window.syntaxReported = true;
-                };
+                });
                 function insert(source) {
                     var script = document.createElement('script');
                     script.textContent = source;
@@ -2228,7 +2305,7 @@ let runReplay () =
         let inputs = App.EngineVmInputs.ReplayInputs(0L, scripts)
         let html =
             """<!doctype html><html><head><title>waiting</title></head><body>
-            <script>window.order=['start'];window.reportError=function(error){order.push(error.message==='boom'?'reported':'wrong-error');};</script>
+            <script>window.order=['start'];window.addEventListener('error',function(event){order.push(event.error.message==='boom'?'reported':'wrong-error');});</script>
             <script defer src="defer.js"></script><script async src="async.js"></script>
             <script src="blocking.js"></script><div id="later"></div>
             <script>order.push(document.getElementById('later')?'body':'bad-body');document.title=order.join('|');</script>
@@ -2282,7 +2359,7 @@ let runReplay () =
         let sourceInputs = App.EngineVmInputs.ReplayInputs(0L, [
             codeUrl, { code with Bytes = bytes }; badUrl, response badUrl "function {"; emptyUrl, response emptyUrl "" ])
         let sources = openReplay parserUrl """<!doctype html><title>sources</title><body><script>
-            window.seen=[]; window.reportError=function(e){seen.push(e.name);};
+            window.seen=[]; window.addEventListener('error',function(event){seen.push(event.error.name);});
             var s=document.createElement('script');
             s.textContent="seen.push('" + String.fromCharCode(55296) + "'.charCodeAt(0));";
             document.body.appendChild(s);
@@ -2344,7 +2421,7 @@ let runReplay () =
         let mapDoc =
             openReplay "https://replay.invalid/maps/page.html"
                 """<!doctype html><title>waiting</title><base href="/modules/">
-            <script>window.seen=[]; window.reportError=function(e){seen.push(e.name);};</script>
+            <script>window.seen=[]; window.addEventListener('error',function(event){seen.push(event.error.name);});</script>
             <script type="importmap">{"imports":{"dep":"./scoped.js","lib/":"./"},"scopes":{"./scoped.js":{"dep":"./dependency.js"}}}</script>
             <script type="importmap">{"imports":{"dep":"/elsewhere.js","other":"./dependency.js"}}</script>
             <script type="importmap">{imports: {}}</script>
