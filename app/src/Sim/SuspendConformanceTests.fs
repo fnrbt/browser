@@ -719,8 +719,15 @@ let cases : Case list =
     c "plain-expr" "destructuring-assignment-value-and-positions" """var a, b, c, s = [1, 2]; var v = [a, b] = s; log(v === s); log(([c] = [7], c)); var x = 0; for ([x] = [1]; x < 3; [x] = [x + 1]) log('x'+x); function f(n){ var p, q; [p, q = n > 0 ? f(n - 1) : 'z'] = [n]; return p + q; } log(f(3))""" "true,7,x1,x2,3210z"
     c "plain-expr" "destructuring-assignment-leaves-no-global-names" """var a, r; ({ a, ...r } = { a: 1, b: 2 }); [a, ...r] = [1, 2]; for ([a] of [[1]]); log(Object.getOwnPropertyNames(globalThis).filter(function(n){ return n.indexOf('%') >= 0 || n.indexOf('$bc$') >= 0 }).length)""" "0"
     c "plain-expr" "for-in-of-heads-with-assignment-patterns" """var a, b, out = []; for ([a, b] of [[1, 2], [3, 4]]) out.push(a + b); for ({ a, b = 9 } of [{ a: 5 }]) out.push(a + b); for ([a] in { pq: 1 }) out.push(a); var o = {}; for (o.k in { p: 1, q: 2 }) out.push(o.k); for (o['v'] of [5]) out.push(o.v); log(out.join(','))""" "3,7,14,p,p,q,5"
-    x "plain-expr" "destructuring-object-rest-reads-named-getter-once" """var count = 0, a, r; ({ a, ...r } = { get a(){ count++; return 1; }, b: 2 }); var { a: a2, ...r2 } = { get a(){ count++; return 1; }, c: 3 }; log(count+':'+Object.keys(r).join('')+Object.keys(r2).join(''))""" "2:bc"
-    x "iter-protocol" "destructuring-assignment-steps-iterator-per-element" """var it = { [Symbol.iterator](){ var i = 0; return { next(){ log('next '+i); return i < 2 ? { value: i++ === 0 ? undefined : 5, done: false } : { done: true, value: undefined }; }, return(){ log('return'); return {}; } }; } }; var o = { set p(v){ log('set p '+v); } }; function t(){ log('target'); return o; } function d(){ log('default'); return 1; } var a, b; [t().p = d(), b] = it; log('b '+b)""" "target,next 0,default,set p 1,next 1,return,b 5"
+    c "iter-protocol" "destructuring-assignment-interleaves-targets-and-steps" """function mk(n, tag){ var i = 0; return { [Symbol.iterator](){ return { next(){ log(tag+'next'+i); return i < n ? { value: i++, done: false } : { value: undefined, done: true }; }, return(){ log(tag+'return'); return {}; } }; } }; } var o = { set p(v){ log('set p ' + v); } }; function t(){ log('target'); return o; } function d(){ log('default'); return 9; } var a, b; [t().p = d(), a, b] = mk(2, ''); log(a + ':' + b);""" "target,next0,set p 0,next1,next2,1:undefined"
+    c "iter-protocol" "destructuring-bindings-step-per-element-and-close" """function mk(n, tag){ var i = 0; return { [Symbol.iterator](){ return { next(){ log(tag+'next'+i); return i < n ? { value: i++, done: false } : { value: undefined, done: true }; }, return(){ log(tag+'return'); return {}; } }; } }; } var [x, y] = mk(5, 'd'); log(x + y); function f([p, q = log('dq')]) { return p; } log(f(mk(1, 'p'))); for (const [u] of [mk(3, 'f')]) log('u' + u); let [, , w] = mk(5, 'e'); log(w);""" "dnext0,dnext1,dreturn,1,pnext0,pnext1,dq,0,fnext0,freturn,u0,enext0,enext1,enext2,ereturn,2"
+    c "iter-protocol" "destructuring-abrupt-completion-closes-iterator" """function mk(n, tag){ var i = 0; return { [Symbol.iterator](){ return { next(){ log(tag+'next'+i); return i < n ? { value: i++, done: false } : { value: undefined, done: true }; }, return(){ log(tag+'return'); return {}; } }; } }; } function mku(n, tag){ var i = 0; return { [Symbol.iterator](){ return { next(){ log(tag+'next'+i); return i++ < n ? { value: undefined, done: false } : { value: undefined, done: true }; }, return(){ log(tag+'return'); return {}; } }; } }; } try { var a; [a = (function(){ throw 'boom'; })()] = mku(3, 'a'); } catch (e) { log('caught ' + e); } try { var o = { set p(v){ throw 'setter'; } }; [o.p] = mk(3, 'b'); } catch (e) { log('caught ' + e); } try { let [{ x }] = mku(2, 'c'); } catch (e) { log('caught ' + e.constructor.name); } try { const [m = (function(){ throw 'decl'; })()] = mku(2, 'g'); } catch (e) { log('caught ' + e); } try { (function([p = (function(){ throw 'param'; })()]){})(mku(2, 'h')); } catch (e) { log('caught ' + e); } var ret = { [Symbol.iterator](){ return { next(){ return { value: undefined, done: false }; }, return(){ log('return throws'); throw 'from-return'; } }; } }; try { var [q = (function(){ throw 'orig'; })()] = ret; } catch (e) { log('caught ' + e); } try { var [q2] = ret; } catch (e) { log('caught ' + e); }""" "anext0,areturn,caught boom,bnext0,breturn,caught setter,cnext0,creturn,caught TypeError,gnext0,greturn,caught decl,hnext0,hreturn,caught param,return throws,caught orig,return throws,caught from-return"
+    c "iter-protocol" "destructuring-next-throw-done-and-rest" """function mk(n, tag){ var i = 0; return { [Symbol.iterator](){ return { next(){ log(tag+'next'+i); return i < n ? { value: i++, done: false } : { value: undefined, done: true }; }, return(){ log(tag+'return'); return {}; } }; } }; } var bad = { [Symbol.iterator](){ return { next(){ log('next'); throw 'nexterr'; }, return(){ log('return'); return {}; } }; } }; try { var [z] = bad; } catch (e) { log('caught ' + e); } var [a, b, c, d] = mk(2, 'x'); log(a + ',' + b + ',' + c + ',' + d); var [h, ...rest] = mk(3, 'r'); log(h + '|' + rest.join('')); var [] = mk(2, 'empty'); log('empty done');""" "next,caught nexterr,xnext0,xnext1,xnext2,0,1,undefined,undefined,rnext0,rnext1,rnext2,rnext3,0|12,emptyreturn,empty done"
+    c "async" "destructuring-suspension-in-defaults-closes-and-steps" """function mk(n, tag){ var i = 0; return { [Symbol.iterator](){ return { next(){ log(tag+'next'+i); return i < n ? { value: i++, done: false } : { value: undefined, done: true }; }, return(){ log(tag+'return'); return {}; } }; } }; } function mku(n, tag){ var i = 0; return { [Symbol.iterator](){ return { next(){ log(tag+'next'+i); return i++ < n ? { value: undefined, done: false } : { value: undefined, done: true }; }, return(){ log(tag+'return'); return {}; } }; } }; } function* g(){ var a, b; [a = yield 'in-default', b] = mku(3, 'y'); log('after'); } var it = g(); log(it.next().value); log(JSON.stringify(it.return(7))); function* g2(){ var [c = yield 'decl-default'] = mku(2, 'v'); } var it2 = g2(); log(it2.next().value); try { it2.throw('thrown'); } catch (e) { log('caught ' + e); } async function af(){ var [p = await Promise.resolve('A'), q] = mku(2, 'z'); var r, s; [r, s = await 'B'] = mk(1, 'w'); log(p + q + r + s); } af().then(function(){ log('done') }); log('sync');""" """ynext0,in-default,yreturn,{"value":7,"done":true},vnext0,decl-default,vreturn,caught thrown,znext0,sync,znext1,zreturn,wnext0,wnext1,Aundefined0B,done"""
+    c "plain-expr" "object-rest-copies-each-getter-once-in-key-order" """var n = 0; var src = { get a(){ log('get a'); return 1; }, get b(){ log('get b'); return 2; }, get c(){ log('get c'); return 3; } }; var { b, ...r } = src; log(b + ':' + Object.keys(r).join('')); var k = 'c', x, y; ({ [k]: x, ...y } = src); log(x + ':' + Object.keys(y).join('')); try { var { ...q } = null; } catch (e) { log(e.constructor.name); } try { ({} = undefined); } catch (e) { log(e.constructor.name); } try { var {} = null; } catch (e) { log(e.constructor.name); } var { 0: first, ...others } = ['p', 'q', 'r']; log(first + ':' + Object.keys(others).join(''));""" "get b,get a,get c,2:ac,get c,get a,get b,3:ab,TypeError,TypeError,TypeError,p:12"
+    c "plain-expr" "cover-initialized-name-only-in-patterns" """function check(src){ try { (0, eval)(src); log('ok'); } catch (e) { log(e.constructor.name); } } check('({a = 1})'); check('var o = {a = 1};'); check('f({a = 1})'); check('var a; ({a = 1} = {}); a'); check('var a; [{a = 1}] = [{}];'); check('var a; for ({a = 1} of [{}]);'); check('var a; ({b: {a = 1}} = {b: {}});'); check('({a = 1}) => a'); check('var a, b; ({a = 1}, {b = 2})');""" "SyntaxError,SyntaxError,SyntaxError,ok,ok,ok,ok,ok,SyntaxError"
+    c "plain-expr" "destructuring-object-rest-reads-named-getter-once" """var count = 0, a, r; ({ a, ...r } = { get a(){ count++; return 1; }, b: 2 }); var { a: a2, ...r2 } = { get a(){ count++; return 1; }, c: 3 }; log(count+':'+Object.keys(r).join('')+Object.keys(r2).join(''))""" "2:bc"
+    c "iter-protocol" "destructuring-assignment-steps-iterator-per-element" """var it = { [Symbol.iterator](){ var i = 0; return { next(){ log('next '+i); return i < 2 ? { value: i++ === 0 ? undefined : 5, done: false } : { done: true, value: undefined }; }, return(){ log('return'); return {}; } }; } }; var o = { set p(v){ log('set p '+v); } }; function t(){ log('target'); return o; } function d(){ log('default'); return 1; } var a, b; [t().p = d(), b] = it; log('b '+b)""" "target,next 0,default,set p 1,next 1,return,b 5"
     c "async" "await-rejected-caught" """async function f(){try{await Promise.reject('no')}catch(e){log('caught '+e)}} f()""" "caught no"
     c "async" "sequential-awaits" """async function f(){var a=await 1; var b=await (a+1); var c=await (b+1); log(a+'+'+b+'+'+c)} f()""" "1+2+3"
     c "async" "await-in-finally" """async function f(){try{await 1; log('try')}finally{await 2; log('fin')} return 'r'} f().then(log)""" "try,fin,r"
@@ -1465,20 +1472,17 @@ module HlTierExpectations =
       [
         yield! [ "delete-with-object-key" ]
                |> List.map (fun name -> name, HlXfail "'delete o[k]' is not supported on the HL tier (observed: Invalid primop: LowBuiltin \"obj_delete_by_key\" with 2 args)")
-        yield! [ "object-rest-key-order"
-                 "assignment-to-members-and-object-rest"
-                 "delete-in-instanceof"
+        yield! [ "delete-in-instanceof"
                  "ic-data-holder-delete"
                  "ic-getter-deleted" ]
                |> List.map (fun name -> name, HlXfail "'delete obj.name' (also object rest patterns): builtin obj_delete_by_name has no implementation (observed: Invalid primop: LowBuiltin obj_delete_by_name with 2 args)")
-        yield! [ "destructuring-assignment-object-rest-excludes-keys"
-                 "destructuring-assignment-leaves-no-global-names"
-                 "destructuring-object-rest-reads-named-getter-once" ]
-               |> List.map (fun name -> name, HlXfail "an object rest pattern deletes the named keys from its copy: 'delete' does not compile on this tier (observed: Invalid primop: LowBuiltin obj_delete_by_name / obj_delete_by_key with 2 args)")
+        yield! [ "destructuring-assignment-leaves-no-global-names" ]
+               |> List.map (fun name -> name, HlXfail "the destructuring temporaries of a top-level script statement become properties of the global object on this tier (observed: '4')")
         yield! [ "destructuring-assignment-object-evaluation-order" ]
                |> List.map (fun name -> name, HlXfail "this tier evaluates a conditional right-hand side of a member assignment before the member's object: `t().x = c() ? 2 : 3` logs c before t (observed: 'key a,get a,default,target,set x 1,...')")
-        yield! [ "destructuring-assignment-steps-iterator-per-element" ]
-               |> List.map (fun name -> name, HlXfail "array destructuring takes all its elements before the first target (iter_take), as on baseline; observed: 'next 0,next 1,return,default,target,set p 1,b 5'")
+        yield! [ "destructuring-assignment-steps-iterator-per-element"
+                 "destructuring-assignment-interleaves-targets-and-steps" ]
+               |> List.map (fun name -> name, HlXfail "this tier evaluates the right-hand side of a member assignment before the member's object, so a member target of an array pattern is evaluated after its iterator step (observed: 'next 0,default,target,set p 1,...')")
         yield! [ "function-constructor-parameters-and-body" ]
                |> List.map (fun name -> name, HlXfail "the Function constructor's script compiles on this tier, which gives the function no name from its computed property key (NamedEvaluation: `f.name` is '') and does not honour a \"use strict\" directive of a function body for `this` (observed: '3,5,,true,[object Object],2,undefined,undefined,3,7')")
         yield! [ "with-var-initializer-names-anonymous-functions" ]
@@ -1558,15 +1562,13 @@ module HlTierExpectations =
                  "computed-delete-readd-moves-to-end"
                  "define-property-defaults-false"
                  "delete-and-in-with-symbol-keys"
-                 "destructured-catch-with-defaults-and-rest"
                  "for-in-mutation-during"
                  "getter-after-delete-of-backing-field"
                  "getter-then-shape-change"
                  "keys-delete-readd"
                  "many-computed-with-deletes"
                  "method-call-after-delete-at-warm-site"
-                 "read-after-delete-at-warm-site"
-                 "rest-order" ]
+                 "read-after-delete-at-warm-site" ]
                |> List.map (fun name -> name, HlXfail "'delete' is not supported on the HL tier (observed: Invalid primop: LowBuiltin obj_delete_by_name / obj_delete_by_key)")
         yield! [ "boolean-contexts-do-not-call-valueof"
                  "computed-write-on-nullish-evaluation-order"
@@ -1595,9 +1597,7 @@ module HlTierExpectations =
         // ---- shadowed-intrinsics: gaps of the HL tier itself, none of them in the
         // intrinsic calls (which this tier lowers: JsIRToHL `EIntrinsic`). ----
         yield! [ "class-members-descriptor-pollution"
-                 "object-spread-defines-not-sets"
-                 "object-rest-object-assign-patched"
-                 "object-rest-local-object" ]
+                 "object-spread-defines-not-sets" ]
                |> List.map (fun name -> name, HlXfail "`delete` does not compile on this tier: Invalid primop: LowBuiltin \"obj_delete_by_name\" with 2 args")
         yield! [ "class-method-attributes-and-names" ]
                |> List.map (fun name -> name, HlXfail "function names are dropped on this tier; observed: got 'true|false|true|false|true|undefined,undefined:undefined:undefined,0:0'")
