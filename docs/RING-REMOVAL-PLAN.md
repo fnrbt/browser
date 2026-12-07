@@ -3,8 +3,8 @@
 Step 3 of the plan in `docs/DOM-BINDINGS-DESIGN.md`: "Delete the ring path and
 `ThinDomRuntime.fs` once the VM path covers what it covered; the gates move to
 `--engine=vm`." B1 removes the managed page path from the app; pages and page tests now
-use the VM without an engine-selection switch. B2 and B3 cover the remaining QuoteLang
-ring branches and runtime builtins. The dependency inventory and line numbers below
+use the VM without an engine-selection switch. B2 removes the compiler's ring markers and
+lowering. B3 covers the JS builtins, their private fixed addresses and GC weak-table pass. The inventory and line numbers below
 describe `vm-pages` at 720eb871 (2026-12-06), before removal.
 
 Terms in the inventory. On the former *ring path*, the page's JavaScript runs in the VM, the
