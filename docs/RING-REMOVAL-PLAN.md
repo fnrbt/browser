@@ -216,11 +216,9 @@ gates with the VM as default; `--browse` and headed checks of the sites named un
     queries as a probe script in the page's world.
   - A fixture with a host action (ring tree / handle table) runs without it and says so; the
     command-ring applier test is not run on the VM.
-- VM numbers (`--engine=vm`; ring numbers in CLAUDE.md):
-  - `--dom-fixture-test` 9/13. Failing: modern quotelang dom handle mutation (custom element
-    upgrade), generic css declaration, canvas through the primitive host boundary (these
-    three fail on the ring too), thin dom ImageData RGBA8. The ring's failing "thin dom P1
-    document API" passes on the VM.
+- VM numbers (`--engine=vm`):
+  - `--dom-fixture-test` 10/13. Failing: modern quotelang dom handle mutation (custom element
+    upgrade), generic CSS declaration, and canvas through the primitive host boundary.
   - `--dombridge-network-test` 18/19 (17/19 before the fetch base URL fix below). Failing:
     TextDecoder over UTF-8 byte views and streaming errors
     (RangeError: Invalid array length).
@@ -234,24 +232,11 @@ gates with the VM as default; `--browse` and headed checks of the sites named un
     - the media element bootstrap and autoplay contract (presentation modes), the MediaSource
       capability matrix and blob attach (`onsourceopen` handler);
     - Web Animations.
-  - `--chrome-jsruntime-test`: chrome 51/61, jsruntime 473/473. Failing:
-    - five render or input tests that read the browser's own content area, which on the VM
-      is a blank ring page: chrome above content, viewport-height root, later style blocks,
-      content click, embedded PDF;
-    - web fonts async;
-    - document.querySelector (a ring lookup);
-    - the parser loader callback and timer DOM (as above);
-    - img error on HTTP 404 (times out).
+  - `--chrome-jsruntime-test`: chrome 61/61, jsruntime 474/474, both with and without GC stress at 65536.
 - `tools/gc-stress-dom-gate.sh` runs its suites on both engines (`GC_STRESS_DOM_ENGINES`,
   default `ring vm`) and compares each engine's stressed run with its own unstressed run.
-  The VM leg leaves out `--chrome-jsruntime-test` until B1. In its VM mode that suite opens
-  a ring page and a VM document per test in one process, and its many ring-only tests run in
-  between. Under `JS_GC_STRESS=65536 JS_GC_VERIFY=16`, after about 20000 collections, it
-  ends with heap-verifier FATAL reason 10 in "DOM bridge exposes document.querySelector",
-  with "Invalid native allocPtr" (the heap's initial pointer) just before. That test alone
-  passes under the same knobs. The switching between worlds is `dotNetCheckpoint` /
-  `ActivateDotNet`, which B1 deletes; the suite enters the VM leg once it runs on VM tabs
-  only.
+  VM chrome is included by default. The comparison at 65536 completed all 535 checks
+  with the heap verifier and poisoning enabled; no verifier fatal occurred.
 - Found while porting: VM documents sent fetch requests with an empty base URL (no Origin,
   Referer or Sec-Fetch-* headers, relative URLs unresolved by the host). The fix is that
   `installVmBrowserRuntime` takes the document URL.

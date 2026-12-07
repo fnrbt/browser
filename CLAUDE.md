@@ -46,15 +46,13 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
 
 - Build: `dotnet build app/App.fsproj`
 - Run tests: `dotnet run --project app/App.fsproj -- --test` — runs every suite and prints a gate summary; exit 0 only when all pass.
-  Baseline (exit 1, vm-pages 2026-12-06, chrome and dom-fixture on the VM since the VM became the default): sim 340/343,
-  chrome 51/61, dom-fixture 9/13, storage 44/44, jsruntime 473/473. A change must not lower any of these. Known failures:
-  sim: grid minmax(0, fixed), nested flex rows linear in depth, HtmlParser NULL replacement; chrome and dom-fixture: the
-  VM's list in docs/RING-REMOVAL-PLAN.md (phase A status). The ring numbers (`--engine=dotnet`, until B1): chrome 59/61,
-  dom-fixture 11/14.
+  VM baseline: sim 340/343, chrome 61/61, dom-fixture 10/13, storage 44/44, jsruntime 474/474. A change must not lower these.
+  Known sim failures: grid minmax(0, fixed), nested flex rows linear in depth, HtmlParser NULL replacement.
+  The three DOM fixture failures are listed in docs/RING-REMOVAL-PLAN.md (phase A status).
 - Execution budget: a test runner (`--test`, every `--*-test`, `-probe` and `-diag` mode) ends the process with exit 124 when one
   JIT execution runs longer than `JS_BASELINE_EXEC_TIMEOUT_MS` (default 5000; JsRuntimeTests 30000, the gate scripts 300000).
   The browser (headed, `--browse`, `--webtest`) has no budget whatever the variable says: a long page script just runs.
-- JS runtime only: `-- --jsruntime-test` (473/473). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
+- JS runtime only: `-- --jsruntime-test` (474/474). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
 - Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 1006 cases checked against Node
   (`tools/suspend-conformance-oracle.sh`). Baseline 2026-12-06 (js-engine-gaps-3 after master 24738999): total=1061 pass=1032 xfail=29 skipped=0, exit 0, about 45 s. Cases of category
   `gc-stress` run with a collection every 4 KB and poisoning in the ordinary gate. Every case starts from a fresh runtime world;

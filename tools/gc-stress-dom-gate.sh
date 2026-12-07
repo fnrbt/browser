@@ -28,10 +28,7 @@ POISON="${GC_STRESS_POISON:-1}"
 OUT="${GC_STRESS_OUT:-$(mktemp -d)}"
 SUITES="${GC_STRESS_DOM_SUITES:-dombridge-surface-test dombridge-network-test chrome-jsruntime-test dom-fixture-test}"
 ENGINES="${GC_STRESS_DOM_ENGINES:-ring vm}"
-# The VM leg leaves out --chrome-jsruntime-test until the ring goes (docs/RING-REMOVAL-PLAN.md,
-# B1): its VM mode still runs ring pages in the same process, and switching between their
-# worlds ends a long stressed run with a heap-verifier FATAL that no single test reproduces.
-VM_SUITES="${GC_STRESS_DOM_VM_SUITES:-dombridge-surface-test dombridge-network-test dom-fixture-test}"
+VM_SUITES="${GC_STRESS_DOM_VM_SUITES:-$SUITES}"
 run() { systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 timeout "$@"; }
 # The verdict lines of a suite log: bare PASS / FAIL lines (the dombridge suites print
 # one per test, in order), named "  <test>   PASS|FAIL|ERROR" lines and the summaries.
