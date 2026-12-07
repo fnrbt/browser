@@ -1752,7 +1752,13 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
 let mutable private contentsChildRelayout : Map<int, float -> LayoutCache -> MLayoutBox * LayoutCache> = Map.empty
 /// Closures and ambient subgrid tracks are not safely keyed by a node's cache entry.
 let mutable private selectiveImageUnsafe = false
+/// What made this layout unsafe (the first site, with its node): for the layout trace.
+let mutable private selectiveImageUnsafeReason = ""
 let selectiveImageUnsafeThisLayout () = selectiveImageUnsafe
+let selectiveImageUnsafeReasonThisLayout () = selectiveImageUnsafeReason
+let private markSelectiveImageUnsafe (reason: string) =
+    if not selectiveImageUnsafe then selectiveImageUnsafeReason <- reason
+    selectiveImageUnsafe <- true
 
 let private intrinsicFlexWidth = 100000.0
 
@@ -2448,7 +2454,7 @@ let rec private layoutNodeInContext canonical projection
                 relayoutChildAt.[childBox.nodeId] <- layoutAt
                 if style.Display = Contents then
                     contentsChildRelayout <- Map.add childBox.nodeId layoutAt contentsChildRelayout
-                    selectiveImageUnsafe <- true
+                    markSelectiveImageUnsafe ("contents " + string childBox.nodeId)
                 // Track preceding siblings for sibling combinators (~ and +)
                 let childElem = cascadeChildren.[idx]
                 prevSiblings <- childElem :: prevSiblings
@@ -3437,7 +3443,7 @@ let rec private layoutNodeInContext canonical projection
                                         let endCol = min (colIdx + colSpan) columnWidths.Length
                                         let slicedTracks = columnWidths.[colIdx .. endCol - 1]
                                         parentGridColumns <- Some slicedTracks
-                                        selectiveImageUnsafe <- true
+                                        markSelectiveImageUnsafe ("subgrid-columns " + string childBox.nodeId)
                                         (slicedTracks |> Array.sum) + gap * float (max 0 (slicedTracks.Length - 1))
                                     else
                                         childBox.width
@@ -3717,7 +3723,7 @@ let rec private layoutNodeInContext canonical projection
                                     let prevParentRows = parentGridRows
                                     let prevParentGap = parentGridGap
                                     parentGridRows <- Some slicedRows
-                                    selectiveImageUnsafe <- true
+                                    markSelectiveImageUnsafe ("subgrid-rows " + string childBox.nodeId)
                                     parentGridGap <- gap
                                     let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                     let (reLayouted, newCache') =
@@ -6255,6 +6261,7 @@ let layoutViewportPass pass
         else 0L
 
     selectiveImageUnsafe <- false
+    selectiveImageUnsafeReason <- ""
 
     // Index the stylesheet for faster matching (can be reused across frames). Origin-aware:
     // The leading documentUaRuleCount rules are user-agent; the following

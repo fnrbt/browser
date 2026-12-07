@@ -255,19 +255,21 @@ module private DocumentRuntime =
             Native.hostBufferBytes chain 0 (Native.hostBufferLength chain)
         finally Native.hostBufferRelease chain |> ignore
 
-    /// A web font: the host fetches `url` and answers with its bytes and its handle for them.
-    let fontFace url : (int * byte[]) option =
+    /// A web font: the host fetches `url` and answers with its bytes and its handle for them,
+    /// or that the download has not ended yet.
+    let fontFace url : VmDocument.FontAnswer =
         query (fun w -> w.Byte 9; writeString w url) (fun r ->
             match r.Byte () with
             | 10 ->
                 let chain = readInt r
                 let handle = readInt r
-                if chain <= 0 then None
+                if chain <= 0 then VmDocument.FontFailed
                 elif handle <= 0 then
                     Native.hostBufferRelease chain |> ignore
-                    None
-                else Some (handle, chainBytes chain)
-            | 2 -> ignore (failure r); None
+                    VmDocument.FontFailed
+                else VmDocument.FontLoaded (handle, chainBytes chain)
+            | 12 -> VmDocument.FontPending
+            | 2 -> ignore (failure r); VmDocument.FontFailed
             | _ -> failwith "Unexpected font response")
 
     let host : VmDocument.Host =
@@ -1171,6 +1173,7 @@ let documentMain (iterations: int) : int64 =
                     | None -> ()
                     let ready =
                         not DocumentRuntime.pending && doc.ReadyState = "complete" && doc.PendingImages.IsEmpty && doc.ResourceEvents.Count = 0
+                        && not doc.PendingFonts
                     DocumentRuntime.noteReadiness doc ready
                     Browser.VmWire.writeBool output ready
                     Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops

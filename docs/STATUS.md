@@ -457,6 +457,20 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 
 ## Queue (known bugs and next work, roughly by priority)
 
+00. Site faults found in the checks before ring-removal step B1 (2026-12-06, headed at 1024x768;
+   the same on the VM and on .NET, so not VM gaps; after B1):
+   - developer.mozilla.org/en-US/docs/Web/HTML: three module scripts throw a SyntaxError with an
+     empty message while the module graph runs its effects, on both engines:
+     `static/client/4585.4c6fa4559c9414f8.js` (count=1), `static/client/1216.adee8e88502c83c4.js` (count=1),
+     `static/client/index.26d40b4e7861701c.js` (count=5). The log line:
+     `Uncaught JavaScript exception in module-graph/effects count=1: ... detail=value=SyntaxError name=SyntaxError
+     message= missingGlobalName=undefined stack=undefined`. The page renders its server HTML.
+   - en.wikipedia.org/wiki/Web_browser: the contents box (the sidebar table of contents) overlaps the
+     article heading. Layout; no script error.
+   - excalidraw.com: blank page. `https://excalidraw.com/assets/index-BOINNMrC.js` does not compile:
+     `Uncaught SyntaxError: Classic script compilation failed` (no position or message from the
+     compiler). Everything else on the page waits for it.
+
 0a. VM engine, found and not fixed (2026-11-18):
    - Discovered sibling stylesheet fetches now overlap in bounded groups. The first frame and parser-blocking
      scripts still see sheets in source order. Imports remain on the existing dependency path. See

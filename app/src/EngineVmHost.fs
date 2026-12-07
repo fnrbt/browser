@@ -33,6 +33,8 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     // Own the reference here even if VM initialization, execution or teardown fails.
     let mutable scriptBuffers : int list = []
     let replayImages = Dictionary<string, Result<Framebuffer, string>>(StringComparer.Ordinal)
+    /// Web font downloads: a font does not hold the document up while it loads.
+    let webFonts = Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<byte[]>>(StringComparer.Ordinal)
     // Keep one small, fully runnable wave; retaining more completed bodies or queuing
     // blocked tasks could deadlock when a fetched sheet imports a later sibling.
     let stylesheetSlots =
@@ -55,6 +57,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     member _.Images = images
     member _.ImageUrls = imageUrls
     member _.ScriptFetches = scriptFetches
+    member _.WebFonts = webFonts
     member _.Inputs = inputs
     member _.Query = query
     member _.CancellationToken = cancellationToken
@@ -314,13 +317,29 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
                 Wire.writeString writer contentType
         | 9 ->
             // A web font: its bytes unwrapped to sfnt (the body chain) and the handle raster knows them by.
+            // Live: the download runs in the background and the answer is "pending" (12) until it
+            // ends, as for images; the document asks again at its next settle.
             let url = Wire.readString reader
-            let bytes =
+            let downloaded =
                 match owner.Inputs with
-                | Some inputs -> (inputs.ReadResource url).Bytes
+                | Some inputs -> Some (Ok (inputs.ReadResource url).Bytes)
                 | None ->
-                    let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url owner.CancellationToken
-                    bytes
+                    let token = owner.CancellationToken
+                    let download =
+                        owner.WebFonts.GetOrAdd(url, fun url ->
+                            Threading.Tasks.Task.Run(fun () ->
+                                let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url token
+                                owner.NotifyReady()
+                                bytes))
+                    if not download.IsCompleted then None
+                    elif download.IsCompletedSuccessfully then Some (Ok download.Result)
+                    else
+                        owner.NotifyReady()
+                        Some (Error "Web font download failed")
+            match downloaded with
+            | None -> writer.Byte 12
+            | Some (Error reason) -> failure reason
+            | Some (Ok bytes) ->
             owner.ValidateResourceBytes(int64 bytes.Length)
             match Browser.FontCache.faceForBytes url bytes |> Option.bind (fun h -> Browser.FontCache.bytesOf h |> Option.map (fun sfnt -> h, sfnt)) with
             | Some (handle, sfnt) ->

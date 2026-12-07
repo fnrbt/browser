@@ -336,6 +336,10 @@ let tryLoadImageResource (url: string) : ImageResource option =
         | Ok fb -> Some (LoadedImage fb)
         | Error "loading" -> None
         | Error "blocked" -> Some (FailedImage "blocked")
+        // The response did not arrive (an HTTP error status, a network failure): it fails as it
+        // is. Fetching it again for its bytes would be a second request (one a server may not
+        // answer the same way, or at all).
+        | Error reason when reason.StartsWith "download failed" -> Some (FailedImage reason)
         | Error _ -> undecodedResource url
 
 /// `tryLoadImageResource` as the engine's completion.

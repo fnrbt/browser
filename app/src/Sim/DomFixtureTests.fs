@@ -14,6 +14,8 @@ type FixtureMode =
     | HostDomActions of action: (Browser.MutableDom.NodeFactory -> Browser.MutableDom.DomNode -> unit)
     | ThinDomProbe of script: string * action: (Browser.MutableDom.DomNode -> unit)
     | ThinDomSurface of script: string * action: (App.BrowserDomBridge.PageJsBridge -> Browser.MutableDom.DomNode -> unit)
+    /// A page script, then a minor collection and a second page script: both engines run it.
+    | ThinDomSurfaceThenScript of script: string * later: string
 
 type DomQueryExpectation = {
     Name: string
@@ -208,6 +210,12 @@ let private runFixtureActions fixture =
     | HostDomActions action -> runHostDomFixture fixture action
     | ThinDomProbe(script, action) -> runThinDomFixture fixture script (fun _bridge root -> action root) App.BrowserDomBridge.installThinDomProbe
     | ThinDomSurface(script, action) -> runThinDomFixture fixture script action App.BrowserDomBridge.installThinDomSurface
+    | ThinDomSurfaceThenScript(script, later) ->
+        let action _ _ =
+            Js.Compile.Compile.forceMinorGcForTesting () |> ignore
+            Js.Program.runPageScriptForEffects later |> ignore
+            Browser.DomCommandRing.flush () |> ignore
+        runThinDomFixture fixture script action App.BrowserDomBridge.installThinDomSurface
 
 let private checkQueries root expectations =
     expectations
@@ -344,6 +352,7 @@ let private runFixtureOnVm fixture =
         | ModernQuoteDomCoreWithHostActions(script, _) -> Some script, true
         | ThinDomProbe(script, _) -> Some script, true
         | ThinDomSurface(script, _) -> Some script, true
+        | ThinDomSurfaceThenScript(script, _) -> Some script, false
         | HostDomActions _ -> None, false
     match fixture.Mode with
     | HostDomActions _ -> runFixture fixture
@@ -372,6 +381,13 @@ let private runFixtureOnVm fixture =
                 doc.Tick(w, h, 1.0, 0.0, 0.0) |> ignore
                 doc.Pump()
                 System.Threading.Thread.Sleep(1)
+            match fixture.Mode with
+            | ThinDomSurfaceThenScript(_, later) ->
+                doc.InWorld(fun () ->
+                    Js.Compile.Compile.forceMinorGcForTesting () |> ignore
+                    Js.Program.runPageScriptForEffects later |> ignore)
+                doc.Pump()
+            | _ -> ()
             let frame = doc.Tick(w, h, 1.0, 0.0, 0.0)
             let background: Color = { R = frame.Background.R; G = frame.Background.G; B = frame.Background.B; A = frame.Background.A }
             let window = App.Sim.SimWindow.SimWindow(fixture.Width, fixture.Height)
@@ -2332,13 +2348,7 @@ let private thinDomPolyfillDiagFixture =
       Pixels = []
       Reports = [] }
 
-let private thinDomImageDataFixture =
-    { Name = "thin dom ImageData RGBA8"
-      Html = "<html><body></body></html>"
-      Url = "https://example.test/image-data"
-      Width = 100
-      Height = 100
-      Mode = ThinDomSurface("""
+let private thinDomImageDataScript = """
 var retainedImage = (function () {
     function check(ok, detail) { if (!ok) throw new Error(detail); }
     function rejects(f, name) {
@@ -2365,13 +2375,20 @@ var retainedImage = (function () {
     rejects(function () { new ImageData(0, 1); }, 'IndexSizeError');
     return image;
 })();
-""", fun _ _ ->
-            Js.Compile.Compile.forceMinorGcForTesting ()
-            Js.Program.runPageScriptForEffects """
+"""
+
+let private thinDomImageDataLater = """
 if (retainedImage.data[7] === 187 && retainedImage.data.byteOffset === 4)
     document.body.setAttribute('data-pixels', 'retained');
 """
-            Browser.DomCommandRing.flush () |> ignore)
+
+let private thinDomImageDataFixture =
+    { Name = "thin dom ImageData RGBA8"
+      Html = "<html><body></body></html>"
+      Url = "https://example.test/image-data"
+      Width = 100
+      Height = 100
+      Mode = ThinDomSurfaceThenScript(thinDomImageDataScript, thinDomImageDataLater)
       PumpIterations = 0
       Queries = [ query "body" |> withAttr "data-pixels" "retained" ]
       Pixels = []

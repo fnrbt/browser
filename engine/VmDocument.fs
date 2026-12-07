@@ -9,6 +9,12 @@ type ScriptSource =
     | ScriptText of string
     | ScriptBuffer of int
 
+/// The host's answer for a web font.
+type FontAnswer =
+    | FontLoaded of handle: int * bytes: byte[]
+    | FontFailed
+    | FontPending
+
 /// Operations on bytes and opaque host resources. None may call back into the VM.
 type Host = {
     Resolve: string -> string -> string
@@ -17,7 +23,7 @@ type Host = {
     FetchSheets: string list -> unit
     FetchScript: string -> Result<(ScriptSource * string) option, string>
     /// A web font's bytes and the host's handle for them (the host keeps them for raster).
-    FontFace: string -> (int * byte[]) option
+    FontFace: string -> FontAnswer
 }
 
 type ScriptStep =
@@ -108,6 +114,9 @@ type Document = {
     Fonts: Fonts.Store
     /// Web font bytes by URL (several weights can name one file).
     WebFontFaces: Dictionary<string, (int * byte[]) option>
+    /// A web font of the sheet is still downloading: the next settle asks again, and the
+    /// frame is not ready until it ends (the text is laid out with the fallback meanwhile).
+    mutable PendingFonts: bool
     mutable Operations: Browser.JsValue option
     mutable CurrentScript: DomNode option
     mutable ReadyState: string
@@ -308,20 +317,31 @@ let rec private allFontFaces sheet =
 
 /// The sheet's web fonts, as the .NET browser loads them (Cascade.webFontLoads: the order, one
 /// face per family/weight/style and unicode-range), fetched now and registered in that order.
+/// A face still downloading is registered at a later call (refreshResources asks again while
+/// doc.PendingFonts); one that arrives drops the layout, laid out with the fallback face.
 let private registerFonts (doc: Document) sheet =
     for load in Cascade.webFontLoads Some (allFontFaces sheet) do
-        if doc.RegisteredFonts.Add load.Key then
+        if not (doc.RegisteredFonts.Contains load.Key) then
             let loaded =
                 match doc.WebFontFaces.TryGetValue load.Url with
-                | true, known -> known
+                | true, known -> Some known
                 | _ ->
-                    let fetched = doc.Host.FontFace load.Url
-                    doc.WebFontFaces.[load.Url] <- fetched
-                    fetched
+                    match doc.Host.FontFace load.Url with
+                    | FontPending -> None
+                    | answer ->
+                        let fetched = match answer with FontLoaded face -> Some face | _ -> None
+                        doc.WebFontFaces.[load.Url] <- fetched
+                        Some fetched
             match loaded with
-            | Some (handle, bytes) ->
-                Fonts.registerWebFontAt doc.Fonts load.Rank load.Family load.Weight load.Italic handle bytes |> ignore
-            | None -> ()
+            | None -> doc.PendingFonts <- true
+            | Some fetched ->
+                doc.RegisteredFonts.Add load.Key |> ignore
+                match fetched with
+                | Some (handle, bytes) ->
+                    Fonts.registerWebFontAt doc.Fonts load.Rank load.Family load.Weight load.Italic handle bytes |> ignore
+                    doc.Cache <- Map.empty
+                    doc.Layout <- None
+                | None -> ()
 
 let private iframeSources dom =
     let rec walk node =
@@ -587,6 +607,9 @@ let private refreshResourcesCore (doc: Document) =
     let keys = if doc.ResourcesDirty then discoverResources doc baseUrl else doc.StyleKeys
     let keysChanged = doc.ResourcesDirty && keys <> doc.StyleKeys
     let mutable pendingResources = false
+    if not (keysChanged || baseChanged || doc.PendingStyles) && doc.PendingFonts then
+        doc.PendingFonts <- false
+        registerFonts doc doc.Sheet
     if keysChanged || baseChanged || doc.PendingStyles then
         let mutable pendingStyles = false
         let wrap media rules =
@@ -646,6 +669,7 @@ let private refreshResourcesCore (doc: Document) =
                     | Error _ -> []
                 else parseSheetWith fetchSheet doc.Host baseUrl [] source |> wrap media)
         doc.Sheet <- userAgentSheet @ sheet
+        doc.PendingFonts <- false
         registerFonts doc doc.Sheet
         doc.PendingStyles <- pendingStyles
         match doc.TraceLayout with Some trace -> trace ("evict stylesheet entries=" + string doc.Cache.Count) | None -> ()
@@ -718,7 +742,7 @@ let private refreshResourcesCore (doc: Document) =
     doc.ResourcesDirty <- false
 
 let refreshResources (doc: Document) =
-    if doc.ResourcesDirty || doc.PendingStyles || doc.PendingFrames then refreshResourcesCore doc
+    if doc.ResourcesDirty || doc.PendingStyles || doc.PendingFrames || doc.PendingFonts then refreshResourcesCore doc
 /// History changes the document URL synchronously; a relative <base> and any
 /// future resource URLs must resolve against the new URL in this same JS call.
 let updateUrl (doc: Document) absoluteUrl =
@@ -740,7 +764,7 @@ let create (host: Host) url html : Result<Document, string> =
         LocationParts = None
         HashChanged = false
         Root = document; Sheet = userAgentSheet; Title = ""; QuirksMode = parser.Quirks
-        Refresh = None; Iframes = Map.empty; Resources = ResourceStore.create (); Fonts = Fonts.create (); WebFontFaces = Dictionary(); Operations = None
+        Refresh = None; Iframes = Map.empty; Resources = ResourceStore.create (); Fonts = Fonts.create (); WebFontFaces = Dictionary(); PendingFonts = false; Operations = None
         CurrentScript = None; ReadyState = "loading"
         Cache = Map.empty; LayoutPass = 0; LastScale = 0.0
         ScrollbarProbe = None
@@ -1060,7 +1084,8 @@ let advance (doc: Document) : ScriptStep =
                 (doc.AsyncScripts.Count > 0 || doc.DeferredScripts.Count > 0 || doc.DynamicScripts.Count > 0 ||
                  not doc.PendingImages.IsEmpty || not doc.PendingMedia.IsEmpty ||
                  doc.LifecycleEvents.Count > 0 || doc.ResourceEvents.Count > 0 ||
-                 doc.ReadyState <> "complete" || doc.ResourcesDirty || doc.PendingStyles || doc.PendingFrames) -> WaitingResource
+                 doc.ReadyState <> "complete" || doc.ResourcesDirty || doc.PendingStyles || doc.PendingFrames ||
+                 doc.PendingFonts) -> WaitingResource
     | None -> ParsingComplete
 
 let private layoutForCore reason (doc: Document) width height =
@@ -1199,6 +1224,12 @@ let private layoutForCore reason (doc: Document) width height =
             result
         let probePass = if paired then IncrementalLayout.ScrollbarProbe else IncrementalLayout.Standalone
         let first, firstCache, _, _ = runLayout None probePass width probeCache
+        let noteUnsafe () =
+            if not doc.SelectiveImageUnsafe && IncrementalLayout.selectiveImageUnsafeThisLayout () then
+                match doc.TraceLayout with
+                | Some trace -> trace ("selective-image-unsafe " + IncrementalLayout.selectiveImageUnsafeReasonThisLayout ())
+                | None -> ()
+        noteUnsafe ()
         doc.SelectiveImageUnsafe <- doc.SelectiveImageUnsafe || IncrementalLayout.selectiveImageUnsafeThisLayout ()
         let html =
             if first.tag = "html" then first
@@ -1240,6 +1271,7 @@ let private layoutForCore reason (doc: Document) width height =
             else
                 if paired then IncrementalLayout.finishViewportLayout doc.Root
                 first, firstCache
+        noteUnsafe ()
         doc.SelectiveImageUnsafe <-
             doc.SelectiveImageUnsafe || IncrementalLayout.selectiveImageUnsafeThisLayout ()
         doc.Cache <- cache

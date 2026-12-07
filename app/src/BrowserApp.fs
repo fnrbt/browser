@@ -4244,12 +4244,99 @@ module TestHelpers =
         loadContent state url html
         state
 
+    /// Runs the driver's completions until the task ends (as the window's driver loop does).
+    let private waitVm (state: BrowserState) (work: System.Threading.Tasks.Task) (timeoutMs: int) =
+        let clock = Diagnostics.Stopwatch.StartNew()
+        while not work.IsCompleted && clock.ElapsedMilliseconds < int64 timeoutMs do
+            drainVmCompletions state
+            if not work.IsCompleted then System.Threading.Thread.Sleep 2
+        drainVmCompletions state
+        if work.IsFaulted then raise (work.Exception.GetBaseException())
+        work.IsCompleted
+
+    /// A VM tab's frame brought up to date with its document: a ready frame at the current view.
+    let settleVm (state: BrowserState) =
+        // An opening document may still turn out not to be one (a navigation that fetched a PDF
+        // swaps the tab to the viewer): wait until it is live, or gone.
+        let clock = Diagnostics.Stopwatch.StartNew()
+        let opening () =
+            match (getActiveTab state).VmDocument with
+            | Some owner -> (match owner.Ownership with App.EngineDocumentCoordinator.Opening -> true | _ -> false)
+            | None -> false
+        while opening () && clock.ElapsedMilliseconds < 30000L do
+            drainVmCompletions state
+            System.Threading.Thread.Sleep 2
+        drainVmCompletions state
+        match (getActiveTab state).VmDocument with
+        | Some owner ->
+            match owner.Ownership with
+            | App.EngineDocumentCoordinator.Live _ ->
+                waitVm state (ensureVmFrameAsync state state.Width (vmViewportHeight state)) 30000 |> ignore
+            | _ -> ()
+        | None -> ()
+
+    /// The VM tab's next frame, ready or not (what the content area shows while resources load).
+    let showVmFrame (state: BrowserState) =
+        let clock = Diagnostics.Stopwatch.StartNew()
+        let opening () =
+            match (getActiveTab state).VmDocument with
+            | Some owner -> (match owner.Ownership with App.EngineDocumentCoordinator.Opening -> true | _ -> false)
+            | None -> false
+        while opening () && clock.ElapsedMilliseconds < 30000L do
+            drainVmCompletions state
+            System.Threading.Thread.Sleep 2
+        let tab = getActiveTab state
+        match tab.VmDocument with
+        | Some owner when (match owner.Ownership with App.EngineDocumentCoordinator.Live _ -> true | _ -> false) ->
+            waitVm state (queueVmFrame state tab state.Width (vmViewportHeight state) ignore :> System.Threading.Tasks.Task) 30000 |> ignore
+        | _ -> ()
+
+    /// The page runs its turns (tasks, timers, a frame) for about this long.
+    let pumpVm (state: BrowserState) (iterations: int) =
+        for _ in 1 .. iterations do
+            if (getActiveTab state).VmDocument.IsSome then
+                waitVm state (pumpVmAsync state) 30000 |> ignore
+            System.Threading.Thread.Sleep 1
+
+    /// A test browser whose page is opened as the browser opens one: with the VM engine, a VM tab
+    /// (its document in a worker); otherwise the managed page.
+    let createDocumentTestBrowserWithUrl (width: int) (height: int) (url: string) (html: string) =
+        let state = createBrowserState width height
+        state.EnableBrowserTestRuntime <- true
+        state.Callbacks <- makeChromeCallbacks state
+        loadDocumentContentWithFetch state (getActiveTab state) url html None
+        settleVm state
+        state
+
+    /// A test browser with no page in its tab (no document, no script world of its own).
+    let createBlankTestBrowser (width: int) (height: int) =
+        let state = createBrowserState width height
+        state.EnableBrowserTestRuntime <- true
+        state.Callbacks <- makeChromeCallbacks state
+        state
+
+    /// As createDocumentTestBrowserWithUrl, returning once the page shows its first frame,
+    /// ready or not (resources may still be loading).
+    let createShownTestBrowserWithUrl (width: int) (height: int) (url: string) (html: string) =
+        let state = createBrowserState width height
+        state.EnableBrowserTestRuntime <- true
+        state.Callbacks <- makeChromeCallbacks state
+        loadDocumentContentWithFetch state (getActiveTab state) url html None
+        showVmFrame state
+        state
+
+    /// Closes the VM documents of a test browser's tabs (their workers).
+    let closeTestBrowser (state: BrowserState) =
+        for KeyValue(_, tab) in state.Tabs do closeVmTab tab
+
     /// Render the full UI (chrome + content + devtools + status bar) and return Cmd list.
     let renderFull (state: BrowserState) =
+        settleVm state
         render state state.Width state.Height
 
     /// Render to a framebuffer via SimWindow.
     let renderToFb (state: BrowserState) =
+        settleVm state
         let window = App.Sim.SimWindow.SimWindow(state.Width, state.Height)
         let cmds = render state state.Width state.Height
         window.RenderSingle(fun _ _ -> cmds)
@@ -4286,7 +4373,10 @@ module TestHelpers =
                 member _.SetMinimized() = ()
                 member _.ToggleMaximize() = ()
                 member _.SetTitle(_) = () }
+        state.LastVmInput <- None
         handleInput state mockWindow ev
+        // An input to a VM tab completes on the driver, as in the window's loop.
+        state.LastVmInput |> Option.iter (fun pending -> waitVm state pending 30000 |> ignore)
         redrawRequested
 
     /// Render bookmarks page HTML
