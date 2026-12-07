@@ -620,16 +620,21 @@ module private DocumentJs =
         | [] -> false
         | (node: MutableDom.DomNode) :: rest -> node.id = id || containsNode id rest
 
+    let private setImageViewport (doc: VmDocument.Document) =
+        ImageSource.setViewport doc.ViewWidth doc.ViewHeight
+        ImageSource.setDevicePixelRatio doc.LastScale
+
     let private prepareLayout (doc: VmDocument.Document) =
         VmDocument.refreshResources doc
         DocumentRuntime.install doc.Resources doc.Fonts
         // A layout a script asked for: the font answers that arrived come first.
         DocumentRuntime.settleFonts doc |> ignore
-        ImageSource.setViewport doc.ViewWidth doc.ViewHeight
-        ImageSource.setDevicePixelRatio doc.LastScale
+        setImageViewport doc
 
     let private selectedImage doc node =
-        prepareLayout doc
+        VmDocument.refreshResources doc
+        // Intrinsic image state does not depend on layout or the system font faces.
+        setImageViewport doc
         // Layout and paint request the selected URL as written in the document. Resolution
         // belongs to settle, when the store's pending key is sent to the host.
         ImageSource.selectWithDensityForNode node
@@ -808,7 +813,7 @@ module private DocumentJs =
     let prepareImageRequests (doc: VmDocument.Document) =
         VmDocument.refreshResources doc
         let pending = VmDocument.takePendingImages doc
-        if not pending.IsEmpty then prepareLayout doc
+        if not pending.IsEmpty then setImageViewport doc
         pending |> List.map (fun node ->
                 let source = ImageSource.selectWithDensityForNode node
                 let key = source |> Option.map fst

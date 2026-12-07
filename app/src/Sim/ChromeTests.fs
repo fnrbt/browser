@@ -370,63 +370,43 @@ let private testWebFontsDoNotBlockDocumentLoad () =
     test "Web fonts load asynchronously after first document load" (fun () ->
         let port = allocateLoopbackPort()
         let prefix = sprintf "http://localhost:%d/" port
-        let listener = new System.Net.HttpListener()
-        let requestStarted = new System.Threading.ManualResetEventSlim(false)
-        let releaseResponse = new System.Threading.ManualResetEventSlim(false)
-        let serverDone = new System.Threading.ManualResetEventSlim(false)
-        try
-            listener.Prefixes.Add(prefix)
-            listener.Start()
-            let serverTask =
-                System.Threading.Tasks.Task.Run(fun () ->
-                    try
-                        try
-                            let ctx = listener.GetContext()
-                            requestStarted.Set()
-                            releaseResponse.Wait(5000) |> ignore
-                            let bytes = [| 0uy; 1uy; 2uy; 3uy |]
-                            ctx.Response.StatusCode <- 200
-                            ctx.Response.ContentType <- "font/ttf"
-                            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
-                            ctx.Response.Close()
-                        with _ -> ()
-                    finally
-                        serverDone.Set())
-
-            let fontUrl = prefix + "slow-font.ttf"
-            let html =
-                sprintf
-                    """<html><head><style>
+        use listener = new System.Net.HttpListener()
+        listener.Prefixes.Add(prefix)
+        listener.Start()
+        let bytes = [| 0uy; 1uy; 2uy; 3uy |]
+        let request = task {
+            let! ctx = listener.GetContextAsync()
+            ctx.Response.ContentType <- "font/ttf"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            // Start the response so the client's header timeout cannot release the hold.
+            do! ctx.Response.OutputStream.WriteAsync(System.ReadOnlyMemory<byte>(bytes, 0, 1))
+            return ctx
+        }
+        let fontUrl = prefix + "slow-font.ttf"
+        let title = "Font response held"
+        let html =
+            sprintf
+                """<html><head><title>%s</title><style>
 @font-face { font-family: "SlowFont"; src: url("%s"); font-weight: 400; }
 body { font-family: "SlowFont", sans-serif; margin: 0; }
 </style></head><body>font load should not block</body></html>"""
-                    fontUrl
-            let sw = System.Diagnostics.Stopwatch.StartNew()
-            let loadTask =
-                System.Threading.Tasks.Task.Run(fun () ->
-                    TestHelpers.createShownBrowser 400 300 prefix html)
-            let completedBeforeFontResponse = loadTask.Wait(1000)
-            sw.Stop()
-            let requestedBeforeRelease = requestStarted.Wait(1000)
-            releaseResponse.Set()
-            let completedEventually = loadTask.Wait(3000)
-            serverDone.Wait(3000) |> ignore
-            serverTask.Wait(100) |> ignore
-
-            let passed = completedBeforeFontResponse && requestedBeforeRelease && completedEventually
-            passed,
-                sprintf
-                    "completedBeforeFontResponse=%b elapsed=%dms requestedBeforeRelease=%b completedEventually=%b"
-                    completedBeforeFontResponse
-                    sw.ElapsedMilliseconds
-                    requestedBeforeRelease
-                    completedEventually
+                title fontUrl
+        try
+            // Do not finish the response until the browser returns, irrespective of worker startup time.
+            let state = TestHelpers.createShownBrowser 400 300 prefix html
+            let tab = TestHelpers.getActiveTab state
+            let shownWhilePending =
+                if OnVm.enabled () then tab.VmView.IsSome && tab.VmTitle = title && not tab.VmFrameReady
+                else tab.DomRoot.IsSome
+            let ctx = request.WaitAsync(System.TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
+            let requestedFont = ctx.Request.RawUrl = "/slow-font.ttf"
+            ctx.Response.OutputStream.Write(bytes, 1, bytes.Length - 1)
+            ctx.Response.Close()
+            shownWhilePending && requestedFont,
+                sprintf "shownWhilePending=%b requestedFont=%b title=%A ready=%b"
+                    shownWhilePending requestedFont tab.VmTitle tab.VmFrameReady
         finally
-            releaseResponse.Set()
-            try listener.Close() with _ -> ()
-            requestStarted.Dispose()
-            releaseResponse.Dispose()
-            serverDone.Dispose()
+            OnVm.close ()
     )
 
 let private testDocumentQuerySelectorAvailableToScripts () =
@@ -595,6 +575,7 @@ let private testCreatedElementDomSurfaceOnly () =
     )
 
 // <img> load / error: fixtures copied next to the binary (app/assets/test-images).
+// Let events trigger the assertions; the host's bounded pump handles a missing report.
 let private testImageUrl (name: string) =
     "file://" + System.IO.Path.Combine(System.AppContext.BaseDirectory, "test-images", name)
 
@@ -639,7 +620,6 @@ let private testImageLoadAndErrorEventsOnly () =
               __browserTestReport(4100, value === expected, 'expected ' + expected + ', got ' + value);
             }
             function check() { if (seen.good && seen.avif && seen.pic) setTimeout(report, 50); }
-            setTimeout(report, 4000);
             </script></body></html>"""
                         .Replace("__JPG__", testImageUrl "thumb-480x360.jpg")
                         .Replace("__AVIF__", testImageUrl "kimono.avif")
@@ -685,7 +665,6 @@ let private testScriptImageLoadStateOnly () =
                 __browserTestReport(4101, value === expected, 'expected ' + expected + ', got ' + value);
               }, 50);
             }
-            setTimeout(function() { log.push('timeout'); finish(); }, 4000);
             </script></body></html>"""
                         .Replace("__JPG__", testImageUrl "thumb-480x360.jpg")
                         .Replace("__AVIF__", testImageUrl "kimono.avif")
@@ -717,7 +696,6 @@ let private testImageHttpNotFoundErrorOnly () =
                     __browserTestReport(4102, value === expected, 'expected ' + expected + ', got ' + value);
                   }, 50);
                 }
-                setTimeout(function() { log.push('timeout'); report(); }, 4000);
                 </script></body></html>""".Replace("__MISSING__", missingUrl.Replace("missing.js", "missing.png"))
                 let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/img-404" html
                 let tab = TestHelpers.getActiveTab state
