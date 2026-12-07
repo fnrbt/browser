@@ -121,9 +121,10 @@ type Document = {
     mutable CurrentScript: DomNode option
     mutable ReadyState: string
     mutable Cache: IncrementalLayout.LayoutCache
+    mutable CacheContents: IncrementalLayout.ContentsRelayout
     /// Full-width probe preceding the last classic-scrollbar pass, paired with the
     /// published narrow cache. Never resurrect a probe after external cache eviction.
-    mutable ScrollbarProbe: (IncrementalLayout.LayoutCache * IncrementalLayout.LayoutCache) option
+    mutable ScrollbarProbe: (IncrementalLayout.LayoutCache * IncrementalLayout.LayoutCache * IncrementalLayout.ContentsRelayout) option
     mutable LayoutPass: int
     mutable LastScale: float
     mutable Layout: IncrementalLayout.MLayoutBox option
@@ -191,6 +192,22 @@ type Document = {
     mutable PendingFrames: bool
     mutable CopyBlocked: bool
 }
+
+let private clearLayoutCache (doc: Document) =
+    doc.Cache <- Map.empty
+    doc.CacheContents <- Map.empty
+    doc.ScrollbarProbe <- None
+    doc.SelectiveImageUnsafe <- false
+
+let private evictNode (doc: Document) id =
+    let published = doc.Cache
+    doc.Cache <- Map.remove id published
+    doc.CacheContents <- Map.remove id doc.CacheContents
+    // Evict the same node at both widths, without discarding the probe's valid siblings.
+    match doc.ScrollbarProbe with
+    | Some (owner, probe, contents) when obj.ReferenceEquals(owner, published) ->
+        doc.ScrollbarProbe <- Some (doc.Cache, Map.remove id probe, Map.remove id contents)
+    | _ -> doc.ScrollbarProbe <- None
 
 let private attr name attrs = attrs |> List.tryPick (fun (k, v) -> if k = name then Some v else None)
 
@@ -339,7 +356,7 @@ let private registerFonts (doc: Document) sheet =
                 match fetched with
                 | Some (handle, bytes) ->
                     Fonts.registerWebFontAt doc.Fonts load.Rank load.Family load.Weight load.Italic handle bytes |> ignore
-                    doc.Cache <- Map.empty
+                    clearLayoutCache doc
                     doc.Layout <- None
                 | None -> ()
 
@@ -483,16 +500,6 @@ let private valueChanged (doc: Document) (node: DomNode) attribute =
         if not doc.ResourcesDirty && Map.containsKey node.id doc.Nodes && affectsMetadataText node then
             doc.ResourcesDirty <- true
     | _ -> ()
-
-/// Detaching a subtree evicts its entries at both scrollbar widths. Removing
-/// only from the published map also loses the valid wide entries of its siblings.
-let private evictNode (doc: Document) id =
-    let published = doc.Cache
-    doc.Cache <- Map.remove id published
-    match doc.ScrollbarProbe with
-    | Some (owner, probe) when not doc.SelectiveImageUnsafe && obj.ReferenceEquals(owner, published) ->
-        doc.ScrollbarProbe <- Some (doc.Cache, Map.remove id probe)
-    | _ -> doc.ScrollbarProbe <- None
 
 let rec private evictSubtree (doc: Document) (node: DomNode) =
     evictNode doc node.id
@@ -673,7 +680,7 @@ let private refreshResourcesCore (doc: Document) =
         registerFonts doc doc.Sheet
         doc.PendingStyles <- pendingStyles
         match doc.TraceLayout with Some trace -> trace ("evict stylesheet entries=" + string doc.Cache.Count) | None -> ()
-        doc.Cache <- Map.empty
+        clearLayoutCache doc
         doc.Layout <- None
         if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "stylesheet"
     // Layout and JS share authored resource keys; switch their base before either can read them.
@@ -766,7 +773,7 @@ let create (host: Host) url html : Result<Document, string> =
         Root = document; Sheet = userAgentSheet; Title = ""; QuirksMode = parser.Quirks
         Refresh = None; Iframes = Map.empty; Resources = ResourceStore.create (); Fonts = Fonts.create (); WebFontFaces = Dictionary(); PendingFonts = false; Operations = None
         CurrentScript = None; ReadyState = "loading"
-        Cache = Map.empty; LayoutPass = 0; LastScale = 0.0
+        Cache = Map.empty; CacheContents = Map.empty; LayoutPass = 0; LastScale = 0.0
         ScrollbarProbe = None
         LastStyleRead = None
         Layout = None; InvalidationVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
@@ -819,9 +826,8 @@ let dispose (doc: Document) =
     doc.ResourceEvents.Clear()
     doc.Operations <- None
     doc.Nodes <- Map.empty
-    doc.Cache <- Map.empty
+    clearLayoutCache doc
     doc.LastStyleRead <- None
-    doc.ScrollbarProbe <- None
     doc.Layout <- None
     doc.ClientBoxes <- None
     doc.SvgScenes.Clear()
@@ -903,7 +909,7 @@ let invalidateResourceLayout (doc: Document) =
     if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "resource"
     match doc.TraceLayout with Some trace -> trace ("evict resource entries=" + string doc.Cache.Count) | None -> ()
     doc.Layout <- None
-    doc.Cache <- Map.empty
+    clearLayoutCache doc
 
 /// A decoded intrinsic size invalidates every width of each ancestor cached at the sizing
 /// read. An unowned read or an actual hoisted-content/subgrid dependency keeps the old
@@ -1096,11 +1102,14 @@ let private layoutForCore reason (doc: Document) width height =
     // Cached subtrees can contain media-query results and viewport-relative
     // values even when their own available width has not changed.
     if width <> doc.ViewWidth || height <> doc.ViewHeight then
-        doc.Cache <- Map.empty
-    let probeCache, paired =
+        clearLayoutCache doc
+    let probeCache, probeContents, paired =
         match doc.ScrollbarProbe with
-        | Some (published, probe) when obj.ReferenceEquals(doc.Cache, published) -> probe, not doc.SelectiveImageUnsafe
-        | _ -> doc.Cache, false
+        | Some (published, probe, contents) when obj.ReferenceEquals(doc.Cache, published) -> probe, contents, true
+        | _ when doc.Cache.IsEmpty ->
+            doc.SelectiveImageUnsafe <- false
+            doc.Cache, Map.empty, false
+        | _ -> doc.Cache, doc.CacheContents, false
     doc.ScrollbarProbe <- None
     let ctx = { Units.Context.defaults with ViewportWidth = width; ViewportHeight = height; QuirksMode = doc.QuirksMode }
     let previousPass = IncrementalLayout.captureLayoutPass()
@@ -1113,7 +1122,7 @@ let private layoutForCore reason (doc: Document) width height =
                 doc.ProfileSelectors <- false
                 Some (HashSet<int>())
             else None
-        let runLayout work pass available cache =
+        let runLayout work pass available cache contents =
             let stats = IncrementalLayout.createStats ()
             stats.selectors <- Some selectors
             let candidateReport =
@@ -1186,16 +1195,12 @@ let private layoutForCore reason (doc: Document) width height =
                     { Widths = 0; Lookups = 0; Shapes = 0; Segments = 0; LineLayouts = 0; PreservedLineLayouts = 0 })
             doc.Fonts.TraceText <- textTrace
             let styleWork = stats.styleWork
-            let result =
+            let result, contents =
                 try
                     ResourceStore.withLayoutOwner doc.Resources doc.Root (fun () ->
-                        IncrementalLayout.layoutViewportPass pass doc.Root available height doc.Sheet ctx cache stats)
+                        IncrementalLayout.withContentsRelayout contents (fun () ->
+                            IncrementalLayout.layoutViewportPass pass doc.Root available height doc.Sheet ctx cache stats))
                 finally
-                    // A display:contents relayout callback can retain its stats past this flush.
-                    stats.selectors <- None
-                    stats.candidateTrace <- None
-                    stats.styleWork <- None
-                    stats.traceEvaluation <- None
                     doc.Fonts.TraceText <- previousTextTrace
             match candidateReport with Some report -> report () | None -> ()
             match doc.TraceLayout, textTrace with
@@ -1221,9 +1226,9 @@ let private layoutForCore reason (doc: Document) width height =
                 trace ("end " + reason + " boxes=" + string stats.layoutsComputed + " reused=" + string stats.cacheHits +
                        " styleHits=" + string styles.Hits + " styleMisses=" + string styles.Misses + " cascadeReuses=" + string stats.matchReuses)
             | None -> ()
-            result
+            result, contents
         let probePass = if paired then IncrementalLayout.ScrollbarProbe else IncrementalLayout.Standalone
-        let first, firstCache, _, _ = runLayout None probePass width probeCache
+        let (first, firstCache, _, _), firstContents = runLayout None probePass width probeCache probeContents
         let noteUnsafe () =
             if not doc.SelectiveImageUnsafe && IncrementalLayout.selectiveImageUnsafeThisLayout () then
                 match doc.TraceLayout with
@@ -1250,31 +1255,29 @@ let private layoutForCore reason (doc: Document) width height =
             | Some Style.Hidden | Some Style.Clip -> false
             | _ -> true
         let stable = match html.style.ScrollbarGutter with Some (Style.ScrollbarGutterStable _) -> true | _ -> false
-        let box, cache =
+        let box, cache, contents =
             if rootCanScroll && not stable && bottom 0.0 first > height && width > Style.ClassicScrollbarWidth then
                 let work = doc.CaptureScrollbar |> Option.map (fun _ -> Dictionary<int,int>())
-                let b, c, _, _ =
-                    if paired && not doc.SelectiveImageUnsafe then
-                        runLayout work IncrementalLayout.ScrollbarCommit (width - Style.ClassicScrollbarWidth) doc.Cache
+                let (b, c, _, _), contents =
+                    if paired then
+                        runLayout work IncrementalLayout.ScrollbarCommit (width - Style.ClassicScrollbarWidth) doc.Cache doc.CacheContents
                     else
-                        // New geometry with out-of-cache dependencies (e.g. hoisted
-                        // display:contents callbacks): keep the sequential-width path.
-                        if paired then IncrementalLayout.finishViewportLayout doc.Root
-                        runLayout work IncrementalLayout.Standalone (width - Style.ClassicScrollbarWidth) firstCache
+                        runLayout work IncrementalLayout.Standalone (width - Style.ClassicScrollbarWidth) firstCache firstContents
                 match doc.CaptureScrollbar, work with
                 | Some capture, Some counts ->
                     doc.CaptureScrollbar <- None
                     capture first b counts
                 | _ -> ()
-                doc.ScrollbarProbe <- Some (c, firstCache)
-                b, c
+                doc.ScrollbarProbe <- Some (c, firstCache, firstContents)
+                b, c, contents
             else
                 if paired then IncrementalLayout.finishViewportLayout doc.Root
-                first, firstCache
+                first, firstCache, firstContents
         noteUnsafe ()
         doc.SelectiveImageUnsafe <-
             doc.SelectiveImageUnsafe || IncrementalLayout.selectiveImageUnsafeThisLayout ()
         doc.Cache <- cache
+        doc.CacheContents <- contents
         doc.LayoutPass <- IncrementalLayout.captureLayoutPass()
         doc.Layout <- Some box
         doc.ViewWidth <- width

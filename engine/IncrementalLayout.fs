@@ -1749,8 +1749,20 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
 /// the nearest box ancestor (a grid or flex container) but were laid out by the contents element,
 /// with its style, ancestors and siblings; the container uses these to lay one out again at its
 /// cell width (MDN's main.layout__content is display: contents around its grid's header and body).
-let mutable private contentsChildRelayout : Map<int, float -> LayoutCache -> MLayoutBox * LayoutCache> = Map.empty
-/// Closures and ambient subgrid tracks are not safely keyed by a node's cache entry.
+type ContentsRelayout = Map<int, LayoutStats -> Cascade.StyleCache option -> float -> LayoutCache -> MLayoutBox * LayoutCache>
+let mutable private contentsChildRelayout : ContentsRelayout = Map.empty
+
+/// The callback context belongs to the cache of the pass that laid out the contents wrapper.
+let withContentsRelayout callbacks run =
+    let previous = contentsChildRelayout
+    contentsChildRelayout <- callbacks
+    try
+        let result = run ()
+        result, contentsChildRelayout
+    finally
+        contentsChildRelayout <- previous
+
+/// Hoisted contents and ambient subgrid tracks are not safely keyed by image-owner entries.
 let mutable private selectiveImageUnsafe = false
 /// What made this layout unsafe (the first site, with its node): for the layout trace.
 let mutable private selectiveImageUnsafeReason = ""
@@ -1834,7 +1846,7 @@ let rec private layoutNodeInContext canonical projection
         |> List.tryFind (fun e -> e.availableWidth = availWidth && e.blockifiedAsItem = blockifyAsFlexGridItem)
     let animated = Map.containsKey node.id animStyleOverrides
     // Inputs a subtree reads that live outside the key: see `thisPass`.
-    let moduleStateInUse = not containerStack.IsEmpty || parentGridColumns.IsSome
+    let moduleStateInUse = not containerStack.IsEmpty || parentGridColumns.IsSome || parentGridRows.IsSome
     let sameContext (entry: CacheEntry) = entry.layoutContext = layoutContextKey ctx
     let unchanged =
         if not node.dirty && not node.subtreeDirty && not animated && not styleInvalidated && not moduleStateInUse then
@@ -2443,8 +2455,9 @@ let rec private layoutNodeInContext canonical projection
                 else
 
                 let precedingHere = prevSiblings
-                let layoutAt width c =
-                    layoutIncrementalWithBidi canonicalChild projection child width computedMap stylesheet childCtx c stats childSiblingCtx indexed styleCache childAncestors precedingHere followingSuffixes.[idx + 1] childAncestorSibCtxs blockifyChildrenAsItems childBidiOverrideContext
+                let layoutChild callStats callStyleCache width c =
+                    layoutIncrementalWithBidi canonicalChild projection child width computedMap stylesheet childCtx c callStats childSiblingCtx indexed callStyleCache childAncestors precedingHere followingSuffixes.[idx + 1] childAncestorSibCtxs blockifyChildrenAsItems childBidiOverrideContext
+                let layoutAt = layoutChild stats styleCache
                 let childBox, newCache =
                     if isFlexRow then
                         measureFlexChild stats.selectors canonicalChild childBidiOverrideContext childCtx computedMap stylesheet child.id measuredRowItem layoutAt cache
@@ -2453,7 +2466,7 @@ let rec private layoutNodeInContext canonical projection
                 childBoxes.Add(childBox)
                 relayoutChildAt.[childBox.nodeId] <- layoutAt
                 if style.Display = Contents then
-                    contentsChildRelayout <- Map.add childBox.nodeId layoutAt contentsChildRelayout
+                    contentsChildRelayout <- Map.add childBox.nodeId layoutChild contentsChildRelayout
                     markSelectiveImageUnsafe ("contents " + string childBox.nodeId)
                 // Track preceding siblings for sibling combinators (~ and +)
                 let childElem = cascadeChildren.[idx]
@@ -3576,17 +3589,20 @@ let rec private layoutNodeInContext canonical projection
                         // and the width actually changed. Non-stretch items keep their size.
                         let childBox =
                             if itemJustify = AlignStretch && abs (spanWidth - childBox.width) > 1.0 then
-                                let callback =
-                                    match relayoutChildAt.TryGetValue childBox.nodeId with
-                                    | true, direct -> Some direct
-                                    // Hoisted items use the display:contents parent's context.
-                                    | _ -> Map.tryFind childBox.nodeId contentsChildRelayout
-                                match callback with
-                                | Some relayout ->
-                                    let (reLayouted, newCache') = relayout spanWidth cache
-                                    cache <- newCache'
-                                    reLayouted
-                                | _ -> childBox
+                                match relayoutChildAt.TryGetValue childBox.nodeId with
+                                | true, direct ->
+                                    let relaid, c = direct spanWidth cache
+                                    cache <- c
+                                    relaid
+                                | _ ->
+                                    // The wrapper provides its selector and inherited style context;
+                                    // work and style interning belong to the pass using the callback.
+                                    match Map.tryFind childBox.nodeId contentsChildRelayout with
+                                    | Some relayout ->
+                                        let relaid, c = relayout stats styleCache spanWidth cache
+                                        cache <- c
+                                        relaid
+                                    | None -> childBox
                             else childBox
                         let childBox =
                             match childBox.textPaint with
