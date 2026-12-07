@@ -8077,25 +8077,79 @@ let private testFetchAwaitPlayerBodySurfaceOnly () =
 let private testFetchHostChainDecodeSurfaceOnly () =
     test "DOM bridge fetch host-chain bodies decode through buffers, views, and streams" (fun () ->
         resetBrowserTestReports()
-        use server = new App.Sim.SimTests.TestHttpServer()
+        let expectedRequests = 9
+        let playerPath = "/player-host-chain/"
+        // Bind before opening the page and respond on a dedicated thread. The browser
+        // makes blocking HTTP calls on the ThreadPool; its peers must not have to wait
+        // for another worker just to serve these local replies.
+        use listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+        listener.Start()
+        let serverSocket = listener.Server
+        let port = (listener.LocalEndpoint :?> System.Net.IPEndPoint).Port
+        let baseUrl = sprintf "http://127.0.0.1:%d" port
+        let playerUrl = baseUrl + playerPath
+        let requests = System.Collections.Concurrent.ConcurrentDictionary<string, bool>()
+        use stop = new System.Threading.CancellationTokenSource()
+        let utf8 = System.Text.Encoding.UTF8
         let playerJson =
-            "{\"streamingData\":{\"formats\":[{\"url\":\"" + server.BaseUrl + "/media-host-chain\"}],\"adaptiveFormats\":[{\"itag\":137,\"mimeType\":\"video/mp4\",\"url\":\"" + server.BaseUrl + "/adaptive-host-chain\"}]},\"videoDetails\":{\"title\":\"host-chain-decode-€\"}}"
-        let writeText (ctx: System.Net.HttpListenerContext) (contentType: string) (text: string) =
-            let bytes = System.Text.Encoding.UTF8.GetBytes(text)
-            ctx.Response.ContentType <- contentType
-            ctx.Response.ContentLength64 <- int64 bytes.Length
-            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
-            ctx.Response.Close()
-        server.AddHandler("/player-host-chain", fun ctx -> writeText ctx "application/json; charset=utf-8" playerJson)
-        server.Start()
-        let playerUrl = server.BaseUrl + "/player-host-chain"
+            "{\"streamingData\":{\"formats\":[{\"url\":\"" + baseUrl + "/media-host-chain\"}],\"adaptiveFormats\":[{\"itag\":137,\"mimeType\":\"video/mp4\",\"url\":\"" + baseUrl + "/adaptive-host-chain\"}]},\"videoDetails\":{\"title\":\"host-chain-decode-€\"}}"
+        let reply =
+            sprintf "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" (utf8.GetByteCount playerJson) playerJson
+            |> utf8.GetBytes
+        let serve () =
+            try
+                while not stop.IsCancellationRequested do
+                    use client = serverSocket.Accept()
+                    client.ReceiveTimeout <- 1000
+                    client.SendTimeout <- 1000
+                    use stream = new System.Net.Sockets.NetworkStream(client)
+                    use reader = new System.IO.StreamReader(stream, System.Text.Encoding.ASCII)
+                    let request = reader.ReadLine()
+                    let label =
+                        match (if isNull request then [||] else request.Split(' ')) with
+                        | [| "GET"; path; "HTTP/1.1" |] when path.StartsWith(playerPath, System.StringComparison.Ordinal) ->
+                            path.Substring(playerPath.Length)
+                        | _ -> failwithf "unexpected request %A" request
+                    if not (requests.TryAdd(label, false)) then failwithf "duplicate request %s" label
+                    let mutable line = reader.ReadLine()
+                    while not (isNull line) && line <> "" do line <- reader.ReadLine()
+                    if isNull line then failwithf "incomplete request headers for %s" label
+                    stream.Write(reply, 0, reply.Length)
+                    requests.[label] <- true
+                None
+            with
+            | :? System.ObjectDisposedException when stop.IsCancellationRequested -> None
+            | :? System.Net.Sockets.SocketException when stop.IsCancellationRequested -> None
+            | ex -> Some ex.Message
+        let responder =
+            System.Threading.Tasks.Task.Factory.StartNew(
+                System.Func<string option>(serve), System.Threading.CancellationToken.None,
+                System.Threading.Tasks.TaskCreationOptions.LongRunning, System.Threading.Tasks.TaskScheduler.Default)
         let html = ("""<html><body><script>
+        window.hostChainProgress = '';
         try {
         var step = 'start';
-        var left = 9;
+        var left = __EXPECTED_REQUESTS__;
         var allOk = true;
+        var finished = {};
         var details = [];
+        function fetchBody(label, consume) {
+          window.hostChainProgress += ' issued:' + label;
+          return fetch('__PLAYER_URL__' + label).then(function(resp) {
+            window.hostChainProgress += ' received:' + label + ':' + resp.status;
+            if (resp.status !== 200) throw new Error('HTTP ' + resp.status);
+            return consume(resp);
+          });
+        }
         function finish(label, ok, detail) {
+          if (finished[label]) {
+            allOk = false;
+            details.push(label + ':duplicate completion');
+            __browserTestReport(1260, false, 'duplicate completion: ' + label);
+            return;
+          }
+          finished[label] = true;
+          window.hostChainProgress += ' finished:' + label + ':' + ok;
           allOk = allOk && ok;
           details.push(label + ':' + ok + ':' + detail);
           left = left - 1;
@@ -8104,9 +8158,9 @@ let private testFetchHostChainDecodeSurfaceOnly () =
             __browserTestReport(1260, allOk, 'step=' + step + ' details=' + details.join('|'));
           }
         }
-        function fail(label, stage) {
+        function fail(label) {
           return function(e) {
-            finish(label, false, stage + ':' + (e && e.name) + ':' + (e && e.message));
+            finish(label, false, (e && e.name) + ':' + (e && e.message));
           };
         }
         function check(label, text, extraOk, extraDetail) {
@@ -8124,70 +8178,70 @@ let private testFetchHostChainDecodeSurfaceOnly () =
           }
         }
         step = 'array-buffer';
-        fetch('__PLAYER_URL__').then(function(resp) {
+        fetchBody('arrayBuffer', function(resp) {
           return resp.arrayBuffer();
         }).then(function(buf) {
           check('arrayBuffer', new TextDecoder().decode(buf), buf.byteLength > 80, 'bytes=' + buf.byteLength);
-        }).catch(fail('arrayBuffer', 'fetch'));
+        }).catch(fail('arrayBuffer'));
         step = 'typed-view';
-        fetch('__PLAYER_URL__').then(function(resp) {
+        fetchBody('typedView', function(resp) {
           return resp.arrayBuffer();
         }).then(function(buf) {
           var view = new Uint8Array(buf);
           check('typedView', new TextDecoder().decode(view), view instanceof Uint8Array && view.byteLength === buf.byteLength, 'view=' + view.byteLength + ',inst=' + (view instanceof Uint8Array));
-        }).catch(fail('typedView', 'fetch'));
+        }).catch(fail('typedView'));
         step = 'stream';
-        fetch('__PLAYER_URL__').then(function(resp) {
+        fetchBody('stream', function(resp) {
           return resp.body.getReader().read();
         }).then(function(first) {
           var value = first.value || new Uint8Array(0);
           check('stream', new TextDecoder().decode(value), !first.done && value instanceof Uint8Array && value.byteLength > 80, 'done=' + first.done + ',view=' + value.byteLength + ',inst=' + (value instanceof Uint8Array));
-        }).catch(fail('stream', 'fetch'));
+        }).catch(fail('stream'));
         step = 'array-buffer-index';
-        fetch('__PLAYER_URL__').then(function(resp) {
+        fetchBody('arrayBufferIndex', function(resp) {
           return resp.arrayBuffer();
         }).then(function(buf) {
           var view = new Uint8Array(buf);
           var last = view.length > 0 ? view[view.length - 1] : -1;
           var directOk = view[0] === 123 && view[1] === 34 && last === 125;
           finish('arrayBufferIndex', directOk, 'first=' + view[0] + ',second=' + view[1] + ',last=' + last + ',len=' + view.length);
-        }, fail('arrayBufferIndex', 'fetch'));
+        }).catch(fail('arrayBufferIndex'));
         step = 'stream-index';
-        fetch('__PLAYER_URL__').then(function(resp) {
+        fetchBody('streamIndex', function(resp) {
           return resp.body.getReader().read();
         }).then(function(first) {
           var value = first.value || new Uint8Array(0);
           var last = value.length > 0 ? value[value.length - 1] : -1;
           var directOk = !first.done && value[0] === 123 && value[1] === 34 && last === 125;
           finish('streamIndex', directOk, 'done=' + first.done + ',first=' + value[0] + ',second=' + value[1] + ',last=' + last + ',len=' + value.length);
-        }, fail('streamIndex', 'fetch'));
+        }).catch(fail('streamIndex'));
         step = 'response-stream-rewrap';
-        fetch('__PLAYER_URL__').then(function(resp) {
+        fetchBody('responseStreamRewrap', function(resp) {
           return new Response(resp.body, resp).json();
         }).then(function(obj) {
           var adaptiveOk = obj && obj.streamingData && obj.streamingData.adaptiveFormats && obj.streamingData.adaptiveFormats.length === 1;
           var title = obj && obj.videoDetails && obj.videoDetails.title;
           finish('responseStreamRewrap', adaptiveOk && title === 'host-chain-decode-€', 'adaptive=' + adaptiveOk + ',title=' + title);
-        }, fail('responseStreamRewrap', 'fetch'));
+        }).catch(fail('responseStreamRewrap'));
         step = 'response-clone-json';
-        fetch('__PLAYER_URL__').then(function(resp) {
+        fetchBody('responseCloneJson', function(resp) {
           var clone = resp.clone();
           return clone.json().then(function(obj) {
             var adaptiveOk = obj && obj.streamingData && obj.streamingData.adaptiveFormats && obj.streamingData.adaptiveFormats.length === 1;
             var title = obj && obj.videoDetails && obj.videoDetails.title;
             finish('responseCloneJson', adaptiveOk && title === 'host-chain-decode-€' && resp.bodyUsed === false && clone.bodyUsed === true, 'adaptive=' + adaptiveOk + ',title=' + title + ',respUsed=' + resp.bodyUsed + ',cloneUsed=' + clone.bodyUsed);
           });
-        }, fail('responseCloneJson', 'fetch')).catch(fail('responseCloneJson', 'json'));
+        }).catch(fail('responseCloneJson'));
         step = 'response-blob-text';
-        fetch('__PLAYER_URL__').then(function(resp) {
+        fetchBody('responseBlobText', function(resp) {
           return resp.blob();
         }).then(function(blob) {
           return blob.text();
         }).then(function(text) {
           check('responseBlobText', text, text.length > 80, 'textLen=' + text.length);
-        }, fail('responseBlobText', 'fetch'));
+        }).catch(fail('responseBlobText'));
         step = 'response-blob-array-buffer';
-        fetch('__PLAYER_URL__').then(function(resp) {
+        fetchBody('responseBlobArrayBuffer', function(resp) {
           return resp.blob();
         }).then(function(blob) {
           return blob.arrayBuffer();
@@ -8196,14 +8250,31 @@ let private testFetchHostChainDecodeSurfaceOnly () =
           var last = view.length > 0 ? view[view.length - 1] : -1;
           var internalsHidden = !('__arrayBufferData' in buf) && !('__arrayBufferHostChainId' in buf) && !('__arrayBufferToStringTag' in buf);
           check('responseBlobArrayBuffer', new TextDecoder().decode(buf), internalsHidden && view[0] === 123 && view[1] === 34 && last === 125, 'bytes=' + buf.byteLength + ',hidden=' + internalsHidden + ',first=' + view[0] + ',second=' + view[1] + ',last=' + last);
-        }).catch(fail('responseBlobArrayBuffer', 'fetch'));
+        }).catch(fail('responseBlobArrayBuffer'));
         } catch (e) {
           __browserTestReport(1260, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
-        </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-chain-decode" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1260 500
+        </script></body></html>""").Replace("__PLAYER_URL__", playerUrl).Replace("__EXPECTED_REQUESTS__", string expectedRequests)
+        let mutable serverError = None
+        let passed, detail =
+            try
+                let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-chain-decode" html
+                let tab = TestHelpers.getActiveTab state
+                let passed, detail = waitForTestReport tab 1260 500
+                passed, (if passed then detail else detail + " page=" + globalString "hostChainProgress")
+            finally
+                stop.Cancel()
+                listener.Stop()
+                serverError <- responder.GetAwaiter().GetResult()
+        if passed && serverError.IsNone && requests.Count = expectedRequests && Seq.forall id requests.Values then
+            true, detail
+        else
+            let serverProgress =
+                requests
+                |> Seq.map (fun request -> request.Key + (if request.Value then ":sent" else ":received"))
+                |> Seq.sort
+                |> String.concat ","
+            false, sprintf "%s server=ready@%s requests=[%s] expected=%d serverError=%s" detail baseUrl serverProgress expectedRequests (defaultArg serverError "none")
     )
 
 let private testTextDecoderUtf8SurfaceOnly () =
