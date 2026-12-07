@@ -329,7 +329,7 @@ let private registerFonts (doc: Document) sheet =
                     match doc.Host.FontFace load.Url with
                     | FontPending -> None
                     | answer ->
-                        let fetched = match answer with FontLoaded face -> Some face | _ -> None
+                        let fetched = match answer with FontLoaded (handle, bytes) -> Some (handle, bytes) | _ -> None
                         doc.WebFontFaces.[load.Url] <- fetched
                         Some fetched
             match loaded with
