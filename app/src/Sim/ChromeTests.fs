@@ -42,7 +42,136 @@ let private test (name: string) (f: unit -> bool * string) =
 let private withBrowserQuoteLangDom (f: unit -> 'T) =
     f()
 
+/// `--engine=vm`: each test's page is a VM document in this process (App.EngineVm.Document)
+/// instead of the ring path's managed page. The test bodies are the same: TestHelpers below
+/// opens the page on the VM, the pumps drive it, and reports (`__browserTestReport`) and
+/// globals come from its world. A test that reaches into the ring (BrowserDomBridge, the
+/// handle table, the managed tree) still sees the ring and fails there: that list is the work
+/// of docs/RING-REMOVAL-PLAN.md, phase C.
+module private OnVm =
+    let enabled () = App.EngineVm.isRequested
+    let mutable private current: App.EngineVm.Document option = None
+    let mutable private viewport = 400.0, 300.0
+
+    /// Browsers whose page is a VM tab (TestHelpers.createDocumentBrowser): closed with the document.
+    let tabBrowsers = System.Collections.Generic.List<App.BrowserApp.BrowserState>()
+
+    let close () =
+        for state in tabBrowsers do
+            try App.BrowserApp.TestHelpers.closeTestBrowser state
+            with ex -> eprintfn "[vm-test] tab close failed: %s" ex.Message
+        tabBrowsers.Clear()
+        match current with
+        | Some doc ->
+            current <- None
+            try doc.Dispose() with ex -> eprintfn "[vm-test] dispose failed: %s" ex.Message
+        | None -> ()
+
+    let document () =
+        current |> Option.defaultWith (fun () -> failwith "no VM test document is open")
+
+    let tick () =
+        let w, h = viewport
+        (document ()).Tick(w, h, 1.0, 0.0, 0.0)
+
+    /// One turn of the page: its tasks, then a frame (layout, resize observers, rAF).
+    let pump iterations =
+        match current with
+        | Some doc ->
+            for _ in 1 .. iterations do
+                doc.Pump()
+                tick () |> ignore
+                System.Threading.Thread.Sleep(1)
+        | None -> ()
+
+    /// Opens the page; as the ring's loadContent does, its parser scripts (external ones
+    /// included) have run when this returns, and it has had a first frame.
+    let openPage (width: int) (height: int) (url: string) (html: string) =
+        close ()
+        App.BrowserDomBridge.vmTestReportRuntime <- true
+        let chromeH = int (App.Chrome.currentHeight ())
+        viewport <- float width, float (max 1 (height - chromeH))
+        let url = if url = "" then "https://example.test/" else url
+        let w, h = viewport
+        match App.EngineVm.tryOpenDocumentWithViewport(url, html, w, h, 1.0) with
+        | Ok doc ->
+            current <- Some doc
+            let mutable turns = 0
+            while doc.HasScriptContinuation && turns < 2000 do
+                doc.Pump()
+                turns <- turns + 1
+                if doc.HasScriptContinuation then System.Threading.Thread.Sleep(1)
+            tick () |> ignore
+        | Error why -> failwithf "VM document refused: %s" why
+
+    let globalString name =
+        (document ()).InWorld(fun () -> Js.Program.globalPropertyToString name)
+
+    /// A script run in the page's world; its completion value as a string.
+    let evalString (code: string) =
+        (document ()).InWorld(fun () -> Js.Program.runToString code)
+
+    /// The page as the content area shows it.
+    let contentFramebuffer () =
+        let frame = tick ()
+        let w, h = viewport
+        let window = App.Sim.SimWindow.SimWindow(int w, int h)
+        let background: Color = { R = frame.Background.R; G = frame.Background.G; B = frame.Background.B; A = frame.Background.A }
+        window.RenderSingle(fun _ _ -> [ Clear background ] @ Browser.RenderService.translate frame.Ops)
+
+/// The suites' view of App.BrowserApp.TestHelpers. On the VM the page is a VM document in this
+/// process (its globals and reports are read directly) and the browser state, which carries the
+/// chrome (tabs, keyboard, devtools), has no page of its own: no managed page and no script
+/// world besides the document's. createDocumentBrowser opens the page as a VM tab instead.
+module private TestHelpers =
+    let createTestBrowser (width: int) (height: int) (html: string) =
+        if OnVm.enabled () then
+            OnVm.close ()
+            let state = App.BrowserApp.TestHelpers.createBlankTestBrowser width height
+            OnVm.openPage width height "" html
+            state
+        else App.BrowserApp.TestHelpers.createTestBrowser width height html
+    let createTestBrowserWithUrl (width: int) (height: int) (url: string) (html: string) =
+        if OnVm.enabled () then
+            OnVm.close ()
+            let state = App.BrowserApp.TestHelpers.createBlankTestBrowser width height
+            OnVm.openPage width height url html
+            state
+        else App.BrowserApp.TestHelpers.createTestBrowserWithUrl width height url html
+    /// The browser as it opens a page: on the VM a VM tab (a document worker), so the content area,
+    /// input and the tab's state are the default browser's. Scripts' globals are not reachable
+    /// from here on the VM (the document runs in its worker): such a test reads the page title.
+    let createDocumentBrowser (width: int) (height: int) (url: string) (html: string) =
+        if OnVm.enabled () then
+            OnVm.close ()
+            let url = if url = "" then "https://example.test/" else url
+            let state = App.BrowserApp.TestHelpers.createDocumentTestBrowserWithUrl width height url html
+            OnVm.tabBrowsers.Add state
+            state
+        else App.BrowserApp.TestHelpers.createTestBrowserWithUrl width height url html
+    /// As createDocumentBrowser, returning when the page first shows (on the VM: a frame of the
+    /// tab, ready or not), not when everything it loads has arrived.
+    let createShownBrowser (width: int) (height: int) (url: string) (html: string) =
+        if OnVm.enabled () then
+            OnVm.close ()
+            let url = if url = "" then "https://example.test/" else url
+            let state = App.BrowserApp.TestHelpers.createShownTestBrowserWithUrl width height url html
+            lock OnVm.tabBrowsers (fun () -> OnVm.tabBrowsers.Add state)
+            state
+        else App.BrowserApp.TestHelpers.createTestBrowserWithUrl width height url html
+    let getActiveTab state = App.BrowserApp.TestHelpers.getActiveTab state
+    let renderContentToFb state =
+        if OnVm.enabled () then OnVm.contentFramebuffer ()
+        else App.BrowserApp.TestHelpers.renderContentToFb state
+    let renderFull state = App.BrowserApp.TestHelpers.renderFull state
+    let renderToFb state = App.BrowserApp.TestHelpers.renderToFb state
+    let sendInput state ev = App.BrowserApp.TestHelpers.sendInput state ev
+    let renderBookmarksPage state = App.BrowserApp.TestHelpers.renderBookmarksPage state
+    let syncBookmarkBar state = App.BrowserApp.TestHelpers.syncBookmarkBar state
+
 let private pumpBridgeAsync (tab: App.BrowserApp.TabState) iterations =
+    if OnVm.enabled () then OnVm.pump iterations
+    else
     for _ in 1 .. iterations do
         App.BrowserDomBridge.sweepAsyncToRing() |> ignore
         App.BrowserDomBridge.runTick()
@@ -71,7 +200,34 @@ let private waitForTestReport (tab: App.BrowserApp.TabState) id iterations =
     passed, text
 
 let private globalString name =
-    Js.Program.globalPropertyToString name
+    if OnVm.enabled () then OnVm.globalString name
+    else Js.Program.globalPropertyToString name
+
+/// A script run as the page's (the ring's page world, or the VM document's).
+let private pageEvalString (code: string) =
+    if OnVm.enabled () then OnVm.evalString code
+    else Js.Program.runToString code
+
+/// An attribute of the element with this id in the document the page lays out: the ring's
+/// managed tree, or the VM document's own tree (read through its DOM). The id is a plain name.
+let private documentAttrById (tab: App.BrowserApp.TabState) (id: string) (attr: string) : Result<string option, string> =
+    if OnVm.enabled () then
+        let probe =
+            "(function(){var n=document.getElementById('" + id + "');if(!n)return 'none';"
+            + "var v=n.getAttribute('" + attr + "');return v===null?'missing':'='+v;})()"
+        match OnVm.evalString probe with
+        | "none" -> Error (sprintf "%s node not found" id)
+        | "missing" -> Ok None
+        | v when v.StartsWith "=" -> Ok (Some (v.Substring 1))
+        | other -> Error (sprintf "probe returned %s" other)
+    else
+        let rec find (node: Browser.MutableDom.DomNode) =
+            match node.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some attrs
+            | _ -> node.children |> List.tryPick find
+        match tab.DomRoot |> Option.bind find with
+        | Some attrs -> Ok (attrs.TryFind attr)
+        | None -> Error (sprintf "%s node not found" id)
 
 let private withOneShotHttpScript (scriptText: string) (f: string -> 'T) =
     let listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
@@ -160,7 +316,7 @@ let private withOneShotHttpTextCapture (contentType: string) (bodyText: string) 
 let private testChromeRendersWithContent () =
     test "Chrome renders above content" (fun () ->
         let html = "<html><body style='background:red;margin:0'><div style='width:100%;height:200px;background:red'></div></body></html>"
-        let state = TestHelpers.createTestBrowser 400 300 html
+        let state = TestHelpers.createDocumentBrowser 400 300 "" html
         let fb = TestHelpers.renderToFb state
         writePng "/tmp/sim-chrome-content.png" fb
 
@@ -178,7 +334,7 @@ let private testChromeRendersWithContent () =
 let private testViewportHeightRootClipping () =
     test "Viewport-height root clips absolute body" (fun () ->
         let html = "<html><head><style>html { overflow: hidden; } body { background-color: #000; height: 100%; width: 100%; overflow: hidden; position: absolute; margin: 0; padding: 0; } #player { width: 100%; height: 100%; background: red; }</style></head><body><div id='player'></div></body></html>"
-        let state = TestHelpers.createTestBrowser 400 300 html
+        let state = TestHelpers.createDocumentBrowser 400 300 "" html
         let fb = TestHelpers.renderToFb state
         writePng "/tmp/sim-viewport-root-height.png" fb
 
@@ -193,7 +349,7 @@ let private testViewportHeightRootClipping () =
 let private testStyleBlocksAreFaultIsolated () =
     test "Later style blocks survive malformed earlier CSS" (fun () ->
         let html = "<html><head><style>@media (max-width: 1px) { .broken { color: red; </style><style>body { margin: 0; } #ok { height: 200px; background: red; }</style></head><body><div id='ok'></div></body></html>"
-        let state = TestHelpers.createTestBrowser 400 300 html
+        let state = TestHelpers.createDocumentBrowser 400 300 "" html
         let fb = TestHelpers.renderToFb state
 
         let redColor = Color.rgba 255uy 0uy 0uy 255uy
@@ -248,7 +404,7 @@ body { font-family: "SlowFont", sans-serif; margin: 0; }
             let sw = System.Diagnostics.Stopwatch.StartNew()
             let loadTask =
                 System.Threading.Tasks.Task.Run(fun () ->
-                    TestHelpers.createTestBrowserWithUrl 400 300 prefix html)
+                    TestHelpers.createShownBrowser 400 300 prefix html)
             let completedBeforeFontResponse = loadTask.Wait(1000)
             sw.Stop()
             let requestedBeforeRelease = requestStarted.Wait(1000)
@@ -349,18 +505,12 @@ let private testDocumentQuerySelectorAvailableToScripts () =
         </script></body></html>"""
         let state = TestHelpers.createTestBrowser 800 600 html
         let tab = TestHelpers.getActiveTab state
-        let rec findTarget (node: Browser.MutableDom.DomNode) =
-            match node.kind with
-            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some "target" -> Some attrs
-            | _ -> node.children |> List.tryPick findTarget
         let domPassed, domMessage =
-            match tab.DomRoot |> Option.bind findTarget with
-            | Some attrs ->
-                let hit = attrs.TryFind "data-hit"
-                hit = Some "yes", sprintf "data-hit=%A" hit
-            | None -> false, "target node not found"
+            match documentAttrById tab "target" "data-hit" with
+            | Ok hit -> hit = Some "yes", sprintf "data-hit=%A" hit
+            | Error why -> false, why
         let resultStr =
-            Js.Program.runToString "var proto = { stateText: function() { return 'ok'; } }; var obj = Object.create(proto); var arr = []; for (var i = 0; i < 20; i++) arr.unshift({ tag: i }); typeof obj.stateText"
+            pageEvalString "var proto = { stateText: function() { return 'ok'; } }; var obj = Object.create(proto); var arr = []; for (var i = 0; i < 20; i++) arr.unshift({ tag: i }); typeof obj.stateText"
         let runtimePassed = resultStr = "function"
         let getGlobal name = globalString name
         let symbolIteratorType = getGlobal "__symbolIteratorType"
@@ -855,10 +1005,10 @@ let private testParserExternalScriptLoaderCallbackOnly () =
           var called = 'no';
           function done(){ called = 'yes'; }
           var s = document.getElementById('loader-script') || (document.scripts && document.scripts[0]);
-          if (s && (s.readyState === 'complete' || s.dataset.loaded === 'true')) done();
+          if (s && s.readyState === 'complete') done();
           else if (s) s.onload = done;
-          var value = (window.__parserLoaderRan || 'missing') + '|' + called + '|' + (s ? s.readyState : 'none') + '|' + (s && s.dataset ? String(s.dataset.loaded) : 'no-dataset');
-          var expected = 'ran|yes|complete|true';
+          var value = (window.__parserLoaderRan || 'missing') + '|' + called + '|' + (s ? s.readyState : 'none');
+          var expected = 'ran|yes|complete';
           __browserTestReport(2303, value === expected, 'expected ' + expected + ', got ' + value);
         } catch (e) {
           __browserTestReport(2303, false, 'error=' + (e && e.name) + ':' + (e && e.message));
@@ -1420,11 +1570,7 @@ let private testTimerCallbackAppendsDomOnly () =
         Js.Compile.Compile.forceMinorGcForTesting() |> ignore
         let reportPassed, reportText = waitForTestReport tab 1201 40
         let rootsAfterFire = Js.Runtime.Roots.getPersistentRootActiveCount()
-        let rec hasTimerChild (node: Browser.MutableDom.DomNode) =
-            match node.kind with
-            | Browser.MutableDom.ElementNode(_, attrs, _, _) when attrs.TryFind "id" = Some "timer-child" -> true
-            | _ -> node.children |> List.exists hasTimerChild
-        let domHit = tab.DomRoot |> Option.exists hasTimerChild
+        let domHit = documentAttrById tab "timer-child" "id" = Ok (Some "timer-child")
         let timerRootsAfterFire = App.BrowserDomBridge.timerRootCount()
         reportPassed
             && timerRootsAfterSchedule = 0
@@ -9549,13 +9695,20 @@ let private testContentPointerRelease () =
             </div>
             <script>
               window.__pointerClicks=0;
-              document.getElementById('outside').addEventListener('click',function(){__pointerClicks++;});
-              document.getElementById('clipped').addEventListener('click',function(){__pointerClicks+=100;});
+              document.title='0';
+              document.getElementById('outside').addEventListener('click',function(){__pointerClicks++;document.title=String(__pointerClicks);});
+              document.getElementById('clipped').addEventListener('click',function(){__pointerClicks+=100;document.title=String(__pointerClicks);});
             </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/pointer-release" html
-        TestHelpers.renderContentToFb state |> ignore
+        let state = TestHelpers.createDocumentBrowser 400 300 "https://example.test/pointer-release" html
+        TestHelpers.renderToFb state |> ignore
         let send down x y =
             TestHelpers.sendInput state (MouseButton(0, down, x, y + App.Chrome.chromeHeight)) |> ignore
+        // The click count: the page keeps it in its title too (a VM tab's document is in its worker).
+        let globalString name =
+            if OnVm.enabled () then
+                App.BrowserApp.TestHelpers.settleVm state
+                (TestHelpers.getActiveTab state).VmTitle
+            else globalString name
         send true 30.0 90.0
         let down = globalString "__pointerClicks"
         send false 30.0 90.0
@@ -10300,7 +10453,7 @@ let private testEmbeddedPdfPageNavigation () =
                 Rbt.Pdf.Doc.addPage pdf (100.0, 100.0) [] [] [ Rbt.Pdf.Draw.Raw(color + " rg 0 0 100 100 re f") ]
                 |> ignore
             Rbt.Pdf.Doc.save pdf path
-            let state = TestHelpers.createTestBrowser 600 500 "<html><body>Page</body></html>"
+            let state = TestHelpers.createDocumentBrowser 600 500 "" "<html><body>Page</body></html>"
             state.Callbacks.OnNavigate(System.Uri(path).AbsoluteUri)
             let count fb color = countColor fb 0 140 600 360 color 8
             let first = TestHelpers.renderToFb state

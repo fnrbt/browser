@@ -235,12 +235,19 @@ let private configure (validate: bool) =
     App.EngineAttribution.StartLog.mark "vm" "validated"
     if reason.IsSome then App.EngineProcessSupervisor.Spare.disable ()
     match reason with
-    | Some why -> eprintfn "[engine-vm] WARNING: %s; using .NET engine" why
+    | Some why -> eprintfn "[engine-vm] engine image unavailable: %s" why
     | None -> eprintfn "[engine-vm] ready: %s" configuredPath
 
-/// Validate the build-time engine image before any path that could initialize
-/// the JS runtime and compile a missing engine. Script pages may still use .NET.
-let configureVm () = configure true
+/// Validate the build-time engine image before any path that could initialize the JS runtime
+/// and compile a missing engine. The VM is the page engine: without a usable image a browser
+/// run stops (there is no .NET fallback).
+let configureVm () =
+    configure true
+    match unavailable with
+    | Some why ->
+        eprintfn "[engine-vm] ERROR: %s" why
+        exit 3
+    | None -> ()
 
 /// The page console lines of a VM document, as the host shows them. The VM writes an exception
 /// no script caught as one line `\u0001uncaught <script URL>\u0001<error>` (ThinDomRuntime /
@@ -473,7 +480,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         | Ok refreshDirective ->
             try
                 App.EngineVmHost.withSession session (fun () ->
-                    App.BrowserDomBridge.installVmBrowserRuntime region)
+                    App.BrowserDomBridge.installVmBrowserRuntime region url)
                 scriptContinuation <- this.Request(5, Browser.VmWire.readBool)
             with _ ->
                 this.Dispose()
@@ -508,6 +515,12 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
 
     member _.Pump() =
         scriptContinuation <- this.Request(6, Browser.VmWire.readBool)
+
+    /// Runs `f` in this document's world (its JS globals and DOM), as a javascript: URL runs:
+    /// the test suites read globals and run probe scripts here.
+    member _.InWorld(f: unit -> 'T) : 'T =
+        Document.Activate this
+        App.EngineVmHost.withSession session f
 
     member _.TakeWindowCommands() =
         let current =

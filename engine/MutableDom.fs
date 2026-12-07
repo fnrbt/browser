@@ -40,6 +40,8 @@ type ControlState = {
     mutable Raw: string
     /// A checkbox's indeterminate IDL attribute.
     mutable Indeterminate: bool
+    /// A file input's selected file names, for its rendering (the FileList itself is the DOM's).
+    mutable FileNames: string list
 }
 
 /// A single document world's mutation observer hook, shared by its factory and nodes.
@@ -903,7 +905,7 @@ let private controlState (node: DomNode) =
         let c = { Value = ""; DirtyValue = false
                   Checked = (getAttribute node "checked").IsSome; DirtyChecked = false
                   Selected = (getAttribute node "selected").IsSome; DirtySelected = false
-                  UserEdited = false; Raw = ""; Indeterminate = false }
+                  UserEdited = false; Raw = ""; Indeterminate = false; FileNames = [] }
         node.control <- Some c
         c
 
@@ -931,6 +933,13 @@ let removeFromTopLayer (node: DomNode) =
     if node.topLayer <> 0 then
         node.topLayer <- 0
         topLayerElements <- topLayerElements - 1
+        controlChanged node
+
+/// Records a file input's selected file names, which its rendering shows.
+let setSelectedFileNames (node: DomNode) (names: string list) =
+    let c = controlState node
+    if c.FileNames <> names then
+        c.FileNames <- names
         controlChanged node
 
 /// Sets the control's value and its dirty value flag (the value IDL attribute).
@@ -1021,7 +1030,7 @@ let resetControlState (node: DomNode) =
 let copyControlState (source: DomNode) (copy: DomNode) =
     match source.control with
     | Some c when isHtmlControl source "input" || isHtmlControl source "textarea" ->
-        copy.control <- Some { c with Selected = (getAttribute copy "selected").IsSome; DirtySelected = false }
+        copy.control <- Some { c with Selected = (getAttribute copy "selected").IsSome; DirtySelected = false; FileNames = [] }
     | _ -> ()
 
 /// The attributes the renderer sees: a control's value (when dirty) and checkedness in place
@@ -1032,6 +1041,8 @@ let renderedAttrs (node: DomNode) (attrs: Map<string, string>) =
     | Some c ->
         let attrs = if c.DirtyValue then Map.add "value" c.Value attrs else attrs
         if isHtmlControl node "input" then
+            // " files": a file input's selected names, one per line (no attribute has the name).
+            let attrs = if c.FileNames.IsEmpty then attrs else Map.add " files" (String.concat "\n" c.FileNames) attrs
             if c.Checked then Map.add "checked" "" attrs else Map.remove "checked" attrs
         else attrs
 

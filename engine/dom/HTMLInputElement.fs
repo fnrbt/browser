@@ -55,6 +55,9 @@ let get_files (self: DomNode) : JsValue =
 let set_files (self: DomNode) (value: JsValue) =
     if Forms.inputType self = "file" && (Files.tryFileList value).IsSome then
         (nodeState self).Files <- Some value
+        match Files.tryFileList value with
+        | Some list -> setSelectedFileNames self (list.Items |> List.map (fun file -> file.Name))
+        | None -> ()
         self.hooks.selectorStateVersion <- self.hooks.selectorStateVersion + 1
 
 let get_defaultValue (self: DomNode) = defaultArg (getAttribute self "value") ""

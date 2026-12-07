@@ -14,6 +14,8 @@ type FixtureMode =
     | HostDomActions of action: (Browser.MutableDom.NodeFactory -> Browser.MutableDom.DomNode -> unit)
     | ThinDomProbe of script: string * action: (Browser.MutableDom.DomNode -> unit)
     | ThinDomSurface of script: string * action: (App.BrowserDomBridge.PageJsBridge -> Browser.MutableDom.DomNode -> unit)
+    /// A page script, then a minor collection and a second page script: both engines run it.
+    | ThinDomSurfaceThenScript of script: string * later: string
 
 type DomQueryExpectation = {
     Name: string
@@ -208,6 +210,12 @@ let private runFixtureActions fixture =
     | HostDomActions action -> runHostDomFixture fixture action
     | ThinDomProbe(script, action) -> runThinDomFixture fixture script (fun _bridge root -> action root) App.BrowserDomBridge.installThinDomProbe
     | ThinDomSurface(script, action) -> runThinDomFixture fixture script action App.BrowserDomBridge.installThinDomSurface
+    | ThinDomSurfaceThenScript(script, later) ->
+        let action _ _ =
+            Js.Compile.Compile.forceMinorGcForTesting () |> ignore
+            Js.Program.runPageScriptForEffects later |> ignore
+            Browser.DomCommandRing.flush () |> ignore
+        runThinDomFixture fixture script action App.BrowserDomBridge.installThinDomSurface
 
 let private checkQueries root expectations =
     expectations
@@ -287,6 +295,112 @@ let private runFixture fixture =
         true, "ok"
     else
         false, String.concat "; " failures
+
+/// `--engine=vm`: a fixture's page is a VM document in this process. Its script (the modes
+/// that run one against a managed tree) runs as the page's last parser script; reports,
+/// queries and pixels are checked as on the ring, the queries by a probe script in the page's
+/// world. A host action works on the ring's managed tree or handle table, which a VM page
+/// does not have: such a fixture runs without it and says so. A fixture with no page script
+/// (HostDomActions) involves no page engine and runs as on the ring.
+let private queryOnVm (doc: App.EngineVm.Document) (expected: DomQueryExpectation) =
+    let quote (text: string) = System.Text.Json.JsonSerializer.Serialize text
+    let attrNames = expected.Attributes |> List.map (fst >> quote) |> String.concat ","
+    let selector = quote expected.Selector
+    let template =
+        "(function () { var nodes = document.querySelectorAll(__SELECTOR__), first = nodes[0], out = [String(nodes.length)]; if (first) { out.push(first.textContent, first.nodeType === 1 ? first.localName : ''); [__ATTRS__].forEach(function (name) { var v = first.nodeType === 1 ? first.getAttribute(name) : null; out.push(v === null ? '\u0002' : v); }); } return JSON.stringify(out); })()"
+    let probe = template.Replace("__SELECTOR__", selector).Replace("__ATTRS__", attrNames)
+    let reply =
+        doc.InWorld(fun () -> Js.Program.runPageScriptStringCompletion probe)
+        |> Option.defaultWith (fun () -> failwithf "%s: the query probe returned nothing" expected.Name)
+    let parts = System.Text.Json.JsonSerializer.Deserialize<string[]> reply
+    let count = int parts.[0]
+    let countFailures =
+        match expected.Count with
+        | Some c when count <> c -> [ sprintf "%s count expected %d, got %d" expected.Name c count ]
+        | _ -> []
+    let needsFirstNode = expected.Text.IsSome || not expected.Attributes.IsEmpty || expected.TagName.IsSome
+    let firstFailures =
+        if not needsFirstNode then []
+        elif parts.Length < 3 then [ sprintf "%s missing first match for %s" expected.Name expected.Selector ]
+        else
+            let text, tag = parts.[1], parts.[2]
+            let textFailures =
+                match expected.Text with
+                | Some t when text <> t -> [ sprintf "%s text expected %A, got %A" expected.Name t text ]
+                | _ -> []
+            let tagFailures =
+                match expected.TagName with
+                | Some t when tag = "" -> [ sprintf "%s expected element tag %s, got non-element" expected.Name t ]
+                | Some t when not (tag.Equals(t, System.StringComparison.OrdinalIgnoreCase)) ->
+                    [ sprintf "%s tag expected %s, got %s" expected.Name t tag ]
+                | _ -> []
+            let attrFailures =
+                expected.Attributes |> List.mapi (fun i (name, value) ->
+                    let actual = parts.[3 + i]
+                    if actual = "\u0002" then Some (sprintf "%s missing attr %s" expected.Name name)
+                    elif actual <> value then Some (sprintf "%s attr %s expected %A, got %A" expected.Name name value actual)
+                    else None)
+                |> List.choose id
+            textFailures @ tagFailures @ attrFailures
+    countFailures @ firstFailures
+
+let private runFixtureOnVm fixture =
+    let script, hostAction =
+        match fixture.Mode with
+        | FullBrowser -> None, false
+        | ModernQuoteDomCore script -> Some script, false
+        | ModernQuoteDomCoreWithHostActions(script, _) -> Some script, true
+        | ThinDomProbe(script, _) -> Some script, true
+        | ThinDomSurface(script, _) -> Some script, true
+        | ThinDomSurfaceThenScript(script, _) -> Some script, false
+        | HostDomActions _ -> None, false
+    match fixture.Mode with
+    | HostDomActions _ -> runFixture fixture
+    | _ ->
+    App.BrowserDomBridge.resetTestReports()
+    App.BrowserDomBridge.vmTestReportRuntime <- true
+    let html =
+        match script with
+        | None -> fixture.Html
+        | Some code ->
+            // The script text as one classic script; "</script" inside it is escaped.
+            let tag = "<script>" + code.Replace("</script", "<\\/script") + "</script>"
+            let at = fixture.Html.LastIndexOf("</body>", System.StringComparison.OrdinalIgnoreCase)
+            if at >= 0 then fixture.Html.Insert(at, tag) else fixture.Html + tag
+    let w, h = float fixture.Width, float fixture.Height
+    match App.EngineVm.tryOpenDocumentWithViewport(fixture.Url, html, w, h, 1.0) with
+    | Error why -> false, sprintf "VM document refused: %s" why
+    | Ok doc ->
+        try
+            let mutable turns = 0
+            while doc.HasScriptContinuation && turns < 2000 do
+                doc.Pump()
+                turns <- turns + 1
+                System.Threading.Thread.Sleep(1)
+            for _ in 1 .. max 1 fixture.PumpIterations do
+                doc.Tick(w, h, 1.0, 0.0, 0.0) |> ignore
+                doc.Pump()
+                System.Threading.Thread.Sleep(1)
+            match fixture.Mode with
+            | ThinDomSurfaceThenScript(_, later) ->
+                doc.InWorld(fun () ->
+                    Js.Compile.Compile.forceMinorGcForTesting () |> ignore
+                    Js.Program.runPageScriptForEffects later |> ignore)
+                doc.Pump()
+            | _ -> ()
+            let frame = doc.Tick(w, h, 1.0, 0.0, 0.0)
+            let background: Color = { R = frame.Background.R; G = frame.Background.G; B = frame.Background.B; A = frame.Background.A }
+            let window = App.Sim.SimWindow.SimWindow(fixture.Width, fixture.Height)
+            let fb = window.RenderSingle(fun _ _ -> [ Clear background ] @ Browser.RenderService.translate frame.Ops)
+            let failures =
+                checkReports fixture.Reports
+                @ (fixture.Queries |> List.collect (queryOnVm doc))
+                @ checkPixels fb fixture.Pixels
+            if not failures.IsEmpty then false, String.concat "; " failures
+            elif hostAction then true, "ok (its host action works on the ring's managed tree: not run on the VM)"
+            else true, "ok"
+        finally
+            doc.Dispose()
 
 let private fullBrowserAsyncMutationFixture =
     { Name = "full browser async mutation queries and pixels"
@@ -2234,13 +2348,7 @@ let private thinDomPolyfillDiagFixture =
       Pixels = []
       Reports = [] }
 
-let private thinDomImageDataFixture =
-    { Name = "thin dom ImageData RGBA8"
-      Html = "<html><body></body></html>"
-      Url = "https://example.test/image-data"
-      Width = 100
-      Height = 100
-      Mode = ThinDomSurface("""
+let private thinDomImageDataScript = """
 var retainedImage = (function () {
     function check(ok, detail) { if (!ok) throw new Error(detail); }
     function rejects(f, name) {
@@ -2267,13 +2375,20 @@ var retainedImage = (function () {
     rejects(function () { new ImageData(0, 1); }, 'IndexSizeError');
     return image;
 })();
-""", fun _ _ ->
-            Js.Compile.Compile.forceMinorGcForTesting ()
-            Js.Program.runPageScriptForEffects """
+"""
+
+let private thinDomImageDataLater = """
 if (retainedImage.data[7] === 187 && retainedImage.data.byteOffset === 4)
     document.body.setAttribute('data-pixels', 'retained');
 """
-            Browser.DomCommandRing.flush () |> ignore)
+
+let private thinDomImageDataFixture =
+    { Name = "thin dom ImageData RGBA8"
+      Html = "<html><body></body></html>"
+      Url = "https://example.test/image-data"
+      Width = 100
+      Height = 100
+      Mode = ThinDomSurfaceThenScript(thinDomImageDataScript, thinDomImageDataLater)
       PumpIterations = 0
       Queries = [ query "body" |> withAttr "data-pixels" "retained" ]
       Pixels = []
@@ -2354,11 +2469,14 @@ let runAll () =
         | None -> true
         | Some f -> name.Contains(f, System.StringComparison.OrdinalIgnoreCase)
 
+    let onVm = App.EngineVm.isRequested
+    if onVm then printfn " (on the VM: a VM document per fixture)"
     for fixture in fixtures do
         if selected fixture.Name then
-            test fixture.Name (fun () -> runFixture fixture)
+            test fixture.Name (fun () -> if onVm then runFixtureOnVm fixture else runFixture fixture)
 
-    if selected "dom command ring applier (P1)" then
+    // The command ring's own test: there is no ring on the VM path.
+    if selected "dom command ring applier (P1)" && not onVm then
         test "dom command ring applier (P1)" commandRingApplierTest
 
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

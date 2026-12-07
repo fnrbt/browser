@@ -27,6 +27,25 @@ let mutable private containerStack: Cascade.ContainerInfo list = []
 /// feed. Not U+00A0 (Char.IsWhiteSpace is true for it): Wikipedia's dates are
 /// 23<span>&nbsp;</span>July, and each lone no-break space got a collapsible space drawn on both
 /// sides of it ("23  July  2009").
+/// A select's display size (its size attribute, when a positive integer).
+let listBoxSize (attrs: Map<string, string>) : int option =
+    match attrs.TryFind "size" with
+    | Some v ->
+        let v = v.Trim()
+        let mutable n = 0
+        let mutable ok = v.Length > 0 && v.Length < 7
+        for c in v do
+            if c >= '0' && c <= '9' then n <- n * 10 + int c - int '0' else ok <- false
+        if ok && n > 0 then Some n else None
+    | None -> None
+
+/// Whether a select renders as a list box (HTML §15.5.15): multiple, or a display size above 1.
+let isListBoxSelect (attrs: Map<string, string>) =
+    attrs.ContainsKey "multiple" || (match listBoxSize attrs with Some n -> n > 1 | None -> false)
+
+/// The height of one row of a list box.
+let listBoxRowHeight (fontSize: float) = System.Math.Ceiling(fontSize * 1.25)
+
 let private isCollapsibleSpace (c: char) =
     c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012'
 
@@ -1733,7 +1752,13 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
 let mutable private contentsChildRelayout : Map<int, float -> LayoutCache -> MLayoutBox * LayoutCache> = Map.empty
 /// Closures and ambient subgrid tracks are not safely keyed by a node's cache entry.
 let mutable private selectiveImageUnsafe = false
+/// What made this layout unsafe (the first site, with its node): for the layout trace.
+let mutable private selectiveImageUnsafeReason = ""
 let selectiveImageUnsafeThisLayout () = selectiveImageUnsafe
+let selectiveImageUnsafeReasonThisLayout () = selectiveImageUnsafeReason
+let private markSelectiveImageUnsafe (reason: string) =
+    if not selectiveImageUnsafe then selectiveImageUnsafeReason <- reason
+    selectiveImageUnsafe <- true
 
 let private intrinsicFlexWidth = 100000.0
 
@@ -2103,6 +2128,26 @@ let rec private layoutNodeInContext canonical projection
             // so the select chrome must paint the chosen text itself.
             // A form control renders its state (value, checkedness), not its default.
             let attrs = MutableDom.renderedAttrs node attrs
+            // A list box (multiple, or a size above 1) shows its options: " listbox" holds one
+            // line per option, "1" or "0" (selectedness) and the option's text.
+            let attrs =
+                if tag = "select" && isListBoxSelect attrs then
+                    let rec optionText (n: DomNode) : string =
+                        n.children |> List.fold (fun acc c ->
+                            match c.kind with
+                            | TextNode t -> acc + t
+                            | _ -> acc + optionText c) ""
+                    let rec options (n: DomNode) : DomNode list =
+                        (MutableDom.effectiveChildren n) |> List.collect (fun c ->
+                            match c.kind with
+                            | ElementNode (t, _, _, _) when t = "option" -> [ c ]
+                            | ElementNode (t, _, _, _) when t = "optgroup" -> options c
+                            | _ -> [])
+                    let lines =
+                        options node |> List.map (fun o ->
+                            (if MutableDom.isSelected o then "1" else "0") + (optionText o).Trim().Replace("\n", " "))
+                    Map.add " listbox" (String.concat "\n" lines) attrs
+                else attrs
             let attrs =
                 if tag = "select" && not (Map.containsKey "value" attrs) then
                     let rec optionText (n: DomNode) : string =
@@ -2409,7 +2454,7 @@ let rec private layoutNodeInContext canonical projection
                 relayoutChildAt.[childBox.nodeId] <- layoutAt
                 if style.Display = Contents then
                     contentsChildRelayout <- Map.add childBox.nodeId layoutAt contentsChildRelayout
-                    selectiveImageUnsafe <- true
+                    markSelectiveImageUnsafe ("contents " + string childBox.nodeId)
                 // Track preceding siblings for sibling combinators (~ and +)
                 let childElem = cascadeChildren.[idx]
                 prevSiblings <- childElem :: prevSiblings
@@ -3398,7 +3443,7 @@ let rec private layoutNodeInContext canonical projection
                                         let endCol = min (colIdx + colSpan) columnWidths.Length
                                         let slicedTracks = columnWidths.[colIdx .. endCol - 1]
                                         parentGridColumns <- Some slicedTracks
-                                        selectiveImageUnsafe <- true
+                                        markSelectiveImageUnsafe ("subgrid-columns " + string childBox.nodeId)
                                         (slicedTracks |> Array.sum) + gap * float (max 0 (slicedTracks.Length - 1))
                                     else
                                         childBox.width
@@ -3678,7 +3723,7 @@ let rec private layoutNodeInContext canonical projection
                                     let prevParentRows = parentGridRows
                                     let prevParentGap = parentGridGap
                                     parentGridRows <- Some slicedRows
-                                    selectiveImageUnsafe <- true
+                                    markSelectiveImageUnsafe ("subgrid-rows " + string childBox.nodeId)
                                     parentGridGap <- gap
                                     let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                     let (reLayouted, newCache') =
@@ -5472,6 +5517,21 @@ let rec private layoutNodeInContext canonical projection
                             let label = attrs.TryFind "value" |> Option.defaultValue (if inputType = "reset" then "Reset" elif inputType = "submit" then "Submit" else "")
                             let textW = Browser.TextMetrics.measureTextForStyle style label
                             textW + 16.0 + padding.Left + padding.Right + borderH
+                        elif inputType = "color" then
+                            50.0 + padding.Left + padding.Right + borderH
+                        elif inputType = "range" then
+                            129.0 + padding.Left + padding.Right + borderH
+                        elif inputType = "file" then
+                            // The "Browse…" button and the status text beside it (Paint draws both).
+                            let buttonW = Browser.TextMetrics.measureTextForStyle style "Browse\u2026" + 16.0
+                            let statusW = Browser.TextMetrics.measureTextForStyle style "No files selected."
+                            buttonW + 6.0 + statusW + padding.Left + padding.Right + borderH
+                        elif inputType = "image" then
+                            match parseAttrFloat "width" with
+                            | Some w -> w + padding.Left + padding.Right + borderH
+                            | None ->
+                                let alt = attrs.TryFind "alt" |> Option.defaultValue ""
+                                Browser.TextMetrics.measureTextForStyle style alt + 8.0 + padding.Left + padding.Right + borderH
                         else
                             // Default intrinsic width for text/password/etc: ~173px
                             173.0 + padding.Left + padding.Right + borderH
@@ -5677,8 +5737,10 @@ let rec private layoutNodeInContext canonical projection
                         | ContentBox -> h + padding.Top + padding.Bottom + borderV
                         | BorderBox -> h
                     | None ->
-                        if inputType = "checkbox" || inputType = "radio" then
+                        if inputType = "checkbox" || inputType = "radio" || inputType = "range" then
                             16.0 + padding.Top + padding.Bottom + borderV
+                        elif inputType = "image" && (parseAttrFloat "height").IsSome then
+                            (parseAttrFloat "height").Value + padding.Top + padding.Bottom + borderV
                         else
                             // Default intrinsic height for <input>: fontSize * 1.5 + 4
                             let inputHeight = style.FontSize * 1.5 + 4.0
@@ -5707,8 +5769,13 @@ let rec private layoutNodeInContext canonical projection
                         | ContentBox -> h + padding.Top + padding.Bottom + borderV
                         | BorderBox -> h
                     | None ->
-                        let selectHeight = style.FontSize * 1.5 + 4.0
-                        selectHeight + padding.Top + padding.Bottom + borderV
+                        if isListBoxSelect attrs then
+                            // A list box shows its display size in rows (HTML §15.5.15: 4 when multiple).
+                            let rows = match listBoxSize attrs with Some n -> n | None -> 4
+                            float rows * listBoxRowHeight style.FontSize + 4.0 + padding.Top + padding.Bottom + borderV
+                        else
+                            let selectHeight = style.FontSize * 1.5 + 4.0
+                            selectHeight + padding.Top + padding.Bottom + borderV
                 elif tag = "svg" then
                     // CSS height first, then derive from the intrinsic aspect ratio
                     // applied to the used width (so a square-viewBox SVG sized by
@@ -6194,6 +6261,7 @@ let layoutViewportPass pass
         else 0L
 
     selectiveImageUnsafe <- false
+    selectiveImageUnsafeReason <- ""
 
     // Index the stylesheet for faster matching (can be reused across frames). Origin-aware:
     // The leading documentUaRuleCount rules are user-agent; the following

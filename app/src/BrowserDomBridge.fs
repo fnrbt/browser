@@ -5197,10 +5197,16 @@ let private surfaceScripts = lazy (
         use reader = new IO.StreamReader(stream)
         reader.ReadToEnd()))
 
-let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) =
+/// Test runs on the VM path: a VM document's world also gets `__browserTestReport` (the
+/// ring path's switch is BrowserState.EnableBrowserTestRuntime).
+let mutable vmTestReportRuntime = false
+
+/// `documentUrl`: the base of the page's requests (relative URLs, Origin, Referer and the
+/// Sec-Fetch-* headers), as the ring path's location.href is.
+let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) (documentUrl: string) =
     let jit = Js.Program.ensureJitInitialized()
     setCurrentRegion region
-    fetchBaseUrl <- ""
+    fetchBaseUrl <- documentUrl
     vmHasNavigationImpl <- fun () -> if vmWindowHasNavigation() then 1L else 0L
     vmWindowState <- Some { Commands = System.Collections.Generic.Queue() }
     vmTimerDeferralOwned <- true
@@ -5224,6 +5230,7 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) =
     installFetchQuoteLangRuntimeGlobals jit
     installWebSocketQuoteLangRuntimeGlobals jit
     installWebRtcQuoteLangRuntimeGlobals jit
+    if vmTestReportRuntime then installTestReportRuntimeSurface jit
     App.BrowserWasm.install jit
     for source in surfaceScripts.Value do
         Js.Program.runPageScriptForEffects source

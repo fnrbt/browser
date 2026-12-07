@@ -255,19 +255,21 @@ module private DocumentRuntime =
             Native.hostBufferBytes chain 0 (Native.hostBufferLength chain)
         finally Native.hostBufferRelease chain |> ignore
 
-    /// A web font: the host fetches `url` and answers with its bytes and its handle for them.
-    let fontFace url : (int * byte[]) option =
+    /// A web font: the host fetches `url` and answers with its bytes and its handle for them,
+    /// or that the download has not ended yet.
+    let fontFace url : VmDocument.FontAnswer =
         query (fun w -> w.Byte 9; writeString w url) (fun r ->
             match r.Byte () with
             | 10 ->
                 let chain = readInt r
                 let handle = readInt r
-                if chain <= 0 then None
+                if chain <= 0 then VmDocument.FontFailed
                 elif handle <= 0 then
                     Native.hostBufferRelease chain |> ignore
-                    None
-                else Some (handle, chainBytes chain)
-            | 2 -> ignore (failure r); None
+                    VmDocument.FontFailed
+                else VmDocument.FontLoaded (handle, chainBytes chain)
+            | 12 -> VmDocument.FontPending
+            | 2 -> ignore (failure r); VmDocument.FontFailed
             | _ -> failwith "Unexpected font response")
 
     let host : VmDocument.Host =
@@ -511,6 +513,22 @@ module private DocumentRuntime =
                 Paint.topLayer <- []
         mark 3
         max width w, max height h, background, ops
+
+    let mutable unreadyFrames = 0
+
+    /// A document whose frames stay not ready says once, on stderr, what holds them: the shell
+    /// gives up on a ready frame after 30 s.
+    let noteReadiness (doc: VmDocument.Document) (ready: bool) =
+        if ready then unreadyFrames <- 0
+        else
+            unreadyFrames <- unreadyFrames + 1
+            if unreadyFrames = 200 then
+                let images = ResourceStore.pendingImages doc.Resources
+                let documents = ResourceStore.pendingDocuments doc.Resources
+                let first (urls: string list) = match urls with [] -> "" | url :: _ -> url
+                eprintfn "[vm-document] not ready after 200 frames: readyState=%s pendingImages=%d (%s) pendingDocuments=%d (%s) imageElements=%d resourceEvents=%d"
+                    doc.ReadyState images.Length (first images) documents.Length (first documents)
+                    doc.PendingImages.Length doc.ResourceEvents.Count
 
     /// The number of times a frame is laid out and painted again when loads complete at once
     /// (replayed or cached): the same bound as the .NET host (engine/host/EngineResources.fs).
@@ -1153,8 +1171,11 @@ let documentMain (iterations: int) : int64 =
                         output.Byte (int thumb.R); output.Byte (int thumb.G); output.Byte (int thumb.B); output.Byte (int thumb.A)
                         output.Byte (int track.R); output.Byte (int track.G); output.Byte (int track.B); output.Byte (int track.A)
                     | None -> ()
-                    Browser.VmWire.writeBool output
-                        (not DocumentRuntime.pending && doc.ReadyState = "complete" && doc.PendingImages.IsEmpty && doc.ResourceEvents.Count = 0)
+                    let ready =
+                        not DocumentRuntime.pending && doc.ReadyState = "complete" && doc.PendingImages.IsEmpty && doc.ResourceEvents.Count = 0
+                        && not doc.PendingFonts
+                    DocumentRuntime.noteReadiness doc ready
+                    Browser.VmWire.writeBool output ready
                     Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops
                     flushOutput ()
                     DocumentRuntime.mark 4

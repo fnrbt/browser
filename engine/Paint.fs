@@ -2307,7 +2307,27 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 match box.attrs.TryFind "type" with
                 | Some t -> t.ToLowerInvariant()
                 | None -> "text"
-            if inputType = "text" || inputType = "password" || inputType = "" || inputType = "search" || inputType = "email" || inputType = "url" || inputType = "tel" || inputType = "number" then
+            let isTextLike =
+                match inputType with
+                | "text" | "password" | "" | "search" | "email" | "url" | "tel" | "number"
+                | "date" | "month" | "week" | "time" | "datetime-local" -> true
+                | _ -> false
+            // A label in the control's font, from its left edge, centred vertically in the box.
+            let controlLabel (text: string) (tx: float) (color: Color) =
+                let fontWeight = fontWeightToInt style.FontWeight
+                let fontItalic = fontStyleToItalic style.FontStyle
+                let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily
+                let ty = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
+                ops.Add(SetFillColor color)
+                emitShapedText ops (displayOrder style text) tx ty fontFamilies style.FontSize fontWeight fontItalic 0.0
+            let numberAttr (name: string) =
+                match box.attrs.TryFind name with
+                | Some v ->
+                    match System.Double.TryParse(v.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    | true, f when not (System.Double.IsNaN f) && not (System.Double.IsInfinity f) -> Some f
+                    | _ -> None
+                | None -> None
+            if isTextLike then
                 // Draw input border
                 let bw = formBorderWidth 1.0
                 let bc = formBorderColor (Color.rgb 169uy 169uy 169uy)
@@ -2436,10 +2456,122 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
                 ops.Add(SetFillColor style.Color)
                 emitShapedText ops (displayOrder style label) textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
+            elif inputType = "color" then
+                // A swatch of the value (a simple colour, "#000000" by default) inside a button frame.
+                ops.Add(SetFillColor(formBg (Color.rgb 239uy 239uy 239uy)))
+                ops.Add(fillRectWithRadius x y box.width box.height style)
+                ops.Add(SetStrokeColor(formBorderColor (Color.rgb 169uy 169uy 169uy)))
+                ops.Add(StrokeRect(x, y, box.width, box.height))
+                let value = box.attrs.TryFind "value" |> Option.defaultValue "#000000"
+                let hex (i: int) =
+                    let digit (c: char) =
+                        if c >= '0' && c <= '9' then int c - int '0'
+                        elif c >= 'a' && c <= 'f' then int c - int 'a' + 10
+                        elif c >= 'A' && c <= 'F' then int c - int 'A' + 10
+                        else 0
+                    if value.Length = 7 then byte (digit value.[i] * 16 + digit value.[i + 1]) else 0uy
+                ops.Add(SetFillColor(Color.rgb (hex 1) (hex 3) (hex 5)))
+                ops.Add(FillRect(x + 6.0, y + 5.0, max 0.0 (box.width - 12.0), max 0.0 (box.height - 10.0)))
+                ops.Add(SetStrokeColor(Color.rgb 119uy 119uy 119uy))
+                ops.Add(SetLineWidth 1.0)
+                ops.Add(StrokeRect(x + 6.0, y + 5.0, max 0.0 (box.width - 12.0), max 0.0 (box.height - 10.0)))
+            elif inputType = "range" then
+                // A track filled up to the thumb, whose position is the value between min and max
+                // (HTML: default min 0, max 100, value their midpoint).
+                let lo = numberAttr "min" |> Option.defaultValue 0.0
+                let hi = max lo (numberAttr "max" |> Option.defaultValue 100.0)
+                let v = numberAttr "value" |> Option.defaultValue (lo + (hi - lo) / 2.0)
+                let fraction = if hi > lo then (min hi (max lo v) - lo) / (hi - lo) else 0.0
+                let r = 7.0
+                let trackX = x + r
+                let trackW = max 0.0 (box.width - 2.0 * r)
+                let cy = y + box.height / 2.0
+                let accent = formAccent (Color.rgb 0uy 117uy 255uy)
+                ops.Add(SetFillColor(Color.rgb 239uy 239uy 239uy))
+                ops.Add(FillRoundRect(trackX, cy - 2.0, trackW, 4.0, 2.0))
+                ops.Add(SetStrokeColor(Color.rgb 178uy 178uy 178uy))
+                ops.Add(SetLineWidth 1.0)
+                ops.Add(StrokeRoundRect(trackX, cy - 2.0, trackW, 4.0, 2.0))
+                let thumbX = trackX + fraction * trackW
+                ops.Add(SetFillColor accent)
+                ops.Add(FillRoundRect(trackX, cy - 2.0, thumbX - trackX, 4.0, 2.0))
+                ops.Add(FillCircle(thumbX, cy, r))
+            elif inputType = "file" then
+                // A "Browse…" button and the selection: a name, a count, or none.
+                let buttonLabel = "Browse\u2026"
+                let buttonW = Browser.TextMetrics.measureTextForStyle style buttonLabel + 16.0
+                ops.Add(SetFillColor(Color.rgb 240uy 240uy 240uy))
+                ops.Add(FillRect(x, y, buttonW, box.height))
+                ops.Add(SetStrokeColor(Color.rgb 169uy 169uy 169uy))
+                ops.Add(SetLineWidth 1.0)
+                ops.Add(StrokeRect(x, y, buttonW, box.height))
+                controlLabel buttonLabel (x + 8.0) style.Color
+                let names =
+                    match box.attrs.TryFind " files" with
+                    | Some joined when joined <> "" -> joined.Split('\n') |> List.ofArray
+                    | _ -> []
+                let status =
+                    match names with
+                    | [] -> if box.attrs.ContainsKey "multiple" then "No files selected." else "No file selected."
+                    | [ name ] -> name
+                    | many -> sprintf "%d files selected." (List.length many)
+                ops.Add(SaveClip(x + buttonW, y, max 0.0 (box.width - buttonW), box.height))
+                controlLabel status (x + buttonW + 6.0) style.Color
+                ops.Add(RestoreClip)
+            elif inputType = "image" then
+                // Without its image, an image button shows its alternative text in a frame.
+                ops.Add(SetStrokeColor(Color.rgb 169uy 169uy 169uy))
+                ops.Add(SetLineWidth 1.0)
+                ops.Add(StrokeRect(x, y, box.width, box.height))
+                ops.Add(SaveClip(x, y, box.width, box.height))
+                controlLabel (box.attrs.TryFind "alt" |> Option.defaultValue "") (x + 4.0) style.Color
+                ops.Add(RestoreClip)
             // Disabled overlay for inputs
             if box.attrs.ContainsKey "disabled" then
                 ops.Add(SetFillColor(Color.rgba 255uy 255uy 255uy 128uy))
                 ops.Add(FillRect(x, y, box.width, box.height))
+
+        // <progress> and <meter> (HTML §4.10.13-14): a gauge filled to the value's fraction.
+        if (box.tag = "progress" || box.tag = "meter") && box.nodeId > 0 then
+            let numberAttr (name: string) =
+                match box.attrs.TryFind name with
+                | Some v ->
+                    match System.Double.TryParse(v.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    | true, f when not (System.Double.IsNaN f) && not (System.Double.IsInfinity f) -> Some f
+                    | _ -> None
+                | None -> None
+            let radius = min 4.0 (box.height / 2.0)
+            ops.Add(SetFillColor(style.BackgroundColor |> Option.defaultValue (Color.rgb 239uy 239uy 239uy)))
+            ops.Add(FillRoundRect(x, y, box.width, box.height, radius))
+            ops.Add(SetStrokeColor(Color.rgb 178uy 178uy 178uy))
+            ops.Add(SetLineWidth 1.0)
+            ops.Add(StrokeRoundRect(x, y, box.width, box.height, radius))
+            let fraction, fill =
+                if box.tag = "progress" then
+                    // Indeterminate (no value): an empty bar.
+                    let hi = match numberAttr "max" with Some m when m > 0.0 -> m | _ -> 1.0
+                    match numberAttr "value" with
+                    | Some v -> (min hi (max 0.0 v)) / hi, style.AccentColor |> Option.defaultValue (Color.rgb 0uy 117uy 255uy)
+                    | None -> 0.0, Color.rgb 0uy 117uy 255uy
+                else
+                    let lo = numberAttr "min" |> Option.defaultValue 0.0
+                    let hi = max lo (numberAttr "max" |> Option.defaultValue 1.0)
+                    let v = min hi (max lo (numberAttr "value" |> Option.defaultValue 0.0))
+                    let low = numberAttr "low" |> Option.map (fun l -> min hi (max lo l)) |> Option.defaultValue lo
+                    let high = numberAttr "high" |> Option.map (fun h -> min hi (max low h)) |> Option.defaultValue hi
+                    let optimum = numberAttr "optimum" |> Option.map (fun o -> min hi (max lo o)) |> Option.defaultValue ((lo + hi) / 2.0)
+                    // The region holding the optimum is good (green); the region next to it is
+                    // suboptimal (yellow); the far one is even less good (red).
+                    let region (n: float) = if n < low then 0 elif n > high then 2 else 1
+                    let distance = abs (region v - region optimum)
+                    let color =
+                        if distance = 0 then Color.rgb 16uy 124uy 16uy
+                        elif distance = 1 then Color.rgb 255uy 185uy 0uy
+                        else Color.rgb 196uy 43uy 28uy
+                    (if hi > lo then (v - lo) / (hi - lo) else 0.0), color
+            if fraction > 0.0 then
+                ops.Add(SetFillColor fill)
+                ops.Add(FillRoundRect(x, y, box.width * fraction, box.height, radius))
 
         // <button>: its chrome is the UA stylesheet's background and border, painted above like any
         // box's, so an author's `background: none; border: 0` leaves nothing behind.
@@ -2458,30 +2590,51 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             match getCornerRadii style with
             | Some (tl, _, _, _) -> ops.Add(StrokeRoundRect(x, y, box.width, box.height, tl))
             | None -> ops.Add(StrokeRect(x, y, box.width, box.height))
-            // Display selected option text
-            let selectedText =
-                match Map.tryFind box.nodeId formValues with
-                | Some v -> v
-                | None ->
-                    match box.attrs.TryFind "value" with
+            match box.attrs.TryFind " listbox" with
+            | Some listing ->
+                // A list box: one row per option, the selected ones highlighted.
+                let rowH = Browser.IncrementalLayout.listBoxRowHeight style.FontSize
+                let rows = if listing = "" then [||] else listing.Split('\n')
+                let fontWeight = fontWeightToInt style.FontWeight
+                let fontItalic = fontStyleToItalic style.FontStyle
+                let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily
+                ops.Add(SaveClip(x + 1.0, y + 1.0, max 0.0 (box.width - 2.0), max 0.0 (box.height - 2.0)))
+                rows |> Array.iteri (fun i row ->
+                    let top = y + 2.0 + float i * rowH
+                    if top < y + box.height then
+                        let selected = row.StartsWith "1"
+                        let text = if row.Length > 0 then row.Substring 1 else ""
+                        if selected then
+                            ops.Add(SetFillColor(Color.rgb 206uy 206uy 206uy))
+                            ops.Add(FillRect(x + 1.0, top, max 0.0 (box.width - 2.0), rowH))
+                        ops.Add(SetFillColor style.Color)
+                        emitShapedText ops (displayOrder style text) (x + 4.0) (top + (rowH + style.FontSize) / 2.0 - 2.0) fontFamilies style.FontSize fontWeight fontItalic 0.0)
+                ops.Add(RestoreClip)
+            | None ->
+                // Display selected option text
+                let selectedText =
+                    match Map.tryFind box.nodeId formValues with
                     | Some v -> v
-                    | None -> ""
-            let fontWeight = fontWeightToInt style.FontWeight
-            let fontItalic = fontStyleToItalic style.FontStyle
-            let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily
-            let textX = x + 4.0
-            let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
-            ops.Add(SetFillColor style.Color)
-            ops.Add(SaveClip(x + 2.0, y, box.width - 20.0, box.height))
-            emitShapedText ops (displayOrder style selectedText) textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
-            ops.Add(RestoreClip)
-            // Down arrow on right side
-            let arrowX = x + box.width - 14.0
-            let arrowY = y + box.height / 2.0 - 2.0
-            ops.Add(SetStrokeColor(Color.rgb 100uy 100uy 100uy))
-            ops.Add(SetLineWidth 1.5)
-            ops.Add(DrawLine(arrowX, arrowY, arrowX + 4.0, arrowY + 4.0, DrawOp.LineStyle.Solid))
-            ops.Add(DrawLine(arrowX + 4.0, arrowY + 4.0, arrowX + 8.0, arrowY, DrawOp.LineStyle.Solid))
+                    | None ->
+                        match box.attrs.TryFind "value" with
+                        | Some v -> v
+                        | None -> ""
+                let fontWeight = fontWeightToInt style.FontWeight
+                let fontItalic = fontStyleToItalic style.FontStyle
+                let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily
+                let textX = x + 4.0
+                let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
+                ops.Add(SetFillColor style.Color)
+                ops.Add(SaveClip(x + 2.0, y, box.width - 20.0, box.height))
+                emitShapedText ops (displayOrder style selectedText) textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
+                ops.Add(RestoreClip)
+                // Down arrow on right side
+                let arrowX = x + box.width - 14.0
+                let arrowY = y + box.height / 2.0 - 2.0
+                ops.Add(SetStrokeColor(Color.rgb 100uy 100uy 100uy))
+                ops.Add(SetLineWidth 1.5)
+                ops.Add(DrawLine(arrowX, arrowY, arrowX + 4.0, arrowY + 4.0, DrawOp.LineStyle.Solid))
+                ops.Add(DrawLine(arrowX + 4.0, arrowY + 4.0, arrowX + 8.0, arrowY, DrawOp.LineStyle.Solid))
             if box.attrs.ContainsKey "disabled" then
                 ops.Add(SetFillColor(Color.rgba 255uy 255uy 255uy 128uy))
                 ops.Add(FillRect(x, y, box.width, box.height))

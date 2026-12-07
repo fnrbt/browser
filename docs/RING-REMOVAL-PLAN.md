@@ -21,6 +21,25 @@ The .NET build of `engine/` is not part of this: it stays as the development bui
 correctness oracle (CLAUDE.md, "The VM boundary"). What goes is the .NET *DOM for pages*,
 not the .NET layout engine.
 
+## Decision (2026-12-06)
+
+The VM becomes the default engine, and the .NET page engine goes away entirely. Nothing
+remains of the ring path, ThinDomRuntime, the .NET DOM for pages, page JavaScript in the
+.NET world, or the `--engine` switch, and there is no `--engine=net` fallback. Suites and
+gates that exist only for the .NET page path are ported to the VM when they check
+behaviour we still want, and deleted otherwise.
+
+Kept (confirmed by the user, 2026-12-06): the .NET build of `engine/` as the compile-time
+correctness oracle (sim tests, FCS sweep, `--engine-diff`). Everything else on the .NET page
+path goes.
+
+Rules for every step below:
+- Each removal step is its own commit, with the full gates.
+- Before each step, check headed on the VM, with screenshots: lobste.rs, react.dev, a news
+  site, a documentation site and a JS-heavy application.
+- A site that works on .NET today and breaks on the VM is fixed on the VM before the .NET
+  path goes.
+
 ## 1. What depends on them
 
 ### The command ring (ring path only)
@@ -180,18 +199,94 @@ A2. **DOM stress gate on the VM.** `tools/gc-stress-dom-gate.sh` runs the VM ver
 its suites (keep the ring suites in it until B1). Gates: the stress gate at 65536 and
 4096 against the unstressed VM runs.
 
-A3. **VM by default.** The engine image is built by the default build;
-`--engine=vm` becomes the default and `--engine=dotnet` selects the ring until B1.
-`--browse` and the headed browser default to the VM. Gates: full gates with the VM as
-default; `--browse` lobste.rs, react.dev and the sites in `docs/STATUS.md`; headed
-screenshots of lobste.rs and one form page.
+A3. **VM by default.** The engine image is built by the default build, and a missing or
+unusable image is an error, not a fallback. The VM is what `--browse`, the headed browser
+and the test suites run. Until B1, the ring stays reachable only through
+`--engine=dotnet`, for comparison; B1 deletes it with the rest of the switch. Gates: full
+gates with the VM as default; `--browse` and headed checks of the sites named under
+"Decision".
+
+**Status (2026-12-06): A1, A2 and A3 done (A3: the VM is the default; `--engine=dotnet` reaches the ring until B1).**
+- The test runtime: `BrowserDomBridge.vmTestReportRuntime` installs `__browserTestReport` in a
+  VM document's world. `--engine=vm` before a suite runs it on the VM:
+  - `ChromeTests` routes `TestHelpers.createTestBrowser(WithUrl)`, the pumps,
+    `waitForTestReport`, `globalString` and `renderContentToFb` to an in-process VM document
+    (`EngineVm.Document.InWorld` reads its globals);
+  - `DomFixtureTests` runs each fixture's script as the page's last parser script and its
+    queries as a probe script in the page's world.
+  - A fixture with a host action (ring tree / handle table) runs without it and says so; the
+    command-ring applier test is not run on the VM.
+- VM numbers (`--engine=vm`; ring numbers in CLAUDE.md):
+  - `--dom-fixture-test` 9/13. Failing: modern quotelang dom handle mutation (custom element
+    upgrade), generic css declaration, canvas through the primitive host boundary (these
+    three fail on the ring too), thin dom ImageData RGBA8. The ring's failing "thin dom P1
+    document API" passes on the VM.
+  - `--dombridge-network-test` 18/19 (17/19 before the fetch base URL fix below). Failing:
+    TextDecoder over UTF-8 byte views and streaming errors
+    (RangeError: Invalid array length).
+  - `--dombridge-surface-test` 38/50 (37 before the fetch fix). Failing:
+    - the parser external script loader callback (readyState `complete`, not set);
+    - dynamic scripts (currentScript `null`);
+    - created elements (custom element upgrade);
+    - timer and Promise callbacks appending DOM (the tests look the node up in the ring's
+      tree);
+    - Range / Selection;
+    - the media element bootstrap and autoplay contract (presentation modes), the MediaSource
+      capability matrix and blob attach (`onsourceopen` handler);
+    - Web Animations.
+  - `--chrome-jsruntime-test`: chrome 51/61, jsruntime 473/473. Failing:
+    - five render or input tests that read the browser's own content area, which on the VM
+      is a blank ring page: chrome above content, viewport-height root, later style blocks,
+      content click, embedded PDF;
+    - web fonts async;
+    - document.querySelector (a ring lookup);
+    - the parser loader callback and timer DOM (as above);
+    - img error on HTTP 404 (times out).
+- `tools/gc-stress-dom-gate.sh` runs its suites on both engines (`GC_STRESS_DOM_ENGINES`,
+  default `ring vm`) and compares each engine's stressed run with its own unstressed run.
+  The VM leg leaves out `--chrome-jsruntime-test` until B1. In its VM mode that suite opens
+  a ring page and a VM document per test in one process, and its many ring-only tests run in
+  between. Under `JS_GC_STRESS=65536 JS_GC_VERIFY=16`, after about 20000 collections, it
+  ends with heap-verifier FATAL reason 10 in "DOM bridge exposes document.querySelector",
+  with "Invalid native allocPtr" (the heap's initial pointer) just before. That test alone
+  passes under the same knobs. The switching between worlds is `dotNetCheckpoint` /
+  `ActivateDotNet`, which B1 deletes; the suite enters the VM leg once it runs on VM tabs
+  only.
+- Found while porting: VM documents sent fetch requests with an empty base URL (no Origin,
+  Referer or Sec-Fetch-* headers, relative URLs unresolved by the host). The fix is that
+  `installVmBrowserRuntime` takes the document URL.
+
+### Site checks before B1 (2026-12-06, headed, 1024x768)
+
+The sites: lobste.rs, react.dev, theguardian.com/international, developer.mozilla.org
+(HTML), excalidraw.com and en.wikipedia.org (Web_browser).
+
+| Site | VM vs .NET |
+|---|---|
+| lobste.rs, react.dev | Same, no script errors. |
+| MDN | Same; the same three module SyntaxErrors (JS engine) on both. |
+| Wikipedia | Same; the same layout fault (the contents box overlaps the heading) on both. |
+| excalidraw.com | Blank on both; a classic script fails to compile (JS engine). |
+| Guardian | **B1 blocker.** Loads on both, and `--browse` (1920 wide) finishes on both. Headed at 1024 on the VM, no ready frame comes and the screenshot request times out. |
+
+Why Guardian blocks B1:
+- `VmDocument.layout` lays each frame out at 1024, then at 1009 (the scrollbar).
+- `doc.SelectiveImageUnsafe` is sticky for the document's life once any layout sets it, so
+  the paired scrollbar caches are off. Each 1009 pass then starts from the probe's cache:
+  2809 boxes, 774 reused, 1.7 to 7.6 s on the VM (`BROWSER_VM_LAYOUT_TRACE`).
+- The page's clock (`<time datetime>`) mutates every few seconds, so frames never settle.
+- .NET runs the same layout natively and keeps up.
+
+The fix belongs to the VM's layout caching: clear the flag when the images it waited on
+have their sizes, or let the narrow pass reuse the previous narrow commit.
 
 ### Phase B: delete the DOM command ring
 
 B1. **App side.** Remove the non-VM branches of `BrowserApp.fs` (section 2, "Default
 engine"), `app/src/DomCommandRing.fs`, the ring-only parts of `BrowserDomBridge.fs`
 (section 1), `installThinDomSurface*` / `installThinDomProbe` and their tests, the ring
-versions of the converted suites, `--engine=dotnet`, the `dotNetCheckpoint` /
+versions of the converted suites (each test ported to the VM if it checks behaviour we
+keep, deleted otherwise), `--engine=dotnet` and the `--engine` switch, the `dotNetCheckpoint` /
 `ActivateDotNet` coexistence in `EngineVm.fs`, and `--engine-interactive-worker dotnet`
 (keep `--engine-interactive-measure` if it measures layout only). The `thin-dom-install`
 thunk leaves the snapshot list. Gates: full gates on the VM; `--test` baselines restated
