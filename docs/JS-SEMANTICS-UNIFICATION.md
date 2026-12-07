@@ -249,6 +249,28 @@ works. The two dead-zone cases are HL xfails until this is found. Found while te
 baseline `for (...) { let v = ...; fns.push(() => v) }` shares one `v` between iterations (closures see
 the last value, Node gives one per iteration); HL is right.
 
+Per-iteration `let` / `const` in closures (done after the dead zone, one change above the split,
+JsAstToJsIR `withPerIteration` / `byValueCaptures`). Baseline keeps one environment per function and
+used to clone it at the end of an iteration only for bindings of a `for` head: a `let` declared in the
+loop body was shared by every iteration's closures, and the clone left closures of earlier iterations
+with stale copies of the function's other captured variables (`var c; for (let i...) fs.push(() => c++)`).
+HL boxes a body binding per iteration but shared the head binding (`for (let i...) fs.push(() => i)`
+gave 333). Now a function expression or arrow created in a loop body captures the per-iteration
+bindings it mentions by value: it is lowered inside `((p1, ..) => function ...)(b1, ..)`, an arrow
+wrapper called on the spot whose parameters stand for the bindings. That is exact when nothing assigns
+the binding after its declaration (a `for` step runs on the next iteration's copy), which is the
+condition for a binding to be listed (`assignedNames`); the binding is then no longer captured, so
+baseline does not clone, and loops without closures do not change. Not covered: a binding the body
+writes (baseline's clone, HL xfail `let-loop-binding-written-in-the-body`), a function declaration in
+the loop body, and a binding in its dead zone when the closure is made.
+
+makeArguments used to define `callee` and @@iterator with descriptor objects; on an array that sets the
+attributes with `obj_set_prop_flags`, which clones a shape, so every call that kept its arguments
+added two shapes (a 100k-iteration bench did not finish). Now `JsHeap.defineOwnDataWithFlags` defines
+them on the array's companion through the flag-aware transitions (`objDefineOwnPropertyByNameFlags`
+accepts an array with a companion). jsruntime `arguments objects keep the shape count flat` runs
+300k calls and checks the shape count.
+
 The parameter mapping (row 17) is skipped when it cannot be observed (`argumentsMappingUnobservable`):
 no parameter is written anywhere in the function or a nested one, and `arguments` is only read as
 `arguments[i]` / `arguments.length`. The mapped rewrite now also maps a `for (a in o)` / `for (var a of
