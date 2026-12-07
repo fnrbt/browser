@@ -471,6 +471,41 @@ let private testRuntimeShapeTransitionCacheReuse () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+/// Making the Arguments object of a call must not add shapes: its `callee` and
+/// @@iterator properties go through shared transitions, not a shape per call.
+let private testArgumentsObjectShapesStayFlat () =
+    let name = "arguments objects keep the shape count flat"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let script = """
+            (function(){
+                function inner(a, b, c) { return a + b + c }
+                function fwd() { return inner.apply(this, arguments) }
+                function keep() { var a = arguments; return a.length + a[0] }
+                function strictKeep() { "use strict"; var a = arguments; return a.length }
+                var s = 0;
+                for (var i = 0; i < N; i++) { s += fwd(1, 2, 3) + keep(i, 1) + strictKeep(1) }
+                return s;
+            })()
+        """
+        ignore (Js.Program.runPageScriptToString (script.Replace("N", "10")))
+        let shapeBefore = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+        let resultStr = Js.Program.runPageScriptToString (script.Replace("N", "100000"))
+        let shapeAfter = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+        let shapeDelta = shapeAfter - shapeBefore
+        // 100000 * (6 + 2 + 1) + the sum of i over 0 .. 99999
+        if resultStr = "5000850000" && shapeDelta <= 32L then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let msg = sprintf "expected result=5000850000, shapeDelta<=32; got result=%s shapeDelta=%d" resultStr shapeDelta
+            results <- results @ [{ Name = name; Passed = false; Message = msg }]
+            printfn "FAIL: %s" msg
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
 let private testNamedParentFanoutAddsUseMap () =
     let name = "named parent fanout new props switch to map"
     printf "  %-50s " name
@@ -2119,6 +2154,7 @@ let runAll () =
         "function:function:function"
 
     testRuntimeShapeTransitionCacheReuse()
+    testArgumentsObjectShapesStayFlat()
     testNamedParentFanoutAddsUseMap()
     testDynMapDefinePropertyDescriptorShapeBudget()
 
