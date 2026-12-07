@@ -546,6 +546,12 @@ let main argv =
     elif argv.Length > 0 && argv.[0] = "--sim-test" then
         // The sim suite alone (ENGINE_DIFF_DUMP=<dir> also writes its documents as oracle cases).
         if App.Sim.SimTests.runAll () then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--test262" then
+        App.Sim.Test262Runner.runSupervisor (argv |> Array.toList |> List.tail)
+    elif argv.Length > 0 && argv.[0] = "--test262-worker" then
+        App.Sim.Test262Runner.runWorker (argv |> Array.toList |> List.tail)
+    elif argv.Length > 0 && argv.[0] = "--test262-report" then
+        App.Sim.Test262Runner.runReport (argv |> Array.toList |> List.tail)
     elif argv.Length > 0 && argv.[0] = "--suspend-conformance-test" then
         if App.Sim.SuspendConformanceTests.runAll() then 0 else 1
     elif argv.Length > 1 && argv.[0] = "--suspend-conformance-dump" then
