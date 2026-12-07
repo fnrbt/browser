@@ -1789,12 +1789,15 @@ let private testNearFutureTimerVisibleToHeadlessSettleOnly () =
     test "DOM bridge exposes near-future timers for headless settle" (fun () ->
         resetBrowserTestReports()
         let html = """<html><body><script>
-        setTimeout(function() {
-            __browserTestReport(1268, true, 'near-timer-fired');
-        }, 500);
+        function armTimer() {
+            setTimeout(function() { __browserTestReport(1268, true, 'near-timer-fired'); }, 500);
+        }
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/near-future-timer-settle" html
         let tab = TestHelpers.getActiveTab state
+        // Arm after startup and the first layout. Under GC stress those can outlast
+        // the timer; a callback already due says nothing about near-future visibility.
+        pageEvalString "armTimer()" |> ignore
         let initiallyDue = App.BrowserDomBridge.hasDueTimers()
         let nextBefore = App.BrowserDomBridge.nextTimerDueInMs()
         let nextVisible =
