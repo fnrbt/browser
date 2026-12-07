@@ -9696,6 +9696,7 @@ let private testContentPointerRelease () =
             <script>
               window.__pointerClicks=0;
               document.title='0';
+              if (document.title !== '0') throw new Error('Expected a title on a document without one');
               document.getElementById('outside').addEventListener('click',function(){__pointerClicks++;document.title=String(__pointerClicks);});
               document.getElementById('clipped').addEventListener('click',function(){__pointerClicks+=100;document.title=String(__pointerClicks);});
             </script></body></html>"""
@@ -9704,27 +9705,27 @@ let private testContentPointerRelease () =
         let send down x y =
             TestHelpers.sendInput state (MouseButton(0, down, x, y + App.Chrome.chromeHeight)) |> ignore
         // The click count: the page keeps it in its title too (a VM tab's document is in its worker).
-        let globalString name =
+        let clickCount () =
             if OnVm.enabled () then
                 App.BrowserApp.TestHelpers.settleVm state
                 (TestHelpers.getActiveTab state).VmTitle
-            else globalString name
+            else globalString "__pointerClicks"
         send true 30.0 90.0
-        let down = globalString "__pointerClicks"
+        let down = clickCount ()
         send false 30.0 90.0
-        let released = globalString "__pointerClicks"
+        let released = clickCount ()
         send false 30.0 90.0
-        let unpaired = globalString "__pointerClicks"
+        let unpaired = clickCount ()
         send true 30.0 90.0
         send false 180.0 160.0
-        let outside = globalString "__pointerClicks"
+        let outside = clickCount ()
         send true 30.0 90.0
         TestHelpers.sendInput state MouseLeave |> ignore
         send false 30.0 90.0
-        let left = globalString "__pointerClicks"
+        let left = clickCount ()
         send true 210.0 55.0
         send false 210.0 55.0
-        let clipped = globalString "__pointerClicks"
+        let clipped = clickCount ()
         down = "0" && released = "1" && unpaired = "1" && outside = "1" && left = "1" && clipped = "1",
         sprintf "down=%s released=%s unpaired=%s outside=%s leave=%s clipped=%s"
             down released unpaired outside left clipped)
@@ -10611,6 +10612,7 @@ let runChromeShellOnly () =
     testChromeRendersWithContent()
     testKeyboardCtrlL()
     testUrlBarTypingNavigates()
+    testContentPointerRelease()
     testTabStripButtons()
     testDevToolsPanelRender()
     testDevToolsConsoleEntries()

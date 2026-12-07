@@ -1899,6 +1899,11 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
         match doc.Active with
         | Some n -> activeChain false n; doc.Active <- None; changed true
         | None -> ()
+    let cancelPress () =
+        clearActive ()
+        doc.Selecting <- false
+        doc.PressedLink <- None
+        doc.PressedTarget <- None
     let updateDrag x y text =
         if abs (x - doc.DownX) > 2.0 || abs (y - doc.DownY) > 2.0 then doc.Dragged <- true
         match doc.Selection, text with
@@ -2016,12 +2021,13 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
             ignore (dispatch (target (Some n)) None "pointerout" true false)
             ignore (dispatch (target (Some n)) None "mouseout" true false))
         changed (setHover doc None)
+        cancelPress ()
         hoveredLink <- ""
     | VmWire.Blur ->
         changed (setHover doc None)
         changed (setFocus doc dispatch None)
-        clearActive ()
-        doc.Selecting <- false; doc.PressedLink <- None; doc.PressedTarget <- None; hoveredLink <- ""
+        cancelPress ()
+        hoveredLink <- ""
     | VmWire.CopySelection ->
         let allowCopy = not doc.CopyBlocked && dispatch (target doc.Focused) None "copy" true true
         doc.CopyBlocked <- false
