@@ -55,28 +55,26 @@ let private parseInteractiveResult (path: string) : App.EngineMeasurement.RunRes
                   Checkpoint = checkpoint }
             item)
         |> Seq.toArray
-    { Engine = text root "Engine"; Scenario = text root "Scenario"
-      Samples = samples; Diagnostics = strings root "Diagnostics" }
+    { Scenario = text root "Scenario"; Samples = samples; Diagnostics = strings root "Diagnostics" }
 
-let private runInteractiveWorker (engine: string) (scenarioName: string) (outputFile: string) =
+let private runInteractiveWorker (scenarioName: string) (outputFile: string) =
     try
         let scenario =
             App.EngineMeasurement.scenarios()
             |> Array.find (fun scenario -> scenario.Name = scenarioName)
-        if engine <> "dotnet" && engine <> "vm" then failwithf "Unknown engine %s" engine
         // As a browser run at launch: the spare worker starts at process entry.
-        if engine = "vm" && App.EngineMeasurement.spareMode () = "launch" then App.EngineVm.startSpareWorker ()
+        if App.EngineMeasurement.spareMode () = "launch" then App.EngineVm.startSpareWorker ()
         Browser.EngineHost.install ()
         // All setup before this line is process/fixture startup, not first-frame work.
         printfn "ENGINE_INTERACTIVE_READY"
         System.Console.Out.Flush()
-        let result = App.BrowserApp.runInteractiveMeasurement engine scenario
+        let result = App.BrowserApp.runInteractiveMeasurement scenario
         let file = System.IO.Path.GetFullPath outputFile
         System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName file) |> ignore
         let staging = file + "." + System.Guid.NewGuid().ToString("N") + ".tmp"
         let json = System.Text.Json.JsonSerializer.Serialize result
         if System.Text.Encoding.UTF8.GetByteCount json > 16 * 1024 * 1024 then
-            failwithf "Interactive worker result exceeds 16 MiB: %s/%s" engine scenarioName
+            failwithf "Interactive worker result exceeds 16 MiB: %s" scenarioName
         try
             System.IO.File.WriteAllText(staging, json)
             System.IO.File.Move(staging, file, true)
@@ -85,7 +83,7 @@ let private runInteractiveWorker (engine: string) (scenarioName: string) (output
         App.EngineMeasurement.validateWorkload scenario result
         0
     with ex ->
-        eprintfn "Interactive %s/%s worker failed: %O" engine scenarioName ex
+        eprintfn "Interactive %s worker failed: %O" scenarioName ex
         1
 
 /// The child's stdout and stderr to files; on stdout, the time from `started` to the first line
@@ -125,47 +123,44 @@ let private captureWorkerPipe (input: System.IO.Stream) (path: string) (started:
             count <- input.Read(buffer, 0, buffer.Length)
         truncated, found)
 
-let private runInteractiveChild (scenario: App.EngineMeasurement.Scenario) engine outputDir runId =
-    let prefix = scenario.Name + "-" + engine + "-" + runId
+let private runInteractiveChild (scenario: App.EngineMeasurement.Scenario) outputDir runId =
+    let prefix = scenario.Name + "-" + runId
     let resultPath = System.IO.Path.Combine(outputDir, prefix + ".json")
     let stdoutPath = System.IO.Path.Combine(outputDir, prefix + ".stdout.log")
     let stderrPath = System.IO.Path.Combine(outputDir, prefix + ".stderr.log")
     let assembly = System.Reflection.Assembly.GetExecutingAssembly().Location
     let start = System.Diagnostics.ProcessStartInfo("dotnet")
-    for arg in [ assembly; "--engine-interactive-worker"; engine; scenario.Name; resultPath ] do
+    for arg in [ assembly; "--engine-interactive-worker"; scenario.Name; resultPath ] do
         start.ArgumentList.Add arg
     start.UseShellExecute <- false
     start.RedirectStandardOutput <- true
     start.RedirectStandardError <- true
     use child = new System.Diagnostics.Process(StartInfo = start)
     let started = System.Diagnostics.Stopwatch.GetTimestamp()
-    App.EngineAttribution.StartLog.mark "harness" ("child-spawn-" + engine)
-    if not (child.Start()) then failwithf "Could not start %s/%s worker" engine scenario.Name
+    App.EngineAttribution.StartLog.mark "harness" "child-spawn"
+    if not (child.Start()) then failwithf "Could not start %s worker" scenario.Name
     let stdout = captureWorkerPipe child.StandardOutput.BaseStream stdoutPath started true
     let stderr = captureWorkerPipe child.StandardError.BaseStream stderrPath started false
     if not (child.WaitForExit(600000)) then
         try child.Kill(true) with _ -> ()
         if not (child.WaitForExit(5000)) then
-            failwithf "%s/%s worker could not be reaped after timeout; logs: %s %s"
-                engine scenario.Name stdoutPath stderrPath
-        failwithf "%s/%s worker timed out after 600 seconds; logs: %s %s" engine scenario.Name stdoutPath stderrPath
+            failwithf "%s worker could not be reaped after timeout; logs: %s %s" scenario.Name stdoutPath stderrPath
+        failwithf "%s worker timed out after 600 seconds; logs: %s %s" scenario.Name stdoutPath stderrPath
     let totalMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds
     let stdoutTruncated, markers = stdout.GetAwaiter().GetResult()
     let stderrTruncated, _ = stderr.GetAwaiter().GetResult()
     if stdoutTruncated || stderrTruncated then
-        failwithf "%s/%s worker output exceeded the 8 MiB per-stream bound: %s %s"
-            engine scenario.Name stdoutPath stderrPath
+        failwithf "%s worker output exceeded the 8 MiB per-stream bound: %s %s" scenario.Name stdoutPath stderrPath
     if child.ExitCode <> 0 then
-        failwithf "%s/%s worker exited %d; logs: %s %s" engine scenario.Name child.ExitCode stdoutPath stderrPath
+        failwithf "%s worker exited %d; logs: %s %s" scenario.Name child.ExitCode stdoutPath stderrPath
     let marker index name =
         match markers.[index] with
         | Some elapsed -> elapsed
-        | None -> failwithf "%s/%s worker did not emit %s marker; logs: %s" engine scenario.Name name stdoutPath
+        | None -> failwithf "%s worker did not emit %s marker; logs: %s" scenario.Name name stdoutPath
     let readyMs = marker 0 "ready"
     let firstFrameMs = marker 1 "first-frame"
     let result = parseInteractiveResult resultPath
     App.EngineMeasurement.validateWorkload scenario result
-    if result.Engine <> engine then failwithf "Worker returned %s instead of %s" result.Engine engine
     result, readyMs, firstFrameMs, totalMs
 
 let private interactiveCategory phase =
@@ -185,20 +180,17 @@ let private attributionGroup (name: string) =
     elif starts "native." then Some "2 native round trips"
     elif starts "transport." then Some "3 transport"
     elif starts "parent." || starts "coord." || starts "ui." || starts "harness." then Some "4 parent/UI"
-    elif starts "dotnet." then Some "5 .NET in-process engine"
-    else Some "6 other"
+    else Some "5 other"
 
-let private attributionSummary (category: string -> string) (dotnet: App.EngineMeasurement.RunResult) (vm: App.EngineMeasurement.RunResult) =
-    let rows = System.Collections.Generic.List<string>()
+let private percentile (sorted: float array) rank =
+    sorted.[int (System.Math.Ceiling(float sorted.Length * rank)) - 1]
+
+let private writeAttributionSummary (rows: System.Collections.Generic.List<string>) (categories: (string * App.EngineMeasurement.Sample array) array) =
     let add format = Printf.ksprintf rows.Add format
-    let percentile (values: float array) rank =
-        if values.Length = 0 then 0.0
-        else
-            let values = Array.sort values
-            values.[int (System.Math.Ceiling(float values.Length * rank)) - 1]
     let stats (values: float array) =
-        sprintf "%8.3f %8.3f %8.3f" (Array.average values) (percentile values 0.5) (percentile values 0.95)
-    let groups = [ "1 worker execution"; "2 native round trips"; "3 transport"; "4 parent/UI"; "5 .NET in-process engine"; "6 other" ]
+        let sorted = Array.sort values
+        sprintf "%8.3f %8.3f %8.3f" (Array.average values) (percentile sorted 0.5) (percentile sorted 0.95)
+    let groups = [ "1 worker execution"; "2 native round trips"; "3 transport"; "4 parent/UI"; "5 other" ]
     let groupValues (samples: App.EngineMeasurement.Sample array) group =
         samples |> Array.map (fun sample ->
             sample.Buckets |> Array.sumBy (fun b -> if attributionGroup b.Name = Some group then b.Ms else 0.0))
@@ -206,76 +198,54 @@ let private attributionSummary (category: string -> string) (dotnet: App.EngineM
         samples |> Array.map (fun sample ->
             sample.ElapsedMs - (sample.Buckets |> Array.sumBy (fun b -> if (attributionGroup b.Name).IsSome then b.Ms else 0.0)))
     add ""
-    add "Cost attribution per phase category (ms per sample: mean / median / p95). Groups 1-6 plus 'unaccounted' sum to"
+    add "Cost attribution per phase category (ms per sample: mean / median / p95). Groups 1-5 plus 'unaccounted' sum to"
     add "elapsed per sample; detail.* rows are nested inside another bucket and not summed. Bucket rows also show the mean"
     add "count per sample and mean bytes per sample (payload+header for transport, request+response for native, worker-thread"
     add "managed allocation for worker segments). Cross-process intervals use CLOCK_MONOTONIC Stopwatch timestamps."
-    let categories = dotnet.Samples |> Array.map (fun sample -> category sample.Phase) |> Array.distinct
-    for name in categories do
-        let pick (result: App.EngineMeasurement.RunResult) = result.Samples |> Array.filter (fun s -> category s.Phase = name)
-        let d, v = pick dotnet, pick vm
+    for name, samples in categories do
         add ""
-        add "  %s (n=%d)                        .NET mean / median / p95        VM mean / median / p95" name d.Length
+        add "  %s (n=%d)                          mean   median      p95" name samples.Length
         for group in groups do
-            let dv, vv = groupValues d group, groupValues v group
-            if Array.exists (fun x -> x <> 0.0) dv || Array.exists (fun x -> x <> 0.0) vv then
-                add "    %-28s %s    %s" group (stats dv) (stats vv)
-        add "    %-28s %s    %s" "unaccounted" (stats (unaccounted d)) (stats (unaccounted v))
-        add "    %-28s %s    %s" "elapsed" (stats (d |> Array.map (fun s -> s.ElapsedMs))) (stats (v |> Array.map (fun s -> s.ElapsedMs)))
-        for engine, samples in [ ".NET", d; "VM", v ] do
-            let names =
-                samples |> Array.collect (fun s -> s.Buckets |> Array.map (fun b -> b.Name)) |> Array.distinct
-                |> Array.sortBy (fun n -> (match attributionGroup n with Some g -> g | None -> "7 detail"), n)
-            if names.Length > 0 then
-                add "    %s buckets:                              mean   median      p95   count/sample  bytes/sample" engine
-                for bucket in names do
-                    let values = samples |> Array.map (fun s -> s.Buckets |> Array.sumBy (fun b -> if b.Name = bucket then b.Ms else 0.0))
-                    let count = samples |> Array.averageBy (fun s -> s.Buckets |> Array.sumBy (fun b -> if b.Name = bucket then float b.Count else 0.0))
-                    let bytes = samples |> Array.averageBy (fun s -> s.Buckets |> Array.sumBy (fun b -> if b.Name = bucket then float b.Bytes else 0.0))
-                    add "      %-40s %s %10.1f %13.0f" bucket (stats values) count bytes
-    rows |> Seq.toArray |> String.concat System.Environment.NewLine
+            let values = groupValues samples group
+            if Array.exists (fun x -> x <> 0.0) values then
+                add "    %-28s %s" group (stats values)
+        add "    %-28s %s" "unaccounted" (stats (unaccounted samples))
+        add "    %-28s %s" "elapsed" (stats (samples |> Array.map (fun s -> s.ElapsedMs)))
+        let names =
+            samples |> Array.collect (fun s -> s.Buckets |> Array.map (fun b -> b.Name)) |> Array.distinct
+            |> Array.sortBy (fun n -> (match attributionGroup n with Some g -> g | None -> "6 detail"), n)
+        if names.Length > 0 then
+            add "    Buckets:                                        mean   median      p95   count/sample  bytes/sample"
+            for bucket in names do
+                let values = samples |> Array.map (fun s -> s.Buckets |> Array.sumBy (fun b -> if b.Name = bucket then b.Ms else 0.0))
+                let count = samples |> Array.averageBy (fun s -> s.Buckets |> Array.sumBy (fun b -> if b.Name = bucket then float b.Count else 0.0))
+                let bytes = samples |> Array.averageBy (fun s -> s.Buckets |> Array.sumBy (fun b -> if b.Name = bucket then float b.Bytes else 0.0))
+                add "      %-40s %s %10.1f %13.0f" bucket (stats values) count bytes
 
-let private interactiveSummary (dotnet: App.EngineMeasurement.RunResult) (vm: App.EngineMeasurement.RunResult) =
+let private interactiveSummary (result: App.EngineMeasurement.RunResult) =
     let rows = System.Collections.Generic.List<string>()
     let add format = Printf.ksprintf rows.Add format
-    let percentile (values: float array) rank =
-        let values = Array.sort values
-        values.[int (System.Math.Ceiling(float values.Length * rank)) - 1]
-    let ratio numerator denominator =
-        if denominator = 0.0 then "n/a (zero denominator)"
-        else sprintf "%.3fx" (numerator / denominator)
-    add "Managed allocation is process-wide .NET allocated-byte delta (including VM host); it is NOT VM heap allocation."
-    add "Startup-to-ready and process-total below are diagnostics only, NOT first-frame timings."
-    add "Frame budget reference: 60 Hz = 16.667 ms. Roadmap target: VM/.NET <= 1.25x first-frame and relayout."
-    for engine, result in [ "dotnet", dotnet; "vm", vm ] do
-        add ""
-        add "%s/%s samples (ms, process-wide managed allocated bytes, VM minor/full collection deltas where available):"
-            engine result.Scenario
-        for sample in result.Samples do
-            add "  %-26s %9.3f ms  %12d parent / %12d child managed bytes  %5d/%5d collections"
-                sample.Phase sample.ElapsedMs sample.ParentManagedAllocatedBytes sample.ChildManagedAllocatedBytes sample.MinorCollections sample.FullCollections
-        for diagnostic in result.Diagnostics do add "  diagnostic: %s" diagnostic
+    add "Managed allocation is process-wide .NET allocated-byte delta; it is NOT VM heap allocation."
+    add "Startup-to-ready and process-total above are diagnostics only, NOT first-frame timings."
+    add "Frame budget reference: 60 Hz = 16.667 ms."
     add ""
-    add "Phase distributions: median / p95 / max (ms), VM/.NET median and p95 ratios:"
-    let categories = dotnet.Samples |> Array.map (fun sample -> interactiveCategory sample.Phase) |> Array.distinct
-    for category in categories do
-        let times (result: App.EngineMeasurement.RunResult) =
-            result.Samples
-            |> Array.filter (fun sample -> interactiveCategory sample.Phase = category)
-            |> Array.map (fun sample -> sample.ElapsedMs)
-        let d, v = times dotnet, times vm
-        let d50, d95, dMax = percentile d 0.5, percentile d 0.95, Array.max d
-        let v50, v95, vMax = percentile v 0.5, percentile v 0.95, Array.max v
-        add "  %-26s n=%2d  .NET %8.3f / %8.3f / %8.3f   VM %8.3f / %8.3f / %8.3f   VM/.NET %s / %s"
-            category d.Length d50 d95 dMax v50 v95 vMax (ratio v50 d50) (ratio v95 d95)
-        if category = "open-to-first-frame" || category = "relayout" then
-            add "    1.25x median target: %s" (if d50 > 0.0 && v50 / d50 <= 1.25 then "met" else "missed")
+    add "VM/%s samples (ms, process-wide managed allocated bytes, VM minor/full collection deltas):" result.Scenario
+    for sample in result.Samples do
+        add "  %-26s %9.3f ms  %12d parent / %12d child managed bytes  %5d/%5d collections"
+            sample.Phase sample.ElapsedMs sample.ParentManagedAllocatedBytes sample.ChildManagedAllocatedBytes sample.MinorCollections sample.FullCollections
+    for diagnostic in result.Diagnostics do add "  diagnostic: %s" diagnostic
+    add ""
+    add "Phase distributions: median / p95 / max (ms):"
+    let categories = result.Samples |> Array.groupBy (fun sample -> interactiveCategory sample.Phase)
+    for category, samples in categories do
+        let times = samples |> Array.map (fun sample -> sample.ElapsedMs) |> Array.sort
+        let p50, p95, maxMs = percentile times 0.5, percentile times 0.95, times.[times.Length - 1]
+        add "  %-26s n=%2d  %8.3f / %8.3f / %8.3f" category times.Length p50 p95 maxMs
         if category = "input-to-frame" || category = "cached-repaint" then
-            add "    16.667 ms p95/max reference: .NET %s/%s, VM %s/%s"
-                (if d95 <= 16.667 then "within" else "over") (if dMax <= 16.667 then "within" else "over")
-                (if v95 <= 16.667 then "within" else "over") (if vMax <= 16.667 then "within" else "over")
-    rows.Add(attributionSummary interactiveCategory dotnet vm)
-    rows |> Seq.toArray |> String.concat System.Environment.NewLine
+            add "    16.667 ms p95/max reference: %s/%s"
+                (if p95 <= 16.667 then "within" else "over") (if maxMs <= 16.667 then "within" else "over")
+    writeAttributionSummary rows categories
+    String.concat System.Environment.NewLine rows
 
 let private runInteractiveParent outputDir =
     try
@@ -283,29 +253,20 @@ let private runInteractiveParent outputDir =
         System.IO.Directory.CreateDirectory directory |> ignore
         let runId = System.Guid.NewGuid().ToString("N")
         let scenarios = App.EngineMeasurement.scenarios()
-        let mutable allCorrect = true
         for scenario in scenarios do
-            let dotnet, dotnetReady, dotnetFirst, dotnetTotal = runInteractiveChild scenario "dotnet" directory runId
-            let vm, vmReady, vmFirst, vmTotal = runInteractiveChild scenario "vm" directory runId
-            let outcome =
-                try
-                    App.EngineMeasurement.compare scenario dotnet vm
-                    sprintf "PASS: every %s sample phase and checkpoint matches (.NET vs VM)." scenario.Name
-                with ex ->
-                    allCorrect <- false
-                    sprintf "FAIL: correctness mismatch in %s: %s" scenario.Name ex.Message
+            let vm, readyMs, firstFrameMs, totalMs = runInteractiveChild scenario directory runId
             let report =
-                outcome + System.Environment.NewLine
-                + sprintf "Child startup-to-ready (ms): .NET %.3f, VM %.3f; child process-total (ms): .NET %.3f, VM %.3f.%s"
-                    dotnetReady vmReady dotnetTotal vmTotal System.Environment.NewLine
-                + sprintf "Child spawn-to-first-frame (ms; a launch's open with process start-up, spare mode %s): .NET %.3f, VM %.3f.%s"
-                    (App.EngineMeasurement.spareMode ()) dotnetFirst vmFirst System.Environment.NewLine
-                + interactiveSummary dotnet vm
+                sprintf "PASS: VM %s workload validated.%s" scenario.Name System.Environment.NewLine
+                + sprintf "Child startup-to-ready: %.3f ms; child process-total: %.3f ms.%s"
+                    readyMs totalMs System.Environment.NewLine
+                + sprintf "Child spawn-to-first-frame (with process start-up, spare mode %s): %.3f ms.%s"
+                    (App.EngineMeasurement.spareMode ()) firstFrameMs System.Environment.NewLine
+                + interactiveSummary vm
             let reportPath = System.IO.Path.Combine(directory, scenario.Name + "-" + runId + ".report.txt")
             System.IO.File.WriteAllText(reportPath, report)
             printfn "%s" report
             printfn "Report: %s" reportPath
-        if allCorrect then 0 else 1
+        0
     with ex ->
         eprintfn "Interactive measurement failed (correctness or worker failure): %O" ex
         1
@@ -415,15 +376,9 @@ let main argv =
         if argv.Length <> 3 then exit 2
         try App.EngineProcessSupervisor.ColdWasm.compile argv.[1] argv.[2]; exit 0
         with ex -> eprintfn "[wasm-compiler] %O" ex; exit 1
-    // The VM is the page engine. `--engine=dotnet` reaches the ring path (the .NET DOM) until it
-    // is removed (docs/RING-REMOVAL-PLAN.md, B1); `--engine=vm` names the default.
-    let engineFlags = argv |> Array.filter (fun value -> value.StartsWith("--engine=", System.StringComparison.Ordinal))
-    if engineFlags.Length > 1 || (engineFlags.Length = 1 && engineFlags.[0] <> "--engine=vm" && engineFlags.[0] <> "--engine=dotnet") then
-        eprintfn "Usage: browser [--engine=vm|dotnet] [--browse URL | URL]"
+    if argv |> Array.exists (fun arg -> arg = "--engine" || arg.StartsWith("--engine=", System.StringComparison.Ordinal)) then
+        eprintfn "The --engine option has been removed. The browser always runs pages in the VM."
         exit 2
-    let engineFlagGiven = engineFlags.Length = 1
-    let vmRequested = not (engineFlags = [| "--engine=dotnet" |])
-    let argv = argv |> Array.filter (fun value -> value <> "--engine=vm" && value <> "--engine=dotnet")
     let longWasmFlag = "--vm-long-wasm-test"
     let longWasmTest = Array.contains longWasmFlag argv
     // --vm-inproc-wasm: the same preparation, compiled in this process (a development measurement).
@@ -433,11 +388,11 @@ let main argv =
     let coldRequested = Array.contains coldFlag argv
     let browseIndex = if coldRequested then 3 else 1
     if (longWasmTest || coldRequested) &&
-       (not vmRequested || argv.Length < browseIndex + 2 || argv.[0] <> longWasmFlag ||
+       (argv.Length < browseIndex + 2 || argv.[0] <> longWasmFlag ||
         argv.[browseIndex] <> "--browse" || Array.contains "--control" argv ||
         (argv |> Array.filter ((=) longWasmFlag)).Length <> 1 ||
         (coldRequested && (argv.[1] <> coldFlag || (argv |> Array.filter ((=) coldFlag)).Length <> 1))) then
-        eprintfn "Usage: browser --engine=vm --vm-long-wasm-test [--vm-cold-wasm FILE | --vm-inproc-wasm FILE] --browse URL"
+        eprintfn "Usage: browser --vm-long-wasm-test [--vm-cold-wasm FILE | --vm-inproc-wasm FILE] --browse URL"
         exit 2
     let prepared =
         if not coldRequested then None
@@ -446,13 +401,13 @@ let main argv =
     use _releasePrepared = prepared |> Option.map (fun p -> p :> System.IDisposable) |> Option.toObj
     let argv = if longWasmTest then argv.[browseIndex..] else argv
     // A browser run keeps a document worker started ahead of navigation; tests and tools do not.
-    // It starts first, before the shell's own start-up (the .NET engine's font store, the engine
+    // It starts first, before the shell's own start-up (the font store, the engine
     // image's validation, the window), which it then overlaps: starting a worker takes about two
     // seconds, most of a VM tab's open at launch.
-    let keepSpare = vmRequested && (argv.Length = 0 || argv.[0] = "--browse" || not (argv.[0].StartsWith "--"))
+    let keepSpare = argv.Length = 0 || argv.[0] = "--browse" || not (argv.[0].StartsWith "--")
     if keepSpare then App.EngineVm.startSpareWorker ()
     if argv.Length > 0 && argv.[0] = "--engine-document-worker" then
-        if argv.Length <> 3 || engineFlagGiven then
+        if argv.Length <> 3 then
             eprintfn "Usage: browser --engine-document-worker PIPE SESSION"
             exit 2
         // Every request enters the VM: the request loop runs on a thread that enters it directly.
@@ -463,37 +418,37 @@ let main argv =
         worker.Join()
         exit code.Value
     if argv.Length > 0 && argv.[0] = "--engine-vm-wire-test" then
-        if argv.Length <> 1 || engineFlagGiven then
+        if argv.Length <> 1 then
             eprintfn "Usage: browser --engine-vm-wire-test"
             exit 2
         exit (if App.Sim.EngineVmTests.runWireTests() then 0 else 1)
     if argv.Length > 0 && argv.[0] = "--engine-native-services-test" then
-        if argv.Length <> 1 || engineFlagGiven then
+        if argv.Length <> 1 then
             eprintfn "Usage: browser --engine-native-services-test"
             exit 2
         exit (if App.Sim.EngineVmTests.runNativeServiceTests() then 0 else 1)
     if argv.Length > 0 && argv.[0] = "--engine-interactive-measure" then
-        if argv.Length <> 2 || engineFlagGiven then
+        if argv.Length <> 2 then
             eprintfn "Usage: browser --engine-interactive-measure <output-dir>"
             exit 2
         exit (runInteractiveParent argv.[1])
     if argv.Length > 0 && argv.[0] = "--engine-interactive-worker" then
-        if argv.Length <> 4 || engineFlagGiven then
-            eprintfn "Usage: browser --engine-interactive-worker <dotnet|vm> <scenario> <output-file>"
+        if argv.Length <> 3 then
+            eprintfn "Usage: browser --engine-interactive-worker <scenario> <output-file>"
             exit 2
-        exit (runInteractiveWorker argv.[1] argv.[2] argv.[3])
+        exit (runInteractiveWorker argv.[1] argv.[2])
     Browser.EngineHost.install ()
     if argv.Length > 0 && argv.[0] = "--engine-worker-sharing-measure" then
         // kB from /proc/<pid>/smaps for N concurrent VM document workers, per N given.
         let counts = if argv.Length > 1 then argv.[1..] |> Array.map int |> Array.toList else [ 1; 2; 4 ]
         exit (runWorkerSharingMeasure counts)
     if argv.Length > 0 && argv.[0] = "--engine-wasm-budget-test" then
-        if argv.Length <> 1 || engineFlagGiven then
+        if argv.Length <> 1 then
             eprintfn "Usage: browser --engine-wasm-budget-test"
             exit 2
         exit (if App.Sim.EngineVmTests.runWasmWorkerBudgetTests() then 0 else 1)
     if argv.Length > 0 && argv.[0] = "--engine-document-worker-test" then
-        if argv.Length <> 1 || engineFlagGiven then
+        if argv.Length <> 1 then
             eprintfn "Usage: browser --engine-document-worker-test"
             exit 2
         exit (if App.Sim.EngineVmTests.runWorkerTests() then 0 else 1)
@@ -504,7 +459,7 @@ let main argv =
         || (match argv.[0] with
             | "--browse" | "--webtest" | "--test" | "--dom-fixture-test" | "--webfont-async-test" -> true
             | a -> a.StartsWith "--chrome-" || a.StartsWith "--dombridge-")
-    if vmRequested && pageCommand then App.EngineVm.configureVm ()
+    if pageCommand then App.EngineVm.configureVm ()
     // Test runners (and their probes and diagnostics) run under the execution
     // budget: a script past it ends the process with exit 124. The browser
     // (headed, --browse, --webtest) never does.
@@ -569,9 +524,6 @@ let main argv =
         0
     elif argv.Length > 0 && argv.[0] = "--jsruntime-test" then
         if App.Sim.JsRuntimeTests.runAll() then 0 else 1
-    elif argv.Length > 0 && argv.[0] = "--thin-dom-diag" then
-        // Fast loop for thin-DOM gap hunting: run ONLY the polyfill diag fixture.
-        if App.Sim.DomFixtureTests.runThinDomPolyfillDiagOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--snapshot-relocation-test" then
         if App.Sim.JsRuntimeTests.runSnapshotRelocationOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--named-write-ic-diag" then

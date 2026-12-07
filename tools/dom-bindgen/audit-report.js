@@ -35,7 +35,7 @@ for (const name of Object.keys(S)) {
     (bySpec[S[name].spec] ||= []).push({ name, noIface, n: noIface ? shippedMembers.length : miss.length, of: shippedMembers.length, miss: noIface ? [] : miss });
   }
 }
-let out = [`Shipped in Chrome+Firefox+Safari: ${tot.ifaceShipped} interfaces, ${tot.memShipped} members. Missing on --engine=vm: ${tot.ifaceMissing} interfaces, ${tot.memMissing} members.`, ''];
+let out = [`Shipped in Chrome+Firefox+Safari: ${tot.ifaceShipped} interfaces, ${tot.memShipped} members. Missing in this browser: ${tot.ifaceMissing} interfaces, ${tot.memMissing} members.`, ''];
 const specs = Object.entries(bySpec).map(([s, a]) => [s, a, a.reduce((x, y) => x + y.n, 0)]).sort((a, b) => b[2] - a[2]);
 for (const [spec, arr, n] of specs) {
   out.push(`## ${spec}: ${n} missing`);

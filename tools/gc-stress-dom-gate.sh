@@ -10,12 +10,8 @@
 #   tools/gc-stress-dom-gate.sh            # interval 65536
 #   tools/gc-stress-dom-gate.sh 4096
 #   GC_STRESS_DOM_SUITES="dombridge-surface-test" tools/gc-stress-dom-gate.sh 1024
-#   GC_STRESS_DOM_ENGINES=vm tools/gc-stress-dom-gate.sh   # the VM path only
 #
-# Every suite runs on each engine of GC_STRESS_DOM_ENGINES (default "ring vm"): the
-# ring path (--engine=dotnet: the .NET engine's managed page) and the VM (a VM document
-# per test; it needs the engine image, which the default build makes). The ring runs
-# stay until the ring is removed (docs/RING-REMOVAL-PLAN.md, phase B).
+# The suites use a VM document per test and need the engine image.
 #
 # As in tools/gc-stress-gate.sh the unstressed run comes first, so the runtime
 # snapshot is never built under the knob.
@@ -27,8 +23,6 @@ INTERVAL="${1:-65536}"
 POISON="${GC_STRESS_POISON:-1}"
 OUT="${GC_STRESS_OUT:-$(mktemp -d)}"
 SUITES="${GC_STRESS_DOM_SUITES:-dombridge-surface-test dombridge-network-test chrome-jsruntime-test dom-fixture-test}"
-ENGINES="${GC_STRESS_DOM_ENGINES:-ring vm}"
-VM_SUITES="${GC_STRESS_DOM_VM_SUITES:-$SUITES}"
 run() { systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 timeout "$@"; }
 # The verdict lines of a suite log: bare PASS / FAIL lines (the dombridge suites print
 # one per test, in order), named "  <test>   PASS|FAIL|ERROR" lines and the summaries.
@@ -46,13 +40,10 @@ verdicts() {
     | sed -E 's/^(.*)FAIL: expected (.*), got \2; ic_slow_get=.*$/\1PASS/; s/0x[0-9A-Fa-f]+/0x?/g; s/[0-9]+(\.[0-9]+)? ?ms/?ms/g' | cut -c1-240
 }
 status=0
-for engine in $ENGINES; do
-if [ "$engine" = vm ]; then suites="$VM_SUITES"; else suites="$SUITES"; fi
-for suite in $suites; do
-  if [ "$engine" = vm ]; then flag=--engine=vm; name="$suite.vm"; else flag=--engine=dotnet; name="$suite"; fi
-  run 1800 dotnet run --no-build --project app/App.fsproj -- $flag "--$suite" > "$OUT/$name.plain.log" 2>&1; p=$?
+for name in $SUITES; do
+  run 1800 dotnet run --no-build --project app/App.fsproj -- "--$name" > "$OUT/$name.plain.log" 2>&1; p=$?
   JS_GC_VERIFY="${GC_STRESS_VERIFY:-16}" JS_GC_STRESS="$INTERVAL" JS_GC_POISON="$POISON" JS_BASELINE_EXEC_TIMEOUT_MS=300000 \
-    run 3000 dotnet run --no-build --project app/App.fsproj -- $flag "--$suite" > "$OUT/$name.stress.log" 2>&1; s=$?
+    run 3000 dotnet run --no-build --project app/App.fsproj -- "--$name" > "$OUT/$name.stress.log" 2>&1; s=$?
   verdicts "$OUT/$name.plain.log" > "$OUT/$name.plain.verdicts"
   verdicts "$OUT/$name.stress.log" > "$OUT/$name.stress.verdicts"
   pass=$(grep -c 'PASS$' "$OUT/$name.stress.verdicts"); fail=$(grep -c 'FAIL\|ERROR' "$OUT/$name.stress.verdicts")
@@ -65,7 +56,6 @@ for suite in $suites; do
   else
     echo "$name: same as unstressed (exit $s, PASS=$pass FAIL=$fail)"
   fi
-done
 done
 echo "gc-stress-dom-gate: interval=$INTERVAL poison=$POISON status=$status logs=$OUT"
 exit $status

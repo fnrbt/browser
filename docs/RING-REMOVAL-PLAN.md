@@ -2,12 +2,12 @@
 
 Step 3 of the plan in `docs/DOM-BINDINGS-DESIGN.md`: "Delete the ring path and
 `ThinDomRuntime.fs` once the VM path covers what it covered; the gates move to
-`--engine=vm`." This document lists what still depends on the two, what the VM path
-lacks to replace them, and an ordered set of removals with the gates for each. Nothing
-is removed yet. Inventory taken on `vm-pages` at 720eb871 (2026-12-06); line numbers are
-from that commit.
+`--engine=vm`." B1 removes the managed page path from the app; pages and page tests now
+use the VM without an engine-selection switch. B2 and B3 cover the remaining QuoteLang
+ring branches and runtime builtins. The dependency inventory and line numbers below
+describe `vm-pages` at 720eb871 (2026-12-06), before removal.
 
-Terms. The *ring path* is the default engine: the page's JavaScript runs in the VM, the
+Terms in the inventory. On the former *ring path*, the page's JavaScript runs in the VM, the
 DOM lives in .NET (`MutableDom` in the app process), and JavaScript reaches it through
 the DOM command ring (`DomRing`, `DomRingLayout`, `HostDom`, `app/src/DomCommandRing.fs`)
 and the managed bridge (`app/src/BrowserDomBridge.fs`). The *VM path* is `--engine=vm`:
@@ -252,9 +252,9 @@ The sites: lobste.rs, react.dev, theguardian.com/international, developer.mozill
 | MDN | Same; the same three module SyntaxErrors (JS engine) on both. |
 | Wikipedia | Same; the same layout fault (the contents box overlaps the heading) on both. |
 | excalidraw.com | Blank on both; a classic script fails to compile (JS engine). |
-| Guardian | **B1 blocker.** Loads on both, and `--browse` (1920 wide) finishes on both. Headed at 1024 on the VM, no ready frame comes and the screenshot request times out. |
+| Guardian | Originally timed out before a ready frame. Before B1 the VM produced a headed frame at 1024 px; across 32 timestamp updates the 1009 px pass recomputed 52–53 boxes (median 36.7 ms). |
 
-Why Guardian blocks B1:
+Original Guardian blocker (before per-width `display:contents` callbacks):
 - `VmDocument.layout` lays each frame out at 1024, then at 1009 (the scrollbar).
 - `doc.SelectiveImageUnsafe` is sticky for the document's life once any layout sets it, so
   the paired scrollbar caches are off. Each 1009 pass then starts from the probe's cache:

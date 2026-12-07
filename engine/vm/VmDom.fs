@@ -8,6 +8,7 @@ type Context = {
     Document: DomNode
     Factory: NodeFactory
     CurrentScript: unit -> DomNode option
+    FocusedElement: unit -> DomNode option
     ReadyState: unit -> string
     Write: string -> unit
     UrlChanged: string -> string

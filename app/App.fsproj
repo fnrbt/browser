@@ -21,8 +21,6 @@
     <Compile Include="src/Sim/WebTest.fs" />
     <!-- Control protocol -->
     <Compile Include="src/ControlServer.fs" />
-    <!-- DOM batched-boundary command ring (P1) -->
-    <Compile Include="src/DomCommandRing.fs" />
     <Compile Include="src/EngineAttribution.fs" />
     <Compile Include="src/EngineProcessTransport.fs" />
     <Compile Include="src/EngineProcessSupervisor.fs" />
@@ -44,7 +42,6 @@
     <Compile Include="src/EngineDocumentSession.fs" />
     <Compile Include="src/EngineDocumentCoordinator.fs" />
     <Compile Include="src/EngineMeasurement.fs" />
-    <Compile Include="../experiments/gc-measure/VmCensus.fs" />
     <Compile Include="src/BrowserApp.fs" />
     <!-- DOM fixture tests (needs BrowserApp helpers) -->
     <Compile Include="src/Sim/DomFixtureTests.fs" />
@@ -66,7 +63,6 @@
     <Content Include="../tests/compat/test_wasm_*.html" Link="test-pages/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../tools/heavy.sh;../tools/heavy-admission.sh;../tools/heavy-owned.py" Link="tools/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="src/WebAssembly.js" LogicalName="Browser.WebAssembly.js" />
-    <EmbeddedResource Include="src/IntersectionObserver.js" LogicalName="Browser.IntersectionObserver.js" />
     <EmbeddedResource Include="src/TextCoding.js" LogicalName="Browser.TextCoding.js" />
   </ItemGroup>
   <ItemGroup>

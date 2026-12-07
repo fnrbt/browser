@@ -38,7 +38,7 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
 
 ## THE VM BOUNDARY
 
-The rendering engine and the JS engine live in the VM; the rendering engine is compiled through the FCS path. Only bulk-byte work stays in .NET / native (network, decoding, GPU raster, windowing, the shell). The browser does not run this way yet: the .NET build of `engine/` is a development build and a correctness oracle, not the product. A change to `engine/` must compile on the typed front-end and match .NET. See `docs/ARCHITECTURE-BOUNDARY.md`.
+The rendering engine and the JS engine live in the VM; the rendering engine is compiled through the FCS path. Only bulk-byte work stays in .NET / native (network, decoding, GPU raster, windowing, the shell). The .NET build of `engine/` stays as the correctness oracle, not a selectable page engine. A change to `engine/` must compile on the typed front-end and match .NET. See `docs/ARCHITECTURE-BOUNDARY.md`.
 
 ## Build & Test
 
@@ -92,13 +92,12 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   730-byte script any interval from about 2168 up to the size where the first collection comes later). Not found: none of
   the statements of the case fails alone. Symbol keys are not involved (`strict v4 Symbol runtime stays jit-owned` passes).
 - DOM leg: `tools/gc-stress-dom-gate.sh [interval]` (default 65536, about 2.5 minutes; 4096 about 4) runs
-  `--dombridge-surface-test`, `--dombridge-network-test`, `--chrome-jsruntime-test` and `--dom-fixture-test` (on the ring and,
-  with `--engine=vm`, on the VM: `GC_STRESS_DOM_ENGINES`; VM numbers in docs/RING-REMOVAL-PLAN.md) without the
+  `--dombridge-surface-test`, `--dombridge-network-test`, `--chrome-jsruntime-test` and `--dom-fixture-test` on the VM without the
   knob and with `JS_GC_STRESS` + poisoning and compares the PASS / FAIL lines one by one (these suites have known failures:
   the gate is the difference). Green at 65536. At 4096 one difference, also on master before the GC gap work (90f8efca), in two suites:
   `Scheduler-style timer callback drains hot job records within budget` gets the right values but exceeds its inline-cache
   slow-path bound (`icSlow < 512`; a collection empties every inline cache). `CHROME_TEST_FILTER=<substring>` runs one test of such a suite.
-  The runtime snapshot (the JS runtime and the browser's 14 QuoteLang installers) is built by `dotnet build app/App.fsproj`
+  The runtime snapshot (the JS runtime and the browser's QuoteLang installers) is built by `dotnet build app/App.fsproj`
   (target RuntimeSnapshot, `App --build-runtime-snapshot`, about a minute when an assembly changed) and lives next to the
   binaries (`app/bin/Debug/net10.0/js-runtime-blv4.snap`). Its key is the module version id of every assembly there plus
   the heap geometry (js/Runtime/Snapshot.fs), not the sources or the working directory. A launch without a usable one
@@ -286,8 +285,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   never raises it). `tools/heavy.sh ... tools/output-hash.sh <dir>` then `tools/output-hash.sh --compare <a> <b>`: code hashes
   of the runtime, the HL tier (all conformance cases) and six FCS rows, about 12 minutes; a mechanical commit must be identical.
 - VM engine: the page engine. The headed browser, `--browse`, `--webtest`, `--test` (chrome, dom-fixture) and the
-  `--chrome-*`, `--dombridge-*` and `--dom-fixture-test` suites run on it; `--engine=dotnet` still reaches the ring path
-  (the .NET DOM) for comparison until it is removed (docs/RING-REMOVAL-PLAN.md). They need the engine image, which the
+  `--chrome-*`, `--dombridge-*` and `--dom-fixture-test` suites run on it. There is no engine-selection flag. They need the engine image, which the
   default build makes (target EngineSnapshot; `-p:EngineSnapshot=false` skips it; a fresh checkout first needs
   `dotnet restore experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj`). Without a usable image
   they stop with `[engine-vm] ERROR` (exit 3). `BROWSER_PAGE_CONSOLE=1` puts the VM page's console on stderr.

@@ -1230,8 +1230,10 @@ let private keyCode (key: string) =
 let dispatchInput (node: DomNode) (details: JsValue) : bool =
     let eventType = JsInterop.toString (JsInterop.get details "type")
     let iface = interfaceFor eventType
-    JsInterop.set details "composed" (JsInterop.ofBoolean true)
-    JsInterop.set details "view" (world ()).Realm.Global
+    // Element scroll is a plain, non-composed event, unlike the UI event that caused it.
+    if eventType <> "scroll" then
+        JsInterop.set details "composed" (JsInterop.ofBoolean true)
+        JsInterop.set details "view" (world ()).Realm.Global
     if iface = "KeyboardEvent" then
         let code = keyCode (JsInterop.toString (JsInterop.get details "key"))
         JsInterop.set details "keyCode" (JsInterop.ofInt code)

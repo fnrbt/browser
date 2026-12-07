@@ -26,7 +26,7 @@ records would need, and every layout pass reallocates everything.
 | Graph integrity | A checksum over the whole graph after the last collection. It was identical in all runs of a configuration, and identical between the copier and the promoting collector at 20 frames. |
 | Collection frequency | `JS_GC_STRESS` sets the bytes between collections (16 and 64 MiB tested; pause does not depend on it). |
 | Churn | Per round, 200,000 short-lived layout records, plus one mutated node spread across the heap. |
-| Real pages | `BROWSE_GC_CENSUS` on `--browse`, .NET build. `experiments/gc-measure/VmCensus.fs` walks the live .NET objects by reflection and prices each one at its FCS layout. |
+| Real pages | Historical `BROWSE_GC_CENSUS` measurements from the retired .NET page path: live .NET objects were priced at their FCS layout. |
 | Allocation | .NET bytes on the engine thread for one pass (`GC.GetAllocatedBytesForCurrentThread`). |
 
 Pause results are 5 runs per configuration, median over all collections in a bin, plus the worst. Wall and thread CPU

@@ -5,19 +5,14 @@ module App.Sim.DomFixtureTests
 open Rbt.Renderer
 open App.Sim.ImageCompare
 
-module DomRing = Browser.DomCommandRing
+type private FixtureMode =
+    | PageHtml
+    | PageScript of script: string
+    | PageScriptWithActions of script: string * action: (App.EngineVm.Document -> string list)
+    | AfterMinorGc of script: string * later: string
+    | ManagedOracle of action: (Browser.MutableDom.NodeFactory -> Browser.MutableDom.DomNode -> unit)
 
-type FixtureMode =
-    | FullBrowser
-    | ModernQuoteDomCore of script: string
-    | ModernQuoteDomCoreWithHostActions of script: string * action: (App.BrowserDomBridge.PageJsBridge -> Browser.MutableDom.DomNode -> unit)
-    | HostDomActions of action: (Browser.MutableDom.NodeFactory -> Browser.MutableDom.DomNode -> unit)
-    | ThinDomProbe of script: string * action: (Browser.MutableDom.DomNode -> unit)
-    | ThinDomSurface of script: string * action: (App.BrowserDomBridge.PageJsBridge -> Browser.MutableDom.DomNode -> unit)
-    /// A page script, then a minor collection and a second page script: both engines run it.
-    | ThinDomSurfaceThenScript of script: string * later: string
-
-type DomQueryExpectation = {
+type private DomQueryExpectation = {
     Name: string
     Selector: string
     Count: int option
@@ -26,7 +21,7 @@ type DomQueryExpectation = {
     TagName: string option
 }
 
-type PixelExpectation = {
+type private PixelExpectation = {
     Name: string
     X: int
     Y: int
@@ -37,12 +32,7 @@ type PixelExpectation = {
     MinCount: int
 }
 
-type ReportExpectation = {
-    Name: string
-    Id: int
-}
-
-type DomFixture = {
+type private DomFixture = {
     Name: string
     Html: string
     Url: string
@@ -52,12 +42,6 @@ type DomFixture = {
     PumpIterations: int
     Queries: DomQueryExpectation list
     Pixels: PixelExpectation list
-    Reports: ReportExpectation list
-}
-
-type private FixtureArtifacts = {
-    Root: Browser.MutableDom.DomNode
-    Framebuffer: Framebuffer
 }
 
 type private TestResult = { Name: string; Passed: bool; Message: string }
@@ -98,8 +82,6 @@ let private pixel name x y w h color tolerance minCount =
       Tolerance = tolerance
       MinCount = minCount }
 
-let private report name id = { Name = name; Id = id }
-
 let private textOf (node: Browser.MutableDom.DomNode) =
     Browser.MutableDomService.getTextContent node
 
@@ -108,114 +90,23 @@ let private tagAndAttrs (node: Browser.MutableDom.DomNode) =
     | Browser.MutableDom.ElementNode(tag, attrs, _, _) -> Some(tag, attrs)
     | _ -> None
 
-let private renderMutableRoot html width height (root: Browser.MutableDom.DomNode) =
-    let parsed = Browser.DomService.parseHtml html
+let private renderMutableRoot parsed width height (root: Browser.MutableDom.DomNode) =
     let styleCss = Browser.ResourceDomService.extractStyleText parsed |> String.concat "\n"
     let stylesheet = Browser.StyleService.parseStylesheet (Browser.UserAgentCss.css + "\n" + styleCss)
     let ctx = Browser.StyleService.defaultsContext
     let stats = Browser.LayoutService.createStats()
     let layoutBox, _ =
         Browser.LayoutService.layoutRoot root (float width) (float height) stylesheet ctx Map.empty stats
-    let ops =
-        Browser.RenderService.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
-        try
-            Browser.RenderService.paint layoutBox
-        finally
-            Browser.RenderService.setCanvasFramebuffers None
-    let cmds = Browser.RenderService.translate ops
+    let cmds = Browser.RenderService.paint layoutBox |> Browser.RenderService.translate
     let window = App.Sim.SimWindow.SimWindow(width, height)
     window.RenderSingle(fun _ _ -> [ Clear Color.white ] @ cmds)
 
-let private pumpBrowserAsync (state: App.BrowserApp.BrowserState) iterations =
-    let tab = App.BrowserApp.TestHelpers.getActiveTab state
-    for _ in 1 .. iterations do
-        if App.BrowserDomBridge.sweepAsyncToRing() then
-            tab.ContentDirty <- true
-        App.BrowserDomBridge.runTick()
-        App.BrowserDomBridge.runMicrotaskCheckpointIfSafe 1000
-        match tab.PageJsBridge with
-        | Some bridge -> Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
-        | None -> ()
-        System.Threading.Thread.Sleep(1)
-
-let private runFullBrowserFixture fixture =
-    App.BrowserDomBridge.resetTestReports()
-    let chromeH = int App.Chrome.chromeHeight
-    let state =
-        App.BrowserApp.TestHelpers.createTestBrowserWithUrl
-            fixture.Width
-            (fixture.Height + chromeH)
-            fixture.Url
-            fixture.Html
-    if fixture.PumpIterations > 0 then
-        pumpBrowserAsync state fixture.PumpIterations
-    let fb = App.BrowserApp.TestHelpers.renderContentToFb state
-    let root =
-        App.BrowserApp.TestHelpers.getActiveTab state
-        |> fun tab -> tab.DomRoot |> Option.defaultWith (fun () -> failwith "fixture did not produce a DOM root")
-    { Root = root; Framebuffer = fb }
-
-let private runModernQuoteDomFixture fixture script hostAction =
-    let parsed = Browser.DomService.parseHtml fixture.Html
-    let factory = Browser.MutableDomService.createFactory()
-    let root = Browser.MutableDomService.fromDomNode factory parsed
-    let styleCss = Browser.ResourceDomService.extractStyleText parsed |> String.concat "\n"
-    let stylesheet = Browser.StyleService.parseStylesheet (Browser.UserAgentCss.css + "\n" + styleCss)
-    App.BrowserDomBridge.setStyleContext stylesheet (Some root)
-    let bridge = App.BrowserDomBridge.installModernDomCoreForTest root
-
-    Js.Program.runPageScriptForEffects script
-    // DOM mutations are batched in the command ring; the browser applies them
-    // at script completion (and before layout). This harness runs the script
-    // directly, so it has to do the same before anything reads the tree.
-    Browser.DomCommandRing.flushIfPending ()
-    match hostAction with
-    | Some action ->
-        action bridge root
-        Browser.DomCommandRing.flushIfPending ()
-    | None -> ()
-
-    let fb = renderMutableRoot fixture.Html fixture.Width fixture.Height root
-    { Root = root; Framebuffer = fb }
-
-let private runThinDomFixture fixture script (action: App.BrowserDomBridge.PageJsBridge -> Browser.MutableDom.DomNode -> unit) installThin =
-    let parsed = Browser.DomService.parseHtml fixture.Html
-    let factory = Browser.MutableDomService.createFactory()
-    let root = Browser.MutableDomService.fromDomNode factory parsed
-    let styleCss = Browser.ResourceDomService.extractStyleText parsed |> String.concat "\n"
-    let stylesheet = Browser.StyleService.parseStylesheet (Browser.UserAgentCss.css + "\n" + styleCss)
-    App.BrowserDomBridge.setStyleContext stylesheet (Some root)
-    let bridge = App.BrowserDomBridge.installModernDomCoreForTest root
-    installThin root factory
-
-    Js.Program.runPageScriptForEffects script
-    action bridge root
-
-    let fb = renderMutableRoot fixture.Html fixture.Width fixture.Height root
-    { Root = root; Framebuffer = fb }
-
-let private runHostDomFixture fixture action =
+let private runManagedOracle fixture action =
     let parsed = Browser.DomService.parseHtml fixture.Html
     let factory = Browser.MutableDomService.createFactory()
     let root = Browser.MutableDomService.fromDomNode factory parsed
     action factory root
-    let fb = renderMutableRoot fixture.Html fixture.Width fixture.Height root
-    { Root = root; Framebuffer = fb }
-
-let private runFixtureActions fixture =
-    match fixture.Mode with
-    | FullBrowser -> runFullBrowserFixture fixture
-    | ModernQuoteDomCore script -> runModernQuoteDomFixture fixture script None
-    | ModernQuoteDomCoreWithHostActions(script, action) -> runModernQuoteDomFixture fixture script (Some action)
-    | HostDomActions action -> runHostDomFixture fixture action
-    | ThinDomProbe(script, action) -> runThinDomFixture fixture script (fun _bridge root -> action root) App.BrowserDomBridge.installThinDomProbe
-    | ThinDomSurface(script, action) -> runThinDomFixture fixture script action App.BrowserDomBridge.installThinDomSurface
-    | ThinDomSurfaceThenScript(script, later) ->
-        let action _ _ =
-            Js.Compile.Compile.forceMinorGcForTesting () |> ignore
-            Js.Program.runPageScriptForEffects later |> ignore
-            Browser.DomCommandRing.flush () |> ignore
-        runThinDomFixture fixture script action App.BrowserDomBridge.installThinDomSurface
+    root, renderMutableRoot parsed fixture.Width fixture.Height root
 
 let private checkQueries root expectations =
     expectations
@@ -277,31 +168,6 @@ let private checkPixels fb expectations =
         else
             Some(sprintf "%s pixels expected >= %d, got %d" expected.Name expected.MinCount count))
 
-let private checkReports expectations =
-    expectations
-    |> List.choose (fun expected ->
-        match App.BrowserDomBridge.tryGetTestReport expected.Id with
-        | Some report when report.Passed -> None
-        | Some report -> Some(sprintf "%s report failed: %s" expected.Name report.Text)
-        | None -> Some(sprintf "%s missing report %d" expected.Name expected.Id))
-
-let private runFixture fixture =
-    let artifacts = runFixtureActions fixture
-    let failures =
-        checkReports fixture.Reports
-        @ checkQueries artifacts.Root fixture.Queries
-        @ checkPixels artifacts.Framebuffer fixture.Pixels
-    if failures.IsEmpty then
-        true, "ok"
-    else
-        false, String.concat "; " failures
-
-/// `--engine=vm`: a fixture's page is a VM document in this process. Its script (the modes
-/// that run one against a managed tree) runs as the page's last parser script; reports,
-/// queries and pixels are checked as on the ring, the queries by a probe script in the page's
-/// world. A host action works on the ring's managed tree or handle table, which a VM page
-/// does not have: such a fixture runs without it and says so. A fixture with no page script
-/// (HostDomActions) involves no page engine and runs as on the ring.
 let private queryOnVm (doc: App.EngineVm.Document) (expected: DomQueryExpectation) =
     let quote (text: string) = System.Text.Json.JsonSerializer.Serialize text
     let attrNames = expected.Attributes |> List.map (fst >> quote) |> String.concat ","
@@ -344,21 +210,12 @@ let private queryOnVm (doc: App.EngineVm.Document) (expected: DomQueryExpectatio
             textFailures @ tagFailures @ attrFailures
     countFailures @ firstFailures
 
-let private runFixtureOnVm fixture =
-    let script, hostAction =
-        match fixture.Mode with
-        | FullBrowser -> None, false
-        | ModernQuoteDomCore script -> Some script, false
-        | ModernQuoteDomCoreWithHostActions(script, _) -> Some script, true
-        | ThinDomProbe(script, _) -> Some script, true
-        | ThinDomSurface(script, _) -> Some script, true
-        | ThinDomSurfaceThenScript(script, _) -> Some script, false
-        | HostDomActions _ -> None, false
-    match fixture.Mode with
-    | HostDomActions _ -> runFixture fixture
-    | _ ->
-    App.BrowserDomBridge.resetTestReports()
-    App.BrowserDomBridge.vmTestReportRuntime <- true
+let private settleFailures failures =
+    if List.isEmpty failures then true, "ok"
+    else false, String.concat "; " failures
+
+/// A VM fixture runs its script in the parser and receives input and paints in the same world.
+let private runVmFixture fixture (script: string option) afterScript =
     let html =
         match script with
         | None -> fixture.Html
@@ -377,37 +234,54 @@ let private runFixtureOnVm fixture =
                 doc.Pump()
                 turns <- turns + 1
                 System.Threading.Thread.Sleep(1)
+            if doc.HasScriptContinuation then
+                failwith "VM parser did not complete"
             for _ in 1 .. max 1 fixture.PumpIterations do
                 doc.Tick(w, h, 1.0, 0.0, 0.0) |> ignore
                 doc.Pump()
                 System.Threading.Thread.Sleep(1)
-            match fixture.Mode with
-            | ThinDomSurfaceThenScript(_, later) ->
-                doc.InWorld(fun () ->
-                    Js.Compile.Compile.forceMinorGcForTesting () |> ignore
-                    Js.Program.runPageScriptForEffects later |> ignore)
-                doc.Pump()
-            | _ -> ()
+            let actionFailures = afterScript doc
+            doc.Pump()
             let frame = doc.Tick(w, h, 1.0, 0.0, 0.0)
             let background: Color = { R = frame.Background.R; G = frame.Background.G; B = frame.Background.B; A = frame.Background.A }
             let window = App.Sim.SimWindow.SimWindow(fixture.Width, fixture.Height)
             let fb = window.RenderSingle(fun _ _ -> [ Clear background ] @ Browser.RenderService.translate frame.Ops)
-            let failures =
-                checkReports fixture.Reports
-                @ (fixture.Queries |> List.collect (queryOnVm doc))
-                @ checkPixels fb fixture.Pixels
-            if not failures.IsEmpty then false, String.concat "; " failures
-            elif hostAction then true, "ok (its host action works on the ring's managed tree: not run on the VM)"
-            else true, "ok"
+            let queryFailures = fixture.Queries |> List.collect (queryOnVm doc)
+            let console, _ = doc.TakeDiagnostics()
+            let scriptFailures =
+                console
+                |> List.choose (fun line ->
+                    match App.EngineVm.classifyConsoleLine line with
+                    | App.EngineVm.PageConsoleLine.Uncaught (url, message) ->
+                        Some (sprintf "uncaught script error (%s): %s" url message)
+                    | App.EngineVm.PageConsoleLine.Output _ -> None)
+            settleFailures (scriptFailures @ actionFailures @ queryFailures @ checkPixels fb fixture.Pixels)
         finally
             doc.Dispose()
+
+let private runFixture fixture =
+    match fixture.Mode with
+    | ManagedOracle action ->
+        let root, fb = runManagedOracle fixture action
+        settleFailures (checkQueries root fixture.Queries @ checkPixels fb fixture.Pixels)
+    | PageHtml -> runVmFixture fixture None (fun _ -> [])
+    | PageScript script -> runVmFixture fixture (Some script) (fun _ -> [])
+    | PageScriptWithActions (script, action) -> runVmFixture fixture (Some script) action
+    | AfterMinorGc (script, later) ->
+        runVmFixture fixture (Some script) (fun doc ->
+            doc.InWorld(fun () ->
+                Js.Compile.Compile.forceMinorGcForTesting () |> ignore
+                match Js.Program.runPageScriptStringCompletion later with
+                | Some "ok" -> []
+                | Some detail -> [ sprintf "post-GC script: %s" detail ]
+                | None -> [ "post-GC script did not complete" ]))
 
 let private fullBrowserAsyncMutationFixture =
     { Name = "full browser async mutation queries and pixels"
       Url = "https://example.test/dom-fixture/full"
       Width = 220
       Height = 120
-      Mode = FullBrowser
+      Mode = PageHtml
       PumpIterations = 80
       Html = """<html><head><style>
 body { margin: 0; background: white; }
@@ -416,16 +290,13 @@ body { margin: 0; background: white; }
 </style></head><body><div id="fixture-root"></div><script>
 (function() {
 setTimeout(function() {
-  try {
-    var root = document.getElementById('fixture-root');
-    var child = document.createElement('div');
-    child.setAttribute('id', 'fixture-child');
-    child.setAttribute('class', 'fixture-child');
-    child.setAttribute('data-fixture', 'full');
-    child.appendChild(document.createTextNode('full fixture'));
-    root.appendChild(child);
-  } catch (e) {
-  }
+  var root = document.getElementById('fixture-root');
+  var child = document.createElement('div');
+  child.setAttribute('id', 'fixture-child');
+  child.setAttribute('class', 'fixture-child');
+  child.setAttribute('data-fixture', 'full');
+  child.appendChild(document.createTextNode('full fixture'));
+  root.appendChild(child);
 }, 0);
 })();
 </script></body></html>"""
@@ -437,8 +308,7 @@ setTimeout(function() {
           |> withAttr "data-fixture" "full"
           |> withAttr "class" "fixture-child" ]
       Pixels =
-        [ pixel "full fixture blue child" 0 0 90 44 (Color.rgba 51uy 102uy 255uy 255uy) 35 1200 ]
-      Reports = [] }
+        [ pixel "full fixture blue child" 0 0 90 44 (Color.rgba 51uy 102uy 255uy 255uy) 35 1200 ] }
 
 let private modernQuoteDomMutationFixture =
     { Name = "modern quotelang dom mutation queries and pixels"
@@ -447,7 +317,7 @@ let private modernQuoteDomMutationFixture =
       Height = 120
       PumpIterations = 0
       Mode =
-        ModernQuoteDomCore """
+        PageScript """
 var root = document.getElementById('fixture-root');
 var rootAgain = document.querySelector('#fixture-root');
 var modernCheck = 'ok';
@@ -479,168 +349,7 @@ body { margin: 0; background: white; }
           |> withCount 1
           |> withAttr "data-modern-check" "ok" ]
       Pixels =
-        [ pixel "modern fixture green child" 0 0 92 46 (Color.rgba 0uy 128uy 0uy 255uy) 35 1300 ]
-      Reports = [] }
-
-let private fullBrowserDomSurfaceFixture =
-    { Name = "full browser dom mutation and query surface"
-      Url = "https://example.test/dom-fixture/full-surface"
-      Width = 260
-      Height = 180
-      Mode = FullBrowser
-      PumpIterations = 80
-      Html = """<html><head><style>
-body { margin: 0; background: white; font-size: 12px; }
-#fixture-root { width: 240px; min-height: 160px; background: #f4f4f4; }
-.seed { display: none; }
-#first { display: block; width: 96px; height: 36px; background: rgb(180, 30, 60); color: white; }
-#new-parent { display: block; width: 96px; min-height: 20px; background: #dddddd; }
-</style></head><body>
-<div id="fixture-root">
-  <p id="seed-a" class="seed primary" data-role="primary extra"><span id="nested" class="nested">seed</span></p>
-  <p id="seed-b" class="seed secondary" data-role="secondary">seed b</p>
-</div>
-<script>
-(function() {
-setTimeout(function() {
-  var failures = [];
-  function ok(value, label) { if (!value) failures.push(label); }
-  function check(label, fn) {
-    try {
-      if (!fn()) failures.push(label);
-    } catch (e) {
-      failures.push(label + ':' + (e && e.name) + ':' + (e && e.message));
-    }
-  }
-  try {
-    var root = document.getElementById('fixture-root');
-    var seedA = document.getElementById('seed-a');
-    var nested = document.getElementById('nested');
-
-    check('document roots', function() { return !!document.body && !!document.documentElement; });
-    check('getElementById', function() { return document.getElementById('fixture-root') === root; });
-    check('document.querySelector', function() { return document.querySelector('#seed-a') === seedA; });
-    check('document.querySelectorAll class', function() { return document.querySelectorAll('.seed').length === 2; });
-    check('document.getElementsByClassName', function() { return document.getElementsByClassName('seed').length === 2; });
-    check('document.getElementsByTagName', function() { return document.getElementsByTagName('p').length === 2; });
-    check('element.querySelector', function() { return root.querySelector('.nested') === nested; });
-    check('element.querySelectorAll attr contains', function() { return root.querySelectorAll('p.seed[data-role~="primary"]').length === 1; });
-    check('matches', function() { return seedA.matches('p.seed.primary[data-role~="primary"]'); });
-    check('closest', function() { return nested.closest('#fixture-root') === root; });
-
-    var first = document.createElement('div');
-    var text = document.createTextNode('First text');
-    var comment = document.createComment('ignored');
-    first.appendChild(text);
-    first.appendChild(comment);
-    root.appendChild(first);
-    first.setAttribute('id', 'first');
-    first.setAttribute('class', 'item first');
-    first.setAttribute('data-kind', 'alpha');
-    first.setAttribute('title', 'temporary');
-    check('universal selector elements only', function() {
-      var all = root.querySelectorAll('*');
-      if (!all.length || all[0] !== root) return false;
-      for (var ui = 0; ui < all.length; ui++) if (all[ui].nodeType !== 1) return false;
-      return true;
-    });
-    check('set/get/hasAttribute', function() { return first.getAttribute('data-kind') === 'alpha' && first.hasAttribute('title'); });
-    first.removeAttribute('title');
-    check('removeAttribute', function() { return !first.hasAttribute('title'); });
-    first.classList.add('active');
-    first.classList.add('first');
-    first.classList.remove('item');
-    var toggleOn = first.classList.toggle ? first.classList.toggle('toggle') : (first.classList.add('toggle'), true);
-    var toggleOff = first.classList.toggle ? first.classList.toggle('toggle') : (first.classList.remove('toggle'), false);
-    check('classList add/remove/toggle', function() { return first.classList.contains('active') && !first.classList.contains('item') && toggleOn === true && toggleOff === false; });
-    check('append text/comment', function() { return first.parentNode === root && first.textContent === 'First text' && comment.nodeType === 8 && first.childNodes.length === 2; });
-
-    var frag = document.createDocumentFragment();
-    var fragA = document.createElement('span');
-    fragA.setAttribute('id', 'frag-a');
-    fragA.setAttribute('class', 'frag query-target');
-    fragA.appendChild(document.createTextNode('A'));
-    var fragB = document.createElement('span');
-    fragB.setAttribute('id', 'frag-b');
-    fragB.setAttribute('class', 'frag');
-    fragB.appendChild(document.createTextNode('B'));
-    frag.appendChild(fragA);
-    frag.appendChild(fragB);
-    root.appendChild(frag);
-    check('documentFragment append', function() { return fragA.parentNode === root && fragB.parentNode === root; });
-
-    var before = document.createElement('span');
-    before.id = 'before-frag-b';
-    root.insertBefore(before, fragB);
-    check('insertBefore sibling links', function() { return before.nextSibling === fragB && fragB.previousSibling === before; });
-
-    var replacement = document.createElement('div');
-    replacement.setAttribute('id', 'replacement');
-    replacement.setAttribute('class', 'query-target');
-    replacement.appendChild(document.createTextNode('Replacement'));
-    var old = root.replaceChild(replacement, before);
-    check('replaceChild', function() { return old === before && !before.parentNode && replacement.parentNode === root; });
-
-    var newParent = document.createElement('div');
-    newParent.setAttribute('id', 'new-parent');
-    root.appendChild(newParent);
-    newParent.appendChild(fragA);
-    check('reparent and contains', function() { return fragA.parentNode === newParent && newParent.contains(fragA) && root.querySelector('#frag-a') === fragA; });
-
-    var removed = root.removeChild(fragB);
-    check('removeChild', function() { return removed === fragB && !fragB.parentNode && document.querySelector('#frag-b') === null; });
-
-    var htmlBox = document.createElement('div');
-    htmlBox.setAttribute('id', 'html-box');
-    htmlBox.innerHTML = '<span class="from-html" data-x="1">HTML</span><span class="from-html second">Two</span>';
-    root.appendChild(htmlBox);
-    check('innerHTML parse/query', function() { return htmlBox.children.length === 2 && htmlBox.querySelectorAll('.from-html').length === 2 && htmlBox.textContent === 'HTMLTwo'; });
-
-    replacement.textContent = 'Reset';
-    check('textContent replacement', function() { return replacement.childNodes.length === 1 && replacement.textContent === 'Reset'; });
-    replacement.insertAdjacentHTML('afterend', '<span id="adjacent" class="query-target">Adjacent</span>');
-    check('insertAdjacentHTML', function() { var adjacent = root.querySelector('#adjacent'); return adjacent && adjacent.previousSibling === replacement; });
-    replacement.style.setProperty('background-color', 'rgb(200, 10, 20)');
-    check('style setProperty', function() { return replacement.getAttribute('style').indexOf('background-color') >= 0; });
-
-    var complexCount = root.querySelectorAll('#fixture-root > .query-target, #fixture-root .from-html').length;
-    check('selector list query count ' + complexCount, function() { return complexCount === 4; });
-    check('attribute operator queries', function() { return root.querySelectorAll('[data-kind^="alp"], [data-x="1"]').length === 2; });
-    check('not pseudo query', function() { return root.querySelectorAll('.query-target:not(#missing)').length === 3; });
-    check('relationship getters', function() { return root.children.length >= 5 && root.firstChild && root.lastChild && replacement.nextSibling && replacement.nextSibling.id === 'adjacent'; });
-
-    __browserTestReport(5110, failures.length === 0, failures.join('|'));
-  } catch (e) {
-    __browserTestReport(5110, false, 'error=' + (e && e.name) + ':' + (e && e.message));
-  }
-}, 0);
-})();
-</script></body></html>"""
-      Queries =
-        [ query "#first"
-          |> withCount 1
-          |> withTag "div"
-          |> withText "First text"
-          |> withAttr "data-kind" "alpha"
-          query "#first.active.first" |> withCount 1
-          query "#new-parent #frag-a"
-          |> withCount 1
-          |> withTag "span"
-          |> withText "A"
-          query "#frag-b" |> withCount 0
-          query "#html-box .from-html" |> withCount 2
-          query "#replacement"
-          |> withCount 1
-          |> withTag "div"
-          |> withText "Reset"
-          query "#adjacent.query-target"
-          |> withCount 1
-          |> withText "Adjacent"
-          query "[data-kind^=\"alp\"], [data-x=\"1\"]" |> withCount 2
-          query ".query-target:not(#missing)" |> withCount 3 ]
-      Pixels =
-        [ pixel "full dom surface class-driven paint" 0 0 96 36 (Color.rgba 180uy 30uy 60uy 255uy) 35 900 ]
-      Reports = [ report "full dom surface browser report" 5110 ] }
+        [ pixel "modern fixture green child" 0 0 92 46 (Color.rgba 0uy 128uy 0uy 255uy) 35 1300 ] }
 
 let private hostDomMutationAndQueryFixture =
     let action (factory: Browser.MutableDom.NodeFactory) (root: Browser.MutableDom.DomNode) =
@@ -719,7 +428,7 @@ let private hostDomMutationAndQueryFixture =
       Url = "https://example.test/dom-fixture/host-surface"
       Width = 260
       Height = 180
-      Mode = HostDomActions action
+      Mode = ManagedOracle action
       PumpIterations = 0
       Html = """<html><head><style>
 body { margin: 0; background: white; font-size: 12px; }
@@ -756,8 +465,7 @@ body { margin: 0; background: white; font-size: 12px; }
           query "[data-kind^=\"alp\"], [data-x=\"1\"]" |> withCount 2
           query ".query-target:not(#missing)" |> withCount 3 ]
       Pixels =
-        [ pixel "host dom surface class-driven paint" 0 0 96 36 (Color.rgba 180uy 30uy 60uy 255uy) 35 900 ]
-      Reports = [] }
+        [ pixel "host dom surface class-driven paint" 0 0 96 36 (Color.rgba 180uy 30uy 60uy 255uy) 35 900 ] }
 
 let private modernQuoteDomSurfaceFixture =
     { Name = "modern quotelang dom handle mutation and query surface"
@@ -766,8 +474,7 @@ let private modernQuoteDomSurfaceFixture =
       Height = 180
       PumpIterations = 0
       Mode =
-        ModernQuoteDomCoreWithHostActions(
-          """
+        PageScript """
 var root = document.getElementById('fixture-root');
 var rootAgain = document.querySelector('#fixture-root');
 var surfaceCheck = 'ok';
@@ -775,8 +482,8 @@ function surfaceOk(value, label) { if (!value && surfaceCheck === 'ok') surfaceC
 surfaceOk(!!root && root === rootAgain, 'root query identity');
 surfaceOk(!!document.body && !!document.documentElement, 'document root handles');
 surfaceOk(!!document.head && document.head.tagName === 'HEAD', 'document head handle');
-surfaceOk(document.readyState === 'loading' && document.currentScript === null, 'document parser primitive state');
-surfaceOk(document.scripts.length === 0 && document.hasFocus() === false, 'document script/focus primitives');
+surfaceOk(document.readyState === 'loading' && document.currentScript !== null, 'document parser script state');
+surfaceOk(document.scripts.length === 1 && document.scripts[0] === document.currentScript && document.hasFocus() === false, 'document script/focus primitives');
 var encoder = new TextEncoder();
 var encoded = encoder.encode('A\u00A2\u20AC');
 var encodedSummary = 'len=' + encoded.length + ' bytes=' + encoded[0] + ',' + encoded[1] + ',' + encoded[2] + ',' + encoded[3] + ',' + encoded[4] + ',' + encoded[5];
@@ -1170,16 +877,6 @@ eventPixel.setAttribute('id', 'modern-event-pixel');
 eventPixel.setAttribute('class', 'event-pixel-box');
 eventPixel.style.setProperty('background-color', 'rgb(180, 20, 20)');
 root.appendChild(eventPixel);
-var hostClickBox = document.createElement('div');
-hostClickBox.setAttribute('id', 'host-click-box');
-hostClickBox.setAttribute('class', 'host-click-box');
-hostClickBox.style.setProperty('background-color', 'rgb(110, 30, 30)');
-root.appendChild(hostClickBox);
-var hostRingBox = document.createElement('div');
-hostRingBox.setAttribute('id', 'host-ring-box');
-hostRingBox.setAttribute('class', 'host-ring-box');
-hostRingBox.style.setProperty('background-color', 'rgb(120, 35, 35)');
-root.appendChild(hostRingBox);
 var cloneSource = document.createElement('div');
 cloneSource.setAttribute('class', 'clone-source');
 cloneSource.setAttribute('data-clone', 'source');
@@ -1310,52 +1007,6 @@ var messageEvent = new MessageEvent('message', { data: 'hello', origin: 'https:/
 var inputEvent = new InputEvent('input', { data: 'x', inputType: 'insertText' });
 var wheelEvent = new WheelEvent('wheel', { deltaX: 4, deltaY: 9, deltaZ: 0 });
 surfaceOk(customEvent.detail === 'payload' && mouseEvent.clientX === 31 && mouseEvent.clientY === 32 && mouseEvent.button === 1 && mouseEvent.ctrlKey === true && keyboardEvent.key === 'A' && keyboardEvent.code === 'KeyA' && keyboardEvent.ctrlKey === true && keyboardEvent.keyCode === 65 && keyboardEvent.which === 65 && messageEvent.data === 'hello' && messageEvent.origin === 'https://example.test' && inputEvent.data === 'x' && inputEvent.inputType === 'insertText' && wheelEvent.deltaY === 9, 'event subclasses');
-hostClickBox.addEventListener('click', function(ev) {
-  hostClickBox.style.setProperty('background-color', 'rgb(20, 180, 60)');
-  hostClickBox.setAttribute('data-host-clicked', 'yes');
-  hostClickBox.setAttribute('data-host-click-pos', ev.clientX === 7 && ev.clientY === 8 ? 'ok' : 'bad');
-  ev.preventDefault();
-});
-hostRingBox.addEventListener('input', function(ev) {
-  hostRingBox.setAttribute('data-host-input', ev.data === 'ring-data' ? 'ok' : 'bad');
-});
-hostRingBox.addEventListener('wheel', function(ev) {
-  hostRingBox.setAttribute('data-host-wheel', ev.deltaX === 3 && ev.deltaY === 12 ? 'ok' : 'bad');
-});
-hostRingBox.addEventListener('scroll', function(ev) {
-  hostRingBox.setAttribute('data-host-scroll', ev.scrollX === 11 && ev.scrollY === 22 ? 'ok' : 'bad');
-});
-hostRingBox.addEventListener('focusin', function(ev) {
-  hostRingBox.setAttribute('data-host-focusin', ev.target === hostRingBox ? 'ok' : 'bad');
-});
-hostRingBox.addEventListener('focus', function(ev) {
-  hostRingBox.setAttribute('data-host-focus', ev.target === hostRingBox ? 'ok' : 'bad');
-  hostRingBox.setAttribute('data-host-active', document.activeElement === hostRingBox ? 'ok' : 'bad');
-});
-hostRingBox.addEventListener('blur', function(ev) {
-  hostRingBox.setAttribute('data-host-blur', document.activeElement === null ? 'ok' : 'bad');
-});
-hostRingBox.addEventListener('host-custom', function(ev) {
-  hostRingBox.setAttribute('data-host-custom', ev.type === 'host-custom' ? 'ok' : 'bad');
-  hostRingBox.style.setProperty('background-color', 'rgb(70, 60, 210)');
-  ev.preventDefault();
-});
-root.addEventListener('host-custom-flags', function(ev) {
-  hostRingBox.setAttribute('data-host-custom-bubbled', 'bad');
-});
-hostRingBox.addEventListener('host-custom-flags', function(ev) {
-  hostRingBox.setAttribute('data-host-custom-flags', ev.bubbles === false && ev.cancelable === false ? 'ok' : 'bad');
-  ev.preventDefault();
-});
-document.addEventListener('keydown', function(ev) {
-  if (ev.key === 'K' && ev.ctrlKey === true) {
-    hostRingBox.setAttribute('data-host-key', 'ok');
-    ev.preventDefault();
-  }
-});
-window.addEventListener('resize', function(ev) {
-  hostRingBox.setAttribute('data-host-resize', ev.width === 333 && ev.height === 222 ? 'ok' : 'bad');
-});
 var attrNames = child.getAttributeNames();
 var sawDataKind = false;
 for (var attrNameIndex = 0; attrNameIndex < attrNames.length; attrNameIndex = attrNameIndex + 1) {
@@ -1370,9 +1021,9 @@ surfaceOk(attrNames.length === 5 && sawDataKind && child.attributes.length === 5
 surfaceOk(document.querySelector('#modern-surface-child') === child, 'document query child identity');
 surfaceOk(root.querySelector('.nested') === nested, 'element query nested identity');
 var universalNodes = root.querySelectorAll('*');
-var universalElementsOnly = universalNodes.length > 0 && universalNodes[0] === root;
+var universalElementsOnly = universalNodes.length > 0;
 for (var universalIndex = 0; universalIndex < universalNodes.length; universalIndex = universalIndex + 1) {
-  if (universalNodes[universalIndex].nodeType !== 1) universalElementsOnly = false;
+  if (universalNodes[universalIndex] === root || universalNodes[universalIndex].nodeType !== 1) universalElementsOnly = false;
 }
 surfaceOk(universalElementsOnly, 'universal selector elements only');
 surfaceOk(root.getElementsByClassName('query-target').length === 2, 'element class query count before fragment');
@@ -1464,47 +1115,13 @@ replacement.insertAdjacentHTML('afterend', '<span id="modern-adjacent" class="qu
 surfaceOk(root.querySelector('#modern-adjacent').previousSibling === replacement, 'insertAdjacentHTML');
 surfaceOk(root.querySelectorAll('#fixture-root > .query-target, #fixture-root .frag').length === 4, 'selector list count');
 root.setAttribute('data-modern-surface-check', surfaceCheck);
-""",
-          fun bridge rootNode ->
-              match Browser.QueryService.querySelector rootNode "#host-click-box" with
-              | Some target ->
-                  match App.BrowserDomBridge.dispatchClickToJs bridge target 7.0 8.0 ignore with
-                  | Some false -> ()
-                  | other -> failwithf "host click expected preventDefault false result, got %A" other
-              | None -> failwith "host click target missing"
-              match Browser.QueryService.querySelector rootNode "#host-ring-box" with
-              | Some target ->
-                  let handle = bridge.Handles.GetOrAllocate target
-                  Browser.NativeBridge.sendInputEvent bridge.Region 0 handle handle "ring-data" |> ignore
-                  Browser.NativeBridge.sendWheelEvent bridge.Region 0 handle handle 3.0f 12.0f 0.0f |> ignore
-                  Browser.NativeBridge.sendScrollEvent bridge.Region 0 handle handle 11.0f 22.0f |> ignore
-                  Browser.NativeBridge.sendResizeEvent bridge.Region 0 333 222 |> ignore
-                  App.BrowserDomBridge.runTick()
-                  Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
-                  match App.BrowserDomBridge.dispatchKeyToJs None "keydown" "K" true false ignore with
-                  | Some false -> ()
-                  | other -> failwithf "host key expected preventDefault false result, got %A" other
-                  match App.BrowserDomBridge.dispatchFocusChangeToJs bridge None (Some target) ignore with
-                  | Some focusHandle when focusHandle = handle -> ()
-                  | other -> failwithf "host focus expected handle %d, got %A" handle other
-                  match App.BrowserDomBridge.dispatchFocusChangeToJs bridge (Some handle) None ignore with
-                  | None -> ()
-                  | other -> failwithf "host blur expected no focused handle, got %A" other
-                  match App.BrowserDomBridge.dispatchHostEventToJs bridge target "host-custom" true true ignore with
-                  | Some false -> ()
-                  | other -> failwithf "host custom expected preventDefault false result, got %A" other
-                  match App.BrowserDomBridge.dispatchHostEventToJs bridge target "host-custom-flags" false false ignore with
-                  | Some true -> ()
-                  | other -> failwithf "host non-cancelable custom expected true result, got %A" other
-              | None -> failwith "host ring target missing")
+"""
       Html = """<html><head><style>
 body { margin: 0; background: white; font-size: 12px; }
 #fixture-root { width: 220px; min-height: 100px; background: #eeeeee; }
 .seed { display: none; }
 .modern-surface-child { display: block; width: 104px; height: 42px; background: rgb(20, 150, 110); color: white; }
 .event-pixel-box { display: block; width: 104px; height: 24px; background: rgb(180, 20, 20); }
-.host-click-box { display: block; width: 104px; height: 24px; background: rgb(110, 30, 30); }
-.host-ring-box { display: block; width: 104px; height: 24px; background: rgb(120, 35, 35); }
 .clone-box { display: block; width: 104px; height: 22px; background: rgb(150, 80, 10); color: white; }
 .clone-box.deep { background: rgb(30, 120, 170); }
 </style></head><body><div id="fixture-root">
@@ -1568,28 +1185,6 @@ body { margin: 0; background: white; font-size: 12px; }
           |> withCount 1
           |> withTag "div"
           |> withAttr "style" "background-color: rgb(40, 90, 210)"
-          query "#host-click-box"
-          |> withCount 1
-          |> withTag "div"
-          |> withAttr "data-host-clicked" "yes"
-          |> withAttr "data-host-click-pos" "ok"
-          |> withAttr "style" "background-color: rgb(20, 180, 60)"
-          query "#host-ring-box"
-          |> withCount 1
-          |> withTag "div"
-          |> withAttr "data-host-input" "ok"
-          |> withAttr "data-host-wheel" "ok"
-          |> withAttr "data-host-scroll" "ok"
-          |> withAttr "data-host-resize" "ok"
-          |> withAttr "data-host-key" "ok"
-          |> withAttr "data-host-focusin" "ok"
-          |> withAttr "data-host-focus" "ok"
-          |> withAttr "data-host-active" "ok"
-          |> withAttr "data-host-blur" "ok"
-          |> withAttr "data-host-custom" "ok"
-          |> withAttr "data-host-custom-flags" "ok"
-          |> withAttr "style" "background-color: rgb(70, 60, 210)"
-          query "#host-ring-box[data-host-custom-bubbled]" |> withCount 0
           query "#modern-shallow-clone"
           |> withCount 1
           |> withTag "div"
@@ -1637,11 +1232,142 @@ body { margin: 0; background: white; font-size: 12px; }
       Pixels =
         [ pixel "modern dom surface handle paint" 0 0 104 42 (Color.rgba 20uy 150uy 110uy 255uy) 35 1100
           pixel "modern event propagated paint" 0 42 104 24 (Color.rgba 40uy 90uy 210uy 255uy) 35 700
-          pixel "modern host click paint" 0 66 104 24 (Color.rgba 20uy 180uy 60uy 255uy) 35 700
-          pixel "modern host ring event paint" 0 90 104 24 (Color.rgba 70uy 60uy 210uy 255uy) 35 700
-          pixel "modern shallow clone paint" 0 114 104 22 (Color.rgba 150uy 80uy 10uy 255uy) 35 600
-          pixel "modern deep clone paint" 0 136 104 22 (Color.rgba 30uy 120uy 170uy 255uy) 35 600 ]
-      Reports = [] }
+          pixel "modern shallow clone paint" 0 66 104 22 (Color.rgba 150uy 80uy 10uy 255uy) 35 600
+          pixel "modern deep clone paint" 0 88 104 22 (Color.rgba 30uy 120uy 170uy 255uy) 35 600 ] }
+
+let private domHostEventsFixture =
+    { Name = "native host input, viewport and custom events"
+      Url = "https://example.test/dom-fixture/host-events"
+      Width = 200
+      Height = 120
+      Html = """<html><head><style>
+body { margin: 0; background: white; }
+#host-click { display: block; width: 104px; height: 24px; background-color: rgb(110, 30, 30); }
+#host-input { display: block; box-sizing: border-box; margin: 0; border: 0; width: 104px; height: 24px; background-color: rgb(120, 35, 35); }
+#host-scroll { width: 104px; height: 24px; overflow-y: scroll; }
+#host-scroll-content { display: block; height: 64px; }
+</style></head><body>
+<a id="host-click" href="/must-not-navigate"></a>
+<input id="host-input">
+<div id="host-scroll"><span id="host-scroll-content"></span></div>
+</body></html>"""
+      PumpIterations = 0
+      Mode =
+        PageScriptWithActions(
+            """
+var hostClick = document.getElementById('host-click');
+var hostInput = document.getElementById('host-input');
+var hostScroll = document.getElementById('host-scroll');
+var scrollContent = document.getElementById('host-scroll-content');
+hostClick.addEventListener('click', function (ev) {
+    hostClick.style.backgroundColor = 'rgb(20, 180, 60)';
+    hostClick.setAttribute('data-click', ev.isTrusted && ev.clientX === 7 && ev.clientY === 8 ? 'ok' : 'bad');
+    ev.preventDefault();
+});
+hostInput.addEventListener('focusin', function (ev) {
+    hostInput.setAttribute('data-focusin', ev.target === hostInput ? 'ok' : 'bad');
+});
+hostInput.addEventListener('focus', function (ev) {
+    hostInput.setAttribute('data-focus', ev.target === hostInput ? 'ok' : 'bad');
+    hostInput.setAttribute('data-active', document.activeElement === hostInput ? 'ok' : 'bad');
+});
+hostInput.addEventListener('blur', function (ev) {
+    hostInput.setAttribute('data-blur', ev.target === hostInput ? 'ok' : 'bad');
+});
+hostInput.addEventListener('paste', function (ev) {
+    hostInput.setAttribute('data-paste', ev.clipboardData.getData('text/plain') === 'host-data' ? 'ok' : 'bad');
+});
+hostInput.addEventListener('beforeinput', function (ev) {
+    hostInput.setAttribute('data-beforeinput', ev.data === 'host-data' && ev.inputType === 'insertFromPaste' &&
+        ev.cancelable && hostInput.value === '' ? 'ok' : 'bad');
+});
+hostInput.addEventListener('input', function (ev) {
+    hostInput.setAttribute('data-input', ev.target === hostInput && ev.data === 'host-data' && hostInput.value === 'host-data' ? 'ok' : 'bad');
+});
+document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'K' && ev.ctrlKey === true && ev.target === hostInput) {
+        hostInput.setAttribute('data-key', 'ok');
+        ev.preventDefault();
+    }
+});
+hostScroll.addEventListener('wheel', function (ev) {
+    if (ev.deltaY === 7) {
+        ev.preventDefault();
+        return;
+    }
+    hostScroll.setAttribute('data-wheel', (ev.target === hostScroll || ev.target === scrollContent) && ev.deltaX === 0 && ev.deltaY === 22 ? 'ok' : 'bad');
+});
+hostScroll.addEventListener('scroll', function (ev) {
+    hostScroll.setAttribute('data-scroll', ev.target === hostScroll ? 'ok' : 'bad');
+});
+window.addEventListener('resize', function () {
+    var prior = hostInput.getAttribute('data-resize') || '';
+    hostInput.setAttribute('data-resize', prior + window.innerWidth + 'x' + window.innerHeight + ';');
+});
+hostInput.addEventListener('custom-probe', function (ev) {
+    hostInput.setAttribute('data-custom', ev.type === 'custom-probe' && ev.detail === 'payload' ? 'ok' : 'bad');
+    hostInput.style.backgroundColor = 'rgb(70, 60, 210)';
+    ev.preventDefault();
+});
+document.addEventListener('custom-probe', function (ev) {
+    hostInput.setAttribute('data-custom-bubbled', ev.target === hostInput ? 'ok' : 'bad');
+});
+document.addEventListener('custom-flags', function () {
+    hostInput.setAttribute('data-custom-flags-bubbled', 'bad');
+});
+hostInput.addEventListener('custom-flags', function (ev) {
+    hostInput.setAttribute('data-custom-flags', !ev.bubbles && !ev.cancelable ? 'ok' : 'bad');
+    ev.preventDefault();
+});
+var canceled = hostInput.dispatchEvent(new CustomEvent('custom-probe', { detail: 'payload', bubbles: true, cancelable: true }));
+var noncancelable = hostInput.dispatchEvent(new CustomEvent('custom-flags'));
+hostInput.setAttribute('data-custom-results', canceled === false && noncancelable === true ? 'ok' : 'bad');
+""",
+            fun doc ->
+                let click x y =
+                    doc.Input(Browser.VmWire.PointerDown(x, y)) |> ignore
+                    doc.Input(Browser.VmWire.PointerUp(x, y))
+                let clicked = click 7.0 8.0
+                click 7.0 30.0 |> ignore
+                let key = doc.Input(Browser.VmWire.KeyDown("K", false, true))
+                doc.Input(Browser.VmWire.Paste "host-data") |> ignore
+                doc.Input Browser.VmWire.Blur |> ignore
+                let sample script = doc.InWorld(fun () -> Js.Program.runPageScriptStringCompletion script)
+                let beforeScroll = sample "String(scrollContent.getBoundingClientRect().top)"
+                let canceledWheel = doc.Input(Browser.VmWire.Wheel(7.0, 55.0, 7.0))
+                let afterCancel = sample "String(scrollContent.getBoundingClientRect().top)"
+                let wheel = doc.Input(Browser.VmWire.Wheel(7.0, 55.0, 22.0))
+                let afterScroll = sample "String(scrollContent.getBoundingClientRect().top)"
+                doc.Tick(333.0, 222.0, 1.0, 0.0, 0.0) |> ignore
+                doc.Pump()
+                let viewport = sample "String(window.innerWidth) + 'x' + String(window.innerHeight)"
+                let active = sample "document.activeElement === document.body ? 'body' : 'not body'"
+                [ if not clicked.Handled || clicked.Navigate.IsSome then
+                      sprintf "canceled link click should be handled without navigation: %A" clicked
+                  if not key.Handled then
+                      "canceled control-key press was not handled"
+                  if not canceledWheel.Handled || beforeScroll <> afterCancel then
+                      sprintf "canceled wheel should not scroll: before=%A after=%A handled=%b" beforeScroll afterCancel canceledWheel.Handled
+                  if not wheel.Handled || beforeScroll <> Some "48" || afterScroll <> Some "26" then
+                      sprintf "wheel should scroll content by 22px: before=%A after=%A handled=%b" beforeScroll afterScroll wheel.Handled
+                  if viewport <> Some "333x222" then
+                      sprintf "VM viewport did not resize: %A" viewport
+                  if active <> Some "body" then
+                      sprintf "focused input did not return focus to the body on blur: %A" active ])
+      Queries =
+        [ query "#host-click" |> withCount 1 |> withTag "a" |> withAttr "data-click" "ok"
+          query "#host-input" |> withCount 1 |> withTag "input"
+          |> withAttr "data-focusin" "ok" |> withAttr "data-focus" "ok" |> withAttr "data-active" "ok"
+          |> withAttr "data-blur" "ok" |> withAttr "data-paste" "ok"
+          |> withAttr "data-beforeinput" "ok" |> withAttr "data-input" "ok"
+          |> withAttr "data-key" "ok" |> withAttr "data-resize" "333x222;200x120;"
+          |> withAttr "data-custom" "ok" |> withAttr "data-custom-bubbled" "ok"
+          |> withAttr "data-custom-flags" "ok" |> withAttr "data-custom-results" "ok"
+          query "#host-input[data-custom-flags-bubbled]" |> withCount 0
+          query "#host-scroll" |> withCount 1 |> withAttr "data-wheel" "ok" |> withAttr "data-scroll" "ok" ]
+      Pixels =
+        [ pixel "native click paint" 0 0 104 24 (Color.rgba 20uy 180uy 60uy 255uy) 35 700
+          pixel "custom event paint" 0 24 104 24 (Color.rgba 70uy 60uy 210uy 255uy) 35 700 ] }
 
 let private modernQuoteDomComputedStyleFixture =
     { Name = "modern quotelang generic css declaration surface"
@@ -1650,8 +1376,7 @@ let private modernQuoteDomComputedStyleFixture =
       Height = 100
       PumpIterations = 0
       Mode =
-        ModernQuoteDomCore
-          """
+        PageScript """
 var root = document.getElementById('fixture-root');
 var target = document.getElementById('target');
 var inline = document.getElementById('inline-style');
@@ -1715,8 +1440,7 @@ body { margin: 0; background: white; }
         [ query "#fixture-root"
           |> withCount 1
           |> withAttr "data-style-check" "ok" ]
-      Pixels = []
-      Reports = [] }
+      Pixels = [] }
 
 let private modernQuoteDomCanvasFixture =
     { Name = "modern quotelang canvas draws through primitive host boundary"
@@ -1725,8 +1449,7 @@ let private modernQuoteDomCanvasFixture =
       Height = 64
       PumpIterations = 0
       Mode =
-        ModernQuoteDomCore
-          """
+        PageScript """
 var root = document.getElementById('fixture-root');
 var canvas = document.getElementById('fixture-canvas');
 var check = 'ok';
@@ -1759,75 +1482,18 @@ body { margin: 0; background: white; }
           query "#fixture-canvas" |> withCount 1 |> withTag "canvas" ]
       Pixels =
         [ pixel "modern canvas red fillRect" 0 0 32 20 (Color.rgba 255uy 0uy 0uy 255uy) 25 500
-          pixel "modern canvas blue stroke" 34 2 26 24 (Color.rgba 0uy 0uy 255uy 255uy) 35 60 ]
-      Reports = [] }
+          pixel "modern canvas blue stroke" 34 2 26 24 (Color.rgba 0uy 0uy 255uy 255uy) 35 60 ] }
 
-/// P1 thin-DOM probe: a JS script drives the native-enqueue globals
-/// (__domCreateEl/__domSetAttr/__domCreateText/__domAppendChild via DomRing.*
-/// markers -> command ring, no crossing); the action flushes and asserts the
-/// managed Browser.MutableDom tree. End-to-end proof through the real engine.
-let private thinDomProbeFixture =
-    let rec findDivMade (node: Browser.MutableDom.DomNode) =
-        let here =
-            match node.kind with
-            | Browser.MutableDom.ElementNode("div", attrs, _, _) when Map.tryFind "id" attrs = Some "made" ->
-                node.children
-                |> List.exists (fun c ->
-                    match c.kind with
-                    | Browser.MutableDom.TextNode "hello" -> true
-                    | _ -> false)
-            | _ -> false
-        here || (node.children |> List.exists findDivMade)
-    { Name = "thin dom probe (P1 native enqueue)"
-      Html = "<html><body></body></html>"
-      Url = "https://example.test/thin-dom-probe"
-      Width = 200
-      Height = 120
-      Mode =
-        ThinDomProbe(
-            "var id = __domCreateEl('div');\n"
-            + "__domSetAttr(id, 'id', 'made');\n"
-            + "var t = __domCreateText('hello');\n"
-            + "__domAppendChild(id, t);\n"
-            + "__domAppendChild(__domBodyId(), id);\n",
-            fun root ->
-                Browser.DomCommandRing.flush () |> ignore
-                if not (findDivMade root) then
-                    let rec describe (node: Browser.MutableDom.DomNode) =
-                        let self =
-                            match node.kind with
-                            | Browser.MutableDom.ElementNode(tag, attrs, _, _) ->
-                                sprintf "<%s %s>" tag (attrs |> Map.toList |> List.map (fun (k, v) -> sprintf "%s=%A" k v) |> String.concat " ")
-                            | Browser.MutableDom.TextNode text -> sprintf "%A" text
-                            | _ -> "?"
-                        self + "[" + (node.children |> List.map describe |> String.concat ",") + "]"
-                    failwithf "thin probe: <div id='made'>hello</div> not found in tree after flush; tree=%s" (describe root))
-      PumpIterations = 0
-      Queries = []
-      Pixels = []
-      Reports = [] }
-
-/// Thin DOM surface (P1): real DOM API (document.createElement / setAttribute /
-/// createTextNode / appendChild / body / getElementById / querySelector) backed
-/// by the command ring. getElementById/querySelector are managed crossings that
-/// flush first; `data-same`/`data-q` assert wrapper IDENTITY (query result ===
-/// the wrapper that created the node) across the JS-minted-id round trip.
 let private thinDomSurfaceFixture =
-    let rec findById (idVal: string) (node: Browser.MutableDom.DomNode) =
-        let here =
-            match node.kind with
-            | Browser.MutableDom.ElementNode(_, attrs, _, _) when Map.tryFind "id" attrs = Some idVal -> Some node
-            | _ -> None
-        match here with
-        | Some n -> Some n
-        | None -> node.children |> List.tryPick (findById idVal)
-    { Name = "thin dom surface (P1 document API)"
-      Html = "<html><head></head><body><div id='host'></div></body></html>"
+    { Name = "document API mutation, identity and traversal"
+      Html = """<html><head><style>
+#sbox { position: absolute; left: 0; top: 90px; width: 120px; height: 20px; }
+</style></head><body><div id="host"></div></body></html>"""
       Url = "https://example.test/thin-dom-surface"
       Width = 200
       Height = 120
       Mode =
-        ThinDomSurface(
+        PageScript(
             "var d = document.createElement('div');\n"
             + "d.setAttribute('id', 'made');\n"
             + "d.appendChild(document.createTextNode('hello'));\n"
@@ -1843,6 +1509,7 @@ let private thinDomSurfaceFixture =
             + "  && (d.getAttribute('id') === 'made')\n"
             + "  && (d.getAttribute('nope') === null)\n"
             + "  && (d.parentNode === document.body)\n"
+            + "  && (d.childNodes.length === 1 && d.firstChild.nodeType === Node.TEXT_NODE)\n"
             + "  && (document.body.childNodes.length >= 2);\n"
             + "d.setAttribute('data-reads', readsOk ? 'yes' : 'no');\n"
             // Batch 2: fragments, scoped/multi queries, classList, id/className,
@@ -1885,28 +1552,27 @@ let private thinDomSurfaceFixture =
             + "var srcProbe = document.createElement('script');\n"
             + "var srcOk = srcProbe.src === '';\n"
             + "srcProbe.src = '/thin-dom-fixture.js?x=1';\n"
-            + "srcOk = srcOk && srcProbe.src === '/thin-dom-fixture.js?x=1' && srcProbe.getAttribute('src') === '/thin-dom-fixture.js?x=1';\n"
+            + "srcOk = srcOk && srcProbe.src === new URL('/thin-dom-fixture.js?x=1', document.URL).href && srcProbe.getAttribute('src') === '/thin-dom-fixture.js?x=1';\n"
+            + "srcProbe.setAttribute('src', '');\n"
+            + "srcOk = srcOk && srcProbe.src === new URL('', document.baseURI).href;\n"
+            + "srcProbe.removeAttribute('src');\n"
+            + "srcOk = srcOk && srcProbe.src === '';\n"
             + "list.setAttribute('data-src', srcOk ? 'y' : 'n');\n"
             + "var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');\n"
             + "var use = document.createElementNS('http://www.w3.org/2000/svg', 'use');\n"
-            + "use.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#thin-shape');\n"
+            + "var xlink = 'http://www.w3.org/1999/xlink';\n"
+            + "use.setAttributeNS(xlink, 'xlink:href', '#thin-shape');\n"
             + "var nsOk = svg.namespaceURI === 'http://www.w3.org/2000/svg'\n"
             + "  && svg.localName === 'svg' && svg.prefix === null\n"
-            + "  && use.getAttribute('href') === '#thin-shape'\n"
-            + "  && use.getAttributeNS('http://www.w3.org/1999/xlink', 'href') === '#thin-shape'\n"
-            + "  && use.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')\n"
+            + "  && use.getAttribute('href') === null && use.getAttribute('xlink:href') === '#thin-shape'\n"
+            + "  && use.getAttributeNS(xlink, 'href') === '#thin-shape'\n"
+            + "  && use.hasAttributeNS(xlink, 'href')\n"
             + "  && use.setAttributeNS === Element.prototype.setAttributeNS;\n"
+            + "use.setAttribute('href', '#plain-shape');\n"
+            + "use.removeAttributeNS(xlink, 'href');\n"
+            + "nsOk = nsOk && !use.hasAttributeNS(xlink, 'href')\n"
+            + "  && use.getAttribute('xlink:href') === null && use.getAttribute('href') === '#plain-shape';\n"
             + "list.setAttribute('data-ns', nsOk ? 'y' : 'n');\n"
-            + "var ok2 = list.getAttribute('data-qsa') === '2' && list.getAttribute('data-tags') === '2'\n"
-            + "  && list.getAttribute('data-qsid') === 'y' && list.getAttribute('data-cl1') === 'y'\n"
-            + "  && list.getAttribute('data-cl2') === 'n' && list.getAttribute('data-de') === 'y'\n"
-            + "  && list.getAttribute('data-head') === 'y' && list.getAttribute('data-id0') === 'y'\n"
-            + "  && list.getAttribute('data-id1') === 'y' && list.getAttribute('data-cn') === 'y'\n"
-            + "  && list.getAttribute('data-match') === 'y'\n"
-            + "  && list.getAttribute('data-loc') === 'y' && list.getAttribute('data-src') === 'y'\n"
-            + "  && list.getAttribute('data-ns') === 'y' && list.getAttribute('data-docnode') === 'y'\n"
-            + "  && list.getAttribute('data-vis') === 'y';\n"
-            + "list.setAttribute('data-batch2', ok2 ? 'yes' : 'no');\n"
             + "var box = document.createElement('div'); box.setAttribute('id', 'box');\n"
             + "box.innerHTML = '<span class=\"inner\">hi</span><b>bold</b>';\n"
             + "document.body.appendChild(box);\n"
@@ -1939,192 +1605,73 @@ let private thinDomSurfaceFixture =
             + "Node.prototype.appendChild = function (c) { sawPatch = 'yes'; return origAppend.call(this, c); };\n"
             + "sbox.appendChild(document.createTextNode('patched-append'));\n"
             + "Node.prototype.appendChild = origAppend;\n"
-            + "sbox.setAttribute('data-proto-detail', 'inst=' + inst + ',patched=' + patched + ',saw=' + sawPatch);\n"
             + "sbox.setAttribute('data-proto', (inst && patched && sawPatch === 'yes') ? 'yes' : 'no');\n"
-            // Batch 5: shadow roots through the thin wrappers (Polymer selector
-            // decorators query these roots for stamped template refs).
+            // Shadow roots used by Polymer selector decorators to query stamped template refs.
             + "var shost = document.createElement('div'); shost.setAttribute('id', 'thin-shadow-host'); document.body.appendChild(shost);\n"
             + "var sroot = shost.attachShadow({mode: 'open'});\n"
             + "var schild = document.createElement('span'); schild.setAttribute('id', 'thin-shadow-child'); sroot.appendChild(schild);\n"
             + "var shInstDf = sroot instanceof DocumentFragment;\n"
             + "var shInstSr = sroot instanceof ShadowRoot;\n"
-            + "var shProtoSr = Object.getPrototypeOf(sroot) === ShadowRoot.prototype;\n"
             + "var shInst = shInstDf && shInstSr;\n"
             + "var shHost = sroot.host === shost && sroot.mode === 'open' && shost.shadowRoot === sroot;\n"
             + "var shParentNode = schild.parentNode === sroot;\n"
             + "var shRootNode = schild.getRootNode() === sroot;\n"
             + "var shParent = shParentNode && shRootNode;\n"
             + "var shQuery = sroot.querySelector('#thin-shadow-child') === schild && shost.querySelector('#thin-shadow-child') === null;\n"
-            + "sbox.setAttribute('data-shadow-detail', 'df=' + shInstDf + ',sr=' + shInstSr + ',proto=' + shProtoSr + ',host=' + shHost + ',parentNode=' + shParentNode + ',rootNode=' + shRootNode + ',query=' + shQuery);\n"
-            + "sbox.setAttribute('data-shadow', (shInst && shHost && shParent && shQuery) ? 'yes' : 'no');\n"
-            // Polyfill-prerequisite probe (diagnostic, reported not asserted):
-            // y=ok, n=falsy, e=threw.
-            + "function __p(fn) { try { return fn() ? 'y' : 'n'; } catch (e) { return 'e'; } }\n"
-            + "var probes = 'gcs:' + __p(function(){ return typeof window.getComputedStyle === 'function'; })\n"
-            + "  + ',gcsCall:' + __p(function(){ var s = window.getComputedStyle(document.documentElement); return s && s.getPropertyValue('color') !== undefined; })\n"
-            + "  + ',impl:' + __p(function(){ return !!document.implementation; })\n"
-            + "  + ',tw:' + __p(function(){ return typeof document.createTreeWalker === 'function'; })\n"
-            + "  + ',ce:' + __p(function(){ return typeof customElements !== 'undefined' && !!customElements; })\n"
-            + "  + ',mo:' + __p(function(){ return typeof MutationObserver === 'function'; })\n"
-            + "  + ',gopd:' + __p(function(){ var dd = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML'); return !!(dd && dd.get); })\n"
-            + "  + ',raf:' + __p(function(){ return typeof requestAnimationFrame === 'function'; })\n"
-            + "  + ',perf:' + __p(function(){ return !!(window.performance && window.performance.now); })\n"
-            + "  + ',cens:' + __p(function(){ return typeof document.createElementNS === 'function'; })\n"
-            + "  + ',ccom:' + __p(function(){ return typeof document.createComment === 'function'; })\n"
-            + "  + ',anim:' + __p(function(){ return typeof sbox.animate === 'function'; })\n"
-            + "  + ',shadow:' + __p(function(){ return typeof sbox.attachShadow === 'function'; })\n"
-            + "  + ',cs:' + __p(function(){ return 'currentScript' in document; })\n"
-            + "  + ',ready:' + __p(function(){ return typeof document.readyState === 'string'; })\n"
-            + "  + ',cookie:' + __p(function(){ return typeof document.cookie === 'string'; });\n"
-            + "sbox.setAttribute('data-probes', probes);\n",
-            fun _bridge root ->
-                Browser.DomCommandRing.flush () |> ignore
-                match findById "made" root with
-                | Some made ->
-                    (match made.kind with
-                     | Browser.MutableDom.ElementNode(tag, attrs, _, _) ->
-                         if tag <> "div" then failwithf "thin surface: tag=%s" tag
-                         if Map.tryFind "data-same" attrs <> Some "yes" then
-                             failwithf "thin surface: identity broken (data-same=%A)" (Map.tryFind "data-same" attrs)
-                         if Map.tryFind "data-q" attrs <> Some "yes" then
-                             failwithf "thin surface: querySelector identity broken (data-q=%A)" (Map.tryFind "data-q" attrs)
-                         if Map.tryFind "data-reads" attrs <> Some "yes" then
-                             failwithf "thin surface: read delegates broken (data-reads=%A)" (Map.tryFind "data-reads" attrs)
-                         let textOk =
-                             made.children
-                             |> List.exists (fun c -> match c.kind with Browser.MutableDom.TextNode "replaced" -> true | _ -> false)
-                         if not textOk then failwith "thin surface: textContent setter didn't replace text child"
-                         if made.parent |> Option.isNone then failwith "thin surface: div detached"
-                     | _ -> failwith "thin surface: #made is not an element")
-                    match findById "host" root with
-                    | Some host ->
-                        (match host.kind with
-                         | Browser.MutableDom.ElementNode(_, attrs, _, _) when Map.tryFind "data-found" attrs = Some "yes" -> ()
-                         | _ -> failwith "thin surface: parsed-tree node (#host) not reachable via getElementById")
-                    | None -> failwith "thin surface: #host vanished"
-                    (match findById "list" root with
-                     | Some list ->
-                         (match list.kind with
-                          | Browser.MutableDom.ElementNode(_, attrs, _, _) ->
-                              if Map.tryFind "data-batch2" attrs <> Some "yes" then
-                                  let probe k = Map.tryFind k attrs |> Option.defaultValue "?"
-                                  failwithf "thin surface: batch2 broken (qsa=%s tags=%s qsid=%s cl1=%s cl2=%s de=%s head=%s loc=%s docnode=%s vis=%s id0=%s id1=%s cn=%s match=%s src=%s ns=%s)"
-                                      (probe "data-qsa") (probe "data-tags") (probe "data-qsid") (probe "data-cl1") (probe "data-cl2")
-                                      (probe "data-de") (probe "data-head") (probe "data-loc") (probe "data-docnode") (probe "data-vis") (probe "data-id0") (probe "data-id1") (probe "data-cn")
-                                      (probe "data-match") (probe "data-src") (probe "data-ns")
-                              if list.children.Length <> 1 then
-                                  failwithf "thin surface: fragment/removeChild broken (li count=%d, expected 1 after removeChild)" list.children.Length
-                          | _ -> failwith "thin surface: #list not an element")
-                     | None -> failwith "thin surface: #list missing")
-                    (match findById "box" root with
-                     | Some box ->
-                         (match box.kind with
-                          | Browser.MutableDom.ElementNode(_, attrs, _, _) ->
-                              if Map.tryFind "data-ih" attrs <> Some "yes" then
-                                  failwithf "thin surface: innerHTML broken (data-ih=%A)" (Map.tryFind "data-ih" attrs)
-                          | _ -> failwith "thin surface: #box not an element")
-                     | None -> failwith "thin surface: #box missing")
-                    (match findById "sbox" root with
-                     | Some sbox ->
-                         (match sbox.kind with
-                          | Browser.MutableDom.ElementNode(_, attrs, styles, _) ->
-                              if Map.tryFind "data-batch3" attrs <> Some "yes" then
-                                  failwithf "thin surface: batch3 (style/node basics/removeChild) broken (data-batch3=%A)" (Map.tryFind "data-batch3" attrs)
-                              if Map.tryFind "background-color" styles <> Some "red" then
-                                  failwithf "thin surface: style not applied managed-side (styles=%A)" (Map.toList styles)
-                              if Map.tryFind "data-proto" attrs <> Some "yes" then
-                                  failwithf "thin surface: ctor globals / prototype chain broken (data-proto=%A detail=%A)" (Map.tryFind "data-proto" attrs) (Map.tryFind "data-proto-detail" attrs)
-                              if Map.tryFind "data-shadow" attrs <> Some "yes" then
-                                  failwithf "thin surface: shadow root surface broken (data-shadow=%A detail=%A)" (Map.tryFind "data-shadow" attrs) (Map.tryFind "data-shadow-detail" attrs)
-                              eprintfn "[thin-probes] %s" (Map.tryFind "data-probes" attrs |> Option.defaultValue "?")
-                              let textOk =
-                                  sbox.children |> List.exists (fun c ->
-                                      match c.kind with Browser.MutableDom.TextNode "patched-append" -> true | _ -> false)
-                              if not textOk then failwith "thin surface: patched appendChild didn't delegate to original"
-                          | _ -> failwith "thin surface: #sbox not an element")
-                     | None -> failwith "thin surface: #sbox missing")
-                | None -> failwith "thin surface: #made not found after flush")
+            + "sbox.setAttribute('data-shadow', (shInst && shHost && shParent && shQuery) ? 'yes' : 'no');\n")
       PumpIterations = 0
-      Queries = []
-      Pixels = []
-      Reports = [] }
+      Queries =
+        [ query "body > #made" |> withCount 1 |> withTag "div" |> withText "replaced"
+          |> withAttr "data-same" "yes" |> withAttr "data-q" "yes" |> withAttr "data-reads" "yes"
+          query "#host" |> withCount 1 |> withAttr "data-found" "yes"
+          query "#list" |> withCount 1
+          |> withAttr "data-qsa" "2" |> withAttr "data-tags" "2"
+          |> withAttr "data-qsid" "y" |> withAttr "data-cl1" "y" |> withAttr "data-cl2" "n"
+          |> withAttr "data-de" "y" |> withAttr "data-head" "y"
+          |> withAttr "data-id0" "y" |> withAttr "data-id1" "y" |> withAttr "data-cn" "y"
+          |> withAttr "data-match" "y" |> withAttr "data-loc" "y" |> withAttr "data-src" "y"
+          |> withAttr "data-ns" "y" |> withAttr "data-docnode" "y" |> withAttr "data-vis" "y"
+          query "#list > li" |> withCount 1
+          query "#box" |> withCount 1 |> withAttr "data-ih" "yes"
+          query "#sbox" |> withCount 1 |> withText "patched-append"
+          |> withAttr "data-batch3" "yes" |> withAttr "data-proto" "yes" |> withAttr "data-shadow" "yes" ]
+      Pixels = [ pixel "inline background reaches paint" 0 90 120 20 (Color.rgba 255uy 0uy 0uy 255uy) 20 1300 ] }
 
-/// P2 lifecycle: churn 30k detached wrappers (no JS refs -> dead young), force a
-/// minor GC (collector's weak-table cleaner clears their entries and batches the
-/// ids into the drop ring), flush (managed reclaims detached-AND-dropped registry
-/// entries). Asserts the registry shrinks back to the survivors and that the kept
-/// wrapper's identity survives GC moves (weak entry forwarded, f === keeper).
-let private thinDomLifecycleFixture =
-    let rec findById (idVal: string) (node: Browser.MutableDom.DomNode) =
-        let here =
-            match node.kind with
-            | Browser.MutableDom.ElementNode(_, attrs, _, _) when Map.tryFind "id" attrs = Some idVal -> Some node
-            | _ -> None
-        match here with
-        | Some n -> Some n
-        | None -> node.children |> List.tryPick (findById idVal)
-    { Name = "thin dom lifecycle (P2 GC cleaner + reclaim)"
+let private domWrapperLifecycleFixture =
+    { Name = "document wrapper preserves identity across minor GC"
       Html = "<html><body></body></html>"
-      Url = "https://example.test/thin-dom-lifecycle"
+      Url = "https://example.test/dom-fixture/wrapper-lifecycle"
       Width = 200
       Height = 120
       Mode =
-        ThinDomSurface(
-            "var keeper = document.createElement('div');\n"
-            + "keeper.setAttribute('id', 'keeper');\n"
-            + "document.body.appendChild(keeper);\n"
-            + "for (var i = 0; i < 30000; i++) { document.createElement('span'); }\n"
-            + "var f = document.getElementById('keeper');\n"
-            + "f.setAttribute('data-same', f === keeper ? 'yes' : 'no');\n",
-            fun _bridge root ->
-                Browser.DomCommandRing.flush () |> ignore          // apply remaining creates
-                let before = Browser.DomCommandRing.registryCount ()
-                Js.Compile.Compile.forceMinorGcForTesting ()       // span wrappers die -> drop ring
-                Browser.DomCommandRing.flush () |> ignore          // process drops -> reclaim
-                let after = Browser.DomCommandRing.registryCount ()
-                // NOTE: `before` may already be small — script-time GCs plus the
-                // mid-script getElementById flush reclaim spans early (desired).
-                if after > 20 then
-                    failwithf "thin lifecycle: registry not reclaimed (before=%d after=%d)" before after
-                match findById "keeper" root with
-                | Some keeper ->
-                    (match keeper.kind with
-                     | Browser.MutableDom.ElementNode(_, attrs, _, _) ->
-                         if Map.tryFind "data-same" attrs <> Some "yes" then
-                             failwithf "thin lifecycle: identity across GC broken (data-same=%A)" (Map.tryFind "data-same" attrs)
-                     | _ -> failwith "thin lifecycle: keeper not an element")
-                    if keeper.parent |> Option.isNone then failwith "thin lifecycle: keeper detached"
-                | None -> failwith "thin lifecycle: keeper missing after reclaim")
+        AfterMinorGc(
+            """
+var keeper = document.createElement('div');
+keeper.id = 'keeper';
+document.body.appendChild(keeper);
+for (var i = 0; i < 30000; i++) document.createElement('span');
+""",
+            """
+var found = document.getElementById('keeper');
+found.setAttribute('data-same', found === keeper ? 'yes' : 'no');
+'ok';
+"""
+        )
       PumpIterations = 0
-      Queries = []
-      Pixels = []
-      Reports = [] }
+      Queries = [ query "body > #keeper" |> withCount 1 |> withAttr "data-same" "yes" ]
+      Pixels = [] }
 
-/// P3 events: a real ring-dispatched click on a thin wrapper. Script registers a
-/// listener via the delegated legacy EventTarget machinery (hidden-slot storage on
-/// the THIN wrapper + pin); the action sends a mouse event through the actual
-/// shared-memory ring (sendMouseEvent) and pumps. The dispatch thunk resolves the
-/// target through the thin nodeForHandle override (handle -> registry id -> weak
-/// cache -> the SAME wrapper the script used), fires the listener, which mutates
-/// via the command ring; the pump-end flush applies it.
-let private thinDomEventsFixture =
-    let rec findById (idVal: string) (node: Browser.MutableDom.DomNode) =
-        let here =
-            match node.kind with
-            | Browser.MutableDom.ElementNode(_, attrs, _, _) when Map.tryFind "id" attrs = Some idVal -> Some node
-            | _ -> None
-        match here with
-        | Some n -> Some n
-        | None -> node.children |> List.tryPick (findById idVal)
-    { Name = "thin dom events (P3 ring click dispatch)"
+let private domClickDelegationFixture =
+    { Name = "native click dispatch and document delegation"
       Html = "<html><body></body></html>"
       Url = "https://example.test/thin-dom-events"
       Width = 200
       Height = 120
       Mode =
-        ThinDomSurface(
+        PageScriptWithActions(
             "var btn = document.createElement('button');\n"
             + "btn.setAttribute('id', 'btn');\n"
+            + "btn.style.cssText = 'position: absolute; left: 0; top: 0; width: 60px; height: 30px';\n"
             + "document.body.appendChild(btn);\n"
             + "btn.addEventListener('click', function (ev) {\n"
             + "  btn.setAttribute('data-clicked', ev && ev.type === 'click' ? 'yes' : 'typeless');\n"
@@ -2148,205 +1695,103 @@ let private thinDomEventsFixture =
             + "btn.dispatchEvent(new Event('probe2', { bubbles: true }));\n"
             + "btn.setAttribute('data-bubble', bubbled);\n"
             + "btn.setAttribute('data-bubble-body', bodyBubbled);\n",
-            fun bridge root ->
-                Browser.DomCommandRing.flush () |> ignore
-                match findById "btn" root with
-                | Some btnNode ->
-                    let handle = bridge.Handles.GetOrAllocate btnNode
-                    // subType 4 dispatches as "click" (1=mousedown, 2=mouseup, 3=mousemove, 5=dblclick).
-                    Browser.NativeBridge.sendMouseEvent bridge.Region 4us 1 handle handle 1.0f 1.0f 0us 0us |> ignore
-                    App.BrowserDomBridge.runTick ()
-                    Browser.DomCommandRing.flush () |> ignore
-                    (match btnNode.kind with
-                     | Browser.MutableDom.ElementNode(_, attrs, _, _) ->
-                         (match Map.tryFind "data-clicked" attrs with
-                          | Some "yes" -> ()
-                          | other ->
-                              failwithf "thin events: click listener did not fire (data-clicked=%A winadd=%A direct=%A err=%A)"
-                                  other (Map.tryFind "data-winadd" attrs) (Map.tryFind "data-direct" attrs) (Map.tryFind "data-err" attrs))
-                         match Map.tryFind "data-delegated" attrs with
-                         | Some "yes" -> ()
-                         | other ->
-                             failwithf "thin events: document delegation (bubble) broken (data-delegated=%A parent=%A jsbubble=%A bodyBubble=%A evb=%A dbg=%A)"
-                                 other (Map.tryFind "data-parent" attrs) (Map.tryFind "data-bubble" attrs)
-                                 (Map.tryFind "data-bubble-body" attrs) (Map.tryFind "data-evb" attrs)
-                                 (Map.tryFind "data-dbg" attrs)
-                     | _ -> failwith "thin events: btn not an element")
-                | None -> failwith "thin events: btn missing after flush")
+            fun doc ->
+                doc.Input(Browser.VmWire.PointerDown(5.0, 5.0)) |> ignore
+                doc.Input(Browser.VmWire.PointerUp(5.0, 5.0)) |> ignore
+                [])
       PumpIterations = 0
-      Queries = []
-      Pixels = []
-      Reports = [] }
+      Queries =
+        [ query "#btn" |> withCount 1 |> withTag "button"
+          |> withAttr "data-clicked" "yes" |> withAttr "data-delegated" "yes"
+          |> withAttr "data-winadd" "y" |> withAttr "data-direct" "yes"
+          |> withAttr "data-parent" "y" |> withAttr "data-evb" "y"
+          |> withAttr "data-bubble" "yes" |> withAttr "data-bubble-body" "yes"
+          query "#btn[data-err]" |> withCount 0 ]
+      Pixels = [] }
 
-/// P3 custom-elements interop: the legacy CustomElementRegistry walks managed
-/// handles, but thin-DOM page code sees ring-cached wrappers. Defining a custom
-/// element must upgrade that SAME thin wrapper rather than a parallel legacy
-/// wrapper, or parsed YouTube shells (`ytd-app`) never become component
-/// instances.
-let private thinDomCustomElementsFixture =
-    let rec findById (idVal: string) (node: Browser.MutableDom.DomNode) =
-        let here =
-            match node.kind with
-            | Browser.MutableDom.ElementNode(_, attrs, _, _) when Map.tryFind "id" attrs = Some idVal -> Some node
-            | _ -> None
-        match here with
-        | Some n -> Some n
-        | None -> node.children |> List.tryPick (findById idVal)
-    { Name = "thin dom custom elements upgrade parsed wrapper"
+let private domCustomElementsFixture =
+    { Name = "custom elements upgrade existing wrappers"
       Html = "<html><body><x-thin-ce id='thin-ce'></x-thin-ce><x-thin-disabled-ce id='thin-disabled-ce' disable-upgrade data-watch='before'></x-thin-disabled-ce></body></html>"
       Url = "https://example.test/thin-dom-custom-elements"
       Width = 200
       Height = 120
       Mode =
-        ThinDomSurface(
+        PageScript(
             "var before = document.getElementById('thin-ce');\n"
-            + "function XThinCe() {\n"
-            + "  this.setAttribute('data-ctor', 'yes');\n"
-            + "  this.setAttribute('data-same', this === before ? 'yes' : 'no');\n"
-            + "  return this;\n"
+            + "class XThinCe extends HTMLElement {\n"
+            + "  constructor() {\n"
+            + "    super();\n"
+            + "    this.constructed = true;\n"
+            + "    this.sameWrapperAtConstruction = this === before;\n"
+            + "  }\n"
+            + "  connectedCallback() {\n"
+            + "    this.setAttribute('data-ctor', this.constructed ? 'yes' : 'no');\n"
+            + "    this.setAttribute('data-same', this.sameWrapperAtConstruction ? 'yes' : 'no');\n"
+            + "    this.setAttribute('data-connected', String(this.isConnected));\n"
+            + "  }\n"
             + "}\n"
-            + "XThinCe.prototype = Object.create(HTMLElement.prototype);\n"
-            + "XThinCe.prototype.constructor = XThinCe;\n"
-            + "XThinCe.prototype.connectedCallback = function () { this.setAttribute('data-connected', String(this.isConnected)); };\n"
             + "customElements.define('x-thin-ce', XThinCe);\n"
             + "var after = document.getElementById('thin-ce');\n"
             + "after.setAttribute('data-inst', after instanceof XThinCe ? 'yes' : 'no');\n"
             + "after.setAttribute('data-same-wrapper', after === before ? 'yes' : 'no');\n"
             + "var made = document.createElement('x-thin-ce');\n"
             + "made.id = 'made-ce';\n"
+            + "made.setAttribute('data-made-inst', made instanceof XThinCe && made.constructed ? 'yes' : 'no');\n"
             + "document.body.appendChild(made);\n"
-            + "made.setAttribute('data-made-inst', made instanceof XThinCe ? 'yes' : 'no');\n"
             + "var htmlHost = document.createElement('div');\n"
             + "htmlHost.id = 'html-host';\n"
             + "document.body.appendChild(htmlHost);\n"
             + "htmlHost.innerHTML = '<x-thin-ce id=\"html-ce\"></x-thin-ce>';\n"
             + "var htmlCe = document.getElementById('html-ce');\n"
             + "htmlCe.setAttribute('data-html-inst', htmlCe instanceof XThinCe ? 'yes' : 'no');\n"
-            + "function XThinDisabledCe() {\n"
-            + "  this.__isUpgradeDisabled = this.hasAttribute('disable-upgrade');\n"
-            + "  this.__needsAttributesAtConnected = true;\n"
-            + "  this.setAttribute('data-disabled-ctor', 'yes');\n"
-            + "}\n"
-            + "XThinDisabledCe.observedAttributes = ['disable-upgrade', 'data-watch'];\n"
-            + "XThinDisabledCe.prototype = Object.create(HTMLElement.prototype);\n"
-            + "XThinDisabledCe.prototype.constructor = XThinDisabledCe;\n"
-            + "XThinDisabledCe.prototype.created = function () {\n"
-            + "  this.hostElement = this;\n"
-            + "  this.polymerController = this;\n"
-            + "  this.setAttribute('data-created', 'yes');\n"
-            + "};\n"
-            + "XThinDisabledCe.prototype._takeAttributes = function () {\n"
-            + "  this.setAttribute('data-take', String(this.hostElement.attributes.length));\n"
-            + "};\n"
-            + "XThinDisabledCe.prototype.connectedCallback = function () {\n"
-            + "  if (this.__needsAttributesAtConnected) this._takeAttributes();\n"
-            + "  if (this.__isUpgradeDisabled) { this.setAttribute('data-disabled-connected', 'bad'); return; }\n"
-            + "  this.setAttribute('data-disabled-connected', 'yes');\n"
-            + "};\n"
-            + "XThinDisabledCe.prototype.attributeChangedCallback = function (name, oldValue, newValue) {\n"
-            + "  if (name === 'disable-upgrade' && this.__isUpgradeDisabled && newValue === null) {\n"
-            + "    this.created();\n"
-            + "    this.__isUpgradeDisabled = false;\n"
-            + "    if (this.isConnected) this.connectedCallback();\n"
+            + "class XThinDisabledCe extends HTMLElement {\n"
+            + "  constructor() {\n"
+            + "    super();\n"
+            + "    this.constructed = true;\n"
+            + "    this.upgradeDisabled = false;\n"
             + "  }\n"
-            + "};\n"
+            + "  static get observedAttributes() { return ['disable-upgrade', 'data-watch']; }\n"
+            + "  created() {\n"
+            + "    this.hostElement = this;\n"
+            + "    this.setAttribute('data-created', 'yes');\n"
+            + "  }\n"
+            + "  _takeAttributes() {\n"
+            + "    this.setAttribute('data-take', String(this.hostElement.attributes.length));\n"
+            + "  }\n"
+            + "  connectedCallback() {\n"
+            + "    if (this.upgradeDisabled) { this.suppressedConnection = true; return; }\n"
+            + "    this._takeAttributes();\n"
+            + "    this.setAttribute('data-disabled-ctor', this.constructed ? 'yes' : 'no');\n"
+            + "    this.setAttribute('data-disabled-connected', 'yes');\n"
+            + "  }\n"
+            + "  attributeChangedCallback(name, oldValue, newValue) {\n"
+            + "    if (name !== 'disable-upgrade') return;\n"
+            + "    this.upgradeDisabled = newValue !== null;\n"
+            + "    if (!this.upgradeDisabled && oldValue !== null) {\n"
+            + "      this.created();\n"
+            + "      if (this.isConnected) this.connectedCallback();\n"
+            + "    }\n"
+            + "  }\n"
+            + "}\n"
             + "customElements.define('x-thin-disabled-ce', XThinDisabledCe);\n"
             + "var disabledCe = document.getElementById('thin-disabled-ce');\n"
-            + "disabledCe.setAttribute('data-disabled-before', disabledCe.hasAttribute('data-disabled-connected') ? 'bad' : 'yes');\n"
+            + "disabledCe.setAttribute('data-disabled-before', disabledCe.suppressedConnection && !disabledCe.hasAttribute('data-disabled-connected') && !disabledCe.hasAttribute('data-take') ? 'yes' : 'bad');\n"
             + "disabledCe.removeAttribute('disable-upgrade');\n"
-            + "disabledCe.setAttribute('data-disabled-inst', disabledCe instanceof XThinDisabledCe ? 'yes' : 'no');\n",
-            fun _bridge root ->
-                Browser.DomCommandRing.flush () |> ignore
-                let assertElement id check =
-                    match findById id root with
-                    | Some host ->
-                        match host.kind with
-                        | Browser.MutableDom.ElementNode(_, attrs, _, _) -> check attrs
-                        | _ -> failwithf "thin custom-elements: #%s not an element" id
-                    | None -> failwithf "thin custom-elements: #%s missing" id
-                assertElement "thin-ce" (fun attrs ->
-                    let attr name = Map.tryFind name attrs
-                    if attr "data-inst" <> Some "yes"
-                       || attr "data-ctor" <> Some "yes"
-                       || attr "data-connected" <> Some "true"
-                       || attr "data-same" <> Some "yes"
-                       || attr "data-same-wrapper" <> Some "yes" then
-                        failwithf "thin custom-elements parsed upgrade broken attrs=%A" (Map.toList attrs))
-                assertElement "made-ce" (fun attrs ->
-                    let attr name = Map.tryFind name attrs
-                    if attr "data-made-inst" <> Some "yes"
-                       || attr "data-ctor" <> Some "yes"
-                       || attr "data-connected" <> Some "true" then
-                        failwithf "thin custom-elements append upgrade broken attrs=%A" (Map.toList attrs))
-                assertElement "html-ce" (fun attrs ->
-                    let attr name = Map.tryFind name attrs
-                    if attr "data-html-inst" <> Some "yes"
-                       || attr "data-ctor" <> Some "yes"
-                       || attr "data-connected" <> Some "true" then
-                        failwithf "thin custom-elements innerHTML upgrade broken attrs=%A" (Map.toList attrs))
-                assertElement "thin-disabled-ce" (fun attrs ->
-                    let attr name = Map.tryFind name attrs
-                    if attr "data-disabled-inst" <> Some "yes"
-                       || attr "data-disabled-ctor" <> Some "yes"
-                       || attr "data-disabled-before" <> Some "yes"
-                       || attr "data-created" <> Some "yes"
-                       || attr "data-disabled-connected" <> Some "yes"
-                       || Option.isNone (attr "data-take")
-                       || Option.isSome (attr "disable-upgrade") then
-                        failwithf "thin custom-elements disable-upgrade deferral broken attrs=%A" (Map.toList attrs)))
+            + "disabledCe.setAttribute('data-disabled-inst', disabledCe instanceof XThinDisabledCe ? 'yes' : 'no');\n")
       PumpIterations = 0
-      Queries = []
-      Pixels = []
-      Reports = [] }
-
-/// TEMPORARY diagnostic: run the real webcomponents-sd polyfill (or a bisected
-/// prefix at /tmp/webcomponents-sd.js) inside the thin DOM to localize the YT
-/// polyfill failure. Reports; never fails the suite. Delete when YT boots.
-let private thinDomPolyfillDiagFixture =
-    let polyfill =
-        try System.IO.File.ReadAllText "/tmp/webcomponents-sd.js" with _ -> ""
-    { Name = "thin dom polyfill diag (webcomponents-sd)"
-      Html = "<html><head></head><body></body></html>"
-      Url = "https://example.test/thin-dom-polyfill"
-      Width = 100
-      Height = 60
-      Mode =
-        ThinDomSurface(
-            (if polyfill = "" then "/* no polyfill file; skipped */"
-             else
-                // Diag-env shims for globals the TEST install omits but the real
-                // browser provides (network runtime not installed in ForTest).
-                "try {\n"
-                + "if (typeof XMLHttpRequest === 'undefined') { window.XMLHttpRequest = function () { this.readyState = 0; }; window.XMLHttpRequest.prototype = { open: function () {}, send: function () {}, setRequestHeader: function () {}, abort: function () {}, addEventListener: function () {}, getResponseHeader: function () { return null; } }; }\n"
-                + polyfill
-                + "\ndocument.body.setAttribute('data-sd', 'loaded');\n} catch (e) { document.body.setAttribute('data-sd', 'threw: ' + e.message + ' mg=' + e.missingGlobalName); }"),
-            fun _bridge root ->
-                Browser.DomCommandRing.flush () |> ignore
-                let rec findBody (n: Browser.MutableDom.DomNode) =
-                    match n.kind with
-                    | Browser.MutableDom.ElementNode("body", _, _, _) -> Some n
-                    | _ -> n.children |> List.tryPick findBody
-                match findBody root with
-                | Some body ->
-                    (match body.kind with
-                     | Browser.MutableDom.ElementNode(_, attrs, _, _) ->
-                         eprintfn "[polyfill-diag] data-sd=%s retAddr=0x%X propHash=0x%X reason=%d aux=0x%X callSite=0x%X"
-                             (Map.tryFind "data-sd" attrs |> Option.defaultValue "NONE" |> fun s -> s.Replace("\n", "\\n"))
-                             (Js.IR.LowCodeGen.getTypeErrorRetAddr())
-                             (Js.IR.LowCodeGen.getTypeErrorPropHash())
-                             (Js.IR.LowCodeGen.getTypeErrorReason())
-                             (Js.IR.LowCodeGen.getTypeErrorAux())
-                             (Js.IR.LowCodeGen.getTypeErrorCallSite())
-                         let h = Js.IR.LowCodeGen.getTypeErrorPropHash()
-                         if h <> 0L then
-                             eprintfn "[polyfill-diag] propName=%s"
-                                 (Js.Runtime.StructuredClone.tryGetPropertyName h |> Option.defaultValue "?")
-                     | _ -> ())
-                | None -> eprintfn "[polyfill-diag] no body")
-      PumpIterations = 0
-      Queries = []
-      Pixels = []
-      Reports = [] }
+      Queries =
+        [ query "#thin-ce" |> withCount 1 |> withTag "x-thin-ce"
+          |> withAttr "data-inst" "yes" |> withAttr "data-ctor" "yes" |> withAttr "data-connected" "true"
+          |> withAttr "data-same" "yes" |> withAttr "data-same-wrapper" "yes"
+          query "#made-ce" |> withCount 1 |> withTag "x-thin-ce"
+          |> withAttr "data-made-inst" "yes" |> withAttr "data-ctor" "yes" |> withAttr "data-connected" "true"
+          query "#html-ce" |> withCount 1 |> withTag "x-thin-ce"
+          |> withAttr "data-html-inst" "yes" |> withAttr "data-ctor" "yes" |> withAttr "data-connected" "true"
+          query "#thin-disabled-ce[data-take]:not([disable-upgrade])" |> withCount 1 |> withTag "x-thin-disabled-ce"
+          |> withAttr "data-disabled-inst" "yes" |> withAttr "data-disabled-ctor" "yes"
+          |> withAttr "data-disabled-before" "yes" |> withAttr "data-created" "yes" |> withAttr "data-take" "4"
+          |> withAttr "data-disabled-connected" "yes" ]
+      Pixels = [] }
 
 let private thinDomImageDataScript = """
 var retainedImage = (function () {
@@ -2378,8 +1823,10 @@ var retainedImage = (function () {
 """
 
 let private thinDomImageDataLater = """
-if (retainedImage.data[7] === 187 && retainedImage.data.byteOffset === 4)
-    document.body.setAttribute('data-pixels', 'retained');
+if (retainedImage.data[7] !== 187 || retainedImage.data.byteOffset !== 4)
+    throw new Error('ImageData view did not survive minor GC');
+document.body.setAttribute('data-pixels', 'retained');
+'ok';
 """
 
 let private thinDomImageDataFixture =
@@ -2388,68 +1835,24 @@ let private thinDomImageDataFixture =
       Url = "https://example.test/image-data"
       Width = 100
       Height = 100
-      Mode = ThinDomSurfaceThenScript(thinDomImageDataScript, thinDomImageDataLater)
+      Mode = AfterMinorGc(thinDomImageDataScript, thinDomImageDataLater)
       PumpIterations = 0
       Queries = [ query "body" |> withAttr "data-pixels" "retained" ]
-      Pixels = []
-      Reports = [] }
+      Pixels = [] }
 
 let private fixtures =
     [ fullBrowserAsyncMutationFixture
       modernQuoteDomMutationFixture
       hostDomMutationAndQueryFixture
       modernQuoteDomSurfaceFixture
+      domHostEventsFixture
       modernQuoteDomComputedStyleFixture
       modernQuoteDomCanvasFixture
-      thinDomProbeFixture
       thinDomSurfaceFixture
       thinDomImageDataFixture
-      thinDomLifecycleFixture
-      thinDomEventsFixture
-      thinDomCustomElementsFixture
-      thinDomPolyfillDiagFixture ]
-
-/// P1 tracer bullet: write commands into the DOM command ring (via the managed
-/// enqueue mirror — the JS-side native enqueue lands later), drain them through
-/// the applier, and assert the resulting Browser.MutableDom tree. Exercises the
-/// arena, JS-minted ids (top-bit partition), the id->node registry, and the
-/// applier end-to-end with no QuoteLang involved.
-let private commandRingApplierTest () : bool * string =
-    DomRing.reset ()
-    let factory = Browser.MutableDom.createFactory ()
-    let root = Browser.MutableDom.createElement factory "root" []
-    let rootId = DomRing.registerManaged root
-    let divId = DomRing.JsIdBit ||| 1L
-    let txtId = DomRing.JsIdBit ||| 2L
-    DomRing.enqueueCreateElement divId (DomRing.chainOfString "div")
-    DomRing.enqueueSetAttr divId (DomRing.chainOfString "id") (DomRing.chainOfString "made")
-    DomRing.enqueueCreateText txtId (DomRing.chainOfString "hello")
-    DomRing.enqueueAppendChild divId txtId
-    DomRing.enqueueAppendChild rootId divId
-    let applied = DomRing.drain factory
-    match root.children with
-    | [ child ] ->
-        match child.kind with
-        | Browser.MutableDom.ElementNode(tag, attrs, _, _) ->
-            let tagOk = tag = "div"
-            let attrOk = Map.tryFind "id" attrs = Some "made"
-            let textOk =
-                match child.children with
-                | [ t ] -> (match t.kind with | Browser.MutableDom.TextNode s -> s = "hello" | _ -> false)
-                | _ -> false
-            let dirtyCleared = not (DomRing.isDirty ())
-            if applied = 5 && tagOk && attrOk && textOk && dirtyCleared then
-                true, sprintf "applied=%d div#made>'hello' ok, dirty cleared" applied
-            else
-                false, sprintf "applied=%d tagOk=%b attrOk=%b textOk=%b dirtyCleared=%b" applied tagOk attrOk textOk dirtyCleared
-        | _ -> false, "root's child is not an element node"
-    | other -> false, sprintf "root has %d children (expected 1)" (List.length other)
-
-/// Fast diag loop: only the polyfill fixture (for thin-DOM gap bisection).
-let runThinDomPolyfillDiagOnly () =
-    results <- []
-    test thinDomPolyfillDiagFixture.Name (fun () -> runFixture thinDomPolyfillDiagFixture)
-    results |> List.forall (fun r -> r.Passed)
+      domWrapperLifecycleFixture
+      domClickDelegationFixture
+      domCustomElementsFixture ]
 
 let runAll () =
     results <- []
@@ -2469,15 +1872,9 @@ let runAll () =
         | None -> true
         | Some f -> name.Contains(f, System.StringComparison.OrdinalIgnoreCase)
 
-    let onVm = App.EngineVm.isRequested
-    if onVm then printfn " (on the VM: a VM document per fixture)"
     for fixture in fixtures do
         if selected fixture.Name then
-            test fixture.Name (fun () -> if onVm then runFixtureOnVm fixture else runFixture fixture)
-
-    // The command ring's own test: there is no ring on the VM path.
-    if selected "dom command ring applier (P1)" && not onVm then
-        test "dom command ring applier (P1)" commandRingApplierTest
+            test fixture.Name (fun () -> runFixture fixture)
 
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
     let failed = results |> List.filter (fun r -> not r.Passed) |> List.length

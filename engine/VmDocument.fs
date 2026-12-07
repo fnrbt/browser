@@ -1813,12 +1813,15 @@ let private setFocus (doc: Document) (dispatch: DomNode -> DomNode option -> str
     if sameNode doc.Focused node then false
     else
         let previous = doc.Focused
+        doc.Focused <- None
         previous |> Option.iter (fun n ->
-            ignore (dispatch n node "blur" false false)
-            MutableDom.setFocused n false)
+            MutableDom.setFocused n false
+            ignore (dispatch n node "focusout" true false)
+            ignore (dispatch n node "blur" false false))
         doc.Focused <- node
         node |> Option.iter (fun n ->
             MutableDom.setFocused n true
+            ignore (dispatch n previous "focusin" true false)
             ignore (dispatch n previous "focus" false false))
         true
 
@@ -1925,12 +1928,19 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
                     let next = max 0.0 (min (max 0.0 (bottom - box.height)) (sy + dy))
                     if next <> sy then
                         doc.InnerScroll <- Map.add n.id (sx, next) doc.InnerScroll
+                        ignore (dispatch n None "scroll" false false)
                         true
                     else scrollAncestor n.parent
                 | _ -> scrollAncestor n.parent
-        if scrollAncestor node then
+        if dispatch (target node) None "wheel" true true then
+            // The wheel listener can change which ancestor is scrollable.
+            if doc.Root.subtreeDirty then ignore (ensureLayout "wheel default action" doc)
+            if scrollAncestor node then
+                handled <- true
+                paintDirty <- true
+        else
+            // A canceled wheel must not fall through to the shell's viewport scroll.
             handled <- true
-            paintDirty <- true
     | VmWire.LinkAt (x, y) ->
         let node, _ = hit doc x y
         hoveredLink <- href (link node)
@@ -2043,9 +2053,10 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
         let allowPaste = dispatch (target doc.Focused) None "paste" true true
         if allowPaste && text <> "" && isTextInput doc.Focused then
             let node = doc.Focused.Value
-            MutableDom.editControlValue node (MutableDom.controlEditText node + text)
-            ignore (dispatch node None "input" true false)
-            changed true
+            if dispatch node None "beforeinput" true true then
+                MutableDom.editControlValue node (MutableDom.controlEditText node + text)
+                ignore (dispatch node None "input" true false)
+                changed true
         handled <- true
     | VmWire.DropFiles (x, y, _) ->
         // Files dragged in from outside and dropped (HTML §6.11.5, the drag-and-drop

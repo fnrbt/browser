@@ -181,7 +181,6 @@ let decodeFrame (bytes: byte[]) (resolveImage: int -> obj) : Frame =
     | Ok frame -> frame
     | Error (_, why) -> failwithf "VM document tick failed: %s" why
 
-let mutable isRequested = false
 let mutable private unavailable: string option = None
 
 /// A browser run (headed or --browse) keeps a spare document worker (EngineProcessSupervisor.Spare):
@@ -226,11 +225,7 @@ let private configure (validate: bool) =
                         (requiredThunkLabels ())
                 None
             with ex ->
-                // A cold .NET fallback may compile browser installers, but must not
-                // replace this engine image with a newer runtime-only snapshot.
-                Environment.SetEnvironmentVariable("JS_SNAPSHOT_AUTO", "0")
                 Some (sprintf "engine image unusable: %s (%s)" configuredPath ex.Message)
-    isRequested <- reason.IsNone
     unavailable <- reason
     App.EngineAttribution.StartLog.mark "vm" "validated"
     if reason.IsSome then App.EngineProcessSupervisor.Spare.disable ()
@@ -295,8 +290,9 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                        inputs: App.EngineVmInputs.ReplayInputs option,
                        nativeServices: App.EngineNativeProtocol.Services option) as this =
     static let mutable active: Document option = None
-    static let mutable dotNetCheckpoint: Js.Program.WorldCheckpoint option = None
-    static let mutable dotNetBridge: (App.BrowserDomBridge.BridgeTabState * Browser.SharedMemory.SharedRegion option) option = None
+    // No document owns host callbacks after disposal. Reuse one empty bridge rather
+    // than copying a dying JS world or retaining its network and timer state.
+    static let inactiveBridge = lazy (App.BrowserDomBridge.freshBridgeState())
     static let mutable entryThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
     let mutable checkpoint: Js.Program.WorldCheckpoint option = None
     let mutable disposed = false
@@ -381,9 +377,6 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             owner.Checkpoint <- Some (Js.Program.captureWorldCheckpoint())
             owner.Bridge <- App.BrowserDomBridge.saveBridgeState()
             active <- None
-        | None when entryThunk.IsSome && dotNetCheckpoint.IsNone ->
-            dotNetCheckpoint <- Some (Js.Program.captureWorldCheckpoint())
-            dotNetBridge <- Some (App.BrowserDomBridge.saveBridgeState(), App.BrowserDomBridge.currentBridgeRegion())
         | None -> ()
 
     member private _.Checkpoint
@@ -411,25 +404,6 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     member private _.Disposed = disposed
     member _.Refresh = refresh
     member internal _.HasScriptContinuation = scriptContinuation
-
-    /// Leave any current VM world and restore the managed script world before
-    /// invoking a browser JS callback. Never called inside a native query.
-    static member ActivateDotNet() =
-        match active with
-        | None -> ()
-        | Some _ ->
-            Document.SuspendActive()
-            match dotNetCheckpoint with
-            | Some saved ->
-                Js.Program.restoreWorldCheckpoint saved
-                dotNetCheckpoint <- None
-            | None -> Js.Program.newWorldFromRuntimeImage()
-            match dotNetBridge with
-            | Some (saved, savedRegion) ->
-                App.BrowserDomBridge.restoreBridgeState saved
-                App.BrowserDomBridge.restoreBridgeRegion savedRegion
-                dotNetBridge <- None
-            | None -> ()
 
     static member private Call(owner: Document, writeRequest: Browser.VmWire.Writer -> unit) =
         let thunk = Document.EnsureEntry()
@@ -618,7 +592,12 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                     if nativeServices.IsSome then captureDiagnostics ()
                 finally
                     try (session :> IDisposable).Dispose()
-                    finally Document.ActivateDotNet()
+                    finally
+                        if active |> Option.exists (fun owner -> Object.ReferenceEquals(owner, this)) then
+                            bridge <- App.BrowserDomBridge.saveBridgeState()
+                            active <- None
+                            App.BrowserDomBridge.clearCurrentRegion()
+                            App.BrowserDomBridge.restoreBridgeState inactiveBridge.Value
             finally
                 checkpoint <- None
                 App.BrowserDomBridge.disposeBridgeState bridge
@@ -629,8 +608,6 @@ let tryOpenDocument (url: string, html: string) : Result<Document, string> =
 
 let tryOpenDocumentWithViewport (url: string, html: string, width: float, height: float, scale: float) =
     Document.TryCreate(url, html, width, height, scale)
-
-let activateDotNetWorld () = Document.ActivateDotNet()
 
 
 // ---------------------------------------------------------------------------

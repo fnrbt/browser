@@ -31,6 +31,25 @@ let get_head (self: DomNode) = htmlChild (htmlRoot self) (fun n -> n = "head")
 
 let get_body (self: DomNode) = htmlChild (htmlRoot self) (fun n -> n = "body" || n = "frameset")
 
+/// The focused element retargeted out of its shadow trees (HTML "activeElement").
+let get_activeElement (ctx: VmDom.Context) (self: DomNode) =
+    let rec inDocument (focused: DomNode) (node: DomNode) =
+        if obj.ReferenceEquals(node, self) then Some focused
+        else
+            match node.parent with
+            | Some parent -> inDocument (if isShadowRoot node then parent else focused) parent
+            | None -> None
+    let focused =
+        if obj.ReferenceEquals(self, ctx.Document) then
+            ctx.FocusedElement () |> Option.bind (fun node -> inDocument node node)
+        else None
+    match focused with
+    | Some _ -> focused
+    | None ->
+        match get_body self with
+        | Some _ as body -> body
+        | None -> get_documentElement self
+
 let set_body (ctx: VmDom.Context) (self: DomNode) (value: DomNode option) =
     match value with
     | Some element when isHtmlElement element && (localNameOf element = "body" || localNameOf element = "frameset") ->

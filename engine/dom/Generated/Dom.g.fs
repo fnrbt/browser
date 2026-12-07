@@ -541,6 +541,9 @@ let installDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.operation1 realm target "getElementById" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Document" "getElementById" 1 argc
         Binding.ofNodeOption (Browser.DomImpl.NonElementParentNode.getElementById (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toDOMString a0)))
+    Binding.attribute realm target "activeElement"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.Document.get_activeElement ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
+        None
     Binding.attribute realm target "children"
         (fun this -> Browser.DomImpl.ParentNode.get_children (Binding.receiver "Document" Browser.DomImpl.Document.is this))
         None

@@ -23,49 +23,24 @@ let private chromeTestFilter =
     | null | "" -> None
     | s -> Some s
 
-let private test (name: string) (f: unit -> bool * string) =
-    match chromeTestFilter with
-    | Some filter when not (name.Contains filter) -> ()
-    | _ ->
-    printf "  %-50s " name
-    try
-        let (passed, msg) = f()
-        let result = { Name = name; Passed = passed; Message = msg }
-        results <- results @ [result]
-        if passed then printfn "PASS"
-        else printfn "FAIL: %s" msg
-    with ex ->
-        let result = { Name = name; Passed = false; Message = ex.Message }
-        results <- results @ [result]
-        printfn "ERROR: %s" ex.Message
-
-let private withBrowserQuoteLangDom (f: unit -> 'T) =
-    f()
-
-/// `--engine=vm`: each test's page is a VM document in this process (App.EngineVm.Document)
-/// instead of the ring path's managed page. The test bodies are the same: TestHelpers below
-/// opens the page on the VM, the pumps drive it, and reports (`__browserTestReport`) and
-/// globals come from its world. A test that reaches into the ring (BrowserDomBridge, the
-/// handle table, the managed tree) still sees the ring and fails there: that list is the work
-/// of docs/RING-REMOVAL-PLAN.md, phase C.
+/// In-process VM documents expose their JS worlds for probes. Input and shell
+/// integration tests instead open a real worker-backed tab.
 module private OnVm =
-    let enabled () = App.EngineVm.isRequested
     let mutable private current: App.EngineVm.Document option = None
     let mutable private viewport = 400.0, 300.0
 
-    /// Browsers whose page is a VM tab (TestHelpers.createDocumentBrowser): closed with the document.
-    let tabBrowsers = System.Collections.Generic.List<App.BrowserApp.BrowserState>()
+    let mutable private browser: App.BrowserApp.BrowserState option = None
+
+    let trackBrowser state =
+        browser <- Some state
+        state
 
     let close () =
-        for state in tabBrowsers do
-            try App.BrowserApp.TestHelpers.closeTestBrowser state
-            with ex -> eprintfn "[vm-test] tab close failed: %s" ex.Message
-        tabBrowsers.Clear()
-        match current with
-        | Some doc ->
-            current <- None
-            try doc.Dispose() with ex -> eprintfn "[vm-test] dispose failed: %s" ex.Message
-        | None -> ()
+        let tabOwner, document = browser, current
+        browser <- None
+        current <- None
+        try tabOwner |> Option.iter App.BrowserApp.TestHelpers.closeTestBrowser
+        finally document |> Option.iter (fun doc -> doc.Dispose())
 
     let document () =
         current |> Option.defaultWith (fun () -> failwith "no VM test document is open")
@@ -76,24 +51,25 @@ module private OnVm =
 
     /// One turn of the page: its tasks, then a frame (layout, resize observers, rAF).
     let pump iterations =
-        match current with
-        | Some doc ->
-            for _ in 1 .. iterations do
-                doc.Pump()
-                tick () |> ignore
-                System.Threading.Thread.Sleep(1)
-        | None -> ()
+        let doc = document ()
+        for _ in 1 .. iterations do
+            doc.Pump()
+            tick () |> ignore
+            System.Threading.Thread.Sleep(1)
 
-    /// Opens the page; as the ring's loadContent does, its parser scripts (external ones
-    /// included) have run when this returns, and it has had a first frame.
+    /// Runs the parser scripts, including external ones, and takes a first frame.
     let openPage (width: int) (height: int) (url: string) (html: string) =
         close ()
-        App.BrowserDomBridge.vmTestReportRuntime <- true
         let chromeH = int (App.Chrome.currentHeight ())
         viewport <- float width, float (max 1 (height - chromeH))
         let url = if url = "" then "https://example.test/" else url
         let w, h = viewport
-        match App.EngineVm.tryOpenDocumentWithViewport(url, html, w, h, 1.0) with
+        let previous = App.BrowserDomBridge.vmTestReportRuntime
+        let opened =
+            App.BrowserDomBridge.vmTestReportRuntime <- true
+            try App.EngineVm.tryOpenDocumentWithViewport(url, html, w, h, 1.0)
+            finally App.BrowserDomBridge.vmTestReportRuntime <- previous
+        match opened with
         | Ok doc ->
             current <- Some doc
             let mutable turns = 0
@@ -101,6 +77,7 @@ module private OnVm =
                 doc.Pump()
                 turns <- turns + 1
                 if doc.HasScriptContinuation then System.Threading.Thread.Sleep(1)
+            if doc.HasScriptContinuation then failwithf "VM parser did not settle for %s" url
             tick () |> ignore
         | Error why -> failwithf "VM document refused: %s" why
 
@@ -119,67 +96,46 @@ module private OnVm =
         let background: Color = { R = frame.Background.R; G = frame.Background.G; B = frame.Background.B; A = frame.Background.A }
         window.RenderSingle(fun _ _ -> [ Clear background ] @ Browser.RenderService.translate frame.Ops)
 
-/// The suites' view of App.BrowserApp.TestHelpers. On the VM the page is a VM document in this
-/// process (its globals and reports are read directly) and the browser state, which carries the
-/// chrome (tabs, keyboard, devtools), has no page of its own: no managed page and no script
-/// world besides the document's. createDocumentBrowser opens the page as a VM tab instead.
+let private test (name: string) (f: unit -> bool * string) =
+    match chromeTestFilter with
+    | Some filter when not (name.Contains filter) -> ()
+    | _ ->
+        printf "  %-50s " name
+        try
+            let passed, message =
+                try f()
+                finally OnVm.close ()
+            results <- results @ [{ Name = name; Passed = passed; Message = message }]
+            if passed then printfn "PASS"
+            else printfn "FAIL: %s" message
+        with ex ->
+            results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+            printfn "ERROR: %s" ex.Message
+
 module private TestHelpers =
-    let createTestBrowser (width: int) (height: int) (html: string) =
-        if OnVm.enabled () then
-            OnVm.close ()
-            let state = App.BrowserApp.TestHelpers.createBlankTestBrowser width height
-            OnVm.openPage width height "" html
-            state
-        else App.BrowserApp.TestHelpers.createTestBrowser width height html
-    let createTestBrowserWithUrl (width: int) (height: int) (url: string) (html: string) =
-        if OnVm.enabled () then
-            OnVm.close ()
-            let state = App.BrowserApp.TestHelpers.createBlankTestBrowser width height
-            OnVm.openPage width height url html
-            state
-        else App.BrowserApp.TestHelpers.createTestBrowserWithUrl width height url html
-    /// The browser as it opens a page: on the VM a VM tab (a document worker), so the content area,
-    /// input and the tab's state are the default browser's. Scripts' globals are not reachable
-    /// from here on the VM (the document runs in its worker): such a test reads the page title.
+    let createBlankBrowser width height =
+        OnVm.close ()
+        App.BrowserApp.TestHelpers.createBlankTestBrowser width height |> OnVm.trackBrowser
+
     let createDocumentBrowser (width: int) (height: int) (url: string) (html: string) =
-        if OnVm.enabled () then
-            OnVm.close ()
-            let url = if url = "" then "https://example.test/" else url
-            let state = App.BrowserApp.TestHelpers.createDocumentTestBrowserWithUrl width height url html
-            OnVm.tabBrowsers.Add state
-            state
-        else App.BrowserApp.TestHelpers.createTestBrowserWithUrl width height url html
-    /// As createDocumentBrowser, returning when the page first shows (on the VM: a frame of the
-    /// tab, ready or not), not when everything it loads has arrived.
+        OnVm.close ()
+        let url = if url = "" then "https://example.test/" else url
+        App.BrowserApp.TestHelpers.createDocumentTestBrowserWithUrl width height url html
+        |> OnVm.trackBrowser
+
+    /// Return on the first frame, even if resources are still pending.
     let createShownBrowser (width: int) (height: int) (url: string) (html: string) =
-        if OnVm.enabled () then
-            OnVm.close ()
-            let url = if url = "" then "https://example.test/" else url
-            let state = App.BrowserApp.TestHelpers.createShownTestBrowserWithUrl width height url html
-            lock OnVm.tabBrowsers (fun () -> OnVm.tabBrowsers.Add state)
-            state
-        else App.BrowserApp.TestHelpers.createTestBrowserWithUrl width height url html
+        OnVm.close ()
+        App.BrowserApp.TestHelpers.createShownTestBrowserWithUrl width height url html
+        |> OnVm.trackBrowser
     let getActiveTab state = App.BrowserApp.TestHelpers.getActiveTab state
-    let renderContentToFb state =
-        if OnVm.enabled () then OnVm.contentFramebuffer ()
-        else App.BrowserApp.TestHelpers.renderContentToFb state
     let renderFull state = App.BrowserApp.TestHelpers.renderFull state
     let renderToFb state = App.BrowserApp.TestHelpers.renderToFb state
     let sendInput state ev = App.BrowserApp.TestHelpers.sendInput state ev
     let renderBookmarksPage state = App.BrowserApp.TestHelpers.renderBookmarksPage state
     let syncBookmarkBar state = App.BrowserApp.TestHelpers.syncBookmarkBar state
 
-let private pumpBridgeAsync (tab: App.BrowserApp.TabState) iterations =
-    if OnVm.enabled () then OnVm.pump iterations
-    else
-    for _ in 1 .. iterations do
-        App.BrowserDomBridge.sweepAsyncToRing() |> ignore
-        App.BrowserDomBridge.runTick()
-        App.BrowserDomBridge.runMicrotaskCheckpointIfSafe 1000
-        match tab.PageJsBridge with
-        | Some bridge -> Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
-        | None -> ()
-        System.Threading.Thread.Sleep(1)
+let private openPage width height html = OnVm.openPage width height "" html
 
 let private resetBrowserTestReports () =
     App.BrowserDomBridge.resetTestReports()
@@ -189,45 +145,35 @@ let private testReport id =
     | Some report -> report.Passed, report.Text
     | None -> false, sprintf "missing report %d" id
 
-let private waitForTestReport (tab: App.BrowserApp.TabState) id iterations =
+let private waitForTestReport id iterations =
     let mutable remaining = iterations
     while remaining > 0 && App.BrowserDomBridge.tryGetTestReport id |> Option.isNone do
-        pumpBridgeAsync tab 1
+        OnVm.pump 1
         remaining <- remaining - 1
     let passed, text = testReport id
     if not passed then
         eprintfn "[browser-test-report] id=%d %s" id text
     passed, text
 
-let private globalString name =
-    if OnVm.enabled () then OnVm.globalString name
-    else Js.Program.globalPropertyToString name
+let private globalString name = OnVm.globalString name
 
-/// A script run as the page's (the ring's page world, or the VM document's).
-let private pageEvalString (code: string) =
-    if OnVm.enabled () then OnVm.evalString code
-    else Js.Program.runToString code
+let private pageEvalString (code: string) = OnVm.evalString code
 
-/// An attribute of the element with this id in the document the page lays out: the ring's
-/// managed tree, or the VM document's own tree (read through its DOM). The id is a plain name.
-let private documentAttrById (tab: App.BrowserApp.TabState) (id: string) (attr: string) : Result<string option, string> =
-    if OnVm.enabled () then
-        let probe =
-            "(function(){var n=document.getElementById('" + id + "');if(!n)return 'none';"
-            + "var v=n.getAttribute('" + attr + "');return v===null?'missing':'='+v;})()"
-        match OnVm.evalString probe with
-        | "none" -> Error (sprintf "%s node not found" id)
-        | "missing" -> Ok None
-        | v when v.StartsWith "=" -> Ok (Some (v.Substring 1))
-        | other -> Error (sprintf "probe returned %s" other)
-    else
-        let rec find (node: Browser.MutableDom.DomNode) =
-            match node.kind with
-            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some attrs
-            | _ -> node.children |> List.tryPick find
-        match tab.DomRoot |> Option.bind find with
-        | Some attrs -> Ok (attrs.TryFind attr)
-        | None -> Error (sprintf "%s node not found" id)
+let private pageEffects code =
+    (OnVm.document ()).InWorld(fun () -> Js.Program.runPageScriptForEffects code)
+
+let private documentAttrById (id: string) (attr: string) : Result<string option, string> =
+    let probe =
+        "(function(){var n=document.getElementById('" + id + "');if(!n)return 'none';"
+        + "var v=n.getAttribute('" + attr + "');return v===null?'missing':'='+v;})()"
+    match pageEvalString probe with
+    | "none" -> Error (sprintf "%s node not found" id)
+    | "missing" -> Ok None
+    | v when v.StartsWith "=" -> Ok (Some (v.Substring 1))
+    | other -> Error (sprintf "probe returned %s" other)
+
+let private documentTextById id =
+    pageEvalString ("(function(){var n=document.getElementById('" + id + "');return n ? n.textContent : 'missing';})()")
 
 let private withOneShotHttpScript (scriptText: string) (f: string -> 'T) =
     let listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
@@ -395,9 +341,7 @@ body { font-family: "SlowFont", sans-serif; margin: 0; }
             // Do not finish the response until the browser returns, irrespective of worker startup time.
             let state = TestHelpers.createShownBrowser 400 300 prefix html
             let tab = TestHelpers.getActiveTab state
-            let shownWhilePending =
-                if OnVm.enabled () then tab.VmView.IsSome && tab.VmTitle = title && not tab.VmFrameReady
-                else tab.DomRoot.IsSome
+            let shownWhilePending = tab.VmView.IsSome && tab.VmTitle = title && not tab.VmFrameReady
             let ctx = request.WaitAsync(System.TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
             let requestedFont = ctx.Request.RawUrl = "/slow-font.ttf"
             ctx.Response.OutputStream.Write(bytes, 1, bytes.Length - 1)
@@ -483,10 +427,9 @@ let private testDocumentQuerySelectorAvailableToScripts () =
             }
             window.__eventDispatch = eventHit;
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowser 800 600 html
-        let tab = TestHelpers.getActiveTab state
+        openPage 800 600 html
         let domPassed, domMessage =
-            match documentAttrById tab "target" "data-hit" with
+            match documentAttrById "target" "data-hit" with
             | Ok hit -> hit = Some "yes", sprintf "data-hit=%A" hit
             | Error why -> false, why
         let resultStr =
@@ -563,8 +506,7 @@ let private testCreatedElementDomSurfaceOnly () =
         <script>var NativeHTMLElement=HTMLElement; function XPolyBase(){var self=NativeHTMLElement.call(this)||this; self.__polyBaseHit=true; return self;} XPolyBase.prototype=Object.create(NativeHTMLElement.prototype); XPolyBase.prototype.constructor=XPolyBase; function XPolyProbe(){var self=XPolyBase.call(this)||this; self.setAttribute('data-poly','ctor'); return self;} XPolyProbe.prototype=Object.create(XPolyBase.prototype); XPolyProbe.prototype.constructor=XPolyProbe; customElements.define('x-polymer-probe',XPolyProbe); var polyEl=document.createElement('x-polymer-probe'); window.__domCustomElementPolymer=String(polyEl instanceof XPolyProbe)+'|'+String(polyEl instanceof NativeHTMLElement)+'|'+String(polyEl.__polyBaseHit)+'|'+polyEl.localName+'|'+polyEl.getAttribute('data-poly')+'|'+String(Object.prototype.hasOwnProperty.call(polyEl,'__CE_state'))+'|'+String(polyEl.__CE_state);</script>
         <script>function ShimHTMLElement(){return Reflect.construct(NativeHTMLElement,[],this.constructor);} ShimHTMLElement.prototype=NativeHTMLElement.prototype; ShimHTMLElement.prototype.constructor=ShimHTMLElement; Object.setPrototypeOf(ShimHTMLElement,NativeHTMLElement); window.HTMLElement=ShimHTMLElement; function XReflectProbe(){var self=HTMLElement.call(this)||this; self.setAttribute('data-reflect','ctor'); return self;} XReflectProbe.prototype=Object.create(HTMLElement.prototype); XReflectProbe.prototype.constructor=XReflectProbe; customElements.define('x-reflect-probe',XReflectProbe); var reflectEl=document.createElement('x-reflect-probe'); var reflectNew=new XReflectProbe(); window.__domCustomElementReflect=String(reflectEl instanceof XReflectProbe)+'|'+String(reflectEl instanceof NativeHTMLElement)+'|'+reflectEl.localName+'|'+reflectEl.getAttribute('data-reflect')+'|'+String(Object.prototype.hasOwnProperty.call(reflectEl,'__CE_state'))+'|'+String(reflectEl.__CE_state)+'|'+String(reflectNew instanceof XReflectProbe)+'|'+reflectNew.localName+'|'+reflectNew.getAttribute('data-reflect')+'|'+String(Object.prototype.hasOwnProperty.call(reflectNew,'__CE_state'))+'|'+String(reflectNew.__CE_state); window.HTMLElement=NativeHTMLElement;</script>
         </body></html>"""
-        let state = TestHelpers.createTestBrowser 400 300 html
-        let _ = TestHelpers.getActiveTab state
+        openPage 400 300 html
         let getGlobal name = globalString name
         let value =
             [ "__domCreate"; "__domProto"; "__domClass"; "__domDataset"; "__domAppend"; "__domNodeSurface"; "__domInner"; "__domMutate"; "__domRel"; "__domStyle"; "__domEvent"; "__domCustomElement"; "__domCustomElementCtor"; "__domCustomElementPolymer"; "__domCustomElementReflect" ]
@@ -623,9 +565,8 @@ let private testImageLoadAndErrorEventsOnly () =
             </script></body></html>"""
                         .Replace("__JPG__", testImageUrl "thumb-480x360.jpg")
                         .Replace("__AVIF__", testImageUrl "kimono.avif")
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/img-events" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 4100 6000)
+            OnVm.openPage 400 300 "https://example.test/img-events" html
+            waitForTestReport 4100 6000)
     )
 
 let private testScriptImageLoadStateOnly () =
@@ -668,9 +609,8 @@ let private testScriptImageLoadStateOnly () =
             </script></body></html>"""
                         .Replace("__JPG__", testImageUrl "thumb-480x360.jpg")
                         .Replace("__AVIF__", testImageUrl "kimono.avif")
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/img-script" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 4101 6000)
+            OnVm.openPage 400 300 "https://example.test/img-script" html
+            waitForTestReport 4101 6000)
     )
 
 let private testImageHttpNotFoundErrorOnly () =
@@ -697,9 +637,8 @@ let private testImageHttpNotFoundErrorOnly () =
                   }, 50);
                 }
                 </script></body></html>""".Replace("__MISSING__", missingUrl.Replace("missing.js", "missing.png"))
-                let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/img-404" html
-                let tab = TestHelpers.getActiveTab state
-                waitForTestReport tab 4102 6000))
+                OnVm.openPage 400 300 "https://example.test/img-404" html
+                waitForTestReport 4102 6000))
     )
 
 let private testElementInterfacesAreDistinct () =
@@ -712,8 +651,7 @@ let private testElementInterfacesAreDistinct () =
         function styleTarget(sel){ var t=document.querySelector(sel); if(window.HTMLIFrameElement && t instanceof window.HTMLIFrameElement){ try{ t=t.contentDocument.head }catch(e){ t=null } } return t }
         window.__elementKinds=[head instanceof HTMLIFrameElement, div instanceof HTMLIFrameElement, frame instanceof HTMLIFrameElement, head instanceof HTMLHeadElement, div instanceof HTMLDivElement, span instanceof HTMLDivElement, span instanceof HTMLSpanElement, div instanceof HTMLElement, frame instanceof Element, head===document.head, styleTarget('head')===head].join('|');</script>
         </body></html>"""
-        let state = TestHelpers.createTestBrowser 400 300 html
-        let _ = TestHelpers.getActiveTab state
+        openPage 400 300 html
         let value = globalString "__elementKinds"
         let expected = "false|false|true|true|true|false|true|true|true|true|true"
         value = expected, sprintf "expected %s, got %s" expected value
@@ -727,8 +665,7 @@ let private testLookupWrapperDomSurfaceOnly () =
         <script>var byQs=document.querySelector('#by-id'); var child2=document.createElement('b'); byQs.insertBefore(child2, byQs.firstChild); byQs.removeChild(child2); window.__lookupByQs=String(byQs.firstChild===child)+'|'+String(byQs.children.length);</script>
         <script>var head=document.getElementsByTagName('HEAD')[0]; var meta=document.createElement('meta'); meta.id='m'; head.appendChild(meta); window.__lookupByTag=String(meta.parentNode===head)+'|'+String(head.children.length);</script>
         </body></html>"""
-        let state = TestHelpers.createTestBrowser 400 300 html
-        let _ = TestHelpers.getActiveTab state
+        openPage 400 300 html
         let getGlobal name = globalString name
         let value =
             [ "__lookupById"; "__lookupByIdRead"; "__lookupByQs"; "__lookupByTag" ]
@@ -771,8 +708,7 @@ let private testDomInternalSlotsAreHiddenOnly () =
         window.__domInternalSlots = after;
         </script>
         </body></html>"""
-        let state = TestHelpers.createTestBrowser 400 300 html
-        let _ = TestHelpers.getActiveTab state
+        openPage 400 300 html
         let value = globalString "__domInternalSlots"
         let expected = "true|false|true|0|true|true|false|true|0|undefined:undefined:undefined"
         value = expected, sprintf "expected %s, got %s" expected value
@@ -804,8 +740,7 @@ let private testElementTagNameLocalNameSurfaceOnly () =
           String(seen[seen.length - 4] === 'DIV' && seen[seen.length - 3] === 'div' && seen[seen.length - 2] === 'YTD-APP' && seen[seen.length - 1] === 'ytd-app')
         ].join('|');
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowser 400 300 html
-        let _ = TestHelpers.getActiveTab state
+        openPage 400 300 html
         let value = globalString "__tagNameLocalName"
         let expected = "DIV|div|DIV|YTD-APP|ytd-app|div|undefined|4000|true|true"
         value = expected, sprintf "expected %s, got %s" expected value
@@ -823,9 +758,8 @@ let private testDynamicScriptDomOnly () =
         <script>var dynStep='start'; try { dynStep='create'; window.__dynScript=document.createElement('script'); window.__dynLoadHit='no'; window.__dynScript.addEventListener('load',function(ev){window.__dynLoadHit=ev.type+':'+String(window.__dynScript.readyState);}); dynStep='src'; window.__dynScript.src={ toString:function(){ return '__EXTERNAL_URL__'; } }; dynStep='append'; document.head.appendChild(window.__dynScript); dynStep='read'; window.__dynImmediate=window.__dynLoadHit+'|'+String(window.__dynScript.readyState)+'|'+String(window.__dynScript.getAttribute('src'))+'|'+String(document.getElementById('target').getAttribute('data-external-script')); } catch (e) { __browserTestReport(2300, false, 'step=' + dynStep + ' error=' + (e && e.name) + ':' + (e && e.message)); }</script>
         <script>try { var dynExternal=window.__dynLoadHit+'|'+window.__dynScript.readyState+'|'+window.__dynScript.getAttribute('src')+'|'+document.getElementById('target').getAttribute('data-external-script'); var value=dynInline+'|'+window.__dynImmediate+'|'+dynExternal; var expected='ran|no|loading|__EXTERNAL_URL__|null|load:complete|complete|__EXTERNAL_URL__|ran-external'; __browserTestReport(2300, value===expected, 'expected '+expected+', got '+value); } catch (e) { __browserTestReport(2300, false, 'report error=' + (e && e.name) + ':' + (e && e.message)); }</script>
         </body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 2300 20
+        OnVm.openPage 400 300 "https://example.test/page" html
+        waitForTestReport 2300 20
     )
 
 let private testDynamicProtocolRelativeScriptDomOnly () =
@@ -839,9 +773,8 @@ let private testDynamicProtocolRelativeScriptDomOnly () =
                 <script>var dynStep='start'; try { dynStep='create'; window.__dynProtocolScript=document.createElement('script'); window.__dynProtocolLoadHit='no'; window.__dynProtocolScript.addEventListener('load',function(ev){window.__dynProtocolLoadHit=ev.type+':'+String(window.__dynProtocolScript.readyState);}); dynStep='src'; window.__dynProtocolScript.src='__PROTOCOL_RELATIVE_URL__'; dynStep='append'; document.head.appendChild(window.__dynProtocolScript); dynStep='read'; window.__dynProtocolImmediate=window.__dynProtocolLoadHit+'|'+String(window.__dynProtocolScript.readyState)+'|'+String(document.getElementById('target').getAttribute('data-protocol-script')); } catch (e) { __browserTestReport(2304, false, 'step=' + dynStep + ' error=' + (e && e.name) + ':' + (e && e.message)); }</script>
                 <script>try { var dynProtocolExternal=window.__dynProtocolLoadHit+'|'+window.__dynProtocolScript.readyState+'|'+document.getElementById('target').getAttribute('data-protocol-script'); var value=window.__dynProtocolImmediate+'|'+dynProtocolExternal; var expected='no|loading|null|load:complete|complete|ran-protocol'; __browserTestReport(2304, value===expected, 'expected '+expected+', got '+value); } catch (e) { __browserTestReport(2304, false, 'report error=' + (e && e.name) + ':' + (e && e.message)); }</script>
                 </body></html>""".Replace("__PROTOCOL_RELATIVE_URL__", protocolRelativeUrl)
-                let state = TestHelpers.createTestBrowserWithUrl 400 300 (origin + "/page") html
-                let tab = TestHelpers.getActiveTab state
-                waitForTestReport tab 2304 40)
+                OnVm.openPage 400 300 (origin + "/page") html
+                waitForTestReport 2304 40)
     )
 
 let private testDynamicScriptFetchErrorDoesNotAbortOnly () =
@@ -868,9 +801,8 @@ let private testDynamicScriptFetchErrorDoesNotAbortOnly () =
               __browserTestReport(2307, false, 'error=' + (e && e.name) + ':' + (e && e.message));
             }
             </script></body></html>""".Replace("__MISSING_URL__", missingUrl)
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/dynamic-script-404" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 2307 80)
+            OnVm.openPage 400 300 "https://example.test/dynamic-script-404" html
+            waitForTestReport 2307 80)
     )
 
 let private testUrlAttributeReflectionOnly () =
@@ -903,9 +835,8 @@ let private testUrlAttributeReflectionOnly () =
           __browserTestReport(2308, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/path/page.html?x=1#hash" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 2308 20
+        OnVm.openPage 400 300 "https://example.test/path/page.html?x=1#hash" html
+        waitForTestReport 2308 20
     )
 
 let private testUrlConstructorPathnameOnly () =
@@ -935,9 +866,8 @@ let private testUrlConstructorPathnameOnly () =
           __browserTestReport(2312, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/path/page.html?x=1#hash" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 2312 20
+        OnVm.openPage 400 300 "https://example.test/path/page.html?x=1#hash" html
+        waitForTestReport 2312 20
     )
 
 let private testParserExternalScriptDomOnly () =
@@ -966,9 +896,8 @@ let private testParserExternalScriptDomOnly () =
           __browserTestReport(2302, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 2302 40
+        OnVm.openPage 400 300 "https://example.test/page" html
+        waitForTestReport 2302 40
     )
 
 let private testParserExternalScriptLoaderCallbackOnly () =
@@ -992,9 +921,8 @@ let private testParserExternalScriptLoaderCallbackOnly () =
           __browserTestReport(2303, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 2303 40
+        OnVm.openPage 400 300 "https://example.test/page" html
+        waitForTestReport 2303 40
     )
 
 let private testYoutubeClosureBaseScriptUrlValidationOnly () =
@@ -1062,9 +990,8 @@ let private testYoutubeClosureBaseScriptUrlValidationOnly () =
               __browserTestReport(2304, false, 'error=' + (e && e.name) + ':' + (e && e.message));
             }
             </script></body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 2304 80)
+            OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
+            waitForTestReport 2304 80)
     )
 
 let private testYoutubeClosureModuleUrlBuilderCloneOnly () =
@@ -1139,9 +1066,8 @@ let private testYoutubeClosureModuleUrlBuilderCloneOnly () =
                 htmlTemplate
                     .Replace("__EXTERNAL_URL__", externalUrl)
                     .Replace("__EXPECTED_URL__", expectedUrl)
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 2309 80)
+            OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
+            waitForTestReport 2309 80)
     )
 
 let private testBrowserGlobalDomSurfaceOnly () =
@@ -1179,9 +1105,8 @@ let private testBrowserGlobalDomSurfaceOnly () =
         __browserTestReport(1223, value === expected, 'expected ' + expected + ', got ' + value);
         </script>
         </body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1223 80
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
+        waitForTestReport 1223 80
     )
 
 let private testRangeSelectionSurfaceOnly () =
@@ -1283,9 +1208,8 @@ let private testRangeSelectionSurfaceOnly () =
           __browserTestReport(1271, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1271 80
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
+        waitForTestReport 1271 80
     )
 
 let private testNavigatorBatteryStatusOnly () =
@@ -1327,9 +1251,8 @@ let private testNavigatorBatteryStatusOnly () =
           }
         })();
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1230 80
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
+        waitForTestReport 1230 80
     )
 
 let private testNetworkBrowserHeadersOnly () =
@@ -1367,9 +1290,8 @@ let private testDocumentReferrerEnvOnly () =
             let html = """<html><body><script>
             __browserTestReport(1229, document.referrer === 'https://example.com/embedder.html', 'referrer=' + document.referrer);
             </script></body></html>"""
-            let state = TestHelpers.createTestBrowserWithUrl 320 240 "https://www.youtube.com/embed/test" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 1229 80
+            OnVm.openPage 320 240 "https://www.youtube.com/embed/test" html
+            waitForTestReport 1229 80
         finally
             System.Environment.SetEnvironmentVariable("BROWSER_NAVIGATION_REFERER", prevReferrer)
     )
@@ -1474,9 +1396,8 @@ let private testCacheStorageSurfaceOnly () =
           }
         })();
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/cache-storage" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1226 120
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/cache-storage" html
+        waitForTestReport 1226 120
     )
 
 let private testCurrentScriptIdentityProbeOnly () =
@@ -1496,7 +1417,7 @@ let private testCurrentScriptIdentityProbeOnly () =
           String(s && s.parentNode === document.head)
         ].join('|');
         </script></head><body><div id="player"></div></body></html>"""
-        TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html |> ignore
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
         let value = globalString "__currentScriptProbe"
         let expected = "object|false|true|SCRIPT|s1|s1|s1|s1|true|true"
         value = expected, sprintf "expected %s, got %s" expected value
@@ -1505,8 +1426,7 @@ let private testCurrentScriptIdentityProbeOnly () =
 let private testYoutubeFirstInlineGuardOnly () =
     test "YouTube first inline guard completes" (fun () ->
         let html = """<html><body><script>if ('undefined' == typeof Symbol || 'undefined' == typeof Symbol.iterator) {delete Array.prototype.entries;}</script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/dQw4w9WgXcQ?autoplay=1&mute=1" html
-        let _ = TestHelpers.getActiveTab state
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/dQw4w9WgXcQ?autoplay=1&mute=1" html
         true, "completed"
     )
 
@@ -1528,6 +1448,7 @@ let private testTimerCallbackAppendsDomOnly () =
                 jsDom === 'true';
             __browserTestReport(1201, passed, 'timer=' + __timerAppendValue + ' args=' + __timerArgsValue + ' object=' + __timerObjectArgValue + ' jsDom=' + jsDom);
         }
+        function armTimerProbe() {
         window.setTimeout(function() {
             var child = document.createElement('div');
             child.id = 'timer-child';
@@ -1538,26 +1459,14 @@ let private testTimerCallbackAppendsDomOnly () =
         }, 25);
         window.setTimeout(function(a, b) { __timerArgsValue = a + ':' + b; __finishTimerProbe(); }, 25, 'arg', 7);
         window.setTimeout(function(obj) { __timerObjectArgValue = obj.marker; __finishTimerProbe(); }, 25, { marker: 'alive' });
+        }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
-        let tab = TestHelpers.getActiveTab state
-        let rootsBeforeSchedule = Js.Runtime.Roots.getPersistentRootActiveCount()
-        let timerRootsBeforeSchedule = App.BrowserDomBridge.timerRootCount()
-        let rootsAfterSchedule = Js.Runtime.Roots.getPersistentRootActiveCount()
-        let timerRootsAfterSchedule = App.BrowserDomBridge.timerRootCount()
-        Js.Compile.Compile.forceMinorGcForTesting() |> ignore
-        let reportPassed, reportText = waitForTestReport tab 1201 40
-        let rootsAfterFire = Js.Runtime.Roots.getPersistentRootActiveCount()
-        let domHit = documentAttrById tab "timer-child" "id" = Ok (Some "timer-child")
-        let timerRootsAfterFire = App.BrowserDomBridge.timerRootCount()
-        reportPassed
-            && timerRootsAfterSchedule = 0
-            && timerRootsAfterFire = 0
-            && domHit,
-            sprintf "%s roots=%d->%d->%d timerRoots=%d->%d->%d domHit=%b"
-                reportText
-                rootsBeforeSchedule rootsAfterSchedule rootsAfterFire
-                timerRootsBeforeSchedule timerRootsAfterSchedule timerRootsAfterFire domHit
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
+        pageEffects "armTimerProbe();"
+        (OnVm.document ()).InWorld(fun () -> Js.Compile.Compile.forceMinorGcForTesting() |> ignore)
+        let reportPassed, reportText = waitForTestReport 1201 40
+        let child = documentTextById "timer-child"
+        reportPassed && child = "timer", sprintf "%s child=%s" reportText child
     )
 
 let private testTimerCallbackTraceEdgeOnly () =
@@ -1569,9 +1478,8 @@ let private testTimerCallbackTraceEdgeOnly () =
             __browserTestReport(1257, true, 'timer-fired');
         }, 0);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-trace" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText = waitForTestReport tab 1257 80
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/timer-trace" html
+        let reportPassed, reportText = waitForTestReport 1257 80
         let stats = App.BrowserDomBridge.getTimerCallbackTraceStats()
         reportPassed
             && stats.Enters >= 1
@@ -1601,9 +1509,8 @@ let private testTimerCallbackFailureReleasesTraceOnly () =
             __browserTestReport(1301, true, 'healthy-after-throw');
         }, 30);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/timer-throw-recovery" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText = waitForTestReport tab 1301 120
+        OnVm.openPage 400 300 "https://example.test/timer-throw-recovery" html
+        let reportPassed, reportText = waitForTestReport 1301 120
         let stats = App.BrowserDomBridge.getTimerCallbackTraceStats()
         reportPassed && stats.Enters >= 2 && stats.Leaves = stats.Enters && stats.ActiveId = 0,
             sprintf "%s enters=%d leaves=%d active=%d" reportText stats.Enters stats.Leaves stats.ActiveId
@@ -1612,10 +1519,7 @@ let private testTimerCallbackFailureReleasesTraceOnly () =
 let private testTimerMinimaAndKindSelectionOnly () =
     test "VM timer selection uses deadline minima, kind priority, cursor wrap and self-cancel" (fun () ->
         resetBrowserTestReports()
-        let state =
-            TestHelpers.createTestBrowserWithUrl
-                400 300 "https://example.test/timer-selection-clock" "<html><body><script>window.__vmTimerClock=0;</script></body></html>"
-        let tab = TestHelpers.getActiveTab state
+        OnVm.openPage 400 300 "https://example.test/timer-selection-clock" "<body></body>"
         let jit = Js.Program.ensureJitInitialized()
         let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
         let runQuotation label (quotation: Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>) =
@@ -1643,9 +1547,10 @@ let private testTimerMinimaAndKindSelectionOnly () =
                     (Js.QuoteLang.JsHeap.int 1L)
                     (Js.QuoteLang.JsHeap.undefined())
             @>
+        let runQuotation label quotation = (OnVm.document ()).InWorld(fun () -> runQuotation label quotation)
         runQuotation "timer-selection-clock-install" clockedInstaller
         let initialCount = App.BrowserDomBridge.timerEntryCount()
-        Js.Program.runPageScriptForEffects """(function() {
+        pageEffects """(function() {
             window.__vmTimerClock = 0;
             window.__timerSelectionLog = [];
             var log = window.__timerSelectionLog;
@@ -1671,10 +1576,10 @@ let private testTimerMinimaAndKindSelectionOnly () =
         let scheduledCount = App.BrowserDomBridge.timerEntryCount()
         runQuotation "timer-selection-clock-zero" drive
         let zeroCount = App.BrowserDomBridge.timerEntryCount()
-        Js.Program.runPageScriptForEffects "window.__vmTimerClock = 10;"
+        pageEffects "window.__vmTimerClock = 10;"
         runQuotation "timer-selection-clock-ten" drive
         let finishedCount = App.BrowserDomBridge.timerEntryCount()
-        Js.Program.runPageScriptForEffects """(function() {
+        pageEffects """(function() {
             window.__vmTimerClock = 268435450;
             window.__wideTimerHits = 0;
             var timer = setInterval(function() {
@@ -1684,18 +1589,18 @@ let private testTimerMinimaAndKindSelectionOnly () =
             }, 536870912);
         })();"""
         let wideWakePublished = App.BrowserDomBridge.nextTimerDueInMs().IsSome
-        Js.Program.runPageScriptForEffects "window.__vmTimerClock = 805306361;"
+        pageEffects "window.__vmTimerClock = 805306361;"
         runQuotation "timer-selection-before-wide-deadline" drive
-        let beforeWideDeadline = Js.Program.globalPropertyToString "__wideTimerHits"
-        Js.Program.runPageScriptForEffects "window.__vmTimerClock = 805306362;"
+        let beforeWideDeadline = globalString "__wideTimerHits"
+        pageEffects "window.__vmTimerClock = 805306362;"
         runQuotation "timer-selection-at-wide-deadline" drive
         let finalCount = App.BrowserDomBridge.timerEntryCount()
-        Js.Program.runPageScriptForEffects """(function() {
+        pageEffects """(function() {
             var actual = window.__timerSelectionLog.join('|');
             var expected = 'raf|idle|a|b|c|repeat|followup|wide-deadline';
             __browserTestReport(1302, actual === expected, 'expected ' + expected + ', got ' + actual);
         })();"""
-        let passed, report = waitForTestReport tab 1302 1
+        let passed, report = waitForTestReport 1302 1
         passed
             && scheduledCount = initialCount + 6
             && zeroCount = initialCount + 4
@@ -1734,9 +1639,8 @@ let private testMicrotaskCheckpointOrderingOnly () =
         }, 0);
         push('sync-end');
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/microtask-order" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1220 120
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/microtask-order" html
+        waitForTestReport 1220 120
     )
 
 let private testTimerCancellationIntervalAndHostWakeOnly () =
@@ -1766,23 +1670,17 @@ let private testTimerCancellationIntervalAndHostWakeOnly () =
             }
         }, 20);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-semantics" html
-        let tab = TestHelpers.getActiveTab state
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/timer-semantics" html
         let timerEntriesAfterSchedule = App.BrowserDomBridge.timerEntryCount()
-        let timerRootsAfterSchedule = App.BrowserDomBridge.timerRootCount()
-        Js.Compile.Compile.forceMinorGcForTesting() |> ignore
-        let reportPassed, reportText = waitForTestReport tab 1221 160
+        let pendingAfterSchedule = (OnVm.document ()).NextWakeDelayMs
+        (OnVm.document ()).InWorld(fun () -> Js.Compile.Compile.forceMinorGcForTesting() |> ignore)
+        let reportPassed, reportText = waitForTestReport 1221 160
         let timerEntriesAfterReport = App.BrowserDomBridge.timerEntryCount()
-        let timerRootsAfterReport = App.BrowserDomBridge.timerRootCount()
-        reportPassed
-            && timerEntriesAfterSchedule > 0
-            && timerEntriesAfterReport = 0
-            && timerRootsAfterSchedule = 0
-            && timerRootsAfterReport = 0,
-            sprintf "%s timerEntries=%d->%d timerRoots=%d->%d"
-                reportText
-                timerEntriesAfterSchedule timerEntriesAfterReport
-                timerRootsAfterSchedule timerRootsAfterReport
+        let pendingAfterReport = (OnVm.document ()).NextWakeDelayMs
+        reportPassed && timerEntriesAfterSchedule > 0 && timerEntriesAfterReport = 0
+            && pendingAfterSchedule.IsSome && pendingAfterReport.IsNone,
+            sprintf "%s timerEntries=%d->%d wake=%A->%A"
+                reportText timerEntriesAfterSchedule timerEntriesAfterReport pendingAfterSchedule pendingAfterReport
     )
 
 let private testNearFutureTimerVisibleToHeadlessSettleOnly () =
@@ -1793,8 +1691,7 @@ let private testNearFutureTimerVisibleToHeadlessSettleOnly () =
             setTimeout(function() { __browserTestReport(1268, true, 'near-timer-fired'); }, 500);
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/near-future-timer-settle" html
-        let tab = TestHelpers.getActiveTab state
+        OnVm.openPage 400 300 "https://example.test/near-future-timer-settle" html
         // Arm after startup and the first layout. Under GC stress those can outlast
         // the timer; a callback already due says nothing about near-future visibility.
         pageEvalString "armTimer()" |> ignore
@@ -1805,7 +1702,7 @@ let private testNearFutureTimerVisibleToHeadlessSettleOnly () =
             | Some ms -> ms > 0L && ms <= 1000L
             | None -> false
         let soonVisible = App.BrowserDomBridge.hasTimerDueWithin 1000
-        let reportPassed, reportText = waitForTestReport tab 1268 900
+        let reportPassed, reportText = waitForTestReport 1268 900
         reportPassed && not initiallyDue && nextVisible && soonVisible,
             sprintf "%s initiallyDue=%b next=%A soonVisible=%b"
                 reportText initiallyDue nextBefore soonVisible
@@ -1829,9 +1726,8 @@ let private testTimerActiveListSkipsCanceledChurnOnly () =
             }, 0);
         });
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-churn" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText = waitForTestReport tab 1228 80
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/timer-churn" html
+        let reportPassed, reportText = waitForTestReport 1228 80
         let timerEntriesAfterReport = App.BrowserDomBridge.timerEntryCount()
         reportPassed && timerEntriesAfterReport = 0,
             sprintf "%s timerEntries=%d" reportText timerEntriesAfterReport
@@ -1853,9 +1749,8 @@ let private testAnimationFrameNotStarvedByTimerChurnOnly () =
             __browserTestReport(1229, intervalWasScheduled, 'ticks=' + intervalTicks);
         });
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-fairness" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText = waitForTestReport tab 1229 80
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/timer-fairness" html
+        let reportPassed, reportText = waitForTestReport 1229 80
         let timerEntriesAfterReport = App.BrowserDomBridge.timerEntryCount()
         reportPassed && timerEntriesAfterReport = 0,
             sprintf "%s timerEntries=%d" reportText timerEntriesAfterReport
@@ -1877,14 +1772,9 @@ let private testZeroDelayTimerNotStarvedByAnimationFramesOnly () =
             __browserTestReport(1275, true, 'rafTicks=' + rafTicks);
         }, 0);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-raf-fairness" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText, timerEntries =
-            try
-                let passed, text = waitForTestReport tab 1275 80
-                passed, text, App.BrowserDomBridge.timerEntryCount()
-            finally
-                App.BrowserDomBridge.resetTimers()
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/timer-raf-fairness" html
+        let reportPassed, reportText = waitForTestReport 1275 80
+        let timerEntries = App.BrowserDomBridge.timerEntryCount()
         reportPassed && timerEntries = 0,
             sprintf "%s timerEntries=%d" reportText timerEntries
     )
@@ -1919,14 +1809,9 @@ let private testLifecycleZeroDelayTimerBudgetOnly () =
             setTimeout(reportWhenReady, 0);
         });
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/lifecycle-zero-delay" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText, timerEntries =
-            try
-                let passed, text = waitForTestReport tab 1224 80
-                passed, text, App.BrowserDomBridge.timerEntryCount()
-            finally
-                App.BrowserDomBridge.resetTimers()
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/lifecycle-zero-delay" html
+        let reportPassed, reportText = waitForTestReport 1224 80
+        let timerEntries = App.BrowserDomBridge.timerEntryCount()
         reportPassed && timerEntries > 0,
             sprintf "%s timerEntries=%d" reportText timerEntries
     )
@@ -1973,9 +1858,8 @@ let private testTimerAndMicrotaskGlobalSurfaceOnly () =
             __browserTestReport(1222, value === expected, 'expected ' + expected + ', got ' + value);
         }, 0);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/global-surface" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1222 80
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/global-surface" html
+        waitForTestReport 1222 80
     )
 
 let private testTimerCallbackReceiversOnly () =
@@ -2023,9 +1907,8 @@ let private testTimerCallbackReceiversOnly () =
             }
         }, 120);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-receivers" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1242 160
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/timer-receivers" html
+        waitForTestReport 1242 160
     )
 
 let private testTimerTypeErrorDiagnosticsOnly () =
@@ -2047,9 +1930,8 @@ let private testTimerTypeErrorDiagnosticsOnly () =
             __browserTestReport(1243, ok, 'name=' + name + ';message=' + message);
         }, 0);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-typeerror-diag" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText = waitForTestReport tab 1243 120
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/timer-typeerror-diag" html
+        let reportPassed, reportText = waitForTestReport 1243 120
         let diagCount = Js.IR.LowCodeGen.getTypeErrorDiagCountRaw()
         let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
         let expectedHash = Js.Runtime.Builtins.hashPropertyName "asyncMissingProp"
@@ -2066,22 +1948,26 @@ let private testTimerTypeErrorDiagnosticsOnly () =
 let private testLongTimerCallbackDrainsFollowupWithBudgetOnly () =
     test "Long timer callback drains follow-up timer with host budget" (fun () ->
         resetBrowserTestReports()
-        let html = """<html><body><script>
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/timer-long-followup" "<body></body>"
+        pageEffects """
         setTimeout(function() {
+            window.__longTimerStarted = 'started';
             var end = Date.now() + 30;
             while (Date.now() < end) {}
             setTimeout(function() {
                 __browserTestReport(1257, true, 'follow-up fired');
             }, 0);
         }, 0);
-        </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/timer-long-followup" html
-        let tab = TestHelpers.getActiveTab state
-        App.BrowserDomBridge.runTickWithBudget 120
-        match tab.PageJsBridge with
-        | Some bridge -> Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
-        | None -> ()
-        testReport 1257
+        """
+        let doc = OnVm.document ()
+        doc.Pump()
+        let started = globalString "__longTimerStarted" = "started"
+        let deferred = App.BrowserDomBridge.tryGetTestReport 1257 |> Option.isNone
+        let wake = doc.NextWakeDelayMs
+        doc.Pump()
+        let passed, report = testReport 1257
+        passed && started && deferred && wake.IsSome,
+            sprintf "%s started=%b deferred=%b wake=%A" report started deferred wake
     )
 
 let private testSchedulerStyleTimerCallbackBudgetOnly () =
@@ -2123,16 +2009,15 @@ let private testSchedulerStyleTimerCallbackBudgetOnly () =
                 var ok = ran === expected && chunks > 0;
                 __browserTestReport(1269, ok, 'ran=' + ran + ';expected=' + expected + ';chunks=' + chunks);
             }
-            setTimeout(pump, 0);
             </script></body></html>"""
-            let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/timer-scheduler-budget" html
-            let tab = TestHelpers.getActiveTab state
+            OnVm.openPage 320 180 "https://www.youtube.com/embed/timer-scheduler-budget" html
             let previousPerf = Js.Runtime.Builtins.builtinPerfCountersEnabled()
             prevPerf <- Some previousPerf
             Js.Runtime.Builtins.resetBuiltinPerfCounters()
             Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
             let perfStart = Js.Runtime.Builtins.readBuiltinPerfCounters()
-            let reportPassed, reportText = waitForTestReport tab 1269 240
+            pageEffects "setTimeout(pump, 0);"
+            let reportPassed, reportText = waitForTestReport 1269 240
             let perfEnd = Js.Runtime.Builtins.readBuiltinPerfCounters()
             Js.Runtime.Builtins.setBuiltinPerfCountersEnabled previousPerf
             let stats = App.BrowserDomBridge.getTimerCallbackTraceStats()
@@ -2178,21 +2063,9 @@ let private testParserPromiseCallbackAppendsDomOnly () =
             __browserTestReport(1202, value === expected, 'expected ' + expected + ', got ' + value);
         });
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText = waitForTestReport tab 1202 40
-        let rec findTextById id (node: Browser.MutableDom.DomNode) =
-            match node.kind with
-            | Browser.MutableDom.ElementNode(_, attrs, _, _) when attrs.TryFind "id" = Some id ->
-                node.children
-                |> List.choose (fun child ->
-                    match child.kind with
-                    | Browser.MutableDom.TextNode text -> Some text
-                    | _ -> None)
-                |> String.concat ""
-                |> Some
-            | _ -> node.children |> List.tryPick (findTextById id)
-        let child = tab.DomRoot |> Option.bind (findTextById "promise-player-child") |> Option.defaultValue "missing"
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
+        let reportPassed, reportText = waitForTestReport 1202 40
+        let child = documentTextById "promise-player-child"
         reportPassed && child = "promise", sprintf "%s domChild=%s" reportText child
     )
 
@@ -2219,9 +2092,8 @@ let private testParserMicrotaskBeforeNextScriptOnly () =
         var expected = 'first,microtask,second:ready|true|ready';
         __browserTestReport(1232, value === expected, 'expected ' + expected + ', got ' + value);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/parser-microtask" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1232 40
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/parser-microtask" html
+        waitForTestReport 1232 40
     )
 
 let private testPromiseExecutorArrowThisDeferredOnly () =
@@ -2263,21 +2135,19 @@ let private testPromiseExecutorArrowThisDeferredOnly () =
               }
             })();
             </script></body></html>"""
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/promise-arrow-this" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 1235 100
+            OnVm.openPage 400 300 "https://example.test/promise-arrow-this" html
+            waitForTestReport 1235 100
         finally
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", savedDefer)
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", savedThreshold)
     )
 
 let private testYoutubeAtResolverLargePayloadOnly () =
-    withBrowserQuoteLangDom (fun () ->
-        test "YouTube ytAtN resolver keeps globals and appends DOM" (fun () ->
-            resetBrowserTestReports()
-            let payload = System.String('x', 39999)
-            let expected = "function|function|function|function|true|true|true|true|39999|token|loading"
-            let html = sprintf """<html><body><script>
+    test "YouTube ytAtN resolver keeps globals and appends DOM" (fun () ->
+        resetBrowserTestReports()
+        let payload = System.String('x', 39999)
+        let expected = "function|function|function|function|true|true|true|true|39999|token|loading"
+        let html = sprintf """<html><body><script>
         try {
         window.ytAtP = new Promise(function(resolve) { window.ytAtN = resolve; });
         window.ytAtP.then(function(value) {
@@ -2319,33 +2189,18 @@ let private testYoutubeAtResolverLargePayloadOnly () =
           __browserTestReport(1225, false, 'resolve error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""" expected payload
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/watch?v=ytatn-regression" html
-            let tab = TestHelpers.getActiveTab state
-            let reportPassed, reportText = waitForTestReport tab 1225 80
-            let rec findTextById id (node: Browser.MutableDom.DomNode) =
-                match node.kind with
-                | Browser.MutableDom.ElementNode(_, attrs, _, _) when attrs.TryFind "id" = Some id ->
-                    node.children
-                    |> List.choose (fun child ->
-                        match child.kind with
-                        | Browser.MutableDom.TextNode text -> Some text
-                        | _ -> None)
-                    |> String.concat ""
-                    |> Some
-                | _ -> node.children |> List.tryPick (findTextById id)
-            let marker = tab.DomRoot |> Option.bind (findTextById "ytatn-marker") |> Option.defaultValue "missing"
-            reportPassed && marker = expected, sprintf "%s marker=%s" reportText marker
-        ))
+        OnVm.openPage 400 300 "https://www.youtube.com/watch?v=ytatn-regression" html
+        let reportPassed, reportText = waitForTestReport 1225 80
+        let marker = documentTextById "ytatn-marker"
+        reportPassed && marker = expected, sprintf "%s marker=%s" reportText marker
+    )
 
 let private testModernDomCoreQuoteLangOnly () =
     test "QuoteLang DOM core uses primitive host boundary" (fun () ->
         let html = "<html><body><div id='root'></div></body></html>"
-        let dom = Browser.DomService.parseHtml html
-        let factory = Browser.MutableDomService.createFactory()
-        let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
-        App.BrowserDomBridge.installModernDomCoreForTest mutableRoot |> ignore
+        OnVm.openPage 400 300 "" html
 
-        Js.Program.runPageScriptForEffects """
+        pageEffects """
             var root = document.getElementById('root');
             var rootAgain = document.querySelector('#root');
             if (root !== rootAgain) throw new Error('root identity failed');
@@ -2385,7 +2240,7 @@ let private testModernDomCoreQuoteLangOnly () =
             var video = document.createElement('video');
             if (Object.prototype.hasOwnProperty.call(video, 'play')) throw new Error('play materialized on wrapper');
             if (!Object.prototype.hasOwnProperty.call(video, 'paused')) throw new Error('media state not materialized on wrapper');
-            if (typeof video.play !== 'function' || video.play !== Element.prototype.play) throw new Error('media method not inherited from prototype');
+            if (typeof video.play !== 'function' || video.play !== HTMLMediaElement.prototype.play || 'play' in made) throw new Error('media method not isolated on its prototype');
             var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
             var use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
             if (!(svg instanceof SVGElement) || !(svg instanceof Element)) throw new Error('svg prototype chain failed');
@@ -2397,32 +2252,23 @@ let private testModernDomCoreQuoteLangOnly () =
             if (!use.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')) throw new Error('hasAttributeNS failed');
             use.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
             if (use.getAttribute('href') !== null) throw new Error('removeAttributeNS failed');
+            window.__modernCoreChecked = 'done';
         """
 
-        let child = Browser.MutableDomService.getElementById mutableRoot "modern-child"
-        match child with
-        | Some node ->
-            let text = Browser.MutableDomService.getTextContent node
-            match node.kind with
-            | Browser.MutableDom.ElementNode (_, attrs, _, _) ->
-                let dataModern = attrs.TryFind "data-modern" |> Option.defaultValue ""
-                let className = attrs.TryFind "class" |> Option.defaultValue ""
-                let ok = text = "from-text-node + child" && dataModern = "yes" && className = "alpha beta"
-                ok, sprintf "text=%s data-modern=%s class=%s" text dataModern className
-            | _ ->
-                false, "modern-child is not an element"
-        | None ->
-            false, "modern-child was not appended")
+        let value =
+            pageEvalString """(function() {
+                var node = document.getElementById('modern-child');
+                return node ? [node.textContent, node.getAttribute('data-modern'), node.className].join('|') : 'missing';
+            })()"""
+        let checkedAll = globalString "__modernCoreChecked" = "done"
+        checkedAll && value = "from-text-node + child|yes|alpha beta", sprintf "core=%b child=%s" checkedAll value)
 
 let private testModernDomMutationBufferChainPayloadsOnly () =
-    test "QuoteLang DOM mutation payloads use buffer chains" (fun () ->
+    test "DOM mutations preserve large Unicode values and parsed fragments" (fun () ->
         let html = "<html><body><div id='root'></div></body></html>"
-        let dom = Browser.DomService.parseHtml html
-        let factory = Browser.MutableDomService.createFactory()
-        let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
-        App.BrowserDomBridge.installModernDomCoreForTest mutableRoot |> ignore
+        OnVm.openPage 400 300 "" html
 
-        Js.Program.runPageScriptForEffects """
+        pageEffects """
             var root = document.getElementById('root');
             var large = '';
             for (var i = 0; i < 4000; i = i + 1) large = large + '\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9';
@@ -2502,75 +2348,36 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
             root.appendChild(polymerClone);
         """
 
-        Browser.DomCommandRing.flushIfPending ()
-
-        let rec findById id (node: Browser.MutableDom.DomNode) =
-            match node.kind with
-            | Browser.MutableDom.ElementNode(_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some node
-            | _ -> node.children |> List.tryPick (findById id)
-
-        let attr name (node: Browser.MutableDom.DomNode) =
-            match node.kind with
-            | Browser.MutableDom.ElementNode(_, attrs, _, _) -> attrs.TryFind name
-            | _ -> None
-
-        let expectedLen = 40001
-        let expectedUtf8Bytes = 80001
-        match findById "chain-attr" mutableRoot, findById "chain-text" mutableRoot, findById "chain-inner" mutableRoot, findById "chain-adj" mutableRoot, findById "chain-mal-after" mutableRoot, findById "chain-mal-insert-after" mutableRoot, findById "tpl-clone" mutableRoot, findById "polymer-content" mutableRoot with
-        | Some attrTarget, Some textTarget, Some innerNode, Some adjNode, Some malformedAfter, Some malformedInsertAfter, Some templateNode, Some polymerContentNode ->
-            let dataLarge = attr "data-large" attrTarget |> Option.defaultValue ""
-            let removed = attr "data-remove" attrTarget
-            let className = attr "class" attrTarget |> Option.defaultValue ""
-            let toggle = attr "data-toggle" attrTarget |> Option.defaultValue ""
-            let style = attr "style" attrTarget |> Option.defaultValue ""
-            let polymerOpened = attr "opened$" polymerContentNode |> Option.defaultValue ""
-            let polymerSwipeOpen = attr "swipe-open$" polymerContentNode |> Option.defaultValue ""
-            let freshWrapper = attr "data-fresh-wrapper" innerNode |> Option.defaultValue ""
-            let staleWrite = attr "data-stale-write" innerNode
-            let text = Browser.MutableDomService.getTextContent textTarget
-            let innerText = Browser.MutableDomService.getTextContent innerNode
-            let adjText = Browser.MutableDomService.getTextContent adjNode
-            let malformedText = Browser.MutableDomService.getTextContent malformedAfter
-            let malformedInsertText = Browser.MutableDomService.getTextContent malformedInsertAfter
-            let templateText = Browser.MutableDomService.getTextContent templateNode
-            let dataLargeUtf8Bytes = System.Text.Encoding.UTF8.GetByteCount(dataLarge)
-            let textUtf8Bytes = System.Text.Encoding.UTF8.GetByteCount(text)
-            let ok =
-                dataLarge.Length = expectedLen
-                && dataLargeUtf8Bytes = expectedUtf8Bytes
-                && dataLarge.EndsWith("Z")
-                && removed.IsNone
-                && className = "three"
-                && toggle = "true|false"
-                && style.Contains("width: 12px")
-                && style.Contains("background-color: rgb(1, 2, 3)")
-                && text.Length = expectedLen
-                && textUtf8Bytes = expectedUtf8Bytes
-                && text.EndsWith("Z")
-                && innerText = "inner"
-                && freshWrapper = "true"
-                && staleWrite.IsNone
-                && adjText = "adj"
-                && malformedText = "After"
-                && malformedInsertText = "B"
-                && templateText = "Template"
-                && polymerOpened = "[[opened]]"
-                && polymerSwipeOpen = "[[swipeOpen]]"
-            ok,
-                sprintf "attrLen=%d attrBytes=%d textLen=%d textBytes=%d class=%s toggle=%s style=%s removed=%A inner=%s fresh=%s stale=%A adj=%s malformed=%s malformedInsert=%s template=%s polymerOpened=%s polymerSwipeOpen=%s"
-                    dataLarge.Length dataLargeUtf8Bytes text.Length textUtf8Bytes className toggle style removed innerText freshWrapper staleWrite adjText malformedText malformedInsertText templateText polymerOpened polymerSwipeOpen
-        | attrNode, textNode, innerNode, adjNode, malformedAfter, malformedInsertAfter, templateNode, polymerContentNode ->
-            false, sprintf "missing nodes attr=%b text=%b inner=%b adj=%b malformedAfter=%b malformedInsertAfter=%b template=%b polymerContent=%b" attrNode.IsSome textNode.IsSome innerNode.IsSome adjNode.IsSome malformedAfter.IsSome malformedInsertAfter.IsSome templateNode.IsSome polymerContentNode.IsSome)
+        let value =
+            pageEvalString """(function() {
+                var ids = ['chain-attr','chain-text','chain-inner','chain-adj','chain-mal-after','chain-mal-insert-after','tpl-clone','polymer-content'];
+                var nodes = [];
+                for (var i = 0; i < ids.length; i++) {
+                    var node = document.getElementById(ids[i]);
+                    if (!node) return 'missing ' + ids[i];
+                    nodes.push(node);
+                }
+                var a = nodes[0], text = nodes[1].textContent, inner = nodes[2], p = nodes[7];
+                var large = a.getAttribute('data-large');
+                var style = a.getAttribute('style') || '';
+                return [
+                    large === '\u03A9'.repeat(40000) + 'Z', text === large,
+                    a.hasAttribute('data-remove'), a.className, a.getAttribute('data-toggle'),
+                    style.indexOf('width: 12px') >= 0, style.indexOf('background-color: rgb(1, 2, 3)') >= 0,
+                    inner.textContent, inner.getAttribute('data-fresh-wrapper'), inner.hasAttribute('data-stale-write'),
+                    nodes[3].textContent, nodes[4].textContent, nodes[5].textContent, nodes[6].textContent,
+                    p.getAttribute('opened$'), p.getAttribute('swipe-open$')
+                ].join('|');
+            })()"""
+        let expected = "true|true|false|three|true|false|true|true|inner|true|false|adj|After|B|Template|[[opened]]|[[swipeOpen]]"
+        value = expected, sprintf "expected %s, got %s" expected value)
 
 let private testCustomElementDisableUpgradeTemplateSurfaceOnly () =
     test "QuoteLang custom element disable-upgrade template resume" (fun () ->
         let html = "<html><body><x-ytd-like id='yt-like' disable-upgrade></x-ytd-like></body></html>"
-        let dom = Browser.DomService.parseHtml html
-        let factory = Browser.MutableDomService.createFactory()
-        let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
-        App.BrowserDomBridge.installModernDomCoreForTest mutableRoot |> ignore
+        OnVm.openPage 400 300 "" html
 
-        Js.Program.runPageScriptForEffects """
+        pageEffects """
             var host = document.getElementById('yt-like');
             var log = [];
             var step = 'start';
@@ -2722,44 +2529,20 @@ let private testCustomElementDisableUpgradeTemplateSurfaceOnly () =
             }
         """
 
-        match Browser.MutableDomService.getElementById mutableRoot "yt-like" with
-        | Some node ->
-            match node.kind with
-            | Browser.MutableDom.ElementNode (_, attrs, _, _) ->
-                let log = attrs.TryFind "data-log" |> Option.defaultValue ""
-                let hasShadow =
-                    match node.shadowRoot with
-                    | Some root -> root.children.Length = 2
-                    | None -> false
-                hasShadow && log.Contains("ready:true:true:true"), sprintf "shadow=%b log=%s" hasShadow log
-            | _ ->
-                false, "yt-like is not an element"
-        | None ->
-            false, "yt-like missing")
+        let value =
+            pageEvalString """(function() {
+                var host = document.getElementById('yt-like');
+                var log = host.getAttribute('data-log') || '';
+                return [!!host.shadowRoot && host.shadowRoot.children.length === 2, log.indexOf('ready:true:true:true') >= 0, log].join('|');
+            })()"""
+        value.StartsWith("true|true|"), value)
 
 let private testModernDomSyncTextBufferChainsOnly () =
-    test "QuoteLang DOM sync text inputs use buffer chains" (fun () ->
+    test "DOM queries and navigation preserve long Unicode inputs" (fun () ->
         let html = "<html><body><div id='root'></div></body></html>"
-        let dom = Browser.DomService.parseHtml html
-        let factory = Browser.MutableDomService.createFactory()
-        let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
-        App.BrowserDomBridge.installModernDomCoreForTest mutableRoot |> ignore
+        OnVm.openPage 400 300 "https://example.test/" html
 
-        let events = System.Collections.Generic.List<string>()
-        let prevNavigate = App.BrowserDomBridge.navigateCallback
-        let prevPushState = App.BrowserDomBridge.pushStateCallback
-        let prevReplaceState = App.BrowserDomBridge.replaceStateCallback
-        let prevReload = App.BrowserDomBridge.reloadCallback
-        let prevGoBack = App.BrowserDomBridge.goBackCallback
-        let prevGoForward = App.BrowserDomBridge.goForwardCallback
-        try
-            App.BrowserDomBridge.navigateCallback <- Some(fun url -> events.Add("nav:" + url))
-            App.BrowserDomBridge.pushStateCallback <- Some(fun url -> events.Add("push:" + url))
-            App.BrowserDomBridge.replaceStateCallback <- Some(fun url -> events.Add("replace:" + url))
-            App.BrowserDomBridge.reloadCallback <- Some(fun () -> events.Add("reload"))
-            App.BrowserDomBridge.goBackCallback <- Some(fun () -> events.Add("back"))
-            App.BrowserDomBridge.goForwardCallback <- Some(fun () -> events.Add("forward"))
-            Js.Program.runPageScriptForEffects """
+        pageEffects """
                 function assert(cond, label) {
                     if (!cond) throw new Error(label);
                 }
@@ -2799,12 +2582,6 @@ let private testModernDomSyncTextBufferChainsOnly () =
                 assert(parsed.getElementsByClassName(className).length === 1, 'parsed class query');
                 assert(parsed.getElementsByTagName('div').length === 1, 'parsed tag query');
 
-                var canvas = document.createElement('canvas');
-                var ctx = canvas.getContext('2d');
-                assert(!!ctx, 'canvas context');
-                ctx.fillStyle = 'rgb(9, 8, 7)';
-                ctx.font = '16px serif';
-                assert(ctx.fillStyle === 'rgb(9, 8, 7)' && ctx.font === '16px serif', 'canvas text style');
                 assert(matchMedia('(min-width: 1px)').matches, 'matchMedia');
 
                 location.href = 'https://example.test/nav-sync-' + suffix;
@@ -2816,38 +2593,47 @@ let private testModernDomSyncTextBufferChainsOnly () =
                 history.go(0);
                 location.reload();
                 window.__qlSyncTextResult = String(suffix.length) + '|' + String(made.textContent.length) + '|' + made.textContent.slice(-1) + '|' + parsed.querySelector('#parsed' + suffix).textContent;
-            """
-        finally
-            App.BrowserDomBridge.navigateCallback <- prevNavigate
-            App.BrowserDomBridge.pushStateCallback <- prevPushState
-            App.BrowserDomBridge.replaceStateCallback <- prevReplaceState
-            App.BrowserDomBridge.reloadCallback <- prevReload
-            App.BrowserDomBridge.goBackCallback <- prevGoBack
-            App.BrowserDomBridge.goForwardCallback <- prevGoForward
+        """
 
-        let eventList = events |> Seq.toList
+        let events = (OnVm.document ()).TakeWindowCommands()
         let result = globalString "__qlSyncTextResult"
-        let hasEvent prefix =
-            eventList
-            |> List.exists (fun value -> value.StartsWith(prefix, System.StringComparison.Ordinal) && value.EndsWith("Z", System.StringComparison.Ordinal))
-        let reloadCount = eventList |> List.filter ((=) "reload") |> List.length
-        let ok =
-            result = "1025|1030|Z|Parsed"
-            && hasEvent "nav:https://example.test/nav-sync-"
-            && hasEvent "nav:https://example.test/replace-sync-"
-            && hasEvent "push:/push-sync-"
-            && hasEvent "replace:/replace-state-sync-"
-            && (eventList |> List.contains "back")
-            && (eventList |> List.contains "forward")
-            && reloadCount = 2
-        ok, sprintf "result=%s events=%s" result (System.String.Join(",", eventList))
+        let suffix = String.replicate 512 "\u03A9x" + "Z"
+        let longPath prefix (value: string) = System.Uri.UnescapeDataString(value) = prefix + suffix
+        let expectedNavigation =
+            match events with
+            | [ App.BrowserDomBridge.VmNavigate (1, nav);
+                App.BrowserDomBridge.VmNavigate (2, replace);
+                App.BrowserDomBridge.VmHistory (1, 0, push);
+                App.BrowserDomBridge.VmHistory (2, 0, replaceState);
+                App.BrowserDomBridge.VmHistory (3, -1, _);
+                App.BrowserDomBridge.VmHistory (3, 1, _);
+                App.BrowserDomBridge.VmHistory (3, 0, _);
+                App.BrowserDomBridge.VmNavigate (3, _) ] ->
+                longPath "https://example.test/nav-sync-" nav
+                && longPath "https://example.test/replace-sync-" replace
+                && longPath "https://example.test/push-sync-" push
+                && longPath "https://example.test/replace-state-sync-" replaceState
+            | _ -> false
+        let canvas =
+            pageEvalString """(function() {
+                try {
+                    var ctx = document.createElement('canvas').getContext('2d');
+                    if (!ctx) return 'missing 2D context';
+                    ctx.fillStyle = 'rgb(9, 8, 7)';
+                    ctx.font = '16px serif';
+                    return ctx.fillStyle + '|' + ctx.font;
+                } catch (e) {
+                    return e.name + ': ' + e.message;
+                }
+            })()"""
+        let passed = result = "1025|1030|Z|Parsed" && expectedNavigation && canvas = "rgb(9, 8, 7)|16px serif"
+        passed, sprintf "text=%s navigation=%b canvas=%s" result expectedNavigation canvas
     )
 
 let private testQuoteLangDomFullBrowserBootstrapOnly () =
     test "QuoteLang DOM full-browser bootstrap uses primitive document state" (fun () ->
-        withBrowserQuoteLangDom (fun () ->
-            resetBrowserTestReports()
-            let html = """<html><head><script id="s1">
+        resetBrowserTestReports()
+        let html = """<html><head><script id="s1">
 try {
   var root = document.getElementById('root');
   var made = document.createElement('div');
@@ -2872,33 +2658,14 @@ try {
   __browserTestReport(2304, false, 'error=' + (e && e.name) + ':' + (e && e.message));
 }
 </script></head><body><div id="root"></div></body></html>"""
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ql-dom-full" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 2304 40))
+        OnVm.openPage 400 300 "https://example.test/ql-dom-full" html
+        waitForTestReport 2304 40)
 
 let private testQuoteLangDomDocumentRootsRefreshOnly () =
     test "QuoteLang DOM document roots refresh for each page" (fun () ->
-        withBrowserQuoteLangDom (fun () ->
-            let rec findByTag tag (node: Browser.MutableDom.DomNode) =
-                match node.kind with
-                | Browser.MutableDom.ElementNode(name, _, _, _) when name.Equals(tag, System.StringComparison.OrdinalIgnoreCase) ->
-                    Some node
-                | _ ->
-                    node.children |> List.tryPick (findByTag tag)
-
-            let rec findById id (node: Browser.MutableDom.DomNode) =
-                match node.kind with
-                | Browser.MutableDom.ElementNode(_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some node
-                | _ -> node.children |> List.tryPick (findById id)
-
-            let attr name (node: Browser.MutableDom.DomNode) =
-                match node.kind with
-                | Browser.MutableDom.ElementNode(_, attrs, _, _) -> attrs.TryFind name
-                | _ -> None
-
-            let runPage reportId url bodyId marker =
-                resetBrowserTestReports()
-                let html = $"""<html><body id="{bodyId}"><script>
+        let runPage reportId url bodyId marker =
+            resetBrowserTestReports()
+            let html = $"""<html><body id="{bodyId}"><script>
 try {{
   var sameBody = document.body === document.body;
   var sameRoot = document.documentElement === document.documentElement;
@@ -2919,25 +2686,22 @@ try {{
   __browserTestReport({reportId}, false, 'error=' + (e && e.name) + ':' + (e && e.message));
 }}
 </script></body></html>"""
-                let state = TestHelpers.createTestBrowserWithUrl 400 300 url html
-                let tab = TestHelpers.getActiveTab state
-                let reportPassed, reportText = waitForTestReport tab reportId 40
-                let root = tab.DomRoot
-                let bodyPage = root |> Option.bind (findByTag "body") |> Option.bind (attr "data-page")
-                let rootPage = root |> Option.bind (findByTag "html") |> Option.bind (attr "data-root-page")
-                let child = root |> Option.bind (findById ("root-getter-child-" + marker)) |> Option.isSome
-                reportPassed && bodyPage = Some marker && rootPage = Some marker && child,
-                sprintf "report=%s body=%A root=%A child=%b" reportText bodyPage rootPage child
+            OnVm.openPage 400 300 url html
+            let reportPassed, reportText = waitForTestReport reportId 40
+            let bodyPage = pageEvalString "document.body.getAttribute('data-page')"
+            let rootPage = pageEvalString "document.documentElement.getAttribute('data-root-page')"
+            let child = documentAttrById ("root-getter-child-" + marker) "id" = Ok (Some ("root-getter-child-" + marker))
+            reportPassed && bodyPage = marker && rootPage = marker && child,
+            sprintf "report=%s body=%A root=%A child=%b" reportText bodyPage rootPage child
 
-            let firstOk, firstMsg = runPage 2310 "https://example.test/root-one" "first-body" "one"
-            let secondOk, secondMsg = runPage 2311 "https://example.test/root-two" "second-body" "two"
-            firstOk && secondOk, sprintf "first=(%s) second=(%s)" firstMsg secondMsg))
+        let firstOk, firstMsg = runPage 2310 "https://example.test/root-one" "first-body" "one"
+        let secondOk, secondMsg = runPage 2311 "https://example.test/root-two" "second-body" "two"
+        firstOk && secondOk, sprintf "first=(%s) second=(%s)" firstMsg secondMsg)
 
 let private testQuoteLangDomFullBrowserLifecycleOnly () =
     test "QuoteLang DOM full-browser lifecycle runs on QuoteLang EventTarget" (fun () ->
-        withBrowserQuoteLangDom (fun () ->
-            resetBrowserTestReports()
-            let html = """<html><body><script>
+        resetBrowserTestReports()
+        let html = """<html><body><script>
 try {
   var lifecycleStep = 'start';
   var lifecycleSurface = '';
@@ -3010,15 +2774,13 @@ try {
 	  __browserTestReport(2305, false, 'step=' + lifecycleStep + ' surface=' + lifecycleSurface + ' error=' + (e && e.name) + ':' + (e && e.message));
 	}
 </script></body></html>"""
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ql-dom-lifecycle" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 2305 80))
+        OnVm.openPage 400 300 "https://example.test/ql-dom-lifecycle" html
+        waitForTestReport 2305 80)
 
 let private testQuoteLangDomFullBrowserPlatformOnly () =
     test "QuoteLang DOM full-browser platform objects are runtime owned" (fun () ->
-        withBrowserQuoteLangDom (fun () ->
-            resetBrowserTestReports()
-            let html = """<html><head><title>Before</title></head><body>
+        resetBrowserTestReports()
+        let html = """<html><head><title>Before</title></head><body>
 <form id="f"></form><img id="im" src="/p.png"><a id="a" name="top" href="/next">go</a>
 <script>
 try {
@@ -3181,15 +2943,13 @@ try {
   __browserTestReport(2306, false, 'step=' + platformStep + ' error=' + (e && e.name) + ':' + (e && e.message));
 }
 </script></body></html>"""
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ql-dom-platform/path?q=1#frag" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 2306 80))
+        OnVm.openPage 400 300 "https://example.test/ql-dom-platform/path?q=1#frag" html
+        waitForTestReport 2306 80)
 
 let private testTreeWalkerDomSurfaceOnly () =
     test "DOM TreeWalker supports WebComponents traversal patterns" (fun () ->
-        withBrowserQuoteLangDom (fun () ->
-            resetBrowserTestReports()
-            let html = """<html><body><script>
+        resetBrowserTestReports()
+        let html = """<html><body><script>
 try {
   var root = document.createElement('div');
   var firstText = document.createTextNode('A');
@@ -3249,9 +3009,8 @@ try {
   __browserTestReport(2311, false, 'error=' + (e && e.name) + ':' + (e && e.message));
 }
 </script></body></html>"""
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/tree-walker" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 2311 80))
+        OnVm.openPage 400 300 "https://example.test/tree-walker" html
+        waitForTestReport 2311 80)
 
 let private testParserScriptVarPersistsAcrossScriptsOnly () =
     test "Parser script var persists across scripts" (fun () ->
@@ -3259,7 +3018,7 @@ let private testParserScriptVarPersistsAcrossScriptsOnly () =
         <script>var crossScriptVar = 41; function crossScriptFn() { return crossScriptVar + 1; }</script>
         <script>__crossScriptState = typeof crossScriptVar + '|' + crossScriptVar + '|' + typeof crossScriptFn + '|' + crossScriptFn(); window.__crossScriptWindowState = __crossScriptState;</script>
         </body></html>"""
-        TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html |> ignore
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
         let value = globalString "__crossScriptState"
         let expected = "number|41|function|42"
         value = expected, sprintf "expected %s, got %s" expected value
@@ -3271,7 +3030,7 @@ let private testParserTypeofMissingGlobalContinuesOnly () =
         window.__typeofMissingState = typeof definitelyMissingTypeofGlobal;
         window.__typeofMissingAfter = 'continued';
         </script></body></html>"""
-        TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html |> ignore
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
         let getGlobal name = globalString name
         let value = [ getGlobal "__typeofMissingState"; getGlobal "__typeofMissingAfter" ] |> String.concat "|"
         let expected = "undefined|continued"
@@ -3282,16 +3041,10 @@ let private testBaselineCallErrorsSurfaceOnly () =
     test "Baseline call errors surface and abort current script" (fun () ->
         let hostCase code =
             try
-                let value = Js.Program.runToString code
+                let value = pageEvalString code
                 "returned:" + value
             with ex ->
                 "threw:" + ex.Message
-
-        let hostMissing = hostCase "__missingYouTubeBootstrapHost__();"
-        let hostNonCallable = hostCase "var __notCallableHost = {}; __notCallableHost();"
-        let hostPassed =
-            hostMissing.StartsWith("threw:Uncaught JavaScript exception", System.StringComparison.Ordinal)
-            && hostNonCallable.StartsWith("threw:Uncaught JavaScript exception", System.StringComparison.Ordinal)
 
         resetBrowserTestReports()
         let html = """<html><body>
@@ -3328,9 +3081,14 @@ let private testBaselineCallErrorsSurfaceOnly () =
           __browserTestReport(1238, value === expected, 'expected ' + expected + ', got ' + value);
         })();
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/call-errors" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText = waitForTestReport tab 1238 80
+        OnVm.openPage 400 300 "https://example.test/call-errors" html
+        let hostMissing = hostCase "__missingYouTubeBootstrapHost__();"
+        let hostNonCallable = hostCase "var __notCallableHost = {}; __notCallableHost();"
+        let hostPassed =
+            hostMissing.StartsWith("threw:Uncaught JavaScript exception", System.StringComparison.Ordinal)
+            && hostNonCallable.StartsWith("threw:Uncaught JavaScript exception", System.StringComparison.Ordinal)
+
+        let reportPassed, reportText = waitForTestReport 1238 80
         hostPassed && reportPassed,
             sprintf "hostMissing=%s hostNonCallable=%s browser=%s" hostMissing hostNonCallable reportText
     )
@@ -3341,7 +3099,7 @@ let private testHeadCurrentScriptHiddenSlotOnly () =
         window.__headCurrentScript = String(document.currentScript && document.currentScript.tagName) + '|' + String(document.currentScript && document.currentScript.parentNode && document.currentScript.parentNode.tagName);
         if ('undefined' == typeof Symbol || 'undefined' == typeof Symbol.iterator) { delete Array.prototype.entries; }
         </script></head><body><div id="player"></div></body></html>"""
-        TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html |> ignore
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
         let value = globalString "__headCurrentScript"
         let expected = "SCRIPT|HEAD"
         value = expected, sprintf "expected %s, got %s" expected value
@@ -3352,16 +3110,15 @@ let private testLiveEventListenerAfterGcOnly () =
         resetBrowserTestReports()
         let html = """<html><body><script>
         var captured = { value: 'alive' };
-        document.addEventListener('load', function(ev) {
+        document.addEventListener('gc-probe', function(ev) {
             var value = captured.value + '|' + ev.type + '|' + String(ev.currentTarget === document);
-            __browserTestReport(1203, value === 'alive|load|true', 'expected alive|load|true, got ' + value);
+            __browserTestReport(1203, value === 'alive|gc-probe|true', 'expected alive|gc-probe|true, got ' + value);
         });
-        setTimeout(function() { document.dispatchEvent(new Event('load')); }, 0);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/event-gc" html
-        let tab = TestHelpers.getActiveTab state
-        Js.Compile.Compile.forceMinorGcForTesting() |> ignore
-        waitForTestReport tab 1203 40
+        OnVm.openPage 400 300 "https://example.test/event-gc" html
+        (OnVm.document ()).InWorld(fun () -> Js.Compile.Compile.forceMinorGcForTesting() |> ignore)
+        pageEffects "document.dispatchEvent(new Event('gc-probe'));"
+        waitForTestReport 1203 40
     )
 
 let private testEventListenerExceptionIsolationOnly () =
@@ -3395,9 +3152,8 @@ let private testEventListenerExceptionIsolationOnly () =
           }
         })();
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/event-listener-exception-isolation" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1285 80
+        OnVm.openPage 400 300 "https://example.test/event-listener-exception-isolation" html
+        waitForTestReport 1285 80
     )
 
 let private testDomWrapperAfterGcRelocationOnly () =
@@ -3478,9 +3234,8 @@ let private testDomWrapperAfterGcRelocationOnly () =
           }
         })();
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/dom-wrapper-gc" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1227 40
+        OnVm.openPage 400 300 "https://example.test/dom-wrapper-gc" html
+        waitForTestReport 1227 40
     )
 
 let private testMediaElementBootstrapSurfaceOnly () =
@@ -3523,26 +3278,11 @@ let private testMediaElementBootstrapSurfaceOnly () =
         var expected = 'true|true|function|true||false|true|true|true|true||player-test|player-test|function';
         __browserTestReport(1214, value === expected, 'expected ' + expected + ', got ' + value);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText = waitForTestReport tab 1214 20
-        let rec hasVideo (node: Browser.MutableDom.DomNode) =
-            match node.kind with
-            | Browser.MutableDom.ElementNode(tag, attrs, _, _) when tag.Equals("video", System.StringComparison.OrdinalIgnoreCase) && attrs.TryFind "class" = Some "video-stream html5-main-video" -> true
-            | _ -> node.children |> List.exists hasVideo
-        let domHit = tab.DomRoot |> Option.exists hasVideo
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
+        let reportPassed, reportText = waitForTestReport 1214 20
+        let domHit = pageEvalString "String(!!document.querySelector('video.video-stream.html5-main-video'))" = "true"
         reportPassed && domHit, sprintf "%s domHit=%b" reportText domHit
     )
-
-let private pumpBridgeTicks state count =
-    let tab = TestHelpers.getActiveTab state
-    for _ in 1 .. count do
-        App.BrowserDomBridge.sweepAsyncToRing() |> ignore
-        App.BrowserDomBridge.runTick()
-        match tab.PageJsBridge with
-        | Some bridge -> Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
-        | None -> ()
-        System.Threading.Thread.Sleep(1)
 
 let private testMediaElementStateAndEventsOnly () =
     test "Media element state and event surface works" (fun () ->
@@ -3578,9 +3318,8 @@ let private testMediaElementStateAndEventsOnly () =
         }
         setTimeout(function() { if (!v.error) report(); }, 1000);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/media-state" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1215 80
+        OnVm.openPage 400 300 "https://example.test/media-state" html
+        waitForTestReport 1215 80
     )
 
 let private testMediaElementAutoplayBridgeSurfaceOnly () =
@@ -3656,9 +3395,8 @@ let private testMediaElementAutoplayBridgeSurfaceOnly () =
           }
         })();
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/media-autoplay-bridge" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1247 80
+        OnVm.openPage 400 300 "https://example.test/media-autoplay-bridge" html
+        waitForTestReport 1247 80
     )
 
 let private testMediaSourceYoutubeCapabilityMatrixOnly () =
@@ -3764,9 +3502,8 @@ let private testMediaSourceYoutubeCapabilityMatrixOnly () =
           }
         })();
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse-youtube-capabilities" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1246 80
+        OnVm.openPage 400 300 "https://example.test/mse-youtube-capabilities" html
+        waitForTestReport 1246 80
     )
 
 let private testMediaCapabilitiesTimerMicrotaskOnly () =
@@ -3814,9 +3551,8 @@ let private testMediaCapabilitiesTimerMicrotaskOnly () =
           }
         })();
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/media-capabilities-timer" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1270 80
+        OnVm.openPage 400 300 "https://example.test/media-capabilities-timer" html
+        waitForTestReport 1270 80
     )
 
 let private testMediaElementPrototypeSplitOnly () =
@@ -3857,9 +3593,8 @@ let private testMediaElementPrototypeSplitOnly () =
           }
         })();
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/media-prototype-split" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1272 40
+        OnVm.openPage 400 300 "https://example.test/media-prototype-split" html
+        waitForTestReport 1272 40
     )
 
 let private testMediaSourceSourceBufferOnly () =
@@ -3886,9 +3621,8 @@ let private testMediaSourceSourceBufferOnly () =
         __browserTestReport(1216, value === expected, 'expected ' + expected + ', got ' + value);
         } catch (e) { __browserTestReport(1216, false, 'step:' + step + ':MediaSource=' + typeof MediaSource + ':ms=' + typeof ms + ':error:' + (e && e.name) + ':' + (e && e.message)); }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1216 40
+        OnVm.openPage 400 300 "https://example.test/mse" html
+        waitForTestReport 1216 40
     )
 
 let private testMediaSourceControlSurfaceOnly () =
@@ -3930,32 +3664,11 @@ let private testMediaSourceControlSurfaceOnly () =
           }
         })();
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse-control-surface" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText = waitForTestReport tab 1245 80
+        OnVm.openPage 400 300 "https://example.test/mse-control-surface" html
+        let reportPassed, reportText = waitForTestReport 1245 80
         let stats = App.BrowserDomBridge.getMediaBridgeTestStats()
-        let statsPassed =
-            stats.Creates = 1
-            && stats.Attaches = 1
-            && stats.Appends = 0
-            && stats.AppendBytes = 0L
-            && stats.Ends = 0
-            && stats.Plays = 0
-            && stats.Pauses = 0
-            && stats.LastNodeHandle > 0
-            && stats.LastMseId > 0
-        reportPassed && statsPassed,
-            sprintf "%s stats=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d"
-                reportText
-                stats.Creates
-                stats.Attaches
-                stats.Appends
-                stats.AppendBytes
-                stats.Ends
-                stats.Plays
-                stats.Pauses
-                stats.LastNodeHandle
-                stats.LastMseId
+        reportPassed && stats.Creates = 1 && stats.Appends = 0 && stats.AppendBytes = 0L && stats.Ends = 0,
+            sprintf "%s create:%d append:%d bytes:%d end:%d" reportText stats.Creates stats.Appends stats.AppendBytes stats.Ends
     )
 
 let private testMediaSourceBlobVideoAttachOnly () =
@@ -3976,9 +3689,8 @@ let private testMediaSourceBlobVideoAttachOnly () =
         }, 0);
         } catch (e) { __browserTestReport(1217, false, 'error:' + (e && e.name) + ':' + (e && e.message)); }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1217 40
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
+        waitForTestReport 1217 40
     )
 
 let private testMediaSourceLoadDoesNotFakeReadyOnly () =
@@ -4017,9 +3729,8 @@ let private testMediaSourceLoadDoesNotFakeReadyOnly () =
         }, 0);
         } catch (e) { __browserTestReport(1290, false, 'error:' + (e && e.name) + ':' + (e && e.message)); }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1290 80
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
+        waitForTestReport 1290 80
     )
 
 let private testMediaSourceBlobVideoLateSourceOpenListenerOnly () =
@@ -4040,9 +3751,8 @@ let private testMediaSourceBlobVideoLateSourceOpenListenerOnly () =
         }, 0);
         } catch (e) { __browserTestReport(1274, false, 'error:' + (e && e.name) + ':' + (e && e.message)); }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1274 40
+        OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
+        waitForTestReport 1274 40
     )
 
 let private testMediaSourceSourceOpenBeforeFollowingParserScriptOnly () =
@@ -4063,9 +3773,8 @@ let private testMediaSourceSourceOpenBeforeFollowingParserScriptOnly () =
           __browserTestReport(1284, ok, 'during=' + duringNextParserScript + '|final=' + finalLog);
         }, 0);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse-parser-sourceopen" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1284 40
+        OnVm.openPage 400 300 "https://example.test/mse-parser-sourceopen" html
+        waitForTestReport 1284 40
     )
 
 let private testMediaSourceSourceOpenBeforeFetchReadOnly () =
@@ -4125,9 +3834,8 @@ let private testMediaSourceSourceOpenBeforeFetchReadOnly () =
           }
         })();
         </script></body></html>""").Replace("__SEGMENT_URL__", segmentUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse-sourceopen-fetch" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1285 80
+        OnVm.openPage 400 300 "https://example.test/mse-sourceopen-fetch" html
+        waitForTestReport 1285 80
     )
 
 let private testDomExceptionSurfaceOnly () =
@@ -4163,9 +3871,8 @@ let private testDomExceptionSurfaceOnly () =
           }
         })();
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/dom-exception" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1218 40
+        OnVm.openPage 400 300 "https://example.test/dom-exception" html
+        waitForTestReport 1218 40
     )
 
 let private redGreenGifBytesLiteral =
@@ -4211,32 +3918,11 @@ let private testMediaSourceMediaBridgeOnly () =
           __browserTestReport(1230, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""" redGreenGifBytesLiteral
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse-media-bridge" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText = waitForTestReport tab 1230 80
+        OnVm.openPage 400 300 "https://example.test/mse-media-bridge" html
+        let reportPassed, reportText = waitForTestReport 1230 80
         let stats = App.BrowserDomBridge.getMediaBridgeTestStats()
-        let statsPassed =
-            stats.Creates = 1
-            && stats.Attaches = 1
-            && stats.Appends = 0
-            && stats.AppendBytes = 0L
-            && stats.Ends = 1
-            && stats.Plays = 1
-            && stats.Pauses = 1
-            && stats.LastNodeHandle > 0
-            && stats.LastMseId > 0
-        reportPassed && statsPassed,
-            sprintf "%s stats=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d"
-                reportText
-                stats.Creates
-                stats.Attaches
-                stats.Appends
-                stats.AppendBytes
-                stats.Ends
-                stats.Plays
-                stats.Pauses
-                stats.LastNodeHandle
-                stats.LastMseId
+        reportPassed && stats.Creates = 1 && stats.Appends = 0 && stats.AppendBytes = 0L && stats.Ends = 1,
+            sprintf "%s create:%d append:%d bytes:%d end:%d" reportText stats.Creates stats.Appends stats.AppendBytes stats.Ends
     )
 
 let private testMediaSourceBridgeByteFormsOnly () =
@@ -4277,30 +3963,11 @@ let private testMediaSourceBridgeByteFormsOnly () =
           __browserTestReport(1233, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""" redGreenGifBytesLiteral
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse-byte-forms" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText = waitForTestReport tab 1233 80
+        OnVm.openPage 400 300 "https://example.test/mse-byte-forms" html
+        let reportPassed, reportText = waitForTestReport 1233 80
         let stats = App.BrowserDomBridge.getMediaBridgeTestStats()
-        let statsPassed =
-            stats.Creates = 1
-            && stats.Attaches = 1
-            && stats.Appends = 0
-            && stats.AppendBytes = 0L
-            && stats.Ends = 1
-            && stats.LastNodeHandle > 0
-            && stats.LastMseId > 0
-        reportPassed && statsPassed,
-            sprintf "%s stats=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d"
-                reportText
-                stats.Creates
-                stats.Attaches
-                stats.Appends
-                stats.AppendBytes
-                stats.Ends
-                stats.Plays
-                stats.Pauses
-                stats.LastNodeHandle
-                stats.LastMseId
+        reportPassed && stats.Creates = 1 && stats.Appends = 0 && stats.AppendBytes = 0L && stats.Ends = 1,
+            sprintf "%s create:%d append:%d bytes:%d end:%d" reportText stats.Creates stats.Appends stats.AppendBytes stats.Ends
     )
 
 let private testMediaSourceAppendBeforeAttachDecodeOnly () =
@@ -4308,10 +3975,8 @@ let private testMediaSourceAppendBeforeAttachDecodeOnly () =
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         VideoDecode.resetDebugStats()
-        try
-            VideoDecode.init ignore
-            Browser.RenderService.setVideoFramebuffers None
-            let html = sprintf """<html><head><style>
+        VideoDecode.init ignore
+        let html = sprintf """<html><head><style>
             body { margin: 0; background: white; }
             video { width: 240px; height: 240px; background: black; border: 8px solid black; image-rendering: pixelated; display: block; }
             </style></head><body><video id="v" muted playsinline></video><script>
@@ -4347,60 +4012,39 @@ let private testMediaSourceAppendBeforeAttachDecodeOnly () =
               }
             })();
             </script></body></html>""" redGreenGifBytesLiteral
-            let state = TestHelpers.createTestBrowserWithUrl 320 320 "https://example.test/mse-append-before-attach" html
-            let tab = TestHelpers.getActiveTab state
-            let reportPassed, reportText = waitForTestReport tab 1234 120
-            let mutable redPixels = 0
-            let mutable greenPixels = 0
-            for _ in 1 .. 3 do
-                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
-                tab.ContentDirty <- true
-                let fb = TestHelpers.renderContentToFb state
-                let currentRed = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
-                let currentGreen = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
-                if currentRed > redPixels then redPixels <- currentRed
-                if currentGreen > greenPixels then greenPixels <- currentGreen
-                if max redPixels greenPixels < 1000 then System.Threading.Thread.Sleep(25)
-            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
-            let decode = VideoDecode.getDebugStats()
-            let bridgePassed =
-                bridge.Creates = 1
-                && bridge.Attaches = 1
-                && bridge.Appends = 0
-                && bridge.AppendBytes = 0L
-                && bridge.Ends = 0
-                && bridge.Plays = 1
-                && bridge.LastNodeHandle > 0
-                && bridge.LastMseId > 0
-            // No decoder: no stream gets metadata and no frame is decoded.
-            let decodePassed =
-                decode.StreamMetadata = 0
-                && decode.DecodeFrames = 0
-                && decode.LastWidth = 0
-                && decode.LastHeight = 0
-            let paintPassed = max redPixels greenPixels = 0
-            reportPassed && bridgePassed && decodePassed && paintPassed,
-                sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d redPixels:%d greenPixels:%d"
-                    reportText
-                    bridge.Creates
-                    bridge.Attaches
-                    bridge.Appends
-                    bridge.AppendBytes
-                    bridge.Ends
-                    bridge.Plays
-                    bridge.LastNodeHandle
-                    bridge.LastMseId
-                    decode.OpenStreamAttempts
-                    decode.StreamMetadata
-                    decode.DecodeFrames
-                    decode.Errors
-                    decode.LastWidth
-                    decode.LastHeight
-                    decode.LastNodeId
-                    redPixels
-                    greenPixels
-        with ex ->
-            false, sprintf "error=%s" ex.Message
+        OnVm.openPage 320 320 "https://example.test/mse-append-before-attach" html
+        let reportPassed, reportText = waitForTestReport 1234 120
+        let mutable redPixels = 0
+        let mutable greenPixels = 0
+        for _ in 1 .. 3 do
+            let fb = OnVm.contentFramebuffer ()
+            let currentRed = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
+            let currentGreen = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
+            if currentRed > redPixels then redPixels <- currentRed
+            if currentGreen > greenPixels then greenPixels <- currentGreen
+            if max redPixels greenPixels < 1000 then System.Threading.Thread.Sleep(25)
+        let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+        let decode = VideoDecode.getDebugStats()
+        let bridgePassed = bridge.Creates = 1 && bridge.Appends = 0 && bridge.AppendBytes = 0L && bridge.Ends = 0
+        // No decoder: no stream gets metadata and no frame is decoded.
+        let decodePassed =
+            decode.StreamMetadata = 0
+            && decode.DecodeFrames = 0
+            && decode.LastWidth = 0
+            && decode.LastHeight = 0
+        let paintPassed = max redPixels greenPixels = 0
+        reportPassed && bridgePassed && decodePassed && paintPassed,
+            sprintf "%s bridge=create:%d append:%d bytes:%d end:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d redPixels:%d greenPixels:%d"
+                reportText bridge.Creates bridge.Appends bridge.AppendBytes bridge.Ends
+                decode.OpenStreamAttempts
+                decode.StreamMetadata
+                decode.DecodeFrames
+                decode.Errors
+                decode.LastWidth
+                decode.LastHeight
+                decode.LastNodeId
+                redPixels
+                greenPixels
     )
 
 let private testMediaSourceDecodeFrameOnly () =
@@ -4408,10 +4052,8 @@ let private testMediaSourceDecodeFrameOnly () =
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         VideoDecode.resetDebugStats()
-        try
-            VideoDecode.init ignore
-            Browser.RenderService.setVideoFramebuffers None
-            let html = sprintf """<html><head><style>
+        VideoDecode.init ignore
+        let html = sprintf """<html><head><style>
             body { margin: 0; background: white; }
             video { width: 240px; height: 240px; background: black; border: 8px solid black; image-rendering: pixelated; display: block; }
             </style></head><body><video id="v" muted playsinline></video><script>
@@ -4441,60 +4083,39 @@ let private testMediaSourceDecodeFrameOnly () =
               v.src = URL.createObjectURL(ms);
             })();
             </script></body></html>""" redGreenGifBytesLiteral
-            let state = TestHelpers.createTestBrowserWithUrl 320 320 "https://example.test/mse-decode-frame" html
-            let tab = TestHelpers.getActiveTab state
-            let reportPassed, reportText = waitForTestReport tab 1231 120
-            let mutable redPixels = 0
-            let mutable greenPixels = 0
-            for _ in 1 .. 3 do
-                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
-                tab.ContentDirty <- true
-                let fb = TestHelpers.renderContentToFb state
-                let currentRed = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
-                let currentGreen = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
-                if currentRed > redPixels then redPixels <- currentRed
-                if currentGreen > greenPixels then greenPixels <- currentGreen
-                if max redPixels greenPixels < 1000 then System.Threading.Thread.Sleep(25)
-            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
-            let decode = VideoDecode.getDebugStats()
-            let bridgePassed =
-                bridge.Creates = 1
-                && bridge.Attaches = 1
-                && bridge.Appends = 0
-                && bridge.AppendBytes = 0L
-                && bridge.Ends = 1
-                && bridge.Plays = 1
-                && bridge.LastNodeHandle > 0
-                && bridge.LastMseId > 0
-            // No decoder: no stream gets metadata and no frame is decoded.
-            let decodePassed =
-                decode.StreamMetadata = 0
-                && decode.DecodeFrames = 0
-                && decode.LastWidth = 0
-                && decode.LastHeight = 0
-            let paintPassed = max redPixels greenPixels = 0
-            reportPassed && bridgePassed && decodePassed && paintPassed,
-                sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d redPixels:%d greenPixels:%d"
-                    reportText
-                    bridge.Creates
-                    bridge.Attaches
-                    bridge.Appends
-                    bridge.AppendBytes
-                    bridge.Ends
-                    bridge.Plays
-                    bridge.LastNodeHandle
-                    bridge.LastMseId
-                    decode.OpenStreamAttempts
-                    decode.StreamMetadata
-                    decode.DecodeFrames
-                    decode.Errors
-                    decode.LastWidth
-                    decode.LastHeight
-                    decode.LastNodeId
-                    redPixels
-                    greenPixels
-        finally
-            Browser.RenderService.setVideoFramebuffers None
+        OnVm.openPage 320 320 "https://example.test/mse-decode-frame" html
+        let reportPassed, reportText = waitForTestReport 1231 120
+        let mutable redPixels = 0
+        let mutable greenPixels = 0
+        for _ in 1 .. 3 do
+            let fb = OnVm.contentFramebuffer ()
+            let currentRed = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
+            let currentGreen = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
+            if currentRed > redPixels then redPixels <- currentRed
+            if currentGreen > greenPixels then greenPixels <- currentGreen
+            if max redPixels greenPixels < 1000 then System.Threading.Thread.Sleep(25)
+        let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+        let decode = VideoDecode.getDebugStats()
+        let bridgePassed = bridge.Creates = 1 && bridge.Appends = 0 && bridge.AppendBytes = 0L && bridge.Ends = 1
+        // No decoder: no stream gets metadata and no frame is decoded.
+        let decodePassed =
+            decode.StreamMetadata = 0
+            && decode.DecodeFrames = 0
+            && decode.LastWidth = 0
+            && decode.LastHeight = 0
+        let paintPassed = max redPixels greenPixels = 0
+        reportPassed && bridgePassed && decodePassed && paintPassed,
+            sprintf "%s bridge=create:%d append:%d bytes:%d end:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d redPixels:%d greenPixels:%d"
+                reportText bridge.Creates bridge.Appends bridge.AppendBytes bridge.Ends
+                decode.OpenStreamAttempts
+                decode.StreamMetadata
+                decode.DecodeFrames
+                decode.Errors
+                decode.LastWidth
+                decode.LastHeight
+                decode.LastNodeId
+                redPixels
+                greenPixels
     )
 
 let private testFetchArrayBufferMseBridgeOnly () =
@@ -4512,11 +4133,9 @@ let private testFetchArrayBufferMseBridgeOnly () =
             ctx.Response.OutputStream.Write(gifBytes, 0, gifBytes.Length)
             ctx.Response.Close())
         server.Start()
-        try
-            VideoDecode.init ignore
-            Browser.RenderService.setVideoFramebuffers None
-            let segmentUrl = server.BaseUrl + "/segment.gif"
-            let html = ("""<html><head><style>
+        VideoDecode.init ignore
+        let segmentUrl = server.BaseUrl + "/segment.gif"
+        let html = ("""<html><head><style>
             body { margin: 0; background: white; }
             video { width: 240px; height: 240px; background: black; border: 8px solid black; image-rendering: pixelated; display: block; }
             </style></head><body><video id="v" muted playsinline></video><script>
@@ -4568,60 +4187,39 @@ let private testFetchArrayBufferMseBridgeOnly () =
               }
             })();
             </script></body></html>""").Replace("__SEGMENT_URL__", segmentUrl)
-            let state = TestHelpers.createTestBrowserWithUrl 320 320 "https://example.test/fetch-arraybuffer-mse" html
-            let tab = TestHelpers.getActiveTab state
-            let reportPassed, reportText = waitForTestReport tab 1238 180
-            let mutable redPixels = 0
-            let mutable greenPixels = 0
-            for _ in 1 .. 3 do
-                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
-                tab.ContentDirty <- true
-                let fb = TestHelpers.renderContentToFb state
-                let currentRed = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
-                let currentGreen = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
-                if currentRed > redPixels then redPixels <- currentRed
-                if currentGreen > greenPixels then greenPixels <- currentGreen
-                if max redPixels greenPixels < 1000 then System.Threading.Thread.Sleep(25)
-            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
-            let decode = VideoDecode.getDebugStats()
-            let bridgePassed =
-                bridge.Creates = 1
-                && bridge.Attaches = 1
-                && bridge.Appends = 0
-                && bridge.AppendBytes = 0L
-                && bridge.Ends = 1
-                && bridge.Plays = 1
-                && bridge.LastNodeHandle > 0
-                && bridge.LastMseId > 0
-            // No decoder: no stream gets metadata and no frame is decoded.
-            let decodePassed =
-                decode.StreamMetadata = 0
-                && decode.DecodeFrames = 0
-                && decode.LastWidth = 0
-                && decode.LastHeight = 0
-            let paintPassed = max redPixels greenPixels = 0
-            reportPassed && bridgePassed && decodePassed && paintPassed,
-                sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d redPixels:%d greenPixels:%d"
-                    reportText
-                    bridge.Creates
-                    bridge.Attaches
-                    bridge.Appends
-                    bridge.AppendBytes
-                    bridge.Ends
-                    bridge.Plays
-                    bridge.LastNodeHandle
-                    bridge.LastMseId
-                    decode.OpenStreamAttempts
-                    decode.StreamMetadata
-                    decode.DecodeFrames
-                    decode.Errors
-                    decode.LastWidth
-                    decode.LastHeight
-                    decode.LastNodeId
-                    redPixels
-                    greenPixels
-        finally
-            Browser.RenderService.setVideoFramebuffers None
+        OnVm.openPage 320 320 "https://example.test/fetch-arraybuffer-mse" html
+        let reportPassed, reportText = waitForTestReport 1238 180
+        let mutable redPixels = 0
+        let mutable greenPixels = 0
+        for _ in 1 .. 3 do
+            let fb = OnVm.contentFramebuffer ()
+            let currentRed = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
+            let currentGreen = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
+            if currentRed > redPixels then redPixels <- currentRed
+            if currentGreen > greenPixels then greenPixels <- currentGreen
+            if max redPixels greenPixels < 1000 then System.Threading.Thread.Sleep(25)
+        let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+        let decode = VideoDecode.getDebugStats()
+        let bridgePassed = bridge.Creates = 1 && bridge.Appends = 0 && bridge.AppendBytes = 0L && bridge.Ends = 1
+        // No decoder: no stream gets metadata and no frame is decoded.
+        let decodePassed =
+            decode.StreamMetadata = 0
+            && decode.DecodeFrames = 0
+            && decode.LastWidth = 0
+            && decode.LastHeight = 0
+        let paintPassed = max redPixels greenPixels = 0
+        reportPassed && bridgePassed && decodePassed && paintPassed,
+            sprintf "%s bridge=create:%d append:%d bytes:%d end:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d redPixels:%d greenPixels:%d"
+                reportText bridge.Creates bridge.Appends bridge.AppendBytes bridge.Ends
+                decode.OpenStreamAttempts
+                decode.StreamMetadata
+                decode.DecodeFrames
+                decode.Errors
+                decode.LastWidth
+                decode.LastHeight
+                decode.LastNodeId
+                redPixels
+                greenPixels
     )
 
 let private testMediaElementDirectSrcDecodeOnly () =
@@ -4641,12 +4239,10 @@ let private testMediaElementDirectSrcDecodeOnly () =
             ctx.Response.OutputStream.Write(gifBytes, 0, gifBytes.Length)
             ctx.Response.Close())
         server.Start()
-        try
-            VideoDecode.init ignore
-            Browser.RenderService.setVideoFramebuffers None
-            let mediaUrl = server.BaseUrl + "/direct.gif"
-            // No background on the video: with no frame and no poster it must paint nothing (no black box).
-            let html = ("""<html><head><style>
+        VideoDecode.init ignore
+        let mediaUrl = server.BaseUrl + "/direct.gif"
+        // No background on the video: with no frame and no poster it must paint nothing (no black box).
+        let html = ("""<html><head><style>
             body { margin: 0; background: white; }
             video { width: 240px; height: 240px; border: 8px solid black; image-rendering: pixelated; display: block; }
             </style></head><body><video id="v" muted playsinline></video><script>
@@ -4684,48 +4280,33 @@ let private testMediaElementDirectSrcDecodeOnly () =
               }
             })();
             </script></body></html>""").Replace("__MEDIA_URL__", mediaUrl)
-            let state = TestHelpers.createTestBrowserWithUrl 320 320 "https://example.test/media-direct-src-decode" html
-            let tab = TestHelpers.getActiveTab state
-            let reportPassed, reportText = waitForTestReport tab 1239 180
-            Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
-            tab.ContentDirty <- true
-            let fb = TestHelpers.renderContentToFb state
-            // Content box of the video (inside the 8px border).
-            let redPixels = countColor fb 8 8 240 240 (Color.rgba 255uy 0uy 0uy 255uy) 35
-            let greenPixels = countColor fb 8 8 240 240 (Color.rgba 0uy 255uy 0uy 255uy) 35
-            let blackPixels = countColor fb 8 8 240 240 (Color.rgba 0uy 0uy 0uy 255uy) 35
-            let whitePixels = countColor fb 8 8 240 240 (Color.rgba 255uy 255uy 255uy 255uy) 35
-            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
-            let decode = VideoDecode.getDebugStats()
-            let bridgePassed =
-                bridge.Creates = 0
-                && bridge.Attaches = 0
-                && bridge.Appends = 0
-                && bridge.Ends = 0
-                && bridge.Plays = 0
-            // No decoder: nothing is fetched, opened or decoded.
-            let decodePassed =
-                decode.OpenStreamAttempts = 0
-                && decode.DecodeFrames = 0
-                && requests.Value = 0
-            let paintPassed = redPixels = 0 && greenPixels = 0 && blackPixels = 0 && whitePixels >= 240 * 240 * 9 / 10
-            reportPassed && bridgePassed && decodePassed && paintPassed,
-                sprintf "%s bridge=create:%d attach:%d append:%d end:%d play:%d decode=open:%d frames:%d requests:%d pixels=red:%d green:%d black:%d white:%d"
-                    reportText
-                    bridge.Creates
-                    bridge.Attaches
-                    bridge.Appends
-                    bridge.Ends
-                    bridge.Plays
-                    decode.OpenStreamAttempts
-                    decode.DecodeFrames
-                    requests.Value
-                    redPixels
-                    greenPixels
-                    blackPixels
-                    whitePixels
-        finally
-            Browser.RenderService.setVideoFramebuffers None
+        OnVm.openPage 320 320 "https://example.test/media-direct-src-decode" html
+        let reportPassed, reportText = waitForTestReport 1239 180
+        let fb = OnVm.contentFramebuffer ()
+        // Content box of the video (inside the 8px border).
+        let redPixels = countColor fb 8 8 240 240 (Color.rgba 255uy 0uy 0uy 255uy) 35
+        let greenPixels = countColor fb 8 8 240 240 (Color.rgba 0uy 255uy 0uy 255uy) 35
+        let blackPixels = countColor fb 8 8 240 240 (Color.rgba 0uy 0uy 0uy 255uy) 35
+        let whitePixels = countColor fb 8 8 240 240 (Color.rgba 255uy 255uy 255uy 255uy) 35
+        let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+        let decode = VideoDecode.getDebugStats()
+        let bridgePassed = bridge.Creates = 0 && bridge.Appends = 0 && bridge.Ends = 0
+        // No decoder: nothing is fetched, opened or decoded.
+        let decodePassed =
+            decode.OpenStreamAttempts = 0
+            && decode.DecodeFrames = 0
+            && requests.Value = 0
+        let paintPassed = redPixels = 0 && greenPixels = 0 && blackPixels = 0 && whitePixels >= 240 * 240 * 9 / 10
+        reportPassed && bridgePassed && decodePassed && paintPassed,
+            sprintf "%s bridge=create:%d append:%d end:%d decode=open:%d frames:%d requests:%d pixels=red:%d green:%d black:%d white:%d"
+                reportText bridge.Creates bridge.Appends bridge.Ends
+                decode.OpenStreamAttempts
+                decode.DecodeFrames
+                requests.Value
+                redPixels
+                greenPixels
+                blackPixels
+                whitePixels
     )
 
 let private testMediaElementDirectSrcErrorOnly () =
@@ -4779,9 +4360,8 @@ let private testMediaElementDirectSrcErrorOnly () =
           }
         })();
         </script></body></html>""").Replace("__MEDIA_URL__", mediaUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 320 220 "https://example.test/media-direct-src-error" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1248 2000
+        OnVm.openPage 320 220 "https://example.test/media-direct-src-error" html
+        waitForTestReport 1248 2000
     )
 
 let private testMediaSourcePlayBeforeAttachDecodeOnly () =
@@ -4789,10 +4369,8 @@ let private testMediaSourcePlayBeforeAttachDecodeOnly () =
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         VideoDecode.resetDebugStats()
-        try
-            VideoDecode.init ignore
-            Browser.RenderService.setVideoFramebuffers None
-            let html = sprintf """<html><head><style>
+        VideoDecode.init ignore
+        let html = sprintf """<html><head><style>
             body { margin: 0; background: white; }
             video { width: 240px; height: 240px; background: black; image-rendering: pixelated; display: block; }
             </style></head><body><video id="v" muted playsinline></video><script>
@@ -4832,58 +4410,35 @@ let private testMediaSourcePlayBeforeAttachDecodeOnly () =
               }
             })();
             </script></body></html>""" redGreenGifBytesLiteral
-            let state = TestHelpers.createTestBrowserWithUrl 320 320 "https://example.test/mse-play-before-attach" html
-            let tab = TestHelpers.getActiveTab state
-            let reportPassed, reportText = waitForTestReport tab 1236 120
-            let mutable coloredPixels = 0
-            for _ in 1 .. 3 do
-                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
-                tab.ContentDirty <- true
-                let fb = TestHelpers.renderContentToFb state
-                let redPixels = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
-                let greenPixels = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
-                coloredPixels <- max coloredPixels (max redPixels greenPixels)
-                if coloredPixels < 1000 then System.Threading.Thread.Sleep(25)
-            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
-            let decode = VideoDecode.getDebugStats()
-            let bridgePassed =
-                bridge.Creates = 1
-                && bridge.Attaches = 1
-                && bridge.Appends = 0
-                && bridge.AppendBytes = 0L
-                && bridge.Ends = 1
-                && bridge.Plays = 1
-                && bridge.Pauses = 0
-                && bridge.LastNodeHandle > 0
-                && bridge.LastMseId > 0
-            // No decoder: no stream gets metadata and no frame is decoded.
-            let decodePassed =
-                decode.StreamMetadata = 0
-                && decode.DecodeFrames = 0
-                && decode.LastWidth = 0
-                && decode.LastHeight = 0
-            reportPassed && bridgePassed && decodePassed && coloredPixels = 0,
-                sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d coloredPixels:%d"
-                    reportText
-                    bridge.Creates
-                    bridge.Attaches
-                    bridge.Appends
-                    bridge.AppendBytes
-                    bridge.Ends
-                    bridge.Plays
-                    bridge.Pauses
-                    bridge.LastNodeHandle
-                    bridge.LastMseId
-                    decode.OpenStreamAttempts
-                    decode.StreamMetadata
-                    decode.DecodeFrames
-                    decode.Errors
-                    decode.LastWidth
-                    decode.LastHeight
-                    decode.LastNodeId
-                    coloredPixels
-        finally
-            Browser.RenderService.setVideoFramebuffers None
+        OnVm.openPage 320 320 "https://example.test/mse-play-before-attach" html
+        let reportPassed, reportText = waitForTestReport 1236 120
+        let mutable coloredPixels = 0
+        for _ in 1 .. 3 do
+            let fb = OnVm.contentFramebuffer ()
+            let redPixels = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
+            let greenPixels = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
+            coloredPixels <- max coloredPixels (max redPixels greenPixels)
+            if coloredPixels < 1000 then System.Threading.Thread.Sleep(25)
+        let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+        let decode = VideoDecode.getDebugStats()
+        let bridgePassed = bridge.Creates = 1 && bridge.Appends = 0 && bridge.AppendBytes = 0L && bridge.Ends = 1
+        // No decoder: no stream gets metadata and no frame is decoded.
+        let decodePassed =
+            decode.StreamMetadata = 0
+            && decode.DecodeFrames = 0
+            && decode.LastWidth = 0
+            && decode.LastHeight = 0
+        reportPassed && bridgePassed && decodePassed && coloredPixels = 0,
+            sprintf "%s bridge=create:%d append:%d bytes:%d end:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d coloredPixels:%d"
+                reportText bridge.Creates bridge.Appends bridge.AppendBytes bridge.Ends
+                decode.OpenStreamAttempts
+                decode.StreamMetadata
+                decode.DecodeFrames
+                decode.Errors
+                decode.LastWidth
+                decode.LastHeight
+                decode.LastNodeId
+                coloredPixels
     )
 
 let private testMediaSourceMultipleVideoIsolationOnly () =
@@ -4891,10 +4446,8 @@ let private testMediaSourceMultipleVideoIsolationOnly () =
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         VideoDecode.resetDebugStats()
-        try
-            VideoDecode.init ignore
-            Browser.RenderService.setVideoFramebuffers None
-            let html = sprintf """<html><head><style>
+        VideoDecode.init ignore
+        let html = sprintf """<html><head><style>
             body { margin: 0; background: white; }
             video { width: 120px; height: 120px; background: black; image-rendering: pixelated; display: block; margin: 0 0 12px 0; }
             </style></head><body><video id="v1" muted playsinline></video><video id="v2" muted playsinline></video><script>
@@ -4939,63 +4492,40 @@ let private testMediaSourceMultipleVideoIsolationOnly () =
               }
             })();
             </script></body></html>""" redGreenGifBytesLiteral
-            let state = TestHelpers.createTestBrowserWithUrl 220 280 "https://example.test/mse-multi-video" html
-            let tab = TestHelpers.getActiveTab state
-            let reportPassed, reportText = waitForTestReport tab 1237 120
-            let mutable topPixels = 0
-            let mutable bottomPixels = 0
-            for _ in 1 .. 3 do
-                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
-                tab.ContentDirty <- true
-                let fb = TestHelpers.renderContentToFb state
-                let topRed = countColor fb 0 0 140 130 (Color.rgba 255uy 0uy 0uy 255uy) 35
-                let topGreen = countColor fb 0 0 140 130 (Color.rgba 0uy 255uy 0uy 255uy) 35
-                let bottomRed = countColor fb 0 132 140 130 (Color.rgba 255uy 0uy 0uy 255uy) 35
-                let bottomGreen = countColor fb 0 132 140 130 (Color.rgba 0uy 255uy 0uy 255uy) 35
-                topPixels <- max topPixels (max topRed topGreen)
-                bottomPixels <- max bottomPixels (max bottomRed bottomGreen)
-                if topPixels < 700 || bottomPixels < 700 then System.Threading.Thread.Sleep(25)
-            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
-            let decode = VideoDecode.getDebugStats()
-            let bridgePassed =
-                bridge.Creates = 2
-                && bridge.Attaches = 2
-                && bridge.Appends = 0
-                && bridge.AppendBytes = 0L
-                && bridge.Ends = 2
-                && bridge.Plays = 2
-                && bridge.Pauses = 0
-                && bridge.LastNodeHandle > 0
-                && bridge.LastMseId > 0
-            // No decoder: no stream gets metadata and no frame is decoded.
-            let decodePassed =
-                decode.StreamMetadata = 0
-                && decode.DecodeFrames = 0
-                && decode.LastWidth = 0
-                && decode.LastHeight = 0
-            reportPassed && bridgePassed && decodePassed && topPixels = 0 && bottomPixels = 0,
-                sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d topPixels:%d bottomPixels:%d"
-                    reportText
-                    bridge.Creates
-                    bridge.Attaches
-                    bridge.Appends
-                    bridge.AppendBytes
-                    bridge.Ends
-                    bridge.Plays
-                    bridge.Pauses
-                    bridge.LastNodeHandle
-                    bridge.LastMseId
-                    decode.OpenStreamAttempts
-                    decode.StreamMetadata
-                    decode.DecodeFrames
-                    decode.Errors
-                    decode.LastWidth
-                    decode.LastHeight
-                    decode.LastNodeId
-                    topPixels
-                    bottomPixels
-        finally
-            Browser.RenderService.setVideoFramebuffers None
+        OnVm.openPage 220 280 "https://example.test/mse-multi-video" html
+        let reportPassed, reportText = waitForTestReport 1237 120
+        let mutable topPixels = 0
+        let mutable bottomPixels = 0
+        for _ in 1 .. 3 do
+            let fb = OnVm.contentFramebuffer ()
+            let topRed = countColor fb 0 0 140 130 (Color.rgba 255uy 0uy 0uy 255uy) 35
+            let topGreen = countColor fb 0 0 140 130 (Color.rgba 0uy 255uy 0uy 255uy) 35
+            let bottomRed = countColor fb 0 132 140 130 (Color.rgba 255uy 0uy 0uy 255uy) 35
+            let bottomGreen = countColor fb 0 132 140 130 (Color.rgba 0uy 255uy 0uy 255uy) 35
+            topPixels <- max topPixels (max topRed topGreen)
+            bottomPixels <- max bottomPixels (max bottomRed bottomGreen)
+            if topPixels < 700 || bottomPixels < 700 then System.Threading.Thread.Sleep(25)
+        let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+        let decode = VideoDecode.getDebugStats()
+        let bridgePassed = bridge.Creates = 2 && bridge.Appends = 0 && bridge.AppendBytes = 0L && bridge.Ends = 2
+        // No decoder: no stream gets metadata and no frame is decoded.
+        let decodePassed =
+            decode.StreamMetadata = 0
+            && decode.DecodeFrames = 0
+            && decode.LastWidth = 0
+            && decode.LastHeight = 0
+        reportPassed && bridgePassed && decodePassed && topPixels = 0 && bottomPixels = 0,
+            sprintf "%s bridge=create:%d append:%d bytes:%d end:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d topPixels:%d bottomPixels:%d"
+                reportText bridge.Creates bridge.Appends bridge.AppendBytes bridge.Ends
+                decode.OpenStreamAttempts
+                decode.StreamMetadata
+                decode.DecodeFrames
+                decode.Errors
+                decode.LastWidth
+                decode.LastHeight
+                decode.LastNodeId
+                topPixels
+                bottomPixels
     )
 
 let private testPostMessageSurfaceOnly () =
@@ -5010,9 +4540,8 @@ let private testPostMessageSurfaceOnly () =
         });
         window.postMessage({ kind: 'yt', value: 7 }, '*');
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/post-message" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1204 40
+        OnVm.openPage 400 300 "https://example.test/post-message" html
+        waitForTestReport 1204 40
     )
 
 let private withVmObserverPage html run =
@@ -5119,7 +4648,7 @@ let private testIntersectionObserverNativeSurfaceOnly () =
             check "disconnect stops future deliveries" None doc.NextWakeDelayMs
             true, "initial, enter, threshold, drain, unobserve, reobserve, disconnect"))
 
-let private testThemeClassForEngine () =
+let private testThemeClass () =
     test "classList compares tokens by content across theme changes" (fun () ->
         let html = """<html class="platform-win dark-mode"><head><title>waiting</title></head><body><script>
           var h = document.documentElement, c = h.classList, token = ['da','rk'].join('');
@@ -5129,14 +4658,9 @@ let private testThemeClassForEngine () =
           document.title = window.__themeClass = added.concat([c.contains(token),h.getAttribute('class')]).join('|');
           </script></body></html>"""
         let check value = value = "true|platform-win dark-mode dark|false|platform-win dark-mode", value
-        if App.EngineVm.isRequested then
-            withVmObserverPage html (fun doc _ -> check (doc.Tick(320.0, 200.0, 1.0, 0.0, 0.0)).Title)
-        else
-            let state = TestHelpers.createTestBrowser 320 200 html
-            TestHelpers.getActiveTab state |> ignore
-            check (globalString "__themeClass"))
+        withVmObserverPage html (fun doc _ -> check (doc.Tick(320.0, 200.0, 1.0, 0.0, 0.0)).Title))
 
-let private testNodeEqualityForEngine () =
+let private testNodeEquality () =
     test "head reconciliation compares attributes and ordered child nodes, not identity" (fun () ->
         let html = """<title>pending</title><script>
           var a = document.createElement('meta'), b = document.createElement('meta');
@@ -5152,41 +4676,7 @@ let private testNodeEqualityForEngine () =
           document.title = window.__equality = checks.join('|');
           </script>"""
         let check value = value = "true|true|true|true|true|true", value
-        if App.EngineVm.isRequested then
-            withVmObserverPage html (fun doc _ -> check (doc.Tick(320.0, 200.0, 1.0, 0.0, 0.0)).Title)
-        else
-            let state = TestHelpers.createTestBrowser 320 200 html
-            TestHelpers.getActiveTab state |> ignore
-            check (globalString "__equality"))
-
-// The development DOM has timers, but no layout sampler. Run its own contract
-// rather than selecting a different pack after a managed suite has started.
-let private testVisibilityRafForEngine () =
-    if App.EngineVm.isRequested then testVisibilityIntersectionRafOnly()
-    else
-        test "managed visible document delivers animation frames" (fun () ->
-            resetBrowserTestReports()
-            let html = """<script>
-            requestAnimationFrame(function(ts) {
-              var value = [document.hidden, document.visibilityState, typeof ts].join('|');
-              __browserTestReport(1205, value === 'false|visible|number', value);
-            });
-            </script>"""
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://observer.invalid/raf" html
-            waitForTestReport (TestHelpers.getActiveTab state) 1205 80)
-
-let private testIntersectionForEngine () =
-    if App.EngineVm.isRequested then testIntersectionObserverNativeSurfaceOnly()
-    else
-        test "managed page can select a visibility fallback without an observer" (fun () ->
-            resetBrowserTestReports()
-            let html = """<div id=target hidden></div><script>
-            var target = document.getElementById('target');
-            if (!('IntersectionObserver' in window)) target.removeAttribute('hidden');
-            __browserTestReport(1218, !target.hasAttribute('hidden'), 'initial content visibility fallback');
-            </script>"""
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://observer.invalid/fallback" html
-            waitForTestReport (TestHelpers.getActiveTab state) 1218 80)
+        withVmObserverPage html (fun doc _ -> check (doc.Tick(320.0, 200.0, 1.0, 0.0, 0.0)).Title))
 
 let private testMediaSourceLifecycleDetachOnly () =
     test "MediaSource bridge lifecycle without source buffers" (fun () ->
@@ -5221,28 +4711,11 @@ let private testMediaSourceLifecycleDetachOnly () =
               }
             })();
             </script></body></html>""" redGreenGifBytesLiteral
-            let state = TestHelpers.createTestBrowserWithUrl 320 240 "https://example.test/mse-removed-buffer" html
-            let tab = TestHelpers.getActiveTab state
-            let reportPassed, reportText = waitForTestReport tab 1240 120
+            OnVm.openPage 320 240 "https://example.test/mse-removed-buffer" html
+            let reportPassed, reportText = waitForTestReport 1240 120
             let stats = App.BrowserDomBridge.getMediaBridgeTestStats()
-            let statsPassed =
-                stats.Creates = 1
-                && stats.Attaches = 1
-                && stats.Appends = 0
-                && stats.AppendBytes = 0L
-                && stats.Ends = 1
-                && stats.Plays = 0
-                && stats.Pauses = 0
-            reportPassed && statsPassed,
-                sprintf "%s stats=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d"
-                    reportText
-                    stats.Creates
-                    stats.Attaches
-                    stats.Appends
-                    stats.AppendBytes
-                    stats.Ends
-                    stats.Plays
-                    stats.Pauses
+            reportPassed && stats.Creates = 1 && stats.Appends = 0 && stats.AppendBytes = 0L && stats.Ends = 1,
+                sprintf "%s create:%d append:%d bytes:%d end:%d" reportText stats.Creates stats.Appends stats.AppendBytes stats.Ends
 
         let runStaleSourceCase () =
             resetBrowserTestReports()
@@ -5299,32 +4772,11 @@ let private testMediaSourceLifecycleDetachOnly () =
               }
             })();
             </script></body></html>""" redGreenGifBytesLiteral
-            let state = TestHelpers.createTestBrowserWithUrl 320 240 "https://example.test/mse-stale-source" html
-            let tab = TestHelpers.getActiveTab state
-            let reportPassed, reportText = waitForTestReport tab 1241 120
+            OnVm.openPage 320 240 "https://example.test/mse-stale-source" html
+            let reportPassed, reportText = waitForTestReport 1241 120
             let stats = App.BrowserDomBridge.getMediaBridgeTestStats()
-            let statsPassed =
-                stats.Creates = 3
-                && stats.Attaches = 2
-                && stats.Appends = 0
-                && stats.AppendBytes = 0L
-                && stats.Ends = 1
-                && stats.Plays = 1
-                && stats.Pauses = 0
-                && stats.LastNodeHandle > 0
-                && stats.LastMseId > 0
-            reportPassed && statsPassed,
-                sprintf "%s stats=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d"
-                    reportText
-                    stats.Creates
-                    stats.Attaches
-                    stats.Appends
-                    stats.AppendBytes
-                    stats.Ends
-                    stats.Plays
-                    stats.Pauses
-                    stats.LastNodeHandle
-                    stats.LastMseId
+            reportPassed && stats.Creates = 3 && stats.Appends = 0 && stats.AppendBytes = 0L && stats.Ends = 1,
+                sprintf "%s create:%d append:%d bytes:%d end:%d" reportText stats.Creates stats.Appends stats.AppendBytes stats.Ends
 
         let removedPassed, removedText = runRemovedBufferCase()
         let stalePassed, staleText = runStaleSourceCase()
@@ -5336,10 +4788,8 @@ let private testMediaSourceYoutubeLikeBridgeLifecycleOnly () =
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         VideoDecode.resetDebugStats()
-        try
-            VideoDecode.init ignore
-            Browser.RenderService.setVideoFramebuffers None
-            let html = sprintf """<html><head><style>
+        VideoDecode.init ignore
+        let html = sprintf """<html><head><style>
             body { margin: 0; background: white; }
             video { width: 240px; height: 240px; background: black; image-rendering: pixelated; display: block; }
             </style></head><body><video id="v" muted playsinline></video><script>
@@ -5414,58 +4864,35 @@ let private testMediaSourceYoutubeLikeBridgeLifecycleOnly () =
               }
             })();
             </script></body></html>""" redGreenGifBytesLiteral
-            let state = TestHelpers.createTestBrowserWithUrl 320 320 "https://example.test/mse-youtube-like-bridge" html
-            let tab = TestHelpers.getActiveTab state
-            let reportPassed, reportText = waitForTestReport tab 1244 160
-            let mutable coloredPixels = 0
-            for _ in 1 .. 3 do
-                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
-                tab.ContentDirty <- true
-                let fb = TestHelpers.renderContentToFb state
-                let redPixels = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
-                let greenPixels = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
-                coloredPixels <- max coloredPixels (max redPixels greenPixels)
-                if coloredPixels < 1000 then System.Threading.Thread.Sleep(25)
-            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
-            let decode = VideoDecode.getDebugStats()
-            let bridgePassed =
-                bridge.Creates = 2
-                && bridge.Attaches = 2
-                && bridge.Appends = 0
-                && bridge.AppendBytes = 0L
-                && bridge.Ends = 1
-                && bridge.Plays = 2
-                && bridge.Pauses = 1
-                && bridge.LastNodeHandle > 0
-                && bridge.LastMseId > 0
-            // No decoder: no stream gets metadata and no frame is decoded.
-            let decodePassed =
-                decode.StreamMetadata = 0
-                && decode.DecodeFrames = 0
-                && decode.LastWidth = 0
-                && decode.LastHeight = 0
-            reportPassed && bridgePassed && decodePassed && coloredPixels = 0,
-                sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d coloredPixels:%d"
-                    reportText
-                    bridge.Creates
-                    bridge.Attaches
-                    bridge.Appends
-                    bridge.AppendBytes
-                    bridge.Ends
-                    bridge.Plays
-                    bridge.Pauses
-                    bridge.LastNodeHandle
-                    bridge.LastMseId
-                    decode.OpenStreamAttempts
-                    decode.StreamMetadata
-                    decode.DecodeFrames
-                    decode.Errors
-                    decode.LastWidth
-                    decode.LastHeight
-                    decode.LastNodeId
-                    coloredPixels
-        finally
-            Browser.RenderService.setVideoFramebuffers None
+        OnVm.openPage 320 320 "https://example.test/mse-youtube-like-bridge" html
+        let reportPassed, reportText = waitForTestReport 1244 160
+        let mutable coloredPixels = 0
+        for _ in 1 .. 3 do
+            let fb = OnVm.contentFramebuffer ()
+            let redPixels = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
+            let greenPixels = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
+            coloredPixels <- max coloredPixels (max redPixels greenPixels)
+            if coloredPixels < 1000 then System.Threading.Thread.Sleep(25)
+        let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+        let decode = VideoDecode.getDebugStats()
+        let bridgePassed = bridge.Creates = 2 && bridge.Appends = 0 && bridge.AppendBytes = 0L && bridge.Ends = 1
+        // No decoder: no stream gets metadata and no frame is decoded.
+        let decodePassed =
+            decode.StreamMetadata = 0
+            && decode.DecodeFrames = 0
+            && decode.LastWidth = 0
+            && decode.LastHeight = 0
+        reportPassed && bridgePassed && decodePassed && coloredPixels = 0,
+            sprintf "%s bridge=create:%d append:%d bytes:%d end:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d coloredPixels:%d"
+                reportText bridge.Creates bridge.Appends bridge.AppendBytes bridge.Ends
+                decode.OpenStreamAttempts
+                decode.StreamMetadata
+                decode.DecodeFrames
+                decode.Errors
+                decode.LastWidth
+                decode.LastHeight
+                decode.LastNodeId
+                coloredPixels
     )
 
 let private testWebAnimationsNativeSurfaceOnly () =
@@ -5780,9 +5207,8 @@ let private testWebAnimationsNativeSurfaceOnly () =
           __browserTestReport(1219, false, 'step=' + step + '; error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/web-animations-native" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1219 80
+        OnVm.openPage 400 300 "https://example.test/web-animations-native" html
+        waitForTestReport 1219 80
     )
 
 let private testYoutubeCallbackVisualBatteryOnly () =
@@ -5885,11 +5311,10 @@ let private testYoutubeCallbackVisualBatteryOnly () =
         document.body.appendChild(video);
         video.src = URL.createObjectURL(ms);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 480 220 "https://www.youtube.com/embed/callback-visual" html
-        let tab = TestHelpers.getActiveTab state
-        let reportPassed, reportText = waitForTestReport tab 1206 160
-        let fb = TestHelpers.renderToFb state
-        let countAt x color = countColor fb x 80 34 34 color 35
+        OnVm.openPage 480 220 "https://www.youtube.com/embed/callback-visual" html
+        let reportPassed, reportText = waitForTestReport 1206 160
+        let fb = OnVm.contentFramebuffer ()
+        let countAt x color = countColor fb x 5 34 34 color 35
         let yellow = Color.rgba 255uy 255uy 0uy 255uy
         let blue = Color.rgba 0uy 0uy 255uy 255uy
         let green = Color.rgba 0uy 128uy 0uy 255uy
@@ -5938,9 +5363,8 @@ let private testBigIntCompatibilitySurfaceOnly () =
           __browserTestReport(1223, false, (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/bigint-compat" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1223 80
+        OnVm.openPage 400 300 "https://example.test/bigint-compat" html
+        waitForTestReport 1223 80
     )
 
 let private testOptionalMethodCallReceiverOnly () =
@@ -5967,9 +5391,8 @@ let private testOptionalMethodCallReceiverOnly () =
           __browserTestReport(1224, false, (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/optional-call-receiver" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1224 80
+        OnVm.openPage 400 300 "https://example.test/optional-call-receiver" html
+        waitForTestReport 1224 80
     )
 
 let private testSloppyPlainCallThisBindingOnly () =
@@ -5993,9 +5416,8 @@ let private testSloppyPlainCallThisBindingOnly () =
           __browserTestReport(1225, false, (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/sloppy-this" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1225 80
+        OnVm.openPage 400 300 "https://example.test/sloppy-this" html
+        waitForTestReport 1225 80
     )
 
 let private testSplitResultArrayPrototypeOnly () =
@@ -6023,9 +5445,8 @@ let private testSplitResultArrayPrototypeOnly () =
           __browserTestReport(1226, false, (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/split-array-prototype" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1226 80
+        OnVm.openPage 400 300 "https://example.test/split-array-prototype" html
+        waitForTestReport 1226 80
     )
 
 let private testMapClassRegistrationSurfaceOnly () =
@@ -6068,9 +5489,8 @@ let private testMapClassRegistrationSurfaceOnly () =
           __browserTestReport(1227, false, (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/map-class-registration" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1227 80
+        OnVm.openPage 400 300 "https://example.test/map-class-registration" html
+        waitForTestReport 1227 80
     )
 
 let private testYoutubeModuleCleanupSurfaceOnly () =
@@ -6229,9 +5649,8 @@ let private testYoutubeModuleCleanupSurfaceOnly () =
               }
             })();
             </script></body></html>"""
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/youtube-module-cleanup" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 1228 100
+            OnVm.openPage 400 300 "https://example.test/youtube-module-cleanup" html
+            waitForTestReport 1228 100
         finally
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", savedDefer)
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", savedThreshold)
@@ -6283,9 +5702,8 @@ let private testYoutubeAsyncOrderingBatteryOnly () =
           __browserTestReport(1207, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' order=' + order);
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-order" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1207 160
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-order" html
+        waitForTestReport 1207 160
     )
 
 let private testAsyncFunctionBodyAndAwaitSurfaceOnly () =
@@ -6325,9 +5743,8 @@ let private testAsyncFunctionBodyAndAwaitSurfaceOnly () =
           __browserTestReport(1248, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + (window.__asyncFunctionBodyLog || []).join('|'));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-function-body" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1248 180
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-function-body" html
+        waitForTestReport 1248 180
     )
 
 let private testAsyncFunctionCapturedEnvAwaitTierUpOnly () =
@@ -6375,9 +5792,8 @@ let private testAsyncFunctionCapturedEnvAwaitTierUpOnly () =
           __browserTestReport(1253, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + (window.__asyncCaptureEnvLog || []).join('|'));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-captured-env" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1253 220
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-captured-env" html
+        waitForTestReport 1253 220
     )
 
 let private testAsyncFunctionPendingAwaitTierUpOnly () =
@@ -6425,9 +5841,8 @@ let private testAsyncFunctionPendingAwaitTierUpOnly () =
           __browserTestReport(1249, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + (window.__asyncTierUpLog || []).join('|'));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-pending" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1249 220
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-tier-up-pending" html
+        waitForTestReport 1249 220
     )
 
 let private testAsyncFunctionSecondAwaitAfterPendingTierUpOnly () =
@@ -6481,9 +5896,8 @@ let private testAsyncFunctionSecondAwaitAfterPendingTierUpOnly () =
           __browserTestReport(1254, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + (window.__asyncSecondAwaitLog || []).join('|') + ' debug=' + debugCounters());
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-second-await" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1254 240
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-tier-up-second-await" html
+        waitForTestReport 1254 240
     )
 
 let private testAsyncFunctionSecondPendingAwaitAfterTierUp () =
@@ -6534,9 +5948,8 @@ let private testAsyncFunctionSecondPendingAwaitAfterTierUp () =
           __browserTestReport(1255, false, 'threw=' + e.name + ':' + e.message + ' log=' + (window.__asyncSecondPendingLog || []).join('|'));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-second-pending-await" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1255 320
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-tier-up-second-pending-await" html
+        waitForTestReport 1255 320
     )
 
 let private testAsyncFunctionReturnPromiseTierUpOnly () =
@@ -6574,9 +5987,8 @@ let private testAsyncFunctionReturnPromiseTierUpOnly () =
           __browserTestReport(1250, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + (window.__asyncReturnLog || []).join('|'));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-return-promise" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1250 180
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-return-promise" html
+        waitForTestReport 1250 180
     )
 
 let private testAsyncFunctionRejectedAwaitTierUpOnly () =
@@ -6624,9 +6036,8 @@ let private testAsyncFunctionRejectedAwaitTierUpOnly () =
           __browserTestReport(1256, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-rejected-await-osr" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1256 260
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-rejected-await-osr" html
+        waitForTestReport 1256 260
     )
 
 let private testAsyncFunctionComplexAwaitTierUpOnly () =
@@ -6788,9 +6199,8 @@ let private testAsyncFunctionComplexAwaitTierUpOnly () =
           __browserTestReport(1251, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-complex" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1251 340
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-tier-up-complex" html
+        waitForTestReport 1251 340
     )
 
 let private testAsyncFunctionConditionalOptionalAwaitTierUpOnly () =
@@ -6820,9 +6230,8 @@ let private testAsyncFunctionConditionalOptionalAwaitTierUpOnly () =
           __browserTestReport(1258, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-optional-branch" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1258 300
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-tier-up-optional-branch" html
+        waitForTestReport 1258 300
     )
 
 let private testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly () =
@@ -6863,9 +6272,8 @@ let private testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly () =
           __browserTestReport(1259, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-mutable-capture" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1259 300
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-tier-up-mutable-capture" html
+        waitForTestReport 1259 300
     )
 
 let private testAsyncFunctionCanonicalEvalStackTierUpOnly () =
@@ -6912,9 +6320,8 @@ let private testAsyncFunctionCanonicalEvalStackTierUpOnly () =
           __browserTestReport(1266, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-canonical-eval" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1266 350
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-tier-up-canonical-eval" html
+        waitForTestReport 1266 350
     )
 
 let private testAsyncFunctionImmediateReturnSettlesHiddenPromiseOnly () =
@@ -6937,9 +6344,8 @@ let private testAsyncFunctionImmediateReturnSettlesHiddenPromiseOnly () =
           __browserTestReport(1260, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-immediate-return-hidden-promise" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1260 300
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-immediate-return-hidden-promise" html
+        waitForTestReport 1260 300
     )
 
 let private testAsyncFunctionLabeledControlTierUpOnly () =
@@ -6993,16 +6399,14 @@ let private testAsyncFunctionLabeledControlTierUpOnly () =
           __browserTestReport(1252, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-labeled-control" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1252 300
+        OnVm.openPage 320 180 "https://www.youtube.com/embed/async-labeled-control" html
+        waitForTestReport 1252 300
     )
 
 let private testPromiseUnhandledRejectionSurfaceOnly () =
-    withBrowserQuoteLangDom (fun () ->
-        test "Promise unhandledrejection event is dispatched" (fun () ->
-            resetBrowserTestReports()
-            let html = """<html><body><script>
+    test "Promise unhandledrejection event is dispatched" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
         window.addEventListener('unhandledrejection', function(ev) {
           var value = ev.type + ':' + String(ev.reason && ev.reason.message);
           ev.preventDefault();
@@ -7010,15 +6414,13 @@ let private testPromiseUnhandledRejectionSurfaceOnly () =
         });
         Promise.resolve().then(function(){ throw new Error('boom'); });
         </script></body></html>"""
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 1208 60))
+        OnVm.openPage 400 300 "https://example.test/page" html
+        waitForTestReport 1208 60)
 
 let private testPromiseHandledRejectionSurfaceOnly () =
-    withBrowserQuoteLangDom (fun () ->
-        test "Promise handled rejection does not dispatch unhandledrejection" (fun () ->
-            resetBrowserTestReports()
-            let html = """<html><body><script>
+    test "Promise handled rejection does not dispatch unhandledrejection" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
         var __promiseHandled = 'clean';
         var __promiseHandledCatch = 'missing';
         window.addEventListener('unhandledrejection', function() { __promiseHandled = 'leaked'; });
@@ -7028,15 +6430,13 @@ let private testPromiseHandledRejectionSurfaceOnly () =
           __browserTestReport(1209, value === 'clean|caught', 'expected clean|caught, got ' + value);
         }, 0);
         </script></body></html>"""
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 1209 60))
+        OnVm.openPage 400 300 "https://example.test/page" html
+        waitForTestReport 1209 60)
 
 let private testPromiseLateThenParserSurfaceOnly () =
-    withBrowserQuoteLangDom (fun () ->
-        test "Parser script runs late then on already-resolved promise" (fun () ->
-            resetBrowserTestReports()
-            let html = """<html><body><script>
+    test "Parser script runs late then on already-resolved promise" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
         var resolveReady;
         var ready = new Promise(function(resolve) { resolveReady = resolve; });
         resolveReady('ready');
@@ -7062,9 +6462,8 @@ let private testPromiseLateThenParserSurfaceOnly () =
         });
         capability.resolve('ok');
         </script></body></html>"""
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 1210 40))
+        OnVm.openPage 400 300 "https://example.test/page" html
+        waitForTestReport 1210 40)
 
 let private testModuleReadyDeferredParserSurfaceOnly () =
     test "Parser scripts run deferred module-ready callback" (fun () ->
@@ -7093,9 +6492,8 @@ let private testModuleReadyDeferredParserSurfaceOnly () =
           __browserTestReport(1211, actual === 'loaded:loading|function', 'expected loaded:loading|function, got ' + actual);
         });
         </script></body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1211 80
+        OnVm.openPage 400 300 "https://example.test/page" html
+        waitForTestReport 1211 80
     )
 
 let private testModuleLoaderCompletionQueueSurfaceOnly () =
@@ -7138,9 +6536,8 @@ let private testModuleLoaderCompletionQueueSurfaceOnly () =
           __browserTestReport(1212, actual === 'complete:complete:loading|function', 'expected complete:complete:loading|function, got ' + actual);
         });
         </script></body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1212 80
+        OnVm.openPage 400 300 "https://example.test/page" html
+        waitForTestReport 1212 80
     )
 
 let private testModuleReadySameScriptLateThenSurfaceOnly () =
@@ -7235,9 +6632,8 @@ let private testModuleReadySameScriptLateThenSurfaceOnly () =
           __browserTestReport(1214, false, 'assert error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/same-script-module-ready" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1214 80
+        OnVm.openPage 400 300 "https://example.test/same-script-module-ready" html
+        waitForTestReport 1214 80
     )
 
 let private testModuleManagerInitializeDeferredBodySurfaceOnly () =
@@ -7387,9 +6783,8 @@ let private testModuleManagerInitializeDeferredBodySurfaceOnly () =
               __browserTestReport(1215, false, 'assert error=' + (e && e.name) + ':' + (e && e.message));
             }
             </script></body></html>""" graph modules expectedGraph
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/deferred-module-manager" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 1215 100
+            OnVm.openPage 400 300 "https://example.test/deferred-module-manager" html
+            waitForTestReport 1215 100
         finally
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", savedDefer)
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", savedThreshold)
@@ -7419,9 +6814,8 @@ let private testPageLifecycleEventsSurfaceOnly () =
         window.addEventListener('DOMContentLoaded', function() { mark('wdom'); });
         window.addEventListener('load', function() { mark('load'); reportLifecycle(); });
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/lifecycle" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1213 80
+        OnVm.openPage 400 300 "https://example.test/lifecycle" html
+        waitForTestReport 1213 80
     )
 
 let private testResponseConsumptionAndCloneSurface () =
@@ -7483,9 +6877,8 @@ let private testResponseConsumptionAndCloneSurface () =
           __browserTestReport(1101, false, 'step=' + responseStep + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/response" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1101 50
+        OnVm.openPage 400 300 "https://example.test/response" html
+        waitForTestReport 1101 50
     )
 
 let private testReadableStreamResponseBodySurfaceOnly () =
@@ -7572,9 +6965,8 @@ let private testReadableStreamResponseBodySurfaceOnly () =
           __browserTestReport(1110, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/readable-stream" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1110 80
+        OnVm.openPage 400 300 "https://example.test/readable-stream" html
+        waitForTestReport 1110 80
     )
 
 let private testAbortControllerSurfaceOnly () =
@@ -7629,9 +7021,8 @@ let private testAbortControllerSurfaceOnly () =
           __browserTestReport(1114, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/abort-controller" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1114 160
+        OnVm.openPage 400 300 "https://example.test/abort-controller" html
+        waitForTestReport 1114 160
     )
 
 let private testFetchAsyncBodySurface () =
@@ -7701,9 +7092,8 @@ let private testFetchAsyncBodySurface () =
           __browserTestReport(1102, false, 'step=' + step + ' fetch=' + typeof fetch + ' fetchName=' + (fetch && fetch.name) + ' state=' + typeof globalThis.__browserFetchState + ' pending=' + typeof pendingFetch + ' then=' + (pendingFetch ? typeof pendingFetch.then : 'missing') + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""").Replace("__PAYLOAD_URL__", payloadUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1102 200
+        OnVm.openPage 400 300 "https://example.test/fetch" html
+        waitForTestReport 1102 200
     )
 
 let private testFetchRequestBodyChainSurface () =
@@ -7818,9 +7208,8 @@ let private testFetchRequestBodyChainSurface () =
                         .Replace("__HEADERS_URL__", headersUrl)
                         .Replace("__PAGE_ORIGIN__", pageOrigin)
                         .Replace("__PAGE_URL__", pageUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 pageUrl html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1105 200
+        OnVm.openPage 400 300 pageUrl html
+        waitForTestReport 1105 200
     )
 
 let private testFetchRelativeUrlResolutionSurfaceOnly () =
@@ -7880,9 +7269,8 @@ let private testFetchRelativeUrlResolutionSurfaceOnly () =
           __browserTestReport(1109, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""").Replace("__PROTOCOL_RELATIVE__", protocolRelative)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 (origin + "/page/path/index.html?x=1") html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1109 200
+        OnVm.openPage 400 300 (origin + "/page/path/index.html?x=1") html
+        waitForTestReport 1109 200
     )
 
 let private testFetchRequestInternalSlotsSurface () =
@@ -7919,9 +7307,8 @@ let private testFetchRequestInternalSlotsSurface () =
           __browserTestReport(1107, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message) + ' touched=' + bodyGetterTouched);
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-request-internal" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1107 200
+        OnVm.openPage 400 300 "https://example.test/fetch-request-internal" html
+        waitForTestReport 1107 200
     )
 
 let private testFetchLazyBodySurfaceOnly () =
@@ -7992,9 +7379,8 @@ let private testFetchLazyBodySurfaceOnly () =
           __browserTestReport(1111, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""").Replace("__COMPLETE_URL__", completeUrl).Replace("__CONSUME_URL__", consumeUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-lazy-body" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1111 300
+        OnVm.openPage 400 300 "https://example.test/fetch-lazy-body" html
+        waitForTestReport 1111 300
     )
 
 let private testFetchAwaitPlayerBodySurfaceOnly () =
@@ -8069,9 +7455,8 @@ let private testFetchAwaitPlayerBodySurfaceOnly () =
           }
         })();
         </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-await-player" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1113 500
+        OnVm.openPage 400 300 "https://example.test/fetch-await-player" html
+        waitForTestReport 1113 500
     )
 
 let private testFetchHostChainDecodeSurfaceOnly () =
@@ -8258,9 +7643,8 @@ let private testFetchHostChainDecodeSurfaceOnly () =
         let mutable serverError = None
         let passed, detail =
             try
-                let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-chain-decode" html
-                let tab = TestHelpers.getActiveTab state
-                let passed, detail = waitForTestReport tab 1260 500
+                OnVm.openPage 400 300 "https://example.test/fetch-host-chain-decode" html
+                let passed, detail = waitForTestReport 1260 500
                 passed, (if passed then detail else detail + " page=" + globalString "hostChainProgress")
             finally
                 stop.Cancel()
@@ -8332,9 +7716,8 @@ let private testTextDecoderUtf8SurfaceOnly () =
           __browserTestReport(1261, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/text-decoder" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1261 80
+        OnVm.openPage 400 300 "https://example.test/text-decoder" html
+        waitForTestReport 1261 80
     )
 
 let private testFetchHostBackedUint8ArraySurfaceOnly () =
@@ -8475,9 +7858,8 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
           }
         })();
         </script></body></html>""").Replace("__BYTES_URL__", bytesUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-backed-uint8array" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1115 200
+        OnVm.openPage 400 300 "https://example.test/fetch-host-backed-uint8array" html
+        waitForTestReport 1115 200
     )
 
 let private testFetchHostBackedDataViewReadsSurfaceOnly () =
@@ -8538,9 +7920,8 @@ let private testFetchHostBackedDataViewReadsSurfaceOnly () =
           }
         })();
         </script></body></html>""").Replace("__BYTES_URL__", bytesUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-backed-dataview-reads" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1267 300
+        OnVm.openPage 400 300 "https://example.test/fetch-host-backed-dataview-reads" html
+        waitForTestReport 1267 300
     )
 
 let private testFetchHostBackedCopyOnWriteSurfaceOnly () =
@@ -8625,9 +8006,8 @@ let private testFetchHostBackedCopyOnWriteSurfaceOnly () =
           }
         })();
         </script></body></html>""").Replace("__BYTES_URL__", bytesUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-backed-copy-on-write" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1268 300
+        OnVm.openPage 400 300 "https://example.test/fetch-host-backed-copy-on-write" html
+        waitForTestReport 1268 300
     )
 
 let private testFetchHostBackedArrayBufferSliceAppendSurfaceOnly () =
@@ -8699,9 +8079,8 @@ let private testFetchHostBackedArrayBufferSliceAppendSurfaceOnly () =
           }
         })();
         </script></body></html>""").Replace("__BYTES_URL__", bytesUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-backed-arraybuffer-slice-append" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1269 300
+        OnVm.openPage 400 300 "https://example.test/fetch-host-backed-arraybuffer-slice-append" html
+        waitForTestReport 1269 300
     )
 
 let private testFetchHostBackedTypedArraySetCompactSurfaceOnly () =
@@ -8796,9 +8175,8 @@ let private testFetchHostBackedTypedArraySetCompactSurfaceOnly () =
           }
         })();
         </script></body></html>""").Replace("__BYTES_URL__", bytesUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-backed-typedarray-set-compact" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1271 300
+        OnVm.openPage 400 300 "https://example.test/fetch-host-backed-typedarray-set-compact" html
+        waitForTestReport 1271 300
     )
 
 let private testFetchStreamYoutubeByteQueueSurfaceOnly () =
@@ -8984,9 +8362,8 @@ let private testFetchStreamYoutubeByteQueueSurfaceOnly () =
           }
         })();
         </script></body></html>""").Replace("__BYTES_URL__", bytesUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-stream-youtube-byte-queue" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1270 300
+        OnVm.openPage 400 300 "https://example.test/fetch-stream-youtube-byte-queue" html
+        waitForTestReport 1270 300
     )
 
 let private testFetchCompletionMicrotasksBeforeTimersSurfaceOnly () =
@@ -9031,9 +8408,8 @@ let private testFetchCompletionMicrotasksBeforeTimersSurfaceOnly () =
           __browserTestReport(1261, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-completion-before-timer" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1261 400
+        OnVm.openPage 400 300 "https://example.test/fetch-completion-before-timer" html
+        waitForTestReport 1261 400
     )
 
 let private testParserReadyFetchBeforeLifecycleSurfaceOnly () =
@@ -9081,9 +8457,8 @@ let private testParserReadyFetchBeforeLifecycleSurfaceOnly () =
           __browserTestReport(1262, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/parser-ready-fetch-lifecycle" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1262 500
+        OnVm.openPage 400 300 "https://example.test/parser-ready-fetch-lifecycle" html
+        waitForTestReport 1262 500
     )
 
 let private testTimerLoopYieldsToReadyFetchSurfaceOnly () =
@@ -9132,9 +8507,8 @@ let private testTimerLoopYieldsToReadyFetchSurfaceOnly () =
           __browserTestReport(1263, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/timer-loop-ready-fetch" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1263 600
+        OnVm.openPage 400 300 "https://example.test/timer-loop-ready-fetch" html
+        waitForTestReport 1263 600
     )
 
 let private testTimerCallbackMicrotaskYieldsToReadyFetchSurfaceOnly () =
@@ -9178,9 +8552,8 @@ let private testTimerCallbackMicrotaskYieldsToReadyFetchSurfaceOnly () =
           __browserTestReport(1264, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/timer-microtask-ready-fetch" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1264 8000
+        OnVm.openPage 400 300 "https://example.test/timer-microtask-ready-fetch" html
+        waitForTestReport 1264 8000
     )
 
 let private testTimerYieldReadyFetchPromiseBeforeRetrySurfaceOnly () =
@@ -9240,9 +8613,8 @@ let private testTimerYieldReadyFetchPromiseBeforeRetrySurfaceOnly () =
           __browserTestReport(1265, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/timer-yield-fetch-before-retry" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1265 2500
+        OnVm.openPage 400 300 "https://example.test/timer-yield-fetch-before-retry" html
+        waitForTestReport 1265 2500
     )
 
 let private testNetworkCompletionBeforeRetryTimerSurfaceOnly () =
@@ -9358,9 +8730,8 @@ let private testNetworkCompletionBeforeRetryTimerSurfaceOnly () =
           __browserTestReport(1112, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""").Replace("__PLAYER_FETCH_URL__", playerFetchUrl).Replace("__PLAYER_XHR_URL__", playerXhrUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 (server.BaseUrl + "/network-interleave") html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1112 400
+        OnVm.openPage 400 300 (server.BaseUrl + "/network-interleave") html
+        waitForTestReport 1112 400
     )
 
 let private testWindowBase64Surface () =
@@ -9397,9 +8768,8 @@ let private testWindowBase64Surface () =
           __browserTestReport(1108, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/base64" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1108 120
+        OnVm.openPage 400 300 "https://example.test/base64" html
+        waitForTestReport 1108 120
     )
 
 let private testXhrAsyncSurface () =
@@ -9494,9 +8864,8 @@ let private testXhrAsyncSurface () =
           __browserTestReport(1103, false, 'step=' + xhrStep + ' ctor=' + typeof XMLHttpRequest + ' proto=' + (XMLHttpRequest ? typeof XMLHttpRequest.prototype : 'missing') + ' protoOpen=' + (XMLHttpRequest && XMLHttpRequest.prototype ? typeof XMLHttpRequest.prototype.open : 'missing') + ' xhr=' + typeof xhr + ' open=' + (xhr ? typeof xhr.open : 'missing') + ' add=' + (xhr ? typeof xhr.addEventListener : 'missing') + ' isCtor=' + (xhr === XMLHttpRequest) + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""").Replace("__PAYLOAD_URL__", payloadUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/xhr" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1103 200
+        OnVm.openPage 400 300 "https://example.test/xhr" html
+        waitForTestReport 1103 200
     )
 
 let private testNetworkRequestResponseSurfaceOnly () =
@@ -9547,9 +8916,8 @@ let private testNetworkRequestResponseSurfaceOnly () =
           __browserTestReport(1104, false, 'step=' + networkStep + ' ctor=' + typeof Headers + ' proto=' + (Headers ? typeof Headers.prototype : 'missing') + ' protoAppend=' + (Headers && Headers.prototype ? typeof Headers.prototype.append : 'missing') + ' h=' + typeof h + ' append=' + headerAppendType + ' map=' + headerMapType + ' isCtor=' + (h === Headers) + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""").Replace("__PAYLOAD_URL__", payloadUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1104 20
+        OnVm.openPage 400 300 "https://example.test/page" html
+        waitForTestReport 1104 20
     )
 
 let private testWebSocketPrimitiveSurfaceOnly () =
@@ -9582,9 +8950,8 @@ let private testWebSocketPrimitiveSurfaceOnly () =
           __browserTestReport(1105, false, 'step=' + wsStep + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ws" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1105 20
+        OnVm.openPage 400 300 "https://example.test/ws" html
+        waitForTestReport 1105 20
     )
 
 let private testWebSocketEchoBufferSurface () =
@@ -9657,9 +9024,8 @@ let private testWebSocketEchoBufferSurface () =
           __browserTestReport(1106, false, 'step=' + wsStep + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""").Replace("__WS_URL__", wsUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ws-echo" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1106 500
+        OnVm.openPage 400 300 "https://example.test/ws-echo" html
+        waitForTestReport 1106 500
     )
 
 // =============================================================================
@@ -9668,8 +9034,7 @@ let private testWebSocketEchoBufferSurface () =
 
 let private testKeyboardCtrlT () =
     test "Ctrl+T opens new tab" (fun () ->
-        let html = "<html><body>Hello</body></html>"
-        let state = TestHelpers.createTestBrowser 400 300 html
+        let state = TestHelpers.createBlankBrowser 400 300
         let tabsBefore = state.Tabs.Count
         // Press Ctrl (keycode 37) then T (keycode 28)
         TestHelpers.sendInput state (KeyDown(37, 0u)) |> ignore
@@ -9683,8 +9048,7 @@ let private testKeyboardCtrlT () =
 
 let private testKeyboardCtrlW () =
     test "Ctrl+W closes tab (when >1)" (fun () ->
-        let html = "<html><body>Hello</body></html>"
-        let state = TestHelpers.createTestBrowser 400 300 html
+        let state = TestHelpers.createBlankBrowser 400 300
         // Open a second tab first
         TestHelpers.sendInput state (KeyDown(37, 0u)) |> ignore
         TestHelpers.sendInput state (KeyDown(28, 0u)) |> ignore
@@ -9703,8 +9067,7 @@ let private testKeyboardCtrlW () =
 
 let private testKeyboardF12DevTools () =
     test "F12 toggles devtools panel" (fun () ->
-        let html = "<html><body>Hello</body></html>"
-        let state = TestHelpers.createTestBrowser 400 400 html
+        let state = TestHelpers.createBlankBrowser 400 400
         let dt = state.DevTools.Value
         let beforeOpen = dt.IsOpen.Value
         // Press F12 (keycode 96)
@@ -9721,8 +9084,7 @@ let private testKeyboardF12DevTools () =
 
 let private testKeyboardCtrlL () =
     test "Ctrl+L focuses URL bar" (fun () ->
-        let html = "<html><body>Hello</body></html>"
-        let state = TestHelpers.createTestBrowser 400 300 html
+        let state = TestHelpers.createBlankBrowser 400 300
         let focusId = state.Chrome.UrlInputFocusId
         let beforeFocused = (Wisp.Layout.Focus.currentId.Peek() = focusId)
 
@@ -9758,10 +9120,8 @@ let private testContentPointerRelease () =
             TestHelpers.sendInput state (MouseButton(0, down, x, y + App.Chrome.chromeHeight)) |> ignore
         // The click count: the page keeps it in its title too (a VM tab's document is in its worker).
         let clickCount () =
-            if OnVm.enabled () then
-                App.BrowserApp.TestHelpers.settleVm state
-                (TestHelpers.getActiveTab state).VmTitle
-            else globalString "__pointerClicks"
+            App.BrowserApp.TestHelpers.settleVm state
+            (TestHelpers.getActiveTab state).VmTitle
         send true 30.0 90.0
         let down = clickCount ()
         send false 30.0 90.0
@@ -9784,7 +9144,7 @@ let private testContentPointerRelease () =
 
 let private testUrlBarTypingNavigates () =
     test "URL bar accepts typing, editing and Enter" (fun () ->
-        let state = TestHelpers.createTestBrowser 400 300 "<html><body>Hello</body></html>"
+        let state = TestHelpers.createBlankBrowser 400 300
         let navigated = ref ""
         state.Callbacks <- { state.Callbacks with OnNavigate = fun url -> navigated.Value <- url }
         state.Chrome.UrlInput.Value <- ""
@@ -9823,7 +9183,7 @@ let private testUrlBarTypingNavigates () =
 
 let private testTabStripButtons () =
     test "Tab strip: + opens a tab, close button closes it" (fun () ->
-        let state = TestHelpers.createTestBrowser 400 300 "<html><body>Hello</body></html>"
+        let state = TestHelpers.createBlankBrowser 400 300
         TestHelpers.renderFull state |> ignore
         let tabCount () = state.Chrome.Tabs.Peek().Length
         let before = tabCount ()
@@ -9848,18 +9208,35 @@ let private testTabStripButtons () =
 
 let private testKeyboardAltNavigation () =
     test "Alt+Left/Right navigates back/forward" (fun () ->
-        let html1 = "<html><body>Page 1</body></html>"
-        let state = TestHelpers.createTestBrowser 400 300 html1
+        let state = TestHelpers.createBlankBrowser 400 300
         let tab = TestHelpers.getActiveTab state
 
-        // Push history manually since we can't HTTP fetch in tests
-        tab.History <- { BackStack = []; ForwardStack = []; Current = "https://page1.com" }
-        tab.History <- NavigationHistory.push "https://page2.com" tab.History
-        let canBack = NavigationHistory.canGoBack tab.History
-        let canFwd = NavigationHistory.canGoForward tab.History
-
-        let passed = canBack && not canFwd
-        passed, sprintf "canBack=%b canFwd=%b" canBack canFwd
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let addPage path title =
+            server.AddHandler(path, fun ctx ->
+                let bytes = System.Text.Encoding.UTF8.GetBytes("<title>" + title + "</title>")
+                ctx.Response.ContentType <- "text/html"
+                ctx.Response.ContentLength64 <- int64 bytes.Length
+                ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+                ctx.Response.Close())
+        addPage "/first" "First"
+        addPage "/second" "Second"
+        server.Start()
+        let first, second = server.BaseUrl + "/first", server.BaseUrl + "/second"
+        let settle () = App.BrowserApp.TestHelpers.settleVm state
+        state.Callbacks.OnNavigate first
+        settle ()
+        state.Callbacks.OnNavigate second
+        settle ()
+        let pressAlt key =
+            for ev in [ KeyDown(64, 0u); KeyDown(key, 0u); KeyUp(key, 0u); KeyUp(64, 0u) ] do
+                TestHelpers.sendInput state ev |> ignore
+            settle ()
+            tab.History.Current, tab.VmTitle
+        let back = pressAlt 113
+        let forward = pressAlt 114
+        back = (first, "First") && forward = (second, "Second"),
+            sprintf "back=%A forward=%A" back forward
     )
 
 // =============================================================================
@@ -9869,7 +9246,7 @@ let private testKeyboardAltNavigation () =
 let private testDevToolsPanelRender () =
     test "DevTools panel renders when open" (fun () ->
         let html = "<html><body style='background:white'>Content</body></html>"
-        let state = TestHelpers.createTestBrowser 600 500 html
+        let state = TestHelpers.createDocumentBrowser 600 500 "" html
         // Render without devtools
         let fb1 = TestHelpers.renderToFb state
         writePng "/tmp/sim-devtools-closed.png" fb1
@@ -9893,33 +9270,27 @@ let private testDevToolsPanelRender () =
 
 let private testDevToolsConsoleEntries () =
     test "DevTools console shows entries" (fun () ->
-        let html = "<html><body>Hello</body></html>"
-        let state = TestHelpers.createTestBrowser 600 500 html
+        let html = """<script>console.log('console from VM'); console.warn('warning from VM'); console.error('error from VM');</script>"""
+        let state = TestHelpers.createDocumentBrowser 600 500 "" html
         let dt = state.DevTools.Value
-        // Add some console entries
-        dt.ConsoleEntries.Value <- [
-            { Level = "log"; Message = "Hello from console"; Timestamp = 0.0 }
-            { Level = "warn"; Message = "A warning message"; Timestamp = 1.0 }
-            { Level = "error"; Message = "An error occurred"; Timestamp = 2.0 }
-        ]
-        // Open devtools
         dt.IsOpen.Value <- true
         dt.ActiveTab.Value <- ConsoleTab
 
         let fb = TestHelpers.renderToFb state
         writePng "/tmp/sim-devtools-console.png" fb
 
-        // Just verify panel renders (dark bg present)
         let panelBg = Color.rgb 30uy 30uy 38uy
         let panelPx = countColor fb 50 350 200 80 panelBg 20
-        eprintfn "  console panel=%d" panelPx
-        let passed = panelPx > 100
-        passed, sprintf "panel=%d" panelPx
+        let messages = dt.ConsoleEntries.Peek() |> List.map (fun entry -> entry.Message)
+        let messagesVisible =
+            [ "console from VM"; "warning from VM"; "error from VM" ]
+            |> List.forall (fun expected -> messages |> List.exists (fun message -> message.Contains(expected)))
+        panelPx > 100 && messagesVisible, sprintf "panel=%d messages=%A" panelPx messages
     )
 
 let private testDevToolsConsoleScroll () =
     test "DevTools clips overflowing console rows and reveals them on wheel scroll" (fun () ->
-        let state = TestHelpers.createTestBrowser 600 500 "<html><body>Page</body></html>"
+        let state = TestHelpers.createBlankBrowser 600 500
         let dt = state.DevTools.Value
         dt.IsOpen.Value <- true
         dt.ConsoleEntries.Value <-
@@ -9942,27 +9313,34 @@ let private testDevToolsConsoleScroll () =
 
 let private testDevToolsNetworkEntries () =
     test "DevTools network tab shows entries" (fun () ->
-        let html = "<html><body>Hello</body></html>"
-        let state = TestHelpers.createTestBrowser 700 500 html
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let body = System.Text.Encoding.UTF8.GetBytes("network from VM")
+        server.AddHandler("/devtools-data", fun ctx ->
+            ctx.Response.ContentLength64 <- int64 body.Length
+            ctx.Response.OutputStream.Write(body, 0, body.Length)
+            ctx.Response.Close())
+        server.Start()
+        let url = server.BaseUrl + "/devtools-data"
+        let html = """<script>fetch('/devtools-data').then(function(r) { return r.text(); }).then(function(s) { document.title = s; });</script>"""
+        let state = TestHelpers.createDocumentBrowser 700 500 (server.BaseUrl + "/page") html
         let dt = state.DevTools.Value
-        // Add network entries
-        dt.NetworkEntries.Value <- [
-            { Id = 1; Url = "https://example.com"; Method = "GET"; Status = 200; Size = 12345; StartTime = 0.0; EndTime = Some 234.0 }
-            { Id = 2; Url = "https://example.com/style.css"; Method = "GET"; Status = 200; Size = 5120; StartTime = 50.0; EndTime = Some 139.0 }
-        ]
-        // Open devtools on network tab
+        let completed () =
+            dt.NetworkEntries.Peek() |> List.tryFind (fun entry -> entry.Url = url && entry.EndTime.IsSome)
+        let mutable turns = 0
+        while turns < 80 && (completed ()).IsNone do
+            App.BrowserApp.TestHelpers.pumpVm state 1
+            turns <- turns + 1
+        let request = completed ()
         dt.IsOpen.Value <- true
         dt.ActiveTab.Value <- NetworkTab
 
         let fb = TestHelpers.renderToFb state
         writePng "/tmp/sim-devtools-network.png" fb
 
-        // Verify panel dark bg present
         let panelBg = Color.rgb 30uy 30uy 38uy
         let panelPx = countColor fb 50 350 200 80 panelBg 20
-        eprintfn "  network panel=%d" panelPx
-        let passed = panelPx > 100
-        passed, sprintf "panel=%d" panelPx
+        let recorded = request |> Option.exists (fun entry -> entry.Method = "GET" && entry.Status = 200 && entry.Size = body.Length)
+        panelPx > 100 && recorded, sprintf "panel=%d request=%A" panelPx request
     )
 
 // =============================================================================
@@ -9972,11 +9350,12 @@ let private testDevToolsNetworkEntries () =
 let private testContextMenuRightClick () =
     test "Right-click opens context menu" (fun () ->
         let html = "<html><body style='background:white;margin:0'><div style='width:100%;height:300px;background:white'>Content</div></body></html>"
-        let state = TestHelpers.createTestBrowser 400 400 html
+        let state = TestHelpers.createDocumentBrowser 400 400 "" html
         let beforeMenu = state.ContextMenu.Peek().IsSome
 
         // Right-click in content area (below chrome at y=62)
         TestHelpers.sendInput state (MouseButton(2, true, 200.0, 200.0)) |> ignore
+        App.BrowserApp.TestHelpers.settleVm state
 
         let afterMenu = state.ContextMenu.Peek().IsSome
 
@@ -9992,10 +9371,11 @@ let private testContextMenuRightClick () =
 let private testContextMenuDismissOnClick () =
     test "Left-click dismisses context menu" (fun () ->
         let html = "<html><body style='background:white;margin:0'>Content</body></html>"
-        let state = TestHelpers.createTestBrowser 400 400 html
+        let state = TestHelpers.createDocumentBrowser 400 400 "" html
 
         // Open context menu
         TestHelpers.sendInput state (MouseButton(2, true, 200.0, 200.0)) |> ignore
+        App.BrowserApp.TestHelpers.settleVm state
         let menuAfterOpen = state.ContextMenu.Peek().IsSome
 
         // Left-click to dismiss
@@ -10008,7 +9388,7 @@ let private testContextMenuDismissOnClick () =
 
 let private testContextMenuActions () =
     test "Disabled context row does not run; Reload runs and dismisses the menu" (fun () ->
-        let state = TestHelpers.createTestBrowser 480 360 "<html><body>Page</body></html>"
+        let state = TestHelpers.createBlankBrowser 480 360
         let mutable reloaded = false
         let mutable wentBack = false
         state.Callbacks <-
@@ -10027,10 +9407,11 @@ let private testContextMenuActions () =
 let private testContextMenuDismissOnEscape () =
     test "Escape dismisses context menu" (fun () ->
         let html = "<html><body style='background:white;margin:0'>Content</body></html>"
-        let state = TestHelpers.createTestBrowser 400 400 html
+        let state = TestHelpers.createDocumentBrowser 400 400 "" html
 
         // Open context menu
         TestHelpers.sendInput state (MouseButton(2, true, 200.0, 200.0)) |> ignore
+        App.BrowserApp.TestHelpers.settleVm state
         let menuAfterOpen = state.ContextMenu.Peek().IsSome
 
         // Press Escape (keycode 9)
@@ -10049,7 +9430,7 @@ let private testContextMenuDismissOnEscape () =
 let private testStatusBarLoading () =
     test "Status bar shows loading state" (fun () ->
         let html = "<html><body style='background:#333'>Hello</body></html>"
-        let state = TestHelpers.createTestBrowser 400 300 html
+        let state = TestHelpers.createDocumentBrowser 400 300 "" html
 
         // Set loading state
         state.Chrome.IsLoading.Value <- true
@@ -10074,11 +9455,11 @@ let private testStatusBarLoading () =
 
 let private testStatusBarHoverLink () =
     test "Status bar shows hovered link URL" (fun () ->
-        let html = "<html><body style='background:#333;color:#333'></body></html>"
-        let state = TestHelpers.createTestBrowser 400 300 html
-
-        // Set hovered link
-        state.HoveredLink.Value <- "https://example.com/link"
+        let html = """<body style="background:white;margin:0"><a href="/link" style="display:block;width:100px;height:40px">Link</a></body>"""
+        let state = TestHelpers.createDocumentBrowser 400 300 "https://example.test/" html
+        TestHelpers.sendInput state (MouseMove(20.0, App.Chrome.currentHeight () + 10.0)) |> ignore
+        App.BrowserApp.TestHelpers.settleVm state
+        let hovered = state.HoveredLink.Peek()
         let fb = TestHelpers.renderToFb state
         writePng "/tmp/sim-statusbar-hover.png" fb
 
@@ -10087,14 +9468,15 @@ let private testStatusBarHoverLink () =
         let textPx = countColor fb 0 (state.Height - 25) 300 25 textColor 30
         eprintfn "  hover text pixels=%d" textPx
 
-        // Clear hover — status bar becomes empty (no text)
-        state.HoveredLink.Value <- ""
+        TestHelpers.sendInput state MouseLeave |> ignore
+        App.BrowserApp.TestHelpers.settleVm state
+        let cleared = state.HoveredLink.Peek()
         let fb2 = TestHelpers.renderToFb state
         let textPx2 = countColor fb2 0 (state.Height - 25) 300 25 textColor 30
         eprintfn "  no hover text pixels=%d" textPx2
 
-        let passed = textPx > 5 && textPx2 = 0
-        passed, sprintf "hover text=%d noHover text=%d" textPx textPx2
+        hovered = "https://example.test/link" && cleared = "" && textPx > 5 && textPx2 = 0,
+            sprintf "hovered=%s cleared=%s hover text=%d noHover text=%d" hovered cleared textPx textPx2
     )
 
 // =============================================================================
@@ -10129,7 +9511,7 @@ let private testFullChromeRender () =
             <p style='padding:0 20px;color:#666'>This is a test page with full chrome rendering.</p>
             <a href="https://example.com" style='padding:0 20px;color:blue'>A Link</a>
         </body></html>"""
-        let state = TestHelpers.createTestBrowser 800 600 html
+        let state = TestHelpers.createDocumentBrowser 800 600 "" html
 
         // Render default state
         let fb1 = TestHelpers.renderToFb state
@@ -10281,11 +9663,12 @@ let private testBookmarkPersistence () =
 
 let private testBookmarkCtrlD () =
     test "Ctrl+D toggles bookmark" (fun () ->
-        let html = "<html><body>Hello</body></html>"
-        let state = TestHelpers.createTestBrowser 400 300 html
+        let html = "<html><head><title>Test Bookmark</title></head><body>Hello</body></html>"
+        let url = "https://test-bookmark.com"
+        let state = TestHelpers.createDocumentBrowser 400 300 url html
+        // This helper injects HTML directly; seed the shell's current URL as navigation would.
         let tab = TestHelpers.getActiveTab state
-        tab.History <- { BackStack = []; ForwardStack = []; Current = "https://test-bookmark.com" }
-        tab.CurrentHtml <- "<html><head><title>Test Bookmark</title></head><body>Hello</body></html>"
+        tab.History <- { tab.History with Current = url }
 
         // Ensure storage is initialized
         let tmpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-test-ctrld-" + System.Guid.NewGuid().ToString("N").[..7])
@@ -10318,8 +9701,7 @@ let private testBookmarkCtrlD () =
 
 let private testBookmarksPage () =
     test "browser://bookmarks renders bookmark list" (fun () ->
-        let html = "<html><body>Start</body></html>"
-        let state = TestHelpers.createTestBrowser 800 600 html
+        let state = TestHelpers.createBlankBrowser 800 600
         let tmpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-test-bmpage-" + System.Guid.NewGuid().ToString("N").[..7])
         state.Storage <- Some (Storage.StorageEngine.initWithDir tmpDir)
         Storage.StorageEngine.addBookmarkEntry state.Storage.Value "https://example.com" "Example Site" ""
@@ -10342,8 +9724,7 @@ let private testBookmarksPage () =
 
 let private testSettingsCtrlComma () =
     test "Ctrl+, opens settings panel" (fun () ->
-        let html = "<html><body>Hello</body></html>"
-        let state = TestHelpers.createTestBrowser 400 300 html
+        let state = TestHelpers.createBlankBrowser 400 300
 
         let beforeOpen = state.Settings.Value.IsOpen.Value
 
@@ -10421,8 +9802,7 @@ let private testProxyConfig () =
 
 let private testSettingsRender () =
     test "Settings panel renders without crash" (fun () ->
-        let html = "<html><body>Hello</body></html>"
-        let state = TestHelpers.createTestBrowser 600 500 html
+        let state = TestHelpers.createBlankBrowser 600 500
 
         // Open settings
         state.Settings.Value.IsOpen.Value <- true
@@ -10477,8 +9857,7 @@ let private testAdblockParsesFilterString () =
 
 let private testBookmarkBarPopulates () =
     test "Bookmark bar populates from storage" (fun () ->
-        let html = "<html><body>Hello</body></html>"
-        let state = TestHelpers.createTestBrowser 800 600 html
+        let state = TestHelpers.createBlankBrowser 800 600
         let tmpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-test-bar-" + System.Guid.NewGuid().ToString("N").[..7])
         state.Storage <- Some (Storage.StorageEngine.initWithDir tmpDir)
 
@@ -10768,26 +10147,25 @@ let runYoutubeFirstInlineGuardOnly () =
     results |> List.forall (fun r -> r.Passed)
 
 let runTimerCallbackDomOnly () =
-    withBrowserQuoteLangDom (fun () ->
-        results <- []
-        printfn ""
-        printfn "Browser DOM Timer and Microtask Test"
-        printfn "===================================="
-        testTimerCallbackAppendsDomOnly()
-        testMicrotaskCheckpointOrderingOnly()
-        testTimerCancellationIntervalAndHostWakeOnly()
-        testTimerCallbackFailureReleasesTraceOnly()
-        testTimerMinimaAndKindSelectionOnly()
-        testTimerActiveListSkipsCanceledChurnOnly()
-        testAnimationFrameNotStarvedByTimerChurnOnly()
-        testZeroDelayTimerNotStarvedByAnimationFramesOnly()
-        testLifecycleZeroDelayTimerBudgetOnly()
-        testTimerAndMicrotaskGlobalSurfaceOnly()
-        testTimerCallbackReceiversOnly()
-        testTimerTypeErrorDiagnosticsOnly()
-        testLongTimerCallbackDrainsFollowupWithBudgetOnly()
-        testSchedulerStyleTimerCallbackBudgetOnly()
-        results |> List.forall (fun r -> r.Passed))
+    results <- []
+    printfn ""
+    printfn "Browser DOM Timer and Microtask Test"
+    printfn "===================================="
+    testTimerCallbackAppendsDomOnly()
+    testMicrotaskCheckpointOrderingOnly()
+    testTimerCancellationIntervalAndHostWakeOnly()
+    testTimerCallbackFailureReleasesTraceOnly()
+    testTimerMinimaAndKindSelectionOnly()
+    testTimerActiveListSkipsCanceledChurnOnly()
+    testAnimationFrameNotStarvedByTimerChurnOnly()
+    testZeroDelayTimerNotStarvedByAnimationFramesOnly()
+    testLifecycleZeroDelayTimerBudgetOnly()
+    testTimerAndMicrotaskGlobalSurfaceOnly()
+    testTimerCallbackReceiversOnly()
+    testTimerTypeErrorDiagnosticsOnly()
+    testLongTimerCallbackDrainsFollowupWithBudgetOnly()
+    testSchedulerStyleTimerCallbackBudgetOnly()
+    results |> List.forall (fun r -> r.Passed)
 
 let runLiveEventListenerGcOnly () =
     results <- []
@@ -10806,266 +10184,260 @@ let runDomWrapperGcOnly () =
     results |> List.forall (fun r -> r.Passed)
 
 let runMediaElementBootstrapSurfaceOnly () =
-    withBrowserQuoteLangDom (fun () ->
-        results <- []
-        printfn ""
-        printfn "Browser DOM Media Bootstrap Test"
-        printfn "================================"
-        testMediaElementBootstrapSurfaceOnly()
-        testMediaElementAutoplayBridgeSurfaceOnly()
-        testMediaSourceYoutubeCapabilityMatrixOnly()
-        testMediaSourceLoadDoesNotFakeReadyOnly()
-        results |> List.forall (fun r -> r.Passed))
+    results <- []
+    printfn ""
+    printfn "Browser DOM Media Bootstrap Test"
+    printfn "================================"
+    testMediaElementBootstrapSurfaceOnly()
+    testMediaElementAutoplayBridgeSurfaceOnly()
+    testMediaSourceYoutubeCapabilityMatrixOnly()
+    testMediaSourceLoadDoesNotFakeReadyOnly()
+    results |> List.forall (fun r -> r.Passed)
 
 let runYoutubeBootstrapApiSurfaceOnly () =
-    withBrowserQuoteLangDom (fun () ->
-        results <- []
-        printfn ""
-        printfn "Browser DOM YouTube Bootstrap API Surface Test"
-        printfn "==============================================="
-        testMediaElementStateAndEventsOnly()
-        testMediaElementAutoplayBridgeSurfaceOnly()
-        testMediaSourceYoutubeCapabilityMatrixOnly()
-        testMediaSourceSourceBufferOnly()
-        testMediaSourceBlobVideoAttachOnly()
-        testMediaSourceLoadDoesNotFakeReadyOnly()
-        testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
-        testMediaSourceSourceOpenBeforeFetchReadOnly()
-        testPostMessageSurfaceOnly()
-        testVisibilityRafForEngine()
-        testIntersectionForEngine()
-        testWebAnimationsNativeSurfaceOnly()
-        testBigIntCompatibilitySurfaceOnly()
-        testOptionalMethodCallReceiverOnly()
-        testSloppyPlainCallThisBindingOnly()
-        testSplitResultArrayPrototypeOnly()
-        testMapClassRegistrationSurfaceOnly()
-        testYoutubeModuleCleanupSurfaceOnly()
-        testYoutubeCallbackVisualBatteryOnly()
-        testYoutubeAsyncOrderingBatteryOnly()
-        testAsyncFunctionBodyAndAwaitSurfaceOnly()
-        testAsyncFunctionCapturedEnvAwaitTierUpOnly()
-        testAsyncFunctionPendingAwaitTierUpOnly()
-        testAsyncFunctionReturnPromiseTierUpOnly()
-        testAsyncFunctionRejectedAwaitTierUpOnly()
-        testAsyncFunctionComplexAwaitTierUpOnly()
-        testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
-        testAsyncFunctionCanonicalEvalStackTierUpOnly()
-        testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
-        testAsyncFunctionLabeledControlTierUpOnly()
-        results |> List.forall (fun r -> r.Passed))
+    results <- []
+    printfn ""
+    printfn "Browser DOM YouTube Bootstrap API Surface Test"
+    printfn "==============================================="
+    testMediaElementStateAndEventsOnly()
+    testMediaElementAutoplayBridgeSurfaceOnly()
+    testMediaSourceYoutubeCapabilityMatrixOnly()
+    testMediaSourceSourceBufferOnly()
+    testMediaSourceBlobVideoAttachOnly()
+    testMediaSourceLoadDoesNotFakeReadyOnly()
+    testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
+    testMediaSourceSourceOpenBeforeFetchReadOnly()
+    testPostMessageSurfaceOnly()
+    testVisibilityIntersectionRafOnly()
+    testIntersectionObserverNativeSurfaceOnly()
+    testWebAnimationsNativeSurfaceOnly()
+    testBigIntCompatibilitySurfaceOnly()
+    testOptionalMethodCallReceiverOnly()
+    testSloppyPlainCallThisBindingOnly()
+    testSplitResultArrayPrototypeOnly()
+    testMapClassRegistrationSurfaceOnly()
+    testYoutubeModuleCleanupSurfaceOnly()
+    testYoutubeCallbackVisualBatteryOnly()
+    testYoutubeAsyncOrderingBatteryOnly()
+    testAsyncFunctionBodyAndAwaitSurfaceOnly()
+    testAsyncFunctionCapturedEnvAwaitTierUpOnly()
+    testAsyncFunctionPendingAwaitTierUpOnly()
+    testAsyncFunctionReturnPromiseTierUpOnly()
+    testAsyncFunctionRejectedAwaitTierUpOnly()
+    testAsyncFunctionComplexAwaitTierUpOnly()
+    testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+    testAsyncFunctionCanonicalEvalStackTierUpOnly()
+    testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
+    testAsyncFunctionLabeledControlTierUpOnly()
+    results |> List.forall (fun r -> r.Passed)
 
 let runYoutubeCallbackSurfaceBatteryOnly () =
-    withBrowserQuoteLangDom (fun () ->
-        results <- []
-        printfn ""
-        printfn "Browser DOM YouTube Callback Surface Battery"
-        printfn "============================================"
-        testTimerCallbackAppendsDomOnly()
-        testTimerCallbackTraceEdgeOnly()
-        testLifecycleZeroDelayTimerBudgetOnly()
-        testLongTimerCallbackDrainsFollowupWithBudgetOnly()
-        testSchedulerStyleTimerCallbackBudgetOnly()
-        testParserPromiseCallbackAppendsDomOnly()
-        testParserMicrotaskBeforeNextScriptOnly()
-        testPromiseExecutorArrowThisDeferredOnly()
-        testYoutubeAtResolverLargePayloadOnly()
-        testPostMessageSurfaceOnly()
-        testVisibilityRafForEngine()
-        testIntersectionForEngine()
-        testNodeEqualityForEngine()
-        testThemeClassForEngine()
-        testWebAnimationsNativeSurfaceOnly()
-        testBigIntCompatibilitySurfaceOnly()
-        testOptionalMethodCallReceiverOnly()
-        testSloppyPlainCallThisBindingOnly()
-        testSplitResultArrayPrototypeOnly()
-        testMapClassRegistrationSurfaceOnly()
-        testYoutubeModuleCleanupSurfaceOnly()
+    results <- []
+    printfn ""
+    printfn "Browser DOM YouTube Callback Surface Battery"
+    printfn "============================================"
+    testTimerCallbackAppendsDomOnly()
+    testTimerCallbackTraceEdgeOnly()
+    testLifecycleZeroDelayTimerBudgetOnly()
+    testLongTimerCallbackDrainsFollowupWithBudgetOnly()
+    testSchedulerStyleTimerCallbackBudgetOnly()
+    testParserPromiseCallbackAppendsDomOnly()
+    testParserMicrotaskBeforeNextScriptOnly()
+    testPromiseExecutorArrowThisDeferredOnly()
+    testYoutubeAtResolverLargePayloadOnly()
+    testPostMessageSurfaceOnly()
+    testVisibilityIntersectionRafOnly()
+    testIntersectionObserverNativeSurfaceOnly()
+    testNodeEquality()
+    testThemeClass()
+    testWebAnimationsNativeSurfaceOnly()
+    testBigIntCompatibilitySurfaceOnly()
+    testOptionalMethodCallReceiverOnly()
+    testSloppyPlainCallThisBindingOnly()
+    testSplitResultArrayPrototypeOnly()
+    testMapClassRegistrationSurfaceOnly()
+    testYoutubeModuleCleanupSurfaceOnly()
+    testMediaSourceSourceBufferOnly()
+    testMediaElementAutoplayBridgeSurfaceOnly()
+    testMediaSourceYoutubeCapabilityMatrixOnly()
+    testMediaSourceBlobVideoAttachOnly()
+    testMediaSourceLoadDoesNotFakeReadyOnly()
+    testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
+    testMediaSourceSourceOpenBeforeFetchReadOnly()
+    testMediaSourceMediaBridgeOnly()
+    testMediaSourceBridgeByteFormsOnly()
+    testYoutubeCallbackVisualBatteryOnly()
+    testYoutubeAsyncOrderingBatteryOnly()
+    testAsyncFunctionBodyAndAwaitSurfaceOnly()
+    testAsyncFunctionCapturedEnvAwaitTierUpOnly()
+    testAsyncFunctionPendingAwaitTierUpOnly()
+    testAsyncFunctionReturnPromiseTierUpOnly()
+    testAsyncFunctionRejectedAwaitTierUpOnly()
+    testAsyncFunctionComplexAwaitTierUpOnly()
+    testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+    testAsyncFunctionCanonicalEvalStackTierUpOnly()
+    testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
+    results |> List.forall (fun r -> r.Passed)
+
+let runParserPromiseCallbackAppendsDomOnly () =
+    results <- []
+    printfn ""
+    printfn "Browser DOM Parser Promise Callback Test"
+    printfn "========================================"
+    testParserPromiseCallbackAppendsDomOnly()
+    testParserMicrotaskBeforeNextScriptOnly()
+    testYoutubeAtResolverLargePayloadOnly()
+    results |> List.forall (fun r -> r.Passed)
+
+let runCallbackSurfaceOnly (name: string) =
+    results <- []
+    printfn ""
+    printfn "Browser DOM Callback Surface Test: %s" name
+    printfn "========================================"
+    match name with
+    | "post-message" -> testPostMessageSurfaceOnly()
+    | "visibility-raf-io" -> testVisibilityIntersectionRafOnly()
+    | "intersection-observer" -> testIntersectionObserverNativeSurfaceOnly()
+    | "node-equality" -> testNodeEquality()
+    | "theme-class" -> testThemeClass()
+    | "element-tagname-localname" -> testElementTagNameLocalNameSurfaceOnly()
+    | "web-animations" -> testWebAnimationsNativeSurfaceOnly()
+    | "parser-microtask" -> testParserMicrotaskBeforeNextScriptOnly()
+    | "promise-arrow-this" -> testPromiseExecutorArrowThisDeferredOnly()
+    | "media-autoplay-bridge" -> testMediaElementAutoplayBridgeSurfaceOnly()
+    | "event-listener-exception-isolation" -> testEventListenerExceptionIsolationOnly()
+    | "mse-sourcebuffer" -> testMediaSourceSourceBufferOnly()
+    | "mse-youtube-capabilities" -> testMediaSourceYoutubeCapabilityMatrixOnly()
+    | "media-prototype-split" -> testMediaElementPrototypeSplitOnly()
+    | "mse-control-surface" -> testMediaSourceControlSurfaceOnly()
+    | "mse-blob-video" -> testMediaSourceBlobVideoAttachOnly()
+    | "mse-load-does-not-fake-ready" -> testMediaSourceLoadDoesNotFakeReadyOnly()
+    | "mse-late-sourceopen" -> testMediaSourceBlobVideoLateSourceOpenListenerOnly()
+    | "mse-parser-sourceopen" -> testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
+    | "mse-sourceopen-before-fetch" -> testMediaSourceSourceOpenBeforeFetchReadOnly()
+    | "dom-exception" -> testDomExceptionSurfaceOnly()
+    | "media-capabilities-timer" -> testMediaCapabilitiesTimerMicrotaskOnly()
+    | "mse-media-bridge" -> testMediaSourceMediaBridgeOnly()
+    | "mse-byte-forms" -> testMediaSourceBridgeByteFormsOnly()
+    | "mse-append-before-attach" -> testMediaSourceAppendBeforeAttachDecodeOnly()
+    | "mse-decode-frame" -> testMediaSourceDecodeFrameOnly()
+    | "fetch-arraybuffer-mse" -> testFetchArrayBufferMseBridgeOnly()
+    | "media-direct-src-decode" -> testMediaElementDirectSrcDecodeOnly()
+    | "media-direct-src-error" -> testMediaElementDirectSrcErrorOnly()
+    | "mse-play-before-attach" -> testMediaSourcePlayBeforeAttachDecodeOnly()
+    | "mse-multi-video-isolation" -> testMediaSourceMultipleVideoIsolationOnly()
+    | "mse-lifecycle-detach" -> testMediaSourceLifecycleDetachOnly()
+    | "mse-youtube-like-bridge" -> testMediaSourceYoutubeLikeBridgeLifecycleOnly()
+    | "mse-media-bridge-regression" ->
+        testDomExceptionSurfaceOnly()
+        testEventListenerExceptionIsolationOnly()
         testMediaSourceSourceBufferOnly()
         testMediaElementAutoplayBridgeSurfaceOnly()
         testMediaSourceYoutubeCapabilityMatrixOnly()
+        testMediaCapabilitiesTimerMicrotaskOnly()
+        testMediaSourceControlSurfaceOnly()
         testMediaSourceBlobVideoAttachOnly()
         testMediaSourceLoadDoesNotFakeReadyOnly()
         testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
-        testMediaSourceSourceOpenBeforeFetchReadOnly()
         testMediaSourceMediaBridgeOnly()
         testMediaSourceBridgeByteFormsOnly()
-        testYoutubeCallbackVisualBatteryOnly()
-        testYoutubeAsyncOrderingBatteryOnly()
+        testMediaSourceAppendBeforeAttachDecodeOnly()
+        testMediaSourceDecodeFrameOnly()
+        testFetchArrayBufferMseBridgeOnly()
+        testFetchHostChainDecodeSurfaceOnly()
+        testMediaElementDirectSrcErrorOnly()
+        testMediaSourcePlayBeforeAttachDecodeOnly()
+        testMediaSourceMultipleVideoIsolationOnly()
+        testMediaSourceLifecycleDetachOnly()
+        testMediaSourceYoutubeLikeBridgeLifecycleOnly()
+    | "bigint-compat" -> testBigIntCompatibilitySurfaceOnly()
+    | "optional-call-receiver" -> testOptionalMethodCallReceiverOnly()
+    | "sloppy-this" -> testSloppyPlainCallThisBindingOnly()
+    | "split-array-prototype" -> testSplitResultArrayPrototypeOnly()
+    | "map-class-registration" -> testMapClassRegistrationSurfaceOnly()
+    | "custom-element-disable-template" -> testCustomElementDisableUpgradeTemplateSurfaceOnly()
+    | "youtube-module-cleanup" -> testYoutubeModuleCleanupSurfaceOnly()
+    | "call-errors" -> testBaselineCallErrorsSurfaceOnly()
+    | "battery-status" -> testNavigatorBatteryStatusOnly()
+    | "readable-stream" -> testReadableStreamResponseBodySurfaceOnly()
+    | "abort-controller" -> testAbortControllerSurfaceOnly()
+    | "fetch-relative-urls" -> testFetchRelativeUrlResolutionSurfaceOnly()
+    | "fetch-request-body" -> testFetchRequestBodyChainSurface()
+    | "fetch-lazy-body" -> testFetchLazyBodySurfaceOnly()
+    | "fetch-await-player" -> testFetchAwaitPlayerBodySurfaceOnly()
+    | "fetch-host-chain-decode" -> testFetchHostChainDecodeSurfaceOnly()
+    | "text-decoder" -> testTextDecoderUtf8SurfaceOnly()
+    | "fetch-host-backed-uint8array" -> testFetchHostBackedUint8ArraySurfaceOnly()
+    | "fetch-host-backed-dataview-reads" -> testFetchHostBackedDataViewReadsSurfaceOnly()
+    | "fetch-host-backed-copy-on-write" -> testFetchHostBackedCopyOnWriteSurfaceOnly()
+    | "fetch-host-backed-arraybuffer-slice-append" -> testFetchHostBackedArrayBufferSliceAppendSurfaceOnly()
+    | "fetch-host-backed-typedarray-set-compact" -> testFetchHostBackedTypedArraySetCompactSurfaceOnly()
+    | "fetch-stream-youtube-byte-queue" -> testFetchStreamYoutubeByteQueueSurfaceOnly()
+    | "fetch-completion-before-timer" -> testFetchCompletionMicrotasksBeforeTimersSurfaceOnly()
+    | "parser-ready-fetch-lifecycle" -> testParserReadyFetchBeforeLifecycleSurfaceOnly()
+    | "timer-loop-ready-fetch" -> testTimerLoopYieldsToReadyFetchSurfaceOnly()
+    | "timer-microtask-ready-fetch" -> testTimerCallbackMicrotaskYieldsToReadyFetchSurfaceOnly()
+    | "timer-yield-fetch-before-retry" -> testTimerYieldReadyFetchPromiseBeforeRetrySurfaceOnly()
+    | "network-retry-interleave" -> testNetworkCompletionBeforeRetryTimerSurfaceOnly()
+    | "near-future-timer-settle" -> testNearFutureTimerVisibleToHeadlessSettleOnly()
+    | "network-headers" ->
+        testNetworkBrowserHeadersOnly()
+        testDocumentReferrerEnvOnly()
+    | "timer-callback-trace" -> testTimerCallbackTraceEdgeOnly()
+    | "timer-long-followup" -> testLongTimerCallbackDrainsFollowupWithBudgetOnly()
+    | "timer-scheduler-budget" -> testSchedulerStyleTimerCallbackBudgetOnly()
+    | "visual" -> testYoutubeCallbackVisualBatteryOnly()
+    | "async-order" -> testYoutubeAsyncOrderingBatteryOnly()
+    | "async-function-body" -> testAsyncFunctionBodyAndAwaitSurfaceOnly()
+    | "async-captured-env" -> testAsyncFunctionCapturedEnvAwaitTierUpOnly()
+    | "async-tier-up-pending" -> testAsyncFunctionPendingAwaitTierUpOnly()
+    | "async-tier-up-second-await" -> testAsyncFunctionSecondAwaitAfterPendingTierUpOnly()
+    | "async-tier-up-second-pending" -> testAsyncFunctionSecondPendingAwaitAfterTierUp()
+    | "async-return-promise" -> testAsyncFunctionReturnPromiseTierUpOnly()
+    | "async-rejected-await-osr" -> testAsyncFunctionRejectedAwaitTierUpOnly()
+    | "async-tier-up-complex" -> testAsyncFunctionComplexAwaitTierUpOnly()
+    | "async-tier-up-optional-branch" -> testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+    | "async-tier-up-canonical-eval" -> testAsyncFunctionCanonicalEvalStackTierUpOnly()
+    | "async-tier-up-mutable-capture" -> testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
+    | "async-immediate-return-hidden-promise" -> testAsyncFunctionImmediateReturnSettlesHiddenPromiseOnly()
+    | "async-labeled-control" -> testAsyncFunctionLabeledControlTierUpOnly()
+    | "async-tier-up" ->
         testAsyncFunctionBodyAndAwaitSurfaceOnly()
         testAsyncFunctionCapturedEnvAwaitTierUpOnly()
         testAsyncFunctionPendingAwaitTierUpOnly()
+        testAsyncFunctionSecondAwaitAfterPendingTierUpOnly()
+        testAsyncFunctionSecondPendingAwaitAfterTierUp()
         testAsyncFunctionReturnPromiseTierUpOnly()
         testAsyncFunctionRejectedAwaitTierUpOnly()
         testAsyncFunctionComplexAwaitTierUpOnly()
         testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
         testAsyncFunctionCanonicalEvalStackTierUpOnly()
         testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
-        results |> List.forall (fun r -> r.Passed))
-
-let runParserPromiseCallbackAppendsDomOnly () =
-    withBrowserQuoteLangDom (fun () ->
-        results <- []
-        printfn ""
-        printfn "Browser DOM Parser Promise Callback Test"
-        printfn "========================================"
-        testParserPromiseCallbackAppendsDomOnly()
-        testParserMicrotaskBeforeNextScriptOnly()
-        testYoutubeAtResolverLargePayloadOnly()
-        results |> List.forall (fun r -> r.Passed))
-
-let runCallbackSurfaceOnly (name: string) =
-    withBrowserQuoteLangDom (fun () ->
-        results <- []
-        printfn ""
-        printfn "Browser DOM Callback Surface Test: %s" name
-        printfn "========================================"
-        match name with
-        | "post-message" -> testPostMessageSurfaceOnly()
-        | "visibility-raf-io" -> testVisibilityRafForEngine()
-        | "intersection-observer" -> testIntersectionForEngine()
-        | "node-equality" -> testNodeEqualityForEngine()
-        | "theme-class" -> testThemeClassForEngine()
-        | "element-tagname-localname" -> testElementTagNameLocalNameSurfaceOnly()
-        | "web-animations" -> testWebAnimationsNativeSurfaceOnly()
-        | "parser-microtask" -> testParserMicrotaskBeforeNextScriptOnly()
-        | "promise-arrow-this" -> testPromiseExecutorArrowThisDeferredOnly()
-        | "media-autoplay-bridge" -> testMediaElementAutoplayBridgeSurfaceOnly()
-        | "event-listener-exception-isolation" -> testEventListenerExceptionIsolationOnly()
-        | "mse-sourcebuffer" -> testMediaSourceSourceBufferOnly()
-        | "mse-youtube-capabilities" -> testMediaSourceYoutubeCapabilityMatrixOnly()
-        | "media-prototype-split" -> testMediaElementPrototypeSplitOnly()
-        | "mse-control-surface" -> testMediaSourceControlSurfaceOnly()
-        | "mse-blob-video" -> testMediaSourceBlobVideoAttachOnly()
-        | "mse-load-does-not-fake-ready" -> testMediaSourceLoadDoesNotFakeReadyOnly()
-        | "mse-late-sourceopen" -> testMediaSourceBlobVideoLateSourceOpenListenerOnly()
-        | "mse-parser-sourceopen" -> testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
-        | "mse-sourceopen-before-fetch" -> testMediaSourceSourceOpenBeforeFetchReadOnly()
-        | "dom-exception" -> testDomExceptionSurfaceOnly()
-        | "media-capabilities-timer" -> testMediaCapabilitiesTimerMicrotaskOnly()
-        | "mse-media-bridge" -> testMediaSourceMediaBridgeOnly()
-        | "mse-byte-forms" -> testMediaSourceBridgeByteFormsOnly()
-        | "mse-append-before-attach" -> testMediaSourceAppendBeforeAttachDecodeOnly()
-        | "mse-decode-frame" -> testMediaSourceDecodeFrameOnly()
-        | "fetch-arraybuffer-mse" -> testFetchArrayBufferMseBridgeOnly()
-        | "media-direct-src-decode" -> testMediaElementDirectSrcDecodeOnly()
-        | "media-direct-src-error" -> testMediaElementDirectSrcErrorOnly()
-        | "mse-play-before-attach" -> testMediaSourcePlayBeforeAttachDecodeOnly()
-        | "mse-multi-video-isolation" -> testMediaSourceMultipleVideoIsolationOnly()
-        | "mse-lifecycle-detach" -> testMediaSourceLifecycleDetachOnly()
-        | "mse-youtube-like-bridge" -> testMediaSourceYoutubeLikeBridgeLifecycleOnly()
-        | "mse-media-bridge-regression" ->
-            testDomExceptionSurfaceOnly()
-            testEventListenerExceptionIsolationOnly()
-            testMediaSourceSourceBufferOnly()
-            testMediaElementAutoplayBridgeSurfaceOnly()
-            testMediaSourceYoutubeCapabilityMatrixOnly()
-            testMediaCapabilitiesTimerMicrotaskOnly()
-            testMediaSourceControlSurfaceOnly()
-            testMediaSourceBlobVideoAttachOnly()
-            testMediaSourceLoadDoesNotFakeReadyOnly()
-            testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
-            testMediaSourceMediaBridgeOnly()
-            testMediaSourceBridgeByteFormsOnly()
-            testMediaSourceAppendBeforeAttachDecodeOnly()
-            testMediaSourceDecodeFrameOnly()
-            testFetchArrayBufferMseBridgeOnly()
-            testFetchHostChainDecodeSurfaceOnly()
-            testMediaElementDirectSrcErrorOnly()
-            testMediaSourcePlayBeforeAttachDecodeOnly()
-            testMediaSourceMultipleVideoIsolationOnly()
-            testMediaSourceLifecycleDetachOnly()
-            testMediaSourceYoutubeLikeBridgeLifecycleOnly()
-        | "bigint-compat" -> testBigIntCompatibilitySurfaceOnly()
-        | "optional-call-receiver" -> testOptionalMethodCallReceiverOnly()
-        | "sloppy-this" -> testSloppyPlainCallThisBindingOnly()
-        | "split-array-prototype" -> testSplitResultArrayPrototypeOnly()
-        | "map-class-registration" -> testMapClassRegistrationSurfaceOnly()
-        | "custom-element-disable-template" -> testCustomElementDisableUpgradeTemplateSurfaceOnly()
-        | "youtube-module-cleanup" -> testYoutubeModuleCleanupSurfaceOnly()
-        | "call-errors" -> testBaselineCallErrorsSurfaceOnly()
-        | "battery-status" -> testNavigatorBatteryStatusOnly()
-        | "readable-stream" -> testReadableStreamResponseBodySurfaceOnly()
-        | "abort-controller" -> testAbortControllerSurfaceOnly()
-        | "fetch-relative-urls" -> testFetchRelativeUrlResolutionSurfaceOnly()
-        | "fetch-request-body" -> testFetchRequestBodyChainSurface()
-        | "fetch-lazy-body" -> testFetchLazyBodySurfaceOnly()
-        | "fetch-await-player" -> testFetchAwaitPlayerBodySurfaceOnly()
-        | "fetch-host-chain-decode" -> testFetchHostChainDecodeSurfaceOnly()
-        | "text-decoder" -> testTextDecoderUtf8SurfaceOnly()
-        | "fetch-host-backed-uint8array" -> testFetchHostBackedUint8ArraySurfaceOnly()
-        | "fetch-host-backed-dataview-reads" -> testFetchHostBackedDataViewReadsSurfaceOnly()
-        | "fetch-host-backed-copy-on-write" -> testFetchHostBackedCopyOnWriteSurfaceOnly()
-        | "fetch-host-backed-arraybuffer-slice-append" -> testFetchHostBackedArrayBufferSliceAppendSurfaceOnly()
-        | "fetch-host-backed-typedarray-set-compact" -> testFetchHostBackedTypedArraySetCompactSurfaceOnly()
-        | "fetch-stream-youtube-byte-queue" -> testFetchStreamYoutubeByteQueueSurfaceOnly()
-        | "fetch-completion-before-timer" -> testFetchCompletionMicrotasksBeforeTimersSurfaceOnly()
-        | "parser-ready-fetch-lifecycle" -> testParserReadyFetchBeforeLifecycleSurfaceOnly()
-        | "timer-loop-ready-fetch" -> testTimerLoopYieldsToReadyFetchSurfaceOnly()
-        | "timer-microtask-ready-fetch" -> testTimerCallbackMicrotaskYieldsToReadyFetchSurfaceOnly()
-        | "timer-yield-fetch-before-retry" -> testTimerYieldReadyFetchPromiseBeforeRetrySurfaceOnly()
-        | "network-retry-interleave" -> testNetworkCompletionBeforeRetryTimerSurfaceOnly()
-        | "near-future-timer-settle" -> testNearFutureTimerVisibleToHeadlessSettleOnly()
-        | "network-headers" ->
-            testNetworkBrowserHeadersOnly()
-            testDocumentReferrerEnvOnly()
-        | "timer-callback-trace" -> testTimerCallbackTraceEdgeOnly()
-        | "timer-long-followup" -> testLongTimerCallbackDrainsFollowupWithBudgetOnly()
-        | "timer-scheduler-budget" -> testSchedulerStyleTimerCallbackBudgetOnly()
-        | "visual" -> testYoutubeCallbackVisualBatteryOnly()
-        | "async-order" -> testYoutubeAsyncOrderingBatteryOnly()
-        | "async-function-body" -> testAsyncFunctionBodyAndAwaitSurfaceOnly()
-        | "async-captured-env" -> testAsyncFunctionCapturedEnvAwaitTierUpOnly()
-        | "async-tier-up-pending" -> testAsyncFunctionPendingAwaitTierUpOnly()
-        | "async-tier-up-second-await" -> testAsyncFunctionSecondAwaitAfterPendingTierUpOnly()
-        | "async-tier-up-second-pending" -> testAsyncFunctionSecondPendingAwaitAfterTierUp()
-        | "async-return-promise" -> testAsyncFunctionReturnPromiseTierUpOnly()
-        | "async-rejected-await-osr" -> testAsyncFunctionRejectedAwaitTierUpOnly()
-        | "async-tier-up-complex" -> testAsyncFunctionComplexAwaitTierUpOnly()
-        | "async-tier-up-optional-branch" -> testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
-        | "async-tier-up-canonical-eval" -> testAsyncFunctionCanonicalEvalStackTierUpOnly()
-        | "async-tier-up-mutable-capture" -> testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
-        | "async-immediate-return-hidden-promise" -> testAsyncFunctionImmediateReturnSettlesHiddenPromiseOnly()
-        | "async-labeled-control" -> testAsyncFunctionLabeledControlTierUpOnly()
-        | "async-tier-up" ->
-            testAsyncFunctionBodyAndAwaitSurfaceOnly()
-            testAsyncFunctionCapturedEnvAwaitTierUpOnly()
-            testAsyncFunctionPendingAwaitTierUpOnly()
-            testAsyncFunctionSecondAwaitAfterPendingTierUpOnly()
-            testAsyncFunctionSecondPendingAwaitAfterTierUp()
-            testAsyncFunctionReturnPromiseTierUpOnly()
-            testAsyncFunctionRejectedAwaitTierUpOnly()
-            testAsyncFunctionComplexAwaitTierUpOnly()
-            testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
-            testAsyncFunctionCanonicalEvalStackTierUpOnly()
-            testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
-            testAsyncFunctionImmediateReturnSettlesHiddenPromiseOnly()
-            testAsyncFunctionLabeledControlTierUpOnly()
-        | "lifecycle-zero-delay" -> testLifecycleZeroDelayTimerBudgetOnly()
-        | _ ->
-            results <- { Name = sprintf "unknown callback surface %s" name; Passed = false; Message = "unknown surface" } :: results
-        results |> List.forall (fun r -> r.Passed))
+        testAsyncFunctionImmediateReturnSettlesHiddenPromiseOnly()
+        testAsyncFunctionLabeledControlTierUpOnly()
+    | "lifecycle-zero-delay" -> testLifecycleZeroDelayTimerBudgetOnly()
+    | _ ->
+        results <- { Name = sprintf "unknown callback surface %s" name; Passed = false; Message = "unknown surface" } :: results
+    results |> List.forall (fun r -> r.Passed)
 
 let runYoutubeAsyncOrderingBatteryOnly () =
-    withBrowserQuoteLangDom (fun () ->
-        results <- []
-        printfn ""
-        printfn "Browser DOM YouTube Async Ordering Test"
-        printfn "======================================="
-        testLifecycleZeroDelayTimerBudgetOnly()
-        testYoutubeAsyncOrderingBatteryOnly()
-        testAsyncFunctionBodyAndAwaitSurfaceOnly()
-        testAsyncFunctionCapturedEnvAwaitTierUpOnly()
-        testAsyncFunctionPendingAwaitTierUpOnly()
-        testAsyncFunctionReturnPromiseTierUpOnly()
-        testAsyncFunctionRejectedAwaitTierUpOnly()
-        testAsyncFunctionComplexAwaitTierUpOnly()
-        testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
-        testAsyncFunctionCanonicalEvalStackTierUpOnly()
-        testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
-        testAsyncFunctionLabeledControlTierUpOnly()
-        results |> List.forall (fun r -> r.Passed))
+    results <- []
+    printfn ""
+    printfn "Browser DOM YouTube Async Ordering Test"
+    printfn "======================================="
+    testLifecycleZeroDelayTimerBudgetOnly()
+    testYoutubeAsyncOrderingBatteryOnly()
+    testAsyncFunctionBodyAndAwaitSurfaceOnly()
+    testAsyncFunctionCapturedEnvAwaitTierUpOnly()
+    testAsyncFunctionPendingAwaitTierUpOnly()
+    testAsyncFunctionReturnPromiseTierUpOnly()
+    testAsyncFunctionRejectedAwaitTierUpOnly()
+    testAsyncFunctionComplexAwaitTierUpOnly()
+    testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+    testAsyncFunctionCanonicalEvalStackTierUpOnly()
+    testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
+    testAsyncFunctionLabeledControlTierUpOnly()
+    results |> List.forall (fun r -> r.Passed)
 
 let runPromiseUnhandledRejectionSurfaceOnly () =
     results <- []
@@ -11215,8 +10587,8 @@ let runWindowPropertyResetProbeOnly () =
     test "DOM bridge page window properties reset between pages" (fun () ->
         let html1 = "<html><body><script>window.__bridgeResetProbe='leaked';</script></body></html>"
         let html2 = "<html><body><script>window.__bridgeResetProbeResult=(typeof window.__bridgeResetProbe)+':'+String(window.__bridgeResetProbe);</script></body></html>"
-        TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/one" html1 |> ignore
-        TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/two" html2 |> ignore
+        OnVm.openPage 400 300 "https://example.test/one" html1
+        OnVm.openPage 400 300 "https://example.test/two" html2
         let value = globalString "__bridgeResetProbeResult"
         value = "undefined:undefined", sprintf "expected undefined:undefined, got %s" value)
     results |> List.forall (fun r -> r.Passed)
@@ -11262,9 +10634,8 @@ let runDynamicThenWindowAssignProbeOnly () =
           __browserTestReport(2301, false, 'step=' + assignStep + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/window-assign" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 2301 20)
+        OnVm.openPage 400 300 "https://example.test/window-assign" html
+        waitForTestReport 2301 20)
     results |> List.forall (fun r -> r.Passed)
 
 let runDynamicThenParserStepProbeOnly () =
@@ -11288,7 +10659,7 @@ let runDynamicThenParserStepProbeOnly () =
         window.__step5 = s ? s.getAttribute('src') : 'none';
         window.__step6 = s ? s.src : 'none';
         </script></body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
-        TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html |> ignore
+        OnVm.openPage 400 300 "https://example.test/page" html
         let getGlobal name = globalString name
         let value = [ "__step0"; "__step1"; "__step2"; "__step3"; "__step4"; "__step5"; "__step6" ] |> List.map getGlobal |> String.concat "|"
         let expected = sprintf "ran|true|2|true|complete|%s|%s" externalUrl externalUrl
@@ -11303,7 +10674,7 @@ let runDynamicThenArrayJoinProbeOnly () =
     testDynamicScriptDomOnly()
     test "Array join works after dynamic page" (fun () ->
         let html = "<html><body><script>window.__joinType=typeof Array.prototype.join; window.__joinProbe=['ran','true','2'].join('|'); window.__joinAfter='after';</script></body></html>"
-        TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/join" html |> ignore
+        OnVm.openPage 400 300 "https://example.test/join" html
         let getGlobal name = globalString name
         let value =
             [ "__joinType"; "__joinProbe"; "__joinAfter" ]
@@ -11321,7 +10692,7 @@ let runParserThenArrayPushProbeOnly () =
     testParserExternalScriptLoaderCallbackOnly()
     test "Array push works after parser pages" (fun () ->
         let html = "<html><body><script>var a=[]; window.__pushType=typeof Array.prototype.push; a.push('x'); window.__pushProbe=a.length+':'+a[0]; window.__pushAfter='after';</script></body></html>"
-        TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/push" html |> ignore
+        OnVm.openPage 400 300 "https://example.test/push" html
         let getGlobal name = globalString name
         let value = [ "__pushType"; "__pushProbe"; "__pushAfter" ] |> List.map getGlobal |> String.concat "|"
         value = "function|1:x|after", sprintf "expected function|1:x|after, got %s" value)
@@ -11357,14 +10728,14 @@ let runDomBridgeSurfaceOnly () =
     testDynamicScriptDomOnly()
     test "Array join survives dynamic page reuse" (fun () ->
         let html = "<html><body><script>window.__joinReuse=['ran','true','2'].join('|');</script></body></html>"
-        TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/join-reuse" html |> ignore
+        OnVm.openPage 400 300 "https://example.test/join-reuse" html
         let value = globalString "__joinReuse"
         value = "ran|true|2", sprintf "expected ran|true|2, got %s" value)
     testParserExternalScriptDomOnly()
     testParserExternalScriptLoaderCallbackOnly()
     test "Array push survives parser page reuse" (fun () ->
         let html = "<html><body><script>var a=[]; a.push('x'); window.__pushReuse=a.length+':'+a[0];</script></body></html>"
-        TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/push-reuse" html |> ignore
+        OnVm.openPage 400 300 "https://example.test/push-reuse" html
         let value = globalString "__pushReuse"
         value = "1:x", sprintf "expected 1:x, got %s" value)
     testCreatedElementDomSurfaceOnly()

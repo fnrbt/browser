@@ -253,7 +253,6 @@ let updateLayout (state: BrowserState) =
     state.PrevLayoutRoot <- Some state.LayoutRoot
     Paint.setScrollState state.ScrollState
     Paint.setFormValues state.FormValues
-    Browser.ImageHandles.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
 
     // Scan for new CSS animations
     let now = state.Stopwatch.Elapsed.TotalMilliseconds

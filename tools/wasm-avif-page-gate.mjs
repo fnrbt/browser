@@ -1,6 +1,6 @@
 // Run under tools/heavy.sh: node tools/wasm-avif-page-gate.mjs <App.dll> <extracted @jsquash/avif package>
 // Positive control: append --chrome-reference and pass an isolated headless Chrome executable instead of App.dll.
-// Ordinary page (the product path): append --typed-vm and pass App.dll with a matching engine snapshot. The
+// Ordinary page (the product path): pass App.dll with a matching engine snapshot. The
 // browser loads the page like any other: the package's glue fetches the decoder and the document process compiles
 // it in-process, off the page's thread (WebAssembly.instantiateStreaming), on the tier the browser chooses.
 // --tier=baseline|cps|tierup forces one (tierup: baseline first, hot functions and loops to CPS; WASM_HOT_CALL
@@ -8,15 +8,15 @@
 // and prints medians. Reported: compile_ms (the document's [wasm-page] compile line), first_decode_ms (the
 // page's first decode() call: fetch of the binary, compile, instantiate and decode), second_decode_ms (a warm
 // decode of the same image) and combined_ms = first_decode_ms (time to the first decoded image).
-// Test harness only (append --harness to --typed-vm): the host prepares the module before the page runs, in a
+// Test harness only (append --harness): the host prepares the module before the page runs, in a
 // bounded child process (or, with --in-process, in the browser process), and the page links those units.
 // Allow 12 min for the bounded cold compile.
-// Baseline-only proof: append --typed-vm --harness --baseline-only. Both the cold producer and the document
+// Baseline-only proof: append --harness --baseline-only. Both the cold producer and the document
 // worker are forced to WASM_TIER=baseline with WASM_TIER_TRACE=1; the gate requires the prepared
 // artifact to be tier-tagged baseline, requires the consumer to link those prepared units (not a
-// fresh in-process compile), and fails on any selected=cps line. Typed runs time cold compilation
-// plus the first package decode (including prepared linking, excluding browser startup and input fetch).
-// In-process compile: append --typed-vm --in-process. The browser process compiles the module itself
+// fresh in-process compile), and fails on any selected=cps line. Harness runs time cold compilation
+// and the first package decode separately (prepared linking included, browser startup and input fetch excluded).
+// In-process compile: append --harness --in-process. The browser process compiles the module itself
 // (--vm-inproc-wasm) with its own runtime settings instead of the bounded child; set WASM_COMPILE_PROFILE=1
 // for the compile's CPU/GC pause/memory lines and WASM_INPROC_REPEAT=2 for a warm second compile. The gate
 // samples the browser process's RSS (peak, and 5 s after the page passed).
@@ -33,30 +33,28 @@ import { dirname, join, resolve } from 'node:path';
 
 const flags = process.argv.slice(4);
 for (const flag of flags) {
-    if (!['--typed-vm', '--baseline-only', '--chrome-reference', '--in-process', '--harness'].includes(flag)
+    if (!['--baseline-only', '--chrome-reference', '--in-process', '--harness'].includes(flag)
         && !/^--tier=(baseline|cps|tierup)$/.test(flag) && !/^--runs=\d+$/.test(flag))
         throw Error('Unknown option ' + flag);
 }
 if (new Set(flags).size !== flags.length) throw Error('Duplicate option');
 const reference = flags.includes('--chrome-reference');
 const baselineOnly = flags.includes('--baseline-only');
-const typed = flags.includes('--typed-vm') || baselineOnly;
 const harness = flags.includes('--harness');
-if (reference && typed) throw Error('--chrome-reference cannot be combined with a typed mode');
-if (baselineOnly && !harness) throw Error('--baseline-only requires --typed-vm --harness');
+if (reference && harness) throw Error('--chrome-reference cannot be combined with --harness');
+if (baselineOnly && !harness) throw Error('--baseline-only requires --harness');
 const inProcess = flags.includes('--in-process');
-if (inProcess && !harness) throw Error('--in-process requires --typed-vm --harness');
-if (harness && !flags.includes('--typed-vm')) throw Error('--harness requires --typed-vm');
-const page = typed && !harness;
+if (inProcess && !harness) throw Error('--in-process requires --harness');
+const page = !reference && !harness;
 const tierFlag = flags.find(f => f.startsWith('--tier='));
 const tier = tierFlag ? tierFlag.slice(7) : null;
-if (tier && !page) throw Error('--tier applies to the ordinary page (--typed-vm without --harness)');
+if (tier && !page) throw Error('--tier applies only to the ordinary browser page');
 const runsFlag = flags.find(f => f.startsWith('--runs='));
 const runs = runsFlag ? Number(runsFlag.slice(7)) : 1;
 if (!(runs >= 1)) throw Error('--runs must be at least 1');
 if (process.argv.length !== 4 + flags.length) throw Error('Unexpected trailing arguments');
 const app = resolve(process.argv[2]), pkg = resolve(process.argv[3]);
-if (typed) await access(join(dirname(app),'js-runtime-blv4.fsharp+javascript.snap'));
+if (!reference) await access(join(dirname(app),'js-runtime-blv4.fsharp+javascript.snap'));
 const meta = JSON.parse(await readFile(join(pkg,'package.json'),'utf8'));
 assert.deepEqual([meta.name,meta.version], ['@jsquash/avif','2.1.1']);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -156,7 +154,7 @@ async function runOnce(out, url) {
     const harnessArgs = harness ? ['--vm-long-wasm-test', inProcess ? '--vm-inproc-wasm' : '--vm-cold-wasm', join(pkg,'codec/dec/avif_dec.wasm')] : [];
     const child = reference
         ? spawn(app,['--headless','--disable-gpu','--no-first-run','--user-data-dir='+out,'--dump-dom','--virtual-time-budget=15000',url],{stdio:'inherit'})
-        : spawn('dotnet',[app,...(typed ? ['--engine=vm', ...harnessArgs] : []),'--browse',url,'--out',out,'--wait',typed ? '35000' : '5000'],{stdio:typed ? ['inherit','inherit','pipe'] : 'inherit',env});
+        : spawn('dotnet',[app,...harnessArgs,'--browse',url,'--out',out,'--wait','35000'],{stdio:['inherit','inherit','pipe'],env});
     const coldLines = [], pageCompiles = [];
     let supervised = false, prepared = false, coldProducer = null, preparedLine = null, consumerLine = null;
     let selectedBaseline = 0, selectedCps = 0, preparedConsumer = false, preparedSource = false, unsupported = null;
@@ -169,7 +167,7 @@ async function runOnce(out, url) {
         if (!passedAt && matched) passedAt = Date.now();
         if (passedAt && !settledRss && Date.now() - passedAt >= 5000) settledRss = rss;
     }, 50) : null;
-    if (typed) {
+    if (!reference) {
         createInterface({input:child.stderr}).on('line', line => {
             if (!line.startsWith('[wasm-tier] promote') && !line.startsWith('[wasm-tier] enter')) console.error(line);
             if (line.startsWith('[engine-vm] supervised Wasm test budget active')) supervised = true;
@@ -191,7 +189,7 @@ async function runOnce(out, url) {
     assert.equal(code,0,'Browser process failed');
     if (harness) {
         assert.ok(prepared,'Host did not prepare checked Wasm before document execution');
-        assert.ok(supervised,'Typed document did not acknowledge the supervised Wasm budget');
+        assert.ok(supervised,'Document did not acknowledge the supervised Wasm budget');
     }
     if (page) {
         assert.ok(!prepared && !supervised && !preparedConsumer, 'An ordinary page used the prepared-artifact harness');
@@ -212,7 +210,7 @@ async function runOnce(out, url) {
         console.log('Baseline witness: ' + consumerLine);
     }
     assert.ok(matched,failure || 'Browser did not return the matching RGBA pixels');
-    if (!typed) return null;
+    if (reference) return null;
     assert.ok(timing && Number.isFinite(timing.decode_ms), 'Page did not report first package decode timing');
     if (page) {
         const decoder = pageCompiles.find(l => /bytes=1170930\b/.test(l));
@@ -241,12 +239,12 @@ try {
     const url='http://127.0.0.1:'+server.address().port+'/';
     const results = [];
     for (let i = 0; i < runs; i++) results.push(await runOnce(out, url));
-    if (typed && runs > 1) {
+    if (!reference && runs > 1) {
         const m = key => median(results.map(r => r[key])).toFixed(1);
         console.log(`AVIF medians of ${runs}: compile_ms=${m('compile_ms')} first_decode_ms=${m('first_decode_ms')} ` +
             `second_decode_ms=${m('second_decode_ms')} combined_ms=${m('combined_ms')}`);
     }
-    console.log(baselineOnly ? 'PASS baseline-only typed VM browser AVIF decode'
-        : reference ? 'PASS Chrome reference AVIF decode' : page ? 'PASS typed VM browser AVIF decode (ordinary page)'
-        : inProcess ? 'PASS typed VM browser AVIF decode (harness, in-process compile)' : typed ? 'PASS typed VM browser AVIF decode (harness)' : 'PASS browser AVIF decode');
+    console.log(baselineOnly ? 'PASS baseline-only VM browser AVIF decode'
+        : reference ? 'PASS Chrome reference AVIF decode' : page ? 'PASS VM browser AVIF decode (ordinary page)'
+        : inProcess ? 'PASS VM browser AVIF decode (harness, in-process compile)' : 'PASS VM browser AVIF decode (harness)');
 } finally { server.closeAllConnections();server.close();await rm(out,{recursive:true,force:true}); }

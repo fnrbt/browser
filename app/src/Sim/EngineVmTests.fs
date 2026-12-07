@@ -2119,16 +2119,11 @@ let run () =
                 printfn "CASE engine-vm: full collection"
                 Js.Compile.Compile.forceFullCollection() |> ignore
                 assertFrame "first document after second world" firstHtml first 800.0 |> ignore
-                printfn "CASE engine-vm: restore managed JS world"
-                App.EngineVm.activateDotNetWorld()
-                Js.Program.runPageScriptForEffects "globalThis.__vmLifecycle = {value: 37};"
-                assertFrame "VM after managed JS" firstHtml first 320.0 |> ignore
-                App.EngineVm.activateDotNetWorld()
-                check "managed JS world restored" "37" (Js.Program.runPageScriptToString "__vmLifecycle.value")
-                Js.Program.runPageScriptForEffects "__vmLifecycle.value = 42;"
+                first.InWorld(fun () -> Js.Program.runPageScriptForEffects "globalThis.__vmLifecycle = {value: 37};")
+                check "second world isolated" "undefined" (second.InWorld(fun () -> Js.Program.runPageScriptToString "typeof __vmLifecycle"))
+                first.InWorld(fun () -> Js.Program.runPageScriptForEffects "__vmLifecycle.value += 5;")
                 assertFrame "second document retained" secondHtml second 600.0 |> ignore
-                App.EngineVm.activateDotNetWorld()
-                check "managed JS mutation retained" "42" (Js.Program.runPageScriptToString "__vmLifecycle.value")
+                check "first document mutation retained" "42" (first.InWorld(fun () -> Js.Program.runPageScriptToString "__vmLifecycle.value"))
             finally second.Dispose()
             printfn "CASE engine-vm: parser prefix, shared mutations and events"
             let scripted = openDocument """<!doctype html><html><head><title>initial</title></head><body>
@@ -2484,7 +2479,7 @@ let run () =
         runInteractions()
         checkLocationComponents()
         runDelayedImage()
-        printfn "PASS engine-vm lifecycle: VM/.NET frames, resize, document switching, managed JS preservation, scripts, delayed image, disposal"
+        printfn "PASS engine-vm lifecycle: VM/.NET frames, resize, isolated document worlds, scripts, delayed image, disposal"
         true
     with ex ->
         eprintfn "FAIL engine-vm lifecycle: %s" ex.Message

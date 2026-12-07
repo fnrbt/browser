@@ -444,10 +444,12 @@ module private DocumentRuntime =
         html, body
 
     /// Layout (unless the previous one stands) and paint, reading only the document's store.
-    let private render (doc: VmDocument.Document) width height scrollX scrollY =
+    let private render (doc: VmDocument.Document) =
+        let width, height = doc.ViewWidth, doc.ViewHeight
+        let scrollX, scrollY = doc.ScrollX, doc.ScrollY
         let root =
             match doc.Layout with
-            | Some previous when width = doc.ViewWidth && height = doc.ViewHeight && not doc.Root.subtreeDirty ->
+            | Some previous when not doc.Root.subtreeDirty ->
                 mark 10
                 previous
             | _ ->
@@ -455,8 +457,6 @@ module private DocumentRuntime =
                 VmDocument.layout doc width height
         mark 2
         doc.Layout <- Some root
-        doc.ViewWidth <- width; doc.ViewHeight <- height
-        doc.ScrollX <- scrollX; doc.ScrollY <- scrollY
         let html, body = canvasBox root
         // CSS 2.1 §14.2: a root with no background (a transparent colour is none) takes the
         // body's. TodoMVC's body #f5f5f5 was left on the 850px body box over a white canvas.
@@ -537,19 +537,17 @@ module private DocumentRuntime =
     /// A frame: completions that arrived since the last one are delivered before layout; after
     /// paint the frame is rendered again while loads complete at once. Anything still loading
     /// leaves the frame not ready, and the shell asks for another.
-    let frame (doc: VmDocument.Document) width height scale scrollX scrollY settleFirstPaint =
+    let frame (doc: VmDocument.Document) settleFirstPaint =
         VmDocument.refreshResources doc
         install doc.Resources doc.Fonts
         settle doc |> ignore
         mark 1
-        if doc.LastScale <> scale then VmDocument.invalidateResourceLayout doc
-        doc.LastScale <- scale
-        ImageSource.setDevicePixelRatio scale
-        let mutable result = render doc width height scrollX scrollY
+        ImageSource.setDevicePixelRatio doc.LastScale
+        let mutable result = render doc
         let mutable rounds = 0
         let mutable repaint = settleFirstPaint ()
         while rounds < maxSettleRounds && repaint do
-            result <- render doc width height scrollX scrollY
+            result <- render doc
             rounds <- rounds + 1
             repaint <- rounds < maxSettleRounds && settle doc
         pending <- ResourceStore.hasPending doc.Resources
@@ -687,6 +685,7 @@ module private DocumentJs =
         { Document = doc.DocumentNode
           Factory = doc.Factory
           CurrentScript = fun () -> doc.CurrentScript
+          FocusedElement = fun () -> doc.Focused
           ReadyState = fun () -> doc.ReadyState
           Write = VmDocument.writeDocument doc
           InvalidateLayout = VmDocument.invalidateLayout doc
@@ -1028,6 +1027,15 @@ module private DocumentJs =
                 JsInterop.set details "clientX" (JsInterop.ofNumber x)
                 JsInterop.set details "clientY" (JsInterop.ofNumber y)
             | _ -> ()
+            match event, eventType with
+            | VmWire.Wheel (x, y, dy), "wheel" ->
+                JsInterop.set details "clientX" (JsInterop.ofNumber x)
+                JsInterop.set details "clientY" (JsInterop.ofNumber y)
+                JsInterop.set details "deltaY" (JsInterop.ofNumber dy)
+            | VmWire.Paste text, ("beforeinput" | "input") ->
+                JsInterop.set details "data" (JsInterop.ofString text)
+                JsInterop.set details "inputType" (JsInterop.ofString "insertFromPaste")
+            | _ -> ()
             match eventType with
             | "paste" -> JsInterop.set details "clipboardData" (JsInterop.ofShared (transferFor 1))
             | "copy" -> JsInterop.set details "clipboardData" (JsInterop.ofShared (transferFor 0))
@@ -1072,6 +1080,11 @@ module private DocumentJs =
         microtaskCheckpoint doc
         if version <> doc.InvalidationVersion then { result with LayoutDirty = true; PaintDirty = true }
         else result
+
+    let viewportEvents (doc: VmDocument.Document) resized scrolled =
+        if resized then lifecycle doc (JsInterop.globalThis()) "resize" false
+        if scrolled then lifecycle doc (JsInterop.ofShared doc.DocumentNode) "scroll" true
+        if resized || scrolled then microtaskCheckpoint doc
 
     let dispose (doc: VmDocument.Document) =
         try
@@ -1137,9 +1150,12 @@ let documentMain (iterations: int) : int64 =
                 match Native.loadDocumentState<Browser.VmDocument.Document> () with
                 | None -> failwith "No VM document"
                 | Some doc ->
+                    let resized =
+                        width / scale <> doc.ViewWidth / doc.LastScale
+                        || height / scale <> doc.ViewHeight / doc.LastScale
+                    let scrolled = scrollX <> doc.ScrollX || scrollY <> doc.ScrollY
                     if width <> doc.ViewWidth || height <> doc.ViewHeight || scale <> doc.LastScale then
-                        // Image selection and script-visible geometry below temporarily use
-                        // the new viewport; neither may reuse the old rendered layout.
+                        // Image selection and script-visible geometry must both see the new viewport.
                         VmDocument.invalidateResourceLayout doc
                         VmDocument.refreshResources doc
                         for KeyValue(_, node) in doc.Nodes do
@@ -1147,19 +1163,15 @@ let documentMain (iterations: int) : int64 =
                             | MutableDom.ElementNode ("img", _, _, _) ->
                                 VmDocument.rememberImage doc node
                             | _ -> ()
-                    let oldWidth, oldHeight, oldScale = doc.ViewWidth, doc.ViewHeight, doc.LastScale
                     doc.ViewWidth <- width
                     doc.ViewHeight <- height
                     doc.LastScale <- scale
-                    let requests =
-                        try DocumentJs.prepareImageRequests doc
-                        finally
-                            doc.ViewWidth <- oldWidth
-                            doc.ViewHeight <- oldHeight
-                            doc.LastScale <- oldScale
+                    doc.ScrollX <- scrollX
+                    doc.ScrollY <- scrollY
+                    DocumentJs.viewportEvents doc resized scrolled
+                    let requests = DocumentJs.prepareImageRequests doc
                     let w, h, color, ops =
-                        DocumentRuntime.frame doc width height scale scrollX scrollY
-                            (fun () -> DocumentJs.settleImageRequests doc requests false)
+                        DocumentRuntime.frame doc (fun () -> DocumentJs.settleImageRequests doc requests false)
                     DocumentJs.sampleIntersections doc
                     output.Byte 0
                     Browser.VmWire.writeFloat output w

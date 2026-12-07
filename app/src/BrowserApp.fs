@@ -10,22 +10,12 @@ open Wisp.Layout
 open App.Shell.Pointer
 open App.Shell.TextField
 open App.Chrome
-open App.BrowserDomBridge
-
 
 let private asyncDebugEnabled = Environment.GetEnvironmentVariable("JS_ASYNC_DEBUG") = "1"
 let private browseDomSummaryDebugEnabled = Environment.GetEnvironmentVariable("BROWSER_DEBUG_DOM_SUMMARY") = "1"
-let mutable private dirtySourceTraceCount = 0
 let mutable private measurementShellEffects: ResizeArray<string> option = None
 let private recordMeasurementEffect value =
     measurementShellEffects |> Option.iter (fun effects -> effects.Add value)
-
-
-
-let private traceDirtySource (message: string) =
-    if Environment.GetEnvironmentVariable("BROWSER_TRACE_DIRTY_SOURCE") = "1" && dirtySourceTraceCount < 120 then
-        dirtySourceTraceCount <- dirtySourceTraceCount + 1
-        eprintfn "[dirty-source] %s" message
 
 let private traceCmdStats (label: string) (cmds: Cmd list) =
     if Environment.GetEnvironmentVariable("BROWSER_TRACE_CMD_STATS") = "1" then
@@ -251,39 +241,16 @@ type TabState = {
     mutable VmBackground: Color
     mutable VmScrollbarColor: (Color * Color) option
     mutable VmView: (int * int * float * float * float) option
-    mutable DomRoot: Browser.MutableDom.DomNode option
-    mutable QuirksMode: int
-    mutable Stylesheet: Browser.CssParser.StyleSheet
-    mutable LayoutRoot: Browser.IncrementalLayout.MLayoutBox option
-    mutable LayoutCache: Browser.IncrementalLayout.LayoutCache
     mutable ContentCmds: Cmd list
     mutable ContentHeight: float
     mutable ContentWidth: float
     mutable ContentDirty: bool
-    mutable ContentRepaintDirty: bool
     mutable CurrentHtml: string
-    mutable CurrentCss: string
     mutable History: NavigationHistory
-    mutable PageJsBridge: PageJsBridge option
-    mutable FocusedHandle: int option
     mutable PdfViewer: PdfViewer.ViewerState option
     mutable PdfFilename: string option
-    mutable FormValues: Map<Browser.MutableDom.NodeId, string>
     ContentScrollX: Signal<float>
     ContentScrollY: Signal<float>
-    // Per-tab bridge state (canvas/network/runtime host state)
-    mutable BridgeState: BrowserDomBridge.BridgeTabState
-    // CSS animation/transition runtime state
-    mutable ActiveTransitions: ResizeArray<Browser.Transition.ActiveTransition>
-    mutable ActiveAnimations: ResizeArray<Browser.Transition.ActiveAnimation>
-    mutable KeyframeMap: Map<string, (float * Browser.CssParser.Declaration list) list>
-    mutable LayoutBoxMap: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>
-    mutable PendingTransitionSnapshot: Map<Browser.MutableDom.NodeId, Browser.Style.Style> option
-    mutable HasStickyElements: bool
-    mutable HasFixedBackgrounds: bool
-    mutable LastStickyScrollY: float
-    mutable LastFixedBackgroundScrollX: float
-    mutable LastFixedBackgroundScrollY: float
 }
 
 let private createTabState () : TabState = {
@@ -303,37 +270,16 @@ let private createTabState () : TabState = {
     VmBackground = Color.white
     VmScrollbarColor = None
     VmView = None
-    DomRoot = None
-    QuirksMode = 0
-    Stylesheet = Browser.StyleService.parseStylesheet ""
-    LayoutRoot = None
-    LayoutCache = Map.empty
     ContentCmds = []
     ContentHeight = 0.0
     ContentWidth = 0.0
     ContentDirty = true
-    ContentRepaintDirty = false
     CurrentHtml = ""
-    CurrentCss = ""
     History = NavigationHistory.empty
-    PageJsBridge = None
-    FocusedHandle = None
     PdfViewer = None
     PdfFilename = None
-    FormValues = Map.empty
     ContentScrollX = signal 0.0
     ContentScrollY = signal 0.0
-    BridgeState = BrowserDomBridge.freshBridgeState()
-    ActiveTransitions = ResizeArray<Browser.Transition.ActiveTransition>()
-    ActiveAnimations = ResizeArray<Browser.Transition.ActiveAnimation>()
-    KeyframeMap = Map.empty
-    LayoutBoxMap = Map.empty
-    PendingTransitionSnapshot = None
-    HasStickyElements = false
-    HasFixedBackgrounds = false
-    LastStickyScrollY = 0.0
-    LastFixedBackgroundScrollX = 0.0
-    LastFixedBackgroundScrollY = 0.0
 }
 
 let private closeVmTab (tab: TabState) =
@@ -345,108 +291,6 @@ let private closeVmTab (tab: TabState) =
     tab.VmWakeAt <- Int64.MaxValue
     tab.VmDocument |> Option.iter (fun owner -> owner.Dispose())
     tab.VmDocument <- None
-
-let private markContentRepaintDirty (tab: TabState) =
-    if (tab.LayoutRoot.IsSome || tab.VmDocument.IsSome) && not tab.ContentDirty then
-        tab.ContentRepaintDirty <- true
-    else
-        tab.ContentDirty <- true
-
-let private summarizeDom (rootOpt: Browser.MutableDom.DomNode option) =
-    let tags = System.Collections.Generic.Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
-    let interesting = ResizeArray<string>()
-    let mutable nodeCount = 0
-    let mutable elementCount = 0
-    let mutable textCount = 0
-    let mutable nonEmptyTextCount = 0
-    let mutable shadowHostCount = 0
-    let mutable ytdCount = 0
-    let rec walk (node: Browser.MutableDom.DomNode) =
-        nodeCount <- nodeCount + 1
-        match node.kind with
-        | Browser.MutableDom.TextNode text ->
-            textCount <- textCount + 1
-            if not (String.IsNullOrWhiteSpace(text)) then
-                nonEmptyTextCount <- nonEmptyTextCount + 1
-        | Browser.MutableDom.CommentNode _ -> ()
-        | Browser.MutableDom.ElementNode(tag, attrs, _, _) ->
-            elementCount <- elementCount + 1
-            tags.[tag] <- (match tags.TryGetValue(tag) with | true, n -> n | _ -> 0) + 1
-            if tag.StartsWith("ytd-", StringComparison.OrdinalIgnoreCase) then
-                ytdCount <- ytdCount + 1
-            if node.shadowRoot.IsSome then
-                shadowHostCount <- shadowHostCount + 1
-            let id = attrs |> Map.tryFind "id" |> Option.defaultValue ""
-            let cls = attrs |> Map.tryFind "class" |> Option.defaultValue ""
-            if interesting.Count < 20 then
-                let tagInteresting =
-                    tag.Equals("video", StringComparison.OrdinalIgnoreCase)
-                    || tag.Equals("canvas", StringComparison.OrdinalIgnoreCase)
-                    || tag.Equals("iframe", StringComparison.OrdinalIgnoreCase)
-                    || tag.Equals("source", StringComparison.OrdinalIgnoreCase)
-                let attrInteresting =
-                    id.IndexOf("player", StringComparison.OrdinalIgnoreCase) >= 0
-                    || id.IndexOf("movie", StringComparison.OrdinalIgnoreCase) >= 0
-                    || cls.IndexOf("player", StringComparison.OrdinalIgnoreCase) >= 0
-                    || cls.IndexOf("html5-video", StringComparison.OrdinalIgnoreCase) >= 0
-                    || cls.IndexOf("unavailable", StringComparison.OrdinalIgnoreCase) >= 0
-                    || cls.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0
-                if tagInteresting || attrInteresting then
-                    let label =
-                        tag
-                        + (if id = "" then "" else "#" + id)
-                        + (if cls = "" then "" else "." + cls.Replace(" ", "."))
-                    interesting.Add(label)
-        for child in node.children do walk child
-        match node.shadowRoot with
-        | Some sr -> walk sr
-        | None -> ()
-    match rootOpt with
-    | None -> "dom=none"
-    | Some root ->
-        walk root
-        let countTag tag =
-            match tags.TryGetValue(tag) with
-            | true, n -> n
-            | _ -> 0
-        sprintf "nodes=%d elements=%d text=%d nonEmptyText=%d shadowHosts=%d ytd=%d html=%d body=%d div=%d script=%d video=%d canvas=%d iframe=%d source=%d ytd-app=%d ytd-rich-grid=%d ytd-watch-flexy=%d interesting=%s"
-            nodeCount
-            elementCount
-            textCount
-            nonEmptyTextCount
-            shadowHostCount
-            ytdCount
-            (countTag "html")
-            (countTag "body")
-            (countTag "div")
-            (countTag "script")
-            (countTag "video")
-            (countTag "canvas")
-            (countTag "iframe")
-            (countTag "source")
-            (countTag "ytd-app")
-            (countTag "ytd-rich-grid-renderer")
-            (countTag "ytd-watch-flexy")
-            (String.Join(",", interesting))
-
-let private tryFindBodyProbe (rootOpt: Browser.MutableDom.DomNode option) =
-    let rec findBody (node: Browser.MutableDom.DomNode) : string option =
-        match node.kind with
-        | Browser.MutableDom.ElementNode(tag, attrs, _, _) when tag.Equals("body", StringComparison.OrdinalIgnoreCase) ->
-            Map.tryFind "data-yt-lifecycle-probe" attrs
-        | _ ->
-            let inChildren =
-                node.children
-                |> List.tryPick findBody
-            match inChildren with
-            | Some _ -> inChildren
-            | None ->
-                match node.shadowRoot with
-                | Some sr -> findBody sr
-                | None -> None
-    match rootOpt with
-    | Some root -> findBody root
-    | None -> None
 
 // =============================================================================
 // Context menu state
@@ -676,7 +520,6 @@ type BrowserState = {
     mutable ContentViewport: ContentBounds option
     mutable RootScrollDrag: float option
     mutable VmPointerDown: bool
-    mutable ManagedPointerDownTarget: Browser.MutableDom.DomNode voption
     mutable VmPointerInside: bool
     mutable LastVmInput: System.Threading.Tasks.Task option
     mutable ControlPointerDispatch: bool
@@ -703,12 +546,6 @@ type BrowserState = {
     mutable DevTools: DevToolsState option
     // Settings
     mutable Settings: SettingsState option
-    // Test-only JS reporting surface (__browserTestReport*).
-    mutable EnableBrowserTestRuntime: bool
-    // Dispatch DOM lifecycle events during document load.
-    mutable DispatchLifecycleEvents: bool
-    // Incremented on each document load so background resource completions can ignore stale pages.
-    mutable LoadGeneration: int64
     mutable WakeDriver: unit -> unit
     DriverCompletions: System.Collections.Concurrent.ConcurrentQueue<unit -> unit>
 }
@@ -736,7 +573,6 @@ let private createBrowserState width height =
         ContentViewport = None
         RootScrollDrag = None
         VmPointerDown = false
-        ManagedPointerDownTarget = ValueNone
         VmPointerInside = false
         LastVmInput = None
         ControlPointerDispatch = false
@@ -754,9 +590,6 @@ let private createBrowserState width height =
         ContextMenu = refSignal None
         DevTools = Some (createDevToolsState())
         Settings = Some (createSettingsState())
-        EnableBrowserTestRuntime = false
-        DispatchLifecycleEvents = true
-        LoadGeneration = 0L
         WakeDriver = ignore
         DriverCompletions = System.Collections.Concurrent.ConcurrentQueue()
     }
@@ -764,12 +597,6 @@ let private createBrowserState width height =
 // =============================================================================
 // Forward refs for functions defined later (needed due to F# order constraints)
 // =============================================================================
-let mutable private submitFormRef : (BrowserState -> Browser.MutableDom.DomNode -> unit) = fun _ _ -> ()
-let mutable private resetFormRef : (BrowserState -> Browser.MutableDom.DomNode -> unit) = fun _ _ -> ()
-let mutable private navigateRef : (BrowserState -> string -> unit) = fun _ _ -> ()
-let mutable private goBackRef : (BrowserState -> unit -> unit) = fun _ _ -> ()
-let mutable private goForwardRef : (BrowserState -> unit -> unit) = fun _ _ -> ()
-let mutable private reloadRef : (BrowserState -> unit -> unit) = fun _ _ -> ()
 let mutable private navigateVmRef : (BrowserState -> TabState -> int -> string -> unit) = fun _ _ _ _ -> ()
 /// Navigates a VM tab with a POST (a form submission): URL, content type, body.
 let mutable private submitVmRef : (BrowserState -> TabState -> string -> string -> string -> unit) = fun _ _ _ _ _ -> ()
@@ -848,35 +675,8 @@ let private processVmWindowCommands (state: BrowserState) (tab: TabState) (docum
                 tab.ContentScrollX.Value <- max 0.0 (baseX + x * zoom)
                 tab.ContentScrollY.Value <- max 0.0 (min maxY (baseY + y * zoom))
 
-/// Shared clock for CSS animation/transition timing
-let private animClock = System.Diagnostics.Stopwatch.StartNew()
 let mutable private measurementInputs: App.EngineVmInputs.ReplayInputs option = None
 let mutable private measurementOps: Browser.DrawOp.DrawOp list option = None
-let mutable private measurementResourceError: exn option = None
-
-let private animationNow () =
-    match measurementInputs with
-    | Some inputs -> float inputs.NowMs
-    | None -> animClock.Elapsed.TotalMilliseconds
-
-let private recordedResource url =
-    try measurementInputs.Value.ReadResource url
-    with ex ->
-        measurementResourceError <- Some ex
-        reraise()
-
-let private resourceText url =
-    match measurementInputs with
-    | Some _ -> System.Text.Encoding.UTF8.GetString((recordedResource url).Bytes)
-    | None -> Browser.NetworkService.fetchString url
-
-let private resourceBytes url =
-    match measurementInputs with
-    | Some _ ->
-        let response = recordedResource url
-        response.Bytes, response.ContentType
-    | None -> Browser.NetworkService.fetchBytesWithContentType url
-
 
 // =============================================================================
 // Helpers
@@ -923,585 +723,118 @@ let private pageTitle (html: string) (url: string) : string =
 // Content pipeline (parse, layout, paint)
 // =============================================================================
 
-let private defaultCss = Browser.StyleService.userAgentCss
-
-/// Check whether a resource fetch should proceed (adblock filtering)
-let private shouldFetchResource (state: BrowserState) (url: string) (pageUrl: string) (tag: string) : bool =
-    match state.Adblock with
-    | Some ab when ab.Enabled ->
-        let rt = Browser.AdblockService.inferResourceType url tag
-        not (Browser.AdblockService.shouldBlock ab url pageUrl rt)
-    | _ -> true
-
-/// Module-level adblock ref for ImageLoader access
-let mutable private adblockRef : Browser.AdblockEngine.AdblockState option = None
-let mutable private currentPageUrl : string = ""
-/// Count of in-flight @font-face downloads. Headless capture waits on this so the
-/// final screenshot reliably reflects loaded webfonts — the async network loads
-/// otherwise race the render and the page falls back to default fonts.
-let private pendingWebFontLoads = ref 0
-/// Total @font-face faces queued for download this run (for the completion report).
-let private webFontsRequested = ref 0
-
-/// Parse HTML and set up live DOM + stylesheet
-let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
-    let tab = getActiveTab state
-    closeVmTab tab
-    tab.VmTitle <- ""
-    tab.VmBackground <- Color.white
-    tab.VmView <- None
-    state.LoadGeneration <- state.LoadGeneration + 1L
-    let loadGeneration = state.LoadGeneration
-    let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
-    let loadSw = if traceBrowseTiming then Some (Diagnostics.Stopwatch.StartNew()) else None
-    let logLoadStage stage =
-        match loadSw with
-        | Some sw -> eprintfn "[browse-timing] loadContent.%s=%dms" stage sw.ElapsedMilliseconds
-        | None -> ()
-    try
-        BrowserDomBridge.clearDomBridgeHandlers ()
-        BrowserDomBridge.setLayoutContext None None
-        tab.PageJsBridge <- None
-        tab.FocusedHandle <- None
-        tab.PdfViewer <- None
-        tab.PdfFilename <- None
-        let scriptEntries = BrowserDomBridge.extractScripts html
-        logLoadStage "extractScripts"
-        // Resolve scripts: classic scripts become (code, false), modules become (code, true)
-        let scripts =
-            let pageScripts =
-                scriptEntries |> List.choose (fun entry ->
-                match entry with
-                | BrowserDomBridge.InlineScript (code, attrs) -> Some (code, false, baseUrl, attrs)
-                | BrowserDomBridge.InlineModule (code, attrs) -> Some (code, true, baseUrl, attrs)
-                | BrowserDomBridge.ExternalScript (url, attrs) ->
-                    let resolved = Browser.UrlService.resolve baseUrl url
-                    if not (shouldFetchResource state resolved baseUrl "script") then
-                        eprintfn "[adblock] Blocked script: %s" resolved
-                        None
-                    else
-                    try
-                        Some (resourceText resolved, false, resolved, attrs)
-                    with ex ->
-                        eprintfn "[script] Failed to fetch %s: %s" resolved ex.Message
-                        None
-                | BrowserDomBridge.ExternalModule (url, attrs) ->
-                    let resolved = Browser.UrlService.resolve baseUrl url
-                    if not (shouldFetchResource state resolved baseUrl "script") then
-                        eprintfn "[adblock] Blocked module: %s" resolved
-                        None
-                    else
-                    try
-                        Some (resourceText resolved, true, resolved, attrs)
-                    with ex ->
-                        eprintfn "[script] Failed to fetch module %s: %s" resolved ex.Message
-                        None)
-            let pageScripts =
-                match Environment.GetEnvironmentVariable("JS_BROWSER_PRE_SCRIPT_FILE") with
-                | null | "" -> pageScripts
-                | path when IO.File.Exists(path) ->
-                    [ IO.File.ReadAllText(path), false, baseUrl + "#pre-probe", "" ] @ pageScripts
-                | path ->
-                    eprintfn "[script] Pre script file missing: %s" path
-                    pageScripts
-            match Environment.GetEnvironmentVariable("JS_BROWSER_POST_SCRIPT_FILE") with
-            | null | "" -> pageScripts
-            | path when IO.File.Exists(path) ->
-                pageScripts @ [ IO.File.ReadAllText(path), false, baseUrl + "#post-probe", "" ]
-            | path ->
-                eprintfn "[script] Post script file missing: %s" path
-                pageScripts
-        logLoadStage "fetchScripts"
-        Js.Compile.Compile.clearPreparsedPageScripts()
-        Js.Compile.Compile.preparsePageScripts(
-            scripts
-            |> Seq.choose (fun (script, isModule, _sourceUrl, _attrs) ->
-                if isModule then None else Some script))
-        logLoadStage "preparseScripts"
-        let dom, quirksMode = Browser.DomService.parseHtmlWithQuirks html
-        let factory = Browser.MutableDomService.createFactory()
-        let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
-
-        // Resolve relative URLs in the DOM
-        if baseUrl <> "" then
-            Browser.PageResourceService.resolveDomUrls baseUrl mutableRoot
-        logLoadStage "parseDom"
-
-        // Inline CSS from <style> elements (resolve url() against page URL)
-        let inlineCssTexts =
-            Browser.ResourceDomService.extractStyleText dom
-            |> List.map (Browser.PageResourceService.resolveCssUrls baseUrl)
-        let inlineCss = inlineCssTexts |> String.concat "\n"
-
-        let runParallel (items: 'a list) (worker: 'a -> 'b) (fallback: 'b) =
-            if items.IsEmpty then []
-            else
-                let tasks =
-                    items
-                    |> List.map (fun item -> Threading.Tasks.Task.Run(fun () -> worker item))
-                    |> List.toArray
-                let waitTasks = tasks |> Array.map (fun task -> task :> Threading.Tasks.Task)
-                try
-                    Threading.Tasks.Task.WaitAll(waitTasks)
-                with _ -> ()
-                tasks
-                |> Array.map (fun task ->
-                    if task.IsCompletedSuccessfully then task.Result
-                    else fallback)
-                |> Array.toList
-
-        let resolveStylesheetImports stylesheet =
-            let wrapImportedItems (importRule: Browser.CssParser.ImportRule) (items: Browser.CssParser.StyleSheetItem list) =
-                let layered =
-                    match importRule.Layer with
-                    | Some (Browser.CssParser.NamedImportLayer name) ->
-                        [ Browser.CssParser.LayerRule { Name = Some name; Items = items } ]
-                    | Some Browser.CssParser.AnonymousImportLayer ->
-                        [ Browser.CssParser.LayerRule { Name = None; Items = items } ]
-                    | None ->
-                        items
-                match importRule.MediaQuery with
-                | Some media when media.Trim() <> "" ->
-                    [ Browser.CssParser.MediaRule { Query = media.Trim(); Items = layered } ]
-                | _ ->
-                    layered
-
-            let rec resolveItems depth items =
-                if depth > 3 then items
-                else
-                    items
-                    |> List.collect (function
-                        | Browser.CssParser.ImportRule importRule ->
-                            let resolved = Browser.UrlService.resolve baseUrl importRule.Url
-                            try
-                                let importedCss = resourceText resolved
-                                let importedCss = Browser.PageResourceService.resolveCssUrls resolved importedCss
-                                Browser.StyleService.parseStylesheet importedCss
-                                |> resolveItems (depth + 1)
-                                |> wrapImportedItems importRule
-                            with ex ->
-                                eprintfn "[css] Failed to fetch import %s: %s" resolved ex.Message
-                                []
-                        | item -> [ item ])
-
-            let imports = Browser.StyleService.extractImportRules stylesheet
-            if imports.IsEmpty then stylesheet
-            else resolveItems 0 stylesheet
-
-        // External CSS from <link rel="stylesheet">
-        // Each with the media query it applies under; a sheet with one is wrapped in that @media.
-        let linkedHrefs = Browser.IframeLoader.extractLinkedStylesheetsWithMedia dom
-        let fetchExternalCssTexts () =
-            let fetchOne (href, media: string option) =
-                let resolvedHref =
-                    if Browser.UrlService.isAbsoluteUrl href then href
-                    else Browser.UrlService.resolve baseUrl href
-                if not (shouldFetchResource state resolvedHref baseUrl "link") then
-                    eprintfn "[adblock] Blocked stylesheet: %s" resolvedHref
-                    ""
-                else
-                try
-                    let css = resourceText resolvedHref
-                    let css = Browser.PageResourceService.inlineCssImports resourceText css resolvedHref
-                    // Resolve relative url() in CSS against the stylesheet's URL
-                    let css = Browser.PageResourceService.resolveCssUrls resolvedHref css
-                    match media with
-                    | Some query -> "@media " + query + " {\n" + css + "\n}"
-                    | None -> css
-                with ex ->
-                    eprintfn "[css] Failed to fetch stylesheet %s: %s" resolvedHref ex.Message
-                    ""
-            runParallel linkedHrefs fetchOne ""
-
-        // Cosmetic filtering (adblock element hiding CSS)
-        let cosmeticCss =
-            match state.Adblock with
-            | Some ab when ab.Enabled ->
-                let domain = try System.Uri(baseUrl).Host with _ -> ""
-                let cosmeticRules = Browser.AdblockService.cosmeticStylesheet ab domain
-                if cosmeticRules.IsEmpty then "" else
-                    // cosmeticStylesheet returns parsed rules; extract as CSS text
-                    ""  // Cosmetic rules are already parsed, will be merged below
-            | _ -> ""
-
-        // Expose default and inline styles to scripts. External stylesheets are
-        // fetched after parser-blocking scripts so resource loading cannot
-        // perturb first-script execution.
-        tab.CurrentCss <- inlineCss
-        Browser.Cascade.documentUaRuleCount <- (Browser.StyleService.parseStylesheet defaultCss).Length
-        let stylesheet =
-            [ defaultCss ] @ inlineCssTexts @ [ cosmeticCss ]
-            |> List.collect Browser.StyleService.parseStylesheet
-
-        // Process @import rules: fetch external CSS and prepend to stylesheet
-        let stylesheet = resolveStylesheetImports stylesheet
-        logLoadStage "fetchInlineCssImports"
-
-        // Merge cosmetic rules from adblock
-        let stylesheet =
-            match state.Adblock with
-            | Some ab when ab.Enabled ->
-                let domain = try System.Uri(baseUrl).Host with _ -> ""
-                let cosmeticRules = Browser.AdblockService.cosmeticStylesheet ab domain
-                stylesheet @ cosmeticRules
-            | _ -> stylesheet
-
-        // Update adblock ref for image loader
-        adblockRef <- state.Adblock
-        currentPageUrl <- baseUrl
-        Browser.ImageService.setImageFilter (
-            match state.Adblock with
-            | Some ab when ab.Enabled ->
-                Some (fun imgUrl ->
-                    let rt = Browser.AdblockService.inferResourceType imgUrl "img"
-                    not (Browser.AdblockService.shouldBlock ab imgUrl baseUrl rt))
-            | _ -> None)
-
-        let queueFontFaceLoads stylesheet =
-            let fontFaces = Browser.StyleService.extractFontFaces stylesheet
-            // Which faces, in which order (Browser.Cascade.webFontLoads, shared with the VM
-            // document): each load registers at its rank, whatever order the loads finish in.
-            let resolveFontUrl (url: string) =
-                let resolved =
-                    if Browser.UrlService.isAbsoluteUrl url then url
-                    else Browser.UrlService.resolve baseUrl url
-                if shouldFetchResource state resolved baseUrl "font" then Some resolved
-                else
-                    eprintfn "[adblock] Blocked font: %s" resolved
-                    None
-            let queued = Browser.Cascade.webFontLoads resolveFontUrl fontFaces
-            for load in queued do
-                let resolved, family, weight, italic = load.Url, load.Family, load.Weight, load.Italic
-                let loadFont () =
-                    try
-                        try
-                            let (bytes, _) = resourceBytes resolved
-                            Browser.RenderService.registerWebFont load.Rank family weight italic bytes
-                            if state.LoadGeneration = loadGeneration && Object.ReferenceEquals(getActiveTab state, tab) then
-                                tab.LayoutCache <- Map.empty
-                                tab.LayoutRoot <- None
-                                tab.ContentDirty <- true
-                        with ex ->
-                            if traceBrowseTiming then
-                                eprintfn "[font-face] async load failed %s: %s" resolved ex.Message
-                    finally
-                        System.Threading.Interlocked.Decrement(&pendingWebFontLoads.contents) |> ignore
-                System.Threading.Interlocked.Increment(&pendingWebFontLoads.contents) |> ignore
-                System.Threading.Interlocked.Increment(&webFontsRequested.contents) |> ignore
-                if measurementInputs.IsSome then loadFont()
-                else Threading.Tasks.Task.Run(fun () -> loadFont()) |> ignore
-            queued.Length
-
-        tab.DomRoot <- Some mutableRoot
-        tab.QuirksMode <- quirksMode
-        tab.Stylesheet <- stylesheet
-        BrowserDomBridge.setStyleContext stylesheet (Some mutableRoot)
-
-        // Register nodes for hit testing
-        Browser.InteractiveService.clearRegistry()
-        Browser.InteractiveService.registerNode mutableRoot
-
-        if not scripts.IsEmpty then
-            // Initialize storage engine lazily
-            if state.Storage.IsNone then
-                state.Storage <- Some (Storage.StorageEngine.init())
-                // Wire cookie jar into HTTP layer
-                Browser.NetworkService.setCookieJar (Storage.StorageEngine.getCookieJar state.Storage.Value)
-            // Extract origin from URL
-            // The storage key: the URL's origin; an opaque one (file:, data:) keeps the key it
-            // had (scheme "://"), so file pages keep their storage.
-            let pageOrigin =
-                match Browser.WhatwgUrl.parse baseUrl None with
-                | Some url ->
-                    match Browser.WhatwgUrl.origin url with
-                    | "null" -> url.Scheme + "://"
-                    | origin -> origin
-                | None -> "file://"
-            // Wire form.submit() callback so JS can trigger form submission
-            BrowserDomBridge.formSubmitCallback <- Some (fun formNode -> submitFormRef state formNode)
-            BrowserDomBridge.formResetCallback <- Some (fun formNode -> resetFormRef state formNode)
-            // Wire scroll callbacks
-            BrowserDomBridge.scrollToCallback <- Some (fun _x y ->
-                recordMeasurementEffect (sprintf "scroll:false:%g:%g" _x y)
-                let viewportH = float (state.Height - int (Chrome.currentHeight ()))
-                let maxOffset = max 0.0 (tab.ContentHeight * state.ZoomLevel - viewportH)
-                tab.ContentScrollY.Value <- max 0.0 (min maxOffset y))
-            BrowserDomBridge.scrollByCallback <- Some (fun _x dy ->
-                recordMeasurementEffect (sprintf "scroll:true:%g:%g" _x dy)
-                let viewportH = float (state.Height - int (Chrome.currentHeight ()))
-                let maxOffset = max 0.0 (tab.ContentHeight * state.ZoomLevel - viewportH)
-                tab.ContentScrollY.Value <- max 0.0 (min maxOffset (tab.ContentScrollY.Peek() + dy)))
-            BrowserDomBridge.scrollIntoViewCallback <- Some (fun handle ->
-                match tab.PageJsBridge with
-                | Some bridge ->
-                    match bridge.Handles.TryGetNode(handle) with
-                    | Some node ->
-                        match Map.tryFind node.id tab.LayoutBoxMap with
-                        | Some box -> tab.ContentScrollY.Value <- max 0.0 box.y
-                        | None -> ()
-                    | None -> ()
-                | None -> ())
-            // Wire history callbacks
-            BrowserDomBridge.pushStateCallback <- Some (fun url ->
-                let resolved =
-                    if Browser.UrlService.isAbsoluteUrl url then url
-                    else Browser.UrlService.resolve baseUrl url
-                recordMeasurementEffect (sprintf "history:1:0:%s" resolved)
-                tab.History <- NavigationHistory.push resolved tab.History
-                state.Chrome.Url.Value <- resolved
-                state.Chrome.UrlInput.Value <- resolved
-                state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack tab.History
-                state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History)
-            BrowserDomBridge.replaceStateCallback <- Some (fun url ->
-                let resolved =
-                    if Browser.UrlService.isAbsoluteUrl url then url
-                    else Browser.UrlService.resolve baseUrl url
-                recordMeasurementEffect (sprintf "history:2:0:%s" resolved)
-                tab.History <- { tab.History with Current = resolved }
-                state.Chrome.Url.Value <- resolved
-                state.Chrome.UrlInput.Value <- resolved
-                state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack tab.History
-                state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History)
-            // Wire navigation callbacks
-            BrowserDomBridge.navigateCallback <- Some (fun url ->
-                recordMeasurementEffect (sprintf "navigate:1:%s" url)
-                navigateRef state url)
-            BrowserDomBridge.reloadCallback <- Some (fun () ->
-                recordMeasurementEffect "navigate:3:"
-                reloadRef state ())
-            BrowserDomBridge.goBackCallback <- Some (fun () ->
-                recordMeasurementEffect "history:3:-1:"
-                goBackRef state ())
-            BrowserDomBridge.goForwardCallback <- Some (fun () ->
-                recordMeasurementEffect "history:3:1:"
-                goForwardRef state ())
-            // Wire viewport size callbacks
-            BrowserDomBridge.getViewportWidthCallback <- Some (fun () -> state.Width)
-            BrowserDomBridge.getViewportHeightCallback <- Some (fun () -> state.Height - int (Chrome.currentHeight ()))
-            let debugBrowser =
-                match System.Environment.GetEnvironmentVariable("JS_BROWSER_DEBUG") with
-                | null
-                | ""
-                | "0"
-                | "false"
-                | "False"
-                | "FALSE" -> false
-                | _ -> true
-            if debugBrowser then
-                eprintfn "[browser-app] before-apply-inline-scripts scripts=%d" scripts.Length
-            tab.PageJsBridge <-
-                BrowserDomBridge.applyInlineScripts
-                    mutableRoot
-                    scripts
-                    (Some state.Storage.Value)
-                    (Some pageOrigin)
-                    (Some baseUrl)
-                    state.EnableBrowserTestRuntime
-                    state.DispatchLifecycleEvents
-            if debugBrowser then
-                eprintfn "[browser-app] after-apply-inline-scripts hasBridge=%b" tab.PageJsBridge.IsSome
-        logLoadStage "applyInlineScripts"
-
-        let externalCssTexts = fetchExternalCssTexts()
-        logLoadStage "fetchExternalCss"
-        let externalCss = externalCssTexts |> String.concat "\n"
-        tab.CurrentCss <- externalCss + "\n" + inlineCss
-        Browser.Cascade.documentUaRuleCount <- (Browser.StyleService.parseStylesheet defaultCss).Length
-        let fullStylesheet =
-            [ defaultCss ] @ externalCssTexts @ inlineCssTexts @ [ cosmeticCss ]
-            |> List.collect Browser.StyleService.parseStylesheet
-        logLoadStage "parseExternalCss"
-        let fullStylesheet = resolveStylesheetImports fullStylesheet
-        logLoadStage "fetchCssImports"
-        let fullStylesheet =
-            match state.Adblock with
-            | Some ab when ab.Enabled ->
-                let domain = try System.Uri(baseUrl).Host with _ -> ""
-                fullStylesheet @ Browser.AdblockService.cosmeticStylesheet ab domain
-            | _ -> fullStylesheet
-        let queuedFontCount = queueFontFaceLoads fullStylesheet
-        if traceBrowseTiming then
-            eprintfn "[browse-timing] loadContent.queueWebFonts count=%d elapsed=%dms" queuedFontCount loadSw.Value.ElapsedMilliseconds
-        tab.Stylesheet <- fullStylesheet
-        BrowserDomBridge.setStyleContext fullStylesheet (Some mutableRoot)
-
-        tab.FormValues <- Map.empty
-        tab.LayoutCache <- Map.empty
-        tab.LayoutRoot <- None
-        tab.ContentScrollX.Value <- 0.0
-        tab.ContentScrollY.Value <- 0.0
-        tab.ContentDirty <- true
-        tab.CurrentHtml <- html
-        // Reset animation/transition state
-        tab.ActiveTransitions.Clear()
-        tab.ActiveAnimations.Clear()
-        tab.KeyframeMap <- Map.empty
-        tab.LayoutBoxMap <- Map.empty
-        tab.PendingTransitionSnapshot <- None
-        Browser.RenderService.setStyleOverrides Map.empty
-        Browser.SelectionService.clearSelection ()
-        Browser.SelectionService.clearEditFocus ()
-        logLoadStage "done"
-    with ex ->
-        BrowserDomBridge.clearDomBridgeHandlers ()
-        tab.PageJsBridge <- None
-        tab.FocusedHandle <- None
-        tab.PdfViewer <- None
-        tab.PdfFilename <- None
-        tab.FormValues <- Map.empty
-        logLoadStage "error"
-        eprintfn "HTML parse error: %s" ex.Message
-        if measurementInputs.IsSome then reraise()
+let private resetPagePointer (state: BrowserState) =
+    state.VmPointerDown <- false
+    state.VmPointerInside <- false
+    state.RootScrollDrag <- None
+    state.HoveredLink.Value <- ""
 
 /// The VM owns the live DOM, stylesheet, and layout; the shell keeps only source
 /// bytes, opaque document ownership, and decoded display commands.
 let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (baseUrl: string) (html: string)
         (fetch: (System.Threading.CancellationToken -> System.Threading.Tasks.Task<byte[] * string option * string>) option) =
-    if isActiveTab state tab then
-        state.VmPointerDown <- false
-        state.ManagedPointerDownTarget <- ValueNone
-        state.VmPointerInside <- false
-        state.HoveredLink.Value <- ""
-    if not App.EngineVm.isRequested then loadContent state baseUrl html
-    else
-        tab.VmGeneration <- tab.VmGeneration + 1L
-        tab.VmFrameCurrent <- false
-        let generation = tab.VmGeneration
-        // Drop translated image references before releasing their native owner.
-        tab.ContentCmds <- []
-        tab.VmWakeTimer |> Option.iter (fun timer -> timer.Change(System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite) |> ignore)
-        tab.VmDocument |> Option.iter (fun previous -> previous.Dispose())
-        if isActiveTab state tab then
-            BrowserDomBridge.clearDomBridgeHandlers()
-            BrowserDomBridge.setLayoutContext None None
-            BrowserDomBridge.setStyleContext [] None
-            Browser.InteractiveService.clearRegistry()
-            Browser.Selection.domRoot <- None
-        tab.Stylesheet <- []
-        tab.VmConsoleHistory <- []
-        tab.VmNetworkHistory <- []
-        tab.VmTitle <- ""
-        tab.VmBackground <- Color.white
-        tab.VmView <- None
-        tab.VmFramePending <- false
-        tab.VmFrameReady <- false
-        tab.VmFrameCurrent <- false
-        tab.VmPumpPending <- false
-        tab.VmWakeAt <- Int64.MaxValue
-        tab.DomRoot <- None
-        tab.LayoutRoot <- None
-        tab.LayoutCache <- Map.empty
-        tab.ContentHeight <- 0.0
-        tab.ContentWidth <- 0.0
-        tab.ContentDirty <- true
-        tab.ContentRepaintDirty <- false
-        tab.CurrentHtml <- html
-        tab.CurrentCss <- ""
-        tab.PageJsBridge <- None
-        tab.FocusedHandle <- None
-        tab.PdfViewer <- None
-        tab.PdfFilename <- None
-        tab.FormValues <- Map.empty
-        tab.ContentScrollX.Value <- 0.0
-        tab.ContentScrollY.Value <- 0.0
-        tab.ActiveTransitions.Clear()
-        tab.ActiveAnimations.Clear()
-        tab.KeyframeMap <- Map.empty
-        tab.LayoutBoxMap <- Map.empty
-        tab.PendingTransitionSnapshot <- None
-        tab.HasStickyElements <- false
-        tab.HasFixedBackgrounds <- false
-        if isActiveTab state tab then
-            Browser.SelectionService.clearSelection()
-            Browser.SelectionService.clearEditFocus()
-        let width = float state.Width
-        let height = float (vmViewportHeight state)
-        let scale = state.ZoomLevel
-        let inputs = measurementInputs
-        // A launch grant is consumed on the driver thread by the initial
-        // navigation. Script-created tabs and later navigations do not inherit it.
-        let longWasmTest = state.LongWasmTestOnNextDocument
-        let coldWasm = state.ColdWasmOnNextDocument
-        state.ColdWasmOnNextDocument <- None
-        state.LongWasmTestOnNextDocument <- false
-        let ownerReady = System.Threading.Tasks.TaskCompletionSource<App.EngineDocumentCoordinator.Coordinator>(
-                            System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
-        let start () = task {
-            let! owner = ownerReady.Task
-            match fetch with
-            | None ->
-                return! App.EngineDocumentSession.Session.StartAsync(baseUrl, html, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest, ?coldWasm = coldWasm)
-            | Some fetch ->
-                let! bytes, contentType, effectiveUrl = fetch owner.CancellationToken
-                let mutable fetchedHtml = None
-                do! owner.OnDriverAsync(fun () ->
-                    fetchedHtml <- vmFetchApplyRef state tab generation bytes contentType effectiveUrl)
-                match fetchedHtml with
-                | Some source ->
-                    return! App.EngineDocumentSession.Session.StartAsync(effectiveUrl, source, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest, ?coldWasm = coldWasm)
-                | None -> return raise (OperationCanceledException("Document navigation replaced by a shell document"))
-        }
-        let onLive session =
+    if isActiveTab state tab then resetPagePointer state
+    tab.VmGeneration <- tab.VmGeneration + 1L
+    let generation = tab.VmGeneration
+    // Drop translated image references before releasing their native owner.
+    tab.ContentCmds <- []
+    tab.VmWakeTimer |> Option.iter (fun timer -> timer.Change(Threading.Timeout.Infinite, Threading.Timeout.Infinite) |> ignore)
+    tab.VmDocument |> Option.iter (fun previous -> previous.Dispose())
+    tab.VmConsoleHistory <- []
+    tab.VmNetworkHistory <- []
+    tab.VmTitle <- ""
+    tab.VmBackground <- Color.white
+    tab.VmScrollbarColor <- None
+    tab.VmView <- None
+    tab.VmFramePending <- false
+    tab.VmFrameReady <- false
+    tab.VmFrameCurrent <- false
+    tab.VmPumpPending <- false
+    tab.VmWakeAt <- Int64.MaxValue
+    tab.ContentHeight <- 0.0
+    tab.ContentWidth <- 0.0
+    tab.ContentDirty <- true
+    tab.CurrentHtml <- html
+    tab.PdfViewer <- None
+    tab.PdfFilename <- None
+    tab.ContentScrollX.Value <- 0.0
+    tab.ContentScrollY.Value <- 0.0
+    let width = float state.Width
+    let height = float (vmViewportHeight state)
+    let scale = state.ZoomLevel
+    let inputs = measurementInputs
+    // A launch grant is consumed on the driver thread by the initial navigation.
+    // Script-created tabs and later navigations do not inherit it.
+    let longWasmTest = state.LongWasmTestOnNextDocument
+    let coldWasm = state.ColdWasmOnNextDocument
+    state.ColdWasmOnNextDocument <- None
+    state.LongWasmTestOnNextDocument <- false
+    let ownerReady = Threading.Tasks.TaskCompletionSource<App.EngineDocumentCoordinator.Coordinator>(
+                        Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
+    let start () = task {
+        let! owner = ownerReady.Task
+        match fetch with
+        | None ->
+            return! App.EngineDocumentSession.Session.StartAsync(baseUrl, html, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest, ?coldWasm = coldWasm)
+        | Some fetch ->
+            let! bytes, contentType, effectiveUrl = fetch owner.CancellationToken
+            let mutable fetchedHtml = None
+            do! owner.OnDriverAsync(fun () ->
+                fetchedHtml <- vmFetchApplyRef state tab generation bytes contentType effectiveUrl)
+            match fetchedHtml with
+            | Some source ->
+                return! App.EngineDocumentSession.Session.StartAsync(effectiveUrl, source, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest, ?coldWasm = coldWasm)
+            | None -> return raise (OperationCanceledException("Document navigation replaced by a shell document"))
+    }
+    let onLive session =
+        if tab.VmGeneration = generation then
+            tab.VmWakeAt <- Int64.MaxValue
+            processVmWindowCommands state tab session
             if tab.VmGeneration = generation then
-                tab.VmWakeAt <- Int64.MaxValue
-                processVmWindowCommands state tab session
-                if tab.VmGeneration = generation then
-                    if isActiveTab state tab then state.Chrome.IsLoading.Value <- false
-                    match session.Refresh with
-                    | Some (delay, target) when delay >= 0.0 && delay <= 5.0 && tab.VmRedirectsRemaining > 0 ->
-                        let url =
-                            if Browser.UrlService.isAbsoluteUrl target then target
-                            else Browser.UrlService.resolve tab.History.Current target
-                        if url <> tab.History.Current then
-                            tab.VmRedirectsRemaining <- tab.VmRedirectsRemaining - 1
-                            navigateVmRef state tab 4 url
-                    | _ -> ()
-                if tab.VmGeneration = generation then tab.ContentDirty <- true
-                state.WakeDriver()
-        let onFailure (ex: exn) =
-            if tab.VmGeneration = generation then
-                let font = Font.regular ()
-                tab.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 ("Document failed: " + ex.Message), Solid Color.red) ]
-                tab.VmTitle <- "Document failed: " + ex.Message
-                tab.VmFrameReady <- false
-                tab.ContentDirty <- false
                 if isActiveTab state tab then state.Chrome.IsLoading.Value <- false
-                eprintfn "[engine-vm] %s: %s" baseUrl ex.Message
-                if Environment.GetEnvironmentVariable("BROWSER_VM_TRACE") = "1" then eprintfn "[engine-vm] %O" ex
-                state.WakeDriver()
-        let owner =
-            new App.EngineDocumentCoordinator.Coordinator(start, (fun () -> state.WakeDriver()),
-                onLive, onFailure, (fun () -> state.WakeDriver()))
-        tab.VmDocument <- Some owner
-        ownerReady.SetResult owner
+                match session.Refresh with
+                | Some (delay, target) when delay >= 0.0 && delay <= 5.0 && tab.VmRedirectsRemaining > 0 ->
+                    let url =
+                        if Browser.UrlService.isAbsoluteUrl target then target
+                        else Browser.UrlService.resolve tab.History.Current target
+                    if url <> tab.History.Current then
+                        tab.VmRedirectsRemaining <- tab.VmRedirectsRemaining - 1
+                        navigateVmRef state tab 4 url
+                | _ -> ()
+            if tab.VmGeneration = generation then tab.ContentDirty <- true
+            state.WakeDriver()
+    let onFailure (ex: exn) =
+        if tab.VmGeneration = generation then
+            let font = Font.regular ()
+            tab.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 ("Document failed: " + ex.Message), Solid Color.red) ]
+            tab.VmTitle <- "Document failed: " + ex.Message
+            tab.VmFrameReady <- false
+            tab.ContentDirty <- false
+            if isActiveTab state tab then state.Chrome.IsLoading.Value <- false
+            eprintfn "[engine-vm] %s: %s" baseUrl ex.Message
+            if Environment.GetEnvironmentVariable("BROWSER_VM_TRACE") = "1" then eprintfn "[engine-vm] %O" ex
+            state.WakeDriver()
+    let owner =
+        new App.EngineDocumentCoordinator.Coordinator(start, (fun () -> state.WakeDriver()),
+            onLive, onFailure, (fun () -> state.WakeDriver()))
+    tab.VmDocument <- Some owner
+    ownerReady.SetResult owner
+    state.WakeDriver()
 
 let private loadDocumentContent state baseUrl html =
     loadDocumentContentWithFetch state (getActiveTab state) baseUrl html None
 
 let private loadPdfIntoTab (state: BrowserState) (tab: TabState) (url: string) (bytes: byte[]) =
-    if isActiveTab state tab then
-        state.VmPointerDown <- false
-        state.ManagedPointerDownTarget <- ValueNone
-        state.VmPointerInside <- false
-        state.HoveredLink.Value <- ""
+    if isActiveTab state tab then resetPagePointer state
     closeVmTab tab
     tab.VmTitle <- ""
     tab.VmBackground <- Color.white
     tab.VmView <- None
     try
-        if isActiveTab state tab then BrowserDomBridge.clearDomBridgeHandlers ()
-        tab.PageJsBridge <- None
-        tab.FocusedHandle <- None
-        tab.DomRoot <- None
-        tab.LayoutRoot <- None
-        tab.LayoutCache <- Map.empty
-        tab.ContentCmds <- []
         tab.ContentHeight <- 0.0
         tab.CurrentHtml <- ""
-        tab.CurrentCss <- ""
         tab.ContentScrollX.Value <- 0.0
         tab.ContentScrollY.Value <- 0.0
-        tab.FormValues <- Map.empty
         let doc = Pdf.openData bytes
         tab.PdfViewer <- Some (PdfViewer.createState doc)
         tab.PdfFilename <-
@@ -1509,212 +842,12 @@ let private loadPdfIntoTab (state: BrowserState) (tab: TabState) (url: string) (
                 Some (IO.Path.GetFileName(System.Uri(url).LocalPath))
             with _ ->
                 Some (IO.Path.GetFileName(url))
-        tab.ContentDirty <- false
+        tab.ContentDirty <- true
     with ex ->
         eprintfn "PDF load error: %s" ex.Message
         let font = Font.regular ()
         tab.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 ("Failed to load PDF: " + ex.Message), Solid Color.red) ]
         tab.ContentDirty <- false
-
-let private loadPdfContent state url bytes = loadPdfIntoTab state (getActiveTab state) url bytes
-
-// =============================================================================
-// Animation/transition helpers (need MLayoutBox, so live here not in Transition.fs)
-// =============================================================================
-
-/// Check if any layout box has position: sticky
-let rec private hasStickyDescendant (box: Browser.IncrementalLayout.MLayoutBox) : bool =
-    if box.style.Position = Browser.Style.Sticky then true
-    else box.children |> List.exists hasStickyDescendant
-
-/// Check if any layout box has a viewport-fixed background image.
-let rec private hasFixedBackgroundDescendant (box: Browser.IncrementalLayout.MLayoutBox) : bool =
-    if box.style.BackgroundAttachment = Some Browser.Style.AttachFixed then true
-    else box.children |> List.exists hasFixedBackgroundDescendant
-
-/// Build a map from nodeId to MLayoutBox by walking the layout tree
-let rec private buildLayoutBoxMap (box: Browser.IncrementalLayout.MLayoutBox) (acc: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>) =
-    let acc = if box.nodeId > 0 then Map.add box.nodeId box acc else acc
-    box.children |> List.fold (fun a child -> buildLayoutBoxMap child a) acc
-
-/// Find the background color that should fill the viewport ("canvas") per
-/// CSS 2.1 §14.2: html's background wins; if html has no background, body's
-/// background propagates to the canvas. Returns None when neither has a
-/// background-color, so callers can fall back to the UA default.
-let private findCanvasBackground (root: Browser.IncrementalLayout.MLayoutBox) : Color option =
-    let isTag t (b: Browser.IncrementalLayout.MLayoutBox) =
-        System.String.Equals(b.tag, t, System.StringComparison.OrdinalIgnoreCase)
-    let toRendererColor (c: Browser.DrawOp.Color) : Color = { R = c.R; G = c.G; B = c.B; A = c.A }
-    // A transparent colour is no background: it does not stop the body's from propagating.
-    let pickBg (b: Browser.IncrementalLayout.MLayoutBox) =
-        b.style.BackgroundColor |> Option.filter (fun c -> c.A > 0uy) |> Option.map toRendererColor
-    let htmlBox = if isTag "html" root then Some root else root.children |> List.tryFind (isTag "html")
-    match htmlBox with
-    | Some html ->
-        match pickBg html with
-        | Some _ as c -> c
-        | None ->
-            html.children
-            |> List.tryFind (isTag "body")
-            |> Option.bind pickBg
-    | None ->
-        match pickBg root with
-        | Some _ as c -> c
-        | None ->
-            root.children
-            |> List.tryFind (isTag "body")
-            |> Option.bind pickBg
-
-/// Find the background-image URL that should fill the canvas (same propagation
-/// rule as findCanvasBackground but for the image layer). Returns None when
-/// neither html nor body sets a background-image.
-let private findCanvasBackgroundImage (root: Browser.IncrementalLayout.MLayoutBox) : string option =
-    let isTag t (b: Browser.IncrementalLayout.MLayoutBox) =
-        System.String.Equals(b.tag, t, System.StringComparison.OrdinalIgnoreCase)
-    let pickImg (b: Browser.IncrementalLayout.MLayoutBox) = b.style.BackgroundImage
-    let htmlBox = if isTag "html" root then Some root else root.children |> List.tryFind (isTag "html")
-    match htmlBox with
-    | Some html ->
-        match pickImg html with
-        | Some _ as i -> i
-        | None ->
-            html.children
-            |> List.tryFind (isTag "body")
-            |> Option.bind pickImg
-    | None ->
-        match pickImg root with
-        | Some _ as i -> i
-        | None ->
-            root.children
-            |> List.tryFind (isTag "body")
-            |> Option.bind pickImg
-
-/// Build draw ops that paint the propagated body background-image across the
-/// full canvas, respecting background-size: cover (the typical hero use case).
-/// Returns an empty list when no image is set or the image fails to load.
-let private canvasBackgroundImageOps (root: Browser.IncrementalLayout.MLayoutBox option) (canvasW: float) (canvasH: float) : Cmd list =
-    match root with
-    | None -> []
-    | Some r ->
-        match findCanvasBackgroundImage r with
-        | None -> []
-        | Some url ->
-            match Browser.ResourceStore.image url with
-            | Browser.ResourceStore.ImageReady bitmap ->
-                let fb = Browser.ImageHandles.framebufferOf bitmap
-                // background-size: cover semantics — scale to fill while
-                // preserving aspect ratio; centred.
-                let imgW = float fb.W
-                let imgH = float fb.H
-                if imgW > 0.0 && imgH > 0.0 then
-                    let scale = max (canvasW / imgW) (canvasH / imgH)
-                    let dw = imgW * scale
-                    let dh = imgH * scale
-                    let dx = (canvasW - dw) / 2.0
-                    let dy = (canvasH - dh) / 2.0
-                    let mkVec x y : Rbt.Renderer.Types.Vec2 = { X = x * 1.0<Rbt.Renderer.Types.px>; Y = y * 1.0<Rbt.Renderer.Types.px> }
-                    let mkRect x y w h : Rbt.Renderer.Types.Rect = { Pos = mkVec x y; Size = mkVec w h }
-                    let srcRect = mkRect 0.0 0.0 imgW imgH
-                    let dstRect = mkRect dx dy dw dh
-                    [ DrawImage(fb, srcRect, dstRect, true) ]
-                else []
-            | _ -> []
-
-
-/// Scan layout boxes for new CSS animations, adding to the active list
-let private scanAnimations
-    (layoutBoxMap: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>)
-    (activeAnimations: ResizeArray<Browser.Transition.ActiveAnimation>)
-    (keyframeMap: Map<string, (float * Browser.CssParser.Declaration list) list>)
-    (layoutCache: Browser.IncrementalLayout.LayoutCache)
-    (now: float) =
-    let ctx = Browser.StyleService.defaultsContext
-    for kv in layoutBoxMap do
-        let nodeId = kv.Key
-        let box = kv.Value
-        match box.style.Animation with
-        | Some anims ->
-            // The element's custom properties (--*), so var() in keyframes resolves
-            // in the element's scope (e.g. `to{background-color:var(--color-nav-surface)}`).
-            let elementVars =
-                match Map.tryFind nodeId layoutCache with
-                | Some entry -> entry.computedMap |> Map.filter (fun k _ -> k.StartsWith("--"))
-                | None -> Map.empty
-            for anim in anims do
-                if anim.Name <> "" && anim.PlayState = Browser.Style.AnimationRunning &&
-                   not (activeAnimations |> Seq.exists (fun a ->
-                       a.NodeId = nodeId && a.AnimationName = anim.Name)) then
-                    match Map.tryFind anim.Name keyframeMap with
-                    | Some frames when not frames.IsEmpty ->
-                        let requiresLayout =
-                            frames
-                            |> List.exists (fun (_, decls) ->
-                                decls
-                                |> List.exists (fun d -> Browser.Transition.isLayoutAffectingProperty d.Property))
-                        let resolved = frames |> List.map (fun (pct, decls) ->
-                            // Resolve keyframe values in the element's var scope: start
-                            // from its custom properties, then layer the keyframe decls.
-                            let kfComputed = decls |> List.fold (fun acc d ->
-                                Map.add d.Property d.Value acc) elementVars
-                            (pct, Browser.StyleService.valueToStyle ctx kfComputed))
-                        // CSS property names the keyframes declare (for override decisions).
-                        let animatedProps =
-                            frames |> List.collect (fun (_, decls) -> decls |> List.map (fun d -> d.Property))
-                            |> Set.ofList
-                        activeAnimations.Add({
-                            NodeId = nodeId; AnimationName = anim.Name
-                            Keyframes = resolved; BaseStyle = box.style
-                            RequiresLayout = requiresLayout
-                            Duration = anim.Duration; Delay = anim.Delay
-                            Timing = anim.Timing
-                            IterationCount = anim.IterationCount
-                            Direction = anim.Direction
-                            FillMode = anim.FillMode
-                            StartTime = now
-                            Timeline = anim.Timeline
-                            RangeStart = anim.RangeStart
-                            RangeEnd = anim.RangeEnd
-                            ElementTop = box.y
-                            ElementHeight = box.height
-                            AnimatedProps = animatedProps })
-                    | _ -> ()
-        | None -> ()
-
-/// Detect style changes between previous and current layout, starting transitions
-let private detectTransitions
-    (prevStyles: Map<Browser.MutableDom.NodeId, Browser.Style.Style>)
-    (layoutBoxMap: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>)
-    (activeTransitions: ResizeArray<Browser.Transition.ActiveTransition>)
-    (now: float) =
-    for kv in prevStyles do
-        let nodeId = kv.Key
-        let oldStyle = kv.Value
-        match Map.tryFind nodeId layoutBoxMap with
-        | Some newBox when newBox.style <> oldStyle ->
-            match newBox.style.Transition with
-            | Some transitions when not transitions.IsEmpty ->
-                activeTransitions.RemoveAll(fun t -> t.NodeId = nodeId) |> ignore
-                activeTransitions.Add({
-                    NodeId = nodeId; StartStyle = oldStyle
-                    EndStyle = newBox.style; StartTime = now })
-            | _ -> ()
-        | _ -> ()
-
-/// Snapshot styles of nodes that have transitions defined
-let private snapshotTransitionStyles (layoutBoxMap: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>) =
-    layoutBoxMap
-    |> Map.filter (fun _ box -> box.style.Transition.IsSome)
-    |> Map.map (fun _ box -> box.style)
-
-let private updatePaintInputs (state: BrowserState) (tab: TabState) (viewportHeight: int) =
-    Browser.RenderService.setFormValues tab.FormValues
-    Browser.RenderService.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
-    Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
-    Browser.RenderService.setViewportPaintContext
-        (tab.ContentScrollX.Peek() / state.ZoomLevel)
-        (tab.ContentScrollY.Peek() / state.ZoomLevel)
-        (float state.Width / state.ZoomLevel)
-        (float viewportHeight / state.ZoomLevel)
 
 /// The last VM frame was ready at this view and nothing has run in the document since (no
 /// operation queued or running): the document would paint the same display list, which the
@@ -1724,51 +857,6 @@ let private vmFrameCurrentAt (state: BrowserState) (tab: TabState) (owner: App.E
     let view = width, height, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
     tab.VmFrameCurrent && tab.VmView = Some view && not owner.IsBusy && not tab.ContentDirty
     && not (Platform.VideoDecode.hasPlayingSession())
-
-let private paintExistingLayout (state: BrowserState) (height: int) =
-    let tab = getActiveTab state
-    match tab.VmDocument, tab.PdfViewer, tab.LayoutRoot with
-    | Some owner, _, _ ->
-        tab.ContentRepaintDirty <- false
-        if not (vmFrameCurrentAt state tab owner state.Width height) then tab.ContentDirty <- true
-    | None, Some _, _ ->
-        tab.ContentRepaintDirty <- false
-    | None, None, Some layoutBox ->
-        tab.ContentRepaintDirty <- false
-        try
-            let attributionStart = App.EngineAttribution.now ()
-            let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
-            let sw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
-            let logStage stage =
-                match sw with
-                | Some sw -> eprintfn "[browse-timing] repaintContent.%s=%dms" stage sw.ElapsedMilliseconds
-                | None -> ()
-            if tab.HasStickyElements then tab.LastStickyScrollY <- tab.ContentScrollY.Peek()
-            let now = animationNow()
-            let overrides = Browser.TransitionService.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
-            Browser.RenderService.setStyleOverrides overrides
-            updatePaintInputs state tab height
-            let paintStart = App.EngineAttribution.now ()
-            App.EngineAttribution.parent.Interval("dotnet.repaint-prep", attributionStart, paintStart)
-            let ops = Browser.RenderService.paint layoutBox
-            let paintEnd = App.EngineAttribution.now ()
-            App.EngineAttribution.parent.Interval("dotnet.paint", paintStart, paintEnd)
-            if measurementInputs.IsSome then measurementOps <- Some ops
-            logStage "paint"
-            tab.ContentCmds <- Browser.RenderService.translate ops
-            App.EngineAttribution.parent.Interval("dotnet.translate", paintEnd, App.EngineAttribution.now ())
-            tab.LastFixedBackgroundScrollX <- tab.ContentScrollX.Peek()
-            tab.LastFixedBackgroundScrollY <- tab.ContentScrollY.Peek()
-            logStage "translate"
-            // A repaint keeps the layout: what arrives is laid out by the next full update.
-            if Browser.EngineResources.settle () then tab.ContentDirty <- true
-        with ex ->
-            eprintfn "HTML repaint error: %O" ex
-            if measurementInputs.IsSome then reraise()
-    | None, None, None ->
-        tab.ContentRepaintDirty <- false
-        if tab.DomRoot.IsSome then
-            tab.ContentDirty <- true
 
 let private commitVmFrame (state: BrowserState) (tab: TabState) generation
                           (width, height, zoom, scrollX, scrollY) (frame: App.EngineVm.Frame) =
@@ -1800,7 +888,6 @@ let private commitVmFrame (state: BrowserState) (tab: TabState) generation
 let private commitFoldedVmFrame (state: BrowserState) (tab: TabState) generation view (frame: App.EngineVm.Frame) =
     if tab.VmGeneration = generation then
         tab.ContentDirty <- false
-        tab.ContentRepaintDirty <- false
     commitVmFrame state tab generation view frame
 
 let private queueVmFrame (state: BrowserState) (tab: TabState) (width: int) (height: int)
@@ -1841,116 +928,25 @@ let private readyVmView (state: BrowserState) (tab: TabState)
             App.EngineAttribution.parent.Interval("coord.ready-poll-delay", delayed, App.EngineAttribution.now ())
 }
 
-/// Re-layout and re-paint content
+/// Queue a new document frame, or resize the shell's PDF viewer.
 let private updateContent (state: BrowserState) (width: int) (height: int) =
     let tab = getActiveTab state
-    match tab.VmDocument, tab.PdfViewer, tab.DomRoot with
-    | Some _, _, _ ->
-        if not tab.VmFramePending then
+    match tab.VmDocument with
+    | Some owner ->
+        match owner.Ownership with
+        | App.EngineDocumentCoordinator.Opening
+        | App.EngineDocumentCoordinator.Live _ when not tab.VmFramePending ->
             tab.ContentDirty <- false
-            tab.ContentRepaintDirty <- false
             tab.VmFramePending <- true
             queueVmFrame state tab width height (fun _ -> tab.VmFramePending <- false) |> ignore
-    | None, Some viewer, _ ->
-        viewer.ViewportWidth.Value <- float width
-        viewer.ViewportHeight.Value <- float height
+        | App.EngineDocumentCoordinator.Failed _ | App.EngineDocumentCoordinator.Closing ->
+            tab.ContentDirty <- false
+        | _ -> ()
+    | None ->
+        tab.PdfViewer |> Option.iter (fun viewer ->
+            viewer.ViewportWidth.Value <- float width
+            viewer.ViewportHeight.Value <- float height)
         tab.ContentDirty <- false
-        tab.ContentRepaintDirty <- false
-    | None, None, None -> ()
-    | None, None, Some domRoot ->
-        // Clear dirty flag BEFORE rendering so events arriving during paint re-set it
-        tab.ContentDirty <- false
-        tab.ContentRepaintDirty <- false
-        try
-            let attributionStart = App.EngineAttribution.now ()
-            let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
-            let sw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
-            let logStage stage =
-                match sw with
-                | Some sw -> eprintfn "[browse-timing] updateContent.%s=%dms" stage sw.ElapsedMilliseconds
-                | None -> ()
-            // Layout and paint read only the engine's resource store: completions that arrived are
-            // delivered first, and the frame is rendered again while loads complete at once.
-            let renderOnce () =
-                let layoutStart = App.EngineAttribution.now ()
-                let ctx = { Browser.StyleService.defaultsContext with QuirksMode = tab.QuirksMode }
-                let stats = Browser.LayoutService.createStats()
-                let layoutWidth = float width / state.ZoomLevel
-                Browser.ImageSource.setDevicePixelRatio state.ZoomLevel
-                let now = animationNow()
-
-                // Pre-layout: compute overrides from already-active animations/transitions
-                // so that layout-affecting properties (width, height, margin, padding) take effect
-                let preScrollCtx =
-                    Browser.TransitionService.scrollCtx
-                        (tab.ContentScrollY.Peek()) tab.ContentHeight (float height)
-                        (tab.ContentScrollX.Peek()) layoutWidth layoutWidth
-                let preOverrides = Browser.TransitionService.buildStyleOverridesWithScroll tab.ActiveAnimations tab.ActiveTransitions now preScrollCtx
-                Browser.LayoutService.setAnimStyleOverrides preOverrides
-
-                // Thin-DOM: apply any pending command-ring mutations before layout
-                // reads the tree (cheap two-word gate when idle).
-                Browser.DomCommandRing.flushIfPending ()
-
-                let (layoutBox, newCache, _, _) =
-                    Browser.LayoutService.layoutRootOptimized
-                        domRoot layoutWidth (float height) tab.Stylesheet ctx tab.LayoutCache stats
-                let layoutEnd = App.EngineAttribution.now ()
-                App.EngineAttribution.parent.Interval("dotnet.style-layout", layoutStart, layoutEnd)
-                logStage "layout"
-                tab.LayoutRoot <- Some layoutBox
-                tab.LayoutCache <- newCache
-                tab.ContentHeight <- layoutBox.height
-
-                // Update layout context for getBoundingClientRect / offset dimensions
-                let handles = tab.PageJsBridge |> Option.map (fun b -> b.Handles)
-                BrowserDomBridge.setLayoutContext (Some layoutBox) handles
-                BrowserDomBridge.setStyleContext tab.Stylesheet tab.DomRoot
-
-                // Post-layout: detect new animations/transitions, recompute overrides for paint
-                tab.LayoutBoxMap <- buildLayoutBoxMap layoutBox Map.empty
-                logStage "layoutBoxMap"
-                tab.KeyframeMap <- Browser.StyleService.extractKeyframes tab.Stylesheet
-                // Detect transitions from pending snapshot (hover/DOM changes)
-                match tab.PendingTransitionSnapshot with
-                | Some prevStyles ->
-                    detectTransitions prevStyles tab.LayoutBoxMap tab.ActiveTransitions now
-                    tab.PendingTransitionSnapshot <- None
-                | None -> ()
-                scanAnimations tab.LayoutBoxMap tab.ActiveAnimations tab.KeyframeMap tab.LayoutCache now
-                logStage "animations"
-                let scrollCtx =
-                    Browser.TransitionService.scrollCtx
-                        (tab.ContentScrollY.Peek()) layoutBox.height (float height)
-                        (tab.ContentScrollX.Peek()) layoutWidth layoutWidth
-                let overrides = Browser.TransitionService.buildStyleOverridesWithScroll tab.ActiveAnimations tab.ActiveTransitions now scrollCtx
-                Browser.RenderService.setStyleOverrides overrides
-
-                // Sticky translations are applied by paint using the scroll context.
-                tab.HasStickyElements <- hasStickyDescendant layoutBox
-                tab.HasFixedBackgrounds <- hasFixedBackgroundDescendant layoutBox
-                if tab.HasStickyElements then tab.LastStickyScrollY <- tab.ContentScrollY.Peek()
-
-                Browser.SelectionService.setDomRoot domRoot
-                updatePaintInputs state tab height
-                let paintStart = App.EngineAttribution.now ()
-                App.EngineAttribution.parent.Interval("dotnet.post-layout", layoutEnd, paintStart)
-                let ops = Browser.RenderService.paint layoutBox
-                let paintEnd = App.EngineAttribution.now ()
-                App.EngineAttribution.parent.Interval("dotnet.paint", paintStart, paintEnd)
-                if measurementInputs.IsSome then measurementOps <- Some ops
-                logStage "paint"
-                tab.ContentCmds <- Browser.RenderService.translate ops
-                App.EngineAttribution.parent.Interval("dotnet.translate", paintEnd, App.EngineAttribution.now ())
-                tab.LastFixedBackgroundScrollX <- tab.ContentScrollX.Peek()
-                tab.LastFixedBackgroundScrollY <- tab.ContentScrollY.Peek()
-                logStage "translate"
-            Browser.EngineResources.renderSettled renderOnce
-        with ex ->
-            eprintfn "HTML render error: %O" ex
-            if measurementInputs.IsSome then reraise()
-            let font = Font.regular ()
-            tab.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 (sprintf "Render error: %s" ex.Message), Solid Color.red) ]
 
 let private showVmDiagnostics (state: BrowserState) (tab: TabState) =
     if isActiveTab state tab then
@@ -2071,17 +1067,13 @@ let private ensureVmFrameAsync (state: BrowserState) width height : System.Threa
         | None ->
             try
                 if tab.ContentDirty then updateContent state width height
-                elif tab.ContentRepaintDirty then paintExistingLayout state height
                 completion.TrySetResult(()) |> ignore
             with ex -> completion.TrySetException(ex) |> ignore
         | Some owner when vmFrameCurrentAt state tab owner width height ->
-            tab.ContentRepaintDirty <- false
             completion.TrySetResult(()) |> ignore
         | Some owner ->
-            // The frame asked for here is what the dirty flags ask for (as updateContent clears them
-            // when it queues one); a change that arrives while it runs sets them again.
+            // A change that arrives while this frame is running marks it dirty again.
             tab.ContentDirty <- false
-            tab.ContentRepaintDirty <- false
             let mutable view = width, height, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
             let pending = owner.Enqueue((fun session -> task {
                 let mutable current = false
@@ -2122,26 +1114,6 @@ let private ensureVmFrameAsync (state: BrowserState) width height : System.Threa
 // Page fetching and navigation
 // =============================================================================
 
-/// Walk up from a DOM node to find an <a> ancestor with href
-let private findLinkHrefInNode (node: Browser.MutableDom.DomNode) : string option =
-    let rec walk (node: Browser.MutableDom.DomNode) =
-        match node.kind with
-        | Browser.MutableDom.ElementNode(tag, attrs, _, _) when tag = "a" ->
-            Map.tryFind "href" attrs
-        | _ ->
-            match node.parent with
-            | Some parent -> walk parent
-            | None -> None
-    walk node
-
-let private findLinkHref (nodeId: Browser.MutableDom.NodeId) : string option =
-    match Browser.InteractiveService.getNodeById nodeId with
-    | Some node -> findLinkHrefInNode node
-    | None -> None
-
-let private fetchBytesWithContentType (url: string) =
-    Browser.NetworkService.fetchBytesWithContentType url
-
 let private isPdfContent (url: string) (contentType: string option) (bytes: byte[]) =
     let ctIsPdf =
         match contentType with
@@ -2155,208 +1127,6 @@ let private isPdfContent (url: string) (contentType: string option) (bytes: byte
         && bytes.[2] = byte 'D'
         && bytes.[3] = byte 'F'
     ctIsPdf || urlIsPdf || bytesArePdf
-
-let private refreshInteractiveTree (state: BrowserState) =
-    let tab = getActiveTab state
-    match tab.DomRoot with
-    | Some domRoot ->
-        Browser.InteractiveService.clearRegistry()
-        Browser.InteractiveService.registerNode domRoot
-    | None -> ()
-
-let private markBridgeMutation (state: BrowserState) =
-    let tab = getActiveTab state
-    let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
-    refreshInteractiveTree state
-    tab.ContentDirty <- true
-    if not prevStyles.IsEmpty then
-        tab.PendingTransitionSnapshot <- Some prevStyles
-
-let private hasDirtyDom (tab: TabState) =
-    match tab.DomRoot with
-    | Some root -> root.dirty || root.subtreeDirty
-    | None -> false
-
-let private markDirtyFromDomFlags (tab: TabState) =
-    if hasDirtyDom tab then
-        tab.ContentDirty <- true
-
-let private consumeBridgeMutationDirty (tab: TabState) =
-    // The thin-DOM command ring mutates the managed tree directly at turn end;
-    // it does not publish the legacy bridge's mutation flag.
-    let bridgeChanged = BrowserDomBridge.consumeDomMutationDirty()
-    let changed = bridgeChanged || hasDirtyDom tab
-    if changed then
-        traceDirtySource (sprintf "consumeDomMutationDirty changed=true domDirty=%b" (hasDirtyDom tab))
-        markDirtyFromDomFlags tab
-    changed
-
-let private processBridgeMessages (tab: TabState) =
-    let mutable processed = false
-    match tab.PageJsBridge with
-    | Some bridge ->
-        try
-            processed <- Browser.NativeBridge.processMessages bridge.Region bridge.Handles > 0
-        with _ -> ()
-    | None -> ()
-    if processed then
-        traceDirtySource (sprintf "processBridgeMessages processed=true domDirty=%b" (hasDirtyDom tab))
-        markDirtyFromDomFlags tab
-    processed
-
-let private dispatchClickToJs (state: BrowserState) (targetNode: Browser.MutableDom.DomNode) (x: float) (y: float) : bool option =
-    let tab = getActiveTab state
-    match tab.PageJsBridge with
-    | None -> None
-    | Some bridge ->
-        App.EngineAttribution.time "dotnet.js" (fun () ->
-            BrowserDomBridge.dispatchClickToJs bridge targetNode x y (fun () -> markBridgeMutation state))
-
-let private dispatchKeyToJs (state: BrowserState) (eventType: string) (key: string) (ctrlDown: bool) (shiftDown: bool) : bool option =
-    let tab = getActiveTab state
-    match tab.PageJsBridge with
-    | None -> None
-    | Some _ ->
-        App.EngineAttribution.time "dotnet.js" (fun () ->
-            BrowserDomBridge.dispatchKeyToJs tab.FocusedHandle eventType key ctrlDown shiftDown (fun () ->
-                tab.ContentDirty <- true))
-
-let private dispatchSimpleEventToJs (state: BrowserState) (targetNode: Browser.MutableDom.DomNode) (eventType: string) =
-    let tab = getActiveTab state
-    match tab.PageJsBridge with
-    | None -> ()
-    | Some bridge ->
-        App.EngineAttribution.time "dotnet.js" (fun () ->
-            ignore (BrowserDomBridge.dispatchHostEventToJs bridge targetNode eventType true false (fun () ->
-                tab.ContentDirty <- true)))
-
-let private isTextInput (nodeId: Browser.MutableDom.NodeId) : bool =
-    match Browser.InteractiveService.getNodeById nodeId with
-    | Some node -> Browser.FormDomService.isTextInputNode node
-    | None -> false
-
-let private collectFocusableNodes (state: BrowserState) : Browser.MutableDom.DomNode list =
-    let tab = getActiveTab state
-    match tab.DomRoot with
-    | None -> []
-    | Some root -> Browser.FormDomService.collectFocusableNodes root
-
-let private getFormValue (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) : string =
-    let tab = getActiveTab state
-    Browser.FormStateService.getFormValue tab.FormValues Browser.InteractiveService.getNodeById nodeId
-
-let private setFormValue (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) (value: string) =
-    let tab = getActiveTab state
-    tab.FormValues <- Browser.FormStateService.setFormValue tab.FormValues nodeId value
-    match Browser.InteractiveService.getNodeById nodeId with
-    | Some node ->
-        Browser.MutableDomService.setAttribute node "value" value
-        markBridgeMutation state
-    | None -> ()
-
-let private setCheckboxValue (state: BrowserState) (node: Browser.MutableDom.DomNode) (checked': bool) =
-    let tab = getActiveTab state
-    tab.FormValues <- Browser.FormStateService.setCheckboxValue tab.FormValues node.id checked'
-    if checked' then
-        Browser.MutableDomService.setAttribute node "checked" ""
-    else
-        Browser.MutableDomService.removeAttribute node "checked"
-    markBridgeMutation state
-
-let private getCheckboxChecked (state: BrowserState) (node: Browser.MutableDom.DomNode) : bool =
-    let tab = getActiveTab state
-    Browser.FormStateService.getCheckboxChecked tab.FormValues node
-
-let private uncheckRadioGroup (state: BrowserState) (clickedNode: Browser.MutableDom.DomNode) =
-    let tab = getActiveTab state
-    match tab.DomRoot with
-    | None -> ()
-    | Some root ->
-        for peerId in Browser.FormDomService.collectRadioGroupPeerIds root clickedNode do
-            match Browser.InteractiveService.getNodeById peerId with
-            | Some peer -> setCheckboxValue state peer false
-            | None -> ()
-
-let private tryFindLayoutBoxByNodeId (layoutRoot: Browser.IncrementalLayout.MLayoutBox) (nodeId: Browser.MutableDom.NodeId) =
-    let rec walk (box: Browser.IncrementalLayout.MLayoutBox) =
-        if box.nodeId = nodeId then Some box
-        else box.children |> List.tryPick walk
-    walk layoutRoot
-
-let private setInputCaretFromClick (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) (contentX: float) =
-    let tab = getActiveTab state
-    match tab.LayoutRoot |> Option.bind (fun layoutRoot -> tryFindLayoutBoxByNodeId layoutRoot nodeId) with
-    | Some box ->
-        let value = getFormValue state nodeId
-        let displayText =
-            match Browser.InteractiveService.getNodeById nodeId with
-            | Some node ->
-                match node.kind with
-                | Browser.MutableDom.ElementNode (_, attrs, _, _) ->
-                    let inputType = attrs.TryFind "type" |> Option.defaultValue "text" |> fun t -> t.ToLowerInvariant()
-                    if inputType = "password" then System.String('\u2022', value.Length) else value
-                | _ -> value
-            | None -> value
-        let textLeft = box.x + 4.0
-        let relX = max 0.0 (contentX - textLeft)
-        let best =
-            Browser.InteractionService.nearestCaretIndex displayText relX (fun prefix ->
-                Browser.RenderService.measureTextForStyle box.style prefix)
-        Browser.SelectionUiService.startSelectionAt nodeId best
-    | None ->
-        let value = getFormValue state nodeId
-        Browser.SelectionUiService.startSelectionAt nodeId value.Length
-
-let private dispatchInputEventToJs (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) =
-    match Browser.InteractiveService.getNodeById nodeId with
-    | Some node -> dispatchSimpleEventToJs state node "input"
-    | None -> ()
-
-let private dispatchChangeEventToJs (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) =
-    match Browser.InteractiveService.getNodeById nodeId with
-    | Some node -> dispatchSimpleEventToJs state node "change"
-    | None -> ()
-
-// Forward ref: set after submitForm is defined (below navigate)
-let mutable private trySubmitParentFormRef : (BrowserState -> Browser.MutableDom.NodeId -> unit) = fun _ _ -> ()
-
-let private applyTextInputEdit (state: BrowserState) (key: string) : bool =
-    match Browser.SelectionService.focusedEditableId () with
-    | Some nodeId when isTextInput nodeId ->
-        // Check disabled/readonly — allow cursor movement but block mutations
-        let nodeOpt = Browser.InteractiveService.getNodeById nodeId
-        let isRO = nodeOpt |> Option.map (fun n -> Browser.FormDomService.isReadonlyNode n || Browser.FormDomService.isDisabledNode n) |> Option.defaultValue false
-        let value = getFormValue state nodeId
-        let caretPos =
-            match Browser.SelectionService.getCaretPosition () with
-            | Some pos -> min (max 0 pos.CharOffset) value.Length
-            | None -> value.Length
-        match Browser.InteractionService.applyTextEdit key isRO value caretPos state.CtrlDown with
-        | Browser.InteractionService.Submit ->
-            dispatchChangeEventToJs state nodeId
-            trySubmitParentFormRef state nodeId
-            true
-        | Browser.InteractionService.ReplaceValue (newValue, newCaret) ->
-            setFormValue state nodeId newValue
-            Browser.SelectionUiService.startSelectionAt nodeId newCaret
-            if key <> "Backspace" && key <> "Delete" then
-                dispatchInputEventToJs state nodeId
-            true
-        | Browser.InteractionService.MoveCaret newCaret ->
-            Browser.SelectionUiService.startSelectionAt nodeId newCaret
-            true
-        | Browser.InteractionService.NoEdit -> false
-    | _ -> false
-
-let private dispatchFocusChangeToJs (state: BrowserState) (nextFocus: Browser.MutableDom.DomNode option) =
-    let tab = getActiveTab state
-    match tab.PageJsBridge with
-    | None -> ()
-    | Some bridge ->
-        tab.FocusedHandle <-
-            BrowserDomBridge.dispatchFocusChangeToJs bridge tab.FocusedHandle nextFocus (fun () ->
-                tab.ContentDirty <- true)
-
 
 /// The VM receives viewport CSS coordinates. It owns hit testing, interaction
 /// state and selection; only the resulting shell effects cross this boundary.
@@ -2396,8 +1166,7 @@ let private sendVmInputWith (state: BrowserState) (tab: TabState) (input: Browse
                 match folded.Value with
                 | Some frame -> commitFoldedVmFrame state tab generation view frame
                 | None ->
-                    if result.LayoutDirty then tab.ContentDirty <- true
-                    elif result.PaintDirty then markContentRepaintDirty tab
+                    if result.LayoutDirty || result.PaintDirty then tab.ContentDirty <- true
                     // An input that changed neither layout nor paint (a pointer move over nothing
                     // that reacts) leaves the frame committed just before it current: no operation
                     // but this one started since, at this view.
@@ -2437,35 +1206,13 @@ let private vmContentPoint (state: BrowserState) (x: float) (y: float) =
     let top = match state.ContentViewport with Some b -> b.Y | None -> Chrome.currentHeight ()
     x / state.ZoomLevel, (y - top) / state.ZoomLevel
 
-/// A synthetic content click uses the same VM down/up lifecycle as the window.
-let private vmClickContentAt (state: BrowserState) (x: float) (y: float) =
+/// A content-only click uses the same down/up lifecycle as the window.
+let private clickContentAtAsync (state: BrowserState) (x: float) (y: float) =
     let tab = getActiveTab state
     let px, py = x / state.ZoomLevel, y / state.ZoomLevel
     ignore (sendVmInput state tab (Browser.VmWire.PointerDown(px, py)))
     sendVmInput state tab (Browser.VmWire.PointerUp(px, py))
 
-let private pressKeyInPage (state: BrowserState) (key: string) : bool =
-    let tab = getActiveTab state
-    match tab.VmDocument with
-    | Some _ -> invalidOp "VM keys must be dispatched asynchronously"
-    | None ->
-        // Tab key: cycle focus through focusable elements
-        if key = "Tab" then
-            let focusables = collectFocusableNodes state
-            match Browser.InteractionService.nextFocusTarget state.ShiftDown (Browser.SelectionService.focusedEditableId ()) focusables with
-            | Some nextNode ->
-                dispatchFocusChangeToJs state (Some nextNode)
-                if Browser.FormDomService.isTextInputNode nextNode then
-                    Browser.SelectionService.setEditFocus nextNode.id
-                else
-                    Browser.SelectionService.clearEditFocus ()
-                true
-            | None -> false
-        else
-            let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
-            let edited = if keyDownAllowed then applyTextInputEdit state key else false
-            ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
-            keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.SelectionService.hasEditFocus ()
 let private vmKeyInput (state: BrowserState) (key: string) =
     let vmKey, shift, ctrl =
         if key = "Shift+Tab" then "Tab", true, state.CtrlDown
@@ -2478,10 +1225,7 @@ let private vmKeyInput (state: BrowserState) (key: string) =
     else Browser.VmWire.KeyDown(vmKey, shift, ctrl)
 
 let private pressKeyInPageAsync (state: BrowserState) (key: string) =
-    let tab = getActiveTab state
-    if tab.VmDocument.IsSome then sendVmInput state tab (vmKeyInput state key)
-    else System.Threading.Tasks.Task.FromResult(pressKeyInPage state key)
-
+    sendVmInput state (getActiveTab state) (vmKeyInput state key)
 
 /// Build tab list for chrome from current tabs map
 let private buildChromeTabList (state: BrowserState) : TabInfo list =
@@ -2492,26 +1236,12 @@ let private buildChromeTabList (state: BrowserState) : TabInfo list =
             match tab.VmDocument, tab.PdfFilename with
             | Some _, _ when tab.VmTitle <> "" -> tab.VmTitle
             | _, Some name when name <> "" -> name
-            | _ ->
-                if tab.VmDocument.IsSome then
-                    if tab.History.Current <> "" then tab.History.Current else "New Tab"
-                elif tab.CurrentHtml <> "" then pageTitle tab.CurrentHtml tab.History.Current
-                elif tab.History.Current <> "" then tab.History.Current
-                else "New Tab"
+            | _ -> if tab.History.Current <> "" then tab.History.Current else "New Tab"
         let url = tab.History.Current
         { Id = id; Title = title; Url = url })
 
 /// Update chrome state to reflect current navigation
-let private updateChromeState (state: BrowserState) (url: string) (html: string) =
-    let tab = getActiveTab state
-    state.Chrome.Url.Value <- url
-    state.Chrome.UrlInput.Value <- url
-    state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack tab.History
-    state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History
-    state.Chrome.ActiveTabId.Value <- state.ActiveTabId
-    state.Chrome.Tabs.Value <- buildChromeTabList state
-
-let private updateChromePdfState (state: BrowserState) (url: string) =
+let private updateChromeState (state: BrowserState) (url: string) =
     let tab = getActiveTab state
     state.Chrome.Url.Value <- url
     state.Chrome.UrlInput.Value <- url
@@ -2611,30 +1341,12 @@ let private loadUrlIntoTab (state: BrowserState) (tab: TabState) (resolvedUrl: s
             | "history" -> renderHistoryPage state
             | "bookmarks" -> renderBookmarksPage state
             | _ -> sprintf "<html><body style='background:#1e1e26;color:#ddd;padding:20px'><h2>Not Found</h2><p>Unknown page: %s</p></body></html>" page
-        if isActiveTab state tab then updateChromeState state resolvedUrl html
         loadDocumentContentWithFetch state tab resolvedUrl html None
-    elif App.EngineVm.isRequested then
+    else
         let fetch token =
             System.Threading.Tasks.Task.FromResult(
                 Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl resolvedUrl token)
         loadDocumentContentWithFetch state tab resolvedUrl "" (Some fetch)
-    else
-        BrowserDomBridge.clearNetworkLog()
-        let netId = BrowserDomBridge.recordNetworkStart resolvedUrl "GET"
-        let bytes, contentType = fetchBytesWithContentType resolvedUrl
-        BrowserDomBridge.recordNetworkComplete netId 200 bytes.Length
-        if isPdfContent resolvedUrl contentType bytes then
-            loadPdfContent state resolvedUrl bytes
-            updateChromePdfState state resolvedUrl
-        else
-            let html = Text.Encoding.UTF8.GetString(bytes)
-            updateChromeState state resolvedUrl html
-            loadDocumentContent state resolvedUrl html
-            // The tab's title comes from the document just loaded (tab.CurrentHtml); the list
-            // built above still had the previous page's.
-            state.Chrome.Tabs.Value <- buildChromeTabList state
-
-let private loadUrlIntoState state url = loadUrlIntoTab state (getActiveTab state) url
 
 do vmFetchApplyRef <- fun state tab generation bytes contentType pageUrl ->
     if tab.VmGeneration <> generation then None
@@ -2643,328 +1355,24 @@ do vmFetchApplyRef <- fun state tab generation bytes contentType pageUrl ->
         if isPdfContent pageUrl contentType bytes then
             loadPdfIntoTab state tab pageUrl bytes
             if isActiveTab state tab then
-                updateChromePdfState state pageUrl
+                updateChromeState state pageUrl
+                syncIsBookmarked state
                 state.Chrome.IsLoading.Value <- false
             None
         else
             let html = Text.Encoding.UTF8.GetString bytes
             tab.CurrentHtml <- html
-            if isActiveTab state tab then updateChromeState state pageUrl html
+            if isActiveTab state tab then
+                updateChromeState state pageUrl
+                syncIsBookmarked state
             match state.Storage with
             | Some engine when not (pageUrl.StartsWith("browser://")) ->
                 Storage.StorageEngine.addHistoryEntry engine pageUrl (pageTitle html pageUrl)
             | _ -> ()
             Some html
 
-/// Record a page visit to persistent history
-let private recordHistory (state: BrowserState) (url: string) (html: string) =
-    if not (url.StartsWith("browser://")) then
-        match state.Storage with
-        | Some engine ->
-            let tab = getActiveTab state
-            let title =
-                if tab.VmDocument.IsSome then
-                    if tab.VmTitle <> "" then tab.VmTitle else url
-                else pageTitle html url
-            Storage.StorageEngine.addHistoryEntry engine url title
-        | None -> ()
-
-/// Sync DevTools state from bridge data (console + network)
-let private syncManagedDevTools (state: BrowserState) =
-    match state.DevTools with
-    | Some dt ->
-        // Console: collect any new output
-        let lines = BrowserDomBridge.takeConsoleOutput()
-        if not lines.IsEmpty then
-            let sw = System.Diagnostics.Stopwatch.GetTimestamp()
-            let ms = float sw / float System.Diagnostics.Stopwatch.Frequency * 1000.0
-            let newEntries = lines |> List.map (fun line ->
-                { Level = "log"; Message = line; Timestamp = ms })
-            dt.ConsoleEntries.Value <- dt.ConsoleEntries.Value @ newEntries
-        // Network: refresh from log
-        let netRecords = BrowserDomBridge.takeNetworkLog()
-        if not netRecords.IsEmpty then
-            dt.NetworkEntries.Value <-
-                netRecords |> List.map (fun r ->
-                    { Id = r.Id; Url = r.Url; Method = r.Method; Status = r.Status
-                      Size = r.BodySize; StartTime = r.StartTime; EndTime = r.EndTime })
-    | None -> ()
-
-let private syncDevTools (state: BrowserState) =
-    let tab = getActiveTab state
-    if tab.VmDocument.IsSome then showVmDiagnostics state tab
-    else syncManagedDevTools state
-
-/// Navigate to a URL: fetch, push history, load content
-/// Extract a `<meta http-equiv="refresh" content="N;url=X">` directive from
-/// already-loaded HTML. Returns (delaySeconds, target URL) when present.
-/// We follow when delay is small (≤ a few seconds) — this is the common
-/// "domain moved" / "use this instead" idiom; long-delay refreshes (60+s
-/// auto-refresh on a content page) we ignore.
-let private extractMetaRefresh (html: string) : (float * string) option =
-    if isNull html || html.Length = 0 then None else
-    let re = System.Text.RegularExpressions.Regex(
-                """<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]+content\s*=\s*["']?\s*([^"';\s]+)\s*[;,]\s*url\s*=\s*([^"'>\s]+)""",
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase)
-    let m = re.Match(html)
-    if not m.Success then None
-    else
-        let delayStr = m.Groups.[1].Value
-        let url = m.Groups.[2].Value.Trim('\'', '"')
-        match System.Double.TryParse(delayStr) with
-        | true, d when d >= 0.0 && d <= 5.0 -> Some (d, url)
-        | _ -> None
-
-let rec private navigateWith (state: BrowserState) (url: string) (redirectsRemaining: int) =
-    let tab = getActiveTab state
-    let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
-    let sw = if traceBrowseTiming then Some (Diagnostics.Stopwatch.StartNew()) else None
-    let logStage stage =
-        match sw with
-        | Some sw -> eprintfn "[browse-timing] navigate.%s=%dms" stage sw.ElapsedMilliseconds
-        | None -> ()
-    // Resolve relative URL against current page
-    let resolvedUrl =
-        if Browser.UrlService.isAbsoluteUrl url then url
-        elif tab.History.Current <> "" then
-            Browser.UrlService.resolve tab.History.Current url
-        else url
-    // Only the fragment differs from the current document's URL: same-document navigation.
-    let fragmentOnly =
-        let current = tab.History.Current
-        let strip (u: string) = match u.IndexOf '#' with -1 -> u | i -> u.Substring(0, i)
-        current <> "" && resolvedUrl.Contains "#" && strip resolvedUrl = strip current && resolvedUrl <> current
-    match tab.PageJsBridge with
-    | Some bridge when fragmentOnly && tab.VmDocument.IsNone ->
-        tab.History <- NavigationHistory.push resolvedUrl tab.History
-        state.Chrome.Url.Value <- resolvedUrl
-        state.Chrome.UrlInput.Value <- resolvedUrl
-        state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack tab.History
-        state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History
-        BrowserDomBridge.navigateFragmentInJs bridge resolvedUrl (fun () -> markBridgeMutation state)
-    | _ ->
-    try
-        state.Chrome.IsLoading.Value <- true
-        tab.VmRedirectsRemaining <- redirectsRemaining
-        tab.History <- NavigationHistory.push resolvedUrl tab.History
-        loadUrlIntoState state resolvedUrl
-        // Record in persistent history
-        if not App.EngineVm.isRequested then recordHistory state tab.History.Current tab.CurrentHtml
-        // Sync devtools
-        syncDevTools state
-        // Sync bookmark state
-        syncIsBookmarked state
-        if not App.EngineVm.isRequested then state.Chrome.IsLoading.Value <- false
-        logStage "done"
-        // Follow short-delay <meta http-equiv="refresh"> redirects.
-        if redirectsRemaining > 0 && not App.EngineVm.isRequested then
-            let refresh = extractMetaRefresh tab.CurrentHtml
-            match refresh with
-            | Some (_delay, target) ->
-                let nextUrl =
-                    if Browser.UrlService.isAbsoluteUrl target then target
-                    else Browser.UrlService.resolve tab.History.Current target
-                if nextUrl <> tab.History.Current then
-                    navigateWith state nextUrl (redirectsRemaining - 1)
-            | None -> ()
-    with ex ->
-        state.Chrome.IsLoading.Value <- false
-        logStage "error"
-        eprintfn "Navigation failed: %s - %s" resolvedUrl ex.Message
-
-let private navigate (state: BrowserState) (url: string) =
-    let tab = getActiveTab state
-    if tab.VmDocument.IsSome && url.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase) then
-        navigateVmJavascript state tab url
-    else navigateWith state url 5
-
-/// Submit a form: collect data, navigate with GET or POST
-let private submitForm (state: BrowserState) (formNode: Browser.MutableDom.DomNode) =
-    let tab = getActiveTab state
-    let submission = Browser.FormStateService.buildSubmission tab.FormValues tab.History.Current formNode
-    if submission.Method = "POST" then
-        try
-            state.Chrome.IsLoading.Value <- true
-            let (_status, html) =
-                Browser.NetworkService.fetchWithOptions submission.ResolvedAction submission.Method submission.Headers submission.Body
-            tab.History <- NavigationHistory.push submission.ResolvedAction tab.History
-            updateChromeState state submission.ResolvedAction html
-            loadDocumentContent state submission.ResolvedAction html
-            recordHistory state submission.ResolvedAction html
-            syncDevTools state
-            syncIsBookmarked state
-            state.Chrome.IsLoading.Value <- false
-        with ex ->
-            state.Chrome.IsLoading.Value <- false
-            eprintfn "Form POST failed: %s - %s" submission.ResolvedAction ex.Message
-    else
-        navigate state (defaultArg submission.NavigateUrl submission.ResolvedAction)
-
-/// Try to submit the parent form of a given node
-let private trySubmitParentForm (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) =
-    match Browser.InteractiveService.getNodeById nodeId with
-    | Some node ->
-        match Browser.FormDomService.findParentForm node with
-        | Some formNode -> submitForm state formNode
-        | None -> ()
-    | None -> ()
-
-/// Reset a form: clear all FormValues for controls inside the form
-let private resetForm (state: BrowserState) (formNode: Browser.MutableDom.DomNode) =
-    let tab = getActiveTab state
-    tab.FormValues <- Browser.FormStateService.resetFormValues tab.FormValues formNode
-    markBridgeMutation state
-
-// Wire up the forward ref for Enter-to-submit
-do trySubmitParentFormRef <- trySubmitParentForm
-do submitFormRef <- submitForm
-do resetFormRef <- resetForm
-do navigateRef <- navigate
-
-/// Legacy managed layout click path, preserving the .NET/script fallback.
-let private clickManagedContentAt (state: BrowserState) (x: float) (y: float) (activate: bool) : bool =
-    let tab = getActiveTab state
-    let scrollY = tab.ContentScrollY.Peek()
-    match tab.LayoutRoot with
-    | Some layoutRoot ->
-        let contentY = y + scrollY
-        match Browser.InteractiveService.hitTest x contentY layoutRoot 0.0 0.0 with
-        | Some nodeId ->
-            match Browser.InteractiveService.getNodeById nodeId with
-            | Some targetNode ->
-                let isDisabled = Browser.FormDomService.isDisabledNode targetNode
-                let focusTarget =
-                    if Browser.FormDomService.isFocusableNode targetNode && not isDisabled then Some targetNode else None
-                dispatchFocusChangeToJs state focusTarget
-                let isInput = Browser.FormDomService.isTextInputNode targetNode
-                let isCheckbox = Browser.FormDomService.isCheckboxNode targetNode
-                let isRadio = Browser.FormDomService.isRadioNode targetNode
-                let isSelect = Browser.FormDomService.isSelectNode targetNode
-                if isInput && not isDisabled then
-                    Browser.SelectionService.clearSelection ()
-                    Browser.SelectionService.setEditFocus targetNode.id
-                    setInputCaretFromClick state targetNode.id x
-                else
-                    Browser.SelectionService.clearSelection ()
-                    Browser.SelectionService.clearEditFocus ()
-                if not activate then
-                    state.ManagedPointerDownTarget <- ValueSome targetNode
-                    true
-                else
-                // Disabled form controls: skip click dispatch and all default actions
-                if isDisabled && (isInput || isCheckbox || isRadio || isSelect || Browser.FormDomService.isSubmitButtonNode targetNode) then
-                    true
-                else
-                let defaultAllowed = defaultArg (dispatchClickToJs state targetNode x y) true
-                // Handle checkbox toggle
-                if defaultAllowed && isCheckbox then
-                    let current = getCheckboxChecked state targetNode
-                    setCheckboxValue state targetNode (not current)
-                    dispatchInputEventToJs state targetNode.id
-                    dispatchChangeEventToJs state targetNode.id
-                // Handle radio toggle
-                elif defaultAllowed && isRadio then
-                    uncheckRadioGroup state targetNode
-                    setCheckboxValue state targetNode true
-                    dispatchInputEventToJs state targetNode.id
-                    dispatchChangeEventToJs state targetNode.id
-                // Handle select click: cycle through options
-                elif defaultAllowed && isSelect then
-                    let options = Browser.FormDomService.getSelectOptions targetNode
-                    let currentValue =
-                        match Map.tryFind targetNode.id tab.FormValues with
-                        | Some v -> Some v
-                        | None -> Browser.MutableDomService.getAttribute targetNode "value"
-                    match Browser.InteractionService.nextSelectOption currentValue options with
-                    | Some (nextValue, nextText) ->
-                        setFormValue state targetNode.id nextText
-                        Browser.MutableDomService.setAttribute targetNode "value" nextValue
-                        dispatchInputEventToJs state targetNode.id
-                        dispatchChangeEventToJs state targetNode.id
-                    | None -> ()
-                let href = findLinkHrefInNode targetNode
-                if defaultAllowed && not isInput && not isCheckbox && not isRadio && not isSelect then
-                    // Check for submit button
-                    if Browser.FormDomService.isSubmitButtonNode targetNode then
-                        match Browser.FormDomService.findParentForm targetNode with
-                        | Some formNode -> submitForm state formNode
-                        | None -> ()
-                        true
-                    else
-                        // Label click forwarding: if inside <label for="id">, activate the target control
-                        match Browser.FormDomService.findLabelForAttr targetNode with
-                        | Some forId ->
-                            match tab.DomRoot |> Option.bind (fun root -> Browser.MutableDomService.getElementById root forId) with
-                            | Some targetControl when Browser.FormDomService.isFocusableNode targetControl && not (Browser.FormDomService.isDisabledNode targetControl) ->
-                                dispatchFocusChangeToJs state (Some targetControl)
-                                if Browser.FormDomService.isTextInputNode targetControl then
-                                    Browser.SelectionService.setEditFocus targetControl.id
-                                if Browser.FormDomService.isCheckboxNode targetControl then
-                                    let current = getCheckboxChecked state targetControl
-                                    setCheckboxValue state targetControl (not current)
-                                    dispatchInputEventToJs state targetControl.id
-                                    dispatchChangeEventToJs state targetControl.id
-                                elif Browser.FormDomService.isRadioNode targetControl then
-                                    uncheckRadioGroup state targetControl
-                                    setCheckboxValue state targetControl true
-                                    dispatchInputEventToJs state targetControl.id
-                                    dispatchChangeEventToJs state targetControl.id
-                            | _ -> ()
-                        | None -> ()
-                        match href with
-                        | Some nextHref ->
-                            navigate state nextHref
-                            true
-                        | None -> tab.PageJsBridge.IsSome
-                else
-                    true
-            | None -> false
-        | None -> false
-    | None -> false
-
-/// Content-only coordinates in physical pixels (the control and headless convention).
-let private clickContentAtAsync (state: BrowserState) (x: float) (y: float) =
-    if (getActiveTab state).VmDocument.IsSome then vmClickContentAt state x y
-    else System.Threading.Tasks.Task.FromResult(clickManagedContentAt state x y true)
-
-/// Go back in history
-let private goBack (state: BrowserState) () =
-    let tab = getActiveTab state
-    match NavigationHistory.goBack tab.History with
-    | Some newHistory ->
-        tab.History <- newHistory
-        try
-            loadUrlIntoState state newHistory.Current
-        with ex ->
-            eprintfn "Back navigation failed: %s" ex.Message
-    | None -> ()
-
-/// Go forward in history
-let private goForward (state: BrowserState) () =
-    let tab = getActiveTab state
-    match NavigationHistory.goForward tab.History with
-    | Some newHistory ->
-        tab.History <- newHistory
-        try
-            loadUrlIntoState state newHistory.Current
-        with ex ->
-            eprintfn "Forward navigation failed: %s" ex.Message
-    | None -> ()
-
-/// Reload current page
-let private reload (state: BrowserState) () =
-    let tab = getActiveTab state
-    if tab.History.Current <> "" then
-        try
-            loadUrlIntoState state tab.History.Current
-        with ex ->
-            eprintfn "Reload failed: %s" ex.Message
-
-// Wire up forward refs for navigation builtins (must be after goBack/goForward/reload definitions)
-do goBackRef <- goBack
-do goForwardRef <- goForward
-do reloadRef <- reload
-do navigateVmRef <- fun state tab mode url ->
+/// User and document navigation share one tab history and document-loading path.
+let private navigateTab (state: BrowserState) (tab: TabState) mode url =
     let target =
         match mode with
         | -1 ->
@@ -2984,24 +1392,32 @@ do navigateVmRef <- fun state tab mode url ->
     | None -> ()
     | Some targetUrl ->
         if mode <> 4 then tab.VmRedirectsRemaining <- 5
-        if isActiveTab state tab then
-            state.Chrome.IsLoading.Value <- true
-            state.Chrome.Url.Value <- targetUrl
-            state.Chrome.UrlInput.Value <- targetUrl
-            state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack tab.History
-            state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History
-        loadUrlIntoTab state tab targetUrl
-        state.WakeDriver()
+        try
+            loadUrlIntoTab state tab targetUrl
+            if isActiveTab state tab then
+                state.Chrome.IsLoading.Value <- true
+                updateChromeState state targetUrl
+                showVmDiagnostics state tab
+                syncIsBookmarked state
+        with ex ->
+            if isActiveTab state tab then state.Chrome.IsLoading.Value <- false
+            eprintfn "Navigation failed: %s - %s" targetUrl ex.Message
+
+do navigateVmRef <- navigateTab
+
+let private navigate (state: BrowserState) (url: string) =
+    let tab = getActiveTab state
+    if url.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase) then
+        navigateVmJavascript state tab url
+    else navigateTab state tab 0 url
+
+let private goBack state () = navigateTab state (getActiveTab state) (-1) ""
+let private goForward state () = navigateTab state (getActiveTab state) (-2) ""
+let private reload state () = navigateTab state (getActiveTab state) 3 ""
 
 do submitVmRef <- fun state tab url contentType body ->
     tab.History <- NavigationHistory.push url tab.History
     tab.VmRedirectsRemaining <- 5
-    if isActiveTab state tab then
-        state.Chrome.IsLoading.Value <- true
-        state.Chrome.Url.Value <- url
-        state.Chrome.UrlInput.Value <- url
-        state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack tab.History
-        state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History
     let fetch (_token: System.Threading.CancellationToken) =
         System.Threading.Tasks.Task.FromResult(
             let _status, bytes, responseType =
@@ -3010,41 +1426,34 @@ do submitVmRef <- fun state tab url contentType body ->
                     (System.Text.Encoding.Latin1.GetBytes body)
             bytes, responseType, url)
     loadDocumentContentWithFetch state tab url "" (Some fetch)
+    if isActiveTab state tab then
+        state.Chrome.IsLoading.Value <- true
+        updateChromeState state url
+        showVmDiagnostics state tab
+        syncIsBookmarked state
+
+let private showActiveTab (state: BrowserState) =
+    let tab = getActiveTab state
+    updateChromeState state tab.History.Current
+    showVmDiagnostics state tab
+    syncIsBookmarked state
+    state.Chrome.IsLoading.Value <-
+        tab.VmDocument |> Option.exists (fun owner ->
+            match owner.Ownership with App.EngineDocumentCoordinator.Opening -> true | _ -> false)
+    tab.ContentDirty <- true
     state.WakeDriver()
 
-/// Switch active tab (saves current, restores new)
+/// Switch the shell to another tab without changing either document's world.
 let private switchToTab (state: BrowserState) (newTabId: int) =
     if newTabId <> state.ActiveTabId && Map.containsKey newTabId state.Tabs then
-        // Save current tab's bridge state
         let curTab = getActiveTab state
         if curTab.VmDocument.IsSome then
             if state.VmPointerDown then
                 ignore (sendVmInput state curTab (Browser.VmWire.PointerUp(-1.0, -1.0)))
             ignore (sendVmInput state curTab Browser.VmWire.PointerLeave)
-        state.VmPointerDown <- false
-        state.ManagedPointerDownTarget <- ValueNone
-        state.VmPointerInside <- false
-        state.HoveredLink.Value <- ""
-        if curTab.VmDocument.IsNone then curTab.BridgeState <- BrowserDomBridge.saveBridgeState()
-        // Switch
+        resetPagePointer state
         state.ActiveTabId <- newTabId
-        let newTab = getActiveTab state
-        match newTab.DomRoot with
-        | Some root -> Browser.SelectionService.setDomRoot root
-        | None -> Browser.Selection.domRoot <- None
-        if newTab.VmDocument.IsNone then
-            App.EngineVm.activateDotNetWorld()
-            BrowserDomBridge.restoreBridgeState newTab.BridgeState
-        // Update chrome
-        let url = newTab.History.Current
-        state.Chrome.Url.Value <- url
-        state.Chrome.UrlInput.Value <- url
-        state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack newTab.History
-        state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward newTab.History
-        state.Chrome.ActiveTabId.Value <- newTabId
-        state.Chrome.Tabs.Value <- buildChromeTabList state
-        if newTab.VmDocument.IsSome then showVmDiagnostics state newTab
-        newTab.ContentDirty <- true
+        showActiveTab state
 
 /// Create a new tab and switch to it
 let private newTab (state: BrowserState) () =
@@ -3061,34 +1470,15 @@ let private newTab (state: BrowserState) () =
 let private closeTab (state: BrowserState) (tabId: int) =
     if Map.count state.Tabs > 1 then
         match Map.tryFind tabId state.Tabs with
-        | Some tab when state.ActiveTabId = tabId ->
-            BrowserDomBridge.releaseCurrentManagedResponseBuffers()
-            BrowserDomBridge.disposeBridgeState tab.BridgeState
-            closeVmTab tab
         | Some tab ->
-            BrowserDomBridge.disposeBridgeState tab.BridgeState
             closeVmTab tab
+            state.Tabs <- Map.remove tabId state.Tabs
+            if state.ActiveTabId = tabId then
+                resetPagePointer state
+                state.ActiveTabId <- (Map.minKeyValue state.Tabs |> fst)
+                showActiveTab state
+            else state.Chrome.Tabs.Value <- buildChromeTabList state
         | None -> ()
-        state.Tabs <- Map.remove tabId state.Tabs
-        state.VmPointerDown <- false
-        state.ManagedPointerDownTarget <- ValueNone
-        state.VmPointerInside <- false
-        state.HoveredLink.Value <- ""
-        if state.ActiveTabId = tabId then
-            // Switch to an adjacent tab
-            let remaining = state.Tabs |> Map.toList |> List.map fst
-            let nextId = remaining |> List.head
-            state.ActiveTabId <- nextId
-            let newTab = getActiveTab state
-            if newTab.VmDocument.IsNone then BrowserDomBridge.restoreBridgeState newTab.BridgeState
-            let url = newTab.History.Current
-            state.Chrome.Url.Value <- url
-            state.Chrome.UrlInput.Value <- url
-            state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack newTab.History
-            state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward newTab.History
-        state.Chrome.ActiveTabId.Value <- state.ActiveTabId
-        state.Chrome.Tabs.Value <- buildChromeTabList state
-        (getActiveTab state).ContentDirty <- true
 
 /// Open settings panel
 let private openSettings (state: BrowserState) () =
@@ -3322,42 +1712,41 @@ let private renderPage (state: BrowserState) x y w h =
     if w <= 0.0 || h <= 0.0 then [] else
     let tab = getActiveTab state
     let zoom = state.ZoomLevel
-    let vm = tab.VmDocument.IsSome
     let sx = max 0.0 (min (max 0.0 (tab.ContentWidth * zoom - w)) (tab.ContentScrollX.Peek()))
     let sy = max 0.0 (min (max 0.0 (tab.ContentHeight * zoom - h)) (tab.ContentScrollY.Peek()))
     let transform = Matrix3x2.scale zoom zoom |> fun scale -> Matrix3x2.multiply scale (Matrix3x2.translate (x - sx) (y - sy))
     let clip = [ MoveTo(vec2 x y); LineTo(vec2 (x + w) y); LineTo(vec2 (x + w) (y + h))
                  LineTo(vec2 x (y + h)); PathSeg.Close ]
     let page = Cmd.Clip(clip, NonZero, [ Group(transform, 1.0, tab.ContentCmds) ])
-    if vm then
-        let scrollbar =
-            match rootScrollbarGeometry state tab with
-            | Some (b, thumbY, thumbHeight, _) ->
-                let width = Browser.Style.ClassicScrollbarWidth
-                let trackX = b.X + b.Width - width
-                let thumbColor, trackColor = tab.VmScrollbarColor |> Option.defaultValue (Color.rgb 180uy 180uy 180uy, Color.rgb 240uy 240uy 240uy)
-                [ FillRect(rect trackX b.Y width b.Height, trackColor)
-                  FillRect(rect (trackX + 2.0) (thumbY + 2.0) (width - 4.0) (max 0.0 (thumbHeight - 4.0)), thumbColor) ]
-            | None -> []
-        FillRect(rect x y w h, tab.VmBackground) :: page :: scrollbar
-    else
-    // The managed page paints the canvas too: the root's background, or the body's when the
-    // root has none (TodoMVC's grey page was white outside the body box), and its image layer.
-    let canvas =
-        let bg = tab.LayoutRoot |> Option.bind findCanvasBackground |> Option.defaultValue Color.white
-        FillRect(rect x y w h, bg)
-        :: (match canvasBackgroundImageOps tab.LayoutRoot w h with
-            | [] -> []
-            | ops -> [ Cmd.Clip(clip, NonZero, [ Group(Matrix3x2.translate x y, 1.0, ops) ]) ])
-    if tab.ContentHeight * zoom > h then
-        let thumbHeight = min h (max 20.0 (h * h / (tab.ContentHeight * zoom)))
-        let trackX = x + w - 8.0
-        let thumbY = y + (h - thumbHeight) * sy / (tab.ContentHeight * zoom - h)
-        canvas @
-        [ page
-          FillRoundedRect(rect trackX y 8.0 h, 4.0<px>, Color.rgba 0uy 0uy 0uy 20uy)
-          FillRoundedRect(rect trackX thumbY 8.0 thumbHeight, 4.0<px>, Color.rgba 0uy 0uy 0uy 80uy) ]
-    else canvas @ [ page ]
+    let scrollbar =
+        match rootScrollbarGeometry state tab with
+        | Some (b, thumbY, thumbHeight, _) ->
+            let width = Browser.Style.ClassicScrollbarWidth
+            let trackX = b.X + b.Width - width
+            let thumbColor, trackColor = tab.VmScrollbarColor |> Option.defaultValue (Color.rgb 180uy 180uy 180uy, Color.rgb 240uy 240uy 240uy)
+            [ FillRect(rect trackX b.Y width b.Height, trackColor)
+              FillRect(rect (trackX + 2.0) (thumbY + 2.0) (width - 4.0) (max 0.0 (thumbHeight - 4.0)), thumbColor) ]
+        | None -> []
+    FillRect(rect x y w h, tab.VmBackground) :: page :: scrollbar
+
+/// Paint a standalone viewport, without the chrome or status bar.
+let private viewportCommands (state: BrowserState) (width: int) (height: int) =
+    let tab = getActiveTab state
+    match tab.PdfViewer with
+    | Some viewer ->
+        let mutable dispose = ignore
+        try
+            let pdf = createRoot (fun cleanup ->
+                dispose <- cleanup
+                PdfViewer.viewWithState viewer (defaultArg tab.PdfFilename "PDF"))
+            pdf.Layout(BoxConstraints.tightWH (float width) (float height))
+            flushLayout ()
+            Clear Color.white :: pdf.Paint(0.0, 0.0)
+        finally dispose()
+    | None ->
+        let scale = Matrix3x2.scale state.ZoomLevel state.ZoomLevel
+        let offset = Matrix3x2.translate (-tab.ContentScrollX.Peek()) (-tab.ContentScrollY.Peek())
+        [ Clear tab.VmBackground; Group(Matrix3x2.multiply scale offset, 1.0, tab.ContentCmds) ]
 
 let private makeFrame (state: BrowserState) =
     createRoot (fun _ ->
@@ -3420,39 +1809,14 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     sw.Restart()
     let tab = getActiveTab state
     let chromeH = int (Chrome.currentHeight ())
-    let contentHeight = if tab.VmDocument.IsSome then vmViewportHeight state else height - chromeH
+    let contentHeight = vmViewportHeight state
     if tab.VmDocument.IsSome then
         let view = width, contentHeight, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
         if tab.VmView <> Some view then tab.ContentDirty <- true
-
-    if tab.HasFixedBackgrounds && not tab.ContentDirty then
-        let curScrollX = tab.ContentScrollX.Peek()
-        let curScrollY = tab.ContentScrollY.Peek()
-        if curScrollX <> tab.LastFixedBackgroundScrollX || curScrollY <> tab.LastFixedBackgroundScrollY then
-            tab.ContentRepaintDirty <- true
-
-    // Re-render content if dirty
-    let wasDirty = tab.ContentDirty || tab.ContentRepaintDirty
-    if tab.ContentDirty then
+    let wasDirty = tab.ContentDirty
+    if wasDirty then
         updateContent state width contentHeight
-    elif tab.ContentRepaintDirty then
-        paintExistingLayout state contentHeight
-    if wasDirty && tab.VmDocument.IsSome then
-        state.Chrome.Tabs.Value <- buildChromeTabList state
-
-    // Repaint sticky elements when the viewport scroll changes.
-    if tab.HasStickyElements && not tab.ContentDirty then
-        let curScroll = tab.ContentScrollY.Peek()
-        if curScroll <> tab.LastStickyScrollY then
-            tab.LastStickyScrollY <- curScroll
-            match tab.LayoutRoot with
-            | Some layoutBox ->
-                updatePaintInputs state tab (height - chromeH)
-                let ops = Browser.RenderService.paint layoutBox
-                tab.ContentCmds <- Browser.RenderService.translate ops
-                tab.LastFixedBackgroundScrollX <- tab.ContentScrollX.Peek()
-                tab.LastFixedBackgroundScrollY <- tab.ContentScrollY.Peek()
-            | None -> ()
+        if tab.VmDocument.IsSome then state.Chrome.Tabs.Value <- buildChromeTabList state
 
     let frame =
         match state.Frame with
@@ -3592,7 +1956,6 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
 
     | MouseButton(0, true, x, y) ->
         state.LastMouse <- (x, y)
-        state.ManagedPointerDownTarget <- ValueNone
         let menuWasOpen = state.ContextMenu.Peek().IsSome
         Focus.blur ()
         let uiHandled =
@@ -3601,60 +1964,30 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             | _ when menuWasOpen -> closeContextMenu state; true
             | _ when settingsOpen () -> true
             | _ -> Chrome.pointerDown state.Chrome x y
-        if inContent x y && not hasPdf then
-            let currentTab = getActiveTab state
-            if uiHandled then
-                if currentTab.VmDocument.IsSome then
-                    ignore (sendVmInput state currentTab Browser.VmWire.Blur)
-                    state.VmPointerDown <- false
-                    state.VmPointerInside <- false
+        let currentTab = getActiveTab state
+        if currentTab.VmDocument.IsSome then
+            if inContent x y && not uiHandled then
+                Chrome.blur state.Chrome
+                let px, py = vmContentPoint state x y
+                state.VmPointerDown <- true
+                state.VmPointerInside <- true
+                ignore (sendVmInput state currentTab (Browser.VmWire.PointerDown(px, py)))
             else
-                match currentTab.VmDocument with
-                | Some _ ->
-                    Chrome.blur state.Chrome
-                    let px, py = vmContentPoint state x y
-                    state.VmPointerDown <- true
-                    state.VmPointerInside <- true
-                    ignore (sendVmInput state currentTab (Browser.VmWire.PointerDown(px, py)))
-                | None ->
-                    ignore (clickManagedContentAt state x (y - chromeH) false)
-        else
-            let currentTab = getActiveTab state
-            if currentTab.VmDocument.IsSome then
                 ignore (sendVmInput state currentTab Browser.VmWire.Blur)
-                state.VmPointerDown <- false
-                state.VmPointerInside <- false
-            else
-                Browser.SelectionService.clearSelection()
-                Browser.SelectionService.clearEditFocus()
-                dispatchFocusChangeToJs state None
+                resetPagePointer state
         window.RequestRedraw()
 
     // Right-click — context menu
     | MouseButton(button, true, x, y) when button = secondaryButton && not (settingsOpen ()) ->
         state.LastMouse <- (x, y)
-        if inContent x y && not hasPdf then
-            match tab.VmDocument with
-            | Some _ ->
-                let px, py = vmContentPoint state x y
-                sendVmInputWith state tab (Browser.VmWire.LinkAt(px, py)) (fun result ->
-                    if isActiveTab state tab && state.LastMouse = (x, y) then
-                        let link = if result.HoveredLink = "" then None else Some result.HoveredLink
-                        openContextMenu state x y link
-                        window.RequestRedraw()) |> ignore
-            | None ->
-                let contentY = y - chromeH + tab.ContentScrollY.Peek()
-                let linkHref =
-                    match tab.LayoutRoot with
-                    | Some layoutRoot ->
-                        match Browser.InteractiveService.hitTest x contentY layoutRoot 0.0 0.0 with
-                        | Some nodeId -> findLinkHref nodeId
-                        | None -> None
-                    | None -> None
-                openContextMenu state x y linkHref
-        else
-            // Context menu in chrome area — just basic nav
-            openContextMenu state x y None
+        if inContent x y && tab.VmDocument.IsSome then
+            let px, py = vmContentPoint state x y
+            sendVmInputWith state tab (Browser.VmWire.LinkAt(px, py)) (fun result ->
+                if isActiveTab state tab && state.LastMouse = (x, y) then
+                    let link = if result.HoveredLink = "" then None else Some result.HoveredLink
+                    openContextMenu state x y link
+                    window.RequestRedraw()) |> ignore
+        else openContextMenu state x y None
         window.RequestRedraw()
 
     | MouseButton(0, false, x, y) ->
@@ -3669,17 +2002,6 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 if not (inContent x y) then
                     state.VmPointerInside <- false
                     ignore (sendVmInput state tab Browser.VmWire.PointerLeave)
-        let pressed = state.ManagedPointerDownTarget
-        state.ManagedPointerDownTarget <- ValueNone
-        match pressed, tab.LayoutRoot with
-        | ValueSome target, Some layoutRoot when tab.VmDocument.IsNone && inContent x y && not hasPdf ->
-            let contentY = y - chromeH + tab.ContentScrollY.Peek()
-            match Browser.InteractiveService.hitTest x contentY layoutRoot 0.0 0.0
-                  |> Option.bind Browser.InteractiveService.getNodeById with
-            | Some released when Object.ReferenceEquals(target, released) ->
-                ignore (clickManagedContentAt state x (y - chromeH) true)
-            | _ -> ()
-        | _ -> ()
         window.RequestRedraw()
 
     | MouseMove(x, y) ->
@@ -3690,7 +2012,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         if not (modalOpen ()) then Chrome.pointerMove state.Chrome x y
         else Chrome.pointerMove state.Chrome -1.0 -1.0
         if tab.VmDocument.IsSome then
-            if inContent x y && not hasPdf && not (modalOpen ()) then
+            if inContent x y && not (modalOpen ()) then
                 let px, py = vmContentPoint state x y
                 state.VmPointerInside <- true
                 ignore (sendVmInput state tab (Browser.VmWire.PointerMove(px, py)))
@@ -3701,58 +2023,16 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             elif state.VmPointerInside then
                 state.VmPointerInside <- false
                 ignore (sendVmInput state tab Browser.VmWire.PointerLeave)
-        elif inContent x y && not hasPdf && not (modalOpen ()) then
-            let scrollY = tab.ContentScrollY.Peek()
-            match tab.LayoutRoot, tab.DomRoot with
-            | Some layoutRoot, Some domRoot ->
-                let contentX = x
-                let contentY = y - chromeH + scrollY
-                let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
-                let changed = Browser.InteractiveService.updateHoverState contentX contentY layoutRoot domRoot
-                if changed then
-                    tab.ContentDirty <- true
-                    if not prevStyles.IsEmpty then
-                        tab.PendingTransitionSnapshot <- Some prevStyles
-                match Browser.InteractiveService.hitTest contentX contentY layoutRoot 0.0 0.0 with
-                | Some nodeId ->
-                    match findLinkHref nodeId with
-                    | Some href -> state.HoveredLink.Value <- href
-                    | None -> state.HoveredLink.Value <- ""
-                | None -> state.HoveredLink.Value <- ""
-            | _ -> state.HoveredLink.Value <- ""
-        elif not hasPdf then
-            match tab.LayoutRoot, tab.DomRoot with
-            | Some layoutRoot, Some domRoot ->
-                let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
-                let changed = Browser.InteractiveService.updateHoverState -1.0 -1.0 layoutRoot domRoot
-                if changed then
-                    tab.ContentDirty <- true
-                    if not prevStyles.IsEmpty then
-                        tab.PendingTransitionSnapshot <- Some prevStyles
-            | _ -> ()
-            state.HoveredLink.Value <- ""
         window.RequestRedraw()
 
     | MouseLeave ->
-        state.ManagedPointerDownTarget <- ValueNone
         state.ShellPointer.Leave()
         Chrome.pointerMove state.Chrome -1.0 -1.0
         state.HoveredLink.Value <- ""
         if tab.VmDocument.IsSome then
             state.VmPointerInside <- false
             ignore (sendVmInput state tab Browser.VmWire.PointerLeave)
-            window.RequestRedraw()
-        elif not hasPdf then
-            let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
-            match tab.LayoutRoot, tab.DomRoot with
-            | Some layoutRoot, Some domRoot ->
-                let changed = Browser.InteractiveService.updateHoverState -1.0 -1.0 layoutRoot domRoot
-                if changed then
-                    tab.ContentDirty <- true
-                    if not prevStyles.IsEmpty then
-                        tab.PendingTransitionSnapshot <- Some prevStyles
-                    window.RequestRedraw()
-            | _ -> ()
+        window.RequestRedraw()
 
     | MouseScroll(_dx, dy) ->
         let (mx, my) = state.LastMouse
@@ -3765,7 +2045,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                             scrollBy (dy * 60.0)
                         window.RequestRedraw())
                 state.LastVmInput <- Some (pending :> System.Threading.Tasks.Task)
-            elif not hasPdf then scrollBy (dy * 60.0)
+            elif tab.VmDocument.IsSome then scrollBy (dy * 60.0)
         let scrolled =
             match state.Frame with
             | Some frame ->
@@ -3805,9 +2085,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             state.Settings |> Option.iter (fun settings -> settings.IsOpen.Value <- false)
             if tab.VmDocument.IsSome then
                 ignore (sendVmInput state tab Browser.VmWire.Blur)
-                state.VmPointerDown <- false
-                state.ManagedPointerDownTarget <- ValueNone
-                state.VmPointerInside <- false
+                resetPagePointer state
             Chrome.focusUrlBar state.Chrome
             globalHandled <- true
         // Ctrl+T — new tab
@@ -3881,11 +2159,19 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         elif hasPdf then
             tab.PdfViewer |> Option.iter (fun viewer -> PdfViewer.keyHandler viewer keycode state.ShiftDown state.CtrlDown state.AltDown)
             window.RequestRedraw()
-        elif tab.VmDocument.IsSome && not (state.CtrlDown && (keycode = 21 || keycode = 20 || keycode = 19)) then
+        elif state.CtrlDown && (keycode = 21 || keycode = 20 || keycode = 19) then
+            state.ZoomLevel <-
+                match keycode with
+                | 21 -> min 5.0 (state.ZoomLevel * 1.25)
+                | 20 -> max 0.2 (state.ZoomLevel / 1.25)
+                | _ -> 1.0
+            tab.ContentDirty <- true
+            window.RequestRedraw()
+        elif tab.VmDocument.IsSome then
             let ctrl, shift = state.CtrlDown, state.ShiftDown
             let fallback handled =
                 if not handled && not ctrl && isActiveTab state tab then
-                    let viewportH = float state.Height - chromeH
+                    let viewportH = float (vmViewportHeight state)
                     match keycode with
                     | 111 -> scrollBy -40.0
                     | 116 -> scrollBy 40.0
@@ -3904,78 +2190,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                     (fun result -> fallback (result.Handled || result.Navigate.IsSome)) |> ignore
             | None -> fallback false
             window.RequestRedraw()
-        else
-            let keyDefaultAllowed =
-                match domKeyName keycode state.ShiftDown with
-                | Some key -> defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
-                | None -> true
-
-            if not keyDefaultAllowed then
-                window.RequestRedraw()
-            elif state.CtrlDown then
-                match keycode with
-                | 21 ->
-                    state.ZoomLevel <- min 5.0 (state.ZoomLevel * 1.25)
-                    tab.LayoutCache <- Map.empty
-                    tab.ContentDirty <- true
-                    window.RequestRedraw()
-                | 20 ->
-                    state.ZoomLevel <- max 0.2 (state.ZoomLevel / 1.25)
-                    tab.LayoutCache <- Map.empty
-                    tab.ContentDirty <- true
-                    window.RequestRedraw()
-                | 19 ->
-                    state.ZoomLevel <- 1.0
-                    tab.LayoutCache <- Map.empty
-                    tab.ContentDirty <- true
-                    window.RequestRedraw()
-                | _ -> window.RequestRedraw()
-            else
-                match domKeyName keycode state.ShiftDown with
-                | Some key when applyTextInputEdit state key ->
-                    window.RequestRedraw()
-                | _ ->
-                    let viewportH = float state.Height - chromeH
-                    match keycode with
-                    | 9 -> () // Escape — don't close window
-                    | 68 ->
-                        let cmds = render state state.Width state.Height
-                        let sim = App.Sim.SimWindow.SimWindow(state.Width, state.Height)
-                        let fb = sim.RenderSingle(fun _ _ -> cmds)
-                        let path = "/tmp/browser-live-screenshot.png"
-                        App.Sim.ImageCompare.writePng path fb
-                        printfn "Screenshot saved: %s (%dx%d)" path state.Width state.Height
-                    | 111 -> scrollBy -40.0
-                    | 116 -> scrollBy 40.0
-                    | 112 -> scrollBy (-viewportH * 0.9)
-                    | 117 -> scrollBy (viewportH * 0.9)
-                    | 65 ->
-                        if state.ShiftDown then scrollBy (-viewportH * 0.9)
-                        else scrollBy (viewportH * 0.9)
-                    | 110 -> tab.ContentScrollY.Value <- 0.0
-                    | 115 ->
-                        let maxOffset = max 0.0 (tab.ContentHeight * state.ZoomLevel - viewportH)
-                        tab.ContentScrollY.Value <- maxOffset
-                    | _ -> ()
-                    window.RequestRedraw()
-
     | KeyUp(keycode, _keysym) ->
-        let releasedShift =
-            match keycode with
-            | 50 | 62 -> true
-            | _ -> false
-        let releasedCtrl =
-            match keycode with
-            | 37 | 105 -> true
-            | _ -> false
-        let keyUpShift = state.ShiftDown && not releasedShift
-        let keyUpCtrl = state.CtrlDown && not releasedCtrl
-        if not hasPdf && tab.VmDocument.IsNone then
-            match domKeyName keycode keyUpShift with
-            | Some key ->
-                let _ = dispatchKeyToJs state "keyup" key keyUpCtrl keyUpShift
-                ()
-            | None -> ()
         match keycode with
         | 50 | 62 -> state.ShiftDown <- false
         | 37 | 105 -> state.CtrlDown <- false
@@ -3996,19 +2211,12 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
     | MouseButton _ -> ()
 
 /// Run one recorded workload through the browser's document, input and paint paths.
-let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.Scenario) : App.EngineMeasurement.RunResult =
-    if engine <> "vm" && engine <> "dotnet" then invalidArg "engine" "Expected vm or dotnet"
-    if engine = "dotnet" && App.EngineVm.isRequested then invalidOp "Managed measurement cannot use the VM"
+let runInteractiveMeasurement (scenario: App.EngineMeasurement.Scenario) : App.EngineMeasurement.RunResult =
     let inputs = App.EngineVmInputs.ReplayInputs(scenario.StartTimeMs, scenario.Resources)
     let effects = ResizeArray<string>()
     let samples = ResizeArray<App.EngineMeasurement.Sample>()
     let mutable state: BrowserState option = None
     let mutable window: IWindow option = None
-    let checkResourceErrors () =
-        match measurementResourceError with
-        | Some ex -> raise (InvalidOperationException("Recorded resource unavailable", ex))
-        | None -> ()
-    let viewportHeight (browser: BrowserState) = browser.Height - int (Chrome.currentHeight ())
     let completeParserResources () =
         let pending =
             inputs.PendingResources
@@ -4022,7 +2230,7 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
     // The driver sleeps until something it waits for happens: the operation completes, a
     // completion is posted for the driver (WakeDriver), or the document requests a resource.
     // The timeout is a safety net, not the schedule.
-    let wake = new Threading.AutoResetEvent(false)
+    use wake = new Threading.AutoResetEvent(false)
     inputs.OnRequest <- (fun () -> wake.Set() |> ignore)
     let waitFor (browser: BrowserState) (work: Threading.Tasks.Task) =
         let elapsed = Diagnostics.Stopwatch.StartNew()
@@ -4034,7 +2242,6 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
         while not work.IsCompleted do
             completeParserResources()
             drainVmCompletions browser
-            checkResourceErrors()
             if elapsed.Elapsed > TimeSpan.FromSeconds 120.0 then
                 raise (TimeoutException("Interactive document operation did not complete"))
             if not work.IsCompleted && browser.DriverCompletions.IsEmpty then wake.WaitOne(50) |> ignore
@@ -4044,36 +2251,9 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
         if completedAt.Value <> 0L && completedAt.Value < noticed then
             App.EngineAttribution.parent.Interval("harness.poll-latency", completedAt.Value, noticed)
         App.EngineAttribution.time "detail.harness.final-drain" (fun () -> drainVmCompletions browser)
-    let renderDirty (browser: BrowserState) =
-        let tab = getActiveTab browser
-        if tab.VmDocument.IsSome then
-            ensureVmFrameAsync browser browser.Width (viewportHeight browser) |> waitFor browser
-        elif tab.ContentDirty then updateContent browser browser.Width (viewportHeight browser)
-        elif tab.ContentRepaintDirty then paintExistingLayout browser (viewportHeight browser)
-        checkResourceErrors()
-    let pump (browser: BrowserState) =
-        let tab = getActiveTab browser
-        if tab.VmDocument.IsSome then pumpVmAsync browser |> waitFor browser
-        else
-            App.EngineVm.activateDotNetWorld()
-            let asyncChanged =
-                App.EngineAttribution.time "dotnet.js" (fun () ->
-                    let changed = BrowserDomBridge.sweepAsyncToRing()
-                    BrowserDomBridge.runTick()
-                    BrowserDomBridge.flushAndCollectConsole() |> ignore
-                    changed)
-            let mutated = consumeBridgeMutationDirty tab
-            let messages = processBridgeMessages tab
-            if asyncChanged || mutated || messages then tab.ContentDirty <- true
-    let rec titleOf (node: Browser.MutableDom.DomNode) =
-        match node.kind with
-        | Browser.MutableDom.ElementNode (tag, _, _, _) when tag = "title" ->
-            Some (Browser.MutableDom.getTextContent node)
-        | _ -> node.children |> List.tryPick titleOf
-    let rec extent (box: Browser.IncrementalLayout.MLayoutBox) =
-        box.children |> List.fold (fun (w, h) child ->
-            let cw, ch = extent child
-            max w cw, max h ch) (box.x + box.width, box.y + box.height)
+    let renderFrame (browser: BrowserState) =
+        ensureVmFrameAsync browser browser.Width (vmViewportHeight browser) |> waitFor browser
+    let pump (browser: BrowserState) = pumpVmAsync browser |> waitFor browser
     let checkpoint (browser: BrowserState) : App.EngineMeasurement.Checkpoint =
         let tab = getActiveTab browser
         let ops = measurementOps |> Option.defaultWith (fun () -> failwith "Production paint did not produce a display list")
@@ -4085,30 +2265,20 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
                 let bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(fb.Px.Span)
                 pixels.Add(sprintf "%dx%d:%s" fb.W fb.H (Convert.ToHexString(System.Security.Cryptography.SHA256.HashData bytes)))
             | _ -> ()
-        let width, height, title, background =
-            match tab.VmDocument with
-            | Some _ -> tab.ContentWidth, tab.ContentHeight, tab.VmTitle, tab.VmBackground
-            | None ->
-                let root = tab.LayoutRoot |> Option.defaultWith (fun () -> failwith "Managed layout missing")
-                let w, h = extent root
-                let title = tab.DomRoot |> Option.bind titleOf |> Option.defaultValue ""
-                let bg = findCanvasBackground root |> Option.defaultValue Color.white
-                max (float browser.Width) w, max (float (viewportHeight browser)) h, title, bg
+        let background = tab.VmBackground
         { Display = Browser.StaticRender.toText ops
           Pixels = String.Join("|", pixels)
-          Title = title
-          ContentWidth = width
-          ContentHeight = height
+          Title = tab.VmTitle
+          ContentWidth = tab.ContentWidth
+          ContentHeight = tab.ContentHeight
           Background = sprintf "%d,%d,%d,%d" background.R background.G background.B background.A
           ShellEffects = effects.ToArray() }
     let counters () =
-        if engine = "vm" then
-            match state |> Option.bind (fun browser -> vmSession (getActiveTab browser)) with
-            | Some session ->
-                let stats = session.Stats
-                stats.ManagedAllocatedBytes, stats.MinorCollections, stats.FullCollections
-            | None -> 0L, 0L, 0L
-        else 0L, Js.Runtime.Builtins.gcMinorCount(), Js.Runtime.Builtins.gcFullCount()
+        match state |> Option.bind (fun browser -> vmSession (getActiveTab browser)) with
+        | Some session ->
+            let stats = session.Stats
+            stats.ManagedAllocatedBytes, stats.MinorCollections, stats.FullCollections
+        | None -> 0L, 0L, 0L
     let measure phase work =
         App.EngineAttribution.parent.Take() |> ignore
         let allocated = GC.GetTotalAllocatedBytes(true)
@@ -4119,7 +2289,6 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
         let buckets = App.EngineAttribution.parent.Take()
         let allocatedDelta = GC.GetTotalAllocatedBytes(true) - allocated
         let childAfter, minorAfter, fullAfter = counters()
-        checkResourceErrors()
         let frame = checkpoint state.Value
         samples.Add({ Phase = phase; ElapsedMs = elapsed
                       ParentManagedAllocatedBytes = allocatedDelta
@@ -4129,9 +2298,7 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
                       Checkpoint = frame })
     measurementInputs <- Some inputs
     measurementOps <- None
-    measurementResourceError <- None
     measurementShellEffects <- Some effects
-    Browser.ImageLoader.setReplayBytes (Some (fun url -> (recordedResource url).Bytes))
     // ENGINE_MEASURE_SPARE: `launch` (default) measures a navigation at browser launch: the spare
     // worker started at the measurement process's entry (Main.runInteractiveWorker), as a browser
     // run starts it, and the open sample waits for what is left of its start (the child's
@@ -4140,45 +2307,37 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
     // a later navigation: configureVm ran and the spare came up before the open sample; `off`
     // starts the worker at navigation (no spare).
     let spareMode = App.EngineMeasurement.spareMode ()
-    if engine = "vm" then App.EngineVm.keepSpareWorker <- spareMode <> "off"
-    if engine = "vm" && spareMode = "ready" && not App.EngineVm.isRequested then
+    App.EngineVm.keepSpareWorker <- spareMode <> "off"
+    if spareMode = "ready" then
         App.EngineVm.configureVm ()
         App.EngineProcessSupervisor.Spare.started().Wait()
     try
-        App.EngineAttribution.StartLog.mark "measure" ("open-start-" + engine)
+        App.EngineAttribution.StartLog.mark "measure" "open-start-vm"
         measure "open-to-first-frame" (fun () ->
-            if engine = "vm" && not App.EngineVm.isRequested then
+            if spareMode <> "ready" then
                 App.EngineAttribution.time "parent.configure-vm" App.EngineVm.configureVm
             let browser = createBrowserState scenario.Width scenario.Height
             browser.WakeDriver <- fun () -> wake.Set() |> ignore
             state <- Some browser
             browser.Callbacks <- makeChromeCallbacks browser
-            let tab = getActiveTab browser
-            tab.BridgeState <- BrowserDomBridge.freshBridgeStateWithReplay inputs
-            if engine = "dotnet" then BrowserDomBridge.restoreBridgeState tab.BridgeState
             let sim = App.Sim.SimWindow.SimWindow(scenario.Width, scenario.Height)
             window <- Some (sim :> IWindow)
-            updateChromeState browser scenario.Url scenario.Html
-            // Nested: for .NET it contains script execution and may contain layout; for the VM it
-            // overlaps the worker start. Reported as detail only.
             App.EngineAttribution.time "detail.load-document" (fun () -> loadDocumentContent browser scenario.Url scenario.Html)
-            match tab.VmDocument with
-            | Some _ -> renderDirty browser
-            | None ->
-                if engine = "vm" then failwith "VM measurement fell back to the managed engine"
-                renderDirty browser)
-        App.EngineAttribution.StartLog.mark "measure" ("open-done-" + engine)
+            renderFrame browser)
+        App.EngineAttribution.StartLog.mark "measure" "open-done-vm"
         printfn "%s" App.EngineMeasurement.FirstFrameMarker
         Console.Out.Flush()
         let browser = state.Value
-        let tab = getActiveTab browser
         for step in scenario.Steps do
             let phase = App.EngineMeasurement.stepLabel step
             measure phase (fun () ->
                 match step with
                 | App.EngineMeasurement.Resize (_, width, height) ->
                     handleInput browser window.Value (Resize(width, height))
-                | App.EngineMeasurement.Key (_, key) -> pressKeyInPageAsync browser key |> waitFor browser
+                    renderFrame browser
+                | App.EngineMeasurement.Key (_, key) ->
+                    pressKeyInPageAsync browser key |> waitFor browser
+                    renderFrame browser
                 | App.EngineMeasurement.Pointer (_, action, x, y) ->
                     let wy = y + Chrome.currentHeight ()
                     let event =
@@ -4188,10 +2347,12 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
                         | App.EngineMeasurement.Up -> MouseButton(0, false, x, wy)
                         | App.EngineMeasurement.Leave -> MouseLeave
                     handleInput browser window.Value event
+                    renderFrame browser
                 | App.EngineMeasurement.Advance (_, timeMs) ->
                     inputs.AdvanceTo timeMs
-                    if tab.VmDocument.IsSome then advanceVmClockAsync browser timeMs |> waitFor browser
+                    advanceVmClockAsync browser timeMs |> waitFor browser
                     pump browser
+                    renderFrame browser
                 | App.EngineMeasurement.Complete (_, url) ->
                     let pending =
                         inputs.PendingResources
@@ -4204,10 +2365,10 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
                     if pending.Length <> 1 then failwithf "Expected one pending fetch for %s, got %d" url pending.Length
                     if not (inputs.TryComplete(pending.[0].Id, Ok (inputs.ReadResource url))) then failwithf "Fetch disappeared: %s" url
                     pump browser
-                | App.EngineMeasurement.Repaint _ -> markContentRepaintDirty tab
-                renderDirty browser)
-        { Engine = engine; Scenario = scenario.Name; Samples = samples.ToArray()
-          Diagnostics = [| "ParentManagedAllocatedBytes includes native-service hosting and display decoding; ChildManagedAllocatedBytes comes from the document worker (zero for .NET)."
+                    renderFrame browser
+                | App.EngineMeasurement.Repaint _ -> renderFrame browser)
+        { Scenario = scenario.Name; Samples = samples.ToArray()
+          Diagnostics = [| "ParentManagedAllocatedBytes includes native-service hosting and display decoding; ChildManagedAllocatedBytes comes from the document worker."
                            "Child allocation counters are sampled before response encoding; encoding allocation can appear in the next sample."
                            "Collection counters come from the page's JS process. VM allocated bytes and peak live memory are unavailable." |] }
     finally
@@ -4219,7 +2380,6 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
             session |> Option.iter (fun worker ->
                 worker.Completion.WaitAsync(TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult() |> ignore))
         inputs.CancelPending()
-        Browser.ImageLoader.setReplayBytes None
         measurementInputs <- None
         measurementOps <- None
         measurementShellEffects <- None
@@ -4229,98 +2389,48 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
 // =============================================================================
 
 module TestHelpers =
-    /// Create a BrowserState with default settings, load HTML, and wire callbacks.
-    let createTestBrowser (width: int) (height: int) (html: string) =
-        let state = createBrowserState width height
-        state.EnableBrowserTestRuntime <- true
-        state.Callbacks <- makeChromeCallbacks state
-        loadContent state "" html
-        state
-
-    let createTestBrowserWithUrl (width: int) (height: int) (url: string) (html: string) =
-        let state = createBrowserState width height
-        state.EnableBrowserTestRuntime <- true
-        state.Callbacks <- makeChromeCallbacks state
-        loadContent state url html
-        state
-
-    /// Runs the driver's completions until the task ends (as the window's driver loop does).
-    let private waitVm (state: BrowserState) (work: System.Threading.Tasks.Task) (timeoutMs: int) =
+    /// Run the driver's completions while waiting for a document operation.
+    let private waitVm (state: BrowserState) (work: Threading.Tasks.Task) =
         let clock = Diagnostics.Stopwatch.StartNew()
-        while not work.IsCompleted && clock.ElapsedMilliseconds < int64 timeoutMs do
+        while not work.IsCompleted && clock.ElapsedMilliseconds < 30000L do
             drainVmCompletions state
-            if not work.IsCompleted then System.Threading.Thread.Sleep 2
+            if not work.IsCompleted then Threading.Thread.Sleep 2
+        if not work.IsCompleted then raise (TimeoutException("Test document operation did not complete"))
+        work.GetAwaiter().GetResult()
         drainVmCompletions state
-        if work.IsFaulted then raise (work.Exception.GetBaseException())
-        work.IsCompleted
 
-    /// A VM tab's frame brought up to date with its document: a ready frame at the current view.
+    /// A ready frame at the current view, or a resized PDF viewer for a shell document.
     let settleVm (state: BrowserState) =
-        // An opening document may still turn out not to be one (a navigation that fetched a PDF
-        // swaps the tab to the viewer): wait until it is live, or gone.
-        let clock = Diagnostics.Stopwatch.StartNew()
-        let opening () =
-            match (getActiveTab state).VmDocument with
-            | Some owner -> (match owner.Ownership with App.EngineDocumentCoordinator.Opening -> true | _ -> false)
-            | None -> false
-        while opening () && clock.ElapsedMilliseconds < 30000L do
-            drainVmCompletions state
-            System.Threading.Thread.Sleep 2
-        drainVmCompletions state
-        match (getActiveTab state).VmDocument with
-        | Some owner ->
-            match owner.Ownership with
-            | App.EngineDocumentCoordinator.Live _ ->
-                waitVm state (ensureVmFrameAsync state state.Width (vmViewportHeight state)) 30000 |> ignore
-            | _ -> ()
-        | None -> ()
+        waitVm state (ensureVmFrameAsync state state.Width (vmViewportHeight state))
 
-    /// The VM tab's next frame, ready or not (what the content area shows while resources load).
+    /// The next frame, ready or not (what the content area shows while resources load).
     let showVmFrame (state: BrowserState) =
-        let clock = Diagnostics.Stopwatch.StartNew()
-        let opening () =
-            match (getActiveTab state).VmDocument with
-            | Some owner -> (match owner.Ownership with App.EngineDocumentCoordinator.Opening -> true | _ -> false)
-            | None -> false
-        while opening () && clock.ElapsedMilliseconds < 30000L do
-            drainVmCompletions state
-            System.Threading.Thread.Sleep 2
         let tab = getActiveTab state
-        match tab.VmDocument with
-        | Some owner when (match owner.Ownership with App.EngineDocumentCoordinator.Live _ -> true | _ -> false) ->
-            waitVm state (queueVmFrame state tab state.Width (vmViewportHeight state) ignore :> System.Threading.Tasks.Task) 30000 |> ignore
-        | _ -> ()
+        waitVm state (queueVmFrame state tab state.Width (vmViewportHeight state) ignore)
 
-    /// The page runs its turns (tasks, timers, a frame) for about this long.
+    /// Run tasks, timers and frames for the requested number of turns.
     let pumpVm (state: BrowserState) (iterations: int) =
         for _ in 1 .. iterations do
-            if (getActiveTab state).VmDocument.IsSome then
-                waitVm state (pumpVmAsync state) 30000 |> ignore
-            System.Threading.Thread.Sleep 1
-
-    /// A test browser whose page is opened as the browser opens one: with the VM engine, a VM tab
-    /// (its document in a worker); otherwise the managed page.
-    let createDocumentTestBrowserWithUrl (width: int) (height: int) (url: string) (html: string) =
-        let state = createBrowserState width height
-        state.EnableBrowserTestRuntime <- true
-        state.Callbacks <- makeChromeCallbacks state
-        loadDocumentContentWithFetch state (getActiveTab state) url html None
-        settleVm state
-        state
+            waitVm state (pumpVmAsync state)
+            Threading.Thread.Sleep 1
 
     /// A test browser with no page in its tab (no document, no script world of its own).
     let createBlankTestBrowser (width: int) (height: int) =
         let state = createBrowserState width height
-        state.EnableBrowserTestRuntime <- true
         state.Callbacks <- makeChromeCallbacks state
+        state
+
+    /// Open a page in a document worker and wait until its frame is ready.
+    let createDocumentTestBrowserWithUrl (width: int) (height: int) (url: string) (html: string) =
+        let state = createBlankTestBrowser width height
+        loadDocumentContentWithFetch state (getActiveTab state) url html None
+        settleVm state
         state
 
     /// As createDocumentTestBrowserWithUrl, returning once the page shows its first frame,
     /// ready or not (resources may still be loading).
     let createShownTestBrowserWithUrl (width: int) (height: int) (url: string) (html: string) =
-        let state = createBrowserState width height
-        state.EnableBrowserTestRuntime <- true
-        state.Callbacks <- makeChromeCallbacks state
+        let state = createBlankTestBrowser width height
         loadDocumentContentWithFetch state (getActiveTab state) url html None
         showVmFrame state
         state
@@ -4343,18 +2453,10 @@ module TestHelpers =
 
     /// Render only the page content viewport to a framebuffer, without browser chrome.
     let renderContentToFb (state: BrowserState) =
-        let chromeH = int (Chrome.currentHeight ())
-        let contentH = max 1 (state.Height - chromeH)
-        let tab = getActiveTab state
-        if tab.ContentDirty then
-            updateContent state state.Width contentH
-        elif tab.ContentRepaintDirty then
-            paintExistingLayout state contentH
+        settleVm state
+        let contentH = max 1 (vmViewportHeight state)
         let window = App.Sim.SimWindow.SimWindow(state.Width, contentH)
-        let canvasBg =
-            tab.LayoutRoot |> Option.bind findCanvasBackground
-            |> Option.defaultValue Color.white
-        window.RenderSingle(fun _ _ -> [ Clear canvasBg ] @ tab.ContentCmds)
+        window.RenderSingle(fun w h -> viewportCommands state w h)
 
     /// Send an input event to the browser state (needs a mock window).
     let sendInput (state: BrowserState) (ev: InputEvent) =
@@ -4376,7 +2478,7 @@ module TestHelpers =
         state.LastVmInput <- None
         handleInput state mockWindow ev
         // An input to a VM tab completes on the driver, as in the window's loop.
-        state.LastVmInput |> Option.iter (fun pending -> waitVm state pending 30000 |> ignore)
+        state.LastVmInput |> Option.iter (waitVm state)
         redrawRequested
 
     /// Render bookmarks page HTML
@@ -4387,11 +2489,6 @@ module TestHelpers =
 
     /// Get the active tab state
     let getActiveTab (state: BrowserState) = getActiveTab state
-
-    /// Navigate the browser to a URL (loads content in-place for test)
-    let loadHtml (state: BrowserState) (html: string) =
-        loadContent state "" html
-
 // =============================================================================
 // Entry point
 // =============================================================================
@@ -4430,6 +2527,10 @@ let run (argv: string array) longWasmTest coldWasm =
     // Fetches URL using the browser's full pipeline (HTTP, external CSS, URL rewriting),
     // renders to PNG, optionally scrolls and captures additional frames
     elif argv.Length > 1 && argv.[0] = "--browse" then
+        for setting in [ "BROWSE_DUMP_DOM"; "BROWSE_GC_CENSUS" ] do
+            if not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable setting)) then
+                invalidOp (setting + " is not available for isolated VM documents")
+
         let rawUrl = argv.[1]
         // Normalize relative file paths to file:// URLs so script src resolution works
         let url =
@@ -4456,19 +2557,16 @@ let run (argv: string array) longWasmTest coldWasm =
         // Init image decoder for browse mode (sync so images load before render)
         try Platform.ImageDecode.init ignore
         with ex -> eprintfn "[image-decode] init failed: %s" ex.Message
-        Browser.ImageService.setSyncMode true
-        // Headless single-shot: render animations at their final state.
-        Browser.Transition.jumpToEndForHeadless <- true
-
         let state = createBrowserState width height
         state.Callbacks <- makeChromeCallbacks state
 
-        if not App.EngineVm.isRequested then App.EngineProfiling.install()
         state.VmContentHeightOverride <- Some height
 
         let controlMode = argv |> Array.exists (fun a -> a = "--control")
         let window = App.Sim.SimWindow.SimWindow(width, height)
-        Platform.VideoDecode.init (fun () -> markContentRepaintDirty (getActiveTab state))
+        use wake = new Threading.AutoResetEvent(false)
+        state.WakeDriver <- fun () -> wake.Set() |> ignore
+        Platform.VideoDecode.init (fun () -> state.WakeDriver())
         let mutable pendingNavigate : string option = None
         let performNavigate (nextUrl: string) =
             navigate state nextUrl
@@ -4480,8 +2578,6 @@ let run (argv: string array) longWasmTest coldWasm =
             | None -> ()
         // Woken by the operation's completion and by completions posted for the driver
         // (WakeDriver); the timeout is a safety net.
-        let wake = new Threading.AutoResetEvent(false)
-        state.WakeDriver <- fun () -> wake.Set() |> ignore
         let waitFor (work: Threading.Tasks.Task) =
             let elapsed = Diagnostics.Stopwatch.StartNew()
             work.ContinueWith((fun (_: Threading.Tasks.Task) -> wake.Set() |> ignore),
@@ -4510,35 +2606,12 @@ let run (argv: string array) longWasmTest coldWasm =
                 match sw with
                 | Some sw -> eprintfn "[browse-timing] renderFrame.%s=%dms" stage sw.ElapsedMilliseconds
                 | None -> ()
+            ensureVmFrameAsync state width height |> waitFor
             let tab = getActiveTab state
-            if tab.VmDocument.IsSome then
-                let view = width, height, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
-                if tab.VmView <> Some view then tab.ContentDirty <- true
-                ensureVmFrameAsync state width height |> waitFor
-            if Platform.VideoDecode.hasPlayingSession() then
-                markContentRepaintDirty tab
-            if tab.HasFixedBackgrounds && not tab.ContentDirty then
-                let curScrollX = tab.ContentScrollX.Peek()
-                let curScrollY = tab.ContentScrollY.Peek()
-                if curScrollX <> tab.LastFixedBackgroundScrollX || curScrollY <> tab.LastFixedBackgroundScrollY then
-                    tab.ContentRepaintDirty <- true
-            if tab.ContentDirty then
-                updateContent state width height
-            elif tab.ContentRepaintDirty then
-                paintExistingLayout state height
             logStage "contentReady"
-            let scrollY = tab.ContentScrollY.Peek()
-            let zoom = state.ZoomLevel
             let renderSw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
-            let canvasBg =
-                if tab.VmDocument.IsSome then tab.VmBackground
-                else tab.LayoutRoot |> Option.bind findCanvasBackground |> Option.defaultValue Color.white
-            let canvasBgImg =
-                if tab.VmDocument.IsSome then []
-                else canvasBackgroundImageOps tab.LayoutRoot (float width) (float height)
             let fb = window.RenderSingle(fun w h ->
-                let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
-                let cmds = [ Clear canvasBg ] @ canvasBgImg @ [ Group(m, 1.0, tab.ContentCmds) ]
+                let cmds = viewportCommands state w h
                 traceCmdStats (sprintf "headless-%s" label) cmds
                 cmds)
             match renderSw with
@@ -4559,27 +2632,9 @@ let run (argv: string array) longWasmTest coldWasm =
         let controlServer = new App.ControlServer.ControlServer()
         let captureScreenshot viewportOnly =
             try
-                let tab = getActiveTab state
                 let fb =
-                    if viewportOnly && tab.PdfViewer.IsNone then
-                        if tab.VmDocument.IsSome then
-                            let view = width, height, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
-                            if tab.VmView <> Some view then tab.ContentDirty <- true
-                        if tab.ContentDirty then updateContent state width height
-                        elif tab.ContentRepaintDirty then paintExistingLayout state height
-                        let canvasBg =
-                            if tab.VmDocument.IsSome then tab.VmBackground
-                            else tab.LayoutRoot |> Option.bind findCanvasBackground |> Option.defaultValue Color.white
-                        let backgroundImages =
-                            if tab.VmDocument.IsSome then []
-                            else canvasBackgroundImageOps tab.LayoutRoot (float width) (float height)
-                        window.RenderSingle(fun _ _ ->
-                            let m = Matrix3x2.multiply
-                                        (Matrix3x2.scale state.ZoomLevel state.ZoomLevel)
-                                        (Matrix3x2.translate 0.0 (-tab.ContentScrollY.Peek()))
-                            [ Clear canvasBg ] @ backgroundImages @ [ Group(m, 1.0, tab.ContentCmds) ])
-                    else
-                        window.RenderSingle(fun _ _ -> render state width height)
+                    if viewportOnly then window.RenderSingle(fun w h -> viewportCommands state w h)
+                    else window.RenderSingle(fun _ _ -> render state width height)
                 App.Sim.ImageCompare.writePngToBytes fb
             with ex ->
                 eprintfn "[browse-control screenshot] EXCEPTION: %s" (ex.ToString())
@@ -4596,12 +2651,9 @@ let run (argv: string array) longWasmTest coldWasm =
             pendingNavigate <- Some nextUrl)
         controlServer.GetUrlHandler <- Some (fun () -> (getActiveTab state).History.Current)
         controlServer.GetHtmlHandler <- Some (fun () -> (getActiveTab state).CurrentHtml)
-        controlServer.GetCssHandler <- Some (fun () -> (getActiveTab state).CurrentCss)
         controlServer.SetZoomHandler <- Some (fun level ->
             state.ZoomLevel <- max 0.2 (min 5.0 level)
-            let tab = getActiveTab state
-            tab.LayoutCache <- Map.empty
-            tab.ContentDirty <- true)
+            (getActiveTab state).ContentDirty <- true)
         controlServer.GetZoomHandler <- Some (fun () -> state.ZoomLevel)
         controlServer.SetScrollHandler <- Some (fun offset ->
             (getActiveTab state).ContentScrollY.Value <- offset)
@@ -4634,30 +2686,10 @@ let run (argv: string array) longWasmTest coldWasm =
                     pendingNavigate <- None
                     performNavigate nextUrl
                 | None -> ()
-                // Sweep async completions into ring and always tick JS async queues.
-                // Promise/microtask-driven bootstraps (e.g. YouTube) can progress even when
-                // no host async completions were swept this frame.
+                drainVmCompletions state
                 let tab = getActiveTab state
-                let mutable asyncChanged = false
-                if tab.VmDocument.IsNone then
-                    App.EngineVm.activateDotNetWorld()
-                    if BrowserDomBridge.sweepAsyncToRing() then
-                        asyncChanged <- true
-                    BrowserDomBridge.runTick()
-                    consumeBridgeMutationDirty tab |> ignore
-                    processBridgeMessages tab |> ignore
-                    syncDevTools state
-                else
-                    drainVmCompletions state
-                    syncDevTools state
-                if Platform.VideoDecode.hasPlayingSession() then
-                    markContentRepaintDirty tab
+                if tab.VmDocument.IsSome && Platform.VideoDecode.hasPlayingSession() then tab.ContentDirty <- true
                 if tab.ContentDirty then updateContent state width height
-                elif tab.ContentRepaintDirty then paintExistingLayout state height
-                if asyncChanged then
-                    BrowserDomBridge.flushAndCollectConsole() |> ignore
-                    if tab.ContentDirty then updateContent state width height
-                    elif tab.ContentRepaintDirty then paintExistingLayout state height
                 Threading.Thread.Sleep(10)
         else
             let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
@@ -4682,14 +2714,6 @@ let run (argv: string array) longWasmTest coldWasm =
                     | _ -> None
                 | _ -> None
 
-            let waitEventLoopBudgetMs =
-                match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_EVENT_LOOP_BUDGET_MS") with
-                | null
-                | "" -> 0
-                | raw ->
-                    match System.Int32.TryParse(raw) with
-                    | true, value -> max 0 value
-                    | _ -> 0
             let waitSoonTimerMs =
                 match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_SOON_TIMER_MS") with
                 | null
@@ -4699,24 +2723,10 @@ let run (argv: string array) longWasmTest coldWasm =
                     | true, value -> max 0 value
                     | _ -> 1000
             let pumpBrowseWaitOnce () =
-                let tab = getActiveTab state
-                if tab.VmDocument.IsSome then
-                    pumpVmAsync state |> waitFor
-                    ensureVmFrameAsync state width height |> waitFor
-                    true
-                else
-                    App.EngineVm.activateDotNetWorld()
-                    let asyncChanged = BrowserDomBridge.sweepAsyncToRing()
-                    BrowserDomBridge.runTickWithBudget waitEventLoopBudgetMs
-                    BrowserDomBridge.flushAndCollectConsole() |> ignore
-                    let domMutated = consumeBridgeMutationDirty tab
-                    let bridgeProcessed = processBridgeMessages tab
-                    asyncChanged || domMutated || bridgeProcessed
+                pumpVmAsync state |> waitFor
+                ensureVmFrameAsync state width height |> waitFor
 
-            let videoFrameReady () =
-                match Browser.VideoService.getFramebuffers() with
-                | Some frames when frames.Count > 0 -> true
-                | _ -> Browser.VideoService.hasDecodedFrame()
+            let videoFrameReady () = Platform.VideoDecode.hasDecodedFrame()
 
             match tryParseIntArg "--wait-video-frame" with
             | Some videoWaitMs when videoWaitMs > 0 ->
@@ -4730,8 +2740,7 @@ let run (argv: string array) longWasmTest coldWasm =
                 logStage "waitVideoFrame"
             | _ -> ()
 
-            // Optional wait for ready host async events before rendering. Page timer
-            // callbacks are opt-in via BROWSER_WAIT_EVENT_LOOP_BUDGET_MS.
+            // Optional wait for network completions and scheduled document turns before capture.
             let waitMs =
                 tryParseIntArg "--wait"
                 |> Option.defaultValue 50
@@ -4754,171 +2763,40 @@ let run (argv: string array) longWasmTest coldWasm =
                     | Some session ->
                         session.HasPendingWork
                         || (session.NextWakeDelayMs >= 0 && session.NextWakeDelayMs <= waitSoonTimerMs)
-                    | None when (getActiveTab state).VmDocument.IsSome -> false
-                    | None ->
-                        BrowserDomBridge.hasDueTimers()
-                        || BrowserDomBridge.hasPendingFetches()
-                        || BrowserDomBridge.hasPendingWebSocketEvents()
-                        || (waitSoonTimerMs > 0 && BrowserDomBridge.hasTimerDueWithin waitSoonTimerMs)
+                    | None -> false
                 let sleepForSoonTimer () =
                     match vmSession (getActiveTab state) with
                     | Some session when not session.HasPendingWork ->
                         let delay = session.NextWakeDelayMs
                         if delay > 0 && delay <= waitSoonTimerMs then Threading.Thread.Sleep(min 25 delay)
-                    | Some _ -> ()
-                    | None when (getActiveTab state).VmDocument.IsSome -> ()
-                    | None ->
-                        if not (BrowserDomBridge.hasDueTimers())
-                           && not (BrowserDomBridge.hasPendingFetches())
-                           && not (BrowserDomBridge.hasPendingWebSocketEvents()) then
-                            match BrowserDomBridge.nextTimerDueInMs() with
-                            | Some dueMs when dueMs > 0L && dueMs <= int64 waitSoonTimerMs ->
-                                Threading.Thread.Sleep(int (min 25L dueMs))
-                            | _ -> ()
-                while settleTicks < waitSettleTicks
-                      && hasSettleWork() do
-                    pumpBrowseWaitOnce() |> ignore
+                    | _ -> ()
+                while settleTicks < waitSettleTicks && hasSettleWork() do
+                    pumpBrowseWaitOnce()
                     settleTicks <- settleTicks + 1
                     sleepForSoonTimer()
-                // Wait for in-flight @font-face downloads so the screenshot reflects
-                // them rather than the fallback font (async loads race the render).
-                let fontWaitSw = System.Diagnostics.Stopwatch.StartNew()
-                while System.Threading.Volatile.Read(&pendingWebFontLoads.contents) > 0
-                      && fontWaitSw.ElapsedMilliseconds < 5000L do
-                    pumpBrowseWaitOnce() |> ignore
-                    Threading.Thread.Sleep(15)
-                // Final relayout so the render reflects late-loaded webfonts. The async
-                // font registration sets ContentDirty + clears the layout cache, but that
-                // can land just as the wait loop exits — renderFrame only paints the
-                // cached ContentCmds, so without this the screenshot keeps the fallback
-                // font that was measured before the webfont arrived.
-                updateContent state width height
             logStage "wait"
 
             if asyncDebugEnabled then
-                let tab = getActiveTab state
-                match tab.VmDocument with
+                match (getActiveTab state).VmDocument with
                 | Some owner ->
                     let diagnostics = owner.Enqueue((fun session -> session.RuntimeDiagnosticsAsync()), ignore)
                     waitFor diagnostics
                     for line in diagnostics.GetAwaiter().GetResult() do eprintfn "%s" line
-                    eprintfn "[browse-dom] unavailable: isolated VM document"
-                | None ->
-                    let microHead = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.MicrotaskQueueHead)
-                    let microTail = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.MicrotaskQueueTail)
-                    eprintfn "[browse-async] native=%s" (BrowserDomBridge.pendingWorkSummary())
-                    eprintfn "[browse-microtasks] head=0x%X tail=0x%X" microHead microTail
-                    eprintfn "[browse-dom] %s" (summarizeDom tab.DomRoot)
-                    eprintfn "[browse-dom-probe] %s"
-                        (match tryFindBodyProbe tab.DomRoot with | Some s -> s | None -> "<none>")
+                | None -> ()
 
             if browseDomSummaryDebugEnabled then
-                let tab = getActiveTab state
-                if tab.VmDocument.IsSome then
-                    eprintfn "[browse-dom-summary] unavailable: isolated VM document"
-                else
-                    eprintfn "[browse-dom-summary] %s" (summarizeDom tab.DomRoot)
-                    eprintfn "[browse-body-probe] %s"
-                        (match tryFindBodyProbe tab.DomRoot with | Some s -> s | None -> "<none>")
-                let entries =
-                    match vmSession tab with
-                    | Some session -> session.NetworkDiagnostics
-                    | None when tab.VmDocument.IsSome -> []
-                    | None -> BrowserDomBridge.takeNetworkLog()
+                let entries = (getActiveTab state).VmNetworkHistory
                 let networkSummary =
                     entries
                     |> List.map (fun n -> sprintf "%d:%d:%d:%s" n.Id n.Status n.BodySize n.Url)
                     |> fun entries -> String.Join(" | ", entries)
                 eprintfn "[browse-network-summary] %s" networkSummary
 
-            // Render (sync mode ensures images are loaded during paint)
+            // Capture the document after its frame barrier.
             let _fb0 = renderFrame "initial"
             logStage "renderFrameInitial"
 
-            // Completion symbol: a single deterministic line emitted once the
-            // screenshot is final. Reports webfont readiness so a caller (e.g. the
-            // parity harness) can tell the capture is complete AND that requested
-            // webfonts actually applied — applied=0 with requested>0 means the
-            // render is showing system fallbacks, not the page's fonts.
-            let facesRequested = System.Threading.Volatile.Read(&webFontsRequested.contents)
-            let wfPending = System.Threading.Volatile.Read(&pendingWebFontLoads.contents)
-            let facesRegistered, familiesApplied = Browser.FontCache.getWebFontStats()
-            printfn "RENDER-COMPLETE webfonts facesRequested=%d facesRegistered=%d familiesApplied=%d pending=%d"
-                facesRequested facesRegistered familiesApplied wfPending
-            if facesRequested > 0 && familiesApplied = 0 then
-                eprintfn "[browse] WARNING: %d webfont face(s) requested but no family applied — screenshot is using fallback fonts" facesRequested
-
-            // BROWSE_DUMP_DOM=<file>: the live DOM after the page settled (what scripts made of it),
-            // for comparing layout against the parsed source.
-            match System.Environment.GetEnvironmentVariable "BROWSE_DUMP_DOM", (getActiveTab state).DomRoot with
-            | path, _ when (getActiveTab state).VmDocument.IsSome && not (String.IsNullOrEmpty path) ->
-                invalidOp "BROWSE_DUMP_DOM is not available for isolated VM documents"
-            | path, Some domRoot when not (System.String.IsNullOrEmpty path) ->
-                System.IO.File.WriteAllText(path, Browser.MutableDom.serializeOuterHTML domRoot)
-                printfn "DOM written to %s" path
-            | _ -> ()
-            // BROWSE_GC_CENSUS=<file>: docs/GC-RENDERING-MEASUREMENT.md (measurement hook).
-            match System.Environment.GetEnvironmentVariable "BROWSE_GC_CENSUS" with
-            | null | "" -> ()
-            | censusPath ->
-                if (getActiveTab state).VmDocument.IsSome then
-                    invalidOp "BROWSE_GC_CENSUS cannot inspect an isolated VM document"
-                let tab = getActiveTab state
-                // BROWSE_GC_CENSUS_LITE=1: a page too big to price the layout cache or to relayout.
-                let lite = System.Environment.GetEnvironmentVariable "BROWSE_GC_CENSUS_LITE" = "1"
-                let rec walkDom (n: Browser.MutableDom.DomNode) (acc: ResizeArray<Browser.MutableDom.DomNode>) =
-                    acc.Add n
-                    for c in n.children do walkDom c acc
-                let nodes = ResizeArray<Browser.MutableDom.DomNode>()
-                tab.DomRoot |> Option.iter (fun r -> walkDom r nodes)
-                let elements = nodes |> Seq.filter (fun n -> match n.kind with Browser.MutableDom.ElementNode _ -> true | _ -> false) |> Seq.toArray
-                let textNodes = nodes |> Seq.filter (fun n -> match n.kind with Browser.MutableDom.TextNode _ -> true | _ -> false) |> Seq.length
-                let rec countBoxes (b: Browser.IncrementalLayout.MLayoutBox) (boxes: int64 ref) (texts: int64 ref) =
-                    boxes.Value <- boxes.Value + 1L
-                    if b.text.IsSome then texts.Value <- texts.Value + 1L
-                    for c in b.children do countBoxes c boxes texts
-                let boxes, texts = ref 0L, ref 0L
-                tab.LayoutRoot |> Option.iter (fun b -> countBoxes b boxes texts)
-                let mutable scrollAt = 0.0
-                let repaintScroll (_: int) =
-                    scrollAt <- (scrollAt + 120.0) % (max 1.0 (tab.ContentHeight - float height))
-                    tab.ContentScrollY.Value <- scrollAt
-                    markContentRepaintDirty tab
-                    paintExistingLayout state height
-                let restyle (count: int) (i: int) =
-                    if elements.Length > 0 then
-                        for k in 0 .. count - 1 do
-                            Browser.MutableDom.markDirty elements.[(i * 7919 + k * 104729) % elements.Length]
-                    tab.ContentDirty <- true
-                    updateContent state width height
-                GcMeasure.VmCensus.report censusPath url
-                    [ "dom", (tab.DomRoot :> obj)
-                      "stylesheet", (tab.Stylesheet :> obj)
-                      "layout", (tab.LayoutRoot :> obj)
-                      "layout-cache", (if lite then null else (tab.LayoutCache :> obj))
-                      "layout-boxmap", (tab.LayoutBoxMap :> obj)
-                      "display-list", (tab.ContentCmds :> obj)
-                      "source-text", ([ tab.CurrentHtml; tab.CurrentCss ] :> obj) ]
-                    [ "dom_nodes", int64 nodes.Count
-                      "elements", int64 elements.Length
-                      "text_nodes", int64 textNodes
-                      "layout_boxes", boxes.Value
-                      "text_boxes", texts.Value
-                      "content_height", int64 tab.ContentHeight ]
-                    [ "index-stylesheet", 3, (fun _ ->
-                        Browser.Cascade.indexStylesheetWithOrigins tab.Stylesheet Browser.Cascade.documentUaRuleCount Browser.Cascade.documentUserRuleCount |> ignore)
-                      "full-relayout", (if lite then 0 elif elements.Length > 5000 then 1 else 3), (fun _ ->
-                        tab.LayoutCache <- Map.empty
-                        tab.ContentDirty <- true
-                        updateContent state width height)
-                      "scroll-repaint", (if lite then 1 else 10), repaintScroll
-                      "restyle-1-node", (if lite then 0 elif elements.Length > 5000 then 1 else 6), restyle 1
-                      "restyle-20-nodes", (if lite then 0 elif elements.Length > 5000 then 1 else 6), restyle 20 ]
-                    (fun () ->
-                        let before = Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr)
-                                     - Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.YoungFromBase)
-                        int64 before, Js.Compile.Compile.forceMinorGcForTesting ())
-                printfn "GC-CENSUS written to %s" censusPath
+            printfn "RENDER-COMPLETE"
 
             // Process optional scroll commands
             let mutable scrollSteps = 0
@@ -4951,7 +2829,6 @@ let run (argv: string array) longWasmTest coldWasm =
                 let clicked = clickContentAtAsync state cx cy
                 waitFor clicked
                 if clicked.GetAwaiter().GetResult() then
-                    updateContent state width height
                     renderFrame (sprintf "click-%.0f-%.0f" cx cy) |> ignore
                 else
                     eprintfn "[browse] No link at click position"
@@ -4985,7 +2862,7 @@ let run (argv: string array) longWasmTest coldWasm =
             eprintfn "FAIL: %s" e
             1
 
-    // Render HTML files to PNG: --render file1.html file2.html ...
+    // Static rendering oracle (no page scripts): --render file1.html file2.html ...
     elif argv.Length > 1 && argv.[0] = "--render" then
         // Init image decoder for render mode (sync so images load before render)
         try Platform.ImageDecode.init ignore
@@ -5050,7 +2927,6 @@ let run (argv: string array) longWasmTest coldWasm =
     let height = 768
 
     let state = createBrowserState width height
-    if not App.EngineVm.isRequested then App.EngineProfiling.install()
 
     // Determine initial URL. Headful startup shows the window first, then lets
     // the window loop run the expensive navigation work.
@@ -5058,10 +2934,8 @@ let run (argv: string array) longWasmTest coldWasm =
         if argv.Length > 0 then argv.[0] else ""
 
     let defaultHtml = "<html><body><h1>Hello, Browser!</h1><p>Welcome to the web browser.</p></body></html>"
-    // With the VM and a URL to open, no welcome page: its document would take the spare worker
-    // that the URL's navigation, a moment later, would otherwise find ready (it then started a
-    // worker of its own, and the next spare comes only 5 s after a navigation).
-    if not (App.EngineVm.isRequested && initialUrl <> "") then
+    // When opening a URL, leave the spare worker for its navigation.
+    if initialUrl = "" then
         loadDocumentContent state "" defaultHtml
 
     // Create window
@@ -5082,13 +2956,6 @@ let run (argv: string array) longWasmTest coldWasm =
                     with _ -> None)
             if not files.IsEmpty && py >= 0.0 then
                 ignore (sendVmInput state tab (Browser.VmWire.DropFiles(px, py, files)))
-    // Scripts read and write form control state (`input.value`, `checked`) through the DOM ring.
-    Browser.DomCommandRing.formValueReader <- fun node ->
-        Map.tryFind node.id (getActiveTab state).FormValues
-    Browser.DomCommandRing.formValueWriter <- fun node value ->
-        if Browser.FormDomService.isCheckboxNode node || Browser.FormDomService.isRadioNode node then setCheckboxValue state node (value = "true")
-        else setFormValue state node.id value
-
     // Wire up chrome callbacks now that we have the state
     state.Callbacks <- makeChromeCallbacks state
 
@@ -5155,22 +3022,11 @@ let run (argv: string array) longWasmTest coldWasm =
             thread.Start()
     | None -> ()
 
-    // Start persistent image decoder worker
-    let resourceReady () =
-        state.DriverCompletions.Enqueue(fun () ->
-            let tab = getActiveTab state
-            if tab.VmDocument.IsNone then tab.ContentDirty <- true)
-        window.RequestRedraw()
-    Browser.ImageLoader.onResourceReady <- resourceReady
-    try Platform.ImageDecode.init resourceReady
+    // VM resource completions reach the document through its broker. The shell
+    // decoder callback only has to wake the driver so it can display new frames.
+    try Platform.ImageDecode.init ignore
     with ex -> eprintfn "[image-decode] init failed: %s (image decode disabled)" ex.Message
-
-    // Video sessions repaint through this callback once a decoder delivers frames (there is none yet).
-    Platform.VideoDecode.init (fun () ->
-        state.DriverCompletions.Enqueue(fun () ->
-            let tab = getActiveTab state
-            if tab.VmDocument.IsNone then markContentRepaintDirty tab)
-        window.RequestRedraw())
+    Platform.VideoDecode.init (fun () -> window.RequestRedraw())
 
     let mutable pendingNavigate : string option =
         if initialUrl <> "" then Some initialUrl else None
@@ -5198,31 +3054,11 @@ let run (argv: string array) longWasmTest coldWasm =
     let controlServer = new App.ControlServer.ControlServer()
     let captureScreenshot viewportOnly =
         try
-            let tab = getActiveTab state
-            if viewportOnly && tab.PdfViewer.IsNone then
-                // Content only, no chrome
-                let contentH = state.Height - int (Chrome.currentHeight ())
-                if tab.VmDocument.IsSome then
-                    let view = state.Width, contentH, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
-                    if tab.VmView <> Some view then tab.ContentDirty <- true
-                if tab.ContentDirty then updateContent state state.Width contentH
-                elif tab.ContentRepaintDirty then paintExistingLayout state contentH
-                let scrollY = tab.ContentScrollY.Peek()
-                let zoom = state.ZoomLevel
-                let sim = App.Sim.SimWindow.SimWindow(state.Width, contentH)
-                let canvasBg =
-                    if tab.VmDocument.IsSome then tab.VmBackground
-                    else tab.LayoutRoot |> Option.bind findCanvasBackground |> Option.defaultValue Color.white
-                let fb = sim.RenderSingle(fun _ _ ->
-                    let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
-                    [ Clear canvasBg; Group(m, 1.0, tab.ContentCmds) ])
-                App.Sim.ImageCompare.writePngToBytes fb
-            else
-                // Full window with chrome
-                let cmds = render state state.Width state.Height
-                let sim = App.Sim.SimWindow.SimWindow(state.Width, state.Height)
-                let fb = sim.RenderSingle(fun _ _ -> cmds)
-                App.Sim.ImageCompare.writePngToBytes fb
+            let width = state.Width
+            let height = if viewportOnly then vmViewportHeight state else state.Height
+            let sim = App.Sim.SimWindow.SimWindow(width, height)
+            let cmds = if viewportOnly then viewportCommands state width height else render state width height
+            sim.RenderSingle(fun _ _ -> cmds) |> App.Sim.ImageCompare.writePngToBytes
         with ex ->
             eprintfn "[screenshot] EXCEPTION: %s" (ex.ToString())
             raise ex
@@ -5231,7 +3067,7 @@ let run (argv: string array) longWasmTest coldWasm =
                             System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
         let rec schedule () =
             let tab = getActiveTab state
-            let width, height = state.Width, state.Height - int (Chrome.currentHeight ())
+            let width, height = state.Width, vmViewportHeight state
             let barrier = ensureVmFrameAsync state width height
             barrier.ContinueWith(Action<System.Threading.Tasks.Task>(fun finished ->
                 state.DriverCompletions.Enqueue(fun () ->
@@ -5242,7 +3078,7 @@ let run (argv: string array) longWasmTest coldWasm =
                     elif finished.IsFaulted then
                         completion.TrySetException(finished.Exception.GetBaseException()) |> ignore
                     else
-                        let view = state.Width, state.Height - int (Chrome.currentHeight ()), state.ZoomLevel,
+                        let view = state.Width, vmViewportHeight state, state.ZoomLevel,
                                    tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
                         match tab.VmDocument with
                         | Some owner when tab.VmView <> Some view || not tab.VmFrameReady || owner.IsBusy -> schedule()
@@ -5264,30 +3100,17 @@ let run (argv: string array) longWasmTest coldWasm =
         window.RequestRedraw())
     controlServer.GetUrlHandler <- Some (fun () -> (getActiveTab state).History.Current)
     controlServer.GetHtmlHandler <- Some (fun () -> (getActiveTab state).CurrentHtml)
-    controlServer.GetCssHandler <- Some (fun () -> (getActiveTab state).CurrentCss)
     controlServer.SetZoomHandler <- Some (fun level ->
         state.ZoomLevel <- max 0.2 (min 5.0 level)
-        let tab = getActiveTab state
-        tab.LayoutCache <- Map.empty
-        tab.ContentDirty <- true)
+        (getActiveTab state).ContentDirty <- true)
     controlServer.GetZoomHandler <- Some (fun () -> state.ZoomLevel)
     controlServer.SetScrollHandler <- Some (fun offset ->
         (getActiveTab state).ContentScrollY.Value <- offset)
     controlServer.GetScrollHandler <- Some (fun () -> (getActiveTab state).ContentScrollY.Peek())
-    controlServer.GetViewportHandler <- Some (fun () ->
-        let contentH = state.Height - int (Chrome.currentHeight ())
-        (state.Width, contentH))
+    controlServer.GetViewportHandler <- Some (fun () -> state.Width, vmViewportHeight state)
     controlServer.ClickHandler <- Some (fun (x, y) ->
         clickContentAtAsync state x y)
-    controlServer.KeyPressHandler <- Some (fun key ->
-        let tab = getActiveTab state
-        if tab.VmDocument.IsSome then pressKeyInPageAsync state key
-        else
-            let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
-            let edited = if keyDownAllowed then applyTextInputEdit state key else false
-            ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
-            window.RequestRedraw()
-            System.Threading.Tasks.Task.FromResult(keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.SelectionService.hasEditFocus ()))
+    controlServer.KeyPressHandler <- Some (pressKeyInPageAsync state)
     controlServer.PointerHandler <- Some (fun (cmdId, x, y) ->
         let event =
             match cmdId with
@@ -5311,13 +3134,7 @@ let run (argv: string array) longWasmTest coldWasm =
     let controlPumpThread =
         let thread = Threading.Thread(fun () ->
             while controlPumpRunning do
-                if controlServer.HasPendingCommands
-                   || (not App.EngineVm.isRequested
-                       && (BrowserDomBridge.hasPendingWebSocketEvents()
-                           || BrowserDomBridge.hasPendingFetches()
-                           || BrowserDomBridge.hasPendingMediaEvents()
-                           || BrowserDomBridge.hasDueTimers()
-                           || BrowserDomBridge.hasTimerDueWithin 16)) then
+                if controlServer.HasPendingCommands then
                     try window.RequestRedraw() with _ -> ()
                 Threading.Thread.Sleep(5))
         thread.IsBackground <- true
@@ -5335,55 +3152,9 @@ let run (argv: string array) longWasmTest coldWasm =
             drainVmCompletions state
             controlServer.ProcessCommands()
             runPendingNavigate()
-            // Sweep async completions into ring, run __tick() to dispatch
             let tab = getActiveTab state
-            if tab.VmDocument.IsNone then
-                App.EngineVm.activateDotNetWorld()
-                let asyncChanged = BrowserDomBridge.sweepAsyncToRing()
-                let shouldTickJs = asyncChanged || BrowserDomBridge.hasPendingWork()
-                if shouldTickJs then
-                    BrowserDomBridge.runTick()
-                    BrowserDomBridge.flushAndCollectConsole() |> ignore
-                    consumeBridgeMutationDirty tab |> ignore
-                    processBridgeMessages tab |> ignore
-                    syncDevTools state
-            else
-                ()
-            // Tick CSS animations/transitions
-            let animNow = animClock.Elapsed.TotalMilliseconds
-            let tab = getActiveTab state
-            let (hasActive, _, _) = Browser.Transition.tickAnimations tab.ActiveTransitions tab.ActiveAnimations animNow
-            if hasActive then
-                let requiresLayout = Browser.Transition.activeEffectsRequireLayout tab.ActiveTransitions tab.ActiveAnimations
-                let transitionProps =
-                    tab.ActiveTransitions
-                    |> Seq.collect (fun t -> t.EndStyle.Transition |> Option.defaultValue [] |> Seq.map (fun tr -> tr.Property))
-                    |> Seq.truncate 8
-                    |> String.concat ","
-                let layoutAnimNames =
-                    tab.ActiveAnimations
-                    |> Seq.filter (fun a -> a.RequiresLayout)
-                    |> Seq.map (fun a -> a.AnimationName)
-                    |> Seq.truncate 8
-                    |> String.concat ","
-                traceDirtySource (
-                    sprintf
-                        "activeEffects transitions=%d animations=%d requiresLayout=%b props=[%s] layoutAnimations=[%s]"
-                        tab.ActiveTransitions.Count
-                        tab.ActiveAnimations.Count
-                        requiresLayout
-                        transitionProps
-                        layoutAnimNames)
-                if requiresLayout then
-                    tab.ContentDirty <- true
-                else
-                    markContentRepaintDirty tab
-            // VIDEO: continuous repaint while any video is playing
-            if Platform.VideoDecode.hasPlayingSession() then
-                markContentRepaintDirty tab
-                window.RequestRedraw()
-            // Keep ticking while async work is pending (fetch, timers, websockets)
-            if tab.VmDocument.IsNone && BrowserDomBridge.hasPendingWork() then
+            if tab.VmDocument.IsSome && Platform.VideoDecode.hasPlayingSession() then
+                tab.ContentDirty <- true
                 window.RequestRedraw()
             render state w h))
 

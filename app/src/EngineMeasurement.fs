@@ -1,4 +1,4 @@
-/// Recorded, deterministic production-path interactions shared by the managed and VM drivers.
+/// Recorded, deterministic production-path interactions for the VM measurement.
 module App.EngineMeasurement
 
 open System
@@ -46,8 +46,7 @@ type Sample =
       Checkpoint: Checkpoint }
 
 type RunResult =
-    { Engine: string
-      Scenario: string
+    { Scenario: string
       Samples: Sample array
       Diagnostics: string array }
 
@@ -67,7 +66,6 @@ let FirstFrameMarker = "ENGINE_INTERACTIVE_FIRST_FRAME"
 let stepLabel = function
     | Resize(label, _, _) | Key(label, _) | Pointer(label, _, _, _)
     | Advance(label, _) | Complete(label, _) | Repaint label -> label
-
 
 let private utf8 (content: string) = Encoding.UTF8.GetBytes content
 
@@ -159,59 +157,43 @@ let private visible (checkpoint: Checkpoint) =
     checkpoint.Display, checkpoint.Pixels, checkpoint.Title,
     checkpoint.ContentWidth, checkpoint.ContentHeight, checkpoint.Background
 
-/// Fail on inert workload phases as well as on VM/.NET differences.
+/// Fail on incomplete samples and inert workload phases.
 let validateWorkload (scenario: Scenario) (result: RunResult) =
-    if result.Engine <> "dotnet" && result.Engine <> "vm" then failwithf "Unknown engine %s" result.Engine
     if result.Scenario <> scenario.Name then failwithf "Wrong scenario: %s" result.Scenario
     let expected = Array.append [| "open-to-first-frame" |] (scenario.Steps |> Array.map stepLabel)
     if result.Samples.Length <> expected.Length then
-        failwithf "%s/%s: expected %d samples, got %d" result.Engine scenario.Name expected.Length result.Samples.Length
+        failwithf "%s: expected %d samples, got %d" scenario.Name expected.Length result.Samples.Length
     for index in 0 .. expected.Length - 1 do
         let sample = result.Samples.[index]
         if sample.Phase <> expected.[index] then
-            failwithf "%s/%s: expected sample %s at %d, got %s" result.Engine scenario.Name expected.[index] index sample.Phase
+            failwithf "%s: expected sample %s at %d, got %s" scenario.Name expected.[index] index sample.Phase
         if Double.IsNaN sample.ElapsedMs || Double.IsInfinity sample.ElapsedMs || sample.ElapsedMs < 0.0 then
-            failwithf "Invalid elapsed time at %s/%s" result.Engine sample.Phase
+            failwithf "Invalid elapsed time at %s/%s" scenario.Name sample.Phase
         if sample.ParentManagedAllocatedBytes < 0L || sample.ChildManagedAllocatedBytes < 0L
            || sample.MinorCollections < 0L || sample.FullCollections < 0L then
-            failwithf "Invalid counter at %s/%s" result.Engine sample.Phase
+            failwithf "Invalid counter at %s/%s" scenario.Name sample.Phase
         if isNull sample.Checkpoint.Display || sample.Checkpoint.Display.Length = 0
            || isNull sample.Checkpoint.Pixels || sample.Checkpoint.Pixels.Length = 0
            || isNull sample.Checkpoint.Title || isNull sample.Checkpoint.Background
            || isNull sample.Checkpoint.ShellEffects then
-            failwithf "Incomplete checkpoint at %s/%s" result.Engine sample.Phase
+            failwithf "Incomplete checkpoint at %s/%s" scenario.Name sample.Phase
         if index > 0 then
             let prior = result.Samples.[index - 1].Checkpoint
             let current = sample.Checkpoint
             match scenario.Steps.[index - 1] with
             | Repaint _ when visible prior <> visible current ->
-                failwithf "Cached repaint altered the frame at %s/%s" result.Engine sample.Phase
+                failwithf "Cached repaint altered the frame at %s/%s" scenario.Name sample.Phase
             | Resize _ when prior.ContentWidth = current.ContentWidth && prior.Display = current.Display
                             && prior.Pixels = current.Pixels ->
-                failwithf "Resize did not change layout/frame at %s/%s" result.Engine sample.Phase
+                failwithf "Resize did not change layout/frame at %s/%s" scenario.Name sample.Phase
             | Key _ | Advance _ | Complete _
                 when prior.Title = current.Title
                      || (prior.Display = current.Display && prior.Pixels = current.Pixels) ->
-                failwithf "Expected visible scripted mutation at %s/%s" result.Engine sample.Phase
+                failwithf "Expected visible scripted mutation at %s/%s" scenario.Name sample.Phase
             | Pointer(_, Up, _, _) ->
                 if index < 2 then failwith "Pointer Up requires preceding Down and Move samples"
                 let beforeClick = result.Samples.[index - 2].Checkpoint
                 if beforeClick.Title = current.Title
                    || (beforeClick.Display = current.Display && beforeClick.Pixels = current.Pixels) then
-                    failwithf "Pointer click did not visibly mutate the page at %s/%s" result.Engine sample.Phase
+                    failwithf "Pointer click did not visibly mutate the page at %s/%s" scenario.Name sample.Phase
             | _ -> ()
-
-let compare (scenario: Scenario) (dotnet: RunResult) (vm: RunResult) =
-    validateWorkload scenario dotnet
-    validateWorkload scenario vm
-    if dotnet.Engine <> "dotnet" || vm.Engine <> "vm" then failwith "Worker engine identities do not match requested engines"
-    for index in 0 .. dotnet.Samples.Length - 1 do
-        let a = dotnet.Samples.[index]
-        let b = vm.Samples.[index]
-        if a.Checkpoint <> b.Checkpoint then
-            failwithf "Checkpoint mismatch %s/%s (sample %d): display=%b pixels=%b title=%b geometry=%b background=%b shell=%b"
-                scenario.Name a.Phase index (a.Checkpoint.Display = b.Checkpoint.Display)
-                (a.Checkpoint.Pixels = b.Checkpoint.Pixels) (a.Checkpoint.Title = b.Checkpoint.Title)
-                (a.Checkpoint.ContentWidth = b.Checkpoint.ContentWidth && a.Checkpoint.ContentHeight = b.Checkpoint.ContentHeight)
-                (a.Checkpoint.Background = b.Checkpoint.Background)
-                (a.Checkpoint.ShellEffects = b.Checkpoint.ShellEffects)
