@@ -102,6 +102,9 @@ let createTextNode (ctx: VmDom.Context) (self: DomNode) (data: string) =
 let createComment (ctx: VmDom.Context) (self: DomNode) (data: string) =
     VmDom.withOwner ctx self (fun () -> MutableDom.createComment ctx.Factory data)
 
+/// createRange (DOM §4.5): a Range collapsed at (this document, 0).
+let createRange (self: DomNode) : JsValue = JsInterop.ofShared (AbstractRange.newRange self)
+
 let createAttribute (self: DomNode) (localName: string) : JsValue =
     if not (validName false localName) then invalidName<unit> localName
     let name = if isHtmlDocument self then localName.ToLowerInvariant() else localName

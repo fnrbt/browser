@@ -1943,6 +1943,32 @@ let private hit (doc: Document) vx vy =
              elif doc.Selecting then if localText.IsSome then localText else nearestText
              else None)
 
+/// document.elementFromPoint (CSSOM View): the element hit at viewport point (x, y), None
+/// outside the viewport. A text hit is its parent element; an element in a shadow tree is
+/// retargeted to the host in the document's tree.
+let elementFromPoint (doc: Document) (x: float) (y: float) : DomNode option =
+    if x < 0.0 || y < 0.0 || x >= doc.ViewWidth || y >= doc.ViewHeight then None
+    else
+        ensureLayout "geometry" doc |> ignore
+        let node, _ = hit doc x y
+        let rec element (n: DomNode option) =
+            match n with
+            | Some n ->
+                match n.kind with
+                | ElementNode (tag, _, _, _) when not (tag.StartsWith("#", System.StringComparison.Ordinal)) -> Some n
+                | _ -> element n.parent
+            | None -> None
+        let rec retarget (n: DomNode) =
+            match MutableDom.shadowRootOf n with
+            | Some root ->
+                match root.parent with
+                | Some host -> retarget host
+                | None -> n
+            | None -> n
+        match element node with
+        | Some n -> Some (retarget n)
+        | None -> doc.Root |> Some
+
 let private sameNode a b =
     match a, b with Some (x: MutableDom.DomNode), Some (y: MutableDom.DomNode) -> x.id = y.id | None, None -> true | _ -> false
 

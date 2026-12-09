@@ -44,6 +44,17 @@ type MutationRecordState = {
     mutable RemovedList: JsValue option
 }
 
+/// A Range (DOM §5.5): its start and end boundary points. Not live: a later mutation does not
+/// move them (DOM's removing / insertion steps for ranges are not run), so an offset can come to
+/// lie past its node's length; the members clamp it where they read it.
+[<SharedJsObject>]
+type RangeState = {
+    mutable StartNode: DomNode
+    mutable StartOffset: int64
+    mutable EndNode: DomNode
+    mutable EndOffset: int64
+}
+
 type ResizeBoxOption = ContentBox | BorderBox | DevicePixelContentBox
 
 type ResizeObservation = {

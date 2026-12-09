@@ -2819,6 +2819,51 @@ let private testAttributeOrderAndHostSelectors () =
         let expectedHost = "3 t1=7 t2=7 t3=7 t4=auto t5=7 t6=7"
         order = expectedOrder && host = expectedHost, order + " / " + host)
 
+let private testElementFromPoint () =
+    test "document.elementFromPoint / elementsFromPoint hit-test the layout (positioned boxes, shadow hosts, outside the viewport)" (fun () ->
+        // Missing: reddit's ad overlap check threw on every feed post.
+        let html = """<html><body style="margin:0"><div id="a" style="width:100px;height:50px;background:#eee">text<span id="s">in</span></div>
+            <div id="b" style="position:absolute;left:20px;top:10px;width:30px;height:30px"></div><x-h id="h" style="display:block;height:40px"></x-h><script>
+            customElements.define('x-h', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = '<p id="in" style="margin:0;height:40px">i</p>'; } });
+            </script></body></html>"""
+        OnVm.openPage 400 300 "https://example.test/" html
+        let value =
+            pageEvalString """(function () { var id = function (e) { return e ? (e.id || e.tagName) : String(e); };
+                return ['5,5', '25,15', '90,40', '10,70', '350,95', '-1,5', '5000,5'].map(function (p) { var xy = p.split(',').map(Number);
+                  return p + '=' + id(document.elementFromPoint(xy[0], xy[1])); }).join(' ') + ' | ' + document.elementsFromPoint(5, 5).map(id).join(','); })()"""
+        value = "5,5=a 25,15=b 90,40=a 10,70=h 350,95=HTML -1,5=null 5000,5=null | a,BODY,HTML", value)
+
+let private testRange () =
+    test "Range: boundary points, toString, clone/extract/delete contents, insertNode, createContextualFragment (as Chrome)" (fun () ->
+        // document.createRange was missing: reddit's shreddit-page-meta failed to upgrade.
+        let html = """<html><body><div id="r"><p id="p1">Hello <b>bold</b> world</p><p id="p2">Second para</p></div><script>
+const out = [];
+const r = document.getElementById('r'), p1 = document.getElementById('p1'), p2 = document.getElementById('p2');
+const t1 = p1.firstChild, t2 = p2.firstChild;
+let rg = document.createRange();
+out.push('init ' + (rg.startContainer === document) + rg.startOffset + rg.collapsed + (rg instanceof Range) + (rg instanceof AbstractRange));
+rg.setStart(t1, 2); rg.setEnd(t2, 6);
+out.push('str=' + JSON.stringify(rg.toString()) + ' common=' + rg.commonAncestorContainer.id);
+const frag = rg.cloneContents();
+out.push('clone=' + frag.childNodes.length + ':' + [...frag.childNodes].map(n => n.nodeName + '[' + n.textContent + ']').join(','));
+out.push('cmp=' + rg.comparePoint(t1, 0) + ',' + rg.comparePoint(t1, 4) + ',' + rg.comparePoint(t2, 9) + ' in=' + rg.isPointInRange(t1, 3) + ' int=' + rg.intersectsNode(p2) + ',' + rg.intersectsNode(document.body));
+const r2 = rg.cloneRange(); r2.collapse(true); out.push('cbp=' + rg.compareBoundaryPoints(Range.START_TO_START, r2) + ',' + rg.compareBoundaryPoints(Range.END_TO_END, r2));
+const ex = rg.extractContents();
+out.push('ex=' + ex.childNodes.length + ' left=' + r.innerHTML + ' collapsed=' + rg.collapsed + ' at=' + rg.startContainer.nodeName + rg.startOffset);
+const r3 = new Range(); r3.selectNodeContents(p1); out.push('sel=' + r3.endOffset + ' ' + JSON.stringify(r3.toString()));
+r3.setStart(p1.firstChild, 1); r3.collapse(true); const em = document.createElement('em'); em.textContent = 'X'; r3.insertNode(em);
+out.push('ins=' + p1.innerHTML + ' end=' + r3.endContainer.nodeName + r3.endOffset);
+const r4 = document.createRange(); r4.selectNode(em); r4.deleteContents(); out.push('del=' + p1.innerHTML);
+const f = document.createRange().createContextualFragment('<x-a k="1"></x-a><p>t</p>');
+out.push('ccf=' + f.childNodes.length + f.firstChild.nodeName + f.firstChild.getAttribute('k'));
+try { rg.setStart(t1, 99); } catch (e) { out.push('err=' + e.name); }
+window.rangeResult = out.join(' | ');
+</script></body></html>"""
+        OnVm.openPage 400 300 "https://example.test/" html
+        let value = pageEvalString "String(window.rangeResult)"
+        let expected = """init true0truetruetrue | str="llo bold worldSecond" common=r | clone=2:P[llo bold world],P[Second] | cmp=-1,0,1 in=true int=true,true | cbp=0,1 | ex=2 left=<p id="p1">He</p><p id="p2"> para</p> collapsed=true at=DIV1 | sel=1 "He" | ins=H<em>X</em>e end=P2 | del=He | ccf=2X-A1 | err=IndexSizeError"""
+        value = expected, value)
+
 let private testModernDomSyncTextBufferChainsOnly () =
     test "DOM queries and navigation preserve long Unicode inputs" (fun () ->
         let html = "<html><body><div id='root'></div></body></html>"
@@ -10457,6 +10502,8 @@ let runAll () =
     testDeclarativeShadowRoot()
     testModuleTopLevelAwait()
     testAttributeOrderAndHostSelectors()
+    testElementFromPoint()
+    testRange()
 
     printfn ""
     printfn "--- Keyboard Shortcuts ---"

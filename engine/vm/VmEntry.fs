@@ -786,6 +786,7 @@ module private DocumentJs =
           InvalidateLayout = VmDocument.invalidateLayout doc
           ElementCreated = VmDocument.elementCreated doc
           Layout = fun node -> prepareLayout doc; VmDocument.layoutNode doc node
+          ElementFromPoint = fun x y -> prepareLayout doc; VmDocument.elementFromPoint doc x y
           IntersectionBoxes = fun ids -> (doc.ViewWidth, doc.ViewHeight), VmDocument.intersectionBoxes doc ids
           ComputedStyle = fun node name -> prepareLayout doc; VmDocument.computedStyle doc node name
           ImageState = fun node -> imageStateFor doc (selectedImage doc node)

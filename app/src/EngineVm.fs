@@ -348,7 +348,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                     else eprintfn "[page-console] Uncaught %s (%s)" message source
                 | PageConsoleLine.Stack first -> eprintfn "[page-console]   stack: %s" first
             if carriedConsole.Count = 128 then carriedConsole.Dequeue() |> ignore
-            carriedConsole.Enqueue(if line.Length > 1024 then line.Substring(0, 1024) else line)
+            carriedConsole.Enqueue(if line.Length > 8192 then line.Substring(0, 8192) else line)
         for entry in App.BrowserDomBridge.takeNetworkLogUpdates() do
             if carriedNetwork.Count = 128 then carriedNetwork.Dequeue() |> ignore
             carriedNetwork.Enqueue entry

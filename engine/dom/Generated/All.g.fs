@@ -8,6 +8,7 @@ open Browser.DomBindings
 /// extends MouseEvent, in UI Events).
 let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     Dom.installAbortController realm ctx
+    Dom.installAbstractRange realm ctx
     FileAPI.installBlob realm ctx
     Cssom.installCSSRule realm ctx
     Cssom.installCSSRuleList realm ctx
@@ -55,6 +56,7 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     IndexedDB.installIDBVersionChangeEvent realm ctx
     Html.installMessageEvent realm ctx
     Dom.installNode realm ctx
+    Dom.installNodeRange realm ctx
     Html.installPageTransitionEvent realm ctx
     Html.installPopStateEvent realm ctx
     Xhr.installProgressEvent realm ctx
@@ -75,6 +77,7 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     Uievents.installInputEvent realm ctx
     Uievents.installKeyboardEvent realm ctx
     Pointerevents.installMouseEvent realm ctx
+    Dom.installRange realm ctx
     Dom.installComment realm ctx
     Html.installDragEvent realm ctx
     Html.installHTMLElement realm ctx

@@ -16,6 +16,19 @@ let installAbortController (realm: Binding.Realm) (ctx: VmDom.Context) =
         Browser.DomImpl.AbortController.abort (Binding.receiverOf "AbortController" Browser.DomImpl.AbortController.receiver this) a0
         JsInterop.undefined ())
 
+let installAbstractRange (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "AbstractRange" None 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "startOffset"
+        (fun this -> Binding.ofInt64 (Browser.DomImpl.AbstractRange.get_startOffset (Binding.receiverOf "AbstractRange" Browser.DomImpl.AbstractRange.receiver this)))
+        None
+    Binding.attribute realm target "endOffset"
+        (fun this -> Binding.ofInt64 (Browser.DomImpl.AbstractRange.get_endOffset (Binding.receiverOf "AbstractRange" Browser.DomImpl.AbstractRange.receiver this)))
+        None
+    Binding.attribute realm target "collapsed"
+        (fun this -> JsInterop.ofBoolean (Browser.DomImpl.AbstractRange.get_collapsed (Binding.receiverOf "AbstractRange" Browser.DomImpl.AbstractRange.receiver this)))
+        None
+
 let installDOMTokenList (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "DOMTokenList" None 0 (None)
     ctx |> ignore
@@ -396,6 +409,16 @@ let installNode (realm: Binding.Realm) (ctx: VmDom.Context) =
         Binding.requireArgumentCount "Node" "removeChild" 1 argc
         JsInterop.ofShared (Reactions.scope (fun () -> Browser.DomImpl.Node.removeChild (Binding.receiver "Node" Binding.anyNode this) (Binding.toNode "Node" Binding.anyNode a0))))
 
+let installNodeRange (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "NodeRange" (Some "AbstractRange") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "startContainer"
+        (fun this -> JsInterop.ofShared (Browser.DomImpl.NodeRange.get_startContainer (Binding.receiverOf "NodeRange" Browser.DomImpl.NodeRange.receiver this)))
+        None
+    Binding.attribute realm target "endContainer"
+        (fun this -> JsInterop.ofShared (Browser.DomImpl.NodeRange.get_endContainer (Binding.receiverOf "NodeRange" Browser.DomImpl.NodeRange.receiver this)))
+        None
+
 let installAttr (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "Attr" (Some "Node") 0 (None)
     ctx |> ignore
@@ -514,6 +537,9 @@ let installDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.operation2 realm target "createAttributeNS" 2 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "Document" "createAttributeNS" 2 argc
         Browser.DomImpl.Document.createAttributeNS (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toNullableString a0) (Binding.toDOMString a1))
+    Binding.operation0 realm target "createRange" 0 (fun this argc ->
+        argc |> ignore
+        Browser.DomImpl.Document.createRange (Binding.receiver "Document" Browser.DomImpl.Document.is this))
     Binding.attribute realm target "onfullscreenchange"
         (fun this -> ignore (Binding.receiver "Document" Browser.DomImpl.Document.is this); Events.getHandler this "fullscreenchange")
         (Some (fun this value -> ignore (Binding.receiver "Document" Browser.DomImpl.Document.is this); Events.setHandler this "fullscreenchange" value))
@@ -1096,6 +1122,96 @@ let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.Element.get_assignedSlot (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
         None
 
+let installRange (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "Range" (Some "NodeRange") 0 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.Range.construct ctx ()))))
+    ctx |> ignore
+    Binding.attribute realm target "commonAncestorContainer"
+        (fun this -> JsInterop.ofShared (Browser.DomImpl.Range.get_commonAncestorContainer (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this)))
+        None
+    Binding.operation2 realm target "setStart" 2 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "Range" "setStart" 2 argc
+        Browser.DomImpl.Range.setStart (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0) (Binding.toUnsignedLong a1)
+        JsInterop.undefined ())
+    Binding.operation2 realm target "setEnd" 2 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "Range" "setEnd" 2 argc
+        Browser.DomImpl.Range.setEnd (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0) (Binding.toUnsignedLong a1)
+        JsInterop.undefined ())
+    Binding.operation1 realm target "setStartBefore" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Range" "setStartBefore" 1 argc
+        Browser.DomImpl.Range.setStartBefore (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0)
+        JsInterop.undefined ())
+    Binding.operation1 realm target "setStartAfter" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Range" "setStartAfter" 1 argc
+        Browser.DomImpl.Range.setStartAfter (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0)
+        JsInterop.undefined ())
+    Binding.operation1 realm target "setEndBefore" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Range" "setEndBefore" 1 argc
+        Browser.DomImpl.Range.setEndBefore (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0)
+        JsInterop.undefined ())
+    Binding.operation1 realm target "setEndAfter" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Range" "setEndAfter" 1 argc
+        Browser.DomImpl.Range.setEndAfter (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0)
+        JsInterop.undefined ())
+    Binding.operation1 realm target "collapse" 0 (fun this argc a0 ->
+        argc |> ignore
+        Browser.DomImpl.Range.collapse (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (let v = a0 in if Binding.isUndefined v then false else (JsInterop.toBoolean v))
+        JsInterop.undefined ())
+    Binding.operation1 realm target "selectNode" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Range" "selectNode" 1 argc
+        Browser.DomImpl.Range.selectNode (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0)
+        JsInterop.undefined ())
+    Binding.operation1 realm target "selectNodeContents" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Range" "selectNodeContents" 1 argc
+        Browser.DomImpl.Range.selectNodeContents (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0)
+        JsInterop.undefined ())
+    Binding.constant realm target "START_TO_START" (JsInterop.ofNumber 0.0)
+    Binding.constant realm target "START_TO_END" (JsInterop.ofNumber 1.0)
+    Binding.constant realm target "END_TO_END" (JsInterop.ofNumber 2.0)
+    Binding.constant realm target "END_TO_START" (JsInterop.ofNumber 3.0)
+    Binding.operation2 realm target "compareBoundaryPoints" 2 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "Range" "compareBoundaryPoints" 2 argc
+        JsInterop.ofInt (Browser.DomImpl.Range.compareBoundaryPoints (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toUnsignedShort a0) a1))
+    Binding.operation0 realm target "deleteContents" 0 (fun this argc ->
+        argc |> ignore
+        Reactions.scope (fun () -> Browser.DomImpl.Range.deleteContents ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this))
+        JsInterop.undefined ())
+    Binding.operation0 realm target "extractContents" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofShared (Reactions.scope (fun () -> Browser.DomImpl.Range.extractContents ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this))))
+    Binding.operation0 realm target "cloneContents" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofShared (Reactions.scope (fun () -> Browser.DomImpl.Range.cloneContents ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this))))
+    Binding.operation1 realm target "insertNode" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Range" "insertNode" 1 argc
+        Reactions.scope (fun () -> Browser.DomImpl.Range.insertNode ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0))
+        JsInterop.undefined ())
+    Binding.operation1 realm target "surroundContents" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Range" "surroundContents" 1 argc
+        Reactions.scope (fun () -> Browser.DomImpl.Range.surroundContents ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0))
+        JsInterop.undefined ())
+    Binding.operation0 realm target "cloneRange" 0 (fun this argc ->
+        argc |> ignore
+        Browser.DomImpl.Range.cloneRange (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this))
+    Binding.operation0 realm target "detach" 0 (fun this argc ->
+        argc |> ignore
+        Browser.DomImpl.Range.detach (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this)
+        JsInterop.undefined ())
+    Binding.operation2 realm target "isPointInRange" 2 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "Range" "isPointInRange" 2 argc
+        JsInterop.ofBoolean (Browser.DomImpl.Range.isPointInRange (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0) (Binding.toUnsignedLong a1)))
+    Binding.operation2 realm target "comparePoint" 2 (fun this argc a0 a1 ->
+        Binding.requireArgumentCount "Range" "comparePoint" 2 argc
+        JsInterop.ofInt (Browser.DomImpl.Range.comparePoint (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0) (Binding.toUnsignedLong a1)))
+    Binding.operation1 realm target "intersectsNode" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Range" "intersectsNode" 1 argc
+        JsInterop.ofBoolean (Browser.DomImpl.Range.intersectsNode (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0)))
+    Binding.operation0 realm target "toString" 0 (fun this argc ->
+        argc |> ignore
+        JsInterop.ofString (Browser.DomImpl.Range.toString (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this)))
+    Binding.operation1 realm target "createContextualFragment" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "Range" "createContextualFragment" 1 argc
+        JsInterop.ofShared (Reactions.scope (fun () -> Browser.DomImpl.Range.createContextualFragment ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) a0)))
+
 let installComment (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "Comment" (Some "CharacterData") 0 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.Comment.construct ctx (let v = (Binding.arg args 0) in if Binding.isUndefined v then "" else (Binding.toDOMString v))))))
     ctx |> ignore
@@ -1116,6 +1232,7 @@ let installText (realm: Binding.Realm) (ctx: VmDom.Context) =
 /// Installs the interfaces of this specification, parents first.
 let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installAbortController realm ctx
+    installAbstractRange realm ctx
     installDOMTokenList realm ctx
     installEvent realm ctx
     installEventTarget realm ctx
@@ -1127,11 +1244,13 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installAbortSignal realm ctx
     installCustomEvent realm ctx
     installNode realm ctx
+    installNodeRange realm ctx
     installAttr realm ctx
     installCharacterData realm ctx
     installDocument realm ctx
     installDocumentFragment realm ctx
     installDocumentType realm ctx
     installElement realm ctx
+    installRange realm ctx
     installComment realm ctx
     installText realm ctx

@@ -21,6 +21,7 @@ NonElementParentNode.fs
 ParentNode.fs
 WindowOrWorkerGlobalScope.fs
 AbortController.fs
+AbstractRange.fs
 Blob.fs
 CSSRule.fs
 CSSRuleList.fs
@@ -60,6 +61,7 @@ IDBDatabase.fs
 IDBRequest.fs
 IDBTransaction.fs
 Node.fs
+NodeRange.fs
 Window.fs
 Attr.fs
 CharacterData.fs
@@ -71,6 +73,7 @@ FocusEvent.fs
 IDBOpenDBRequest.fs
 KeyboardEvent.fs
 MouseEvent.fs
+Range.fs
 Comment.fs
 HTMLElement.fs
 SVGElement.fs

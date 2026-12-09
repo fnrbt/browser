@@ -24,6 +24,7 @@ type Context = {
     InvalidateLayout: DomNode -> unit
     ElementCreated: DomNode -> unit
     Layout: DomNode -> float * float * float * float
+    ElementFromPoint: float -> float -> DomNode option
     IntersectionBoxes: Set<int> -> (float * float) * Map<int, VmDocument.ClientBox list>
     ComputedStyle: DomNode -> string -> string
     ImageState: DomNode -> int64
@@ -614,6 +615,8 @@ let createOperations (ctx: Context) : JsValue =
     add "layout" 1 (fun args ->
         let x, y, width, height = ctx.Layout (element ctx args 0)
         jsRect { x = x; y = y; width = width; height = height })
+    add "elementFromPoint" 2 (fun args ->
+        jsOptional (ctx.ElementFromPoint (JsInterop.toNumber (arg args 0)) (JsInterop.toNumber (arg args 1))))
     add "documentWrite" 2 (fun args ->
         let doc = document ctx args 0
         if not (obj.ReferenceEquals(doc, ctx.Document)) then
