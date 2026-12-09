@@ -303,10 +303,14 @@ let private parseTag (state: LexerState) =
         failwithf "Expected '<' at position %d" state.Pos
     state.Pos <- state.Pos + 1
     if state.Pos < length && input.[state.Pos] = '?' then
-        // XML processing instruction (<?xml ... ?>), skip to ?>
-        let endIndex = input.IndexOf("?>", state.Pos)
-        state.Pos <- if endIndex >= 0 then endIndex + 2 else length
-        TText ""  // Emit empty text (will be filtered)
+        // "<?" starts a bogus comment (HTML §13.2.5.6): its data is the text from the '?' up to
+        // the first '>'. Lit marks child parts with "<?lit$N$>" and finds them by that data; skipping
+        // to "?>" swallowed the rest of each template.
+        let bodyStart = state.Pos
+        let endIndex = input.IndexOf('>', state.Pos)
+        let body = if endIndex >= 0 then input.Substring(bodyStart, endIndex - bodyStart) else input.Substring(bodyStart)
+        state.Pos <- if endIndex >= 0 then endIndex + 1 else length
+        TComment body
     elif state.Pos < length && input.[state.Pos] = '!' then
         // HTML comment (<!-- ... -->) → keep as a Comment node; CDATA → text.
         if state.Pos + 2 < length && input.[state.Pos + 1] = '-' && input.[state.Pos + 2] = '-' then

@@ -4952,13 +4952,44 @@ let private registeredCustomFallback (registrations: Map<string, CustomPropertyR
 
 /// The base shared by every tag under this parent. Start with the persistent initial map
 /// instead of inserting all its non-inherited properties again for every new child tag.
-let private initialAndInherited (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) : Map<string, Value> =
+let private initialAndInheritedFromInitial (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) : Map<string, Value> =
     let mutable layer = initialValues
     for KeyValue(prop, value) in parentStyle do
         if (prop.StartsWith("--") && not (Map.containsKey prop registrations))
            || Set.contains prop inheritedProperties then
             layer <- Map.add prop value layer
     // Registered properties inherit only if requested; otherwise they start at initial-value.
+    for KeyValue(name, reg) in registrations do
+        match Map.tryFind name parentStyle, reg.InitialValue with
+        | Some pv, _ when reg.Inherits -> layer <- Map.add name pv layer
+        | _, Some iv -> layer <- Map.add name iv layer
+        | _ -> ()
+    layer
+
+/// The same layer built down from the parent: a computed style holds every property of
+/// `initialValues` (it was built on them), so keeping the parent's map and setting back only its
+/// non-inherited properties gives the same map. A page's inherited custom properties (reddit:
+/// design tokens on every element) are then shared, not inserted again for every parent. A parent
+/// map without every initial property (none is computed so, but a caller may pass one) takes the
+/// path from the initial values.
+let private initialAndInherited (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) : Map<string, Value> =
+    if parentStyle.Count < initialValues.Count then initialAndInheritedFromInitial registrations parentStyle else
+    let mutable layer = parentStyle
+    let mutable complete = true
+    let mutable initialSeen = 0
+    for KeyValue(prop, value) in parentStyle do
+        if prop.StartsWith("--") then
+            // An unregistered custom property inherits; a registered one is set below.
+            if Map.containsKey prop registrations then layer <- Map.remove prop layer
+        elif Set.contains prop inheritedProperties then
+            if Map.containsKey prop initialValues then initialSeen <- initialSeen + 1
+        else
+            match Map.tryFind prop initialValues with
+            | Some initial ->
+                initialSeen <- initialSeen + 1
+                if not (obj.ReferenceEquals(value, initial)) && value <> initial then layer <- Map.add prop initial layer
+            | None -> layer <- Map.remove prop layer
+    if initialSeen <> initialValues.Count then initialAndInheritedFromInitial registrations parentStyle else
     for KeyValue(name, reg) in registrations do
         match Map.tryFind name parentStyle, reg.InitialValue with
         | Some pv, _ when reg.Inherits -> layer <- Map.add name pv layer

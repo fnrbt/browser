@@ -1545,7 +1545,24 @@ let layoutNode (doc: Document) (node: DomNode) : float * float * float * float =
 
 /// Resolve styles along the target's ancestry without constructing boxes. Selector
 /// projections are shared within this read, not retained across DOM mutations.
+/// Styles computed by reads after a layout for nodes the layout has no box for (display:none
+/// subtrees, unslotted light children), by node id. Valid while the layout cache, the selector
+/// state and the media environment are the ones it was filled under: the layout cache is a new
+/// map after every layout, and a DOM change makes layout not current (no read uses this then).
+let mutable private readStyleMemo : (obj * int * obj * Dictionary<int, Map<string, CssParser.Value>>) option = None
+
+let private readStylesFor (doc: Document) =
+    let state = doc.Factory.hooks.selectorStateVersion
+    let media = Cascade.getMediaEnvironment ()
+    match readStyleMemo with
+    | Some (cache, s, m, memo) when obj.ReferenceEquals(cache, doc.Cache) && s = state && obj.ReferenceEquals(m, media) -> memo
+    | _ ->
+        let memo = Dictionary<int, Map<string, CssParser.Value>>()
+        readStyleMemo <- Some (box doc.Cache, state, box media, memo)
+        memo
+
 let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) layoutCurrent (target: DomNode) =
+    let memo = if layoutCurrent then Some (readStylesFor doc) else None
     let deep = Cascade.stylesheetUsesHas doc.Sheet || Cascade.siblingReadsChildren doc.Sheet
     let projections = Dictionary<int, Dom.Node>()
     let rec project (node: DomNode) =
@@ -1611,7 +1628,13 @@ let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) la
             let computed =
                 match (if layoutCurrent then Map.tryFind node.id doc.Cache else None) with
                 | Some entry -> entry.box.computed
-                | None -> Cascade.computeElementStyleIndexed ctx indexed elem parentComputed (Some node.interactiveState) sibling (Some context) []
+                | None ->
+                    match memo with
+                    | Some m when m.ContainsKey node.id -> m.[node.id]
+                    | _ ->
+                        let computed = Cascade.computeElementStyleIndexed ctx indexed elem parentComputed (Some node.interactiveState) sibling (Some context) []
+                        match memo with Some m -> m.[node.id] <- computed | None -> ()
+                        computed
             if rest.IsEmpty then computed else
             let style = Cascade.valueToStyle ctx computed
             let lh = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
@@ -1627,7 +1650,9 @@ let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) la
             else path.Length
         trace ("style-read-path node=" + traceNode target + " cascades=" + string cascades)
     | None -> ()
-    compute Map.empty ctx [] [] path
+    match memo with
+    | Some m when m.ContainsKey target.id -> m.[target.id]
+    | _ -> compute Map.empty ctx [] [] path
 
 let private paddingSide = function
     | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" -> true

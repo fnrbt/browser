@@ -664,12 +664,12 @@ let private domDumpScript = """(() => {
   const out = [];
   const short = (s, n) => { s = String(s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n) + '...' : s; };
   const num = v => Math.round(v);
-  // A budget below the worker's 30 s operation timeout; the summary line says where time went.
-  const start = performance.now(), deadline = start + 20000;
+  // A budget below the worker's operation timeout (BROWSER_DUMP_BUDGET_MS, default 20 s); the summary line says where time went.
+  const start = performance.now(), deadline = start + BUDGET_MS;
   let elements = 0, styleMs = 0, boxMs = 0, stopped = false;
-  const walk = (node, depth) => {
+  const walk = (node, depth, hidden) => {
     if (stopped) return;
-    if (performance.now() > deadline) { stopped = true; out.push('... stopped at the 20 s budget'); return; }
+    if (performance.now() > deadline) { stopped = true; out.push('... stopped at the budget'); return; }
     const pad = '  '.repeat(depth);
     if (node.nodeType === 3) {
       const t = short(node.data, 60);
@@ -679,16 +679,19 @@ let private domDumpScript = """(() => {
     if (node.nodeType === 8 || node.nodeType === 10) return;
     if (node.nodeType === 1) {
       let line = pad + '<' + node.localName;
+      if (node.localName === 'head') { out.push(line + ' (skipped)>'); return; }
+      let display = '';
       try {
         if (node.id) line += '#' + node.id;
         const cls = node.getAttribute('class');
         if (cls) line += '.' + short(cls, 60).split(' ').join('.');
         if (node.hasAttribute('hidden')) line += ' [hidden]';
         if (node.localName.includes('-') && !customElements.get(node.localName)) line += ' [undefined-ce]';
+        if (hidden) { out.push(line + ' (in display:none)>'); for (const c of node.childNodes) walk(c, depth + 1, true); return; }
         elements++;
         let t0 = performance.now();
         const cs = getComputedStyle(node);
-        const display = cs.display;
+        display = cs.display;
         styleMs += performance.now() - t0;
         line += ' d=' + display;
         if (cs.visibility !== 'visible') line += ' v=' + cs.visibility;
@@ -703,19 +706,34 @@ let private domDumpScript = """(() => {
         if (st) line += ' style="' + short(st, 80) + '"';
       } catch (e) { line += ' !' + e; }
       out.push(line + '>');
+      const none = hidden || display === 'none';
       if (node.shadowRoot) {
         out.push(pad + '  #shadow-root');
-        for (const c of node.shadowRoot.childNodes) walk(c, depth + 2);
+        for (const c of node.shadowRoot.childNodes) walk(c, depth + 2, none);
       }
       if (node.localName === 'script' || node.localName === 'style') return;
+      for (const c of node.childNodes) walk(c, depth + 1, none);
+      return;
     }
-    for (const c of node.childNodes) walk(c, depth + 1);
+    for (const c of node.childNodes) walk(c, depth + 1, hidden);
   };
-  walk(document.documentElement, 0);
+  walk(document.documentElement, 0, false);
   out.unshift('# elements=' + elements + ' total=' + num(performance.now() - start) + 'ms style=' + num(styleMs) +
               'ms boxes=' + num(boxMs) + 'ms' + (stopped ? ' (stopped)' : ''));
   return out.join('\n');
 })()"""
+
+/// What --dump-dom evaluates: BROWSER_DUMP_SCRIPT names a JS file whose completion value (a
+/// string) is written instead of the DOM walk; BROWSER_DUMP_BUDGET_MS sets the walk's budget.
+let private dumpScriptSource () =
+    match System.Environment.GetEnvironmentVariable "BROWSER_DUMP_SCRIPT" with
+    | null | "" ->
+        let budget =
+            match System.Int32.TryParse(System.Environment.GetEnvironmentVariable "BROWSER_DUMP_BUDGET_MS") with
+            | true, ms when ms > 0 -> ms
+            | _ -> 20000
+        domDumpScript.Replace("BUDGET_MS", string budget)
+    | path -> System.IO.File.ReadAllText path
 
 let private vmSession (tab: TabState) =
     match tab.VmDocument with
@@ -2974,7 +2992,7 @@ let run (argv: string array) longWasmTest coldWasm =
                 match (getActiveTab state).VmDocument with
                 | Some owner ->
                     let dump =
-                        owner.Enqueue((fun session -> session.EvaluateStringAsync domDumpScript), ignore)
+                        owner.Enqueue((fun session -> session.EvaluateStringAsync (dumpScriptSource ())), ignore)
                     waitFor dump
                     IO.File.WriteAllText(argv.[i + 1], dump.Result)
                     printfn "Wrote DOM dump %s (%d chars)" argv.[i + 1] dump.Result.Length

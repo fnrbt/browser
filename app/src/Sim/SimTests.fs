@@ -3576,6 +3576,28 @@ let private testHtmlParserMutableStaticEquivalence () =
                     (Browser.MutableDom.serializeOuterHTML expected) (Browser.MutableDom.serializeOuterHTML actual)
     )
 
+let private testHtmlParserProcessingInstructionIsComment () =
+    test "HtmlParser: <? starts a bogus comment ending at the first >" (fun () ->
+        // Lit marks a child part with "<?lit$N$>" and looks for a comment whose data is "?lit$N$".
+        let html = "<div id=\"t\"> <?lit$1$> <slot name=\"a\"></slot> <slot></slot> </div>"
+        let parsed = Browser.HtmlParser.parse html
+        let rec findDiv node =
+            match node with
+            | Browser.Dom.Element (tag, _, _, _) when tag = "div" -> Some node
+            | Browser.Dom.Element (_, _, _, children) -> children |> List.tryPick findDiv
+            | _ -> None
+        match findDiv parsed with
+        | Some div ->
+            let kinds =
+                Browser.Dom.Node.children div |> List.map (fun n ->
+                    match n with
+                    | Browser.Dom.Comment text -> "#comment:" + text
+                    | Browser.Dom.Element (tag, _, _, _) -> tag
+                    | _ -> "#text")
+            kinds = [ "#text"; "#comment:?lit$1$"; "#text"; "slot"; "#text"; "slot"; "#text" ], sprintf "children=%A" kinds
+        | None -> false, "missing div"
+    )
+
 let private testHtmlParserNullAndDuplicateAttrCase () =
     test "HtmlParser: NULL replacement and duplicate attrs are case-insensitive" (fun () ->
         let html = "<div ID=\"first\" id=\"second\" ClAsS=\"hot\">a" + string (char 0) + "b</div>"
@@ -3712,7 +3734,7 @@ let private testHtmlParserSvgCdataKeepsText () =
     )
 
 let private testHtmlParserProcessingInstructionStopsAtQuestionGt () =
-    test "HtmlParser: processing instruction skips through ?>" (fun () ->
+    test "HtmlParser: processing instruction is a bogus comment up to the first >" (fun () ->
         let parsed = Browser.HtmlParser.parse "<div><?pi a>b?><span>x</span></div>"
         let rec findTag tag node =
             match node with
@@ -3727,7 +3749,8 @@ let private testHtmlParserProcessingInstructionStopsAtQuestionGt () =
                 children
                 |> List.filter (function Browser.Dom.Element ("span", _, _, _) -> true | _ -> false)
                 |> List.length
-            text = "" && spanCount = 1,
+            let comments = children |> List.choose (function Browser.Dom.Comment c -> Some c | _ -> None)
+            text = "b?>" && spanCount = 1 && comments = [ "?pi a" ],
             sprintf "text=%A spanCount=%d children=%A" text spanCount (children |> List.map Browser.Dom.Node.tagName)
         | None ->
             false, "missing div"
@@ -9632,6 +9655,7 @@ let runAll () =
     testHtmlParserMutableTemplateInertness()
     testHtmlParserMutableStaticEquivalence()
     testHtmlParserNullAndDuplicateAttrCase()
+    testHtmlParserProcessingInstructionIsComment()
     testHtmlParserImpliedEndTags()
     testHtmlParserRawTextElements()
     testHtmlParserCommentsAndQuirksMode()
