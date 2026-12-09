@@ -6220,6 +6220,20 @@ let private testVarOfMissingPropertyInvalidatesTheValue () =
         (bg "l" = Some (1uy, 2uy, 3uy) && bg "d" = Some (9uy, 9uy, 9uy)), sprintf "light=%A dark=%A" (bg "l") (bg "d")
     )
 
+let private testBlockInInlineRunsStayBlocks () =
+    test "block-in-inline: empty blocks inside inline wrappers make no line boxes" (fun () ->
+        // reddit: empty faceplate-partial blocks in inline wrappers each took a 21px line.
+        let html = """<html><head><style>body { margin: 0; font-size: 14px; line-height: 1.5; }</style></head><body>
+            <div id="c1"><span><i></i> <div></div></span> <span><i></i> <div></div></span> <div style="height:5px"></div></div>
+            <div id="c2"><span>text <div id="b1" style="height:10px"></div> more</span><div style="height:5px"></div></div>
+            </body></html>"""
+        let root = layoutFor html 400.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let h id = find id root |> Option.map (fun b -> b.height)
+        (h "c1" = Some 5.0 && h "c2" = Some 57.0), sprintf "c1=%A c2=%A" (h "c1") (h "c2")
+    )
+
 let private testTemplateStylesDoNotApplyToTheDocument () =
     test "styles inside a <template> (a declarative shadow root) do not apply to the document" (fun () ->
         // MDN: <template shadowrootmode="open"><style>:host{display:contents} ...</style></template>
@@ -9513,6 +9527,7 @@ let runAll () =
     testImgTakesItsNaturalWidth()
     testGridPlacementSpanOnTheEndSide()
     testVarOfMissingPropertyInvalidatesTheValue()
+    testBlockInInlineRunsStayBlocks()
     testTemplateStylesDoNotApplyToTheDocument()
     testLinkedStylesheetMediaIsKept()
     testGridColumnByLineName()
