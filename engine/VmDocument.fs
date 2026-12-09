@@ -638,9 +638,9 @@ let private discoverResources (doc: Document) baseUrl =
                             if target <> "" then refresh <- Some (delay, target)
                         | _ -> ()
                 | None -> ()
-            if tag = "iframe" then
-                if Map.containsKey "srcdoc" attrs then
-                    invalidOp "Unsupported iframe document: srcdoc requires an iframe VM world"
+            // A srcdoc frame needs a VM world of its own (not built yet): it stays empty, as a
+            // scripted frame does, instead of failing the document that holds it.
+            if tag = "iframe" && not (Map.containsKey "srcdoc" attrs) then
                 match Map.tryFind "src" attrs with Some src -> frames.Add src | None -> ()
             for child in node.children do walk child
         | _ -> ()

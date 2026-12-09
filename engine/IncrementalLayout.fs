@@ -1647,6 +1647,10 @@ let rec private isPhantomInline (box: MLayoutBox) : bool =
         && (match box.style.WhiteSpace with
             | None | Some "normal" | Some "nowrap" -> true
             | Some _ -> false)
+    // A shadow host's <style> (display:none) and slots (display:contents) make no box of their
+    // own: reddit's empty Lit hosts each made an 18px line.
+    elif box.style.Display = DisplayNone then true
+    elif box.style.Display = Contents then List.forall isPhantomInline box.children
     else
         let bm = box.style.BoxModel
         box.style.Display = Inline
@@ -2384,6 +2388,17 @@ type private ShadowSheet = { Sheet: StyleSheet; Indexed: Cascade.IndexedStyleshe
 
 let private shadowSheetsByText = System.Collections.Generic.Dictionary<string, ShadowSheet>()
 
+/// The user-agent rules, which apply in every tree (a shadow tree's sheet is its <style>
+/// elements and these; without them `style`, `[hidden]` and the rest kept their initial display).
+let mutable private shadowUaRules : CssParser.StyleSheet option = None
+let private userAgentRules () =
+    match shadowUaRules with
+    | Some rules -> rules
+    | None ->
+        let rules = CssParser.parse UserAgentCss.css
+        shadowUaRules <- Some rules
+        rules
+
 let private shadowSheetOf (root: DomNode) : ShadowSheet =
     match root.shadowStyles with
     | Some cached -> cached :?> ShadowSheet
@@ -2403,13 +2418,15 @@ let private shadowSheetOf (root: DomNode) : ShadowSheet =
             match shadowSheetsByText.TryGetValue key with
             | true, found -> found
             | _ ->
-                let sheet =
+                let authored =
                     parts |> List.collect (fun (text, media) ->
                         let rules = CssParser.parse text
                         match media with
                         | Some media -> [ CssParser.MediaRule { Query = media; Items = rules } ]
                         | None -> rules)
-                let made = { Sheet = sheet; Indexed = Cascade.indexStylesheet sheet; Projection = selectorProjection sheet }
+                let ua = userAgentRules ()
+                let sheet = ua @ authored
+                let made = { Sheet = sheet; Indexed = Cascade.indexStylesheetWithOrigins sheet ua.Length 0; Projection = selectorProjection authored }
                 if shadowSheetsByText.Count > 4096 then shadowSheetsByText.Clear()
                 shadowSheetsByText.[key] <- made
                 made
@@ -6637,6 +6654,22 @@ let rec private layoutNodeInContext canonical projection
                     // max(minH, min(maxH, h)) — min-height wins when min > max (CSS 2.1 §10.4)
                     // A border-box size smaller than its edges floors the content box at zero.
                     max verticalEdges (rawHeight |> min maxH |> max minH)
+
+            // A <button> centers its content vertically in a taller box (HTML §15.5.13: the
+            // anonymous button content box), unless it lays its children out as flex or grid.
+            let positionedBoxes =
+                let centered =
+                    tag = "button" && node.namespaceKind = Dom.HTML
+                    && (match style.Display with
+                        | Flex | InlineFlex | Grid | InlineGrid -> false
+                        | _ -> true)
+                if centered && height > contentHeight + 0.5 then
+                    let shift = (height - contentHeight) / 2.0
+                    positionedBoxes |> List.map (fun child ->
+                        match child.style.Position with
+                        | Absolute | Fixed -> child
+                        | _ -> { child with y = child.y + shift })
+                else positionedBoxes
 
             // Restore container stack after laying out children
             if isContainer then

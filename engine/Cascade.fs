@@ -3548,11 +3548,13 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         let expandBoxShorthand (value: CssParser.Value) =
             match value with
             | CssParser.Keyword s ->
-                let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+                // Split at top-level whitespace: "0 calc(0.75rem - 0.0625rem)" is two values.
+                let parts = splitTopLevelWhitespace s |> List.toArray
                 let parseLenOrKeyword (p: string) : CssParser.Value =
                     let p = p.Trim()
                     // Handle "auto" keyword
                     if p = "auto" then CssParser.Keyword "auto"
+                    elif p.Contains "(" then CssParser.parseValue p
                     else
                         let mutable i = 0
                         while i < p.Length && (System.Char.IsDigit(p.[i]) || p.[i] = '.' || p.[i] = '-') do
@@ -5315,7 +5317,13 @@ let computedValueText (computed: Map<string, Value>) (name: string) =
         let resolved = valueToString value |> substituteReferences id computed
         if resolved.Contains(invalidVarMarker) || (CssScan.tryVarFunction resolved).IsSome then "" else resolved
     | Some (WithUrlBase _ as value) -> resolveVar computed value |> valueToString
-    | Some value -> valueToString value
+    | Some value ->
+        // A longhand set from a shorthand with var() (`background: var(--bg)`) keeps the
+        // reference; its computed value is the substituted one.
+        let text = valueToString value
+        let text = if text.Contains("var(") then resolveVar computed value |> valueToString else text
+        // CSSOM serializes the transparent color as rgba(0, 0, 0, 0).
+        if text = "transparent" && name.EndsWith("color") then "rgba(0, 0, 0, 0)" else text
     | None -> ""
 
 /// Parse a single grid track size token (e.g. "1fr", "100px", "auto", "50%")
