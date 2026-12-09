@@ -552,6 +552,15 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     member _.Tick(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Frame =
         decodeFrame (this.TickBytes(width, height, scale, scrollX, scrollY)) session.ResolveImage
 
+    /// Runs `source` in the page and returns its completion value when that is a string ("" otherwise),
+    /// without the javascript: URL's navigation (`--browse --dump-dom`).
+    member _.EvaluateString(source: string) : string =
+        Document.Activate this
+        try
+            App.EngineVmHost.withSession session (fun () -> Js.Program.runPageScriptStringCompletion source)
+            |> Option.defaultValue ""
+        with ex -> sprintf "evaluation failed: %s" ex.Message
+
     member _.NavigateJavascript(scriptUrl: string) =
         Document.Activate this
         let source = Uri.UnescapeDataString(scriptUrl.Substring("javascript:".Length))

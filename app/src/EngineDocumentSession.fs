@@ -129,6 +129,10 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     member _.NavigateJavascriptAsync(scriptUrl: string) : Task = (task {
         do! call (P.encode (fun w -> w.Byte 6; W.writeString w scriptUrl)) unitResult
     } :> Task)
+    /// The string completion value of `source` run in the page ("" when it is no string).
+    member _.EvaluateStringAsync(source: string) : Task<string> = task {
+        return! call (P.encode (fun w -> w.Byte 12; W.writeString w source)) (fun result -> P.decode result W.readString)
+    }
     member _.AdvanceClockAsync(timeMs: int64) : Task = (task {
         do! call (P.encode (fun w -> w.Byte 7; P.writeInt64 w timeMs)) unitResult
     } :> Task)

@@ -157,26 +157,57 @@ let nodeKind (node: DomNode) =
 
 // --- Dirty tracking ---
 
-/// Bubble subtreeDirty up to root (stops early if already set)
+let private isSlotElement (node: DomNode) =
+    node.namespaceKind = Dom.HTML && (match node.kind with ElementNode ("slot", _, _, _) -> true | _ -> false)
+
+/// The slots of a shadow tree in tree order (a shadow tree is small: a walk per change is cheap).
+let private slotsOf (root: DomNode) =
+    let found = ResizeArray<DomNode>()
+    let rec walk (node: DomNode) =
+        for child in node.children do
+            if isSlotElement child then found.Add child
+            walk child
+    walk root
+    List.ofSeq found
+
+/// Bubble subtreeDirty up to root (stops early if already set). The light children of a shadow
+/// host are laid out under its slots (effectiveChildren), so a change under one also dirties the
+/// host's slots.
 let rec private bubbleUp (node: DomNode) =
     if not node.subtreeDirty then
         node.subtreeDirty <- true
         match node.parent with
-        | Some p -> bubbleUp p
+        | Some p ->
+            match p.shadowRoot with
+            | Some root when not (obj.ReferenceEquals(root, node)) -> markSlotsDirty root
+            | _ -> ()
+            bubbleUp p
         | None -> ()
+
+and private markSlotsDirty (root: DomNode) =
+    for slot in slotsOf root do
+        slot.beforeSplice <- None
+        slot.dirty <- true
+        bubbleUp slot
 
 /// Mark a node dirty and propagate subtreeDirty to ancestors
 let markDirty (node: DomNode) =
     node.beforeSplice <- None
     node.dirty <- true
     node.subtreeDirty <- true
+    match node.shadowRoot with Some root -> markSlotsDirty root | None -> ()
     match node.parent with
-    | Some p -> bubbleUp p
+    | Some p ->
+        match p.shadowRoot with
+        | Some root when not (obj.ReferenceEquals(root, node)) -> markSlotsDirty root
+        | _ -> ()
+        bubbleUp p
     | None -> ()
 
 let private markSplice (node: DomNode) =
     if not node.dirty then node.beforeSplice <- Some node.children
     node.dirty <- true
+    match node.shadowRoot with Some root -> markSlotsDirty root | None -> ()
     bubbleUp node
 
 /// Clear dirty flags after layout (only visits dirty subtrees)
@@ -480,11 +511,55 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
     attachShadowRoot host sr
     finishNode f sr
 
-/// Get effective children for layout (shadow root children if shadow DOM attached)
+/// The shadow root a node is in, if any.
+let rec shadowRootOf (node: DomNode) : DomNode option =
+    match node.kind, node.parent with
+    | ElementNode ("#shadow-root", _, _, _), _ -> Some node
+    | _, Some parent -> shadowRootOf parent
+    | _ -> None
+
+let private slotNameOf (node: DomNode) =
+    match node.kind with
+    | ElementNode (_, attrs, _, _) -> defaultArg (Map.tryFind "slot" attrs) ""
+    | _ -> ""
+
+/// The nodes assigned to a slot (DOM §4.2.2.3, named assignment): the elements and text
+/// children of its shadow root's host whose slot name is the slot's, when the slot is the
+/// first one of that name in the shadow tree.
+let slotAssignedNodes (slot: DomNode) : DomNode list =
+    match shadowRootOf slot with
+    | Some root ->
+        match root.parent with
+        | Some host ->
+            let name = match slot.kind with ElementNode (_, attrs, _, _) -> defaultArg (Map.tryFind "name" attrs) "" | _ -> ""
+            let first =
+                slotsOf root |> List.tryFind (fun s ->
+                    (match s.kind with ElementNode (_, attrs, _, _) -> defaultArg (Map.tryFind "name" attrs) "" | _ -> "") = name)
+            match first with
+            | Some s when obj.ReferenceEquals(s, slot) ->
+                host.children |> List.filter (fun child ->
+                    match child.kind with
+                    | TextNode _ -> name = ""
+                    | ElementNode _ -> nodeKind child = 1 && slotNameOf child = name
+                    | _ -> false)
+            | _ -> []
+        | None -> []
+    | None -> []
+
+/// Is this slot showing assigned nodes (rather than its own children as fallback)?
+let slotShowsAssigned (node: DomNode) =
+    isSlotElement node && not (slotAssignedNodes node).IsEmpty
+
+/// Children for layout, the flat tree: a shadow host's shadow root's children, a slot's
+/// assigned nodes (or its own children when none is assigned).
 let effectiveChildren (node: DomNode) =
     match node.shadowRoot with
     | Some sr -> sr.children
     | None when nodeKind node = 9 -> node.children |> List.filter (fun child -> nodeKind child <> 10)
+    | None when isSlotElement node ->
+        match slotAssignedNodes node with
+        | [] -> node.children
+        | assigned -> assigned
     | None -> node.children
 
 // --- Mutations ---

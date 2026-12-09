@@ -23,6 +23,7 @@ type private Operation =
     | RuntimeDiagnostics
     | InputFrame of W.InputEvent * float * float * float * float * float
     | PumpFrame of float * float * float * float * float
+    | Evaluate of string
 
 let private parse bytes =
     P.decode bytes (fun r ->
@@ -46,6 +47,7 @@ let private parse bytes =
             let input = W.readInputEvent r
             InputFrame (input, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r)
         | 11 -> PumpFrame (W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r)
+        | 12 -> Evaluate (W.readString r)
         | _ -> raise (InvalidDataException("Unknown document operation")))
 
 let run (pipeName: string) (sessionText: string) : int =
@@ -194,6 +196,9 @@ let run (pipeName: string) (sessionText: string) : int =
                         current.Pump()
                         current.TickBytes(w, h, s, x, y)
                     | Javascript script -> (requireDocument()).NavigateJavascript script; [||]
+                    | Evaluate source ->
+                        let text = (requireDocument()).EvaluateString source
+                        P.encode (fun w -> W.writeString w text)
                     | Advance time ->
                         match replay with
                         | Some clock -> clock.AdvanceTo time; [||]

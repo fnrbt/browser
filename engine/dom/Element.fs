@@ -207,6 +207,17 @@ let set_innerHTML (ctx: VmDom.Context) (self: DomNode) (value: JsValue) =
     Tree.replaceAll ctx (Some fragment) target
     upgradeDisconnected [ self ]
 
+/// ShadowRoot.innerHTML (HTML §8.5): the root's children serialized; setting it parses the
+/// markup with the host as the context and replaces the root's children.
+let get_shadowRootInnerHTML (root: DomNode) : JsValue = JsInterop.ofString (serializeInnerHTML root)
+
+let set_shadowRootInnerHTML (ctx: VmDom.Context) (root: DomNode) (value: JsValue) =
+    let context = match root.parent with Some host -> host | None -> root
+    let fragment = parseFragment ctx context (Binding.toDOMStringLegacyNull value)
+    let nodes = fragment.children
+    Tree.replaceAll ctx (Some fragment) root
+    upgradeDisconnected nodes
+
 let get_outerHTML (self: DomNode) : JsValue = JsInterop.ofString (serializeOuterHTML self)
 
 /// outerHTML = value: the fragment parsed with the parent as the context replaces this element

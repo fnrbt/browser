@@ -4574,7 +4574,7 @@ let initialValues = Map.ofList [
 /// (flow content, sections and headings, lists, fieldset, details, frames). Then elements that are not block in the
 /// HTML rendering section but keep the block default they had here, so this table changes
 /// nothing for them: embedded content, whose sizing layout decides by tag (canvas, video,
-/// audio, iframe, object, embed, applet, picture, marquee); `slot` (HTML: contents); and
+/// audio, iframe, object, embed, applet, picture, marquee); and
 /// the elements the UA sheet hides, which matter only to a consumer without that sheet.
 let private htmlBlockDefaultElements = Set.ofList [
     "html"; "body"; "address"; "blockquote"; "center"; "dialog"; "div"; "figure"; "figcaption"
@@ -4584,7 +4584,6 @@ let private htmlBlockDefaultElements = Set.ofList [
     "dir"; "dd"; "dl"; "dt"; "menu"; "ol"; "ul"
     "fieldset"; "details"; "frameset"; "frame"; "optgroup"
     "canvas"; "video"; "audio"; "iframe"; "object"; "embed"; "applet"; "picture"; "marquee"
-    "slot"
     "head"; "title"; "meta"; "link"; "style"; "script"; "base"; "basefont"; "template"
     "noscript"; "noframes"; "noembed"; "datalist"; "param"; "source"; "track"; "option"
 ]
@@ -4617,6 +4616,8 @@ let elementDefaultDisplay (isHtml: bool) (tagName: string) : Value =
     | "caption" -> Keyword "table-caption"
     | "col" -> Keyword "table-column"
     | "colgroup" -> Keyword "table-column-group"
+    // HTML §15.3.1: slot { display: contents }.
+    | "slot" when isHtml -> Keyword "contents"
     | tag when not isHtml || Set.contains tag htmlBlockDefaultElements -> Keyword "block"
     // Every other HTML element, known or not, is inline.
     | _ -> Keyword "inline"

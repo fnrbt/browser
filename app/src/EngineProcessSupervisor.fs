@@ -450,6 +450,15 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
         task {
             if isNull (box nativeHandler) then nullArg "nativeHandler"
             validateTimeout "startupTimeout" startupTimeout
+            // BROWSER_DOCUMENT_TIMEOUT_S overrides a document operation's timeout (diagnosing a
+            // page whose frame or script turn takes longer than the default).
+            let operationTimeout =
+                match Environment.GetEnvironmentVariable "BROWSER_DOCUMENT_TIMEOUT_S" with
+                | null | "" -> operationTimeout
+                | text ->
+                    match Double.TryParse(text, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+                    | true, seconds when seconds > 0.0 -> TimeSpan.FromSeconds seconds
+                    | _ -> operationTimeout
             validateTimeout "operationTimeout" operationTimeout
             let session = Guid.NewGuid()
             let pipeName = "browser-engine-" + Guid.NewGuid().ToString("N")

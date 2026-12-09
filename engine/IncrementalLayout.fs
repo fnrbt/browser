@@ -2366,6 +2366,12 @@ let private measureFlexChild (selectors: LayoutSelectors option) (canonical: boo
 
 type private SelectorProjection = Shallow | SiblingChildren | Deep
 
+/// The style context of each shadow host's own tree, by shadow root id, recorded when layout
+/// enters the shadow tree: the nodes assigned to a slot of that tree are styled by the host's
+/// tree (CSS Scoping §3.2), not by the shadow root's sheets.
+let private hostTreeStyles =
+    System.Collections.Generic.Dictionary<int, StyleSheet * Cascade.IndexedStylesheet option * Cascade.StyleCache option * SelectorProjection>()
+
 let private selectorProjection sheet =
     if Cascade.stylesheetUsesHas sheet then Deep
     elif Cascade.siblingReadsChildren sheet then SiblingChildren
@@ -2957,12 +2963,20 @@ let rec private layoutNodeInContext canonical projection
             let stylesheet, indexed, styleCache, projection =
                 match node.shadowRoot with
                 | Some sr ->
+                    hostTreeStyles.[sr.id] <- (stylesheet, indexed, styleCache, projection)
                     let shadowSheet = inlineShadowStyles sr
                     let shadowIndexStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
                     let shadowIndexed = Cascade.indexStylesheet shadowSheet
                     if stats.traceProfile then
                         stats.shadowIndexTicks <- stats.shadowIndexTicks + elapsedTicks shadowIndexStart
                     (shadowSheet, Some shadowIndexed, Some (Cascade.createStyleCacheWithTrace stats.styleWork), selectorProjection shadowSheet)
+                | None when MutableDom.slotShowsAssigned node ->
+                    match MutableDom.shadowRootOf node with
+                    | Some root ->
+                        match hostTreeStyles.TryGetValue root.id with
+                        | true, outer -> outer
+                        | _ -> (stylesheet, indexed, styleCache, projection)
+                    | None -> (stylesheet, indexed, styleCache, projection)
                 | None -> (stylesheet, indexed, styleCache, projection)
 
             // Precompute tag names and type counts for nth-of-type selectors
@@ -3165,7 +3179,7 @@ let rec private layoutNodeInContext canonical projection
                 let beforeList = beforeBox |> Option.toList
                 let afterList = afterBox |> Option.toList
                 let childList =
-                    if not docUsesDisplayContents then
+                    if not docUsesDisplayContents && not (childBoxes |> Seq.exists (fun b -> b.style.Display = Contents)) then
                         childBoxes |> List.ofSeq
                     else
                         let rec flattenContentsBox (box: MLayoutBox) =

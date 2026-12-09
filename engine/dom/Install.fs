@@ -1037,6 +1037,18 @@ let installSelection (realm: Binding.Realm) (doc: VmDocument.Document) =
         Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this |> ignore
         selection)
 
+/// ShadowRoot.innerHTML: the ShadowRoot interface object comes from the runtime's DOM surface.
+let private installShadowRootInnerHtml (ctx: VmDom.Context) (realm: Binding.Realm) =
+    if JsInterop.isCallable (JsInterop.get realm.Global "ShadowRoot") then
+        let shadowRoot (this: JsValue) =
+            match JsInterop.tryShared<DomNode> this with
+            | Some node when isShadowRoot node -> node
+            | _ -> Binding.typeError<DomNode> "Illegal invocation"
+        Binding.attribute realm (Binding.prototypeOf realm "ShadowRoot") "innerHTML"
+            (fun this -> Browser.DomImpl.Element.get_shadowRootInnerHTML (shadowRoot this))
+            (Some (fun this value ->
+                Reactions.scope (fun () -> Browser.DomImpl.Element.set_shadowRootInnerHTML ctx (shadowRoot this) value)))
+
 let install (ctx: VmDom.Context) =
     let realm = Binding.createRealm owned
     installDomException realm
@@ -1100,3 +1112,4 @@ let install (ctx: VmDom.Context) =
         match node.templateContent with Some fragment -> walk fragment | None -> ()
     walk ctx.Document
     Browser.DomImpl.Window.syncRoot ()
+    installShadowRootInnerHtml ctx realm

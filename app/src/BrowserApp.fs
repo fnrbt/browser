@@ -658,6 +658,65 @@ let mutable private vmFetchApplyRef :
     (BrowserState -> TabState -> int64 -> BrowserDomBridge.NetworkRecord option -> byte[] -> string option -> string -> string option) =
     fun _ _ _ _ _ _ _ -> None
 
+/// The page script of `--browse --dump-dom`: the DOM as indented lines, each element with its
+/// computed display, visibility, opacity, position and overflow, its border box and style attribute.
+let private domDumpScript = """(() => {
+  const out = [];
+  const short = (s, n) => { s = String(s).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n) + '...' : s; };
+  const num = v => Math.round(v);
+  // A budget below the worker's 30 s operation timeout; the summary line says where time went.
+  const start = performance.now(), deadline = start + 20000;
+  let elements = 0, styleMs = 0, boxMs = 0, stopped = false;
+  const walk = (node, depth) => {
+    if (stopped) return;
+    if (performance.now() > deadline) { stopped = true; out.push('... stopped at the 20 s budget'); return; }
+    const pad = '  '.repeat(depth);
+    if (node.nodeType === 3) {
+      const t = short(node.data, 60);
+      if (t) out.push(pad + JSON.stringify(t));
+      return;
+    }
+    if (node.nodeType === 8 || node.nodeType === 10) return;
+    if (node.nodeType === 1) {
+      let line = pad + '<' + node.localName;
+      try {
+        if (node.id) line += '#' + node.id;
+        const cls = node.getAttribute('class');
+        if (cls) line += '.' + short(cls, 60).split(' ').join('.');
+        if (node.hasAttribute('hidden')) line += ' [hidden]';
+        if (node.localName.includes('-') && !customElements.get(node.localName)) line += ' [undefined-ce]';
+        elements++;
+        let t0 = performance.now();
+        const cs = getComputedStyle(node);
+        const display = cs.display;
+        styleMs += performance.now() - t0;
+        line += ' d=' + display;
+        if (cs.visibility !== 'visible') line += ' v=' + cs.visibility;
+        if (cs.opacity !== '1') line += ' o=' + cs.opacity;
+        if (cs.position !== 'static') line += ' pos=' + cs.position;
+        if (cs.overflow && cs.overflow !== 'visible') line += ' ov=' + cs.overflow;
+        t0 = performance.now();
+        const r = node.getBoundingClientRect();
+        boxMs += performance.now() - t0;
+        line += ' ' + num(r.width) + 'x' + num(r.height) + '@' + num(r.left) + ',' + num(r.top);
+        const st = node.getAttribute('style');
+        if (st) line += ' style="' + short(st, 80) + '"';
+      } catch (e) { line += ' !' + e; }
+      out.push(line + '>');
+      if (node.shadowRoot) {
+        out.push(pad + '  #shadow-root');
+        for (const c of node.shadowRoot.childNodes) walk(c, depth + 2);
+      }
+      if (node.localName === 'script' || node.localName === 'style') return;
+    }
+    for (const c of node.childNodes) walk(c, depth + 1);
+  };
+  walk(document.documentElement, 0);
+  out.unshift('# elements=' + elements + ' total=' + num(performance.now() - start) + 'ms style=' + num(styleMs) +
+              'ms boxes=' + num(boxMs) + 'ms' + (stopped ? ' (stopped)' : ''));
+  return out.join('\n');
+})()"""
+
 let private vmSession (tab: TabState) =
     match tab.VmDocument with
     | Some owner ->
@@ -975,6 +1034,18 @@ let private queueVmFrame (state: BrowserState) (tab: TabState) (width: int) (hei
             commitVmFrame state tab generation view frame
             if tab.VmGeneration = generation then after frame))
 
+/// How long a document may take to produce its ready frame (30 s; BROWSER_DOCUMENT_TIMEOUT_S
+/// raises it, as it does each document operation's timeout).
+let private readyFrameLimitMs =
+    match Environment.GetEnvironmentVariable "BROWSER_DOCUMENT_TIMEOUT_S" with
+    | null | "" -> 30000L
+    | text ->
+        match Double.TryParse(text, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+        | true, seconds when seconds > 30.0 -> int64 (seconds * 1000.0)
+        | _ -> 30000L
+
+let private traceReadyFrames = Environment.GetEnvironmentVariable "BROWSER_TRACE_BROWSE_TIMING" = "1"
+
 /// Keep the operation's queue position while the driver commits intermediate
 /// frames and effects; no later input can pass its viewport barrier.
 let private readyVmView (state: BrowserState) (tab: TabState)
@@ -984,10 +1055,13 @@ let private readyVmView (state: BrowserState) (tab: TabState)
     let clock = Diagnostics.Stopwatch.StartNew()
     let mutable ready = false
     while not ready do
-        if clock.ElapsedMilliseconds > 30000L then
+        if clock.ElapsedMilliseconds > readyFrameLimitMs then
             raise (TimeoutException("Document did not produce a ready frame"))
+        let frameStart = clock.ElapsedMilliseconds
         let! frame = session.FrameAsync(float width / zoom, float height / zoom, zoom,
                                         scrollX / zoom, scrollY / zoom)
+        if traceReadyFrames then
+            eprintfn "[browse-timing] readyFrame.frame=%dms at=%dms" (clock.ElapsedMilliseconds - frameStart) frameStart
         do! owner.OnDriverAsync(fun () -> commitVmFrame state tab generation view frame)
         ready <- frame.Ready
         if not ready then
@@ -2680,7 +2754,7 @@ let run (argv: string array) longWasmTest coldWasm =
                               Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
             while not work.IsCompleted do
                 drainVmCompletions state
-                if elapsed.Elapsed > TimeSpan.FromSeconds 120.0 then
+                if elapsed.Elapsed > TimeSpan.FromMilliseconds(float (max 120000L (readyFrameLimitMs * 2L))) then
                     raise (TimeoutException("Headless document operation did not complete"))
                 if not work.IsCompleted && state.DriverCompletions.IsEmpty then wake.WaitOne(50) |> ignore
             work.GetAwaiter().GetResult()
@@ -2892,6 +2966,20 @@ let run (argv: string array) longWasmTest coldWasm =
             logStage "renderFrameInitial"
 
             printfn "RENDER-COMPLETE"
+
+            // --dump-dom <file>: the live DOM (shadow trees included) with each element's
+            // computed display / visibility / opacity and its box, as indented text.
+            match argv |> Array.tryFindIndex (fun a -> a = "--dump-dom") with
+            | Some i when i + 1 < argv.Length ->
+                match (getActiveTab state).VmDocument with
+                | Some owner ->
+                    let dump =
+                        owner.Enqueue((fun session -> session.EvaluateStringAsync domDumpScript), ignore)
+                    waitFor dump
+                    IO.File.WriteAllText(argv.[i + 1], dump.Result)
+                    printfn "Wrote DOM dump %s (%d chars)" argv.[i + 1] dump.Result.Length
+                | None -> eprintfn "[dump-dom] no VM document"
+            | _ -> ()
 
             // Process optional scroll commands
             let mutable scrollSteps = 0
