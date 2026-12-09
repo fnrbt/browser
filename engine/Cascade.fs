@@ -4257,11 +4257,83 @@ let rec private isValidGridTemplateAreas value =
 
 // The second pass expands intermediate shorthands (e.g. border -> border-width -> sides).
 // Pending var() longhands are markers here, not substituted values.
+/// Properties whose values hold author-named identifiers (<custom-ident>, family names, strings)
+/// that keep their case; every other property's keywords are ASCII case-insensitive.
+let private caseSensitiveValueProperties =
+    set [ "font-family"; "font"; "font-feature-settings"; "font-variation-settings"; "font-palette"
+          "font-variant-alternates"; "animation"; "animation-name"; "animation-timeline"
+          "counter-reset"; "counter-increment"; "counter-set"; "list-style"; "list-style-type"
+          "content"; "quotes"; "grid"; "grid-area"; "grid-row"; "grid-column"; "grid-row-start"
+          "grid-row-end"; "grid-column-start"; "grid-column-end"; "grid-template"
+          "grid-template-areas"; "grid-template-rows"; "grid-template-columns"; "container"
+          "container-name"; "view-transition-name"; "view-transition-class"; "anchor-name"
+          "position-anchor"; "position-try"; "position-try-fallbacks"; "scroll-timeline"
+          "scroll-timeline-name"; "view-timeline"; "view-timeline-name"; "timeline-scope"; "page" ]
+
+/// `text` with its ASCII letters lowercased outside strings, url(...) and --dashed names;
+/// `text` itself when there is nothing to lower.
+let private lowerKeywordText (text: string) =
+    if not (text |> Seq.exists (fun c -> c >= 'A' && c <= 'Z')) then text
+    else
+        let sb = System.Text.StringBuilder(text.Length)
+        let isNameChar (c: char) = System.Char.IsLetterOrDigit c || c = '-' || c = '_' || int c >= 0x80
+        let mutable i = 0
+        while i < text.Length do
+            let c = text.[i]
+            if c = '"' || c = '\'' then
+                // A string: copied as it is, escapes included.
+                sb.Append c |> ignore
+                i <- i + 1
+                while i < text.Length && text.[i] <> c do
+                    if text.[i] = '\\' && i + 1 < text.Length then
+                        sb.Append(text.[i]).Append(text.[i + 1]) |> ignore
+                        i <- i + 2
+                    else
+                        sb.Append text.[i] |> ignore
+                        i <- i + 1
+                if i < text.Length then
+                    sb.Append text.[i] |> ignore
+                    i <- i + 1
+            elif (i = 0 || not (isNameChar text.[i - 1])) && i + 4 <= text.Length
+                 && (text.[i] = 'u' || text.[i] = 'U') && (text.[i + 1] = 'r' || text.[i + 1] = 'R')
+                 && (text.[i + 2] = 'l' || text.[i + 2] = 'L') && text.[i + 3] = '(' then
+                // url( ... ): the function name lowers, the address does not.
+                sb.Append "url(" |> ignore
+                i <- i + 4
+                while i < text.Length && text.[i] <> ')' do
+                    sb.Append text.[i] |> ignore
+                    i <- i + 1
+            elif c = '-' && i + 1 < text.Length && text.[i + 1] = '-' && (i = 0 || not (isNameChar text.[i - 1])) then
+                // A dashed ident (a custom property name) is case-sensitive.
+                while i < text.Length && isNameChar text.[i] do
+                    sb.Append text.[i] |> ignore
+                    i <- i + 1
+            else
+                sb.Append(if c >= 'A' && c <= 'Z' then char (int c + 32) else c) |> ignore
+                i <- i + 1
+        sb.ToString()
+
+/// A declared value with its keywords, units and function names in lowercase (CSS keywords are
+/// ASCII case-insensitive), so the cascade and valueToStyle compare them exactly. Custom
+/// properties and properties with author-named identifiers keep their case.
+let normalizeKeywordCase (property: string) (value: Value) : Value =
+    if property.StartsWith("--", System.StringComparison.Ordinal) || caseSensitiveValueProperties.Contains property then value
+    else
+        match value with
+        | Keyword text ->
+            let lowered = lowerKeywordText text
+            if obj.ReferenceEquals(lowered, text) then value else Keyword lowered
+        | Length (n, unit) when unit |> Seq.exists (fun c -> c >= 'A' && c <= 'Z') -> Length (n, unit.ToLowerInvariant())
+        | other -> other
+
 let private expandDeclarations decls =
     decls
     |> List.collect expandShorthandWithReset
     |> List.collect expandShorthand
     |> List.filter (fun d -> d.Property <> "grid-template-areas" || isValidGridTemplateAreas d.Value)
+    |> List.map (fun d ->
+        let value = normalizeKeywordCase d.Property d.Value
+        if obj.ReferenceEquals(value, d.Value) then d else { d with Value = value })
 
 
 let private compareInt left right =
@@ -4592,7 +4664,7 @@ let initialValues = Map.ofList [
     "transform-origin", Keyword "50% 50%"
     "outline-width", Length (0.0, "px")
     "outline-style", Keyword "none"
-    "outline-color", Keyword "currentColor"
+    "outline-color", CurrentColor
     "outline-offset", Length (0.0, "px")
     "animation-name", Keyword "none"
     "animation-duration", Keyword "0s"
@@ -5343,12 +5415,12 @@ let computedValueText (computed: Map<string, Value>) (name: string) =
     | Some value when name.StartsWith("--") ->
         let resolved = valueToString value |> substituteReferences id computed
         if resolved.Contains(invalidVarMarker) || (CssScan.tryVarFunction resolved).IsSome then "" else resolved
-    | Some (WithUrlBase _ as value) -> resolveVar computed value |> valueToString
+    | Some (WithUrlBase _ as value) -> resolveVar computed value |> normalizeKeywordCase name |> valueToString
     | Some value ->
         // A longhand set from a shorthand with var() (`background: var(--bg)`) keeps the
         // reference; its computed value is the substituted one.
         let text = valueToString value
-        let text = if text.Contains("var(") then resolveVar computed value |> valueToString else text
+        let text = if text.Contains("var(") then resolveVar computed value |> normalizeKeywordCase name |> valueToString else text
         // CSSOM serializes the transparent color as rgba(0, 0, 0, 0).
         if text = "transparent" && name.EndsWith("color") then "rgba(0, 0, 0, 0)"
         // A computed length is absolute: `border: 0` gives 0px, not the unitless 0.
@@ -5864,7 +5936,10 @@ let private animationValue (get: string -> Value option) : Style.Animation list 
 let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Style =
     let get (key: string) : Value option =
         match Map.tryFind key computed with
-        | Some v -> Some (resolveVar computed v)
+        | Some v ->
+            let resolved = resolveVar computed v
+            // A var() substitution brings the custom property's text in the author's case.
+            Some (if obj.ReferenceEquals(resolved, v) then v else normalizeKeywordCase key resolved)
         | None -> None
 
     let ctx =
@@ -5989,7 +6064,6 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             if a = 0uy then None  // Fully transparent
             else Some (DrawOp.Color.rgba r g b a)
         | Keyword kw ->
-            let kw = kw.ToLower()
             if kw = "transparent" then None
             elif kw.StartsWith("#") then parseHexColor kw
             else
@@ -6110,11 +6184,11 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
 
     // Compute text color first (needed for currentColor support in border/outline)
     let resolvedColor = get "color"
-    // parseColor reads transparent as "no colour"; text in it is invisible, not black.
+    // parseColor reads a zero-alpha color (the parser turns transparent into one) as "no colour";
+    // text in it is invisible, not black.
     let textColor =
         match resolvedColor with
         | Some (Color (r, g, b, 0uy)) -> DrawOp.Color.rgba r g b 0uy
-        | Some (Keyword k) when k.Equals("transparent", System.StringComparison.OrdinalIgnoreCase) -> DrawOp.Color.rgba 0uy 0uy 0uy 0uy
         | _ -> resolvedColor |> Option.bind parseColor |> Option.defaultValue DrawOp.Color.black
 
     // Used border-width is 0 when border-style is none/hidden (CSS Backgrounds 3 §4.2);
@@ -6131,7 +6205,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         let isTransparent (v: Value) =
             match v with
             | Color (_, _, _, a) -> a = 0uy
-            | Keyword kw -> kw.ToLowerInvariant() = "transparent"
+            | Keyword kw -> kw = "transparent"
             | _ -> false
         { Width = width
           Style = style
@@ -6179,7 +6253,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     }
 
     let parseBackgroundSizeComponent (s: string) =
-        let s = s.Trim().ToLower()
+        let s = s.Trim()
         if s = "auto" then Some Style.SizeAuto
         elif s.EndsWith("%") then
             match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
@@ -6191,7 +6265,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | None -> None
 
     let parseBackgroundSizeValue (p: string) : Style.BackgroundSizeValue option =
-        match p.Trim().ToLower() with
+        match p.Trim() with
         | "cover" | "contain" -> None
         | "auto" -> Some { Width = Style.SizeAuto; Height = Style.SizeAuto }
         | s ->
@@ -6205,7 +6279,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             else None
 
     let parseBackgroundBoxKeyword (s: string) : Style.BackgroundClip option =
-        match s.Trim().ToLowerInvariant() with
+        match s.Trim() with
         | "border-box" -> Some Style.ClipBorderBox
         | "padding-box" -> Some Style.ClipPaddingBox
         | "content-box" -> Some Style.ClipContentBox
@@ -6501,7 +6575,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BackgroundSizes =
             // Per-layer sizes (comma-separated). Size values contain no commas, so a plain split is safe.
             let parseOneSize (p: string) : Style.BackgroundSize option =
-                match p.Trim().ToLower() with
+                match p.Trim() with
                 | "cover" -> Some Style.Cover
                 | "contain" -> Some Style.Contain
                 | "auto" -> Some Style.AutoSize
@@ -6526,7 +6600,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
         BackgroundRepeats =
             let parseOneRepeat (p: string) : Style.BackgroundRepeat option =
-                match p.Trim().ToLower() with
+                match p.Trim() with
                 | "repeat" -> Some Style.Repeat
                 | "repeat-x" -> Some Style.RepeatX
                 | "repeat-y" -> Some Style.RepeatY
@@ -6998,7 +7072,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                             // color parser (named / hsl / hwb / oklab / oklch / lab / lch / etc.).
                             let colorStr = (Array.append parts.[0..start-1] parts.[idx..] |> String.concat " ").Trim()
                             let color =
-                                if colorStr = "" || colorStr.ToLower() = "currentcolor" then textColor
+                                if colorStr = "" || colorStr = "currentcolor" then textColor
                                 else
                                     match CssParser.parseColorValue colorStr with
                                     | Some (r, g, b, a) -> DrawOp.Color.rgba r g b a
@@ -7197,9 +7271,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                             | Some x, Some y, Some z -> Some (Style.Translate3d(x, y, z))
                             | _ -> None
                         else None
-                    elif s.StartsWith("translateX(") && s.EndsWith(")") then
+                    elif s.StartsWith("translatex(") && s.EndsWith(")") then
                         parseAxisTranslation true (s.Substring(11, s.Length - 12))
-                    elif s.StartsWith("translateY(") && s.EndsWith(")") then
+                    elif s.StartsWith("translatey(") && s.EndsWith(")") then
                         parseAxisTranslation false (s.Substring(11, s.Length - 12))
                     elif s.StartsWith("scale3d(") && s.EndsWith(")") then
                         let args = s.Substring(8, s.Length - 9).Split(',')
@@ -7208,11 +7282,11 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                             | (true, x), (true, y), (true, z) -> Some (Style.Scale3d(x, y, z))
                             | _ -> None
                         else None
-                    elif s.StartsWith("scaleX(") && s.EndsWith(")") then
+                    elif s.StartsWith("scalex(") && s.EndsWith(")") then
                         match System.Double.TryParse(s.Substring(7, s.Length - 8).Trim()) with
                         | (true, x) -> Some (Style.Scale(x, 1.0))
                         | _ -> None
-                    elif s.StartsWith("scaleY(") && s.EndsWith(")") then
+                    elif s.StartsWith("scaley(") && s.EndsWith(")") then
                         match System.Double.TryParse(s.Substring(7, s.Length - 8).Trim()) with
                         | (true, y) -> Some (Style.Scale(1.0, y))
                         | _ -> None
@@ -7220,12 +7294,12 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                         match parseLengthFromString (s.Substring(12, s.Length - 13)) |> Option.bind (Units.resolve ctx) with
                         | Some d -> Some (Style.Perspective d)
                         | None -> None
-                    elif s.StartsWith("rotateX(") && s.EndsWith(")") then
+                    elif s.StartsWith("rotatex(") && s.EndsWith(")") then
                         // rotateX/Y map to no-op in 2D; rotateZ maps to rotate
                         Some (Style.Rotate 0.0)  // No-op in 2D
-                    elif s.StartsWith("rotateY(") && s.EndsWith(")") then
+                    elif s.StartsWith("rotatey(") && s.EndsWith(")") then
                         Some (Style.Rotate 0.0)  // No-op in 2D
-                    elif s.StartsWith("rotateZ(") && s.EndsWith(")") then
+                    elif s.StartsWith("rotatez(") && s.EndsWith(")") then
                         let arg = s.Substring(8, s.Length - 9).Trim()
                         match CssParser.parseAngleDegrees arg with
                         | Some deg -> Some (Style.Rotate deg)
@@ -7278,7 +7352,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             match get "transform-origin" with
             | None | Some (Keyword "50% 50%") -> None
             | Some origin ->
-                match splitTopLevelWhitespace ((valueToString origin).ToLowerInvariant()) with
+                match splitTopLevelWhitespace (valueToString origin) with
                 | [x] ->
                     match horizontal x |> Option.orElseWith (fun () -> measure x) with
                     | Some ox -> Some (ox, center)
@@ -7478,7 +7552,6 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             match get "outline-color" with
             | Some (Color (r, g, b, a)) -> Some (DrawOp.Color.rgba r g b a)
             | Some CurrentColor -> Some textColor  // Use the computed text color
-            | Some (Keyword "currentColor") -> Some textColor  // Legacy keyword handling
             | _ -> None
         OutlineOffset = get "outline-offset" |> Option.bind parseLength
 
@@ -7566,7 +7639,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
 
         PointerEvents =
             match get "pointer-events" with
-            | Some (Keyword s) when Set.contains (s.ToLowerInvariant()) supportedKeywordValues.["pointer-events"] -> Some (s.ToLowerInvariant())
+            | Some (Keyword s) when Set.contains s supportedKeywordValues.["pointer-events"] -> Some s
             | _ -> None
 
         CaretColor =

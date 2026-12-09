@@ -2919,6 +2919,19 @@ window.taResult = f('a') + ' ' + f('b');
         let value = pageEvalString "String(window.taResult)"
         value = "1px/solid/field 0px/none/transparent", value)
 
+let private testKeywordCaseNormalized () =
+    test "CSS keywords are case-insensitive (normalized once), custom idents keep their case" (fun () ->
+        let html = """<style>
+#a { DISPLAY: FLEX; Pointer-Events: NONE; background-repeat: NO-REPEAT; animation-name: FooBar; width: 10PX; color: RED; }
+#b { --d: INLINE-BLOCK; display: var(--d); text-transform: UPPERCASE; }
+</style><div id="a"></div><span id="b" style="VISIBILITY: HIDDEN"></span><script>
+const g = (id, ps) => { const c = getComputedStyle(document.getElementById(id)); return ps.map(p => c.getPropertyValue(p)).join('|'); };
+window.kwResult = g('a', ['display','pointer-events','background-repeat','animation-name','width','color']) + ' # ' + g('b', ['display','text-transform','visibility']);
+</script>"""
+        OnVm.openPage 400 300 "https://example.test/" html
+        let value = pageEvalString "String(window.kwResult)"
+        value = "flex|none|no-repeat|FooBar|10px|rgb(255, 0, 0) # inline-block|uppercase|hidden", value)
+
 let private testModernDomSyncTextBufferChainsOnly () =
     test "DOM queries and navigation preserve long Unicode inputs" (fun () ->
         let html = "<html><body><div id='root'></div></body></html>"
@@ -10563,6 +10576,7 @@ let runAll () =
     testDefinedPseudoClass()
     testTrustedTypesEmptyValues()
     testTextareaFrameIsCss()
+    testKeywordCaseNormalized()
 
     printfn ""
     printfn "--- Keyboard Shortcuts ---"
