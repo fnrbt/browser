@@ -546,13 +546,14 @@ module private DocumentRuntime =
         if ready then unreadyFrames <- 0
         else
             unreadyFrames <- unreadyFrames + 1
-            if unreadyFrames = 200 then
+            // At 20 as well: a heavy page (reddit) does not make 200 frames in the 30 s.
+            if unreadyFrames = 20 || unreadyFrames = 200 then
                 let images = ResourceStore.pendingImages doc.Resources
                 let documents = ResourceStore.pendingDocuments doc.Resources
                 let first (urls: string list) = match urls with [] -> "" | url :: _ -> url
-                eprintfn "[vm-document] not ready after 200 frames: readyState=%s pendingImages=%d (%s) pendingDocuments=%d (%s) imageElements=%d resourceEvents=%d"
-                    doc.ReadyState images.Length (first images) documents.Length (first documents)
-                    doc.PendingImages.Length doc.ResourceEvents.Count
+                eprintfn "[vm-document] not ready after %d frames: readyState=%s pendingImages=%d (%s) pendingDocuments=%d (%s) imageElements=%d resourceEvents=%d pendingFonts=%s fontsPending=%s"
+                    unreadyFrames doc.ReadyState images.Length (first images) documents.Length (first documents)
+                    doc.PendingImages.Length doc.ResourceEvents.Count (if doc.PendingFonts then "yes" else "no") (if Fonts.hasPending doc.Fonts then "yes" else "no")
 
     /// A frame publishes one coherent layout and paint. Requests first discovered during
     /// layout or paint are settled before a later frame, rather than replaying this one.

@@ -253,11 +253,16 @@ let configureVm () =
 type PageConsoleLine =
     | Output of string
     | Uncaught of url: string * message: string
+    /// The first line of an uncaught error's stack (`\u0001stack <stack>`); its "    at" lines follow.
+    | Stack of string
 
 let private uncaughtMarker = "\u0001uncaught "
+let private stackMarker = "\u0001stack "
 
 let classifyConsoleLine (line: string) =
-    if line.StartsWith(uncaughtMarker, StringComparison.Ordinal) then
+    if line.StartsWith(stackMarker, StringComparison.Ordinal) then
+        PageConsoleLine.Stack (line.Substring stackMarker.Length)
+    elif line.StartsWith(uncaughtMarker, StringComparison.Ordinal) then
         let rest = line.Substring uncaughtMarker.Length
         match rest.IndexOf '\u0001' with
         | -1 -> PageConsoleLine.Uncaught ("", rest)
@@ -272,8 +277,18 @@ let classifyConsoleLine (line: string) =
 let presentConsoleLines (pageConsoleTrace: bool) (lines: string list) : string list =
     let shown = ResizeArray<string>()
     let mutable lastUncaught: string option = None
+    let mutable inStack = false
     for line in lines do
-        match classifyConsoleLine line with
+        let kind = classifyConsoleLine line
+        match kind with
+        | PageConsoleLine.Output text when inStack && text.StartsWith("    at ", StringComparison.Ordinal) ->
+            if pageConsoleTrace then eprintfn "[page-console]   %s" (text.Trim())
+        | _ ->
+        inStack <- false
+        match kind with
+        | PageConsoleLine.Stack first ->
+            inStack <- true
+            if pageConsoleTrace && first.Trim() <> "" then eprintfn "[page-console]   stack: %s" first
         | PageConsoleLine.Uncaught (source, message) ->
             eprintfn "[engine-vm] script error (url=%s): Uncaught %s"
                 (if source = "" then "<task>" else source) message
@@ -328,7 +343,10 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             if pageConsoleTrace then
                 match classifyConsoleLine line with
                 | PageConsoleLine.Output text -> eprintfn "[page-console] %s" text
-                | PageConsoleLine.Uncaught (source, message) -> eprintfn "[page-console] Uncaught %s (%s)" message source
+                | PageConsoleLine.Uncaught (source, message) ->
+                    if source = "" then eprintfn "[page-console] Uncaught %s" message
+                    else eprintfn "[page-console] Uncaught %s (%s)" message source
+                | PageConsoleLine.Stack first -> eprintfn "[page-console]   stack: %s" first
             if carriedConsole.Count = 128 then carriedConsole.Dequeue() |> ignore
             carriedConsole.Enqueue(if line.Length > 1024 then line.Substring(0, 1024) else line)
         for entry in App.BrowserDomBridge.takeNetworkLogUpdates() do

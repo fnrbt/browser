@@ -84,6 +84,33 @@ let private installCssNamespace (realm: Binding.Realm) =
         Binding.defineValue realm css "escape" escape true false true
         Binding.defineValue realm realm.Global "CSS" css true false true
 
+/// PerformanceObserver (Performance Timeline §6) with no supported entry types: the page can
+/// construct, observe and disconnect one, and supportedEntryTypes tells it nothing is delivered.
+/// (reddit's bootstrap module used it unguarded and stopped at the ReferenceError.)
+let private installPerformanceObserver (realm: Binding.Realm) =
+    if JsInterop.isNullOrUndefined (JsInterop.get realm.Global "PerformanceObserver") then
+        let prototype =
+            Binding.defineInterface realm "PerformanceObserver" None 1
+                (Some (fun this args ->
+                    let callback = Binding.arg args 0
+                    if not (JsInterop.isCallable callback) then
+                        Binding.typeError<JsValue> "Failed to construct 'PerformanceObserver': The callback provided as parameter 1 is not a function."
+                    else Binding.constructed realm this callback))
+        Binding.operation1 realm prototype "observe" 0 (fun _ _ options ->
+            let init = Binding.dictionary "PerformanceObserver" options
+            let entryTypes = Binding.dictionaryValue init "entryTypes"
+            let typ = Binding.dictionaryValue init "type"
+            if Binding.isUndefined entryTypes && Binding.isUndefined typ then
+                Binding.typeError<JsValue> "Failed to execute 'observe' on 'PerformanceObserver': An observe() call must include either entryTypes or type arguments."
+            elif not (Binding.isUndefined entryTypes) && not (Binding.isUndefined typ) then
+                Binding.typeError<JsValue> "Failed to execute 'observe' on 'PerformanceObserver': An observe() call must not include both entryTypes and type arguments."
+            else JsInterop.undefined ())
+        Binding.operation0 realm prototype "disconnect" 0 (fun _ _ -> JsInterop.undefined ())
+        Binding.operation0 realm prototype "takeRecords" 0 (fun _ _ -> JsInterop.newArray 0)
+        let ctor = JsInterop.get prototype "constructor"
+        let types = JsInterop.newArray 0
+        Binding.defineValue realm ctor "supportedEntryTypes" types false true true
+
 /// DOMException (WebIDL §3.14.1), when the world has none: an Error with a name and a code.
 let private installDomException (realm: Binding.Realm) =
     if not (JsInterop.isCallable (JsInterop.get realm.Global "DOMException")) then
@@ -1014,6 +1041,7 @@ let install (ctx: VmDom.Context) =
     let realm = Binding.createRealm owned
     installDomException realm
     installCssNamespace realm
+    installPerformanceObserver realm
     createWorld ctx realm
     // The File API's static members of URL (createObjectURL, revokeObjectURL) are F#'s for a
     // Blob or File; the surface keeps the object URLs of anything else (a MediaSource).

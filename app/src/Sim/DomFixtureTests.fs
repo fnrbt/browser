@@ -254,7 +254,7 @@ let private runVmFixture fixture (script: string option) afterScript =
                     match App.EngineVm.classifyConsoleLine line with
                     | App.EngineVm.PageConsoleLine.Uncaught (url, message) ->
                         Some (sprintf "uncaught script error (%s): %s" url message)
-                    | App.EngineVm.PageConsoleLine.Output _ -> None)
+                    | App.EngineVm.PageConsoleLine.Output _ | App.EngineVm.PageConsoleLine.Stack _ -> None)
             settleFailures (scriptFailures @ actionFailures @ queryFailures @ checkPixels fb fixture.Pixels)
         finally
             doc.Dispose()
