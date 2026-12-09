@@ -2697,8 +2697,20 @@ let rec private layoutNodeInContext canonical projection
                               Cascade.Specificity = spec; Cascade.Order = i
                               Cascade.Important = d.Important; Cascade.LayerOrder = -1; Cascade.Origin = Cascade.Author })
                     let hostCascaded = Cascade.cascade hostMatched
-                    // Merge :host cascaded values into the computed map (host overrides document defaults)
-                    let mergedCascaded = Map.fold (fun acc k v -> Map.add k v acc) computedMap hostCascaded
+                    // :host values override the UA defaults; the host's own tree (its author rules
+                    // and style attribute) wins over them unless the :host declaration is !important.
+                    let outerDeclared =
+                        match indexed with
+                        | Some idx ->
+                            Cascade.authorDeclaredIndexed ctxWithContaining idx elem (Some node.interactiveState) siblingCtx (matchContext ()) containerStack
+                        | None -> Map.empty
+                    let hostImportant =
+                        hostMatched |> List.filter (fun d -> d.Important) |> List.map (fun d -> d.Property) |> Set.ofList
+                    let mergedCascaded =
+                        Map.fold (fun acc k v ->
+                            match Map.tryFind k outerDeclared with
+                            | Some _ when not (Set.contains k hostImportant) -> acc
+                            | _ -> Map.add k v acc) computedMap hostCascaded
                     let hostComputed =
                         Cascade.computeStyle mergedCascaded parentComputed (Dom.Node.tagName elem) (Some elem)
                         |> Cascade.resolvePendingShorthands parentComputed |> Cascade.canonicalizeFontSize ctx |> Cascade.canonicalizeLineHeight ctx

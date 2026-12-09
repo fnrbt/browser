@@ -2864,6 +2864,38 @@ window.rangeResult = out.join(' | ');
         let expected = """init true0truetruetrue | str="llo bold worldSecond" common=r | clone=2:P[llo bold world],P[Second] | cmp=-1,0,1 in=true int=true,true | cbp=0,1 | ex=2 left=<p id="p1">He</p><p id="p2"> para</p> collapsed=true at=DIV1 | sel=1 "He" | ins=H<em>X</em>e end=P2 | del=He | ccf=2X-A1 | err=IndexSizeError"""
         value = expected, value)
 
+let private testHostRulesLoseToOuterRules () =
+    test ":host rules lose to the host tree's author rules and style attribute, win over UA defaults, and !important flips it" (fun () ->
+        // Reddit's rpl-tooltip (:host{display:contents}, class "block") and dropdown menus.
+        let html = """<html><head><style>.block{display:block} .vis{visibility:visible} x-i{color:rgb(1,2,3) !important}</style></head><body>
+<x-a id="a" class="block"></x-a><x-a id="b"></x-a><x-a id="c" class="vis"></x-a><x-a id="d" style="display:inline"></x-a><x-i id="e"></x-i><x-i id="f"></x-i>
+<script>
+customElements.define('x-a', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = '<style>:host{display:contents;visibility:hidden;color:rgb(9,9,9)}</style>'; } });
+customElements.define('x-i', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = '<style>:host{color:rgb(4,5,6) !important}:host(#f){color:rgb(7,7,7)}</style>'; } });
+const s = id => { const c = getComputedStyle(document.getElementById(id)); return id + '=' + c.display + '/' + c.visibility + '/' + c.color; };
+window.hostPrec = ['a','b','c','d','e','f'].map(s).join(' ');
+</script></body></html>
+"""
+        OnVm.openPage 400 300 "https://example.test/" html
+        let value = pageEvalString "String(window.hostPrec)"
+        value = "a=block/hidden/rgb(9, 9, 9) b=contents/hidden/rgb(9, 9, 9) c=contents/visible/rgb(9, 9, 9) d=inline/hidden/rgb(9, 9, 9) e=inline/visible/rgb(4, 5, 6) f=inline/visible/rgb(4, 5, 6)", value)
+
+let private testDefinedPseudoClass () =
+    test ":defined matches plain and upgraded custom elements, not ones awaiting a definition" (fun () ->
+        // Unsupported, :not(:defined) matched everything: reddit's `nd:hidden` hid its sort bar.
+        let html = """<html><head><style>.h:not(:defined){display:none} :defined{outline-style:dotted} x-late:defined{color:rgb(1,2,3)}</style></head><body>
+<x-early class="h" id="a"></x-early><x-late class="h" id="b"></x-late><div class="h" id="c"></div><x-never class="h" id="d"></x-never><script>
+customElements.define('x-early', class extends HTMLElement {});
+const s = id => { const c = getComputedStyle(document.getElementById(id)); return id + '=' + c.display + '/' + c.outlineStyle + '/' + c.color; };
+const before = ['a','b','c','d'].map(s).join(' ');
+customElements.define('x-late', class extends HTMLElement {});
+window.definedResult = before + ' || ' + ['a','b','c','d'].map(s).join(' ') + ' | ' + document.querySelectorAll(':not(:defined)').length;
+</script></body></html>
+"""
+        OnVm.openPage 400 300 "https://example.test/" html
+        let value = pageEvalString "String(window.definedResult)"
+        value = "a=inline/dotted/rgb(0, 0, 0) b=none/none/rgb(0, 0, 0) c=block/dotted/rgb(0, 0, 0) d=none/none/rgb(0, 0, 0) || a=inline/dotted/rgb(0, 0, 0) b=inline/dotted/rgb(1, 2, 3) c=block/dotted/rgb(0, 0, 0) d=none/none/rgb(0, 0, 0) | 1", value)
+
 let private testModernDomSyncTextBufferChainsOnly () =
     test "DOM queries and navigation preserve long Unicode inputs" (fun () ->
         let html = "<html><body><div id='root'></div></body></html>"
@@ -10504,6 +10536,8 @@ let runAll () =
     testAttributeOrderAndHostSelectors()
     testElementFromPoint()
     testRange()
+    testHostRulesLoseToOuterRules()
+    testDefinedPseudoClass()
 
     printfn ""
     printfn "--- Keyboard Shortcuts ---"

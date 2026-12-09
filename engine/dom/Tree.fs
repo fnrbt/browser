@@ -227,7 +227,7 @@ let private copyOne (original: DomNode) (copy: DomNode) =
         let isValue = match tryNodeState copy with Some s -> s.IsValue | None -> None
         match Reactions.lookup (documentOf copy) copy.namespaceUri (localNameOf copy) isValue with
         | Some definition ->
-            (nodeState copy).CeState <- CeState.undefinedState
+            setCeState copy CeState.undefinedState
             Reactions.enqueueUpgrade copy definition
         | None -> ()
 

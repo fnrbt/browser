@@ -139,6 +139,7 @@ type PseudoClass =
     | Root                             // :root - matches root element (html)
     | Checked                          // :checked - matches checked checkboxes/radios
     | Modal                            // :modal - an element in the top layer (a modal dialog)
+    | Defined                          // :defined - not an undefined / failed custom element
     | Indeterminate                    // :indeterminate - matches indeterminate checkboxes/radios/progress
     | Target                           // :target - matches element with ID matching URL fragment
     | FocusVisible                     // :focus-visible - matches focused elements via keyboard navigation
@@ -3817,6 +3818,7 @@ and private parsePseudoClass (name: string) =
     | "disabled" -> Disabled
     | "placeholder-shown" -> PlaceholderShown
     | "modal" -> Modal
+    | "defined" -> Defined
     | "read-only" -> ReadOnly
     | "read-write" -> ReadWrite
     | "required" -> Required

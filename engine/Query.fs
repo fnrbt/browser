@@ -39,6 +39,7 @@ type PseudoClass =
     | Scope
     | Checked                            // :checked (checkedness, selectedness)
     | Modal                              // :modal (an element in the top layer)
+    | Defined                            // :defined (not an undefined / failed custom element)
 
 and SimpleSelector =
     | Universal                           // *
@@ -302,6 +303,7 @@ and private parsePseudoInner (tokens: Token list) : (SimpleSelector * Token list
         | _ -> Some (Pseudo Scope, rest)
     | Ident "checked" :: rest -> Some (Pseudo Checked, rest)
     | Ident "modal" :: rest -> Some (Pseudo Modal, rest)
+    | Ident "defined" :: rest -> Some (Pseudo Defined, rest)
     | Ident "nth-child" :: LParen :: rest ->
         match parseNthArg rest with
         | Some (pseudo, rest') -> Some (Pseudo pseudo, rest')
@@ -567,6 +569,7 @@ let rec private matchesPseudo (scope: DomNode option) (node: DomNode) (pseudo: P
         | None -> false
 
     | Modal -> node.topLayer <> 0
+    | Defined -> not (notDefined node)
     | Checked ->
         match node.kind with
         | ElementNode (("input" | "option") as tag, _, _, _) when node.namespaceKind = Dom.HTML ->

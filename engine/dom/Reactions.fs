@@ -152,7 +152,7 @@ let upgrade (element: DomNode) (definition: Definition) =
     let current = stateOf element
     if current = CeState.undefinedState || current = CeState.uncustomized then
         state.CeDefinition <- Some definition
-        state.CeState <- CeState.failed
+        setCeState element CeState.failed
         for name, value, ns in Attributes.entries element do
             let local = (Attributes.identity element name).Local
             enqueueCallback element AttributeChanged
@@ -168,7 +168,7 @@ let upgrade (element: DomNode) (definition: Definition) =
             else
                 reportTypeError "Failed to upgrade a custom element: the constructor did not return the element (custom element constructors must call super() first and must not return a different object)."
                 false
-        if constructed then state.CeState <- CeState.custom
+        if constructed then setCeState element CeState.custom
         else
             state.CeDefinition <- None
             state.CeReactions <- []
@@ -313,7 +313,7 @@ let createElement (ctx: VmDom.Context) (document: DomNode) (qualifiedName: strin
         let element = newElement ctx document qualifiedName ns
         let state = nodeState element
         state.IsValue <- isValue
-        state.CeState <- CeState.undefinedState
+        setCeState element CeState.undefinedState
         if synchronous then upgrade element d else enqueueUpgrade element d
         element
     | Some d when synchronous && obj.ReferenceEquals(document, ctx.Document) ->
@@ -323,11 +323,11 @@ let createElement (ctx: VmDom.Context) (document: DomNode) (qualifiedName: strin
         | Some element -> element
         | None ->
             let element = newElement ctx document qualifiedName ns
-            (nodeState element).CeState <- CeState.failed
+            setCeState element CeState.failed
             element
     | Some d ->
         let element = newElement ctx document qualifiedName ns
-        (nodeState element).CeState <- CeState.undefinedState
+        setCeState element CeState.undefinedState
         enqueueUpgrade element d
         element
     | None ->
@@ -359,7 +359,7 @@ let htmlElementConstructor (htmlElement: bool) (thisArg: JsValue) : JsValue =
                 let element = newElement w.Ctx w.Ctx.Document definition.LocalName (Some htmlNamespace)
                 let state = nodeState element
                 state.CeDefinition <- Some definition
-                state.CeState <- CeState.custom
+                setCeState element CeState.custom
                 if not autonomous then state.IsValue <- Some definition.Name
                 let self = JsInterop.ofShared element
                 Binding.setPrototype w.Realm self prototype

@@ -445,6 +445,11 @@ let mathmlNamespace = "http://www.w3.org/1998/Math/MathML"
 let xmlNamespace = "http://www.w3.org/XML/1998/namespace"
 let xmlnsNamespace = "http://www.w3.org/2000/xmlns/"
 
+/// Sets an element's custom element state, mirrored on the tree node for :defined.
+let setCeState (element: DomNode) (state: int) =
+    (nodeState element).CeState <- state
+    setCustomElementState element state
+
 let isShadowRoot (node: DomNode) =
     match node.kind with
     | ElementNode ("#shadow-root", _, _, _) -> true

@@ -1290,6 +1290,7 @@ let matchesSimpleSelectorCtx (elem: Element) (interactiveState: MutableDom.Inter
             match interactiveState with Some state -> state.IsActive | None -> false
         | CssParser.Checked -> matchesChecked elem
         | CssParser.Modal -> htmlAttr " modal" elem |> Option.isSome
+        | CssParser.Defined -> htmlAttr " undefined" elem |> Option.isNone
         | CssParser.Disabled ->
             htmlAttr "disabled" elem |> Option.isSome
         | CssParser.Enabled ->
@@ -1611,6 +1612,7 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 tag = "a" && hasHref
             | CssParser.Checked -> matchesChecked elem
             | CssParser.Modal -> htmlAttr " modal" elem |> Option.isSome
+            | CssParser.Defined -> htmlAttr " undefined" elem |> Option.isNone
             | CssParser.Indeterminate ->
                 // :indeterminate matches indeterminate checkboxes, radios without a selected option, or progress without value
                 let tag = Dom.Node.tagName elem
@@ -8046,6 +8048,25 @@ let cascadeIndexedElementTraced trace (ctx: Units.Context) (indexed: IndexedStyl
         match elementDeclarations elem with
         | [] -> cascadeOnBase indexed.ElementBase sheetDecls
         | localDecls -> cascadeOnBase indexed.ElementBase (sheetDecls @ expandDeclarations localDecls)
+    | _ -> Map.empty
+
+/// The longhands the author rules of an element's own tree and its style attribute declare,
+/// each with whether a declaration of it is !important. A shadow host's :host rules lose to
+/// these for normal declarations and win for !important ones (CSS Scoping 3, the context step
+/// of the cascade); they win over UA defaults either way.
+let authorDeclaredIndexed (ctx: Units.Context) (indexed: IndexedStylesheet) elem interactiveState siblingCtx matchCtx containers : Map<string, bool> =
+    match elem with
+    | Dom.Element _ ->
+        let sheetDecls =
+            matchRulesIndexedUsing None (preparedRuleDeclarations indexed) indexed.ElementUniversal indexed elem interactiveState siblingCtx matchCtx
+                ctx.ViewportWidth ctx.ViewportHeight containers
+        let decls = sheetDecls @ expandDeclarations (elementDeclarations elem)
+        decls
+        |> List.fold (fun (acc: Map<string, bool>) (d: MatchedDecl) ->
+            if d.Origin <> Author then acc
+            else
+                let important = d.Important || (match Map.tryFind d.Property acc with Some i -> i | None -> false)
+                Map.add d.Property important acc) Map.empty
     | _ -> Map.empty
 
 let cascadeIndexedElement ctx indexed elem interactiveState siblingCtx matchCtx containers =

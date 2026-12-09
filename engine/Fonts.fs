@@ -136,8 +136,10 @@ type Store = {
     Resolutions: FontResolution[]
 }
 
+/// A system face: normal or bold. CSS font matching takes a weight of 600 or more to the
+/// next heavier face (bold) when no face of that weight exists, and 500 or less to normal.
 let private buildSpec (family: string) (weight: int) (italic: bool) : string =
-    let w = if weight >= 700 then ":bold" else ""
+    let w = if weight >= 600 then ":bold" else ""
     let i = if italic then ":italic" else ""
     family + w + i
 

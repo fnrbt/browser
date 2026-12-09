@@ -89,6 +89,9 @@ and [<Browser.SharedJsObject>] DomNode = {
     /// the attribute map is sorted. A name not in the map is stale; one in the map and not
     /// here comes after these (attributeNamesInOrder).
     mutable attrOrder: string list
+    /// The custom element state the DOM set (Browser.DomBindings.Types.CeState; 0 unset), for
+    /// :defined (selectorAttrs).
+    mutable ceState: int
     mutable shadowStyles: obj option
     mutable inlineSheet: InlineCssSheet option
     mutable templateContent: DomNode option
@@ -304,6 +307,7 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       focusedDescendants = 0
       shadowRoot = None
       attrOrder = []
+      ceState = 0
       shadowStyles = None
       inlineSheet = None
       templateContent = None
@@ -347,6 +351,7 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           focusedDescendants = 0
           shadowRoot = None
           attrOrder = attrs |> List.map fst |> List.distinct
+          ceState = 0
           shadowStyles = None
           inlineSheet = None
           templateContent = None
@@ -443,6 +448,7 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       focusedDescendants = 0
       shadowRoot = None
       attrOrder = []
+      ceState = 0
       shadowStyles = None
       inlineSheet = None
       templateContent = None
@@ -503,6 +509,7 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                focusedDescendants = 0
                shadowRoot = None
                attrOrder = []
+               ceState = 0
                shadowStyles = None
                inlineSheet = None
                templateContent = None
@@ -1154,6 +1161,12 @@ let addToTopLayer (node: DomNode) =
     node.topLayer <- topLayerCounter
     controlChanged node
 
+/// Records the custom element state the DOM set; :defined and the rendering follow it.
+let setCustomElementState (node: DomNode) (state: int) =
+    if node.ceState <> state then
+        node.ceState <- state
+        controlChanged node
+
 /// Removes an element from the top layer (if it is there).
 let removeFromTopLayer (node: DomNode) =
     if node.topLayer <> 0 then
@@ -1290,8 +1303,23 @@ let renderedAttrs (node: DomNode) (attrs: Map<string, string>) =
 /// The attributes selector matching sees: the element's, and for an input or option its
 /// checkedness or selectedness (what :checked matches) under " checked" ("1" or "0"; no
 /// attribute can have that name); " modal" on an element in the top layer (:modal).
+/// Not :defined (HTML §4.13.4): the custom element state is undefined, failed or precustomized;
+/// unset is undefined for an HTML element whose name is a valid custom element name.
+let notDefined (node: DomNode) =
+    match node.ceState with
+    | 1 | 2 | 4 -> true
+    | 0 ->
+        match node.kind with
+        | ElementNode (tag, _, _, _) when node.namespaceKind = Dom.HTML ->
+            tag.Length > 1 && tag.[0] >= 'a' && tag.[0] <= 'z' && tag.Contains("-")
+            && tag <> "annotation-xml" && tag <> "color-profile" && tag <> "missing-glyph"
+            && not (tag.StartsWith("font-face", System.StringComparison.Ordinal))
+        | _ -> false
+    | _ -> false
+
 let selectorAttrs (node: DomNode) (attrs: Map<string, string>) =
     let attrs = if node.topLayer <> 0 then Map.add " modal" "1" attrs else attrs
+    let attrs = if notDefined node then Map.add " undefined" "1" attrs else attrs
     if isHtmlControl node "input" then Map.add " checked" (if isChecked node then "1" else "0") attrs
     elif isHtmlControl node "option" then Map.add " checked" (if isSelected node then "1" else "0") attrs
     else attrs
