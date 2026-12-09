@@ -132,10 +132,14 @@ let isHtmlTag (tag: string) (node: DomNode) =
     node.namespaceUri = Some htmlNamespace
     && (match node.kind with ElementNode (name, _, _, _) -> name = tag | _ -> false)
 
+/// The DOM operation running (its table name), for the message of a wrong argument.
+let mutable private currentOperation = ""
+
 let private requireNode (ctx: Context) (value: JsValue) =
     match JsInterop.tryShared<DomNode> value with
     | Some node when obj.ReferenceEquals(node.hooks, ctx.Factory.hooks) -> node
-    | _ -> JsInterop.typeError<DomNode> "Expected a node belonging to this DOM world"
+    | Some _ -> JsInterop.typeError<DomNode> ("Expected a node belonging to this DOM world (" + currentOperation + ": a node of another document)")
+    | None -> JsInterop.typeError<DomNode> ("Expected a node belonging to this DOM world (" + currentOperation + ": not a node)")
 
 let private requireDocument (ctx: Context) (value: JsValue) =
     let node = requireNode ctx value
@@ -439,7 +443,9 @@ let private installIntersections (ctx: Context) table add =
 let createOperations (ctx: Context) : JsValue =
     let table = JsInterop.newObject ()
     let add name arity callback =
-        JsInterop.set table name (JsInterop.export name arity (fun _ arguments -> callback arguments))
+        JsInterop.set table name (JsInterop.export name arity (fun _ arguments ->
+            currentOperation <- name
+            callback arguments))
     installIntersections ctx table add
     add "newIntersectionEntry" 1 (fun args ->
         let init = arg args 0
