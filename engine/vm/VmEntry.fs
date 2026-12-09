@@ -915,6 +915,31 @@ module private DocumentJs =
                 let source = JsInterop.getIndex arguments 1
                 let filename = if JsInterop.valueKind source = 5 then JsInterop.toString source else ""
                 JsInterop.ofBoolean (Browser.DomBindings.Events.reportException (JsInterop.getIndex arguments 0) filename 0 0)))
+        // The body of a fetch / XHR request that is a Blob, FormData or URLSearchParams (the
+        // runtime's fetch handles strings and buffers): [bytes (Uint8Array), Content-Type],
+        // or null for any other value (Fetch "extract a body").
+        JsInterop.set (table doc) "extractBody"
+            (JsInterop.export "extractBody" 1 (fun _ arguments ->
+                let value = JsInterop.getIndex arguments 0
+                let pair (bytes: byte[]) (contentType: string) =
+                    let result = JsInterop.newArray 2
+                    JsInterop.setIndex result 0 (Browser.DomBindings.Files.toUint8Array bytes)
+                    JsInterop.setIndex result 1 (JsInterop.ofString contentType)
+                    result
+                match Browser.DomBindings.Files.tryBlob value with
+                | Some blob -> pair blob.Bytes blob.Type
+                | None ->
+                    match Browser.DomImpl.FormData.receiver value with
+                    | Some state ->
+                        let text = Browser.DomBindings.Forms.multipart (Browser.DomBindings.Forms.entriesOf state)
+                        pair (Array.init text.Length (fun i -> byte text.[i]))
+                            ("multipart/form-data; boundary=" + Browser.DomBindings.Forms.multipartBoundary)
+                    | None ->
+                        match Browser.DomImpl.URLSearchParams.receiver value with
+                        | Some usp ->
+                            pair (Browser.DomBindings.Files.utf8Encode (Browser.DomImpl.URLSearchParams.toString usp))
+                                "application/x-www-form-urlencoded;charset=UTF-8"
+                        | None -> JsInterop.nullValue ()))
         JsInterop.delete (JsInterop.globalThis()) "__browserVmDomOperations" |> ignore
 
     let lifecycleEvents (doc: VmDocument.Document) =
