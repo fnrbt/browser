@@ -2896,6 +2896,18 @@ window.definedResult = before + ' || ' + ['a','b','c','d'].map(s).join(' ') + ' 
         let value = pageEvalString "String(window.definedResult)"
         value = "a=inline/dotted/rgb(0, 0, 0) b=none/none/rgb(0, 0, 0) c=block/dotted/rgb(0, 0, 0) d=none/none/rgb(0, 0, 0) || a=inline/dotted/rgb(0, 0, 0) b=inline/dotted/rgb(1, 2, 3) c=block/dotted/rgb(0, 0, 0) d=none/none/rgb(0, 0, 0) | 1", value)
 
+let private testTrustedTypesEmptyValues () =
+    test "trustedTypes.emptyScript / emptyHTML set an empty attribute (Lit boolean attributes)" (fun () ->
+        // Lit sets a ?bool attribute to trustedTypes.emptyScript; undefined made it "undefined".
+        let html = """<div id="d"></div><script>
+const d = document.getElementById('d');
+d.setAttribute('a', trustedTypes.emptyScript); d.setAttribute('b', trustedTypes.emptyHTML);
+window.ttResult = JSON.stringify([d.getAttribute('a'), d.getAttribute('b'), String(trustedTypes.emptyScript), trustedTypes.defaultPolicy]);
+</script>"""
+        OnVm.openPage 400 300 "https://example.test/" html
+        let value = pageEvalString "String(window.ttResult)"
+        value = """["","","",null]""", value)
+
 let private testModernDomSyncTextBufferChainsOnly () =
     test "DOM queries and navigation preserve long Unicode inputs" (fun () ->
         let html = "<html><body><div id='root'></div></body></html>"
@@ -10538,6 +10550,7 @@ let runAll () =
     testRange()
     testHostRulesLoseToOuterRules()
     testDefinedPseudoClass()
+    testTrustedTypesEmptyValues()
 
     printfn ""
     printfn "--- Keyboard Shortcuts ---"
