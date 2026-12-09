@@ -2422,6 +2422,18 @@ type private SelectorProjection = Shallow | SiblingChildren | Deep
 let private hostTreeStyles =
     System.Collections.Generic.Dictionary<int, StyleSheet * Cascade.IndexedStylesheet option * Cascade.StyleCache option * SelectorProjection>()
 
+/// Per shadow root, its host's cascade element: the object in its shadow tree's ancestor
+/// lists, which :host matches (Cascade.MatchContext.ShadowHost).
+let private shadowHostElements = System.Collections.Generic.Dictionary<int, Dom.Element>()
+
+let private shadowHostOf (node: DomNode) =
+    match MutableDom.shadowRootOf node with
+    | Some root ->
+        match shadowHostElements.TryGetValue root.id with
+        | true, host -> Some host
+        | _ -> None
+    | None -> None
+
 let private selectorProjection sheet =
     if Cascade.stylesheetUsesHas sheet then Deep
     elif Cascade.siblingReadsChildren sheet then SiblingChildren
@@ -2599,6 +2611,7 @@ let rec private layoutNodeInContext canonical projection
                 Cascade.ChildCount = if children |> List.exists significant then 1 else 0
                 Cascade.IsRoot = isRoot
                 Cascade.HasFocusedDescendant = node.focusedDescendants <> 0
+                Cascade.ShadowHost = shadowHostOf node
             }
         // Update context with containing width for percentage resolution and the
         // nearest eligible query-container sizes for cq* units.
@@ -2655,24 +2668,33 @@ let rec private layoutNodeInContext canonical projection
                 // Extract :host rules and apply their declarations
                 let rec isHostSelector (sel: CssParser.Selector) =
                     match sel with
-                    | CssParser.WithPseudoClass (_, CssParser.Host) -> true
+                    | CssParser.WithPseudoClass (_, (CssParser.Host | CssParser.HostFn _ | CssParser.HostContext _)) -> true
                     | CssParser.WithPseudoClass (base', _) -> isHostSelector base'
                     | _ -> false
-                let hostDecls =
-                    shadowSheet |> List.collect (fun item ->
+                // The host's rules are matched with the host as :host (its arguments and any
+                // other pseudo-class of the compound count) and keep their specificity.
+                let hostCtx = matchContext () |> Option.map (fun c -> { c with Cascade.ShadowHost = Some elem })
+                let hostRules =
+                    shadowSheet |> List.choose (fun item ->
                         match item with
                         | CssParser.NormalRule rule ->
-                            if rule.Selectors |> List.exists isHostSelector then
-                                rule.Declarations
-                            else []
-                        | _ -> [])
-                if hostDecls.IsEmpty then (style, computedMap)
+                            rule.Selectors
+                            |> List.filter (fun sel ->
+                                isHostSelector sel && Cascade.matches elem (Some node.interactiveState) siblingCtx hostCtx sel)
+                            |> List.map Cascade.specificity
+                            |> function
+                                | [] -> None
+                                | specs -> Some (List.fold Cascade.Specificity.max Cascade.Specificity.zero specs, rule.Declarations)
+                        | _ -> None)
+                if hostRules.IsEmpty then (style, computedMap)
                 else
                     // Run :host declarations through cascade (expands shorthands)
                     let hostMatched =
-                        hostDecls |> List.mapi (fun i d ->
+                        hostRules
+                        |> List.collect (fun (spec, decls) -> decls |> List.map (fun d -> spec, d))
+                        |> List.mapi (fun i (spec, d) ->
                             { Cascade.Property = d.Property; Cascade.Value = d.Value
-                              Cascade.Specificity = (0, 0, 1, 0); Cascade.Order = i
+                              Cascade.Specificity = spec; Cascade.Order = i
                               Cascade.Important = d.Important; Cascade.LayerOrder = -1; Cascade.Origin = Cascade.Author })
                     let hostCascaded = Cascade.cascade hostMatched
                     // Merge :host cascaded values into the computed map (host overrides document defaults)
@@ -3051,6 +3073,7 @@ let rec private layoutNodeInContext canonical projection
                 match node.shadowRoot with
                 | Some sr ->
                     hostTreeStyles.[sr.id] <- (stylesheet, indexed, styleCache, projection)
+                    shadowHostElements.[sr.id] <- elem
                     let shadowIndexStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
                     let shadow = shadowSheetOf sr
                     if stats.traceProfile then
@@ -6975,6 +6998,7 @@ let private rootMatchContextForMetrics =
         Cascade.ChildCount = 0
         Cascade.IsRoot = true
         Cascade.HasFocusedDescendant = false
+        Cascade.ShadowHost = None
     }
 
 let private rootFontAndLineHeight

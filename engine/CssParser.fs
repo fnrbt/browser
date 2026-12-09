@@ -143,6 +143,8 @@ type PseudoClass =
     | Target                           // :target - matches element with ID matching URL fragment
     | FocusVisible                     // :focus-visible - matches focused elements via keyboard navigation
     | Host                             // :host - matches shadow host element from within shadow DOM
+    | HostFn of Selector               // :host(compound) - the shadow host when it matches the compound
+    | HostContext of Selector          // :host-context(compound) - the host when it or an ancestor matches
     | UnknownPseudo of string          // any unrecognized pseudo-class; never matches (keeps the rule valid)
 
 and SimpleSelector =
@@ -4122,6 +4124,11 @@ and private parseSimpleSelector state =
                     selector <- WithPseudoClass (selector, parseSelectorListPseudoClass state name)
                 elif name = "lang" then
                     selector <- WithPseudoClass (selector, parseLangPseudoClass state)
+                elif (name = "host" || name = "host-context") && (match cssPeekToken state with TLParen -> true | _ -> false) then
+                    cssAdvanceToken state |> ignore
+                    match parseSelectorArgumentList state with
+                    | arg :: _ -> selector <- WithPseudoClass (selector, (if name = "host" then HostFn arg else HostContext arg))
+                    | [] -> selector <- WithPseudoClass (selector, UnknownPseudo name)
                 elif name = "before" || name = "after" then
                     // Legacy single-colon pseudo-element syntax (:before, :after)
                     selector <- WithPseudoElement (selector, parsePseudoElement name)

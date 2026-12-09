@@ -85,6 +85,10 @@ and [<Browser.SharedJsObject>] DomNode = {
     /// Focused nodes reachable through effectiveChildren, excluding this node.
     mutable focusedDescendants: int
     mutable shadowRoot: DomNode option
+    /// The attribute names in the order the attributes were added (DOM "attribute list"):
+    /// the attribute map is sorted. A name not in the map is stale; one in the map and not
+    /// here comes after these (attributeNamesInOrder).
+    mutable attrOrder: string list
     mutable shadowStyles: obj option
     mutable inlineSheet: InlineCssSheet option
     mutable templateContent: DomNode option
@@ -299,6 +303,7 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
       focusedDescendants = 0
       shadowRoot = None
+      attrOrder = []
       shadowStyles = None
       inlineSheet = None
       templateContent = None
@@ -341,6 +346,7 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
           focusedDescendants = 0
           shadowRoot = None
+          attrOrder = attrs |> List.map fst |> List.distinct
           shadowStyles = None
           inlineSheet = None
           templateContent = None
@@ -436,6 +442,7 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
       focusedDescendants = 0
       shadowRoot = None
+      attrOrder = []
       shadowStyles = None
       inlineSheet = None
       templateContent = None
@@ -495,6 +502,7 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
                focusedDescendants = 0
                shadowRoot = None
+               attrOrder = []
                shadowStyles = None
                inlineSheet = None
                templateContent = None
@@ -670,6 +678,8 @@ let setAttribute (node: DomNode) (key: string) (value: string) =
                 if inlineStyle then parseStyleAttr value
                 else styles
             node.kind <- ElementNode (tag, Map.add key value attrs, nextStyles, listeners)
+            if previous.IsNone then
+                node.attrOrder <- (node.attrOrder |> List.filter (fun n -> n <> key)) @ [key]
         if key = "type" then resetInlineSheet node
         elif key = "media" && tag = "style" then clearShadowSheetCache node
         syncControlAttribute node key true
@@ -694,6 +704,7 @@ let removeAttribute (node: DomNode) (key: string) =
             let nextStyles =
                 if key.Equals("style", System.StringComparison.OrdinalIgnoreCase) then Map.empty else styles
             node.kind <- ElementNode (tag, Map.remove key attrs, nextStyles, listeners)
+            node.attrOrder <- node.attrOrder |> List.filter (fun n -> n <> key)
             if key = "type" then resetInlineSheet node
             elif key = "media" && tag = "style" then clearShadowSheetCache node
             syncControlAttribute node key false
@@ -1440,13 +1451,25 @@ let contains (ancestor: DomNode) (descendant: DomNode) : bool =
 
 // --- cloneNode ---
 
+/// An element's attribute names in attribute-list order: the order they were added in
+/// (attrOrder), then any the map holds that it does not name.
+let attributeNamesInOrder (node: DomNode) : string list =
+    match node.kind with
+    | ElementNode (_, attrs, _, _) ->
+        let ordered = node.attrOrder |> List.filter (fun n -> Map.containsKey n attrs)
+        let rest = attrs |> Map.toList |> List.map fst |> List.filter (fun n -> not (List.contains n ordered))
+        ordered @ rest
+    | _ -> []
+
 /// Clone a node (deep=true clones entire subtree)
 let rec cloneNode (factory: NodeFactory) (node: DomNode) (deep: bool) : DomNode =
     match node.kind with
     | TextNode text -> createText factory text
     | CommentNode text -> createComment factory text
     | ElementNode (tag, attrs, styles, _listeners) ->
-        let clone = createElementWithNamespace factory tag node.namespaceKind node.namespaceUri (Map.toList attrs)
+        let clone =
+            createElementWithNamespace factory tag node.namespaceKind node.namespaceUri
+                (attributeNamesInOrder node |> List.map (fun n -> n, Map.find n attrs))
         clone.inertScript <- node.inertScript
         // Copy styles but don't clone listeners (matches DOM spec)
         clone.kind <- ElementNode (tag, attrs, styles, [])
@@ -1540,8 +1563,8 @@ and serializeNode (node: DomNode) : string =
     | ElementNode ("#doctype", attrs, _, _) -> "<!DOCTYPE " + attrs.["name"] + ">"
     | ElementNode (tag, attrs, _, _) ->
         let attrStr =
-            attrs |> Map.toList |> List.map (fun (k, v) ->
-                sprintf " %s=\"%s\"" k (htmlEscapeAttr v))
+            attributeNamesInOrder node |> List.map (fun k ->
+                sprintf " %s=\"%s\"" k (htmlEscapeAttr (Map.find k attrs)))
             |> String.concat ""
         if Set.contains tag voidElements then
             sprintf "<%s%s>" tag attrStr

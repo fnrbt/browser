@@ -1096,6 +1096,7 @@ let private rootMatchContext (root: MutableDom.DomNode) =
         Cascade.ChildCount = root.children.Length
         Cascade.IsRoot = true
         Cascade.HasFocusedDescendant = false
+        Cascade.ShadowHost = None
     }
 
 let private rootUnitsContext viewportWidth viewportHeight : Units.Context =

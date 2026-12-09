@@ -14,15 +14,9 @@ let private attributeMap (element: DomNode) =
     | ElementNode (_, attrs, _, _) -> attrs
     | _ -> Map.empty
 
-/// Qualified names in the attribute list's order.
-let names (element: DomNode) : string list =
-    let attrs = attributeMap element
-    match tryNodeState element with
-    | Some state when not state.AttributeOrder.IsEmpty ->
-        let added = state.AttributeOrder |> List.filter (fun n -> Map.containsKey n attrs) |> List.rev
-        let original = attrs |> Map.toList |> List.map fst |> List.filter (fun n -> not (List.contains n added))
-        original @ added
-    | _ -> attrs |> Map.toList |> List.map fst
+/// Qualified names in the attribute list's order (the tree keeps the order they were added in,
+/// the parser's included).
+let names (element: DomNode) : string list = attributeNamesInOrder element
 
 let value (element: DomNode) (qualified: string) : string option = getAttribute element qualified
 

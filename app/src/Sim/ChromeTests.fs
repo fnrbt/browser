@@ -2791,6 +2791,34 @@ let private testModuleTopLevelAwait () =
         let value = pageEvalString "String(window.tla)"
         value = "start|try|1|2|end", value)
 
+let private testAttributeOrderAndHostSelectors () =
+    test "Attributes keep source order (lit pairs bound parts by it); :host(sel) and :host-context match the shadow host" (fun () ->
+        // The attribute map is sorted: getAttributeNames, outerHTML and clones came out sorted,
+        // so lit gave reddit's search input the wrong attribute values.
+        let html = """<html><body><div id="a" zeta="1" alpha="2" class="c"></div><x-h id="h" center-placeholder class="k"></x-h><script>
+            var a = document.getElementById('a'); a.setAttribute('beta', '4');
+            var t = document.createElement('template'); t.innerHTML = '<p z$lit$="1" b$lit$="2" ?m$lit$="3"></p>';
+            window.order = a.getAttributeNames().join(',') + '|' + t.content.firstChild.getAttributeNames().join(',') +
+              '|' + a.cloneNode(false).getAttributeNames().join(',') + '|' + a.outerHTML;
+            var rules = [[':host .t1', 't1'], [':host([center-placeholder]) .t2', 't2'], [':host(.k) .t3', 't3'],
+              [':host(.nope) .t4', 't4'], [':host-context(body) .t5', 't5'], [':host > .t6', 't6']];
+            class XH extends HTMLElement { constructor() { super(); var r = this.attachShadow({ mode: 'open' });
+              r.innerHTML = '<style>:host([center-placeholder]){display:block;z-index:3;position:relative}' + rules.map(function (x) { return x[0] + '{z-index:7;position:relative}'; }).join('\n') +
+                '</style><div>' + rules.map(function (x) { return '<span class="' + x[1] + '"></span>'; }).join('') + '</div><span class="t6"></span>'; } }
+            customElements.define('x-h', XH);
+            var sr = document.getElementById('h').shadowRoot;
+            window.host = getComputedStyle(document.getElementById('h')).zIndex + ' ' + rules.map(function (x) {
+              var els = sr.querySelectorAll('.' + x[1]); return x[1] + '=' + getComputedStyle(els[els.length - 1]).zIndex; }).join(' ');
+            </script></body></html>"""
+        OnVm.openPage 400 300 "https://example.test/" html
+        let order = pageEvalString "String(window.order)"
+        let host = pageEvalString "String(window.host)"
+        let expectedOrder =
+            "id,zeta,alpha,class,beta|z$lit$,b$lit$,?m$lit$|id,zeta,alpha,class,beta|" +
+            "<div id=\"a\" zeta=\"1\" alpha=\"2\" class=\"c\" beta=\"4\"></div>"
+        let expectedHost = "3 t1=7 t2=7 t3=7 t4=auto t5=7 t6=7"
+        order = expectedOrder && host = expectedHost, order + " / " + host)
+
 let private testModernDomSyncTextBufferChainsOnly () =
     test "DOM queries and navigation preserve long Unicode inputs" (fun () ->
         let html = "<html><body><div id='root'></div></body></html>"
@@ -10428,6 +10456,7 @@ let runAll () =
     testDomInternalSlotsAreHiddenOnly()
     testDeclarativeShadowRoot()
     testModuleTopLevelAwait()
+    testAttributeOrderAndHostSelectors()
 
     printfn ""
     printfn "--- Keyboard Shortcuts ---"

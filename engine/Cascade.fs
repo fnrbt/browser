@@ -32,6 +32,9 @@ type MatchContext = {
     ChildCount: int                   // Number of children (for :empty)
     IsRoot: bool                      // Is this the root element (for :root)
     HasFocusedDescendant: bool        // Does this element have a focused descendant (for :focus-within)
+    /// The shadow host of the tree whose sheet is matched (the same object as its entry in
+    /// Ancestors): :host matches only it. None outside a shadow tree.
+    ShadowHost: Element option
 }
 
 module Specificity =
@@ -1258,6 +1261,11 @@ let private matchesChecked (elem: Element) =
         (inputType = "checkbox" || inputType = "radio") && state "checked"
     else false
 
+let private isShadowHost (elem: Element) (matchCtx: MatchContext option) =
+    match matchCtx with
+    | Some { ShadowHost = Some host } -> obj.ReferenceEquals(host, elem)
+    | _ -> false
+
 let matchesSimpleSelectorCtx (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (simpleSelector: CssParser.SimpleSelector) : bool =
     match simpleSelector with
     | CssParser.SElement tag -> matchesSimple elem tag
@@ -1290,9 +1298,7 @@ let matchesSimpleSelectorCtx (elem: Element) (interactiveState: MutableDom.Inter
             isFormElement && (htmlAttr "disabled" elem |> Option.isNone)
         | CssParser.AnyLink ->
             Dom.Node.tagName elem = "a" && (htmlAttr "href" elem |> Option.isSome)
-        | CssParser.Host ->
-            // :host matches the shadow host element; handled via shadow stylesheet context
-            false  // Not matched in simple selector context
+        | CssParser.Host -> isShadowHost elem matchCtx
         // Structural pseudo-classes resolve against the subject's sibling/match context
         // (available when this runs on the subject element, e.g. inside :is()/:not()).
         | CssParser.FirstChild ->
@@ -1425,7 +1431,8 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                                   SiblingCtx = childSiblingCtx
                                   ChildCount = Dom.Node.children child |> List.length
                                   IsRoot = false
-                                  HasFocusedDescendant = false }
+                                  HasFocusedDescendant = false
+                                  ShadowHost = parentMatchCtx.ShadowHost }
                             elementIdx <- elementIdx + 1
                             Some (child, childSiblingCtx, Some childMatchCtx)
                         | _ -> None)
@@ -1664,10 +1671,15 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 match matchCtx with
                 | Some ctx -> ctx.ChildCount = 0
                 | None -> false
-            | CssParser.Host ->
-                // :host matches when styling the shadow host from within shadow stylesheet
-                // This is handled specially during shadow DOM style computation
-                false
+            | CssParser.Host -> isShadowHost elem matchCtx
+            | CssParser.HostFn arg ->
+                isShadowHost elem matchCtx && matches elem interactiveState siblingCtx matchCtx arg
+            | CssParser.HostContext arg ->
+                isShadowHost elem matchCtx &&
+                (matches elem interactiveState siblingCtx matchCtx arg ||
+                 (match matchCtx with
+                  | Some ctx -> ctx.Ancestors |> List.exists (fun anc -> matches anc None None None arg)
+                  | None -> false))
             | CssParser.UnknownPseudo _ ->
                 // Unrecognized pseudo-class: keep the rule valid but never match.
                 false
@@ -1798,6 +1810,9 @@ and pseudoClassSpecificity (pc: CssParser.PseudoClass) : Specificity =
     | CssParser.Not simpleSelectors ->
         // :not() takes the specificity of its most specific argument
         simpleSelectors |> List.map specificity |> List.fold Specificity.max Specificity.zero
+    | CssParser.HostFn arg | CssParser.HostContext arg ->
+        // A pseudo-class plus its argument (CSS Scoping 3).
+        Specificity.add (0, 0, 1, 0) (specificity arg)
     | _ ->
         // All other pseudo-classes have class-level specificity
         (0, 0, 1, 0)

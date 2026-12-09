@@ -1624,7 +1624,11 @@ let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) la
                       | TextNode text -> not (System.String.IsNullOrWhiteSpace text)
                       | _ -> true) |> List.length
                   IsRoot = obj.ReferenceEquals(node, doc.Root)
-                  HasFocusedDescendant = node.focusedDescendants <> 0 }
+                  HasFocusedDescendant = node.focusedDescendants <> 0
+                  ShadowHost =
+                    match MutableDom.shadowRootOf node with
+                    | Some root -> root.parent |> Option.map project
+                    | None -> None }
             let computed =
                 match (if layoutCurrent then Map.tryFind node.id doc.Cache else None) with
                 | Some entry -> entry.box.computed
