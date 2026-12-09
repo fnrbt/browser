@@ -5328,6 +5328,16 @@ let rec private tryResolveVar (computed: Map<string, Value>) (seen: Set<string>)
 let resolveVar (computed: Map<string, Value>) (v: Value) : Value =
     tryResolveVar computed Set.empty v |> Option.defaultValue (Keyword "unset")
 
+/// Properties whose computed value is a length, so a unitless 0 serializes as 0px.
+let private isZeroLengthProperty (name: string) =
+    match name with
+    | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
+    | "outline-width" | "outline-offset" | "column-rule-width"
+    | "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
+    | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
+    | "letter-spacing" | "word-spacing" | "text-indent" -> true
+    | _ -> false
+
 let computedValueText (computed: Map<string, Value>) (name: string) =
     match Map.tryFind name computed with
     | Some value when name.StartsWith("--") ->
@@ -5340,7 +5350,10 @@ let computedValueText (computed: Map<string, Value>) (name: string) =
         let text = valueToString value
         let text = if text.Contains("var(") then resolveVar computed value |> valueToString else text
         // CSSOM serializes the transparent color as rgba(0, 0, 0, 0).
-        if text = "transparent" && name.EndsWith("color") then "rgba(0, 0, 0, 0)" else text
+        if text = "transparent" && name.EndsWith("color") then "rgba(0, 0, 0, 0)"
+        // A computed length is absolute: `border: 0` gives 0px, not the unitless 0.
+        elif text = "0" && isZeroLengthProperty name then "0px"
+        else text
     | None -> ""
 
 /// Parse a single grid track size token (e.g. "1fr", "100px", "auto", "50%")
@@ -6097,7 +6110,12 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
 
     // Compute text color first (needed for currentColor support in border/outline)
     let resolvedColor = get "color"
-    let textColor = resolvedColor |> Option.bind parseColor |> Option.defaultValue DrawOp.Color.black
+    // parseColor reads transparent as "no colour"; text in it is invisible, not black.
+    let textColor =
+        match resolvedColor with
+        | Some (Color (r, g, b, 0uy)) -> DrawOp.Color.rgba r g b 0uy
+        | Some (Keyword k) when k.Equals("transparent", System.StringComparison.OrdinalIgnoreCase) -> DrawOp.Color.rgba 0uy 0uy 0uy 0uy
+        | _ -> resolvedColor |> Option.bind parseColor |> Option.defaultValue DrawOp.Color.black
 
     // Used border-width is 0 when border-style is none/hidden (CSS Backgrounds 3 §4.2);
     // otherwise it defaults to the initial value 'medium' (3px) when unspecified.
@@ -7334,6 +7352,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             match get "mix-blend-mode" with
             | Some (Keyword s) when List.contains s ["normal"; "multiply"; "screen"; "overlay"; "darken"; "lighten"; "color-dodge"; "color-burn"; "hard-light"; "soft-light"; "difference"; "exclusion"; "hue"; "saturation"; "color"; "luminosity"] -> Some s
             | _ -> None
+        PlaceholderColor = None
 
         // CSS Transitions
         Transition =
@@ -7946,10 +7965,13 @@ let computeBackdropStyle (ctx: Units.Context) (indexed: IndexedStylesheet) (elem
         let computed = computeStyle (cascade declarations) initialValues "div" None |> resolvePendingShorthands initialValues
         Some (valueToStyle ctx computed)
 
-let computePseudoElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) (matchesSubject: Selector -> bool) : (Style.Style * Map<string, Value>) option =
+/// The declarations of the rules giving `elem` the pseudo-element (in cascade order), or None
+/// when `requireContent` and none declares `content` (a ::before / ::after without it has no box).
+let private pseudoElementDeclsIndexed (requireContent: bool) (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (pseudoElem: CssParser.PseudoElement) (matchesSubject: Selector -> bool) : MatchedDecl list option =
     // No box without a `content` declaration (it does not inherit; its initial value, `normal`,
     // generates nothing): when no rule that declares it can match, there is nothing to collect.
     let canHaveContent =
+        not requireContent ||
         let byKey = pseudoContentRules indexed pseudoElem ctx.ViewportWidth ctx.ViewportHeight
         if byKey.IsEmpty then false
         else
@@ -8022,15 +8044,29 @@ let computePseudoElementStyleIndexedResolved (ctx: Units.Context) (indexed: Inde
             (fun _ orderBase layerOrder rule -> collectRuleDecls orderBase layerOrder rule)
     let pseudoDecls = normalDecls @ groupedDecls
 
-    if not (pseudoDecls |> List.exists (fun d -> d.Property = "content")) then
-        None
-    else
+    if requireContent && not (pseudoDecls |> List.exists (fun d -> d.Property = "content")) then None
+    elif pseudoDecls.IsEmpty then None
+    else Some pseudoDecls
+
+let computePseudoElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) (matchesSubject: Selector -> bool) : (Style.Style * Map<string, Value>) option =
+    match pseudoElementDeclsIndexed true ctx indexed elem pseudoElem matchesSubject with
+    | None -> None
+    | Some pseudoDecls ->
         let cascaded = cascadeExpanded pseudoDecls
         let computed = computeStyle cascaded parentComputed "span" None |> resolvePendingShorthands parentComputed
         let style = valueToStyle ctx computed
         match style.Content with
         | Some Style.ContentNone | None -> None
         | Some _ -> Some (style, computed)
+
+/// The color ::placeholder rules give an input's or textarea's placeholder (CSS Pseudo 4 §4.2;
+/// it inherits from the element), or None when no rule declares one.
+let placeholderColorIndexed (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (matchesSubject: Selector -> bool) =
+    match pseudoElementDeclsIndexed false ctx indexed elem CssParser.Placeholder matchesSubject with
+    | Some decls when decls |> List.exists (fun d -> d.Property = "color") ->
+        let computed = computeStyle (cascadeExpanded decls) parentComputed "span" None |> resolvePendingShorthands parentComputed
+        Some (valueToStyle ctx computed).Color
+    | _ -> None
 
 let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) : Style.Style option =
     computePseudoElementStyleIndexedResolved ctx indexed elem parentComputed pseudoElem (matches elem None None None) |> Option.map fst

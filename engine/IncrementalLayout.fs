@@ -2722,6 +2722,16 @@ let rec private layoutNodeInContext canonical projection
             match node.kind with
             | ElementNode _ when blockifyAsFlexGridItem -> blockifyFlexGridItemStyle style
             | _ -> style
+        // The ::placeholder color of a text control with a placeholder, for its painting.
+        let style =
+            match node.kind, indexed with
+            | ElementNode (("input" | "textarea"), attrs, _, _), Some idx when node.namespaceKind = Dom.HTML && Map.containsKey "placeholder" attrs ->
+                let matchesSubject subject =
+                    Cascade.matches elem (Some node.interactiveState) siblingCtx (matchContext ()) subject
+                match Cascade.placeholderColorIndexed ctxWithContaining idx elem computedMap matchesSubject with
+                | Some color -> { style with PlaceholderColor = Some color }
+                | None -> style
+            | _ -> style
 
         // Apply animation/transition overrides (layout-affecting properties like width/height/margin)
         let cascadedStyle =

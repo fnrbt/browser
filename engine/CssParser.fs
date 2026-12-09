@@ -95,6 +95,7 @@ type PseudoElement =
     | After
     | Backdrop                         // ::backdrop - the box under an element in the top layer
     | WebKitScrollbar                  // ::-webkit-scrollbar - the scroll container's control
+    | Placeholder                      // ::placeholder - an input's or textarea's placeholder text
     | UnknownPseudoElement of string   // unrecognized pseudo-element; generates no box (never matches)
 
 type Combinator =
@@ -3906,6 +3907,7 @@ and private parsePseudoElement (name: string) =
     | "after" -> After
     | "backdrop" -> Backdrop
     | "-webkit-scrollbar" -> WebKitScrollbar
+    | "placeholder" | "-webkit-input-placeholder" -> Placeholder
     | other -> UnknownPseudoElement other  // tolerate ::first-line/::marker/etc. (don't drop the rule)
 
 and private parseNthPseudoClass state name =
@@ -4960,6 +4962,7 @@ let rec selectorProfileLabel sel =
     | WithPseudoElement (inner, After) -> selectorProfileLabel inner + "::after"
     | WithPseudoElement (inner, Backdrop) -> selectorProfileLabel inner + "::backdrop"
     | WithPseudoElement (inner, WebKitScrollbar) -> selectorProfileLabel inner + "::-webkit-scrollbar"
+    | WithPseudoElement (inner, Placeholder) -> selectorProfileLabel inner + "::placeholder"
     | WithPseudoElement (inner, UnknownPseudoElement s) -> selectorProfileLabel inner + "::" + s
     | _ -> serializeSelector sel
 

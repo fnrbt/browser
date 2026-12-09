@@ -2424,7 +2424,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                     else placeholder
                 let textColor =
                     if value.Length > 0 then style.Color
-                    else Color.rgb 169uy 169uy 169uy  // Gray for placeholder
+                    else style.PlaceholderColor |> Option.defaultValue (Color.rgb 169uy 169uy 169uy)
                 let textX = x + 4.0
                 let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
                 let fontWeight = fontWeightToInt style.FontWeight
@@ -2702,21 +2702,24 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
 
         // Draw <textarea> elements
         if box.tag = "textarea" && box.nodeId > 0 then
-            let taBc = let b = style.BoxModel.Border.Top in if b.Style <> BoxModel.NoBorder && b.Width > 0.0 then b.Color else Color.rgb 169uy 169uy 169uy
-            let taBw = let b = style.BoxModel.Border.Top in if b.Style <> BoxModel.NoBorder && b.Width > 0.0 then b.Width else 1.0
-            let taBg = style.BackgroundColor |> Option.defaultValue Color.white
-            // Border
-            ops.Add(SetStrokeColor taBc)
-            ops.Add(SetLineWidth taBw)
-            match getCornerRadii style with
-            | Some (tl, _, _, _) -> ops.Add(StrokeRoundRect(x, y, box.width, box.height, tl))
-            | None -> ops.Add(StrokeRect(x, y, box.width, box.height))
-            // Background
-            let inset = max 1.0 taBw
-            ops.Add(SetFillColor taBg)
-            match getCornerRadii style with
-            | Some (tl, _, _, _) -> ops.Add(FillRoundRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset, max 0.0 (tl - inset)))
-            | None -> ops.Add(FillRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset))
+            // The frame and background are CSS (the UA sheet gives a 1px gray border and a white
+            // field), so an author `border: 0` / transparent background removes them.
+            let taBorder = style.BoxModel.Border.Top
+            let taBw = if taBorder.Style <> BoxModel.NoBorder && taBorder.Width > 0.0 then taBorder.Width else 0.0
+            if taBw > 0.0 then
+                ops.Add(SetStrokeColor taBorder.Color)
+                ops.Add(SetLineWidth taBw)
+                match getCornerRadii style with
+                | Some (tl, _, _, _) -> ops.Add(StrokeRoundRect(x, y, box.width, box.height, tl))
+                | None -> ops.Add(StrokeRect(x, y, box.width, box.height))
+            match style.BackgroundColor with
+            | Some taBg ->
+                let inset = taBw
+                ops.Add(SetFillColor taBg)
+                match getCornerRadii style with
+                | Some (tl, _, _, _) -> ops.Add(FillRoundRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset, max 0.0 (tl - inset)))
+                | None -> ops.Add(FillRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset))
+            | None -> ()
             // Get value
             let value =
                 match Map.tryFind box.nodeId formValues with
@@ -2732,7 +2735,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             let displayText = if value.Length > 0 then value else placeholder
             let textColor =
                 if value.Length > 0 then style.Color
-                else Color.rgb 169uy 169uy 169uy
+                else style.PlaceholderColor |> Option.defaultValue (Color.rgb 169uy 169uy 169uy)
             let fontWeight = fontWeightToInt style.FontWeight
             let fontItalic = fontStyleToItalic style.FontStyle
             let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily

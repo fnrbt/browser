@@ -479,6 +479,9 @@ type Style = {
     Filter: FilterFunction list option
     BackdropFilter: FilterFunction list option
     MixBlendMode: string option
+    /// The color a ::placeholder rule gives an input's or textarea's placeholder text (None: the
+    /// UA's dark gray). Set by layout for a control with a placeholder, not by valueToStyle.
+    PlaceholderColor: Color option
 
     // CSS Transitions
     Transition: Transition list option
@@ -704,6 +707,7 @@ module Style =
         Filter = None
         BackdropFilter = None
         MixBlendMode = None
+        PlaceholderColor = None
         Transition = None
         Animation = None
         Content = None

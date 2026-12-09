@@ -118,6 +118,8 @@ button { text-align: center; }
 /* Button chrome is ordinary CSS, so author background / border rules replace it as they do in browsers. */
 button { background-color: rgb(240, 240, 240); border: 1px solid rgb(169, 169, 169); }
 textarea { white-space: pre-wrap; }
+/* The textarea's frame and field are ordinary CSS, as the button's are. */
+textarea { border: 1px solid rgb(169, 169, 169); background-color: white; }
 /* A hidden input is never rendered; progress and meter are 10em by 1em gauges painted as chrome. */
 input[type="hidden" i] { display: none; }
 meter, progress { display: inline-block; width: 10em; height: 1em; vertical-align: middle; box-sizing: border-box; }

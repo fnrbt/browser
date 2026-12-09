@@ -2908,6 +2908,17 @@ window.ttResult = JSON.stringify([d.getAttribute('a'), d.getAttribute('b'), Stri
         let value = pageEvalString "String(window.ttResult)"
         value = """["","","",null]""", value)
 
+let private testTextareaFrameIsCss () =
+    test "a textarea's frame and field are CSS: 1px solid by default, removed by border:0" (fun () ->
+        // Reddit's search textarea (border:0, transparent) was painted with a gray frame.
+        let html = """<textarea id="a"></textarea><textarea id="b" style="border:0;background:transparent"></textarea><script>
+const f = id => { const c = getComputedStyle(document.getElementById(id)); return [c.borderTopWidth, c.borderTopStyle, c.backgroundColor === 'rgba(0, 0, 0, 0)' ? 'transparent' : 'field'].join('/'); };
+window.taResult = f('a') + ' ' + f('b');
+</script>"""
+        OnVm.openPage 400 300 "https://example.test/" html
+        let value = pageEvalString "String(window.taResult)"
+        value = "1px/solid/field 0px/none/transparent", value)
+
 let private testModernDomSyncTextBufferChainsOnly () =
     test "DOM queries and navigation preserve long Unicode inputs" (fun () ->
         let html = "<html><body><div id='root'></div></body></html>"
@@ -10551,6 +10562,7 @@ let runAll () =
     testHostRulesLoseToOuterRules()
     testDefinedPseudoClass()
     testTrustedTypesEmptyValues()
+    testTextareaFrameIsCss()
 
     printfn ""
     printfn "--- Keyboard Shortcuts ---"
