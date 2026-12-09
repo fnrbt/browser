@@ -3008,6 +3008,11 @@ let runAll () =
         "var k = 'fin'; var F = function () {}; F[k] = 1; class C {} C[k] = 2; class D extends C {} D[k] = 3; var A = () => 0; A['a' + 'b'] = 4; [F.hasOwnProperty(k), Object.prototype.hasOwnProperty.call(C, 'fin'), D.hasOwnProperty('fin'), C.fin, A.hasOwnProperty('ab'), ('fin' in D), Object.getOwnPropertyDescriptor(F, 'fin').value, F.propertyIsEnumerable('fin')].join(':')"
         "true:true:true:2:true:true:1:true"
 
+    // Reddit's bundles print wrapped functions; V8 gives a callable Proxy a NativeFunction string.
+    testStrictBaselineV4 "strict v4 Function.prototype.toString of a callable Proxy"
+        "var t = Function.prototype.toString; var p = new Proxy(function f() {}, {}); var pp = new Proxy(p, {}); var e = ''; try { t.call(new Proxy({}, {})) } catch (x) { e = x instanceof TypeError } [t.call(p), t.call(pp), e, String(p).length > 0].join('|')"
+        "function () { [native code] }|function () { [native code] }|true|true"
+
     testStrictBaselineV4 "strict v4 URI globals stay jit-owned"
         "var e = String.fromCharCode(233); var encoded = encodeURIComponent('a b/?' + e); var decoded = decodeURIComponent('a%20b%2F%3F%C3%A9'); var uri = encodeURI('https://x.test/a b?x=1&y=' + e + '#z'); var duri = decodeURI('https://x.test/a%20b?x=1%26y=2#z'); encoded + '|' + decoded.slice(0, 5) + ':' + decoded.charCodeAt(5) + '|' + uri + '|' + duri + '|' + encodeURIComponent()"
         "a%20b%2F%3F%C3%A9|a b/?:233|https://x.test/a%20b?x=1&y=%C3%A9#z|https://x.test/a b?x=1%26y=2#z|undefined"

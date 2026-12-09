@@ -2426,7 +2426,7 @@ let private shadowSheetOf (root: DomNode) : ShadowSheet =
                         | None -> rules)
                 let ua = userAgentRules ()
                 let sheet = ua @ authored
-                let made = { Sheet = sheet; Indexed = Cascade.indexStylesheetWithOrigins sheet ua.Length 0; Projection = selectorProjection authored }
+                let made = { Sheet = sheet; Indexed = Cascade.indexStylesheetWithOrigins sheet ua.Length 0; Projection = selectorProjection sheet }
                 if shadowSheetsByText.Count > 4096 then shadowSheetsByText.Clear()
                 shadowSheetsByText.[key] <- made
                 made
