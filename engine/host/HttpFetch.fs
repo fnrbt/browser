@@ -1554,13 +1554,18 @@ let private resolveAbstractRequestUrl (baseUrl: string option) (url: string) : s
         | _ ->
             url
 /// Resolve a typed HTTP request through the same browser header and cache policy as abstract requests.
+/// BROWSER_TRACE_NETWORK=1: every page request (fetch, XHR) on stderr with its status.
+let private traceRequests = Environment.GetEnvironmentVariable "BROWSER_TRACE_NETWORK" = "1"
+
 let fetchByteSegmentsWithRequest (baseUrl: string option) (request: HttpRequest) (cancellationToken: CancellationToken) : int * ArraySegment<byte> list * string option =
     cancellationToken.ThrowIfCancellationRequested()
     if String.IsNullOrWhiteSpace request.Url then invalidArg "request" "Invalid HTTP request URL"
     let url = resolveAbstractRequestUrl baseUrl request.Url
     let httpMethod = if String.IsNullOrWhiteSpace request.Method then "GET" else request.Method
     let headers = augmentBrowserFetchHeaders baseUrl url httpMethod request.Headers
-    fetchByteSegmentsWithRequestBody url httpMethod headers request.Body cancellationToken
+    let (status, _, _) as result = fetchByteSegmentsWithRequestBody url httpMethod headers request.Body cancellationToken
+    if traceRequests then eprintfn "[net] %d %s %s" status httpMethod url
+    result
 
 let private fetchByteSegmentsWithAbstractMessageCore (baseUrl: string option) (message: string) : int * ArraySegment<byte> list * string option =
     match tryParseAbstractHttpRequestMessage message with

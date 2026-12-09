@@ -3017,6 +3017,10 @@ let runAll () =
         "var e = String.fromCharCode(233); var encoded = encodeURIComponent('a b/?' + e); var decoded = decodeURIComponent('a%20b%2F%3F%C3%A9'); var uri = encodeURI('https://x.test/a b?x=1&y=' + e + '#z'); var duri = decodeURI('https://x.test/a%20b?x=1%26y=2#z'); encoded + '|' + decoded.slice(0, 5) + ':' + decoded.charCodeAt(5) + '|' + uri + '|' + duri + '|' + encodeURIComponent()"
         "a%20b%2F%3F%C3%A9|a b/?:233|https://x.test/a%20b?x=1&y=%C3%A9#z|https://x.test/a b?x=1%26y=2#z|undefined"
 
+    testStrictBaselineV4 "strict v4 super property reads run getters with this as receiver"
+        "class A { get x() { return this.tag; } m() { return 'm' + this.tag; } static get s() { return this.n; } } class B extends A { get x() { return 'B:' + super.x; } y() { return super['x'] + '/' + super.m() + '/' + (() => super.x)(); } static get s() { return 'S:' + super.s; } } B.n = 'cls'; var b = new B(); b.tag = 'i'; [b.x, b.y(), B.s].join('|')"
+        "B:i|i/mi/i|S:cls"
+
     testStrictBaselineV4 "strict v4 legacy escape global"
         "var s = String.fromCharCode(233) + String.fromCharCode(0x20AC); [typeof escape, escape('a b/@*_+-.~!' + s), unescape(escape('x?y=' + s)) === 'x?y=' + s, escape()].join('|')"
         "function|a%20b/@*_+-.%7E%21%E9%u20AC|true|undefined"
