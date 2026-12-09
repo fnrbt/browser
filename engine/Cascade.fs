@@ -989,12 +989,30 @@ type ElementKey = {
     Path: int list  // Index path from root
 }
 
+/// ASCII case-insensitive equality (HTML attribute names), without allocating.
+let private asciiEqualsIgnoreCase (a: string) (b: string) =
+    if a.Length <> b.Length then false
+    else
+        let mutable i = 0
+        let mutable same = true
+        while same && i < a.Length do
+            let x = a.[i]
+            let y = b.[i]
+            if x <> y then
+                let lx = if x >= 'A' && x <= 'Z' then char (int x + 32) else x
+                let ly = if y >= 'A' && y <= 'Z' then char (int y + 32) else y
+                if lx <> ly then same <- false
+            i <- i + 1
+        same
+
 let private htmlAttr (key: string) (elem: Element) : string option =
     match Dom.Node.ns elem with
     | Some Dom.HTML ->
-        Dom.Node.attrs elem
-        |> List.tryPick (fun (k, v) ->
-            if k = key || System.String.Equals(k, key, System.StringComparison.OrdinalIgnoreCase) then Some v else None)
+        let rec find (attrs: (string * string) list) =
+            match attrs with
+            | [] -> None
+            | (k, v) :: rest -> if k = key || asciiEqualsIgnoreCase k key then Some v else find rest
+        find (Dom.Node.attrs elem)
     | _ ->
         Dom.Node.attr key elem
 

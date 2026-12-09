@@ -2377,22 +2377,46 @@ let private selectorProjection sheet =
     elif Cascade.siblingReadsChildren sheet then SiblingChildren
     else Shallow
 
-let private inlineShadowStyles (root: DomNode) : StyleSheet =
+/// A shadow root's style sheet (its <style> children), indexed. Components repeat the same
+/// style text in every instance (reddit: hundreds of Lit hosts), so the parsed and indexed sheet
+/// is shared by text; the index does not depend on the viewport (media rules are matched later).
+type private ShadowSheet = { Sheet: StyleSheet; Indexed: Cascade.IndexedStylesheet; Projection: SelectorProjection }
+
+let private shadowSheetsByText = System.Collections.Generic.Dictionary<string, ShadowSheet>()
+
+let private shadowSheetOf (root: DomNode) : ShadowSheet =
     match root.shadowStyles with
-    | Some cached -> cached :?> StyleSheet
+    | Some cached -> cached :?> ShadowSheet
     | None ->
-        let sheet =
-            root.children |> List.collect (fun child ->
+        let parts =
+            root.children |> List.choose (fun child ->
                 match MutableDom.inlineStyleText child with
                 | Some text when text <> "" ->
-                    let rules = CssParser.parse text
-                    match MutableDom.getAttribute child "media" with
-                    | Some media when media <> "" && media.ToLowerInvariant() <> "all" ->
-                        [ CssParser.MediaRule { Query = media; Items = rules } ]
-                    | _ -> rules
-                | _ -> [])
-        root.shadowStyles <- Some (box sheet)
-        sheet
+                    let media =
+                        match MutableDom.getAttribute child "media" with
+                        | Some media when media <> "" && media.ToLowerInvariant() <> "all" -> Some media
+                        | _ -> None
+                    Some (text, media)
+                | _ -> None)
+        let key = parts |> List.map (fun (text, media) -> (defaultArg media "") + "\u0001" + text) |> String.concat "\u0000"
+        let shared =
+            match shadowSheetsByText.TryGetValue key with
+            | true, found -> found
+            | _ ->
+                let sheet =
+                    parts |> List.collect (fun (text, media) ->
+                        let rules = CssParser.parse text
+                        match media with
+                        | Some media -> [ CssParser.MediaRule { Query = media; Items = rules } ]
+                        | None -> rules)
+                let made = { Sheet = sheet; Indexed = Cascade.indexStylesheet sheet; Projection = selectorProjection sheet }
+                if shadowSheetsByText.Count > 4096 then shadowSheetsByText.Clear()
+                shadowSheetsByText.[key] <- made
+                made
+        root.shadowStyles <- Some (box shared)
+        shared
+
+let private inlineShadowStyles (root: DomNode) : StyleSheet = (shadowSheetOf root).Sheet
 
 let rec private layoutNodeInContext canonical projection
     (node: DomNode)
@@ -2964,12 +2988,16 @@ let rec private layoutNodeInContext canonical projection
                 match node.shadowRoot with
                 | Some sr ->
                     hostTreeStyles.[sr.id] <- (stylesheet, indexed, styleCache, projection)
-                    let shadowSheet = inlineShadowStyles sr
                     let shadowIndexStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
-                    let shadowIndexed = Cascade.indexStylesheet shadowSheet
+                    let shadow = shadowSheetOf sr
                     if stats.traceProfile then
                         stats.shadowIndexTicks <- stats.shadowIndexTicks + elapsedTicks shadowIndexStart
-                    (shadowSheet, Some shadowIndexed, Some (Cascade.createStyleCacheWithTrace stats.styleWork), selectorProjection shadowSheet)
+                    // The pass's style cache is keyed by computed values, not by sheet: shared.
+                    let shadowCache =
+                        match styleCache with
+                        | Some _ -> styleCache
+                        | None -> Some (Cascade.createStyleCacheWithTrace stats.styleWork)
+                    (shadow.Sheet, Some shadow.Indexed, shadowCache, shadow.Projection)
                 | None when MutableDom.slotShowsAssigned node ->
                     match MutableDom.shadowRootOf node with
                     | Some root ->
