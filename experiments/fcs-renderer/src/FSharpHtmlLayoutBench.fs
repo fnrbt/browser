@@ -1108,6 +1108,7 @@ let private rootUnitsContext viewportWidth viewportHeight : Units.Context =
         ViewportHeight = viewportHeight
         ContainingWidth = Some viewportWidth
         ContainingHeight = Some viewportHeight
+        PositionedContainingSize = ValueNone
         QueryContainerWidth = None
         QueryContainerHeight = None
         ChRatio = 0.5

@@ -692,9 +692,33 @@ let private materializeDataUrl (url: string) =
         Some path
     | None -> None
 
-let private readStreamSegments (stream: Stream) (cancellationToken: CancellationToken) : ArraySegment<byte> list =
+/// A response body over the byte bound its caller set (`fetchByteSegmentsBounded`).
+/// The fetch stops at the bound: a declared Content-Length or a cached / recorded body
+/// over it fails before any of the body is read, a body of undeclared length (chunked,
+/// decompressed) as soon as the bytes read pass it.
+type ResponseTooLargeException(url: string, maxBytes: int64) =
+    inherit IOException(sprintf "Response body of %s exceeds %d bytes" url maxBytes)
+    member _.Url = url
+    member _.MaxBytes = maxBytes
+
+/// The bound of every ordinary fetch: none. Each check below is skipped for it.
+let private unbounded = Int64.MaxValue
+
+let private ensureWithinBound (url: string) (maxBytes: int64) (length: int64) =
+    if length > maxBytes then raise (ResponseTooLargeException(url, maxBytes))
+
+let private ensureFileWithinBound (url: string) (maxBytes: int64) (path: string) =
+    if maxBytes < unbounded then ensureWithinBound url maxBytes (FileInfo(path).Length)
+
+let private ensureDeclaredLengthWithinBound (url: string) (maxBytes: int64) (response: HttpResponseMessage) =
+    if maxBytes < unbounded then
+        let declared = response.Content.Headers.ContentLength
+        if declared.HasValue then ensureWithinBound url maxBytes declared.Value
+
+let private readStreamSegmentsBounded (url: string) (maxBytes: int64) (stream: Stream) (cancellationToken: CancellationToken) : ArraySegment<byte> list =
     let segments = ResizeArray<ArraySegment<byte>>()
     let bufferSize = 64 * 1024
+    let mutable total = 0L
     let mutable doneReading = false
     while not doneReading do
         cancellationToken.ThrowIfCancellationRequested()
@@ -707,26 +731,33 @@ let private readStreamSegments (stream: Stream) (cancellationToken: Cancellation
         if read <= 0 then
             doneReading <- true
         else
+            total <- total + int64 read
+            ensureWithinBound url maxBytes total
             segments.Add(ArraySegment<byte>(buffer, 0, read))
     cancellationToken.ThrowIfCancellationRequested()
     segments |> Seq.toList
 
-let private readFileSegments path (cancellationToken: CancellationToken) : ArraySegment<byte> list =
+let private readStreamSegments (stream: Stream) (cancellationToken: CancellationToken) : ArraySegment<byte> list =
+    readStreamSegmentsBounded "" unbounded stream cancellationToken
+
+let private readFileSegmentsBounded (url: string) (maxBytes: int64) path (cancellationToken: CancellationToken) : ArraySegment<byte> list =
     cancellationToken.ThrowIfCancellationRequested()
     use stream =
         if cancellationToken.CanBeCanceled then
             new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.Asynchronous)
         else File.OpenRead(path)
-    readStreamSegments stream cancellationToken
+    if maxBytes < unbounded then ensureWithinBound url maxBytes stream.Length
+    readStreamSegmentsBounded url maxBytes stream cancellationToken
 
 let private traceCache event url =
     if traceCacheEnabled() then
         eprintfn "[cache] %s %s" event url
 
-let private tryReadCachedBytesAsync (hash: string) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) =
+let private tryReadCachedBytesBoundedAsync (maxBytes: int64) (hash: string) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) =
     backgroundTask {
         match readMetaWithCancellation hash cancellationToken with
         | Some entry when File.Exists(dataPath hash) && (allowStale || isFresh entry) ->
+            ensureFileWithinBound url maxBytes (dataPath hash)
             touchAccess hash entry
             contentTypeCache.[url] <- entry.ContentType
             traceCache (if allowStale && not (isFresh entry) then "stale-hit" else "hit") url
@@ -735,14 +766,18 @@ let private tryReadCachedBytesAsync (hash: string) (url: string) (allowStale: bo
         | _ -> return None
     }
 
-let private tryReadCachedSegments (hash: string) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) : (int * ArraySegment<byte> list * string option) option =
+let private tryReadCachedBytesAsync (hash: string) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) =
+    tryReadCachedBytesBoundedAsync unbounded hash url allowStale cancellationToken
+
+let private tryReadCachedSegmentsBounded (maxBytes: int64) (hash: string) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) : (int * ArraySegment<byte> list * string option) option =
     match readMetaWithCancellation hash cancellationToken with
     | Some entry when File.Exists(dataPath hash) && (allowStale || isFresh entry) ->
         cancellationToken.ThrowIfCancellationRequested()
+        ensureFileWithinBound url maxBytes (dataPath hash)
         touchAccess hash entry
         contentTypeCache.[url] <- entry.ContentType
         traceCache (if allowStale && not (isFresh entry) then "stale-hit" else "hit") url
-        Some (entry.StatusCode, readFileSegments (dataPath hash) cancellationToken, entry.ContentType)
+        Some (entry.StatusCode, readFileSegmentsBounded url maxBytes (dataPath hash) cancellationToken, entry.ContentType)
     | _ -> None
 
 let private cacheMissOffline url =
@@ -759,12 +794,14 @@ let private responseContentType (response: HttpResponseMessage) =
         Some response.Content.Headers.ContentType.MediaType
     else None
 
-let private rememberEffectiveUrl (url: string) (response: HttpResponseMessage) =
-    let effective =
-        match response.RequestMessage with
-        | null -> url
-        | request when isNull request.RequestUri -> url
-        | request -> request.RequestUri.AbsoluteUri
+let private responseEffectiveUrl (url: string) (response: HttpResponseMessage) =
+    match response.RequestMessage with
+    | null -> url
+    | request when isNull request.RequestUri -> url
+    | request -> request.RequestUri.AbsoluteUri
+
+let private rememberEffectiveUrl url response =
+    let effective = responseEffectiveUrl url response
     effectiveUrlCache.[url] <- effective
     effective
 
@@ -878,8 +915,8 @@ let private tryReadCachedBytesFromHashes (hashes: string list) (url: string) (al
     hashes |> List.tryPick (fun hash ->
         (tryReadCachedBytesAsync hash url allowStale CancellationToken.None).GetAwaiter().GetResult())
 
-let private tryReadCachedSegmentsFromHashes (hashes: string list) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) =
-    hashes |> List.tryPick (fun hash -> tryReadCachedSegments hash url allowStale cancellationToken)
+let private tryReadCachedSegmentsFromHashes (maxBytes: int64) (hashes: string list) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) =
+    hashes |> List.tryPick (fun hash -> tryReadCachedSegmentsBounded maxBytes hash url allowStale cancellationToken)
 
 // =============================================================================
 // Deterministic HTTP trace record/replay
@@ -896,6 +933,7 @@ type private HttpTraceEntry = {
     StatusCode: int
     DataPath: string
     ContentType: string option
+    EffectiveUrl: string option
 }
 
 let private httpTraceMode () =
@@ -983,7 +1021,7 @@ let private segmentsToBytes (segments: ArraySegment<byte> list) =
             offset <- offset + segment.Count
     bytes
 
-let private writeHttpTraceBytes (request: HttpTraceRequest option) (statusCode: int) (bytes: byte[]) (contentType: string option) =
+let private writeHttpTraceBytes (request: HttpTraceRequest option) (statusCode: int) (bytes: byte[]) (contentType: string option) (effectiveUrl: string option) =
     match request with
     | Some request when httpTraceRecordEnabled() ->
         ensureHttpTraceDir()
@@ -995,6 +1033,9 @@ let private writeHttpTraceBytes (request: HttpTraceRequest option) (statusCode: 
                 "url=" + b64 request.Url
                 "method=" + b64 request.Method
                 "key=" + b64 request.Key
+                match effectiveUrl with
+                | Some url -> "effectiveUrl=" + b64 url
+                | None -> ()
             ] + "\n"
         File.WriteAllText(httpTraceMetaPath request, meta)
         httpTraceLog "record" request
@@ -1028,8 +1069,9 @@ let private readHttpTraceMeta (request: HttpTraceRequest) (cancellationToken: Ca
                     let decoded = unb64 text
                     if String.IsNullOrWhiteSpace decoded then None else Some decoded
                 | None -> None
+            let effectiveUrl = values.TryFind "effectiveUrl" |> Option.map unb64
             cancellationToken.ThrowIfCancellationRequested()
-            Some { StatusCode = status; DataPath = httpTraceDataPath request; ContentType = contentType }
+            Some { StatusCode = status; DataPath = httpTraceDataPath request; ContentType = contentType; EffectiveUrl = effectiveUrl }
         with
         | :? OperationCanceledException -> reraise()
         | _ -> None
@@ -1056,13 +1098,14 @@ let private syntheticHttpTraceBytes (request: HttpTraceRequest) =
     else
         None
 
-let private tryReplayHttpTraceBytesAsync (request: HttpTraceRequest option) (cancellationToken: CancellationToken) =
+let private tryReplayHttpTraceBytesBoundedAsync (maxBytes: int64) (request: HttpTraceRequest option) (cancellationToken: CancellationToken) =
     backgroundTask {
         cancellationToken.ThrowIfCancellationRequested()
         match request with
         | Some request when httpTraceReplayEnabled() ->
             match readHttpTraceEntryWithFallback request cancellationToken with
             | Some (servedRequest, entry) ->
+                ensureFileWithinBound request.Url maxBytes entry.DataPath
                 contentTypeCache.[request.Url] <- entry.ContentType
                 httpTraceLog (if servedRequest.Occurrence = request.Occurrence then "replay" else "replay-fallback") servedRequest
                 let! bytes = File.ReadAllBytesAsync(entry.DataPath, cancellationToken)
@@ -1074,18 +1117,22 @@ let private tryReplayHttpTraceBytesAsync (request: HttpTraceRequest option) (can
         | _ -> return None
     }
 
-let private tryReplayHttpTraceSegments (request: HttpTraceRequest option) (cancellationToken: CancellationToken) =
+let private tryReplayHttpTraceBytesAsync (request: HttpTraceRequest option) (cancellationToken: CancellationToken) =
+    tryReplayHttpTraceBytesBoundedAsync unbounded request cancellationToken
+
+let private tryReplayHttpTraceSegments (maxBytes: int64) (request: HttpTraceRequest option) (cancellationToken: CancellationToken) =
     cancellationToken.ThrowIfCancellationRequested()
     match request with
     | Some request when httpTraceReplayEnabled() ->
         match readHttpTraceEntryWithFallback request cancellationToken with
         | Some (servedRequest, entry) ->
+            ensureFileWithinBound request.Url maxBytes entry.DataPath
             contentTypeCache.[request.Url] <- entry.ContentType
             httpTraceLog (if servedRequest.Occurrence = request.Occurrence then "replay" else "replay-fallback") servedRequest
-            Some (entry.StatusCode, readFileSegments entry.DataPath cancellationToken, entry.ContentType)
+            Some (entry.StatusCode, readFileSegmentsBounded request.Url maxBytes entry.DataPath cancellationToken, entry.ContentType, entry.EffectiveUrl)
         | _ ->
             match syntheticHttpTraceBytes request with
-            | Some (status, bytes, contentType) -> Some (status, [ ArraySegment<byte>(bytes) ], contentType)
+            | Some (status, bytes, contentType) -> Some (status, [ ArraySegment<byte>(bytes) ], contentType, Some request.Url)
             | None -> invalidOp (sprintf "HTTP trace miss in BROWSER_HTTP_TRACE_MODE=replay for #%d %s" request.Occurrence request.Url)
     | _ -> None
 
@@ -1107,43 +1154,59 @@ let private tryReplayHttpTraceFile (url: string) =
 // =============================================================================
 
 /// Fetch an HTTP URL, using cache with RFC 9111 freshness and conditional requests.
-/// Returns (bodyBytes, contentType option).
-let private httpFetchAsync (url: string) (cancellationToken: CancellationToken) =
+/// A body over maxBytes (from the network, the cache or a trace) is never read whole.
+let private httpFetchBoundedAsync (maxBytes: int64) acceptHttpErrors (url: string) (cancellationToken: CancellationToken) =
     backgroundTask {
         cancellationToken.ThrowIfCancellationRequested()
         eprintfn "[fetch] %s" url
         let traceRequest = beginHttpTraceRequest url "GET"
-        let finish status bytes contentType =
+        let finish status bytes contentType effectiveUrl =
             cancellationToken.ThrowIfCancellationRequested()
-            writeHttpTraceBytes traceRequest status bytes contentType
+            writeHttpTraceBytes traceRequest status bytes contentType effectiveUrl
             cancellationToken.ThrowIfCancellationRequested()
-            (bytes, contentType)
+            (status, bytes, contentType, effectiveUrl)
         let hash = hashUrl url
         ensureCacheDir()
-        let! replay = tryReplayHttpTraceBytesAsync traceRequest cancellationToken
+        let! replay = tryReplayHttpTraceBytesBoundedAsync maxBytes traceRequest cancellationToken
         match replay with
-        | Some (status, bytes, contentType) -> return finish status bytes contentType
+        | Some (status, bytes, contentType) -> return finish status bytes contentType None
         | None ->
-            let! cached = tryReadCachedBytesAsync hash url (forceCacheReads()) cancellationToken
+            let! cached = tryReadCachedBytesBoundedAsync maxBytes hash url (forceCacheReads()) cancellationToken
             match cached with
-            | Some (status, bytes, contentType) -> return finish status bytes contentType
+            | Some (status, bytes, contentType) -> return finish status bytes contentType None
             | None when cacheOfflineOnly() -> return cacheMissOffline url
             | None ->
                 let readCachedBody (entry: CacheEntry) = task {
+                    ensureFileWithinBound url maxBytes (dataPath hash)
                     contentTypeCache.[url] <- entry.ContentType
                     let! bytes = File.ReadAllBytesAsync(dataPath hash, cancellationToken)
-                    return finish entry.StatusCode bytes entry.ContentType
+                    return finish entry.StatusCode bytes entry.ContentType entry.EffectiveUrl
                 }
-                let readSuccessfulResponse (response: HttpResponseMessage) = task {
-                    response.EnsureSuccessStatusCode() |> ignore
-                    let! bytes = response.Content.ReadAsByteArrayAsync(cancellationToken)
+                let readBody (response: HttpResponseMessage) = task {
+                    if maxBytes = unbounded then
+                        return! response.Content.ReadAsByteArrayAsync(cancellationToken)
+                    else
+                        ensureDeclaredLengthWithinBound url maxBytes response
+                        use! stream = response.Content.ReadAsStreamAsync(cancellationToken)
+                        return segmentsToBytes (readStreamSegmentsBounded url maxBytes stream cancellationToken)
+                }
+                let readResponse (response: HttpResponseMessage) = task {
+                    if not acceptHttpErrors then response.EnsureSuccessStatusCode() |> ignore
+                    let! bytes = readBody response
                     let ct = responseContentType response
-                    let cc = cacheControlForResponse response
                     let status = int response.StatusCode
-                    let entry = cacheEntryFromResponse url status ct bytes.Length response cc
-                    writeCachedBytes hash bytes entry cc
-                    contentTypeCache.[url] <- ct
-                    return finish status bytes ct
+                    let effectiveUrl =
+                        if response.IsSuccessStatusCode then
+                            let cc = cacheControlForResponse response
+                            let entry = cacheEntryFromResponse url status ct bytes.Length response cc
+                            writeCachedBytes hash bytes entry cc
+                            contentTypeCache.[url] <- ct
+                            entry.EffectiveUrl
+                        else
+                            // A document can display a failed response, but shared
+                            // resource caches must not start serving it as a hit.
+                            Some (responseEffectiveUrl url response)
+                    return finish status bytes ct effectiveUrl
                 }
                 let send (request: HttpRequestMessage) =
                     getHttpClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
@@ -1162,9 +1225,11 @@ let private httpFetchAsync (url: string) (cancellationToken: CancellationToken) 
                     | None -> ()
                     try
                         use! response = send request
-                        let effectiveUrl = rememberEffectiveUrl url response
+                        if not acceptHttpErrors && response.StatusCode <> Net.HttpStatusCode.NotModified then
+                            rememberEffectiveUrl url response |> ignore
                         processSetCookieHeaders response url
                         if response.StatusCode = Net.HttpStatusCode.NotModified then
+                            let effectiveUrl = rememberEffectiveUrl url response
                             let cc = cacheControlForResponse response
                             let responseDate =
                                 if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
@@ -1182,7 +1247,7 @@ let private httpFetchAsync (url: string) (cancellationToken: CancellationToken) 
                             writeMeta hash updated
                             return! readCachedBody updated
                         else
-                            return! readSuccessfulResponse response
+                            return! readResponse response
                     with ex ->
                         cancellationToken.ThrowIfCancellationRequested()
                         eprintfn "[cache] Revalidation failed for %s: %s — serving stale" url ex.Message
@@ -1193,11 +1258,14 @@ let private httpFetchAsync (url: string) (cancellationToken: CancellationToken) 
                     addCookieHeader request url
                     use! response = send request
                     processSetCookieHeaders response url
-                    return! readSuccessfulResponse response
+                    return! readResponse response
     }
 
+let private httpFetchAsync acceptHttpErrors (url: string) (cancellationToken: CancellationToken) =
+    httpFetchBoundedAsync unbounded acceptHttpErrors url cancellationToken
+
 let private httpFetch url cancellationToken =
-    (httpFetchAsync url cancellationToken).GetAwaiter().GetResult()
+    (httpFetchAsync false url cancellationToken).GetAwaiter().GetResult()
 
 // =============================================================================
 // Public API
@@ -1344,7 +1412,7 @@ let private fetchBytesWithRequestBody (url: string) (httpMethod: string) (header
     | None ->
         let traceRequest = beginHttpTraceRequest url httpMethod
         let finish status bytes contentType =
-            writeHttpTraceBytes traceRequest status bytes contentType
+            writeHttpTraceBytes traceRequest status bytes contentType None
             (status, bytes, contentType)
         match (tryReplayHttpTraceBytesAsync traceRequest CancellationToken.None).GetAwaiter().GetResult() with
         | Some (status, bytes, contentType) ->
@@ -1385,28 +1453,29 @@ let private fetchBytesWithRequestBody (url: string) (httpMethod: string) (header
                 let contentType = responseContentType response
                 finish (int response.StatusCode) bytes contentType
 
-let private fetchByteSegmentsWithRequestBody (url: string) (httpMethod: string) (headers: (string*string) list) (body: RequestBody option) (cancellationToken: CancellationToken) : int * ArraySegment<byte> list * string option =
+let private fetchResponseSegmentsWithRequestBodyBounded (maxBytes: int64) (url: string) (httpMethod: string) (headers: (string*string) list) (body: RequestBody option) (cancellationToken: CancellationToken) =
     cancellationToken.ThrowIfCancellationRequested()
     match dataUrlToSegments url with
     | Some (segments, contentType) ->
         cancellationToken.ThrowIfCancellationRequested()
+        ensureWithinBound url maxBytes (segments |> List.sumBy (fun segment -> int64 segment.Count))
         contentTypeCache.[url] <- contentType
-        (200, segments, contentType)
+        (200, segments, contentType, Some url)
     | None ->
         if httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) && List.isEmpty headers && body.IsNone && not (isHttpUrl url) then
             let path = toLocalPath url
-            (200, readFileSegments path cancellationToken, None)
+            (200, readFileSegmentsBounded url maxBytes path cancellationToken, None, Some url)
         else
             let traceRequest = beginHttpTraceRequest url httpMethod
-            let finish status segments contentType =
+            let finish status segments contentType effectiveUrl =
                 cancellationToken.ThrowIfCancellationRequested()
                 if httpTraceRecordEnabled() && traceRequest.IsSome then
-                    writeHttpTraceBytes traceRequest status (segmentsToBytes segments) contentType
+                    writeHttpTraceBytes traceRequest status (segmentsToBytes segments) contentType effectiveUrl
                 cancellationToken.ThrowIfCancellationRequested()
-                (status, segments, contentType)
-            match tryReplayHttpTraceSegments traceRequest cancellationToken with
-            | Some (status, segments, contentType) ->
-                finish status segments contentType
+                (status, segments, contentType, effectiveUrl)
+            match tryReplayHttpTraceSegments maxBytes traceRequest cancellationToken with
+            | Some (status, segments, contentType, effectiveUrl) ->
+                finish status segments contentType effectiveUrl
             | None ->
                 cancellationToken.ThrowIfCancellationRequested()
                 let forcedCacheHashes =
@@ -1416,22 +1485,23 @@ let private fetchByteSegmentsWithRequestBody (url: string) (httpMethod: string) 
                 match forcedCacheHashes with
                 | _ :: _ ->
                     ensureCacheDir()
-                    match tryReadCachedSegmentsFromHashes forcedCacheHashes url true cancellationToken with
-                    | Some (status, segments, contentType) -> finish status segments contentType
+                    match tryReadCachedSegmentsFromHashes maxBytes forcedCacheHashes url true cancellationToken with
+                    | Some (status, segments, contentType) -> finish status segments contentType None
                     | None when cacheOfflineOnly() && isYoutubeStatsUrl url ->
                         traceCache "synthetic-hit" url
-                        finish 204 [] (Some "text/plain")
+                        finish 204 [] (Some "text/plain") (Some url)
                     | None when cacheOfflineOnly() -> cacheMissOffline url
                     | None ->
                         cancellationToken.ThrowIfCancellationRequested()
                         use request = createRequestWithBody url httpMethod headers body
                         use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                         cancellationToken.ThrowIfCancellationRequested()
-                        rememberEffectiveUrl url response |> ignore
+                        let effectiveUrl = rememberEffectiveUrl url response
                         processSetCookieHeaders response url
                         let contentType = responseContentType response
+                        ensureDeclaredLengthWithinBound url maxBytes response
                         use stream = response.Content.ReadAsStreamAsync(cancellationToken).GetAwaiter().GetResult()
-                        let segments = readStreamSegments stream cancellationToken
+                        let segments = readStreamSegmentsBounded url maxBytes stream cancellationToken
                         let bytes = segmentsToBytes segments
                         cancellationToken.ThrowIfCancellationRequested()
                         let cc = cacheControlForResponse response
@@ -1441,17 +1511,25 @@ let private fetchByteSegmentsWithRequestBody (url: string) (httpMethod: string) 
                             for cacheHash in forcedCacheHashes do
                                 cancellationToken.ThrowIfCancellationRequested()
                                 writeCachedBytes cacheHash bytes entry cc
-                        finish status segments contentType
+                        finish status segments contentType (Some effectiveUrl)
                 | [] ->
                     cancellationToken.ThrowIfCancellationRequested()
                     use request = createRequestWithBody url httpMethod headers body
                     use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                     cancellationToken.ThrowIfCancellationRequested()
                     processSetCookieHeaders response url
-                    rememberEffectiveUrl url response |> ignore
+                    let effectiveUrl = rememberEffectiveUrl url response
                     let contentType = responseContentType response
+                    ensureDeclaredLengthWithinBound url maxBytes response
                     use stream = response.Content.ReadAsStreamAsync(cancellationToken).GetAwaiter().GetResult()
-                    finish (int response.StatusCode) (readStreamSegments stream cancellationToken) contentType
+                    finish (int response.StatusCode) (readStreamSegmentsBounded url maxBytes stream cancellationToken) contentType (Some effectiveUrl)
+
+let private fetchResponseSegmentsWithRequestBody (url: string) (httpMethod: string) (headers: (string*string) list) (body: RequestBody option) (cancellationToken: CancellationToken) =
+    fetchResponseSegmentsWithRequestBodyBounded unbounded url httpMethod headers body cancellationToken
+
+let private fetchByteSegmentsWithRequestBody url httpMethod headers body cancellationToken =
+    let status, segments, contentType, _ = fetchResponseSegmentsWithRequestBody url httpMethod headers body cancellationToken
+    status, segments, contentType
 
 /// Fetch URL with HTTP method, custom headers, and optional body.
 /// Returns (statusCode, responseBodyBytes, contentType). Does not use cache.
@@ -1529,7 +1607,7 @@ let fetchString (url: string) : string =
         Encoding.UTF8.GetString(bytes)
     | None ->
         if isHttpUrl url then
-            let (bytes, _ct) = httpFetch url CancellationToken.None
+            let _, bytes, _, _ = httpFetch url CancellationToken.None
             Encoding.UTF8.GetString(bytes)
         elif url.StartsWith("file://") then
             File.ReadAllText(toLocalPath url)
@@ -1544,7 +1622,9 @@ let fetchBytesWithContentTypeAsync (url: string) : Task<byte[] * string option> 
         | Some (bytes, contentType) ->
             contentTypeCache.[url] <- contentType
             return bytes, contentType
-        | None when isHttpUrl url -> return! httpFetchAsync url CancellationToken.None
+        | None when isHttpUrl url ->
+            let! _, bytes, contentType, _ = httpFetchAsync false url CancellationToken.None
+            return bytes, contentType
         | None ->
             let! bytes = File.ReadAllBytesAsync(toLocalPath url)
             return bytes, None
@@ -1553,49 +1633,65 @@ let fetchBytesWithContentTypeAsync (url: string) : Task<byte[] * string option> 
 let fetchBytesWithContentType (url: string) : byte[] * string option =
     (fetchBytesWithContentTypeAsync url).GetAwaiter().GetResult()
 
-let private fetchByteSegmentsWithContentTypeCore (url: string) (cancellationToken: CancellationToken) : ArraySegment<byte> list * string option =
+let private fetchByteSegmentsWithContentTypeBoundedCore (maxBytes: int64) acceptHttpErrors (url: string) (cancellationToken: CancellationToken) =
     cancellationToken.ThrowIfCancellationRequested()
     match dataUrlToSegments url with
     | Some (segments, contentType) ->
+        ensureWithinBound url maxBytes (segments |> List.sumBy (fun segment -> int64 segment.Count))
         contentTypeCache.[url] <- contentType
-        (segments, contentType)
+        (200, segments, contentType, Some url)
     | None ->
         if isHttpUrl url then
             if httpTraceActive() then
-                let (_status, segments, contentType) = fetchByteSegmentsWithRequestBody url "GET" [] None cancellationToken
-                (segments, contentType)
+                let status, segments, contentType, effectiveUrl = fetchResponseSegmentsWithRequestBodyBounded maxBytes url "GET" [] None cancellationToken
+                (status, segments, contentType, if acceptHttpErrors then effectiveUrl else None)
             else
                 let hash = hashUrl url
-                match tryReadCachedSegments hash url (forceCacheReads()) cancellationToken with
-                | Some (_status, segments, contentType) ->
-                    (segments, contentType)
+                match tryReadCachedSegmentsBounded maxBytes hash url (forceCacheReads()) cancellationToken with
+                | Some (status, segments, contentType) ->
+                    (status, segments, contentType, None)
                 | None when cacheOfflineOnly() ->
                     cacheMissOffline url
                 | None ->
-                    let (bytes, contentType) = httpFetch url cancellationToken
-                    ([ ArraySegment<byte>(bytes) ], contentType)
+                    let status, bytes, contentType, effectiveUrl =
+                        (httpFetchBoundedAsync maxBytes acceptHttpErrors url cancellationToken).GetAwaiter().GetResult()
+                    (status, [ ArraySegment<byte>(bytes) ], contentType, effectiveUrl)
         elif url.StartsWith("file://") then
-            (readFileSegments (toLocalPath url) cancellationToken, None)
+            (200, readFileSegmentsBounded url maxBytes (toLocalPath url) cancellationToken, None, Some url)
         else
-            (readFileSegments (toLocalPath url) cancellationToken, None)
+            (200, readFileSegmentsBounded url maxBytes (toLocalPath url) cancellationToken, None, Some url)
+
+let private fetchByteSegmentsWithContentTypeCore acceptHttpErrors (url: string) (cancellationToken: CancellationToken) =
+    fetchByteSegmentsWithContentTypeBoundedCore unbounded acceptHttpErrors url cancellationToken
+
+/// Fetch a body its caller holds whole in memory (a direct media source), reading at
+/// most maxBytes of it: same cache, trace, cookie and cancellation policy as
+/// `fetchByteSegmentsWithContentType`, and a live HTTP error fails the fetch. A body
+/// over the bound fails with ResponseTooLargeException wherever it comes from: a
+/// declared Content-Length before the body is read; a chunked or decompressed body
+/// once the bytes read pass the bound; a redirect's final response alike (the handler
+/// follows it, this reads only the final body); a cache, trace or file entry by its
+/// size. No final URL is resolved, so no second, unbounded request is made for it.
+let fetchByteSegmentsBounded (url: string) (maxBytes: int64) (cancellationToken: CancellationToken) : ArraySegment<byte> list * string option =
+    if maxBytes < 0L then invalidArg "maxBytes" "A byte bound cannot be negative"
+    let _, segments, contentType, _ = fetchByteSegmentsWithContentTypeBoundedCore maxBytes false url cancellationToken
+    segments, contentType
 
 let fetchByteSegmentsWithContentType (url: string) =
-    fetchByteSegmentsWithContentTypeCore url CancellationToken.None
+    let _, segments, contentType, _ = fetchByteSegmentsWithContentTypeCore false url CancellationToken.None
+    segments, contentType
 
-/// A resource's final URL is the base for its relative references after HTTP
-/// redirects. New cache entries retain it; entries written before that metadata
-/// existed are refreshed once rather than silently resolving CSS against the
-/// wrong origin. The existing two-field fetch API remains unchanged.
-let fetchByteSegmentsWithEffectiveUrl (url: string) (cancellationToken: CancellationToken) : ArraySegment<byte> list * string option * string =
-    let segments, contentType = fetchByteSegmentsWithContentTypeCore url cancellationToken
-    if not (isHttpUrl url) then segments, contentType, url
-    else
+let private fetchByteSegmentsWithEffectiveUrlCore acceptHttpErrors (url: string) (cancellationToken: CancellationToken) =
+    let status, segments, contentType, effectiveUrl = fetchByteSegmentsWithContentTypeCore acceptHttpErrors url cancellationToken
+    match effectiveUrl with
+    | Some effective -> status, segments, contentType, effective
+    | None ->
         let remembered =
             match effectiveUrlCache.TryGetValue url with
             | true, effective -> Some effective
             | _ -> readMetaWithCancellation (hashUrl url) cancellationToken |> Option.bind (fun entry -> entry.EffectiveUrl)
         match remembered with
-        | Some effective -> segments, contentType, effective
+        | Some effective -> status, segments, contentType, effective
         | None ->
             if cacheOfflineOnly() || httpTraceReplayEnabled() then
                 failwithf "Cannot determine final URL for cached resource %s while offline" url
@@ -1603,26 +1699,40 @@ let fetchByteSegmentsWithEffectiveUrl (url: string) (cancellationToken: Cancella
             addCookieHeader request url
             use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             processSetCookieHeaders response url
-            response.EnsureSuccessStatusCode() |> ignore
-            let effective = rememberEffectiveUrl url response
+            if not acceptHttpErrors then response.EnsureSuccessStatusCode() |> ignore
+            let effective =
+                if response.IsSuccessStatusCode then rememberEffectiveUrl url response
+                else responseEffectiveUrl url response
             let ct = responseContentType response
             use stream = response.Content.ReadAsStreamAsync(cancellationToken).GetAwaiter().GetResult()
             let freshSegments = readStreamSegments stream cancellationToken
             let cc = cacheControlForResponse response
-            if not cc.NoStore || forceCacheReads() then
+            if response.IsSuccessStatusCode && (not cc.NoStore || forceCacheReads()) then
                 let bytes = segmentsToBytes freshSegments
                 let entry = cacheEntryFromResponse url (int response.StatusCode) ct bytes.Length response cc
                 writeCachedBytes (hashUrl url) bytes entry cc
-            freshSegments, ct, effective
-/// Fetch bytes and their redirect-resolved document base in one request. A
-/// single complete segment already owns the result array and needs no copy.
+            int response.StatusCode, freshSegments, ct, effective
+
+/// A resource's final URL is the base for its relative references after HTTP
+/// redirects. Older cache entries without that metadata are refreshed once.
+let fetchByteSegmentsWithEffectiveUrl (url: string) (cancellationToken: CancellationToken) : ArraySegment<byte> list * string option * string =
+    let _, segments, contentType, effectiveUrl = fetchByteSegmentsWithEffectiveUrlCore false url cancellationToken
+    segments, contentType, effectiveUrl
+
+let private ownedBytes (segments: ArraySegment<byte> list) =
+    match segments with
+    | [ segment ] when segment.Offset = 0 && segment.Count = segment.Array.Length -> segment.Array
+    | _ -> segmentsToBytes segments
+
+/// Fetch bytes and their redirect-resolved base. Live HTTP errors fail the fetch.
 let fetchBytesWithContentTypeAndEffectiveUrl (url: string) (cancellationToken: CancellationToken) : byte[] * string option * string =
     let segments, contentType, effectiveUrl = fetchByteSegmentsWithEffectiveUrl url cancellationToken
-    let bytes =
-        match segments with
-        | [ segment ] when segment.Offset = 0 && segment.Count = segment.Array.Length -> segment.Array
-        | _ -> segmentsToBytes segments
-    bytes, contentType, effectiveUrl
+    ownedBytes segments, contentType, effectiveUrl
+
+/// A navigation displays the response body even for a non-success HTTP status.
+let fetchDocument (url: string) (cancellationToken: CancellationToken) : int * byte[] * string option * string =
+    let status, segments, contentType, effectiveUrl = fetchByteSegmentsWithEffectiveUrlCore true url cancellationToken
+    status, ownedBytes segments, contentType, effectiveUrl
 
 
 /// Fetch URL to a local file path (for image decoder).
@@ -1637,7 +1747,7 @@ let fetchToFileAsync (url: string) : Task<string> =
             match tryReplayHttpTraceFile url with
             | Some path -> return path
             | None when httpTraceRecordEnabled() ->
-                let! _ = httpFetchAsync url CancellationToken.None
+                let! _ = httpFetchAsync false url CancellationToken.None
                 return dp
             | None ->
                 match readMeta hash with
@@ -1648,7 +1758,7 @@ let fetchToFileAsync (url: string) : Task<string> =
                     return dp
                 | _ when cacheOfflineOnly() -> return cacheMissOffline url
                 | _ ->
-                    let! _ = httpFetchAsync url CancellationToken.None
+                    let! _ = httpFetchAsync false url CancellationToken.None
                     return dp
         | None -> return toLocalPath url
     }

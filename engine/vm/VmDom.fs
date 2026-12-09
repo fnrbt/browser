@@ -9,31 +9,113 @@ type Context = {
     Factory: NodeFactory
     CurrentScript: unit -> DomNode option
     FocusedElement: unit -> DomNode option
+    SetFocus: DomNode -> bool -> unit
     ReadyState: unit -> string
     Write: string -> unit
     UrlChanged: string -> string
     LocationComponent: int -> string
     ViewportWidth: unit -> int
     ViewportHeight: unit -> int
+    DevicePixelRatio: unit -> float
     MatchMedia: string -> bool
     ResolveUrl: string -> string
+    ModuleResolution: unit -> string
+    FrameResource: string -> ResourceStore.IframeDocument option
     InvalidateLayout: DomNode -> unit
-    ImageCreated: DomNode -> unit
+    ElementCreated: DomNode -> unit
     Layout: DomNode -> float * float * float * float
     IntersectionBoxes: Set<int> -> (float * float) * Map<int, VmDocument.ClientBox list>
     ComputedStyle: DomNode -> string -> string
     ImageState: DomNode -> int64
     ScriptAttached: DomNode -> unit
     ScriptReadyState: DomNode -> string
-    MediaLoadSrc: DomNode -> string -> unit
+    MediaLoadSrc: DomNode -> string -> bool -> unit
+    MediaUnload: DomNode -> unit
     MediaPlay: DomNode -> unit
     MediaPause: DomNode -> unit
     MediaMseAttach: DomNode -> int -> unit
+    MediaLoop: DomNode -> bool -> unit
+    /// An IndexedDB storage request (IdbWire): writes the operation after the tag, reads the reply.
+    IdbQuery: (VmWire.Writer -> unit) -> (VmWire.Reader -> unit) -> unit
 }
 
 let private jsNode (node: DomNode) = JsInterop.ofShared node
 let private jsOptional (node: DomNode option) =
     match node with Some n -> jsNode n | None -> JsInterop.nullValue ()
+
+let private htmlNamespace = "http://www.w3.org/1999/xhtml"
+
+let private directMediaSupport (mediaType: string) =
+    let parameters = mediaType.Split([| ';' |])
+    let mediaType = parameters.[0].Trim().ToLowerInvariant()
+    if mediaType <> "video/webm" then ""
+    else
+        let mutable codecs = None
+        for i = 1 to parameters.Length - 1 do
+            let parameter = parameters.[i]
+            let equal = parameter.IndexOf('=')
+            if equal >= 0 && parameter.Substring(0, equal).Trim().ToLowerInvariant() = "codecs" then
+                let value = parameter.Substring(equal + 1).Trim()
+                let value =
+                    if value.Length >= 2 && value.[0] = '"' && value.[value.Length - 1] = '"' then
+                        value.Substring(1, value.Length - 2)
+                    else value
+                codecs <- Some (value.Trim().ToLowerInvariant())
+        match codecs with
+        | None -> "maybe"
+        | Some "vp9" -> "probably"
+        | Some value ->
+            // The direct decoder accepts VP9 profile 0 (8-bit 4:2:0).
+            let parts = value.Split([| '.' |])
+            if (parts.Length = 4 || parts.Length = 9) && parts.[0] = "vp09" && parts.[1] = "00" && parts.[3] = "08"
+               && (match parts.[2] with
+                   | "10" | "11" | "20" | "21" | "30" | "31" | "40" | "41"
+                   | "50" | "51" | "52" | "60" | "61" | "62" -> true
+                   | _ -> false) then "probably"
+            else ""
+
+let private canTryMediaUrl (url: string) =
+    if url.StartsWith("data:", System.StringComparison.OrdinalIgnoreCase) then
+        let comma = url.IndexOf(',')
+        comma > 5 && directMediaSupport (url.Substring(5, comma - 5)) <> ""
+    else
+        let mutable pathEnd = url.Length
+        let query = url.IndexOf('?')
+        let fragment = url.IndexOf('#')
+        if query >= 0 then pathEnd <- min pathEnd query
+        if fragment >= 0 then pathEnd <- min pathEnd fragment
+        let path = if pathEnd = url.Length then url else url.Substring(0, pathEnd)
+        if path.EndsWith(".webm", System.StringComparison.OrdinalIgnoreCase) then true else
+        let mutable i = path.Length - 1
+        while i >= 0 && path.[i] <> '/' && path.[i] <> '.' do i <- i - 1
+        i < 0 || path.[i] = '/'
+
+let private selectMediaSource (ctx: Context) (media: DomNode) =
+    let canPlay = match media.kind with ElementNode ("video", _, _, _) -> true | _ -> false
+    match MutableDom.getAttribute media "src" with
+    | Some src ->
+        let url = if src.Trim() = "" then "" else ctx.ResolveUrl src
+        Some (url, canPlay && url <> "" && canTryMediaUrl url)
+    | None ->
+        let mutable hasSources = false
+        let selected =
+            media.children |> List.tryPick (fun child ->
+                match child.kind with
+                | ElementNode ("source", attrs, _, _) when child.namespaceUri = Some htmlNamespace ->
+                    hasSources <- true
+                    let mediaQuery = Map.tryFind "media" attrs |> Option.defaultValue ""
+                    let contentType = Map.tryFind "type" attrs |> Option.defaultValue ""
+                    match Map.tryFind "src" attrs with
+                    | Some src when canPlay && src.Trim() <> ""
+                                    && (mediaQuery.Trim() = "" || ctx.MatchMedia mediaQuery)
+                                    && (contentType.Trim() = "" || directMediaSupport contentType <> "") ->
+                        let url = ctx.ResolveUrl src
+                        if canTryMediaUrl url then Some (url, true) else None
+                    | _ -> None
+                | _ -> None)
+        if selected.IsSome then selected
+        elif hasSources then Some ("", false)
+        else None
 
 let private jsArray (nodes: DomNode list) =
     let result = JsInterop.newArray nodes.Length
@@ -42,8 +124,6 @@ let private jsArray (nodes: DomNode list) =
 
 let private jsStringOption value =
     match value with Some s -> JsInterop.ofString s | None -> JsInterop.nullValue ()
-
-let private htmlNamespace = "http://www.w3.org/1999/xhtml"
 
 let private attributeName (node: DomNode) (name: string) =
     if node.namespaceUri = Some htmlNamespace then name.ToLowerInvariant() else name
@@ -148,10 +228,10 @@ let private parseDocument (ctx: Context) (html: string) =
     // DOMParser owns a distinct, inert document; never graft its nodes into the live document.
     let parsed = MutableDom.createDocument ctx.Factory
     withOwner ctx parsed (fun () ->
-        let root, _ = HtmlParser.parseStaticVmDocument html
-        let element = MutableDom.fromDomNode ctx.Factory root
-        markScriptsInert element
-        MutableDom.appendChild parsed element
+        for tree in HtmlParser.parseInertHtmlDocument html do
+            let child = MutableDom.fromDomNode ctx.Factory tree
+            markScriptsInert child
+            MutableDom.appendChild parsed child
         parsed)
 
 let private jsRect (r: DamageTracker.Rect) =
@@ -456,20 +536,9 @@ let createOperations (ctx: Context) : JsValue =
         notifyScriptMutation ctx n
         doneValue ())
     add "querySelector" 2 (fun args ->
-        let root = node ctx args 0
-        let selectors = Query.parseList (str args 1)
-        let rec search (n: DomNode) =
-            if nodeKind n = 1 && Query.matchesSelectorList n selectors then Some n
-            else n.children |> List.tryPick search
-        jsOptional (root.children |> List.tryPick search))
+        Query.querySelector (node ctx args 0) (str args 1) |> jsOptional)
     add "querySelectorAll" 2 (fun args ->
-        let root = node ctx args 0
-        let results = Query.querySelectorAll root (str args 1)
-        let descendants =
-            match results with
-            | first :: rest when obj.ReferenceEquals(first, root) -> rest
-            | _ -> results
-        jsArray descendants)
+        Query.querySelectorAll (node ctx args 0) (str args 1) |> jsArray)
     add "matches" 2 (fun args -> JsInterop.ofBoolean (Query.matches (element ctx args 0) (str args 1)))
     add "styleGet" 2 (fun args -> JsInterop.ofString (MutableDom.getStyle (element ctx args 0) (str args 1) |> Option.defaultValue ""))
     add "styleSet" 3 (fun args ->
@@ -494,7 +563,7 @@ let createOperations (ctx: Context) : JsValue =
     add "templateContent" 1 (fun args ->
         let template = element ctx args 0
         match template.kind with
-        | ElementNode ("template", _, _, _) -> ()
+        | ElementNode ("template", _, _, _) when template.namespaceUri = Some htmlNamespace -> ()
         | _ -> JsInterop.typeError<unit> "Expected a template element"
         match template.templateContent with
         | Some fragment -> jsNode fragment
@@ -527,13 +596,25 @@ let createOperations (ctx: Context) : JsValue =
     add "locationComponent" 1 (fun args -> JsInterop.ofString (ctx.LocationComponent (JsInterop.toInt (arg args 0))))
     add "viewportWidth" 0 (fun _ -> JsInterop.ofInt (ctx.ViewportWidth ()))
     add "viewportHeight" 0 (fun _ -> JsInterop.ofInt (ctx.ViewportHeight ()))
+    add "devicePixelRatio" 0 (fun _ -> JsInterop.ofNumber (ctx.DevicePixelRatio ()))
     add "matchMedia" 1 (fun args -> JsInterop.ofBoolean (ctx.MatchMedia (str args 0)))
     add "resolveUrl" 1 (fun args -> JsInterop.ofString (ctx.ResolveUrl (str args 0)))
+    add "moduleResolution" 0 (fun _ -> JsInterop.ofString (ctx.ModuleResolution ()))
     add "imageState" 1 (fun args -> JsInterop.ofNumber (float (ctx.ImageState (element ctx args 0))))
     add "imageCurrentSrc" 1 (fun args ->
         JsInterop.ofString ((element ctx args 0).imageSource |> Option.defaultValue ""))
     add "scriptReadyState" 1 (fun args -> JsInterop.ofString (ctx.ScriptReadyState (element ctx args 0)))
-    add "mediaLoadSrc" 2 (fun args -> ctx.MediaLoadSrc (element ctx args 0) (str args 1); doneValue ())
+    add "mediaCanPlayType" 1 (fun args -> JsInterop.ofString (directMediaSupport (str args 0)))
+    add "mediaSelectSource" 1 (fun args ->
+        match selectMediaSource ctx (element ctx args 0) with
+        | Some (url, supported) ->
+            let result = JsInterop.newArray 2
+            JsInterop.setIndex result 0 (JsInterop.ofString url)
+            JsInterop.setIndex result 1 (JsInterop.ofBoolean supported)
+            result
+        | None -> doneValue ())
+    add "mediaLoadSrc" 3 (fun args -> ctx.MediaLoadSrc (element ctx args 0) (str args 1) (JsInterop.toBoolean (arg args 2)); doneValue ())
+    add "mediaUnload" 1 (fun args -> ctx.MediaUnload (element ctx args 0); doneValue ())
     add "mediaPlay" 1 (fun args -> ctx.MediaPlay (element ctx args 0); doneValue ())
     add "mediaPause" 1 (fun args -> ctx.MediaPause (element ctx args 0); doneValue ())
     add "mediaMseAttach" 2 (fun args -> ctx.MediaMseAttach (element ctx args 0) (JsInterop.toInt (arg args 1)); doneValue ())
@@ -553,7 +634,7 @@ let finishInstall (ctx: Context) (table: JsValue) =
         JsInterop.invoke fn table args |> ignore
     ctx.Factory.created <- Some (fun n ->
         call initializer (jsNode n)
-        ctx.ImageCreated n)
+        ctx.ElementCreated n)
     let recordMutation kind target attr oldValue added removed previous next =
         let record = JsInterop.newObject ()
         JsInterop.set record "type" (JsInterop.ofString kind)
@@ -574,7 +655,7 @@ let finishInstall (ctx: Context) (table: JsValue) =
             doneValue ()))
     let rec initialize n =
         call initializer (jsNode n)
-        ctx.ImageCreated n
+        ctx.ElementCreated n
         for child in n.children do initialize child
         match n.shadowRoot with Some root -> initialize root | None -> ()
         match n.templateContent with Some fragment -> initialize fragment | None -> ()

@@ -72,6 +72,7 @@ type Value =
     | Gradients of GradientValue list       // Multi-layer background (first layer paints on top)
     | Calc of CalcExpr
     | Var of name: string * fallback: Value option
+    | WithUrlBase of baseUrl: string * value: Value
 
 type NthPattern =
     | NthNumber of int      // nth-child(3) - specific position
@@ -93,6 +94,7 @@ type PseudoElement =
     | Before
     | After
     | Backdrop                         // ::backdrop - the box under an element in the top layer
+    | WebKitScrollbar                  // ::-webkit-scrollbar - the scroll container's control
     | UnknownPseudoElement of string   // unrecognized pseudo-element; generates no box (never matches)
 
 type Combinator =
@@ -485,6 +487,7 @@ let namedColors = Map.ofList [
 
 type Token =
     | TIdent of string
+    | TUrl of source: string * address: string option
     | THash of string * idType: bool
     | TNumber of value: float * raw: string
     | TDot
@@ -542,7 +545,7 @@ let private advance (state: LexerState) =
     c
 
 let private isWhitespace c =
-    c = ' ' || c = '\t' || c = '\n' || c = '\r'
+    c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\u000C'
 
 let private isIdentStart c =
     System.Char.IsLetter c || c = '-' || c = '_'
@@ -647,6 +650,29 @@ let private readNumber (state: LexerState) =
     | true, n -> n, numStr
     | false, _ -> 0.0, numStr
 
+// Both a string token and an unquoted URL can carry CSS escapes.
+let private readEscape (input: string) pos (sb: System.Text.StringBuilder) =
+    if pos >= input.Length then
+        sb.Append('\uFFFD') |> ignore
+        pos
+    elif isHexDigit input.[pos] then
+        let mutable stop = pos
+        let mutable codePoint = 0
+        while stop < input.Length && stop - pos < 6 && isHexDigit input.[stop] do
+            let c = input.[stop]
+            let digit = if isDigit c then int c - int '0' else int (System.Char.ToLowerInvariant c) - int 'a' + 10
+            codePoint <- codePoint * 16 + digit
+            stop <- stop + 1
+        if codePoint = 0 || codePoint > 0x10FFFF || (codePoint >= 0xD800 && codePoint <= 0xDFFF) then
+            sb.Append('\uFFFD') |> ignore
+        else sb.Append(System.Char.ConvertFromUtf32(codePoint)) |> ignore
+        if stop + 1 < input.Length && input.[stop] = '\r' && input.[stop + 1] = '\n' then stop + 2
+        elif stop < input.Length && isWhitespace input.[stop] then stop + 1
+        else stop
+    else
+        sb.Append(input.[pos]) |> ignore
+        pos + 1
+
 let private readString (state: LexerState) quote =
     let input = state.Input
     let length = input.Length
@@ -656,31 +682,12 @@ let private readString (state: LexerState) quote =
     // string and must be left for the tokenizer (an escaped newline, handled below, is a line
     // continuation). Stopping here prevents an unterminated string from swallowing the rest of
     // the stylesheet.
-    while pos < length && input.[pos] <> quote && input.[pos] <> '\n' && input.[pos] <> '\r' do
+    while pos < length && input.[pos] <> quote && input.[pos] <> '\n' && input.[pos] <> '\r' && input.[pos] <> '\u000C' do
         if input.[pos] = '\\' then
-            pos <- pos + 1 // skip backslash
-            if pos < length then
-                let c = input.[pos]
-                if isHexDigit c then
-                    // CSS Unicode escape: \XXXXXX (1-6 hex digits)
-                    let hexStart = pos
-                    let mutable hexCount = 0
-                    while pos < length && hexCount < 6 && isHexDigit input.[pos] do
-                        pos <- pos + 1
-                        hexCount <- hexCount + 1
-                    let hexStr = input.Substring(hexStart, pos - hexStart)
-                    match System.Int32.TryParse(hexStr, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) with
-                    | true, codePoint when codePoint > 0 && codePoint <= 0x10FFFF ->
-                        sb.Append(System.Char.ConvertFromUtf32(codePoint)) |> ignore
-                    | _ ->
-                        sb.Append('\\').Append(hexStr) |> ignore
-                    // Skip optional single trailing whitespace after hex escape
-                    if pos < length && (input.[pos] = ' ' || input.[pos] = '\t' || input.[pos] = '\n' || input.[pos] = '\r') then
-                        pos <- pos + 1
-                else
-                    // Simple escape: \char -> char
-                    sb.Append(c) |> ignore
-                    pos <- pos + 1
+            pos <- pos + 1
+            if pos + 1 < length && input.[pos] = '\r' && input.[pos + 1] = '\n' then pos <- pos + 2
+            elif pos < length && (input.[pos] = '\n' || input.[pos] = '\r' || input.[pos] = '\u000C') then pos <- pos + 1
+            elif pos < length then pos <- readEscape input pos sb
         else
             sb.Append(input.[pos]) |> ignore
             pos <- pos + 1
@@ -691,56 +698,46 @@ let private readString (state: LexerState) quote =
     state.Pos <- pos
     sb.ToString()
 
-let private readUnquotedUrl (state: LexerState) =
+let private readUrl (state: LexerState) start =
+    // Enter at the opening parenthesis; retain the URL token's exact source for CSSOM.
     let input = state.Input
     let length = input.Length
+    state.Pos <- state.Pos + 1
+    skipWhitespace state
     let mutable pos = state.Pos
-    let sb = System.Text.StringBuilder()
     let mutable bad = false
-    let mutable done' = false
-    let mutable badParenDepth = 0
-    while pos < length && not done' do
-        let c = input.[pos]
-        match c with
-        | ')' when badParenDepth = 0 ->
-            pos <- pos + 1
-            done' <- true
-        | ')' ->
-            badParenDepth <- badParenDepth - 1
-            pos <- pos + 1
-        | '(' ->
-            bad <- true
-            badParenDepth <- badParenDepth + 1
-            pos <- pos + 1
-        | '"' | '\'' | '\n' | '\r' ->
-            bad <- true
-            pos <- pos + 1
-        | '\\' ->
-            pos <- pos + 1
-            if pos < length then
-                let escaped = input.[pos]
-                if isHexDigit escaped then
-                    let hexStart = pos
-                    let mutable hexCount = 0
-                    while pos < length && hexCount < 6 && isHexDigit input.[pos] do
-                        pos <- pos + 1
-                        hexCount <- hexCount + 1
-                    let hexStr = input.Substring(hexStart, pos - hexStart)
-                    match System.Int32.TryParse(hexStr, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) with
-                    | true, codePoint when codePoint > 0 && codePoint <= 0x10FFFF ->
-                        sb.Append(System.Char.ConvertFromUtf32(codePoint)) |> ignore
-                    | _ ->
-                        sb.Append('\\').Append(hexStr) |> ignore
-                    if pos < length && (input.[pos] = ' ' || input.[pos] = '\t' || input.[pos] = '\n' || input.[pos] = '\r') then
-                        pos <- pos + 1
-                else
-                    sb.Append(escaped) |> ignore
-                    pos <- pos + 1
-        | _ ->
-            sb.Append(c) |> ignore
-            pos <- pos + 1
+    let mutable address = ""
+    if pos < length && (input.[pos] = '"' || input.[pos] = '\'') then
+        let quote = input.[pos]
+        let quoteStart = pos
+        address <- readString state quote
+        bad <- state.Pos <= quoteStart + 1 || input.[state.Pos - 1] <> quote
+        skipWhitespace state
+        pos <- state.Pos
+        if pos < length && input.[pos] = ')' then pos <- pos + 1
+        elif pos < length then bad <- true
+    else
+        let sb = System.Text.StringBuilder()
+        let mutable ended = false
+        let mutable whitespace = false
+        while pos < length && not ended do
+            let c = input.[pos]
+            if c = ')' then
+                pos <- pos + 1
+                ended <- true
+            elif isWhitespace c then
+                whitespace <- true
+                pos <- pos + 1
+            elif c = '\\' && not (pos + 1 < length && (input.[pos + 1] = '\n' || input.[pos + 1] = '\r' || input.[pos + 1] = '\u000C')) then
+                if whitespace then bad <- true
+                pos <- readEscape input (pos + 1) sb
+            else
+                if whitespace || c = '(' || c = '"' || c = '\'' || c = '\\' || int c < 32 || c = '\u007F' then bad <- true
+                sb.Append(c) |> ignore
+                pos <- pos + 1
+        address <- sb.ToString()
     state.Pos <- pos
-    if bad then "" else sb.ToString().Trim()
+    TUrl (input.Substring(start, pos - start), if bad then None else Some address)
 
 let rec private nextToken (state: LexerState) =
     // Consume all contiguous whitespace and CSS comments as a group.
@@ -892,32 +889,10 @@ let rec private nextToken (state: LexerState) =
         | '!' -> state.Pos <- pos + 1; TExclamation
         | c when isDigit c ->
             TNumber (readNumber state)
-        | c when isIdentStart c ->
+        | c when isIdentStart c || c = '\\' && pos + 1 < length ->
             let ident = readIdent state
-            // Handle url() specially: read content as raw URL token
-            if ident.ToLowerInvariant() = "url" && state.Pos < length && input.[state.Pos] = '(' then
-                state.Pos <- state.Pos + 1  // skip '('
-                // Skip whitespace
-                let mutable p = state.Pos
-                while p < length && System.Char.IsWhiteSpace(input.[p]) do
-                    p <- p + 1
-                state.Pos <- p
-                if p < length && (input.[p] = '"' || input.[p] = '\'') then
-                    // Quoted URL: read the string, skip to ')'
-                    let urlStr = readString state input.[p]
-                    p <- state.Pos
-                    while p < length && input.[p] <> ')' do
-                        p <- p + 1
-                    if p < length then
-                        p <- p + 1
-                    state.Pos <- p
-                    TIdent (sprintf "url(\"%s\")" urlStr)
-                else
-                    // Unquoted URL: read until the unescaped ')', decoding CSS escapes on the way.
-                    // Unescaped quotes/open-parens/newlines still make a bad-url; escaped forms are
-                    // ordinary URL characters.
-                    let urlContent = readUnquotedUrl state
-                    TIdent (sprintf "url(\"%s\")" urlContent)
+            if ident.Equals("url", System.StringComparison.OrdinalIgnoreCase) && state.Pos < length && input.[state.Pos] = '(' then
+                readUrl state pos
             else
                 TIdent ident
         | _ ->
@@ -978,6 +953,7 @@ let private tokenKindBenchmarkCode tok =
     | TCDO -> 33
     | TCDC -> 34
     | TDelim _ -> 35
+    | TUrl _ -> 36
 
 let private nextTokenWindowFromBenchmarkShape (css: string) startIndex =
     let state = { Input = css; Pos = 0 }
@@ -1304,6 +1280,8 @@ let parseComponentValues (tokens: Token list) : ComponentValue list =
                 | TWhitespace -> out.Add CvWhitespace; i <- i + 1
                 | TComma -> out.Add CvComma; i <- i + 1
                 | TString s -> out.Add (CvString s); i <- i + 1
+                | TUrl (source, Some _) -> out.Add (CvIdent source); i <- i + 1
+                | TUrl (_, None) -> out.Add (CvIdent "url()"); i <- i + 1
                 | THash (s, _) -> out.Add (CvHash s); i <- i + 1
                 | TLParen -> let (inner, ni) = consume (i + 1) (Some TRParen) in out.Add (CvBlock ("(", inner)); i <- ni
                 | TLBracket -> let (inner, ni) = consume (i + 1) (Some TRBracket) in out.Add (CvBlock ("[", inner)); i <- ni
@@ -2873,26 +2851,19 @@ module CssScan =
                 i <- i + 1
         sb.ToString()
 
-    /// The argument of the first well-formed `url(...)`: quotes and leading space dropped. An
-    /// unquoted argument keeps its trailing space. Quotes need not pair; a blank argument is no url.
-    let firstUrlArgument (s: string) : string option =
-        let isQuote (c: char) = c = '"' || c = '\''
-        let mutable result = None
-        let mutable i = 0
-        while result.IsNone && i < s.Length do
-            if startsAt s i "url(" then
-                let afterSpace = skipWhitespace s (i + 4)
-                let start = if afterSpace < s.Length && isQuote s.[afterSpace] then afterSpace + 1 else afterSpace
-                let mutable stop = start
-                while stop < s.Length && not (isQuote s.[stop]) && s.[stop] <> ')' do
-                    stop <- stop + 1
-                let afterQuote = if stop < s.Length && isQuote s.[stop] then stop + 1 else stop
-                let close = skipWhitespace s afterQuote
-                if stop > start && close < s.Length && s.[close] = ')'
-                   && s.Substring(start, stop - start).Trim() <> "" then
-                    result <- Some (s.Substring(start, stop - start))
-            i <- i + 1
-        result
+    /// Decoded URL arguments, in source order. CSS strings containing `url(...)` are not URLs.
+    let urlArguments (s: string) : string list =
+        if s.IndexOf("url(", System.StringComparison.OrdinalIgnoreCase) < 0 && s.IndexOf('\\') < 0 then []
+        else
+            let state = { Input = s; Pos = 0 }
+            let urls = ResizeArray<string>()
+            while state.Pos < s.Length do
+                match nextToken state with
+                | TUrl (_, Some address) when address <> "" -> urls.Add address
+                | _ -> ()
+            List.ofSeq urls
+
+    let firstUrlArgument s = urlArguments s |> List.tryHead
 
     /// Remove the space between a number and its unit: "500 px" gives "500px", the CSS parser's
     /// rendering of a tokenized query value. Units: px em rem % vw vh.
@@ -2916,22 +2887,6 @@ module CssScan =
                 i <- i + 1
         sb.ToString()
 
-    /// The contents of each non-empty double-quoted string.
-    let doubleQuotedStrings (s: string) : string list =
-        let found = ResizeArray<string>()
-        let mutable i = indexOfChar s '"' 0
-        while i >= 0 do
-            let close = indexOfChar s '"' (i + 1)
-            if close < 0 then
-                i <- -1
-            elif close = i + 1 then
-                // "" holds nothing, and its closing quote may open the next string.
-                i <- close
-            else
-                found.Add(s.Substring(i + 1, close - i - 1))
-                i <- indexOfChar s '"' (close + 1)
-        List.ofSeq found
-
     /// Each `name(args)` in `s`, whole, where name is a run of `isNameChar` and args is non-empty.
     /// A call ends at its FIRST ")": a nested call is cut there.
     let functionCalls (isNameChar: char -> bool) (s: string) : string list =
@@ -2953,68 +2908,60 @@ module CssScan =
                 i <- i + 1
         List.ofSeq found
 
-    /// Rewrite the address of every url() token of a style sheet with `rewrite` (given the address
-    /// without quotes; the result is written double-quoted). Strings and comments are skipped, so a
-    /// url() inside one - an SVG data URI's url(#mask), say - is left alone, as are data: addresses.
+    /// Resolve CSS URL tokens without interpreting URL-like characters in strings or comments.
     let rewriteUrls (rewrite: string -> string) (css: string) : string =
-        let sb = System.Text.StringBuilder(css.Length)
-        let n = css.Length
-        let mutable i = 0
-        // Index after the string that starts at `start` (a quote), escapes included.
-        let skipString (start: int) =
-            let quote = css.[start]
-            let mutable j = start + 1
-            let mutable closed = false
-            while not closed && j < n do
-                if css.[j] = '\\' then j <- j + 2
-                elif css.[j] = quote then
-                    closed <- true
-                    j <- j + 1
-                else j <- j + 1
-            min j n
-        let isNameChar (c: char) = System.Char.IsLetterOrDigit c || c = '-' || c = '_'
-        while i < n do
-            let c = css.[i]
-            if c = '"' || c = '\'' then
-                let stop = skipString i
-                sb.Append(css.Substring(i, stop - i)) |> ignore
-                i <- stop
-            elif c = '/' && i + 1 < n && css.[i + 1] = '*' then
-                let mutable close = i + 2
-                while close + 1 < n && not (css.[close] = '*' && css.[close + 1] = '/') do
-                    close <- close + 1
-                let stop = if close + 1 < n then close + 2 else n
-                sb.Append(css.Substring(i, stop - i)) |> ignore
-                i <- stop
-            elif (c = 'u' || c = 'U') && i + 4 <= n
-                 && (css.[i + 1] = 'r' || css.[i + 1] = 'R') && (css.[i + 2] = 'l' || css.[i + 2] = 'L') && css.[i + 3] = '('
+        if css.IndexOf('(') < 0 then css
+        else
+            let state = { Input = css; Pos = 0 }
+            let mutable sb = None
+            let mutable copied = 0
+            while state.Pos < css.Length do
+                match nextToken state with
+                // Fragment-only CSS URLs reference the document tree; data URLs are already absolute.
+                | TUrl (source, Some address) when address <> "" && not (address.StartsWith("#")) && not (address.StartsWith("data:", System.StringComparison.OrdinalIgnoreCase)) ->
+                    let resolved = rewrite address
+                    if resolved <> address then
+                        let buffer =
+                            match sb with
+                            | Some existing -> existing
+                            | None ->
+                                let created = System.Text.StringBuilder(css.Length)
+                                sb <- Some created
+                                created
+                        let start = state.Pos - source.Length
+                        buffer.Append(css.Substring(copied, start - copied)).Append("url(\"") |> ignore
+                        for c in resolved do
+                            if c = '\\' || c = '"' then buffer.Append('\\') |> ignore
+                            buffer.Append(c) |> ignore
+                        buffer.Append("\")") |> ignore
+                        copied <- state.Pos
+                | _ -> ()
+            match sb with
+            | Some buffer -> buffer.Append(css.Substring(copied)).ToString()
+            | None -> css
 
-                 && (i = 0 || not (isNameChar css.[i - 1])) then
-                let argStart = skipWhitespace css (i + 4)
-                // The address, and the index just past the token's ")" (-1: not a url token).
-                let (address, tokenEnd) =
-                    if argStart < n && (css.[argStart] = '"' || css.[argStart] = '\'') then
-                        let stop = skipString argStart
-                        let close = skipWhitespace css stop
-                        if close < n && css.[close] = ')' then (css.Substring(argStart + 1, max 0 (stop - argStart - 2)), close + 1)
-                        else ("", -1)
-                    else
-                        let close = indexOfChar css ')' argStart
-                        if close < 0 then ("", -1) else (css.Substring(argStart, close - argStart).Trim(), close + 1)
-                // A fragment-only CSS URL references the document tree, not the
-                // stylesheet's base (including when substituted from a custom property).
-                if tokenEnd < 0 || address = "" || address.StartsWith("data:") || address.StartsWith("#") then
-                    sb.Append(css.Substring(i, 4)) |> ignore
-                    i <- i + 4
-                else
-                    let rewritten = rewrite address
-                    if rewritten = address then sb.Append(css.Substring(i, tokenEnd - i)) |> ignore
-                    else sb.Append("url(\"" + rewritten + "\")") |> ignore
-                    i <- tokenEnd
-            else
-                sb.Append(c) |> ignore
-                i <- i + 1
-        sb.ToString()
+    /// Locate a genuine var() function and its closing parenthesis, skipping strings,
+    /// comments and URL tokens (which may themselves contain escaped parentheses).
+    let tryVarFunction (s: string) =
+        if s.IndexOf("var(", System.StringComparison.OrdinalIgnoreCase) < 0 then None
+        else
+            let state = { Input = s; Pos = 0 }
+            let mutable found = None
+            while found.IsNone && state.Pos < s.Length do
+                let start = state.Pos
+                match nextToken state with
+                | TIdent name when name.Equals("var", System.StringComparison.OrdinalIgnoreCase) && state.Pos < s.Length && s.[state.Pos] = '(' ->
+                    let argument = state.Pos + 1
+                    state.Pos <- argument
+                    let mutable depth = 1
+                    while depth > 0 && state.Pos < s.Length do
+                        match nextToken state with
+                        | TLParen -> depth <- depth + 1
+                        | TRParen -> depth <- depth - 1
+                        | _ -> ()
+                    if depth = 0 then found <- Some (start, argument, state.Pos)
+                | _ -> ()
+            found
 
     /// True when every "(" has its ")". The component-value parser closes open functions at end
     /// of input, so a value whose last ")" belongs to an inner function reads as closed.
@@ -3954,6 +3901,7 @@ and private parsePseudoElement (name: string) =
     | "before" -> Before
     | "after" -> After
     | "backdrop" -> Backdrop
+    | "-webkit-scrollbar" -> WebKitScrollbar
     | other -> UnknownPseudoElement other  // tolerate ::first-line/::marker/etc. (don't drop the rule)
 
 and private parseNthPseudoClass state name =
@@ -3987,6 +3935,7 @@ and private parseNthPseudoClass state name =
 
 and private selectorTokenText = function
     | TIdent s -> s
+    | TUrl (source, _) -> source
     | THash (s, _) -> "#" + s
     | TNumber (_, raw) -> raw
     | TDot -> "."
@@ -4253,21 +4202,29 @@ and private parseDeclaration state =
         while not (cssAtSemi state) && not (cssAtRBrace state) && not (cssAtEof state) do
             valueTokens.Add(cssAdvanceToken state)
             tokenCount <- tokenCount + 1
+        let isImportant = function
+            | TIdent text -> text.Equals("important", System.StringComparison.OrdinalIgnoreCase)
+            | _ -> false
         // Detect !important: last two tokens would be TExclamation, TIdent "important"
         let mutable last = tokenCount - 1
         while last >= 0 && valueTokens.[last] = TWhitespace do
             last <- last - 1
         let mutable important = false
         let mutable cleanEnd = last
-        if last >= 1 && valueTokens.[last] = TIdent "important" && valueTokens.[last - 1] = TExclamation then
+        if last >= 1 && isImportant valueTokens.[last] && valueTokens.[last - 1] = TExclamation then
             important <- true
             cleanEnd <- last - 2
-        elif last >= 2 && valueTokens.[last] = TIdent "important" && valueTokens.[last - 1] = TWhitespace && valueTokens.[last - 2] = TExclamation then
+        elif last >= 2 && isImportant valueTokens.[last] && valueTokens.[last - 1] = TWhitespace && valueTokens.[last - 2] = TExclamation then
             important <- true
             cleanEnd <- last - 3
+        let isCustom = prop.StartsWith("--")
         let cleanTokens = ResizeArray<Token>()
         for idx in 0 .. cleanEnd do
-            cleanTokens.Add valueTokens.[idx]
+            let token = valueTokens.[idx]
+            match token with
+            | TUrl (source, address) when not isCustom && not (source.StartsWith("url(")) ->
+                cleanTokens.Add(TUrl ("url" + source.Substring(source.IndexOf('(')), address))
+            | _ -> cleanTokens.Add token
         // Build the CSS Syntax-3 component-value tree and serialize it faithfully — this
         // preserves the author's whitespace and signed dimensions instead of the old
         // heuristic restringify (which produced `translate(-5px,  -5px)` and broke `14px/1.5`).
@@ -4278,10 +4235,35 @@ and private parseDeclaration state =
         // value is an arbitrary token stream preserved verbatim (not parsed/typed/lowercased) —
         // it is parsed only at var() substitution time. Regular properties are ASCII-lowercased
         // and typed as before.
-        if prop.StartsWith("--") then
-            { Property = prop; Value = Keyword (valueStr.Trim()); Important = important }
+        if isCustom then
+            if cleanTokens |> Seq.exists (function TUrl (_, None) -> true | _ -> false) then
+                { Property = ""; Value = Keyword ""; Important = false }
+            else { Property = prop; Value = Keyword valueStr; Important = important }
         else
-            { Property = prop.ToLowerInvariant(); Value = parseValueFromComponents componentValues; Important = important }
+            let property = prop.ToLowerInvariant()
+            let value =
+                if property = "grid-template-areas" then
+                    let mutable first = 0
+                    let mutable finish = cleanTokens.Count - 1
+                    while first <= finish && cleanTokens.[first] = TWhitespace do first <- first + 1
+                    while finish > first && cleanTokens.[finish] = TWhitespace do finish <- finish - 1
+                    match if first = finish then cleanTokens.[first] else TEof with
+                    | TIdent name -> Keyword (name.ToLowerInvariant())
+                    | _ ->
+                        // Preserve row boundaries and escapes for the grid-area grammar.
+                        let text = cleanTokens |> Seq.map selectorTokenText |> String.concat ""
+                        parseValue text
+                else parseValueFromComponents componentValues
+            if property = "scrollbar-width" then
+                match value with
+                | Keyword kw ->
+                    match kw.ToLowerInvariant() with
+                    | ("auto" | "thin" | "none" | "inherit" | "initial" | "unset" | "revert" | "revert-layer") as width ->
+                        { Property = property; Value = Keyword width; Important = important }
+                    | _ -> { Property = ""; Value = value; Important = false }
+                | Var _ -> { Property = property; Value = value; Important = important }
+                | _ -> { Property = ""; Value = value; Important = false }
+            else { Property = property; Value = value; Important = important }
     | _ ->
         // Skip unknown token in declaration block (error recovery)
         while not (cssAtSemi state) && not (cssAtRBrace state) && not (cssAtEof state) do
@@ -4618,6 +4600,7 @@ and private parseSupportsRule state =
     // Read condition tokens until '{'
     let tokenText = function
         | TIdent s -> s
+        | TUrl (source, _) -> source
         | THash (h, _) -> "#" + h
         | TNumber (_, raw) -> raw
         | TDot -> "."
@@ -4682,6 +4665,7 @@ and private parsePropertyRule state =
 
 and private importPreludeTokenText = function
     | TIdent s -> s
+    | TUrl (source, _) -> source
     | THash (h, _) -> "#" + h
     | TNumber (_, raw) -> raw
     | TDot -> "."
@@ -4909,16 +4893,14 @@ and private parseStyleSheetItem state =
     | TAtKeyword "import" ->
         cssAdvanceToken state |> ignore
         skipWS state
-        // Extract URL from: @import url("..."); or @import "...";
-        // The tokenizer converts url("x") into TIdent "url(\"x\")"
+        // Extract a decoded address from @import url("...") or @import "...".
         let mutable url = ""
         match cssPeekToken state with
         | TString s ->
             url <- s
             cssAdvanceToken state |> ignore
-        | TIdent s when s.StartsWith("url(") ->
-            let inner = s.Substring(4).TrimEnd(')')
-            url <- inner.Trim('"').Trim('\'')
+        | TUrl (_, Some address) ->
+            url <- address
             cssAdvanceToken state |> ignore
         | _ -> ()
         let importLayer = parseImportLayerClause state
@@ -4968,6 +4950,7 @@ let rec selectorProfileLabel sel =
     | WithPseudoElement (inner, Before) -> selectorProfileLabel inner + "::before"
     | WithPseudoElement (inner, After) -> selectorProfileLabel inner + "::after"
     | WithPseudoElement (inner, Backdrop) -> selectorProfileLabel inner + "::backdrop"
+    | WithPseudoElement (inner, WebKitScrollbar) -> selectorProfileLabel inner + "::-webkit-scrollbar"
     | WithPseudoElement (inner, UnknownPseudoElement s) -> selectorProfileLabel inner + "::" + s
     | _ -> serializeSelector sel
 
@@ -5315,3 +5298,122 @@ let parse (css: string) : StyleSheet =
     | ex ->
         eprintfn "CSS parse error: %s" ex.Message
         []
+
+/// Parse the declarations of an element's style attribute with the stylesheet grammar.
+let parseInlineDeclarations (css: string) =
+    let state = createTokenState css
+    let declarations = ResizeArray<Declaration>()
+    skipWS state
+    while not (cssAtEof state) do
+        let posBefore = state.Pos
+        let hasNameAndColon =
+            match cssPeekToken state with
+            | TIdent _ ->
+                cssAdvanceToken state |> ignore
+                skipWS state
+                let hasColon = cssPeekToken state = TColon
+                state.Pos <- posBefore
+                hasColon
+            | _ -> false
+        if hasNameAndColon then
+            let decl = parseDeclaration state
+            if decl.Property <> "" then declarations.Add decl
+        else
+            while not (cssAtSemi state) && not (cssAtEof state) do cssAdvanceToken state |> ignore
+            cssMatchSemi state |> ignore
+        skipWS state
+    List.ofSeq declarations
+
+/// Bind ordinary URL values to the stylesheet that uses them, not to the
+/// stylesheet that defines a custom property they might substitute.
+let parseWithUrlBase (baseUrl: string) (css: string) =
+    let bind (decl: Declaration) =
+        let value =
+            if decl.Property.StartsWith("--") then decl.Value
+            else
+                match decl.Value with
+                | Var _ -> WithUrlBase (baseUrl, decl.Value)
+                | Keyword text when text.IndexOf('(') >= 0 ->
+                    let resolved = CssScan.rewriteUrls (WhatwgUrl.resolveOrKeep baseUrl) text
+                    let value = if resolved = text then decl.Value else Keyword resolved
+                    if (CssScan.tryVarFunction text).IsSome then WithUrlBase (baseUrl, value) else value
+                | _ -> decl.Value
+        if obj.ReferenceEquals(value, decl.Value) then decl else { decl with Value = value }
+    let rec bindItem = function
+        | NormalRule r -> NormalRule { r with Declarations = List.map bind r.Declarations }
+        | MediaRule r -> MediaRule { r with Items = List.map bindItem r.Items }
+        | SupportsRule r -> SupportsRule { r with Items = List.map bindItem r.Items }
+        | LayerRule r -> LayerRule { r with Items = List.map bindItem r.Items }
+        | ContainerRule r -> ContainerRule { r with Items = List.map bindItem r.Items }
+        | ScopeRule r -> ScopeRule { r with Items = List.map bindItem r.Items }
+        | FontFaceRule r -> FontFaceRule { Declarations = List.map bind r.Declarations }
+        | PageRule r -> PageRule { r with Declarations = List.map bind r.Declarations }
+        | PropertyRule r -> PropertyRule { r with Declarations = List.map bind r.Declarations }
+        | KeyframesRule r ->
+            KeyframesRule { r with Keyframes = r.Keyframes |> List.map (fun k -> { k with Declarations = List.map bind k.Declarations }) }
+        | item -> item
+    let sheet = parse css
+    if baseUrl = "" then sheet else List.map bindItem sheet
+
+let private cssomRuleType (item: StyleSheetItem) =
+    match item with
+    | NormalRule _ -> 1
+    | ImportRule _ -> 3
+    | MediaRule _ -> 4
+    | FontFaceRule _ -> 5
+    | PageRule _ -> 6
+    | KeyframesRule _ -> 7
+    | SupportsRule _ -> 12
+    | LayerStatement _ -> -1 // An order declaration can precede @import, but its CSSRule.type is 0.
+    | _ -> 0
+
+/// The CSSOM parses one rule, not a stylesheet whose invalid rules can be silently skipped.
+let tryCssomRule (css: string) =
+    let state = createTokenState css
+    pendingNestedItems.Clear()
+    try
+        try
+            let item = parseStyleSheetItem state
+            skipWS state
+            if cssAtEof state then item |> Option.map cssomRuleType else None
+        with
+        | :? System.OutOfMemoryException -> reraise ()
+        | _ -> None
+    finally
+        pendingNestedItems.Clear()
+
+/// The authored text and type of each accepted top-level CSS rule. Keep the source
+/// boundaries so a nested rule in the layout parser does not become another CSSOM rule.
+let cssomRuleSources (css: string) =
+    let lex = { Input = css; Pos = 0 }
+    let offsets = ResizeArray<int>()
+    let tokens = ResizeArray<Token>()
+    let mutable ended = false
+    while not ended do
+        offsets.Add(lex.Pos)
+        let token = nextToken lex
+        tokens.Add(token)
+        ended <- token = TEof
+    let state = createArray (tokens.ToArray())
+    let rules = ResizeArray<string * int>()
+    pendingNestedItems.Clear()
+    try
+        skipWS state
+        while not (cssAtEof state) do
+            let start = state.Pos
+            try
+                match parseStyleSheetItem state with
+                | Some item ->
+                    let first = offsets.[start]
+                    let last = if cssParserAtEnd state then css.Length else offsets.[state.Pos]
+                    rules.Add(css.Substring(first, last - first).Trim(), cssomRuleType item)
+                | None -> ()
+            with
+            | :? System.OutOfMemoryException -> reraise ()
+            | _ -> cssRecoverRule state true
+            pendingNestedItems.Clear()
+            if state.Pos = start then cssAdvanceToken state |> ignore
+            skipWS state
+    finally
+        pendingNestedItems.Clear()
+    rules

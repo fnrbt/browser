@@ -125,7 +125,7 @@ let private svgImageBox (root: Dom.Node) sheet width height =
             let tags = children |> List.choose (function Dom.Element (t, _, _, _) -> Some t | _ -> None)
             let counts = List.countBy id tags |> Map.ofList
             let ancestors = node :: mc.Ancestors
-            let ancestorSiblings = mc.SiblingCtx :: mc.AncestorSiblingCtxs
+            let ancestorSiblings = (mc.SiblingCtx, mc.PrecedingSiblings, mc.FollowingSiblings) :: mc.AncestorSiblingCtxs
             let total = tags.Length
             let rec walk prev index byType acc = function
                 | [] -> List.rev acc
@@ -292,6 +292,40 @@ let getCornerRadiiXY (style: Style.Style) : ((float*float) * (float*float) * (fl
               (trx, pick style.BorderTopRightRadiusY trx),
               (brx, pick style.BorderBottomRightRadiusY brx),
               (blx, pick style.BorderBottomLeftRadiusY blx))
+
+let private resolvePercentageCornerRadii width height (style: Style.Style) =
+    match style.BorderRadiusPercentages with
+    | None -> style
+    | Some (struct (tl, tr, br, bl)) ->
+        let axis extent percentage fallback =
+            match percentage with
+            | ValueSome pct -> max 0.0 (extent * pct / 100.0)
+            | ValueNone -> max 0.0 fallback
+        let corner (struct (px, py)) x y =
+            let x = axis width px (x |> Option.defaultValue (style.BorderRadius |> Option.defaultValue 0.0))
+            let y = axis height py (y |> Option.defaultValue (style.BorderRadiusY |> Option.defaultValue x))
+            struct (x, y)
+        let struct (tlx, tly) = corner tl style.BorderTopLeftRadius style.BorderTopLeftRadiusY
+        let struct (trx, try_) = corner tr style.BorderTopRightRadius style.BorderTopRightRadiusY
+        let struct (brx, bry) = corner br style.BorderBottomRightRadius style.BorderBottomRightRadiusY
+        let struct (blx, bly) = corner bl style.BorderBottomLeftRadius style.BorderBottomLeftRadiusY
+        let fit extent sum = if sum > extent then extent / sum else 1.0
+        // When two corners would overlap, CSS scales every radius by the same factor.
+        let scale =
+            min (fit width (tlx + trx)) (fit width (blx + brx))
+            |> min (fit height (tly + bly))
+            |> min (fit height (try_ + bry))
+        let used value = Some (value * scale)
+        { style with
+            BorderTopLeftRadius = used tlx
+            BorderTopRightRadius = used trx
+            BorderBottomRightRadius = used brx
+            BorderBottomLeftRadius = used blx
+            BorderTopLeftRadiusY = used tly
+            BorderTopRightRadiusY = used try_
+            BorderBottomRightRadiusY = used bry
+            BorderBottomLeftRadiusY = used bly
+            BorderRadiusPercentages = None }
 
 /// True when any corner has a vertical radius differing from its horizontal radius.
 let hasEllipticalRadius (style: Style.Style) : bool =
@@ -936,23 +970,26 @@ let drawPlaceholder (ops: ResizeArray<DrawOp>) x y w h =
     ops.Add(SetLineWidth 1.0)
     ops.Add(StrokeRect(x, y, w, h))
 
-/// Rendered (width, height, x, y) of a replaced element's imgW x imgH content in
-/// its content box under object-fit.
-let objectFitRect (fit: Style.ObjectFit) (imgW: float) (imgH: float) contentX contentY contentW contentH =
-    let centered w h = (w, h, contentX + (contentW - w) / 2.0, contentY + (contentH - h) / 2.0)
+/// Rendered (width, height, x, y) of replaced content after object-fit and object-position.
+let private objectFitRect (fit: Style.ObjectFit) (position: (float * float) option) (imgW: float) (imgH: float) contentX contentY contentW contentH =
+    let positioned w h =
+        let freeX, freeY = contentW - w, contentH - h
+        match position with
+        | Some (x, y) -> w, h, contentX + freeX * (x / 100.0), contentY + freeY * (y / 100.0)
+        | None -> w, h, contentX + freeX * 0.5, contentY + freeY * 0.5
     match fit with
     | Style.ObjContain ->
         let scale = min (contentW / imgW) (contentH / imgH)
-        centered (imgW * scale) (imgH * scale)
+        positioned (imgW * scale) (imgH * scale)
     | Style.ObjCover ->
         let scale = max (contentW / imgW) (contentH / imgH)
-        centered (imgW * scale) (imgH * scale)
-    | Style.ObjNone -> centered imgW imgH
+        positioned (imgW * scale) (imgH * scale)
+    | Style.ObjNone -> positioned imgW imgH
     | Style.ObjScaleDown ->
-        if imgW <= contentW && imgH <= contentH then centered imgW imgH
+        if imgW <= contentW && imgH <= contentH then positioned imgW imgH
         else
             let scale = min (contentW / imgW) (contentH / imgH)
-            centered (imgW * scale) (imgH * scale)
+            positioned (imgW * scale) (imgH * scale)
     | Style.ObjFill -> (contentW, contentH, contentX, contentY)
 
 
@@ -991,7 +1028,7 @@ let private hasImageMask (box: MLayoutBox) =
 let private deferredTopLayer =
     System.Collections.Generic.Dictionary<int, float * float * MLayoutBox * string * int * SvgContext>()
 
-let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (listMarkerValue: int option) (svgCtx: SvgContext) : DrawOp list =
+let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (listMarkerValue: int option) (svgCtx: SvgContext) : DrawOp list =
     // Skip display:none elements entirely — layout gives them zero-size boxes
     // but without attrs, so paint code may misinterpret them (e.g. input type default)
     if box.style.Display = Style.DisplayNone then [] else
@@ -1007,11 +1044,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
     // Apply transition style overrides for visual properties
     let style =
-        if box.nodeId > 0 then
-            match Map.tryFind box.nodeId styleOverrides with
-            | Some s -> s
-            | None -> box.style
-        else box.style
+        let computed =
+            if box.nodeId > 0 then
+                match Map.tryFind box.nodeId styleOverrides with
+                | Some s -> s
+                | None -> box.style
+            else box.style
+        resolvePercentageCornerRadii (max 0.0 box.width) (max 0.0 box.height) computed
 
     // Only the outer SVG is an HTML box. Its graphics descendants draw in the
     // current SVG user coordinate system, never at their HTML flow positions.
@@ -1135,10 +1174,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             ops.Add(Save)
             appliedTransforms <- true
 
-            // Get transform origin (default to center of box)
-            let (originXPct, originYPct) = style.TransformOrigin |> Option.defaultValue (50.0, 50.0)
-            let originX = if svgCtx.InViewport then 0. else x + box.width * originXPct / 100.
-            let originY = if svgCtx.InViewport then 0. else y + box.height * originYPct / 100.
+            let ox, oy = Style.transformOrigin style box.width box.height
+            let originX = if svgCtx.InViewport then 0. else x + ox
+            let originY = if svgCtx.InViewport then 0. else y + oy
 
             // Translate to origin
             ops.Add(Translate(originX, originY))
@@ -1165,6 +1203,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
             // Translate back from origin
             ops.Add(Translate(-originX, -originY))
+
+    let clipRect = Style.positionedClip style box.width box.height
+    match clipRect with
+    | ValueSome (struct (l,t,r,b)) -> ops.Add(SaveClip(x+l, y+t, max 0.0 (r-l), max 0.0 (b-t)))
+    | ValueNone -> ()
+
+    if isVisible then
 
         // Outer shadows sit behind the background; inset shadows sit above it.
         let paintBoxShadows inset =
@@ -1975,6 +2020,17 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let contentY = y + imgBorder.Top.Width + imgPad.Top
             let contentW = box.width - imgBorder.Left.Width - imgBorder.Right.Width - imgPad.Left - imgPad.Right
             let contentH = box.height - imgBorder.Top.Width - imgBorder.Bottom.Width - imgPad.Top - imgPad.Bottom
+            // Replaced content is clipped to its content edge, even when the
+            // element has overflow:visible. This also crops object-fit:cover.
+            let imageClip =
+                match getCornerRadiiXY style with
+                | Some ((tx,ty),(ux,uy),(vx,vy),(wx,wy)) ->
+                    let l, r = contentX-x, imgBorder.Right.Width + imgPad.Right
+                    let t, b = contentY-y, imgBorder.Bottom.Width + imgPad.Bottom
+                    ops.Add(SaveClipPath(roundedRectPathDataXY contentX contentY contentW contentH
+                                            (tx-l,ty-t) (ux-r,uy-t) (vx-r,vy-b) (wx-l,wy-b)))
+                    true
+                | None -> false
 
             // Try to load and display actual image
             match box.attrs.TryFind "src" with
@@ -1988,9 +2044,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
                     // Calculate rendered dimensions based on object-fit (default fill)
                     let (renderW, renderH, renderX, renderY) =
-                        objectFitRect (defaultArg style.ObjectFit Style.ObjFill) imgW imgH contentX contentY contentW contentH
+                        objectFitRect (defaultArg style.ObjectFit Style.ObjFill) style.ObjectPosition imgW imgH contentX contentY contentW contentH
 
+                    let crop = not imageClip && (renderX < contentX || renderY < contentY ||
+                                                 renderX + renderW > contentX + contentW || renderY + renderH > contentY + contentH)
+                    if crop then ops.Add(SaveClip(contentX, contentY, contentW, contentH))
                     ops.Add(DrawImage(renderX, renderY, renderW, renderH, bitmap))
+                    if crop then ops.Add(RestoreClip)
                 | Browser.ResourceStore.ImagePending ->
                     drawPlaceholder ops contentX contentY contentW contentH
                 | Browser.ResourceStore.ImageFailed _ ->
@@ -2008,6 +2068,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     | _ -> ()
             | None ->
                 drawPlaceholder ops x y box.width box.height
+            if imageClip then ops.Add(RestoreClip)
 
         | "canvas", _ ->
             // Canvas element: blit the JS-drawn framebuffer if available
@@ -2031,20 +2092,20 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let contentY = y + border.Top.Width + pad.Top
             let contentW = box.width - border.Left.Width - border.Right.Width - pad.Left - pad.Right
             let contentH = box.height - border.Top.Width - border.Bottom.Width - pad.Top - pad.Bottom
-            let mutable drawn = false
+            let drawFrame (fb: ImageBitmap) =
+                let w, h, px, py =
+                    objectFitRect (defaultArg style.ObjectFit Style.ObjContain) style.ObjectPosition (float fb.W) (float fb.H) contentX contentY contentW contentH
+                let crop = px < contentX || py < contentY || px + w > contentX + contentW || py + h > contentY + contentH
+                if crop then ops.Add(SaveClip(contentX, contentY, contentW, contentH))
+                ops.Add(DrawImage(px, py, w, h, fb))
+                if crop then ops.Add(RestoreClip)
             match Browser.ResourceStore.videoFrame box.nodeId with
-            | Some fb ->
-                ops.Add(DrawImageNearest(contentX, contentY, contentW, contentH, fb))
-                drawn <- true
-            | None -> ()
-            if not drawn then
+            | Some fb when fb.W > 0 && fb.H > 0 -> drawFrame fb
+            | _ ->
                 match box.attrs.TryFind "poster" with
                 | Some posterUrl when posterUrl <> "" ->
                     match Browser.ResourceStore.image posterUrl with
-                    | Browser.ResourceStore.ImageReady fb when fb.W > 0 && fb.H > 0 ->
-                        let (w, h, px, py) =
-                            objectFitRect (defaultArg style.ObjectFit Style.ObjContain) (float fb.W) (float fb.H) contentX contentY contentW contentH
-                        ops.Add(DrawImage(px, py, w, h, fb))
+                    | Browser.ResourceStore.ImageReady fb when fb.W > 0 && fb.H > 0 -> drawFrame fb
                     | _ -> ()
                 | _ -> ()
 
@@ -2092,7 +2153,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     ops.Add(Save)
                     ops.Add(Translate(x, y))
                     let ctx = { emptySvgCtx with UseScope = Some { Root = iframeLayout; Parent = None; ById = None } }
-                    let iframeOps = paintBoxWithContext 0.0 0.0 iframeLayout None 0 None ctx
+                    let iframeOps = paintBoxWithContext (Some (stackingPlan iframeLayout)) 0.0 0.0 iframeLayout None 0 None ctx
                     ops.AddRange(iframeOps)
                     ops.Add(Restore)
 
@@ -2216,7 +2277,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                                 // Render pattern children to DrawOps
                                 let patternOps =
                                     patternChildren
-                                    |> List.collect (fun child -> paintBoxWithContext 0.0 0.0 child None 0 None svgCtx)
+                                    |> List.collect (fun child -> paintBoxWithContext None 0.0 0.0 child None 0 None svgCtx)
                                 ops.Add(FillPathWithPattern (pathData, fillRule, patternOps, pattern.Width, pattern.Height))
                             | _ ->
                                 // Reference not found, fall back to black
@@ -2272,13 +2333,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                                 for op in Svg.Transform.toDrawOps t do ops.Add(op)
                             let childCtx = { instance with ViewportW = userW; ViewportH = userH }
                             target.children |> List.iteri (fun i child ->
-                                ops.AddRange(paintBoxWithContext 0. 0. child (Some target.tag) i None childCtx))
+                                ops.AddRange(paintBoxWithContext None 0. 0. child (Some target.tag) i None childCtx))
                             ops.Add(RestoreClip)
                     | "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
                     | "g" | "use" | "svg" | "a" | "text" | "image" | "foreignObject" ->
                         // Paint the target, not just its children: a primitive has
                         // none, and a group's own transform applies to all of them.
-                        ops.AddRange(paintBoxWithContext 0. 0. target (Some "use") 0 None instance)
+                        ops.AddRange(paintBoxWithContext None 0. 0. target (Some "use") 0 None instance)
                     | _ -> ()
                     ops.Add(Restore)
                 | None -> ()
@@ -2834,12 +2895,14 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             for t in transforms do
                 for op in Svg.Transform.toDrawOps t do ops.Add(op)
 
-    // Apply clipping if overflow is hidden/scroll/auto
+    // Root overflow is applied to the viewport, which the host already clips.
+    // Clipping the root's document-space box as well cuts off scrolled content
+    // when <html> itself is only as tall as the initial viewport.
     let hasOverflowClip =
         style.OverflowX = Some Style.Clip || style.OverflowY = Some Style.Clip
 
     let shouldClip =
-        not appliedSvgViewportClip &&
+        not appliedSvgViewportClip && not (box.tag = "html" && parentTag.IsNone) &&
         match style.OverflowX, style.OverflowY with
         | Some Style.Hidden, _ | _, Some Style.Hidden
         | Some Style.Scroll, _ | _, Some Style.Scroll
@@ -2954,30 +3017,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     if not rubyHandled && not mathHandled && not isSvgNonRenderingContainer then
         // SVG elements that applied their own transform use local coordinates for children
         let (childAbsX, childAbsY) = if appliedSvgTransform then (0.0, 0.0) else (x, y)
-        // CSS 2.1 stacking-order simplification: positioned children with an
-        // explicit z-index paint into three buckets — negative below, auto/0
-        // mid (in document order with non-positioned siblings), positive on top.
-        // Non-positioned children always sit in the mid bucket regardless of
-        // any (ignored) z-index value.
-        let childCount = List.length box.children
         let indexed = box.children |> List.mapi (fun i c -> (i, c))
-        let isPositioned (c: MLayoutBox) =
-            c.style.Position <> Style.Static
-        let zBucket (c: MLayoutBox) =
-            if isPositioned c then
-                match c.style.ZIndex with
-                | Some z when z < 0 -> -1
-                | Some z when z > 0 -> 1
-                | _ -> 0
-            else 0
-        let neg = indexed |> List.filter (fun (_, c) -> zBucket c = -1)
-                          |> List.sortBy (fun (i, c) -> (c.style.ZIndex |> Option.defaultValue 0, i))
-        let mid = indexed |> List.filter (fun (_, c) -> zBucket c = 0)
-        let pos = indexed |> List.filter (fun (_, c) -> zBucket c = 1)
-                          |> List.sortBy (fun (i, c) -> (c.style.ZIndex |> Option.defaultValue 0, i))
-        let ordered =
-            if List.isEmpty neg && List.isEmpty pos then indexed
-            else neg @ mid @ pos
         let isListItemBox (child: MLayoutBox) =
             child.style.Display = Style.ListItem
         let orderedListChildValues =
@@ -2998,23 +3038,32 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         current <- markerValue + step
                 values
             else System.Collections.Generic.Dictionary<int, int>()
+        let paintChild ax ay parent idx (child: MLayoutBox) =
+            let markerValue =
+                match orderedListChildValues.TryGetValue idx with
+                | true, value -> Some value
+                | false, _ -> None
+            // The top layer is emitted after ordinary stacking contexts, out
+            // of ancestor clips and stacking (paintBox).
+            if not topLayer.IsEmpty && child.nodeId > 0 && topLayer |> List.exists (fun (id, _) -> id = child.nodeId)
+               && not (deferredTopLayer.ContainsKey child.nodeId) then
+                deferredTopLayer.[child.nodeId] <- (ax, ay, child, parent, idx, childSvgCtx)
+            else
+                ops.AddRange(paintBoxWithContext stacking ax ay child (Some parent) idx markerValue childSvgCtx)
         stickyContainingBlockCtx.Push((x, y, box.width, box.height))
         try
-            for (idx, child) in ordered do
-                let markerValue =
-                    match orderedListChildValues.TryGetValue idx with
-                    | true, value -> Some value
-                    | false, _ -> None
-                // A box in the top layer is painted after the whole tree, out of its ancestors'
-                // clips and stacking (paintBox).
-                if not topLayer.IsEmpty && child.nodeId > 0 && topLayer |> List.exists (fun (id, _) -> id = child.nodeId)
-                   && not (deferredTopLayer.ContainsKey child.nodeId) then
-                    deferredTopLayer.[child.nodeId] <- (childAbsX, childAbsY, child, box.tag, idx, childSvgCtx)
-                else
-                    ops.AddRange(paintBoxWithContext childAbsX childAbsY child (Some box.tag) idx markerValue childSvgCtx)
+            match stacking with
+            | Some plan when plan.ContainsKey(box :> obj) ->
+                for child in plan.[box :> obj] do
+                    paintChild (childAbsX + child.OffsetX) (childAbsY + child.OffsetY) child.ParentTag child.SourceIndex child.Box
+            | _ ->
+                let ordered =
+                    if indexed |> List.exists (fun (_, c) -> childStackLayer box c <> struct (0, 0)) then
+                        indexed |> List.sortBy (fun (i, c) -> childStackLayer box c, i)
+                    else indexed
+                for (idx, child) in ordered do paintChild childAbsX childAbsY box.tag idx child
         finally
             stickyContainingBlockCtx.Pop() |> ignore
-        ignore childCount
 
     // Draw column rules between multi-column columns
     if style.ColumnCount.IsSome || style.ColumnWidth.IsSome then
@@ -3069,24 +3118,12 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     if appliedSvgFilter then
         ops.Add(RestoreLayer)
 
-    // Auto scrollbars are visible when the scrollport overflows.
-    let shouldDrawScrollbars =
-        match style.OverflowX, style.OverflowY with
-        | Some Style.Scroll, _ | _, Some Style.Scroll
-        | Some Style.Auto, _ | _, Some Style.Auto -> true
-        | _ -> false
-
-    if shouldDrawScrollbars && box.tag <> "html" && not box.children.IsEmpty then
-        // Calculate content bounds
-        let mutable contentWidth = 0.0
-        let mutable contentHeight = 0.0
-        for child in box.children do
-            let childRight = child.x + child.width
-            let childBottom = child.y + child.height
-            contentWidth <- max contentWidth childRight
-            contentHeight <- max contentHeight childBottom
-
-        let scrollbarWidth = Style.ClassicScrollbarWidth
+    // Suppressing a scrollbar doesn't change the scrollport, clip or content offset.
+    let scrollbarWidth = style.ScrollbarWidth
+    let hScroll = Style.userScrollable style.OverflowX
+    let vScroll = Style.userScrollable style.OverflowY
+    if scrollbarWidth > 0.0 && (hScroll || vScroll) && box.tag <> "html" && not box.children.IsEmpty then
+        let contentWidth, contentHeight = scrollContentSize box
         let scrollbarMinThumb = 20.0  // Minimum thumb size
         let thumbColor, trackColor =
             style.ScrollbarColor |> Option.defaultValue (Color.rgb 180uy 180uy 180uy, Color.rgb 240uy 240uy 240uy)
@@ -3098,7 +3135,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             else (0.0, 0.0)
 
         // Vertical scrollbar
-        if (style.OverflowY = Some Style.Scroll || style.OverflowY = Some Style.Auto) && contentHeight > box.height then
+        if vScroll && contentHeight > box.height then
             let trackX = x + box.width - scrollbarWidth
             let trackY = y
             let trackHeight = box.height
@@ -3118,7 +3155,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             ops.Add(FillRect(trackX + 2.0, thumbY + 2.0, scrollbarWidth - 4.0, thumbHeight - 4.0))
 
         // Horizontal scrollbar
-        if (style.OverflowX = Some Style.Scroll || style.OverflowX = Some Style.Auto) && contentWidth > box.width then
+        if hScroll && contentWidth > box.width then
             let trackX = x
             let trackY = y + box.height - scrollbarWidth
             let trackWidth = box.width
@@ -3136,6 +3173,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
             ops.Add(SetFillColor thumbColor)
             ops.Add(FillRect(thumbX + 2.0, trackY + 2.0, thumbWidth - 4.0, scrollbarWidth - 4.0))
+
+    if clipRect.IsSome then ops.Add(RestoreClip)
 
     // Restore transforms (only if we applied them)
     if appliedTransforms then
@@ -3160,7 +3199,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
 /// Paint a layout box at absolute canvas coordinates (public API).
 /// Share document-wide SVG references across inline viewports.
-let rec paintBox (absX: float) (absY: float) (box: MLayoutBox) : DrawOp list =
+let private paintBoxUsing (stacking: StackingPlan) (absX: float) (absY: float) (box: MLayoutBox) : DrawOp list =
     stickyScrollCtx.Clear()
     stickyContainingBlockCtx.Clear()
     stickyScrollCtx.Push((viewportPaintContext.ScrollX, viewportPaintContext.ScrollY,
@@ -3168,7 +3207,7 @@ let rec paintBox (absX: float) (absY: float) (box: MLayoutBox) : DrawOp list =
     fixedDepth <- 0
     deferredTopLayer.Clear()
     let ctx = { emptySvgCtx with UseScope = Some { Root = box; Parent = None; ById = None } }
-    let ops = paintBoxWithContext absX absY box None 0 None ctx
+    let ops = paintBoxWithContext (Some stacking) absX absY box None 0 None ctx
     if deferredTopLayer.Count = 0 then ops
     else
         // The top layer, bottom first: each element over its ::backdrop, which covers the
@@ -3191,10 +3230,16 @@ let rec paintBox (absX: float) (absY: float) (box: MLayoutBox) : DrawOp list =
                     | _ -> ()
                 | None -> ()
                 fixedDepth <- 0
-                layered.AddRange(paintBoxWithContext x y child (Some parentTag) idx None svgCtx)
+                layered.AddRange(paintBoxWithContext (Some stacking) x y child (Some parentTag) idx None svgCtx)
             | _ -> ()
         deferredTopLayer.Clear()
         List.ofSeq layered
+
+let paintBox (absX: float) (absY: float) (box: MLayoutBox) : DrawOp list =
+    paintBoxUsing (stackingPlan box) absX absY box
+
+let paintWithStacking (stacking: StackingPlan) (box: MLayoutBox) : DrawOp list =
+    paintBoxUsing stacking 0.0 0.0 box
 
 /// Paint a layout box and its children
 let paint (box: MLayoutBox) : DrawOp list =
@@ -3214,7 +3259,7 @@ do renderSvgImageImpl <- Some (fun source x y w h ->
                     if ow > 0. && oh > 0. then Map.add "viewBox" (sprintf "0 0 %g %g" ow oh) svgBox.attrs
                     else svgBox.attrs
             let svgBox = { svgBox with width = w; height = h; attrs = attrs }
-            let ops = paintBoxWithContext 0.0 0.0 svgBox None 0 None emptySvgCtx
+            let ops = paintBoxWithContext None 0.0 0.0 svgBox None 0 None emptySvgCtx
             [Save; Translate(x, y)] @ ops @ [Restore]
         | None -> []
     with

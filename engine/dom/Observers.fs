@@ -234,3 +234,211 @@ let takeRecords (observer: MutationObserverState) : JsValue =
     let array = JsInterop.newArray records.Length
     records |> List.iteri (fun i r -> JsInterop.setIndex array i (JsInterop.ofShared r))
     array
+
+/// Resize Observer §3.4, sampled at the render update rather than a DOM mutation.
+module Resize =
+    let private observer value = Binding.receiverOf "ResizeObserver" JsInterop.tryShared<ResizeObserverState> value
+    let private entry value = Binding.receiverOf "ResizeObserverEntry" JsInterop.tryShared<ResizeObserverEntryState> value
+    let private size value = Binding.receiverOf "ResizeObserverSize" JsInterop.tryShared<ResizeObserverSizeState> value
+    let private rect value = (Binding.receiverOf "DOMRectReadOnly" JsInterop.tryShared<DomRectReadOnlyState> value).Rect
+
+    let private removeTarget (self: ResizeObserverState) (node: DomNode) =
+        self.Targets <- self.Targets |> List.filter (fun target -> not (obj.ReferenceEquals(target.Node, node)))
+
+    let private forgetEmpty (self: ResizeObserverState) =
+        let w = world ()
+        if self.Targets.IsEmpty then
+            w.ResizeObservers <- w.ResizeObservers |> List.filter (fun state -> not (obj.ReferenceEquals(state, self)))
+        w.ResizeSample <- None
+
+    let private newRect (realm: Binding.Realm) bounds =
+        let value = JsInterop.ofShared ({ Rect = bounds }: DomRectReadOnlyState)
+        Binding.setPrototype realm value (Binding.prototypeOf realm "DOMRectReadOnly")
+        value
+
+    let private installRect (realm: Binding.Realm) =
+        let create x y width height =
+            newRect realm { x = x; y = y; width = width; height = height }
+        let number value = if Binding.isUndefined value then 0.0 else JsInterop.toNumber value
+        let prototype =
+            Binding.defineInterface realm "DOMRectReadOnly" None 0
+                (Some (fun this args ->
+                    create (number (Binding.arg args 0)) (number (Binding.arg args 1))
+                        (number (Binding.arg args 2)) (number (Binding.arg args 3))
+                    |> Binding.constructed realm this))
+        let members: (string * (DamageTracker.Rect -> float)) list =
+            [ "x", fun b -> b.x
+              "y", fun b -> b.y
+              "width", fun b -> b.width
+              "height", fun b -> b.height
+              "top", fun b -> min b.y (b.y + b.height)
+              "right", fun b -> max b.x (b.x + b.width)
+              "bottom", fun b -> max b.y (b.y + b.height)
+              "left", fun b -> min b.x (b.x + b.width) ]
+        for name, read in members do
+            Binding.attribute realm prototype name (fun self -> JsInterop.ofNumber (read (rect self))) None
+        Binding.operation0 realm prototype "toJSON" 0 (fun self _ ->
+            let bounds = rect self
+            let result = JsInterop.newObject ()
+            for name, read in members do JsInterop.set result name (JsInterop.ofNumber (read bounds))
+            result)
+        Binding.operation1 realm (JsInterop.get prototype "constructor") "fromRect" 0 (fun _ _ input ->
+            let init = Binding.dictionary "DOMRectReadOnly" input
+            let read name = number (Binding.dictionaryValue init name)
+            create (read "x") (read "y") (read "width") (read "height"))
+
+    let install (realm: Binding.Realm) =
+        // The rendering update must retry skipped observations without blocking the
+        // current frame or letting page replacements of requestAnimationFrame interfere.
+        let w = world ()
+        let request = JsInterop.get realm.Global "requestAnimationFrame"
+        let mutable queued = false
+        let wake = JsInterop.export0 "resizeObserverFrame" 0 (fun _ _ ->
+            queued <- false
+            JsInterop.undefined ())
+        w.RequestResizeFrame <- fun () ->
+            if not queued then
+                queued <- true
+                Binding.callWith request realm.Global [wake] |> ignore
+        installRect realm
+        let sizePrototype = Binding.defineInterface realm "ResizeObserverSize" None 0 None
+        Binding.attribute realm sizePrototype "inlineSize" (fun self -> JsInterop.ofNumber (size self).Inline) None
+        Binding.attribute realm sizePrototype "blockSize" (fun self -> JsInterop.ofNumber (size self).Block) None
+        let entryPrototype = Binding.defineInterface realm "ResizeObserverEntry" None 0 None
+        Binding.attribute realm entryPrototype "target" (fun self -> JsInterop.ofShared (entry self).Target) None
+        Binding.attribute realm entryPrototype "contentRect" (fun self -> (entry self).Rect) None
+        Binding.attribute realm entryPrototype "contentBoxSize" (fun self -> (entry self).ContentSize) None
+        Binding.attribute realm entryPrototype "borderBoxSize" (fun self -> (entry self).BorderSize) None
+        Binding.attribute realm entryPrototype "devicePixelContentBoxSize" (fun self -> (entry self).DeviceSize) None
+        let prototype =
+            Binding.defineInterface realm "ResizeObserver" None 1
+                (Some (fun this args ->
+                    let callback = Binding.arg args 0
+                    if not (JsInterop.isCallable callback) then
+                        Binding.typeError<JsValue> "Failed to construct 'ResizeObserver': The callback must be a function."
+                    else
+                        let w = world ()
+                        let state = { Callback = callback; Sequence = w.NextResizeObserver; Targets = [] }
+                        w.NextResizeObserver <- w.NextResizeObserver + 1
+                        Binding.constructed realm this (JsInterop.ofShared state)))
+        let element = Binding.toNode "Element" (fun node -> nodeKind node = 1)
+        Binding.operation2 realm prototype "observe" 1 (fun self argc target options ->
+            let state = observer self
+            Binding.requireArgumentCount "ResizeObserver" "observe" 1 argc
+            let node = element target
+            let init = Binding.dictionary "ResizeObserver" options
+            let kind = Binding.dictionaryValue init "box"
+            let box =
+                match (if Binding.isUndefined kind then "content-box" else Binding.toDOMString kind) with
+                | "content-box" -> ContentBox
+                | "border-box" -> BorderBox
+                | "device-pixel-content-box" -> DevicePixelContentBox
+                | _ -> Binding.typeError<ResizeBoxOption> "Invalid ResizeObserver box option."
+            let w = world ()
+            if state.Targets.IsEmpty then
+                let before, after = w.ResizeObservers |> List.partition (fun other -> other.Sequence < state.Sequence)
+                w.ResizeObservers <- before @ (state :: after)
+            removeTarget state node
+            state.Targets <- state.Targets @ [{ Node = node; Box = box; LastReported = -1.0, -1.0 }]
+            w.ResizeSample <- None
+            JsInterop.undefined ())
+        Binding.operation1 realm prototype "unobserve" 1 (fun self argc target ->
+            let state = observer self
+            Binding.requireArgumentCount "ResizeObserver" "unobserve" 1 argc
+            removeTarget state (element target)
+            forgetEmpty state
+            JsInterop.undefined ())
+        Binding.operation0 realm prototype "disconnect" 0 (fun self _ ->
+            let state = observer self
+            state.Targets <- []
+            forgetEmpty state
+            JsInterop.undefined ())
+
+    let private emptyBox: VmDocument.ResizeBox =
+        { Content = { x = 0.0; y = 0.0; width = 0.0; height = 0.0 }
+          BorderWidth = 0.0; BorderHeight = 0.0; Vertical = false }
+
+    let private dimensions scale kind (box: VmDocument.ResizeBox) =
+        let width, height =
+            match kind with
+            | ContentBox -> box.Content.width, box.Content.height
+            | BorderBox -> box.BorderWidth, box.BorderHeight
+            | DevicePixelContentBox ->
+                floor (box.Content.width * scale + 0.5), floor (box.Content.height * scale + 0.5)
+        if box.Vertical then height, width else width, height
+
+    let private newEntry (realm: Binding.Realm) scale (target: DomNode) bounds =
+        let boxSize kind =
+            let inlineSize, blockSize = dimensions scale kind bounds
+            let size = JsInterop.ofShared ({ Inline = inlineSize; Block = blockSize }: ResizeObserverSizeState)
+            Binding.setPrototype realm size (Binding.prototypeOf realm "ResizeObserverSize")
+            let one = JsInterop.newArray 1
+            JsInterop.setIndex one 0 size
+            Binding.callMethod realm.ObjectCtor "freeze" [one]
+        let state =
+            { Target = target; Rect = newRect realm bounds.Content
+              ContentSize = boxSize ContentBox; BorderSize = boxSize BorderBox; DeviceSize = boxSize DevicePixelContentBox }
+        let result = JsInterop.ofShared state
+        Binding.setPrototype realm result (Binding.prototypeOf realm "ResizeObserverEntry")
+        result
+
+    let private depth (node: DomNode) =
+        let mutable parent = node.parent
+        let mutable count = 1
+        while parent.IsSome do
+            count <- count + 1
+            parent <- parent.Value.parent
+        count
+
+    /// Return true if another frame must try changes that couldn't be delivered
+    /// at a greater depth during this rendering update.
+    let sample (layout: unit -> IncrementalLayout.MLayoutBox) (doc: VmDocument.Document) =
+        let w = world ()
+        let mutable deliveredDepth = 0
+        let mutable skipped = false
+        let mutable gathering = not w.ResizeObservers.IsEmpty
+        while gathering do
+            let root = layout ()
+            let scale = doc.LastScale
+            gathering <- false
+            let alreadySampled =
+                match w.ResizeSample with
+                | Some (previous, oldScale) -> obj.ReferenceEquals(root, previous) && scale = oldScale
+                | None -> false
+            if not alreadySampled then
+                w.ResizeSample <- Some (root, scale)
+                let mutable ids = Set.empty
+                for state in w.ResizeObservers do
+                    for target in state.Targets do
+                        if isConnected target.Node then ids <- Set.add target.Node.id ids
+                let boxes = VmDocument.resizeBoxes doc root ids
+                let mutable batches = []
+                skipped <- false
+                for state in w.ResizeObservers do
+                    let mutable active = []
+                    for target in state.Targets do
+                        let bounds = Map.tryFind target.Node.id boxes |> Option.defaultValue emptyBox
+                        if dimensions scale target.Box bounds <> target.LastReported then
+                            let d = depth target.Node
+                            if d > deliveredDepth then active <- (target, bounds, d) :: active
+                            else skipped <- true
+                    if not active.IsEmpty then batches <- (state, List.rev active) :: batches
+                let mutable shallowest = System.Int32.MaxValue
+                for state, active in List.rev batches do
+                    // An earlier observer can disconnect or replace observations in this batch.
+                    let live =
+                        active |> List.filter (fun (target, _, _) ->
+                            state.Targets |> List.exists (fun current -> obj.ReferenceEquals(target, current)))
+                    if not live.IsEmpty then
+                        let values = JsInterop.newArray live.Length
+                        live |> List.iteri (fun i (target, bounds, d) ->
+                            target.LastReported <- dimensions scale target.Box bounds
+                            shallowest <- min shallowest d
+                            JsInterop.setIndex values i (newEntry w.Realm scale target.Node bounds))
+                        let self = JsInterop.ofShared state
+                        callReporting state.Callback self [values; self] |> ignore
+                        w.MicrotaskCheckpoint ()
+                gathering <- shallowest <> System.Int32.MaxValue && not w.ResizeObservers.IsEmpty
+                deliveredDepth <- shallowest
+        if skipped then w.ResizeSample <- None
+        skipped

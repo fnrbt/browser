@@ -1478,6 +1478,8 @@ and private mInitial (b: Builder) (tok: Token) =
     | TText _ -> b.Quirks <- 1; b.Mode <- BeforeHtml; reprocess b tok
     | TComment data -> b.Doc.Children.Add (tbComment data)
     | TDoctype (name, pub, sys, force) ->
+        let attrs = Browser.MutableDom.documentTypeAttributes name (Option.defaultValue "" pub) (Option.defaultValue "" sys)
+        b.Doc.Children.Add (tbElem "#doctype" HTML attrs)
         b.Quirks <- detectQuirks name pub sys force
         b.Mode <- BeforeHtml
     | _ -> b.Quirks <- 1; b.Mode <- BeforeHtml; reprocess b tok
@@ -2270,6 +2272,13 @@ let parseStaticVmDocument (html: string) : Node * int =
     with
     | :? System.OutOfMemoryException -> reraise ()
     | _ -> (ensureDocumentStructure [] |> fosterParent, 1)
+
+/// A DOMParser document also keeps declarations and comments outside its document element.
+let parseInertHtmlDocument (html: string) : Node list =
+    let b = buildDocument (tokenizeResizeArray true html |> Seq.toArray) null
+    let children = tbFreezeChildren b.Doc
+    if isNull (documentHtml b) then children @ [ ensureDocumentStructure [] |> fosterParent ]
+    else children
 
 let private parseFragmentTokens (tokens: Token[]) : Node list =
     let context = tbElem "body" HTML []

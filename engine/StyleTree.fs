@@ -44,8 +44,11 @@ let rec build (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (par
     let childCtx = Units.Context.withFontSizeAndLineHeight style.FontSize ownLineHeight ctx
 
     // Check for pseudo-elements
-    let beforeStyle = Cascade.computePseudoElementStyle childCtx stylesheet elem computed CssParser.Before
-    let afterStyle = Cascade.computePseudoElementStyle childCtx stylesheet elem computed CssParser.After
+    let matchesSubject = Cascade.matches elem None siblingCtx matchCtxWithChildCount
+    let pseudoStyle pseudoElem =
+        Cascade.computePseudoElementStyleResolved childCtx stylesheet computed pseudoElem matchesSubject |> Option.map fst
+    let beforeStyle = pseudoStyle CssParser.Before
+    let afterStyle = pseudoStyle CssParser.After
 
     // Helper to resolve content value to text
     let rec resolveContent (content: Style.ContentValue) : string =
@@ -131,7 +134,10 @@ let rec build (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (par
             let followingSiblings = if idx + 1 < children.Length then children |> List.skip (idx + 1) else []
             let childMatchCtx = Some {
                 Ancestors = elem :: (matchCtx |> Option.map (fun c -> c.Ancestors) |> Option.defaultValue [])
-                AncestorSiblingCtxs = siblingCtx :: (matchCtx |> Option.map (fun c -> c.AncestorSiblingCtxs) |> Option.defaultValue [])
+                AncestorSiblingCtxs =
+                    match matchCtx with
+                    | Some p -> (siblingCtx, p.PrecedingSiblings, p.FollowingSiblings) :: p.AncestorSiblingCtxs
+                    | None -> [siblingCtx, [], []]
                 PrecedingSiblings = precedingSiblings
                 FollowingSiblings = followingSiblings
                 SiblingCtx = childSiblingCtx

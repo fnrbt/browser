@@ -19,7 +19,8 @@ let private eventInterfaces =
 let private htmlElements =
     [ "form", "HTMLFormElement"; "input", "HTMLInputElement"; "textarea", "HTMLTextAreaElement"
       "select", "HTMLSelectElement"; "option", "HTMLOptionElement"; "button", "HTMLButtonElement"
-      "dialog", "HTMLDialogElement"; "frameset", "HTMLFrameSetElement" ]
+      "dialog", "HTMLDialogElement"; "frameset", "HTMLFrameSetElement"; "style", "HTMLStyleElement"
+      "slot", "HTMLSlotElement" ]
 
 let private htmlElementInterfaces = htmlElements |> List.map snd
 
@@ -32,6 +33,7 @@ let private owned =
       "AbortController"; "AbortSignal"; "SVGElement"; "FormData"; "ValidityState"
       "Blob"; "File"; "FileList"; "FileReader"; "HTMLOptionsCollection"; "TextDecoder"
       "DataTransfer"; "DataTransferItemList"; "DataTransferItem" ] @ htmlElementInterfaces @ eventInterfaces
+        @ [ "CanvasRenderingContext2D"; "TextMetrics"; "Path2D" ]
 
 /// Own properties the QuoteLang surface puts on the document node that would hide the
 /// Document, Node and ParentNode members F# now defines on the prototypes.
@@ -40,6 +42,47 @@ let private shadowedDocumentMembers =
       "getElementById"; "getElementsByTagName"; "getElementsByClassName"; "querySelector"; "querySelectorAll"
       "importNode"; "contains"; "documentElement"; "head"; "body"; "nodeType"; "nodeName"
       "ownerDocument"; "parentNode"; "parentElement" ]
+
+/// CSS.escape (CSSOM §8.1 "serialize an identifier").
+let private cssEscape (ident: string) =
+    let sb = System.Text.StringBuilder()
+    let first = if ident.Length > 0 then ident.[0] else ' '
+    for i in 0 .. ident.Length - 1 do
+        let c = ident.[i]
+        let code = int c
+        if code = 0 then sb.Append('\uFFFD') |> ignore
+        elif (code >= 0x1 && code <= 0x1F) || code = 0x7F
+             || (i = 0 && c >= '0' && c <= '9')
+             || (i = 1 && c >= '0' && c <= '9' && first = '-') then
+            let hex = "0123456789abcdef"
+            sb.Append('\\') |> ignore
+            if code >= 16 then sb.Append(hex.[code / 16]) |> ignore
+            sb.Append(hex.[code % 16]).Append(' ') |> ignore
+        elif i = 0 && c = '-' && ident.Length = 1 then sb.Append("\\-") |> ignore
+        elif code >= 0x80 || c = '-' || c = '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') then
+            sb.Append(c) |> ignore
+        else sb.Append('\\').Append(c) |> ignore
+    sb.ToString()
+
+/// The CSS namespace (CSSOM §8.1, CSS Conditional §8.1): supports(property, value) and
+/// supports(conditionText), as @supports evaluates them, and escape.
+let private installCssNamespace (realm: Binding.Realm) =
+    if JsInterop.isNullOrUndefined (JsInterop.get realm.Global "CSS") then
+        let css = JsInterop.newObject ()
+        let supports =
+            JsInterop.export "supports" 1 (fun _ args ->
+                let a0 = Binding.arg args 0
+                let a1 = Binding.arg args 1
+                let condition =
+                    if Binding.isUndefined a1 then JsInterop.toString a0
+                    else "(" + JsInterop.toString a0 + ": " + JsInterop.toString a1 + ")"
+                JsInterop.ofBoolean (Cascade.evaluateSupportsCondition condition))
+        let escape =
+            JsInterop.export "escape" 1 (fun _ args ->
+                JsInterop.ofString (cssEscape (JsInterop.toString (Binding.arg args 0))))
+        Binding.defineValue realm css "supports" supports true false true
+        Binding.defineValue realm css "escape" escape true false true
+        Binding.defineValue realm realm.Global "CSS" css true false true
 
 /// DOMException (WebIDL §3.14.1), when the world has none: an Error with a name and a code.
 let private installDomException (realm: Binding.Realm) =
@@ -86,12 +129,17 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
         { Ctx = ctx; Realm = realm
           MutationObservers = []; NextObserver = 0; MutationMicrotaskQueued = false; Suppress = 0
           NotifyTask = JsInterop.undefined ()
+          ResizeObservers = []; NextResizeObserver = 0; ResizeSample = None
+          RequestResizeFrame = ignore
           Definitions = []; WhenDefined = []; DefinitionRunning = false
           ReactionStack = []; Backup = ResizeArray<DomNode>(); BackupQueued = false; BackupTask = JsInterop.undefined ()
           Version = 0; Prototypes = []; CollectionTraps = JsInterop.undefined ()
+          CssRuleListTraps = JsInterop.undefined ()
           CollectionKey = Binding.callWith symbolCtor (JsInterop.undefined ()) [ JsInterop.ofString "collection" ]
           Failed = failedMarker; ReportAndFail = reportAndFail
           Window = newTargetState realm.Global false
+          FrameTraps = JsInterop.undefined (); FramePrototype = JsInterop.undefined (); WindowNames = JsInterop.undefined ()
+          PublishedFrameNames = Set.empty; PublishedFrameCount = 0
           TargetKey = Binding.callWith symbolCtor (JsInterop.undefined ()) [ JsInterop.ofString "eventTarget" ]
           EventTargetPrototype = JsInterop.undefined (); EventConstructors = []
           Performance = JsInterop.get realm.Global "performance"
@@ -108,6 +156,8 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
     world.BackupTask <- Reactions.createBackupTask ()
     world.CollectionTraps <- Collections.createTraps ()
 
+let private isCanvas node = isHtmlElement node && localNameOf node = "canvas"
+
 /// The tree's hooks: every change invalidates the collections; a removal adds transient
 /// observers; insertions and removals queue custom element reactions; a mutation made outside
 /// the tree algorithms (the parser, innerHTML) queues its record; an attribute change queues the
@@ -120,6 +170,7 @@ let private installHooks (ctx: VmDom.Context) =
         | Some f -> f parent added removed
         | None -> ()
         changed ()
+        Browser.DomImpl.Window.childrenChanged parent added removed
         if not removed.IsEmpty then
             Observers.addTransientObservers parent removed
             Reactions.removed parent removed
@@ -131,7 +182,10 @@ let private installHooks (ctx: VmDom.Context) =
         | Some f -> f node attribute
         | None -> ()
         changed ())
-    hooks.attributeChanged <- Some (fun node name value -> Events.attributeChanged node name value)
+    hooks.attributeChanged <- Some (fun node name value ->
+        if (name = "width" || name = "height") && isCanvas node then CanvasBacking.resize node
+        Browser.DomImpl.Window.attributeChanged node name
+        Events.attributeChanged node name value)
     hooks.record <- Some (fun kind target attr oldValue added removed previous next ->
         Observers.fromPrimitive kind target attr oldValue added removed previous next
         match attr with
@@ -437,6 +491,17 @@ let private installUrlExtras (realm: Binding.Realm) =
 let private installCreateDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
     let implementation = JsInterop.get (JsInterop.ofShared ctx.Document) "implementation"
     if JsInterop.valueKind implementation >= 6 then
+        Binding.operation3 realm implementation "createDocumentType" 3 (fun _ argc qualifiedName publicId systemId ->
+            Binding.requireArgumentCount "DOMImplementation" "createDocumentType" 3 argc
+            let name = Binding.toDOMString qualifiedName
+            let colon = name.IndexOf ':'
+            if not (validName true name)
+               || (colon >= 0 && (colon = 0 || not (validName true (name.Substring(colon + 1))) || name.IndexOf(':', colon + 1) >= 0)) then
+                invalidName<unit> name
+            let publicId = Binding.toDOMString publicId
+            let systemId = Binding.toDOMString systemId
+            VmDom.withOwner ctx ctx.Document (fun () -> createDocumentType ctx.Factory name publicId systemId)
+            |> JsInterop.ofShared)
         Binding.defineValue realm implementation "createDocument"
             (JsInterop.export3 "createDocument" 2 (fun _ argc ns qualifiedName doctype ->
                 Binding.requireArgumentCount "DOMImplementation" "createDocument" 2 argc
@@ -447,7 +512,7 @@ let private installCreateDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
                 let element =
                     if name = "" then None
                     else Some (Browser.DomImpl.Document.createElementNS ctx document ns name (JsInterop.undefined ()))
-                match Binding.toNullableNode "DocumentType" Binding.anyNode doctype with
+                match Binding.toNullableNode "DocumentType" Browser.DomImpl.DocumentType.is doctype with
                 | Some node -> Tree.append ctx node document |> ignore
                 | None -> ()
                 match element with
@@ -456,9 +521,499 @@ let private installCreateDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
                 JsInterop.ofShared document))
             true true true
 
+type private CanvasTarget =
+    | CanvasNode of DomNode
+    | PathGeometry of CanvasBacking.Path2D
+
+[<SharedJsObject>]
+type private CanvasTargetState = { Target: CanvasTarget }
+
+[<SharedJsObject>]
+type private CanvasTextMetrics = { Width: float; Ascent: float; Descent: float }
+
+[<SharedJsObject>]
+type private CanvasTransform = { Components: float[] }
+
+let private executeCanvasTarget target command =
+    match target with
+    | CanvasNode node -> CanvasBacking.execute node command
+    | PathGeometry path -> CanvasBacking.executePath path command
+
+let private canvasOperations realm prototype iface (receiver: JsValue -> CanvasTarget) =
+    let run target command =
+        executeCanvasTarget target command
+        JsInterop.undefined ()
+    let number value = JsInterop.toNumber value
+    let require name length count = Binding.requireArgumentCount iface name length count
+    let noArgs name command =
+        Binding.operation0 realm prototype name 0 (fun this _ -> run (receiver this) command)
+    let twoArgs name (command: float * float -> CanvasBacking.Command) =
+        Binding.operation2 realm prototype name 2 (fun this count a b ->
+            let target = receiver this
+            require name 2 count
+            run target (command (number a, number b)))
+    let fourArgs name (command: float * float * float * float -> CanvasBacking.Command) =
+        Binding.operation4 realm prototype name 4 (fun this count a b c d ->
+            let target = receiver this
+            require name 4 count
+            run target (command (number a, number b, number c, number d)))
+    let sixArgs name (command: float * float * float * float * float * float -> CanvasBacking.Command) =
+        Binding.operation6 realm prototype name 6 (fun this count a b c d e f ->
+            let target = receiver this
+            require name 6 count
+            run target (command (number a, number b, number c, number d, number e, number f)))
+    noArgs, twoArgs, fourArgs, sixArgs
+
+let private installCanvas (realm: Binding.Realm) =
+    let elementPrototype = Binding.prototypeOf realm "HTMLCanvasElement"
+    let contextName = "CanvasRenderingContext2D"
+    let prototype = Binding.defineInterface realm contextName None 0 None
+    let metricsPrototype = Binding.defineInterface realm "TextMetrics" None 0 None
+    let canvas this = Binding.receiver "HTMLCanvasElement" isCanvas this
+    let tryTarget value = JsInterop.tryShared<CanvasTargetState> value
+    let context value =
+        match tryTarget value with
+        | Some { Target = CanvasNode node } -> node
+        | _ -> Binding.typeError<DomNode> "Illegal invocation"
+    let contextTarget value =
+        match tryTarget value with
+        | Some { Target = CanvasNode _ as target } -> target
+        | _ -> Binding.typeError<CanvasTarget> "Illegal invocation"
+    let pathTarget value =
+        match tryTarget value with
+        | Some { Target = PathGeometry _ as target } -> target
+        | _ -> Binding.typeError<CanvasTarget> "Illegal invocation"
+    let path value =
+        match tryTarget value with
+        | Some { Target = PathGeometry geometry } -> geometry
+        | _ -> Binding.typeError<CanvasBacking.Path2D> "Illegal invocation"
+    let pathArgument value =
+        match tryTarget value with
+        | Some { Target = PathGeometry geometry } -> geometry
+        | _ -> Binding.typeError<CanvasBacking.Path2D> "The provided value is not a Path2D."
+    let metric value = Binding.receiverOf "TextMetrics" JsInterop.tryShared<CanvasTextMetrics> value
+    let pathPrototype =
+        Binding.defineInterface realm "Path2D" None 0 (Some (fun this args ->
+            if JsInterop.valueKind this < 6 || JsInterop.strictEquals this realm.Global then
+                Binding.typeError<unit> "Failed to construct 'Path2D': Please use the 'new' operator."
+            let arg = Binding.arg args 0
+            let geometry =
+                match tryTarget arg with
+                | Some { Target = PathGeometry path } -> CanvasBacking.copyPath path
+                | _ when Binding.isUndefined arg -> CanvasBacking.createPath ()
+                | _ -> CanvasBacking.parsePath (Binding.toDOMString arg)
+            Binding.constructed realm this (JsInterop.ofShared { Target = PathGeometry geometry })))
+    let noArgs, twoArgs, fourArgs, sixArgs = canvasOperations realm prototype contextName contextTarget
+    let run node command =
+        CanvasBacking.execute node command
+        JsInterop.undefined ()
+    let number value = JsInterop.toNumber value
+    let finite n = not (System.Double.IsNaN n || System.Double.IsInfinity n)
+    let isObject value =
+        let kind = JsInterop.valueKind value
+        kind >= 6 && kind <= 8
+    let require name length count = Binding.requireArgumentCount contextName name length count
+
+    for name, defaultSize in [ "width", 300L; "height", 150L ] do
+        Binding.attribute realm elementPrototype name
+            (fun this -> getAttribute (canvas this) name |> CanvasBacking.parseDimension defaultSize |> Binding.ofInt64)
+            (Some (fun this value ->
+                let node = canvas this
+                let size = Binding.toUnsignedLong value
+                let size = if size <= 2147483647L then size else defaultSize
+                Reactions.scope (fun () -> Attributes.set (world ()).Ctx node name (string size) None)))
+    Binding.operation1 realm elementPrototype "getContext" 1 (fun this argc contextId ->
+        let node = canvas this
+        Binding.requireArgumentCount "HTMLCanvasElement" "getContext" 1 argc
+        if Binding.toDOMString contextId <> "2d" then JsInterop.nullValue ()
+        else
+            let state = nodeState node
+            match state.CanvasContext with
+            | Some value -> value
+            | None ->
+                CanvasBacking.init node
+                let value = JsInterop.ofShared { Target = CanvasNode node }
+                Binding.setPrototype realm value prototype
+                state.CanvasContext <- Some value
+                value)
+    Binding.attribute realm prototype "canvas" (fun this -> JsInterop.ofShared (context this)) None
+
+    for name, key, set in
+        [ "fillStyle", 0, CanvasBacking.Command.SetFillStyle; "strokeStyle", 1, CanvasBacking.Command.SetStrokeStyle
+          "lineCap", 2, CanvasBacking.Command.SetLineCap; "lineJoin", 3, CanvasBacking.Command.SetLineJoin
+          "font", 4, CanvasBacking.Command.SetFont; "textAlign", 5, CanvasBacking.Command.SetTextAlign
+          "textBaseline", 6, CanvasBacking.Command.SetTextBaseline ] do
+        Binding.attribute realm prototype name
+            (fun this -> JsInterop.ofString (CanvasBacking.getString (context this) key))
+            (Some (fun this value ->
+                let node = context this
+                CanvasBacking.execute node (set (Binding.toDOMString value))))
+    for name, key, set in
+        [ "lineWidth", 0, CanvasBacking.Command.SetLineWidth; "globalAlpha", 1, CanvasBacking.Command.SetGlobalAlpha
+          "miterLimit", 2, CanvasBacking.Command.SetMiterLimit; "lineDashOffset", 3, CanvasBacking.Command.SetLineDashOffset ] do
+        Binding.attribute realm prototype name
+            (fun this -> JsInterop.ofNumber (CanvasBacking.getNumber (context this) key))
+            (Some (fun this value ->
+                let node = context this
+                CanvasBacking.execute node (set (number value))))
+    Binding.attribute realm prototype "imageSmoothingEnabled"
+        (fun this -> JsInterop.ofBoolean (CanvasBacking.getImageSmoothingEnabled (context this)))
+        (Some (fun this value ->
+            let node = context this
+            CanvasBacking.execute node (CanvasBacking.Command.SetImageSmoothingEnabled (JsInterop.toBoolean value))))
+
+    noArgs "save" CanvasBacking.Command.Save
+    noArgs "restore" CanvasBacking.Command.Restore
+    noArgs "reset" CanvasBacking.Command.Reset
+    fourArgs "clearRect" CanvasBacking.Command.ClearRect
+    fourArgs "fillRect" CanvasBacking.Command.FillRect
+    fourArgs "strokeRect" CanvasBacking.Command.StrokeRect
+
+    let fillRule value =
+        let rule = if Binding.isUndefined value then "nonzero" else Binding.toDOMString value
+        if rule <> "nonzero" && rule <> "evenodd" then
+            Binding.typeError<unit> ("The provided value '" + rule + "' is not a valid CanvasFillRule.")
+        rule = "evenodd"
+    for name, current, retained in
+        [ "fill", CanvasBacking.Command.Fill, CanvasBacking.Command.FillPath
+          "clip", CanvasBacking.Command.Clip, CanvasBacking.Command.ClipPath ] do
+        Binding.operation2 realm prototype name 0 (fun this count first second ->
+            let node = context this
+            if JsInterop.toInt count >= 2 then run node (retained (pathArgument first, fillRule second))
+            else
+                match tryTarget first with
+                | Some { Target = PathGeometry path } -> run node (retained (path, false))
+                | _ -> run node (current (fillRule first)))
+    Binding.operation1 realm prototype "stroke" 0 (fun this count value ->
+        let node = context this
+        if JsInterop.toInt count = 0 then run node CanvasBacking.Command.Stroke
+        else run node (CanvasBacking.Command.StrokePath (pathArgument value)))
+
+    let iteratorKey = JsInterop.get (JsInterop.get realm.Global "Symbol") "iterator"
+    let reflect = JsInterop.get realm.Global "Reflect"
+    let reflectGet = JsInterop.get reflect "get"
+    let iteratorMethod value = Binding.callWith reflectGet reflect [ value; iteratorKey ]
+    let forEachSequence value method' (visit: JsValue -> unit) =
+        if not (JsInterop.isCallable method') then Binding.typeError<unit> "The provided value is not iterable."
+        let empty = JsInterop.newArray 0
+        let iterator = JsInterop.invoke method' value empty
+        if not (isObject iterator) then Binding.typeError<unit> "The iterator is not an object."
+        let next = JsInterop.get iterator "next"
+        let mutable done' = false
+        while not done' do
+            let result = JsInterop.invoke next iterator empty
+            if not (isObject result) then Binding.typeError<unit> "The iterator result is not an object."
+            done' <- JsInterop.toBoolean (JsInterop.get result "done")
+            if not done' then visit (JsInterop.get result "value")
+    Binding.operation1 realm prototype "setLineDash" 1 (fun this count value ->
+        let node = context this
+        require "setLineDash" 1 count
+        if not (isObject value) then Binding.typeError<unit> "The provided value is not iterable."
+        let dash = ResizeArray<float>()
+        forEachSequence value (iteratorMethod value) (fun item -> dash.Add(number item))
+        run node (CanvasBacking.Command.SetLineDash(dash.ToArray())))
+    Binding.operation0 realm prototype "getLineDash" 0 (fun this _ ->
+        let dash = CanvasBacking.getLineDash (context this)
+        let array = JsInterop.newArray dash.Length
+        for i in 0 .. dash.Length - 1 do JsInterop.setIndex array i (JsInterop.ofNumber dash.[i])
+        array)
+
+    let installPathMethods targetPrototype iface (receiver: JsValue -> CanvasTarget) =
+        let zero, two, four, six = canvasOperations realm targetPrototype iface receiver
+        let require name count args = Binding.requireArgumentCount iface name count args
+        zero "closePath" CanvasBacking.Command.ClosePath
+        two "moveTo" CanvasBacking.Command.MoveTo
+        two "lineTo" CanvasBacking.Command.LineTo
+        four "quadraticCurveTo" CanvasBacking.Command.QuadraticCurveTo
+        six "bezierCurveTo" CanvasBacking.Command.BezierCurveTo
+        four "rect" CanvasBacking.Command.Rect
+        let ellipse target x y rx ry rotation start finish counterclockwise =
+            if finite x && finite y && finite rx && finite ry && finite rotation && finite start && finite finish then
+                if rx < 0.0 || ry < 0.0 then
+                    Binding.throwDomException<unit> "IndexSizeError" "The radius provided is negative."
+                executeCanvasTarget target (CanvasBacking.Command.Ellipse(x, y, rx, ry, rotation, start, finish, counterclockwise))
+            JsInterop.undefined ()
+        Binding.operation6 realm targetPrototype "arc" 5 (fun this count x y radius start finish ccw ->
+            let target = receiver this
+            require "arc" 5 count
+            let x, y, r, start, finish = number x, number y, number radius, number start, number finish
+            ellipse target x y r r 0.0 start finish (JsInterop.toBoolean ccw))
+        Binding.operation5 realm targetPrototype "arcTo" 5 (fun this count x1 y1 x2 y2 radius ->
+            let target = receiver this
+            require "arcTo" 5 count
+            let x1, y1, x2, y2, r = number x1, number y1, number x2, number y2, number radius
+            if finite x1 && finite y1 && finite x2 && finite y2 && finite r then
+                if r < 0.0 then Binding.throwDomException<unit> "IndexSizeError" "The radius provided is negative."
+                executeCanvasTarget target (CanvasBacking.Command.ArcTo(x1, y1, x2, y2, r))
+            JsInterop.undefined ())
+        Binding.operation realm targetPrototype "ellipse" 7 (fun this args ->
+            let target = receiver this
+            Binding.requireArguments iface "ellipse" 7 args
+            let at i = number (Binding.arg args i)
+            ellipse target (at 0) (at 1) (at 2) (at 3) (at 4) (at 5) (at 6) (JsInterop.toBoolean (Binding.arg args 7)))
+        Binding.operation5 realm targetPrototype "roundRect" 4 (fun this count x y w h radii ->
+            let target = receiver this
+            require "roundRect" 4 count
+            let x, y, w, h = number x, number y, number w, number h
+            let points = Array.zeroCreate<float> 8
+            let mutable length = 0
+            let addRadius value =
+                let rx, ry =
+                    if isObject value then
+                        let component name =
+                            let memberValue = JsInterop.get value name
+                            if Binding.isUndefined memberValue then 0.0 else number memberValue
+                        component "x", component "y"
+                    else
+                        let n = if Binding.isUndefined value then 0.0 else number value
+                        n, n
+                if length < 4 then
+                    points.[length * 2] <- rx
+                    points.[length * 2 + 1] <- ry
+                length <- length + 1
+            if isObject radii then
+                let method' = iteratorMethod radii
+                if JsInterop.isNullOrUndefined method' then addRadius radii
+                else forEachSequence radii method' addRadius
+            else addRadius radii
+            if finite x && finite y && finite w && finite h then
+                let rangeError message =
+                    Binding.construct realm (JsInterop.get realm.Global "RangeError") [ JsInterop.ofString message ]
+                    |> JsInterop.throwValue<unit>
+                if length = 0 || length > 4 then rangeError "roundRect requires one to four radii."
+                let mutable valid = true
+                let mutable negative = false
+                for i in 0 .. length * 2 - 1 do
+                    let r = points.[i]
+                    if not (finite r) then valid <- false
+                    elif r < 0.0 then negative <- true
+                if valid then
+                    if negative then rangeError "The radius provided is negative."
+                    if length < 2 then
+                        points.[2] <- points.[0]
+                        points.[3] <- points.[1]
+                    if length < 3 then
+                        points.[4] <- points.[0]
+                        points.[5] <- points.[1]
+                    if length < 4 then
+                        points.[6] <- points.[2]
+                        points.[7] <- points.[3]
+                    executeCanvasTarget target (CanvasBacking.Command.RoundRect(x, y, w, h, points))
+            JsInterop.undefined ())
+    installPathMethods prototype contextName contextTarget
+    installPathMethods pathPrototype "Path2D" pathTarget
+    noArgs "beginPath" CanvasBacking.Command.BeginPath
+
+    let identity = CanvasBacking.Command.SetTransform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    noArgs "resetTransform" identity
+    twoArgs "scale" (fun (x, y) -> CanvasBacking.Command.Transform(x, 0.0, 0.0, y, 0.0, 0.0))
+    twoArgs "translate" (fun (x, y) -> CanvasBacking.Command.Transform(1.0, 0.0, 0.0, 1.0, x, y))
+    Binding.operation1 realm prototype "rotate" 1 (fun this count angle ->
+        let node = context this
+        require "rotate" 1 count
+        let angle = number angle
+        if finite angle then
+            let cos, sin = System.Math.Cos angle, System.Math.Sin angle
+            CanvasBacking.execute node (CanvasBacking.Command.Transform(cos, sin, -sin, cos, 0.0, 0.0))
+        JsInterop.undefined ())
+    sixArgs "transform" CanvasBacking.Command.Transform
+    let aliases = [| "a", "m11", 1.0; "b", "m12", 0.0; "c", "m21", 0.0
+                     "d", "m22", 1.0; "e", "m41", 0.0; "f", "m42", 0.0 |]
+    // A transform is a mutable snapshot; writing either spelling of a component must
+    // affect the other spelling, but never the context the snapshot came from.
+    let matrixPrototype = JsInterop.newObject ()
+    let components value = (Binding.receiverOf "DOMMatrix" JsInterop.tryShared<CanvasTransform> value).Components
+    let matrixComponent i name =
+        Binding.attribute realm matrixPrototype name
+            (fun this -> JsInterop.ofNumber (components this).[i])
+            (Some (fun this value ->
+                let matrix = components this
+                matrix.[i] <- number value))
+    aliases |> Array.iteri (fun i (name, alias, _) ->
+        matrixComponent i name
+        matrixComponent i alias)
+    Binding.attribute realm matrixPrototype "is2D"
+        (fun this -> components this |> ignore; JsInterop.ofBoolean true) None
+    Binding.attribute realm matrixPrototype "isIdentity"
+        (fun this ->
+            let m = components this
+            JsInterop.ofBoolean (m.[0] = 1.0 && m.[1] = 0.0 && m.[2] = 0.0 && m.[3] = 1.0 && m.[4] = 0.0 && m.[5] = 0.0)) None
+    let matrixInit value =
+        if JsInterop.isNullOrUndefined value then 1.0, 0.0, 0.0, 1.0, 0.0, 0.0
+        else
+            if not (isObject value) then Binding.typeError<unit> "The provided value is not a DOMMatrix2DInit dictionary."
+            let read key =
+                let property = JsInterop.get value key
+                if Binding.isUndefined property then None else Some (number property)
+            // WebIDL converts dictionary properties in name order before validating aliases.
+            let first = Array.init aliases.Length (fun i -> let name, _, _ = aliases.[i] in read name)
+            let second = Array.init aliases.Length (fun i -> let _, alias, _ = aliases.[i] in read alias)
+            let component i =
+                let name, alias, fallback = aliases.[i]
+                match first.[i], second.[i] with
+                | Some n, Some m when n <> m && not (System.Double.IsNaN n && System.Double.IsNaN m) ->
+                    Binding.typeError<float> ("Conflicting matrix entries '" + name + "' and '" + alias + "'.")
+                | Some n, _ | _, Some n -> n
+                | None, None -> fallback
+            component 0, component 1, component 2, component 3, component 4, component 5
+    Binding.operation6 realm prototype "setTransform" 0 (fun this count a b c d e f ->
+        let node = context this
+        let argc = JsInterop.toInt count
+        if argc = 0 then run node identity
+        elif argc = 1 then
+            let a, b, c, d, e, f = matrixInit a
+            run node (CanvasBacking.Command.SetTransform(a, b, c, d, e, f))
+        else
+            require "setTransform" 6 count
+            run node (CanvasBacking.Command.SetTransform(number a, number b, number c, number d, number e, number f)))
+    Binding.operation2 realm pathPrototype "addPath" 1 (fun this count other transform ->
+        let destination = path this
+        Binding.requireArgumentCount "Path2D" "addPath" 1 count
+        let source = pathArgument other
+        CanvasBacking.addPath destination source (matrixInit transform)
+        JsInterop.undefined ())
+    Binding.operation0 realm prototype "getTransform" 0 (fun this _ ->
+        let snapshot = JsInterop.ofShared { Components = CanvasBacking.getTransform (context this) }
+        Binding.setPrototype realm snapshot matrixPrototype
+        snapshot)
+
+    Binding.attribute realm metricsPrototype "width" (fun this -> JsInterop.ofNumber (metric this).Width) None
+    Binding.attribute realm metricsPrototype "actualBoundingBoxAscent" (fun this -> JsInterop.ofNumber (metric this).Ascent) None
+    Binding.attribute realm metricsPrototype "actualBoundingBoxDescent" (fun this -> JsInterop.ofNumber (metric this).Descent) None
+    Binding.operation1 realm prototype "measureText" 1 (fun this count text ->
+        let node = context this
+        require "measureText" 1 count
+        let width, ascent, descent = CanvasBacking.measureText node (Binding.toDOMString text)
+        let value = JsInterop.ofShared { Width = width; Ascent = ascent; Descent = descent }
+        Binding.setPrototype realm value metricsPrototype
+        value)
+    for name, command in [ "fillText", CanvasBacking.Command.FillText; "strokeText", CanvasBacking.Command.StrokeText ] do
+        Binding.operation4 realm prototype name 3 (fun this count text x y maxWidth ->
+            let node = context this
+            require name 3 count
+            let text, x, y = Binding.toDOMString text, number x, number y
+            let limit = if Binding.isUndefined maxWidth then None else Some (number maxWidth)
+            run node (command (text, x, y, limit)))
+
+    Binding.operation realm prototype "drawImage" 3 (fun this args ->
+        let dest = context this
+        Binding.requireArguments contextName "drawImage" 3 args
+        let count = JsInterop.arrayLength args
+        if count <> 3 && count <> 5 && count < 9 then
+            Binding.typeError<unit> "drawImage requires 3, 5, or 9 arguments."
+        let source = Binding.toNode "HTMLCanvasElement" isCanvas (Binding.arg args 0)
+        let coordinates = Array.init (min 8 (count - 1)) (fun i -> number (Binding.arg args (i + 1)))
+        let width, height = CanvasBacking.dimensions source
+        if width = 0L || height = 0L then
+            Binding.throwDomException<unit> "InvalidStateError" "The source canvas has no pixels."
+        run dest (CanvasBacking.Command.DrawImage(source, coordinates)))
+
+let private installTextEditing (ctx: VmDom.Context) (realm: Binding.Realm) =
+    let htmlPrototype = Binding.prototypeOf realm "HTMLElement"
+    for name, focus in [ "focus", true; "blur", false ] do
+        Binding.operation0 realm htmlPrototype name 0 (fun this _ ->
+            let node = Binding.receiver "HTMLElement" isHtmlElement this
+            if not focus || not (Forms.isDisabled node) then ctx.SetFocus node focus
+            JsInterop.undefined ())
+    for name, isControl, hasSelection in
+        [ "HTMLInputElement", Browser.DomImpl.HTMLInputElement.is,
+            (fun node -> List.contains (Forms.inputType node) [ "text"; "search"; "tel"; "url"; "password" ])
+          "HTMLTextAreaElement", Browser.DomImpl.HTMLTextAreaElement.is, (fun _ -> true) ] do
+        let prototype = Binding.prototypeOf realm name
+        let control this = Binding.receiver name isControl this
+        let check node =
+            if not (hasSelection node) then Binding.throwDomException<unit> "InvalidStateError" "This control does not support text selection."
+        let index value = int (min (int64 System.Int32.MaxValue) (Binding.toUnsignedLong value))
+        Binding.operation0 realm prototype "select" 0 (fun this _ ->
+            let node = control this
+            if hasSelection node then setControlSelection node 0 (controlEditText node).Length "none"
+            JsInterop.undefined ())
+        Binding.operation realm prototype "setSelectionRange" 2 (fun this args ->
+            let node = control this
+            let count = JsInterop.arrayLength args
+            Binding.requireArgumentCount name "setSelectionRange" 2 (JsInterop.ofInt count)
+            check node
+            let start = index (Binding.arg args 0)
+            let finish = index (Binding.arg args 1)
+            let direction = Binding.arg args 2
+            let direction = if Binding.isUndefined direction then "none" else Binding.toDOMString direction
+            setControlSelection node start finish direction
+            JsInterop.undefined ())
+        for attributeName, isStart in [ "selectionStart", true; "selectionEnd", false ] do
+            Binding.attribute realm prototype attributeName
+                (fun this ->
+                    let node = control this
+                    if hasSelection node then
+                        let start, finish, _ = controlSelection node
+                        JsInterop.ofInt (if isStart then start else finish)
+                    else JsInterop.nullValue ())
+                (Some (fun this value ->
+                    let node = control this
+                    check node
+                    let start, finish, direction = controlSelection node
+                    let next = index value
+                    if isStart then setControlSelection node next (max next finish) direction
+                    else setControlSelection node start next direction))
+        Binding.attribute realm prototype "selectionDirection"
+            (fun this ->
+                let node = control this
+                if hasSelection node then
+                    let _, _, direction = controlSelection node
+                    JsInterop.ofString direction
+                else JsInterop.nullValue ())
+            (Some (fun this value ->
+                let node = control this
+                check node
+                let start, finish, _ = controlSelection node
+                setControlSelection node start finish (Binding.toDOMString value)))
+
+/// Expose the same selection that pointer dragging, copying and painting use.
+let installSelection (realm: Binding.Realm) (doc: VmDocument.Document) =
+    let prototype = Binding.defineInterface realm "Selection" None 0 None
+    let selection = JsInterop.newObject ()
+    Binding.setPrototype realm selection prototype
+    let self this =
+        if not (JsInterop.strictEquals this selection) then JsInterop.typeError<unit> "Illegal invocation"
+        doc
+    let current this = (self this).Selection
+    let collapsed (range: Browser.Selection.SelectionRange option) =
+        match range with None -> true | Some value -> value.Anchor = value.Focus
+    for name, endpoint in [ "anchor", (fun (range: Browser.Selection.SelectionRange) -> range.Anchor); "focus", (fun range -> range.Focus) ] do
+        Binding.attribute realm prototype (name + "Node") (fun this ->
+            let doc = self this
+            match doc.Selection with
+            | Some range -> Binding.ofNodeOption (Map.tryFind (endpoint range).NodeId doc.Nodes)
+            | None -> JsInterop.nullValue ()) None
+        Binding.attribute realm prototype (name + "Offset") (fun this ->
+            JsInterop.ofInt (match current this with Some range -> (endpoint range).CharOffset | None -> 0)) None
+    Binding.attribute realm prototype "rangeCount" (fun this -> JsInterop.ofInt (if (current this).IsSome then 1 else 0)) None
+    Binding.attribute realm prototype "isCollapsed" (fun this -> JsInterop.ofBoolean (collapsed (current this))) None
+    Binding.attribute realm prototype "type" (fun this ->
+        let range = current this
+        JsInterop.ofString (if range.IsNone then "None" elif collapsed range then "Caret" else "Range")) None
+    let clear this _ =
+        let doc = self this
+        doc.Selection <- None
+        doc.Selecting <- false
+        JsInterop.undefined ()
+    Binding.operation0 realm prototype "removeAllRanges" 0 clear
+    Binding.operation0 realm prototype "empty" 0 clear
+    Binding.operation0 realm prototype "toString" 0 (fun this _ ->
+        let doc = self this
+        JsInterop.ofString (match doc.Selection with
+                            | None -> ""
+                            | Some range -> Browser.Selection.extractText doc.Root (Browser.Selection.normalize doc.Root range)))
+    Binding.operation0 realm (Binding.prototypeOf realm "Document") "getSelection" 0 (fun this _ ->
+        let node = Binding.receiver "Document" Browser.DomImpl.Document.is this
+        if obj.ReferenceEquals(node, doc.DocumentNode) then selection else JsInterop.nullValue ())
+    Binding.operation0 realm (Binding.prototypeOf realm "Window") "getSelection" 0 (fun this _ ->
+        Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this |> ignore
+        selection)
+
 let install (ctx: VmDom.Context) =
     let realm = Binding.createRealm owned
     installDomException realm
+    installCssNamespace realm
     createWorld ctx realm
     // The File API's static members of URL (createObjectURL, revokeObjectURL) are F#'s for a
     // Blob or File; the surface keeps the object URLs of anything else (a MediaSource).
@@ -469,8 +1024,12 @@ let install (ctx: VmDom.Context) =
         w.SurfaceRevokeObjectUrl <- JsInterop.get previousUrl "revokeObjectURL"
     All.install realm ctx
     installExtras realm
+    installCanvas realm
+    Observers.Resize.install realm
     installCustomElements realm
+    installTextEditing ctx realm
     installEvents realm
+    Browser.DomImpl.Window.install realm
     installHooks ctx
     installCreateDocument realm ctx
     installUrlExtras realm
@@ -479,6 +1038,8 @@ let install (ctx: VmDom.Context) =
     for name in shadowedDocumentMembers do JsInterop.delete document name |> ignore
     let textPrototype = Binding.prototypeOf realm "Text"
     let commentPrototype = Binding.prototypeOf realm "Comment"
+    let doctypePrototype = Binding.prototypeOf realm "DocumentType"
+    Binding.constant realm (JsInterop.get realm.Global "Node") "DOCUMENT_TYPE_NODE" (JsInterop.ofInt 10)
     // Elements whose interface F# defines and the QuoteLang surface does not give them.
     let svgPrototype = Binding.prototypeOf realm "SVGElement"
     let elementPrototypes = htmlElements |> List.map (fun (local, iface) -> local, Binding.prototypeOf realm iface)
@@ -486,6 +1047,7 @@ let install (ctx: VmDom.Context) =
         match node.kind with
         | TextNode _ -> Binding.setPrototype realm (JsInterop.ofShared node) textPrototype
         | CommentNode _ -> Binding.setPrototype realm (JsInterop.ofShared node) commentPrototype
+        | ElementNode ("#doctype", _, _, _) -> Binding.setPrototype realm (JsInterop.ofShared node) doctypePrototype
         | ElementNode _ ->
             if node.namespaceUri = Some svgNamespace then Binding.setPrototype realm (JsInterop.ofShared node) svgPrototype
             elif isHtmlElement node then
@@ -509,3 +1071,4 @@ let install (ctx: VmDom.Context) =
         match node.shadowRoot with Some root -> walk root | None -> ()
         match node.templateContent with Some fragment -> walk fragment | None -> ()
     walk ctx.Document
+    Browser.DomImpl.Window.syncRoot ()

@@ -25,9 +25,16 @@ type StorageEngine = {
 // Initialization
 // =========================================================================
 
-let private defaultBaseDir () =
-    let home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
-    Path.Combine(home, ".local", "share", "browser-browser", "storage")
+/// The profile's storage directory: BROWSER_STORAGE_DIR when set, else
+/// ~/.local/share/browser-browser/storage. Everything a profile keeps on disk lives under it.
+let baseDirectory () =
+    match Environment.GetEnvironmentVariable "BROWSER_STORAGE_DIR" with
+    | dir when not (String.IsNullOrWhiteSpace dir) -> Path.GetFullPath dir
+    | _ ->
+        let home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+        Path.Combine(home, ".local", "share", "browser-browser", "storage")
+
+let private defaultBaseDir () = baseDirectory ()
 
 let private ensureDir (dir: string) =
     if not (Directory.Exists(dir)) then

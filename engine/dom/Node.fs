@@ -18,6 +18,7 @@ let get_nodeName (self: DomNode) =
     | TextNode _ -> "#text"
     | CommentNode _ -> "#comment"
     | ElementNode ("#document", _, _, _) -> "#document"
+    | ElementNode ("#doctype", attrs, _, _) -> attrs.["name"]
     | ElementNode (("#fragment" | "#shadow-root"), _, _, _) -> "#document-fragment"
     | ElementNode (tag, _, _, _) ->
         if isHtmlElementInHtmlDocument self then tag.ToUpperInvariant() else tag
@@ -49,7 +50,7 @@ let get_nodeValue (self: DomNode) =
 let get_textContent (self: DomNode) =
     match self.kind with
     | TextNode data | CommentNode data -> Some data
-    | _ when nodeKind self = 9 -> None
+    | _ when nodeKind self = 9 || nodeKind self = 10 -> None
     | _ -> Some (getTextContent self)
 
 let isSameNode (self: DomNode) (other: DomNode option) =
@@ -209,7 +210,7 @@ let set_textContent (ctx: VmDom.Context) (self: DomNode) (value: string option) 
     | TextNode _ | CommentNode _ ->
         setCharacterData self value
         VmDom.notifyScriptMutation ctx self
-    | _ when nodeKind self = 9 -> ()
+    | _ when nodeKind self = 9 || nodeKind self = 10 -> ()
     | _ -> Tree.stringReplaceAll ctx value self
 
 let insertBefore (ctx: VmDom.Context) (self: DomNode) (node: DomNode) (child: DomNode option) =

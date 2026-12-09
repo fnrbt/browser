@@ -1,53 +1,87 @@
-/// Video playback sessions, without a decoder.
-///
-/// The browser has no video decoder: <video> reports every type as unsupported
-/// (canPlayType "", MediaSource.isTypeSupported false, src loads end in
-/// MEDIA_ERR_SRC_NOT_SUPPORTED), so no session ever gets metadata or a frame.
-/// What stays is the bookkeeping a hardware decoder (VA-API) would plug into:
-/// sessions per <video> node, deferred open, play/pause/close, wall-clock
-/// pacing, the getters and the frame map paint reads. Without a decoder every
-/// query answers "nothing decoded".
+/// Video-only direct WebM playback. Only browser-fetched bytes cross into the helper.
 module Platform.VideoDecode
 
 open System
 open System.Collections.Generic
-open Rbt.Renderer
+open System.ComponentModel
+open System.Diagnostics
+open System.Globalization
+open System.IO
+open System.Runtime.InteropServices
+open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
+open Rbt.Renderer
 
-// ============================================================================
-// Session state
-// ============================================================================
+let maxDirectSourceBytes = 16 * 1024 * 1024
+let private maxDirectSessions = 4
+let private maxSourceEdge = 4096
+let private maxSourcePixels = 4 * 1024 * 1024
+let private maxOutputEdge = 1920
+let private maxOutputPixels = 1920 * 1080
+let private maxSeconds, framesPerSecond = 120, 24
+let private usPerSecond = 1_000_000L
+let private ioTimeoutMs = 5000
+
+let private sourceSizeAllowed w h =
+    w > 0 && w <= maxSourceEdge && h > 0 && h <= maxSourceEdge && w * h <= maxSourcePixels
+
+let private outputSize w h =
+    if max w h <= maxOutputEdge && w * h <= maxOutputPixels then w, h
+    else
+        let scale = min (float maxOutputEdge / float (max w h)) (sqrt (float maxOutputPixels / float (w * h)))
+        max 1 (int (float w * scale)), max 1 (int (float h * scale))
+
+type private VideoInfo = {
+    Width: int
+    Height: int
+    FrameWidth: int
+    FrameHeight: int
+    DurationUs: int64
+    HasAlpha: bool
+    Rate: struct (int * int)
+}
 
 type VideoState = Idle | Loading | Playing | Paused | Ended | ErrorState
 
-type VideoSession = {
-    mutable State: VideoState
-    mutable Width: int                 // 0 until a decoder reports metadata
-    mutable Height: int
-    mutable DurationUs: int64
-    mutable CurrentPtsUs: int64        // pts of the latest decoded frame
-    mutable PlayStartWallUs: int64
-    mutable PlayStartPtsUs: int64
-    mutable Eof: bool
-    mutable HasFirstFrame: bool
-    mutable StreamBytes: int64         // bytes offered to the session (not kept: nothing decodes them)
-    mutable StreamDone: bool
-    NodeId: int
+type CaptureFrame = {
+    SessionId: int
+    Frame: int64
+    PtsUs: int64
+    FpsNum: int
+    FpsDen: int
+    Pixels: Framebuffer
 }
 
-let private sessions = Dictionary<int, VideoSession>()
-let private sessionsLock = obj()
-let mutable private onReady: unit -> unit = ignore
-// Shared by WebRTC and MSE: VideoDecode's session table is process-wide.
-let mutable private nextSessionId = 0
+type CaptureStep = Waiting | Current of CaptureFrame | Unavailable of string
 
-let allocateSessionId () : int =
-    let id = Interlocked.Increment(&nextSessionId)
-    if id <= 0 then invalidOp "Video session IDs exhausted"
-    id
+type private DirectSource = {
+    Closed: CancellationTokenSource
+    OnChanged: unit -> unit
+    UseSourceCadence: bool
+    mutable ExternallyClocked: bool
+    mutable StepPending: bool
+    mutable Loop: bool
+    mutable WantsPlay: bool
+}
 
-/// Whether a decoder backs the sessions. There is none.
-let decoderAvailable = false
+type private VideoSession = {
+    NodeId: int
+    Direct: DirectSource option
+    mutable State: VideoState
+    mutable Width: int
+    mutable Height: int
+    mutable DurationUs: int64
+    mutable PositionUs: int64
+    mutable PlayStartWallUs: int64
+    mutable StreamBytes: int64
+    mutable StreamDone: bool
+    mutable Serial: int64
+    mutable FramePtsUs: int64
+    mutable Rate: struct (int * int)
+    mutable Frame: Framebuffer option
+    mutable Removed: bool
+}
 
 type DecodeDebugStats = {
     OpenStreamAttempts: int
@@ -60,179 +94,570 @@ type DecodeDebugStats = {
     LastPtsUs: int64
 }
 
-let mutable private debugOpenStreamAttempts = 0
-let mutable private debugErrors = 0
-let mutable private debugLastNodeId = 0
-
-let resetDebugStats () =
-    debugOpenStreamAttempts <- 0
-    debugErrors <- 0
-    debugLastNodeId <- 0
-
-/// Without a decoder no stream gets metadata and no frame is decoded.
-let getDebugStats () = {
-    OpenStreamAttempts = debugOpenStreamAttempts
-    StreamMetadata = 0
-    DecodeFrames = 0
-    Errors = debugErrors
-    LastWidth = 0
-    LastHeight = 0
-    LastNodeId = debugLastNodeId
-    LastPtsUs = 0L
+let private emptyStats = {
+    OpenStreamAttempts = 0; StreamMetadata = 0; DecodeFrames = 0; Errors = 0
+    LastWidth = 0; LastHeight = 0; LastNodeId = 0; LastPtsUs = 0L
 }
 
-// ============================================================================
-// Wall clock and pacing
-// ============================================================================
+let private sessions = Dictionary<int, VideoSession>()
+let private sessionsLock = obj()
+let mutable private debugStats = emptyStats
+let mutable private liveWorkers = 0
+let mutable private onReady: unit -> unit = ignore
+let mutable private nextSessionId = 0
+let mutable private externalClock = false
 
-let private wallClockUs () =
-    Diagnostics.Stopwatch.GetTimestamp() * 1000000L / Diagnostics.Stopwatch.Frequency
+let allocateSessionId () : int =
+    let id = Interlocked.Increment(&nextSessionId)
+    if id <= 0 then invalidOp "Video session IDs exhausted"
+    id
 
-/// Presentation time the session should show now.
-let private targetPtsUs (s: VideoSession) =
-    if s.State = Playing then s.PlayStartPtsUs + (wallClockUs() - s.PlayStartWallUs)
-    else s.CurrentPtsUs
+let resetDebugStats () = lock sessionsLock (fun () -> debugStats <- emptyStats)
+let getDebugStats () = lock sessionsLock (fun () -> debugStats)
 
-/// Whether a playing session is behind schedule and a decoder should produce its
-/// next frame (the first frame as soon as metadata is known).
-let private frameDue (s: VideoSession) =
-    s.State = Playing && not s.Eof && s.Width > 0
-    && (not s.HasFirstFrame || s.CurrentPtsUs < targetPtsUs s)
+let private findProgram name =
+    let path = Environment.GetEnvironmentVariable("PATH")
+    if String.IsNullOrEmpty(path) then None
+    else
+        path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+        |> Array.tryPick (fun dir ->
+            let file = Path.Combine(dir, name)
+            if Path.IsPathFullyQualified(file) && File.Exists(file) then Some file else None)
 
-// ============================================================================
-// Public API
-// ============================================================================
+let private helpers =
+    match findProgram "prlimit", findProgram "ffprobe", findProgram "ffmpeg" with
+    | Some limit, Some probe, Some decode -> Some (limit, probe, decode)
+    | _ -> None
 
-/// Register the callback a decoder would call when a frame is ready to paint.
-let init (onFrameReady: unit -> unit) =
-    onReady <- onFrameReady
+let decoderAvailable = helpers.IsSome
 
-let private newSession nodeId = {
-    State = Loading; Width = 0; Height = 0; DurationUs = 0L
-    CurrentPtsUs = 0L; PlayStartWallUs = 0L; PlayStartPtsUs = 0L
-    Eof = false; HasFirstFrame = false; StreamBytes = 0L; StreamDone = false
-    NodeId = nodeId
+let private nowUs () = Stopwatch.GetElapsedTime(0L).Ticks / 10L
+
+let private positionUs (s: VideoSession) =
+    let position =
+        if s.State = Playing && not (s.Direct |> Option.exists (fun d -> d.ExternallyClocked)) then
+            s.PositionUs + nowUs() - s.PlayStartWallUs
+        else s.PositionUs
+    if s.DurationUs > 0L then min position s.DurationUs else position
+
+let private signal callback =
+    try callback() with ex -> eprintfn "[video] wake failed: %s" ex.Message
+
+let init (onFrameReady: unit -> unit) = onReady <- onFrameReady
+
+let private newSession nodeId direct = {
+    NodeId = nodeId; Direct = direct; State = Loading; Width = 0; Height = 0
+    DurationUs = 0L; PositionUs = 0L; PlayStartWallUs = 0L; StreamBytes = 0L
+    StreamDone = false; Serial = 0L; FramePtsUs = 0L; Rate = struct (0, 1); Frame = None; Removed = false
 }
 
-/// Create a streaming session (MSE) whose open waits until data arrives.
-let openVideoDeferred (sessionId: int) (nodeId: int) =
-    lock sessionsLock (fun () -> sessions.[sessionId] <- newSession nodeId)
-
-let private withSession (sessionId: int) (f: VideoSession -> unit) =
+let private query sessionId f fallback =
     lock sessionsLock (fun () ->
         match sessions.TryGetValue(sessionId) with
         | true, s -> f s
-        | _ -> ())
+        | _ -> fallback)
 
-/// Offer stream bytes to a session. Without a decoder they are counted, not kept.
-let appendStreamBytes (sessionId: int) (count: int64) =
+let private withSession sessionId f = query sessionId f ()
+
+let private setError (s: VideoSession) =
+    s.State <- ErrorState
+    s.Width <- 0
+    s.Height <- 0
+    s.DurationUs <- 0L
+    s.PositionUs <- 0L
+    s.Frame <- None
+    debugStats <- { debugStats with Errors = debugStats.Errors + 1; LastNodeId = s.NodeId }
+
+let closeSession sessionId =
+    let direct =
+        lock sessionsLock (fun () ->
+            match sessions.TryGetValue(sessionId) with
+            | true, s ->
+                sessions.Remove(sessionId) |> ignore
+                s.Removed <- true
+                Monitor.PulseAll(sessionsLock)
+                s.Direct
+            | _ -> None)
+    match direct with
+    | Some source -> source.Closed.Cancel()
+    | None -> ()
+
+let openVideoDeferred sessionId nodeId =
+    closeSession sessionId
+    lock sessionsLock (fun () -> sessions.[sessionId] <- newSession nodeId None)
+
+let appendStreamBytes sessionId count =
     withSession sessionId (fun s -> s.StreamBytes <- s.StreamBytes + count)
 
-/// No more bytes will be offered.
-let endStream (sessionId: int) =
-    withSession sessionId (fun s -> s.StreamDone <- true)
+let endStream sessionId = withSession sessionId (fun s -> s.StreamDone <- true)
 
-/// Get session state and width.
-let getSessionState (sessionId: int) : (VideoState * int) option =
-    lock sessionsLock (fun () ->
-        match sessions.TryGetValue(sessionId) with
-        | true, s -> Some (s.State, s.Width)
-        | _ -> None)
+/// MediaSource remains unsupported: no streaming session enters the direct-source helper.
+let triggerDeferredOpen sessionId =
+    let failed = query sessionId (fun s ->
+        if s.Direct.IsNone && s.State <> ErrorState && (s.StreamBytes > 0L || s.StreamDone) then
+            debugStats <- { debugStats with OpenStreamAttempts = debugStats.OpenStreamAttempts + 1 }
+            setError s
+            true
+        else false) false
+    if failed then signal onReady
 
-/// Open the stream once data is available. Without a decoder the open fails:
-/// the session goes to ErrorState.
-let triggerDeferredOpen (sessionId: int) =
-    withSession sessionId (fun s ->
-        if s.State <> ErrorState && s.Width = 0 && (s.StreamBytes > 0L || s.StreamDone) then
-            debugOpenStreamAttempts <- debugOpenStreamAttempts + 1
-            debugLastNodeId <- s.NodeId
-            if not decoderAvailable then
-                s.State <- ErrorState
-                debugErrors <- debugErrors + 1)
+let openVideoWebRtc sessionId nodeId = openVideoDeferred sessionId nodeId
 
-/// Start playback (pacing starts from the current pts).
-let play (sessionId: int) =
-    withSession sessionId (fun s ->
-        if s.State <> ErrorState then
-            s.PlayStartWallUs <- wallClockUs()
-            s.PlayStartPtsUs <- s.CurrentPtsUs
-            s.State <- Playing)
-
-/// Pause playback.
-let pause (sessionId: int) =
-    withSession sessionId (fun s -> if s.State = Playing then s.State <- Paused)
-
-/// Close a session.
-let closeSession (sessionId: int) =
-    lock sessionsLock (fun () -> sessions.Remove(sessionId) |> ignore)
-
-/// Current time in seconds.
-let getCurrentTime (sessionId: int) : float =
-    lock sessionsLock (fun () ->
-        match sessions.TryGetValue(sessionId) with
-        | true, s -> float (targetPtsUs s) / 1000000.0
-        | _ -> 0.0)
-
-/// Duration in seconds.
-let getDuration (sessionId: int) : float =
-    lock sessionsLock (fun () ->
-        match sessions.TryGetValue(sessionId) with
-        | true, s -> float s.DurationUs / 1000000.0
-        | _ -> 0.0)
-
-let isPaused (sessionId: int) : bool =
-    lock sessionsLock (fun () ->
-        match sessions.TryGetValue(sessionId) with
-        | true, s -> s.State <> Playing
-        | _ -> true)
-
-/// HTMLMediaElement readyState: HAVE_NOTHING until a decoder has metadata.
-let getReadyState (sessionId: int) : int =
-    lock sessionsLock (fun () ->
-        match sessions.TryGetValue(sessionId) with
-        | true, s when s.Width > 0 ->
-            match s.State with
-            | Idle | Loading | ErrorState -> 0
-            | _ -> 4
-        | _ -> 0)
-
-let getVideoWidth (sessionId: int) : int =
-    lock sessionsLock (fun () ->
-        match sessions.TryGetValue(sessionId) with
-        | true, s -> s.Width
-        | _ -> 0)
-
-let getVideoHeight (sessionId: int) : int =
-    lock sessionsLock (fun () ->
-        match sessions.TryGetValue(sessionId) with
-        | true, s -> s.Height
-        | _ -> 0)
-
-/// True if a session is playing and needs repaints (a decoder has metadata for it).
-let hasPlayingSession () : bool =
-    lock sessionsLock (fun () ->
-        sessions.Values |> Seq.exists (fun s -> s.State = Playing && s.Width > 0))
-
-/// True once a session has a decoded frame.
-let hasDecodedFrame () : bool =
-    lock sessionsLock (fun () ->
-        sessions.Values |> Seq.exists (fun s ->
-            s.HasFirstFrame && s.Width > 0 && s.Height > 0 && s.State <> ErrorState))
-
-/// Latest frame per <video> node id, for paint. No decoder produces frames, so
-/// this is always None. A decoder would decode the next frame of every session
-/// where frameDue holds, call the init callback, and return the latest frames.
-let getFramebuffers () : Dictionary<int, Framebuffer> option =
-    None
-
-// ============================================================================
-// WebRTC remote video
-// ============================================================================
-
-/// Open a session for a remote WebRTC video track.
-let openVideoWebRtc (sessionId: int) (nodeId: int) =
-    openVideoDeferred sessionId nodeId
-
-/// Offer a depacketized VP8 / H.264 frame. Without a decoder it is dropped.
-let feedWebRtcFrame (sessionId: int) (data: byte[]) (_isKeyframe: bool) (_timestamp: uint32) =
+let feedWebRtcFrame sessionId (data: byte[]) (_isKeyframe: bool) (_timestamp: uint32) =
     appendStreamBytes sessionId (int64 data.Length)
+
+let play sessionId =
+    withSession sessionId (fun s ->
+        match s.Direct with
+        | Some source when s.State <> ErrorState && not source.WantsPlay ->
+            source.WantsPlay <- true
+            match s.State with
+            | Ended ->
+                s.State <- Loading
+                s.PositionUs <- 0L
+            | Paused ->
+                s.PlayStartWallUs <- nowUs()
+                s.State <- Playing
+            | _ -> ()
+            Monitor.PulseAll(sessionsLock)
+        | None when s.State <> ErrorState && s.State <> Playing ->
+            s.PlayStartWallUs <- nowUs()
+            s.State <- Playing
+        | _ -> ())
+
+let pause sessionId =
+    withSession sessionId (fun s ->
+        match s.Direct with
+        | Some source -> source.WantsPlay <- false
+        | None -> ()
+        if s.State = Playing then
+            s.PositionUs <- positionUs s
+            s.State <- Paused
+            Monitor.PulseAll(sessionsLock))
+
+let setLoop sessionId loop =
+    withSession sessionId (fun s ->
+        match s.Direct with
+        | Some source -> source.Loop <- loop
+        | None -> ())
+
+let getSessionState sessionId = query sessionId (fun s -> Some (s.State, s.Width)) None
+let getCurrentTime sessionId = query sessionId (fun s -> float (positionUs s) / float usPerSecond) 0.0
+let getDuration sessionId = query sessionId (fun s -> float s.DurationUs / float usPerSecond) 0.0
+let getVideoWidth sessionId = query sessionId (fun s -> s.Width) 0
+let getVideoHeight sessionId = query sessionId (fun s -> s.Height) 0
+let getReadyState sessionId = query sessionId (fun s -> if s.Frame.IsSome then 4 else 0) 0
+let isPaused sessionId =
+    query sessionId (fun s ->
+        match s.Direct with
+        | Some source -> not source.WantsPlay || s.State = ErrorState
+        | None -> s.State <> Playing) true
+
+let hasPlayingSession () =
+    lock sessionsLock (fun () -> sessions.Values |> Seq.exists (fun s -> s.State = Playing && s.Frame.IsSome))
+
+let hasDecodedFrame () =
+    lock sessionsLock (fun () -> sessions.Values |> Seq.exists (fun s -> s.Frame.IsSome))
+
+let tryGetFrame sessionId = query sessionId (fun s -> s.Frame |> Option.map (fun fb -> s.Serial, fb)) None
+
+/// Arm before opening the document. Disarming also resumes already opened capture streams.
+let setExternalClock enabled =
+    lock sessionsLock (fun () ->
+        externalClock <- enabled
+        if not enabled then
+            for s in sessions.Values do
+                match s.Direct with
+                | Some d when d.ExternallyClocked ->
+                    d.ExternallyClocked <- false
+                    d.StepPending <- false
+                    s.PlayStartWallUs <- nowUs()
+                | _ -> ()
+            Monitor.PulseAll(sessionsLock))
+
+let private captureFrame sessionId (s: VideoSession) =
+    match s.Frame with
+    | Some pixels ->
+        let struct (num, den) = s.Rate
+        Current { SessionId = sessionId; Frame = s.Serial - 1L; PtsUs = s.FramePtsUs
+                  FpsNum = num; FpsDen = den; Pixels = pixels }
+    | None -> Waiting
+
+let findCaptureFrame matches =
+    lock sessionsLock (fun () ->
+        let mutable found = Waiting
+        for KeyValue(id, s) in sessions do
+            match s.Direct, s.Frame with
+            | Some d, Some pixels when d.ExternallyClocked && matches pixels ->
+                found <-
+                    match found with
+                    | Waiting -> captureFrame id s
+                    | _ -> Unavailable "More than one native video is visible in the recording window"
+            | _ -> ()
+        found)
+
+/// One outstanding grant per decoder. Retrying an index after a control timeout is idempotent.
+let stepCaptureFrame sessionId index =
+    query sessionId (fun s ->
+        match s.Direct with
+        | Some d when d.ExternallyClocked ->
+            if s.State = ErrorState then Unavailable "Media decode failed"
+            elif s.Serial > 0L && index = s.Serial - 1L then captureFrame sessionId s
+            elif index <> s.Serial then Unavailable "Media frame index is not consecutive"
+            elif s.State = Ended then Unavailable "Media reached end of stream"
+            elif s.State = Playing then
+                if not d.StepPending then
+                    d.StepPending <- true
+                    Monitor.PulseAll(sessionsLock)
+                Waiting
+            else Waiting
+        | _ -> Unavailable "Media was not opened with the capture clock") (Unavailable "Media source closed")
+
+let getFramebuffers () : Dictionary<int, Framebuffer> option =
+    lock sessionsLock (fun () ->
+        let mutable frames = None
+        for s in sessions.Values do
+            match s.Frame with
+            | Some fb ->
+                let map =
+                    match frames with
+                    | Some map -> map
+                    | None ->
+                        let map = Dictionary<int, Framebuffer>()
+                        frames <- Some map
+                        map
+                map.[s.NodeId] <- fb
+            | None -> ()
+        frames)
+
+// Validate the small EBML header's DocType; ffmpeg's Matroska demuxer itself also accepts MKV.
+let private isWebM (data: byte[]) count =
+    let mutable pos = 0
+    let readVint limit keepMarker =
+        if pos >= limit || data.[pos] = 0uy then -1L else
+        let mutable marker = 128
+        let mutable length = 1
+        while (int data.[pos] &&& marker) = 0 do
+            marker <- marker >>> 1
+            length <- length + 1
+        if length > limit - pos then -1L else
+        let mutable value = int64 (if keepMarker then int data.[pos] else int data.[pos] &&& (marker - 1))
+        for i in 1 .. length - 1 do
+            value <- (value <<< 8) ||| int64 data.[pos + i]
+        pos <- pos + length
+        value
+    let limit = min count 4096
+    if readVint limit true <> 0x1A45DFA3L then false else
+    let size = readVint limit false
+    if size < 0L || size > int64 (limit - pos) then false else
+    let finish = pos + int size
+    let mutable webm = false
+    while pos < finish && not webm do
+        let id = readVint finish true
+        let size = readVint finish false
+        if id < 0L || size < 0L || size > int64 (finish - pos) then pos <- finish
+        else
+            webm <- id = 0x4282L && size = 4L &&
+                    data.[pos] = 119uy && data.[pos + 1] = 101uy && data.[pos + 2] = 98uy && data.[pos + 3] = 109uy
+            pos <- pos + int size
+    webm
+
+let private stopProcess (proc: Process) =
+    try proc.Kill() with
+    | :? InvalidOperationException -> () // Already exited.
+    | :? Win32Exception when proc.HasExited -> ()
+
+let private duringIo (deadline: CancellationTokenSource) action =
+    deadline.CancelAfter(ioTimeoutMs)
+    try action()
+    finally deadline.CancelAfter(Timeout.Infinite)
+
+let private pipeInputArgs codecs =
+    [ "-loglevel"; "error"; "-max_alloc"; "33554432"; "-protocol_whitelist"; "pipe"
+      "-format_whitelist"; "matroska,webm"; "-codec_whitelist"; codecs
+      "-probesize"; "1048576"; "-analyzeduration"; "1000000"
+      "-threads"; "1"; "-max_pixels"; string maxSourcePixels; "-f"; "matroska" ]
+
+/// The helper gets no paths from the page. The demuxer, codecs and pipe protocol are
+/// pinned, and both the probe and decoder have OS-level address-space and CPU limits.
+let private withHelper limit executable args (close: CancellationToken) (data: byte[]) count readStderr run =
+    close.ThrowIfCancellationRequested()
+    let info = ProcessStartInfo(limit, UseShellExecute = false, RedirectStandardInput = true,
+                                RedirectStandardOutput = true, RedirectStandardError = true)
+    info.Environment.Remove("FFREPORT") |> ignore
+    for arg in [ "--as=805306368"; "--cpu=45"; "--nofile=64"; "--core=0"; "--"; executable ] do
+        info.ArgumentList.Add(arg)
+    for arg in args do info.ArgumentList.Add(arg)
+    use proc = Process.Start(info)
+    use deadline = new CancellationTokenSource()
+    use _timedKill = deadline.Token.Register(fun () -> stopProcess proc)
+    use _closeKill = close.Register(fun () -> stopProcess proc)
+    let inputWriter = proc.StandardInput
+    use output = proc.StandardOutput
+    use errors = proc.StandardError
+    let mutable discard = Task.CompletedTask
+    let mutable input = Task.CompletedTask
+    try
+        if not readStderr then discard <- errors.BaseStream.CopyToAsync(Stream.Null)
+        // ffprobe may finish before consuming all input. Its exit status and
+        // stdout, not a broken stdin pipe, determine whether it succeeded.
+        input <-
+            Task.Run(Action(fun () ->
+                // Close the owning writer, not just its borrowed BaseStream:
+                // even a write that fit in .NET's buffer must deliver EOF.
+                try
+                    use writer = inputWriter
+                    writer.BaseStream.Write(data, 0, count)
+                with :? IOException -> ()))
+        let result = run deadline output.BaseStream errors
+        if not (proc.WaitForExit(ioTimeoutMs)) || proc.ExitCode <> 0 || deadline.IsCancellationRequested then
+            invalidOp "Video helper failed"
+        result
+    finally
+        stopProcess proc
+        proc.WaitForExit(ioTimeoutMs) |> ignore
+        input.GetAwaiter().GetResult()
+        discard.GetAwaiter().GetResult()
+
+let private probe limit executable close data count sourceCadence =
+    let streamFields = "stream=codec_name,width,height,coded_width,coded_height"
+    let fields =
+        streamFields + (if sourceCadence then ",avg_frame_rate,r_frame_rate" else "") + ":stream_tags=alpha_mode:format=duration"
+    // ffprobe opens track contexts even with -select_streams, so it must
+    // recognize optional WebM Opus. Only video metadata leaves the probe.
+    let args = pipeInputArgs "vp9,opus" @ [ "-select_streams"; "v:0"; "-show_entries"; fields; "-of"; "json"; "pipe:0" ]
+    withHelper limit executable args close data count false (fun deadline output _ ->
+        let bytes = Array.zeroCreate<byte> 4096
+        let mutable used = 0
+        let mutable more = true
+        duringIo deadline (fun () ->
+            while more && used < bytes.Length do
+                let n = output.Read(bytes, used, bytes.Length - used)
+                more <- n > 0
+                used <- used + n)
+        if more then invalidOp "Excess video metadata"
+        use json = JsonDocument.Parse(ReadOnlyMemory(bytes, 0, used))
+        let root = json.RootElement
+        let streams = root.GetProperty("streams")
+        if streams.GetArrayLength() <> 1 then invalidOp "Missing video stream"
+        let video = streams.[0]
+        let w = video.GetProperty("width").GetInt32()
+        let h = video.GetProperty("height").GetInt32()
+        let cw = video.GetProperty("coded_width").GetInt32()
+        let ch = video.GetProperty("coded_height").GetInt32()
+        if video.GetProperty("codec_name").GetString() <> "vp9" ||
+           not (sourceSizeAllowed w h && sourceSizeAllowed cw ch) then
+            invalidOp "Unsupported VP9 stream"
+        let durationUs =
+            match root.GetProperty("format").TryGetProperty("duration") with
+            | true, value ->
+                match Double.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture) with
+                | true, seconds when Double.IsFinite(seconds) && seconds >= 0.0 && seconds <= float maxSeconds ->
+                    int64 (seconds * float usPerSecond)
+                | _ -> invalidOp "Unsupported video duration"
+            | _ -> 0L
+        let rate name =
+            match video.TryGetProperty(name: string) with
+            | true, v ->
+                let text = v.GetString()
+                let slash = text.IndexOf('/')
+                if slash < 0 then None
+                else
+                    match Int32.TryParse(text.AsSpan(0, slash)), Int32.TryParse(text.AsSpan(slash + 1)) with
+                    | (true, n), (true, d) when n > 0 && d > 0 -> Some (struct (n, d))
+                    | _ -> None
+            | _ -> None
+        let frameRate =
+            if sourceCadence then rate "avg_frame_rate" |> Option.orElseWith (fun () -> rate "r_frame_rate")
+            else None
+        let hasAlpha =
+            match video.TryGetProperty "tags" with
+            | true, tags ->
+                match tags.TryGetProperty "alpha_mode" with
+                | true, value -> value.GetString() = "1"
+                | _ -> false
+            | _ -> false
+        let fw, fh = outputSize w h
+        { Width = w; Height = h; FrameWidth = fw; FrameHeight = fh; DurationUs = durationUs; HasAlpha = hasAlpha
+          Rate = defaultArg frameRate (struct (0, 1)) })
+
+let private readPixels (output: Stream) (pixels: uint32[]) =
+    let bytes: Span<byte> = MemoryMarshal.AsBytes<uint32>(pixels.AsSpan())
+    let mutable used = 0
+    let mutable more = true
+    while more && used < bytes.Length do
+        let count = output.Read(bytes.Slice(used))
+        more <- count > 0
+        used <- used + count
+    if used <> 0 && used <> bytes.Length then invalidOp "Truncated video frame"
+    used > 0
+
+/// Wait with no subprocess I/O in flight. A paused session keeps its current
+/// frame and at most one upcoming frame; pipe backpressure stalls ffmpeg itself.
+let private waitUntil (s: VideoSession) (source: DirectSource) ptsUs =
+    let mutable due = false
+    while not s.Removed && not due do
+        if s.State <> Playing then Monitor.Wait(sessionsLock) |> ignore
+        elif source.ExternallyClocked then
+            if source.StepPending then due <- true
+            else Monitor.Wait(sessionsLock) |> ignore
+        else
+            let remaining = ptsUs - (s.PositionUs + nowUs() - s.PlayStartWallUs)
+            if remaining <= 0L then due <- true
+            else Monitor.Wait(sessionsLock, int ((remaining + 999L) / 1000L)) |> ignore
+    not s.Removed
+
+// ffmpeg writes and flushes one mux timestamp before each raw frame. Read the
+// two pipes in that order, with no I/O in flight while waiting for a step.
+let private readSourcePts (errors: StreamReader) =
+    let line = errors.ReadLine()
+    if isNull line then ValueNone
+    elif line.StartsWith("1/1000000 ", StringComparison.Ordinal) then
+        match Int64.TryParse(line.AsSpan(10), NumberStyles.None, CultureInfo.InvariantCulture) with
+        | true, pts -> ValueSome pts
+        | _ -> invalidOp "Invalid decoded video timestamp"
+    else invalidOp "Video helper did not report a microsecond timestamp"
+
+let private decodePass limit executable (s: VideoSession) (source: DirectSource) data count (media: VideoInfo) =
+    let w, h = media.FrameWidth, media.FrameHeight
+    let capture = source.UseSourceCadence
+    let filter =
+        if capture then $"scale={w}:{h},settb=AVTB,setpts=PTS-STARTPTS"
+        else $"fps={framesPerSecond}:start_time=0,scale={w}:{h}"
+    // The native VP9 decoder discards WebM's block-additional alpha. libvpx
+    // decodes it; convert its straight alpha to the renderer's premultiplied BGRA.
+    let codec, allowedCodecs, filter =
+        if media.HasAlpha then "libvpx-vp9", "vp9,libvpx-vp9", filter + ",format=gbrap,premultiply=inplace=1:planes=7"
+        else "vp9", "vp9", filter
+    let args =
+        [ "-nostdin"; "-xerror"; "-filter_threads"; "1" ] @ pipeInputArgs allowedCodecs @
+        // The probe already checked the metadata. Skip heuristic stream
+        // decoding and discard audio at the input as well as the output.
+        [ "-noautorotate"; "-nofind_stream_info"; "-an"; "-c:v"; codec; "-i"; "pipe:0"
+          "-map"; "0:v:0"; "-an"; "-sn"; "-dn"
+          "-map_metadata"; "-1"; "-vf"; filter; "-t"; string maxSeconds ] @
+        (if capture then [ "-fps_mode"; "passthrough"; "-enc_time_base"; "1:1000000"
+                           "-stats_mux_pre"; "pipe:2"; "-stats_mux_pre_fmt"; "{tb} {pts}" ] else []) @
+        [ "-threads"; "1"; "-pix_fmt"; "bgra"; "-c:v"; "rawvideo"; "-f"; "rawvideo"; "pipe:1" ]
+    withHelper limit executable args source.Closed.Token data count capture (fun deadline output errors ->
+        let mutable next = 0
+        let mutable more = true
+        let mutable lastPts = 0L
+        let mutable lastInterval = 0L
+        while more && (capture || next < maxSeconds * framesPerSecond) do
+            source.Closed.Token.ThrowIfCancellationRequested()
+            let decoded = duringIo deadline (fun () ->
+                let pts =
+                    if capture then readSourcePts errors
+                    else ValueSome (int64 next * usPerSecond / int64 framesPerSecond)
+                match pts with
+                | ValueSome ptsUs ->
+                    if ptsUs < lastPts || ptsUs >= int64 maxSeconds * usPerSecond then
+                        invalidOp "Invalid decoded video timestamp"
+                    let pixels = GC.AllocateUninitializedArray<uint32>(w * h)
+                    if readPixels output pixels then ValueSome (struct (ptsUs, pixels))
+                    elif capture then invalidOp "Missing decoded video pixels"
+                    else ValueNone
+                | ValueNone -> ValueNone)
+            more <- decoded.IsSome
+            match decoded with
+            | ValueNone -> ()
+            | ValueSome (struct (ptsUs, pixels)) ->
+                if next > 0 then lastInterval <- ptsUs - lastPts
+                lastPts <- ptsUs
+                let published = lock sessionsLock (fun () ->
+                    let first = s.Frame.IsNone
+                    // Initial preload is free; a loop's first frame uses a grant.
+                    if s.Removed || (not first && (next <> 0 || source.ExternallyClocked) && not (waitUntil s source ptsUs)) then false
+                    else
+                        if next = 0 then
+                            s.Width <- media.Width
+                            s.Height <- media.Height
+                            s.DurationUs <- media.DurationUs
+                            s.PositionUs <- 0L
+                            s.PlayStartWallUs <- nowUs()
+                            s.State <- if source.WantsPlay then Playing else Paused
+                        if source.ExternallyClocked then s.PositionUs <- ptsUs
+                        source.StepPending <- false
+                        s.Serial <- s.Serial + 1L
+                        s.FramePtsUs <- ptsUs
+                        s.Rate <- media.Rate
+                        s.Frame <- Some (Framebuffer.ofArray pixels w h)
+                        debugStats <- {
+                            debugStats with StreamMetadata = debugStats.StreamMetadata + (if first then 1 else 0)
+                                            DecodeFrames = debugStats.DecodeFrames + 1
+                                            LastWidth = w; LastHeight = h; LastNodeId = s.NodeId; LastPtsUs = ptsUs }
+                        true)
+                if published then signal source.OnChanged
+                else source.Closed.Token.ThrowIfCancellationRequested()
+                next <- next + 1
+        if next = 0 then invalidOp "Missing video frames"
+        if capture then
+            let struct (n, d) = media.Rate
+            let interval = if lastInterval > 0L then lastInterval elif n > 0 then usPerSecond * int64 d / int64 n else 1L
+            lastPts + interval
+        else int64 next * usPerSecond / int64 framesPerSecond)
+
+let private runDirect limit prober decoder (s: VideoSession) (source: DirectSource) data count =
+    try
+        try
+            let media = probe limit prober source.Closed.Token data count source.UseSourceCadence
+            let mutable replay = true
+            while replay do
+                let decodedUs = decodePass limit decoder s source data count media
+                let ended = lock sessionsLock (fun () ->
+                    let duration = if s.DurationUs > 0L then s.DurationUs else decodedUs
+                    s.DurationUs <- duration
+                    if not (waitUntil s source duration) then false
+                    elif source.Loop then
+                        if not source.ExternallyClocked then
+                            s.State <- Loading
+                            s.PositionUs <- 0L
+                        false
+                    else
+                        source.StepPending <- false
+                        s.State <- Ended
+                        s.PositionUs <- duration
+                        source.WantsPlay <- false
+                        true)
+                if ended then signal source.OnChanged
+                replay <- lock sessionsLock (fun () ->
+                    while not s.Removed && s.State = Ended do Monitor.Wait(sessionsLock) |> ignore
+                    not s.Removed)
+        with ex ->
+            let failed = lock sessionsLock (fun () ->
+                if s.Removed then false
+                else
+                    setError s
+                    true)
+            if failed then
+                eprintfn "[video] decode failed: %s" ex.Message
+                signal source.OnChanged
+    finally
+        lock sessionsLock (fun () -> liveWorkers <- liveWorkers - 1)
+
+/// Starts a direct-source session and takes ownership of the immutable input slice
+/// (no copy). All metadata/frame/terminal notifications belong to this document.
+let openVideoDirect sessionId nodeId (data: byte[]) count onChanged =
+    closeSession sessionId
+    let valid = count > 0 && count <= maxDirectSourceBytes && count <= data.Length && isWebM data count
+    let worker = lock sessionsLock (fun () ->
+        debugStats <- { debugStats with OpenStreamAttempts = debugStats.OpenStreamAttempts + 1; LastNodeId = nodeId }
+        match helpers with
+        | Some (limit, probe, decode) when valid && liveWorkers < maxDirectSessions ->
+            let source =
+                { Closed = new CancellationTokenSource(); OnChanged = onChanged; Loop = false; WantsPlay = false
+                  UseSourceCadence = externalClock; ExternallyClocked = externalClock; StepPending = false }
+            let s = newSession nodeId (Some source)
+            sessions.[sessionId] <- s
+            liveWorkers <- liveWorkers + 1
+            Some (Thread(ThreadStart(fun () -> runDirect limit probe decode s source data count),
+                         IsBackground = true, Name = "video-decode"))
+        | _ ->
+            let s = newSession nodeId None
+            setError s
+            sessions.[sessionId] <- s
+            None)
+    match worker with
+    | Some thread -> thread.Start()
+    | None -> signal onChanged

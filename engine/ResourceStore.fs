@@ -18,6 +18,7 @@ open System.Collections.Generic
 /// VM documents supply) and its quirks mode.
 type IframeDocument = {
     Dom: Dom.Node
+    EffectiveUrl: string
     Css: string
     Sheet: CssParser.StyleSheet option
     QuirksMode: int
@@ -57,8 +58,8 @@ type Store = {
     /// Absolute URL used when each image request was sent to the host.
     ImageUrls: Dictionary<string, string>
     Documents: Dictionary<string, DocumentState>
-    /// Pending image URLs whose intrinsic size an <img> layout actually needed.
-    /// Backgrounds, borders and posters are read only by paint.
+    /// Pending image URLs whose intrinsic size an <img> or video poster layout needed.
+    /// Backgrounds and borders are read only by paint.
     PendingIntrinsicSizes: HashSet<string>
     /// Pending intrinsic reads, including every ancestor cached under the read's owning root.
     /// IDs only: retaining DOM nodes here would keep detached document trees alive.
@@ -66,7 +67,10 @@ type Store = {
     /// Reads outside the owning document's scoped layout cannot safely be evicted by ID.
     IntrinsicUnknown: HashSet<string>
     CanvasFrames: Dictionary<int, DrawOp.ImageBitmap>
+    Canvases: CanvasBacking.Store
     VideoFrames: Dictionary<int, DrawOp.ImageBitmap>
+    /// Natural video dimensions; decoded paint frames may be downscaled.
+    VideoSizes: Dictionary<int, int * int>
     /// Set for a host with no resources (the oracle): every lookup fails with this reason.
     Offline: string option
     /// The base URL the host resolved the store's URLs against (VM documents key by the URL as
@@ -76,19 +80,23 @@ type Store = {
 
 let create () : Store =
     { Images = Dictionary(); ImageUrls = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
+      Canvases = CanvasBacking.create (); VideoSizes = Dictionary()
       PendingIntrinsicSizes = HashSet(); IntrinsicPaths = Dictionary(); IntrinsicUnknown = HashSet()
       Offline = None; Base = "" }
 
 /// A store in which every image and iframe fails with `reason`, and nothing is pending.
 let offline (reason: string) : Store =
     { Images = Dictionary(); ImageUrls = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
+      Canvases = CanvasBacking.create (); VideoSizes = Dictionary()
       PendingIntrinsicSizes = HashSet(); IntrinsicPaths = Dictionary(); IntrinsicUnknown = HashSet()
       Offline = Some reason; Base = "" }
 
 let mutable private current : Store = create ()
 
 /// Make `store` the one layout and paint read (a VM document installs its own at every entry).
-let install (store: Store) = current <- store
+let install (store: Store) =
+    current <- store
+    CanvasBacking.install store.Canvases
 
 /// The root belongs only to the synchronous layout call; never persist it in a Store.
 let mutable private layoutOwner: (Store * MutableDom.DomNode) option = None
@@ -282,7 +290,7 @@ let private noteIntrinsicSizeRead (url: string) (node: MutableDom.DomNode) =
         if not reachedRoot then store.IntrinsicUnknown.Add url |> ignore
     | _ -> current.IntrinsicUnknown.Add url |> ignore
 
-/// The intrinsic size an <img> layout requested. Unlike paint and the previous-pass retry,
+/// The intrinsic size that a replaced element's layout requested. Unlike paint and retry,
 /// this lookup records that a pending response may change the box's dimensions.
 let imageSizeForLayout (url: string) (node: MutableDom.DomNode) : (int * int) option =
     match image url with
@@ -329,7 +337,9 @@ let pendingDocuments (store: Store) : string list =
     store.Documents.Keys |> Seq.toList
     |> List.filter (fun url -> match store.Documents.[url] with DocumentPending -> true | _ -> false)
 
-let hasPending (store: Store) = not (pendingImages store).IsEmpty || not (pendingDocuments store).IsEmpty
+let hasPending (store: Store) =
+    (store.Images |> Seq.exists (fun entry -> match entry.Value with ImagePending -> true | _ -> false))
+    || (store.Documents |> Seq.exists (fun entry -> match entry.Value with DocumentPending -> true | _ -> false))
 
 /// A completed image load.
 let deliverImage (store: Store) (url: string) (completion: ImageCompletion) =
@@ -351,7 +361,7 @@ let deliverDocument (store: Store) (url: string) (response: Result<string, strin
         match response with
         | Ok html ->
             let dom = HtmlParser.parse html
-            DocumentReady { Dom = dom; Css = extractStyleText dom |> String.concat "\n"; Sheet = None; QuirksMode = 0 }
+            DocumentReady { Dom = dom; EffectiveUrl = url; Css = extractStyleText dom |> String.concat "\n"; Sheet = None; QuirksMode = 0 }
         | Error reason -> DocumentFailed reason
     store.Documents.[url] <- state
 
@@ -375,9 +385,18 @@ let setVideoFrames (store: Store) (frames: (int * DrawOp.ImageBitmap) list) =
 let canvasFrame (node: int) : DrawOp.ImageBitmap option =
     match current.CanvasFrames.TryGetValue node with
     | true, frame -> Some frame
-    | _ -> None
+    | _ -> CanvasBacking.frame current.Canvases node
 
 let videoFrame (node: int) : DrawOp.ImageBitmap option =
     match current.VideoFrames.TryGetValue node with
     | true, frame -> Some frame
     | _ -> None
+
+/// Layout uses source dimensions, not the frame dimensions selected by the decoder.
+let videoSize (node: int) =
+    match current.VideoSizes.TryGetValue node with
+    | true, size -> Some size
+    | _ ->
+        match videoFrame node with
+        | Some frame when frame.W > 0 && frame.H > 0 -> Some (frame.W, frame.H)
+        | _ -> None

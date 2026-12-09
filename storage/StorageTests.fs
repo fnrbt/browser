@@ -892,6 +892,211 @@ let private runBenchmarks () =
         getCookies jar "http://site5.example.com/page" false false |> ignore)
 
 // =============================================================================
+// IdbLog tests
+// =============================================================================
+
+let private withIdbDir (f: string -> bool * string) : bool * string =
+    let dir = IO.Path.Combine(IO.Path.GetTempPath(), "idblog-test-" + Guid.NewGuid().ToString("N"))
+    IO.Directory.CreateDirectory dir |> ignore
+    try f dir
+    finally (try IO.Directory.Delete(dir, true) with _ -> ())
+
+let private idbStoreDef n : IdbLog.StoreDef = { Name = n; KeyPath = IdbLog.NoPath; AutoIncrement = false }
+
+let private idbValue (db: IdbLog.Database) store key =
+    IdbLog.state db
+    |> fun s -> Map.tryFind store s.Stores
+    |> Option.bind (fun st -> BPlusTree.tryFind key st.Records)
+
+let private idbCount (db: IdbLog.Database) store =
+    match Map.tryFind store (IdbLog.state db).Stores with
+    | Some st -> st.Records.Count
+    | None -> -1
+
+let private testIdbLogRestart () =
+    test "IdbLog: versionchange and put survive restart" (fun () ->
+        withIdbDir (fun dir ->
+            let s = "excalidraw-library-store"
+            let bytes = [| 1uy; 2uy; 3uy; 255uy |]
+            let db = IdbLog.openOrCreate dir "https://excalidraw.com" "excalidraw-db"
+            IdbLog.commit db [ IdbLog.SetVersion 1L; IdbLog.CreateStore (idbStoreDef s) ]
+            IdbLog.commit db [ IdbLog.Put (s, StringKey "libraryData", bytes) ]
+            IdbLog.close db
+            let db2 = IdbLog.openOrCreate dir "https://excalidraw.com" "excalidraw-db"
+            let ok = (IdbLog.state db2).Version = 1L && idbValue db2 s (StringKey "libraryData") = Some bytes
+            IdbLog.close db2
+            ok, "state not restored"))
+
+let private testIdbLogTwoCommits () =
+    test "IdbLog: two commits on a new database" (fun () ->
+        withIdbDir (fun dir ->
+            let db = IdbLog.openOrCreate dir "o" "d"
+            IdbLog.commit db [ IdbLog.SetVersion 1L; IdbLog.CreateStore (idbStoreDef "s") ]
+            IdbLog.commit db [ IdbLog.Put ("s", NumberKey 1.0, [| 1uy |]) ]
+            IdbLog.commit db [ IdbLog.Put ("s", NumberKey 2.0, [| 2uy |]) ]
+            IdbLog.close db
+            let db2 = IdbLog.openOrCreate dir "o" "d"
+            let ok = idbCount db2 "s" = 2 && idbValue db2 "s" (NumberKey 2.0) = Some [| 2uy |]
+            IdbLog.close db2
+            ok, "records missing"))
+
+let private testIdbLogTornTail () =
+    test "IdbLog: torn tail is cut and the log stays usable" (fun () ->
+        withIdbDir (fun dir ->
+            let path = IdbLog.pathFor dir "o" "d"
+            let db = IdbLog.openOrCreate dir "o" "d"
+            IdbLog.commit db [ IdbLog.SetVersion 1L; IdbLog.CreateStore (idbStoreDef "s") ]
+            IdbLog.commit db [ IdbLog.Put ("s", StringKey "a", [| 1uy |]) ]
+            let goodLen = IO.FileInfo(path).Length
+            IdbLog.commit db [ IdbLog.Put ("s", StringKey "b", Array.zeroCreate 100) ]
+            let fullLen = IO.FileInfo(path).Length
+            IdbLog.close db
+            // cut the last record in half
+            (use fs = new IO.FileStream(path, IO.FileMode.Open) in fs.SetLength((goodLen + fullLen) / 2L))
+            let db2 = IdbLog.openOrCreate dir "o" "d"
+            let a = idbCount db2 "s" = 1 && IO.FileInfo(path).Length = goodLen
+            IdbLog.commit db2 [ IdbLog.Put ("s", StringKey "c", [| 3uy |]) ]
+            IdbLog.close db2
+            // append garbage
+            (use fs = new IO.FileStream(path, IO.FileMode.Append) in fs.Write([| 9uy; 9uy; 9uy; 9uy; 9uy; 9uy; 9uy |], 0, 7))
+            let db3 = IdbLog.openOrCreate dir "o" "d"
+            let b = idbCount db3 "s" = 2 && idbValue db3 "s" (StringKey "c") = Some [| 3uy |]
+            IdbLog.commit db3 [ IdbLog.Put ("s", StringKey "d", [| 4uy |]) ]
+            IdbLog.close db3
+            let db4 = IdbLog.openOrCreate dir "o" "d"
+            let c = idbCount db4 "s" = 3
+            IdbLog.close db4
+            a && b && c, sprintf "cut=%b garbage=%b after=%b" a b c))
+
+let private testIdbLogDeletes () =
+    test "IdbLog: DeleteStore, DeleteRange and Clear persist" (fun () ->
+        withIdbDir (fun dir ->
+            let db = IdbLog.openOrCreate dir "o" "d"
+            IdbLog.commit db
+                [ IdbLog.SetVersion 1L
+                  IdbLog.CreateStore (idbStoreDef "a")
+                  IdbLog.CreateStore (idbStoreDef "b")
+                  IdbLog.CreateStore (idbStoreDef "c") ]
+            IdbLog.commit db
+                [ for i in 1 .. 10 do
+                      yield IdbLog.Put ("a", NumberKey (float i), [| byte i |])
+                      yield IdbLog.Put ("b", NumberKey (float i), [| byte i |]) ]
+            IdbLog.commit db
+                [ IdbLog.DeleteRange ("a", Bound (NumberKey 3.0, NumberKey 6.0, false, true))
+                  IdbLog.Clear "b"
+                  IdbLog.DeleteStore "c" ]
+            IdbLog.close db
+            let db2 = IdbLog.openOrCreate dir "o" "d"
+            let st = IdbLog.state db2
+            let ok =
+                idbCount db2 "a" = 7 && idbValue db2 "a" (NumberKey 6.0) = Some [| 6uy |]
+                && idbValue db2 "a" (NumberKey 4.0) = None
+                && idbCount db2 "b" = 0 && not (Map.containsKey "c" st.Stores)
+            IdbLog.close db2
+            ok, "deletes not persisted"))
+
+let private testIdbLogAutoIncrement () =
+    test "IdbLog: key generator persists" (fun () ->
+        withIdbDir (fun dir ->
+            let def : IdbLog.StoreDef = { Name = "s"; KeyPath = IdbLog.NoPath; AutoIncrement = true }
+            let db = IdbLog.openOrCreate dir "o" "d"
+            IdbLog.commit db [ IdbLog.SetVersion 1L; IdbLog.CreateStore def ]
+            let n0 = (IdbLog.state db).Stores.["s"].NextKey
+            IdbLog.commit db [ IdbLog.Put ("s", NumberKey 10.5, [||]) ]
+            let n1 = (IdbLog.state db).Stores.["s"].NextKey
+            IdbLog.commit db [ IdbLog.Put ("s", NumberKey 3.0, [||]) ]
+            let n2 = (IdbLog.state db).Stores.["s"].NextKey
+            IdbLog.close db
+            let db2 = IdbLog.openOrCreate dir "o" "d"
+            let n3 = (IdbLog.state db2).Stores.["s"].NextKey
+            IdbLog.commit db2 [ IdbLog.SetNextKey ("s", 42.0) ]
+            IdbLog.close db2
+            let db3 = IdbLog.openOrCreate dir "o" "d"
+            let n4 = (IdbLog.state db3).Stores.["s"].NextKey
+            IdbLog.close db3
+            (n0, n1, n2, n3, n4) = (1.0, 11.0, 11.0, 11.0, 42.0), sprintf "%A" (n0, n1, n2, n3, n4)))
+
+let private testIdbLogCompact () =
+    test "IdbLog: compact keeps state and shrinks the file" (fun () ->
+        withIdbDir (fun dir ->
+            let path = IdbLog.pathFor dir "o" "d"
+            let db = IdbLog.openOrCreate dir "o" "d"
+            IdbLog.commit db [ IdbLog.SetVersion 2L; IdbLog.CreateStore { Name = "s"; KeyPath = IdbLog.PathsOf [ "a"; "b" ]; AutoIncrement = true } ]
+            IdbLog.commit db [ IdbLog.Put ("s", StringKey "keep", [| 7uy |]) ]
+            for i in 1 .. 200 do
+                IdbLog.commit db [ IdbLog.Put ("s", StringKey "k", Array.create 100 (byte i)) ]
+            let before = IO.FileInfo(path).Length
+            let stateBefore = IdbLog.state db
+            IdbLog.compact db
+            let after = IO.FileInfo(path).Length
+            IdbLog.commit db [ IdbLog.Put ("s", StringKey "post", [| 1uy |]) ]
+            IdbLog.close db
+            let db2 = IdbLog.openOrCreate dir "o" "d"
+            let st = IdbLog.state db2
+            let same =
+                st.Version = stateBefore.Version
+                && st.Stores.["s"].Def = stateBefore.Stores.["s"].Def
+                && idbCount db2 "s" = 3
+                && idbValue db2 "s" (StringKey "k") = Some (Array.create 100 200uy)
+            IdbLog.close db2
+            same && after < before / 10L, sprintf "same=%b before=%d after=%d" same before after))
+
+let private testIdbLogFailedCommit () =
+    test "IdbLog: failing op leaves state and file unchanged" (fun () ->
+        withIdbDir (fun dir ->
+            let path = IdbLog.pathFor dir "o" "d"
+            let db = IdbLog.openOrCreate dir "o" "d"
+            IdbLog.commit db [ IdbLog.SetVersion 1L; IdbLog.CreateStore (idbStoreDef "s") ]
+            let len = IO.FileInfo(path).Length
+            let before = IdbLog.state db
+            let raised =
+                try
+                    IdbLog.commit db [ IdbLog.Put ("s", StringKey "x", [| 1uy |]); IdbLog.Put ("missing", StringKey "y", [||]) ]
+                    false
+                with _ -> true
+            let dup = try IdbLog.commit db [ IdbLog.CreateStore (idbStoreDef "s") ]; false with _ -> true
+            let ok = raised && dup && IO.FileInfo(path).Length = len && obj.ReferenceEquals(IdbLog.state db, before) && idbCount db "s" = 0
+            IdbLog.close db
+            ok, "state or file changed"))
+
+let private testIdbLogListDelete () =
+    test "IdbLog: list and delete" (fun () ->
+        withIdbDir (fun dir ->
+            let a = IdbLog.openOrCreate dir "o1" "alpha"
+            IdbLog.commit a [ IdbLog.SetVersion 3L ]
+            let b = IdbLog.openOrCreate dir "o1" "beta"
+            IdbLog.commit b [ IdbLog.SetVersion 5L ]
+            let other = IdbLog.list dir "o2"
+            let l1 = IdbLog.list dir "o1" |> List.sort
+            IdbLog.close a
+            IdbLog.close b
+            IdbLog.delete dir "o1" "alpha"
+            let l2 = IdbLog.list dir "o1"
+            let ok =
+                l1 = [ ("alpha", 3L); ("beta", 5L) ] && other = []
+                && l2 = [ ("beta", 5L) ] && not (IdbLog.exists dir "o1" "alpha") && IdbLog.exists dir "o1" "beta"
+            ok, sprintf "%A %A %A" l1 other l2))
+
+let private testIdbLogOddNames () =
+    test "IdbLog: quotes, commas, slashes and non-ASCII names" (fun () ->
+        withIdbDir (fun dir ->
+            let origin = "https://exa\"mple,é.com:8080/../x"
+            let dbName = "my \"db\", ../sl/ash é中\U0001F600"
+            let store = "st\"or,e/ü"
+            let db = IdbLog.openOrCreate dir origin dbName
+            IdbLog.commit db [ IdbLog.SetVersion 1L; IdbLog.CreateStore (idbStoreDef store) ]
+            IdbLog.commit db [ IdbLog.Put (store, StringKey "k\"é,/", [| 5uy |]) ]
+            IdbLog.close db
+            let db2 = IdbLog.openOrCreate dir origin dbName
+            let ok =
+                IdbLog.name db2 = dbName
+                && idbValue db2 store (StringKey "k\"é,/") = Some [| 5uy |]
+                && IdbLog.list dir origin = [ (dbName, 1L) ]
+            IdbLog.close db2
+            let wrongName = try (IdbLog.openOrCreate dir origin dbName |> IdbLog.close); true with _ -> false
+            ok && wrongName, "names not preserved"))
+
+// =============================================================================
 // Runner
 // =============================================================================
 
@@ -975,6 +1180,19 @@ let runAll () : bool =
     testIndexedDbTransaction()
     testIndexedDbCursor()
     testIndexedDbAbort()
+
+    printfn ""
+    printfn "IdbLog"
+    printfn "------"
+    testIdbLogRestart()
+    testIdbLogTwoCommits()
+    testIdbLogTornTail()
+    testIdbLogDeletes()
+    testIdbLogAutoIncrement()
+    testIdbLogCompact()
+    testIdbLogFailedCommit()
+    testIdbLogListDelete()
+    testIdbLogOddNames()
 
     runBenchmarks()
 

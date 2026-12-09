@@ -12,6 +12,12 @@ let StaticOracleRequest = 0
 /// Max specs per system-font query. Larger pending sets are sent in order in chunks.
 let maxFontMatchBatch = 64
 
+/// OS entropy is a local native operation in the process hosting the VM.
+[<Literal>]
+let RandomBytesQuery = 204
+[<Literal>]
+let MaxRandomBytes = 65536
+
 /// A bounded cursor over a reusable chunk. The sink consumes the first count bytes synchronously;
 /// it must not retain the chunk because the next write reuses it.
 type Writer =
@@ -204,9 +210,10 @@ type InputEvent =
     | PointerLeave
     | Blur
     | KeyDown of string * bool * bool
+    | KeyUp of string * bool * bool
     | CopySelection
     | LinkAt of float * float
-    | Wheel of float * float * float
+    | Wheel of x: float * y: float * deltaX: float * deltaY: float
     /// Paste of the clipboard's text into the focused element.
     | Paste of string
     /// Files dropped at a point: name, type and bytes of each.
@@ -232,12 +239,13 @@ let writeInputEvent (w: Writer) event =
     | KeyDown (key, shift, ctrl) -> w.Byte 5; writeString w key; writeBool w shift; writeBool w ctrl
     | CopySelection -> w.Byte 6
     | LinkAt (x, y) -> w.Byte 7; writeFloat w x; writeFloat w y
-    | Wheel (x, y, dy) -> w.Byte 8; writeFloat w x; writeFloat w y; writeFloat w dy
+    | Wheel (x, y, dx, dy) -> w.Byte 8; writeFloat w x; writeFloat w y; writeFloat w dx; writeFloat w dy
     | Paste text -> w.Byte 9; writeString w text
     | DropFiles (x, y, files) ->
         w.Byte 10; writeFloat w x; writeFloat w y; writeInt w files.Length
         for (name, fileType, bytes) in files do
             writeString w name; writeString w fileType; writeInt w bytes.Length; writeBytes w bytes 0 bytes.Length
+    | KeyUp (key, shift, ctrl) -> w.Byte 11; writeString w key; writeBool w shift; writeBool w ctrl
 
 let private readByteArray (r: Reader) =
     let length = readInt r
@@ -255,7 +263,7 @@ let readInputEvent (r: Reader) =
     | 5 -> KeyDown (readString r, readBool r, readBool r)
     | 6 -> CopySelection
     | 7 -> LinkAt (readFloat r, readFloat r)
-    | 8 -> Wheel (readFloat r, readFloat r, readFloat r)
+    | 8 -> Wheel (readFloat r, readFloat r, readFloat r, readFloat r)
     | 9 -> Paste (readString r)
     | 10 ->
         let x = readFloat r
@@ -263,6 +271,7 @@ let readInputEvent (r: Reader) =
         let count = readInt r
         let files = [ for _ in 1 .. count -> (let name = readString r in let fileType = readString r in name, fileType, readByteArray r) ]
         DropFiles (x, y, files)
+    | 11 -> KeyUp (readString r, readBool r, readBool r)
     | _ -> failwith "Invalid input event"
 
 let writeInputResult w (r: InputResult) =

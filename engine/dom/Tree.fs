@@ -38,7 +38,7 @@ let private hierarchy<'T> (message: string) : 'T = Binding.throwDomException<'T>
 
 /// Steps 1, 2, 4, 5 and 6 of "ensure pre-insertion validity", shared with "replace";
 /// `replacing` is the child a replace removes.
-let private checkInsertion (operation: string) (node: DomNode) (parent: DomNode) (replacing: DomNode option) =
+let private checkInsertion (operation: string) (node: DomNode) (parent: DomNode) (reference: DomNode option) (replacing: DomNode option) =
     let fail message = hierarchy<unit> ("Failed to execute '" + operation + "' on 'Node': " + message)
     let parentKind = nodeKind parent
     if parentKind <> 9 && parentKind <> 11 && parentKind <> 1 then
@@ -46,22 +46,40 @@ let private checkInsertion (operation: string) (node: DomNode) (parent: DomNode)
     if isHostIncludingInclusiveAncestor node parent then
         fail "The new child element contains the parent."
     let kind = nodeKind node
-    if kind = 9 || isShadowRoot node || not (kind = 1 || kind = 11 || isCharacterData node) then
+    if kind = 10 && parentKind <> 9 then fail "A doctype may only be inserted in a document."
+    if kind = 9 || isShadowRoot node || not (kind = 1 || kind = 10 || kind = 11 || isCharacterData node) then
         fail "The node type may not be inserted here."
     if parentKind = 9 then
         match node.kind with
         | TextNode _ -> fail "Nodes of type '#text' may not be inserted inside nodes of type '#document'."
         | _ -> ()
-        let otherElements =
-            parent.children |> List.filter (fun c -> nodeKind c = 1 && not (replacing |> Option.exists (fun r -> obj.ReferenceEquals(r, c))))
-        if kind = 11 then
+        let cutoff = if reference.IsSome then reference else replacing
+        let mutable before = true
+        let mutable elementBefore = false
+        let mutable otherElement = false
+        let mutable doctypeAtOrAfter = false
+        let mutable otherDoctype = false
+        let mutable current = parent.firstChild
+        while current.IsSome do
+            let child = current.Value
+            if cutoff.IsSome && obj.ReferenceEquals(cutoff.Value, child) then before <- false
+            if replacing.IsNone || not (obj.ReferenceEquals(replacing.Value, child)) then
+                match nodeKind child with
+                | 1 -> otherElement <- true; elementBefore <- before || elementBefore
+                | 10 -> otherDoctype <- true; doctypeAtOrAfter <- not before || doctypeAtOrAfter
+                | _ -> ()
+            current <- child.nextSibling
+        if kind = 10 then
+            if otherDoctype then fail "Only one doctype on a document is allowed."
+            if elementBefore then fail "A doctype must precede the document element."
+        elif kind = 11 then
             let elements = node.children |> List.filter (fun c -> nodeKind c = 1) |> List.length
             if elements > 1 || node.children |> List.exists (fun c -> nodeKind c = 3) then
                 fail "Only one element on document allowed."
-            if elements = 1 && not otherElements.IsEmpty then
-                fail "Only one element on document allowed."
-        elif kind = 1 && not otherElements.IsEmpty then
-            fail "Only one element on document allowed."
+            if elements = 1 && (otherElement || doctypeAtOrAfter) then
+                fail "The document element must be unique and follow the doctype."
+        elif kind = 1 && (otherElement || doctypeAtOrAfter) then
+            fail "The document element must be unique and follow the doctype."
 
 /// "Ensure pre-insertion validity".
 let ensurePreInsertionValidity (operation: string) (node: DomNode) (parent: DomNode) (child: DomNode option) =
@@ -75,7 +93,7 @@ let ensurePreInsertionValidity (operation: string) (node: DomNode) (parent: DomN
         Binding.throwDomException<unit> "NotFoundError"
             ("Failed to execute '" + operation + "' on 'Node': The node before which the new node is to be inserted is not a child of this node.")
     | _ -> ()
-    checkInsertion operation node parent None
+    checkInsertion operation node parent child None
 
 /// Scripts in nodes inserted into the live document run; a script whose text changed is
 /// reconsidered.
@@ -141,7 +159,7 @@ let replace (ctx: VmDom.Context) (child: DomNode) (node: DomNode) (parent: DomNo
     if not (isChild parent child) then
         Binding.throwDomException<unit> "NotFoundError"
             "Failed to execute 'replaceChild' on 'Node': The node to be replaced is not a child of this node."
-    checkInsertion "replaceChild" node parent (Some child)
+    checkInsertion "replaceChild" node parent None (Some child)
     let reference =
         match child.nextSibling with
         | Some next when obj.ReferenceEquals(next, node) -> node.nextSibling

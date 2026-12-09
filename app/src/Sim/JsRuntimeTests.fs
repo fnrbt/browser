@@ -2802,6 +2802,10 @@ let runAll () =
         "var url = '//www.google.com/js/th/hf.js'; url.toString() + '|' + String.prototype.toString.call(url) + '|' + String.prototype.valueOf.call(url)"
         "//www.google.com/js/th/hf.js|//www.google.com/js/th/hf.js|//www.google.com/js/th/hf.js"
 
+    testStrictBaselineV4 "strict v4 localeCompare collates strings and coerces operands"
+        "var a=['Z','a','A','z'].sort((x,y)=>x.localeCompare(y)); var left={toString(){a.push('left');return 'é';}},right={toString(){a.push('right');return 'e\\u0301';}}; var equal=String.prototype.localeCompare.call(left,right); var rejected=false; try { String.prototype.localeCompare.call(null,right); } catch(e) { rejected=e instanceof TypeError; } a.join(',')+':'+equal+':'+rejected"
+        "a,A,z,Z,left,right:0:true"
+
     testStrictBaselineV4 "strict v4 strings preserve length past 64k"
         "var chunk=''; for(var j=0;j<1024;j=j+1) chunk+='b'; var s='start:'; for(var i=0;i<128;i=i+1) s+=chunk; s+=':end'; [s.length, s.slice(0,6), s.slice(s.length-4), s.charCodeAt(70000)].join(':')"
         "131082:start:::end:98"
@@ -3433,10 +3437,10 @@ let runAll () =
         "__combo_any_member"
         "y"
 
-    testStrictBaselineV4GlobalAfterRun "strict v4 dynamic import wrapper stays jit-owned"
-        "globalThis.__strict_dynamic_import = 'unset'; import('placeholder').then(function(v) { globalThis.__strict_dynamic_import = v === undefined ? 'resolved' : 'unexpected'; });"
+    testStrictBaselineV4GlobalAfterRun "strict v4 dynamic import rejects without a host loader"
+        "globalThis.__strict_dynamic_import = 'unset'; import('placeholder').then(function() { globalThis.__strict_dynamic_import = 'unexpected'; }, function(error) { globalThis.__strict_dynamic_import = error instanceof TypeError ? 'rejected' : String(error); });"
         "__strict_dynamic_import"
-        "resolved"
+        "rejected"
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

@@ -20,8 +20,9 @@ let private expectNumber label expected (actual: int64) =
 let private num n = ELiteral(LNumber(float n))
 let private call f args = ECall(f,None,args,Plain,false)
 let private fn id parameters body : FuncDef =
-    { FuncId = id; Name = None; InferredName = None; SelfBinding = None; Kind = Ordinary
+    { FuncId = id; Name = None; InferredName = None; SelfBinding = None; CalleeBinding = None; Kind = Ordinary
       Parameters = parameters; RestParameter = None; Body = body; PrologueLength = 0; IsStrict = true
+      IsArrow = false; IsMethod = false
       FormalLength = parameters.Length; SourceId = -1; SourceStart = 0; SourceEnd = 0 }
 let private script body : Program =
     { Kind = Script; IsStrict = true; ScriptLexicalDecls = []; SyntheticLocals = []; Body = body }

@@ -452,6 +452,13 @@ let main argv =
             eprintfn "Usage: browser --engine-document-worker-test"
             exit 2
         exit (if App.Sim.EngineVmTests.runWorkerTests() then 0 else 1)
+    if argv.Length > 0 && argv.[0] = "--engine-video-playback-test" then
+        if argv.Length <> 1 then
+            eprintfn "Usage: browser --engine-video-playback-test"
+            exit 2
+        exit (if App.Sim.EngineVmTests.runVideoPlaybackTest() then 0 else 1)
+    if argv.Length = 1 && argv.[0] = "--engine-video-capture-test" then
+        exit (if App.Sim.EngineVmTests.runVideoCaptureTest() then 0 else 1)
     // Browser runs and the suites that drive pages use the VM; the JS engine's own suites and
     // tools (conformance, jsruntime, the GC gates, snapshots) need no page engine.
     let pageCommand =
@@ -540,18 +547,32 @@ let main argv =
         if result = "41:7:9:41:104:undefined:public:88:public-fn" then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--world-checkpoint-test" then
         if App.Sim.JsRuntimeTests.runWorldCheckpointOnly() then 0 else 1
+    elif argv.Length = 2 && argv.[0] = "--engine-vm-dom-test" && argv.[1] = "canvas" then
+        if App.Sim.EngineVmTests.runCanvas() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--engine-vm-dom-test" then
         let bindings = App.Sim.EngineVmTests.runDomBindings()
         let events = App.Sim.EngineVmTests.runDomEvents()
         let forms = App.Sim.EngineVmTests.runFormSubmission()
         let controls = App.Sim.EngineVmTests.runFormControls()
         if bindings && events && forms && controls then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--indexeddb-test" then
+        if App.Sim.IndexedDbTests.run() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--engine-vm-sibling-test" then
         if App.Sim.EngineVmTests.runSiblingWalks() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--engine-vm-lifecycle-test" then
         let ok =
-            if argv.Length = 2 && argv.[1] = "location" then App.Sim.EngineVmTests.runLocationComponents()
-            else App.Sim.EngineVmTests.run()
+            if argv.Length <> 2 then App.Sim.EngineVmTests.run()
+            else
+                match argv.[1] with
+                | "location" -> App.Sim.EngineVmTests.runLocationComponents()
+                | "dynamic-import" -> App.Sim.EngineVmTests.runDynamicModuleImport()
+                | "keyboard-target" -> App.Sim.EngineVmTests.runKeyboardTarget()
+                | "pointer-drag" -> App.Sim.EngineVmTests.runPointerDrag()
+                | "device-pixel-ratio" -> App.Sim.EngineVmTests.runDevicePixelRatio()
+                | "canvas-pixels" -> App.Sim.EngineVmTests.runCanvasPixels()
+                | "crypto" -> App.Sim.EngineVmTests.runCrypto()
+                | "font-loading" -> App.Sim.EngineVmTests.runFontLoading()
+                | _ -> App.Sim.EngineVmTests.run()
         if ok then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--engine-vm-replay-test" then
         if App.Sim.EngineVmTests.runReplay() then 0 else 1

@@ -99,8 +99,11 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                 if ready then notify()), TaskContinuationOptions.ExecuteSynchronously) |> ignore)
 
     member _.ResolveImage(handle: int) = host.ResolveImage(handle)
+    member _.HasVideoFrame = host.HasVideoFrame
     member _.HasPendingWork =
-        lock gate (fun () -> disposed = 0 && (completed.Count > 0 || sockets.TryPeekEvent().IsSome || rtc.HasPendingEvents || host.HasReadyScriptFetches))
+        lock gate (fun () ->
+            disposed = 0 && (completed.Count > 0 || sockets.TryPeekEvent().IsSome || rtc.HasPendingEvents
+                             || host.HasReadyScriptFetches || host.HasReadyWebFonts || host.HasReadyMedia))
 
     member _.HandleAsync(payload: byte[], cancellationToken: CancellationToken) : Task<byte[]> =
         try
@@ -124,7 +127,10 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             let url = W.readString r
                             let bytes =
                                 match inputs with
-                                | Some replay -> (replay.ReadResource url).Bytes
+                                | Some replay ->
+                                    let response = replay.ReadResource url
+                                    if response.Status < 200 || response.Status >= 300 then failwithf "HTTP %d for %s" response.Status url
+                                    response.Bytes
                                 | None ->
                                     let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url cancellation.Token
                                     bytes

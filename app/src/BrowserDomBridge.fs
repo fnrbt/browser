@@ -193,8 +193,13 @@ let private hostNowMs () : int64 =
 let private fetchDocumentString (url: string) =
     match nativeServices, replayInputs with
     | Some services, _ -> System.Text.Encoding.UTF8.GetString(services.ReadResource url)
-    | None, Some inputs -> System.Text.Encoding.UTF8.GetString((inputs.ReadResource url).Bytes)
-    | None, None -> Browser.NetworkService.fetchString url
+    | None, Some inputs ->
+        let response = inputs.ReadResource url
+        if response.Status < 200 || response.Status >= 300 then failwithf "HTTP %d for %s" response.Status url
+        System.Text.Encoding.UTF8.GetString response.Bytes
+    | None, None ->
+        let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url System.Threading.CancellationToken.None
+        System.Text.Encoding.UTF8.GetString bytes
 
 let private wakeHostWait () : unit =
     try hostWaitWake.Set() |> ignore
@@ -728,6 +733,23 @@ let resolveModuleSpecifier (importMap: Browser.ImportMap.ImportMap) (record: Bro
     | Ok url -> url
     | Error message -> failwith message
 
+type ModuleLoadState = private {
+    PreparedGraphs: Dictionary<int, string option * Js.Compile.ModuleLoader.ResolvedModule list>
+    PreparedEntries: Dictionary<int, nativeint>
+    CompiledEntries: Dictionary<string, nativeint>
+    Sources: Dictionary<string, string>
+    ResolvedModules: ResizeArray<Browser.ImportMap.ResolvedRecord>
+}
+
+let private freshModuleLoadState () =
+    { PreparedGraphs = Dictionary()
+      PreparedEntries = Dictionary()
+      CompiledEntries = Dictionary(StringComparer.Ordinal)
+      Sources = Dictionary(StringComparer.Ordinal)
+      ResolvedModules = ResizeArray() }
+
+let mutable private moduleLoadState = freshModuleLoadState ()
+
 let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerManagedHostBuiltin jit "browser_buffer_from_string"
         [ Js.Compile.Compile.HostArg.Ref ] Js.Compile.Compile.HostResult.Smi
@@ -801,48 +823,81 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
         (Js.Program.compilePageScriptForNativeExecution jit)
         (fun () -> Js.Program.beginBaselineExecutionTimeout "native-classic-script")
         Js.Program.endBaselineExecutionTimeout
-    let preparedGraphs = Dictionary<int, Js.Compile.ModuleLoader.ResolvedModule list>()
     // The resolved-module-set entries of the graphs resolved since the VM document last took
     // them (HostDom.takeResolvedModules): it keeps the set and merges later import maps with it.
-    let resolvedModules = ResizeArray<Browser.ImportMap.ResolvedRecord>()
     Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_take_resolved_modules"
         (Js.Compile.Compile.DomNullaryDelegate(fun () ->
-            let text = Browser.ImportMap.serializeRecords (List.ofSeq resolvedModules)
-            resolvedModules.Clear()
+            let text = Browser.ImportMap.serializeRecords (List.ofSeq moduleLoadState.ResolvedModules)
+            moduleLoadState.ResolvedModules.Clear()
             let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer (System.Text.Encoding.UTF8.GetBytes text)
             int64 (Browser.SharedMemory.createImmutableBufferChain [ segmentId ])))
-    Js.Compile.Compile.registerModuleGraphProvider jit
-        (fun chainId ->
-            if chainId <= 0 then None
+    let readRequest chainId parse =
+        match takeScriptSource chainId with
+        | None -> None
+        | Some text ->
+            let first = text.IndexOf('\n')
+            let second = if first < 0 then -1 else text.IndexOf('\n', first + 1)
+            let third = if second < 0 then -1 else text.IndexOf('\n', second + 1)
+            if third < 0 then None
             else
-                match takeScriptSource chainId with
-                | None -> None
-                | Some text ->
-                    // Three header lines (ThinDomRuntime executeModuleScript): the module's URL,
-                    // the base URL of its imports and the page's import map.
-                    let first = text.IndexOf('\n')
-                    let second = if first < 0 then -1 else text.IndexOf('\n', first + 1)
-                    let third = if second < 0 then -1 else text.IndexOf('\n', second + 1)
-                    if third < 0 then None
-                    else
-                        let url = text.Substring(0, first)
-                        let baseUrl = text.Substring(first + 1, second - first - 1)
-                        let importMap =
-                            match Browser.ImportMap.parse (text.Substring(second + 1, third - second - 1)) "" with
-                            | Ok map -> map
-                            | Error _ -> Browser.ImportMap.empty
-                        let source = text.Substring(third + 1)
-                        let graph =
-                            Js.Compile.ModuleLoader.resolveModulesFromUrl
-                                (resolveModuleSpecifier importMap resolvedModules.Add)
-                                url baseUrl source fetchDocumentString
-                        preparedGraphs.Add(chainId, graph)
-                        Some chainId)
+                parse
+                    (text.Substring(0, first))
+                    (text.Substring(first + 1, second - first - 1))
+                    (text.Substring(second + 1, third - second - 1))
+                    (text.Substring(third + 1))
+    let resolver mapText =
+        match Browser.ImportMap.parse mapText "" with
+        | Ok map -> resolveModuleSpecifier map moduleLoadState.ResolvedModules.Add
+        | Error error -> failwith error
+    let fetchModule url =
+        match moduleLoadState.Sources.TryGetValue url with
+        | true, source -> source
+        | false, _ ->
+            let source = fetchDocumentString url
+            moduleLoadState.Sources.Add(url, source)
+            source
+    let prepare token key resolve url baseUrl getSource =
+        match key with
+        | Some url when moduleLoadState.CompiledEntries.ContainsKey url ->
+            moduleLoadState.PreparedEntries.Add(token, moduleLoadState.CompiledEntries.[url])
+        | _ ->
+            let graph = Js.Compile.ModuleLoader.resolveModulesFromUrl resolve url baseUrl (getSource ()) fetchModule
+            moduleLoadState.PreparedGraphs.Add(token, (key, graph))
+        Some token
+    let compile token =
+        match moduleLoadState.PreparedEntries.TryGetValue token with
+        | true, entry ->
+            moduleLoadState.PreparedEntries.Remove token |> ignore
+            entry
+        | false, _ ->
+            let key, graph = moduleLoadState.PreparedGraphs.[token]
+            moduleLoadState.PreparedGraphs.Remove token |> ignore
+            let entry = Js.Program.compileModuleGraphEntryForNativeExecution jit key.IsSome graph
+            key |> Option.iter (fun url -> moduleLoadState.CompiledEntries.Add(url, entry))
+            entry
+    // Static request: URL, base URL, import map, then a one-character entry identity
+    // marker ('1' for a URL entry, '0' for an anonymous inline entry) and source text.
+    Js.Compile.Compile.registerModuleGraphProvider jit
         (fun token ->
-            let graph = preparedGraphs.[token]
-            preparedGraphs.Remove token |> ignore
-            Js.Program.compileModuleGraphForNativeExecution jit graph)
+            readRequest token (fun url baseUrl mapText payload ->
+                let key = if payload.[0] = '1' then Some url else None
+                prepare token key (resolver mapText) url baseUrl (fun () ->
+                    let source = payload.Substring 1
+                    key |> Option.iter (fun url -> moduleLoadState.Sources.TryAdd(url, source) |> ignore)
+                    source)))
+        compile
         (fun () -> Js.Program.beginBaselineExecutionTimeout "native-module-script")
+        Js.Program.endBaselineExecutionTimeout
+    // Dynamic request: current document base URL, import map, lexical source id, specifier.
+    Js.Compile.Compile.registerDynamicModuleGraphProvider jit
+        (fun token ->
+            readRequest token (fun pageBase mapText sourceId specifier ->
+                let resolve = resolver mapText
+                let sourceBase = Js.Runtime.FuncTable.sourceImportBase (Int32.Parse sourceId)
+                let url = resolve (if sourceBase = "" then pageBase else sourceBase) specifier
+                prepare token (Some url) resolve url url (fun () -> fetchModule url)))
+        compile
+        (fun () -> Js.Program.beginBaselineExecutionTimeout "native-dynamic-module")
         Js.Program.endBaselineExecutionTimeout
 
 let private compileQuoteLangThunk
@@ -1267,6 +1322,7 @@ type BridgeTabState = {
     AnnouncedFetchResponses: System.Collections.Generic.HashSet<int>
     LiveFetchBodyChainRefs: System.Collections.Generic.Dictionary<int, int>
     FetchBaseUrl: string
+    ModuleLoads: ModuleLoadState
     TotalFetchesStarted: int
     TotalFetchesCompleted: int
     WsConnections: App.DocumentSocketServices.Session
@@ -1296,6 +1352,7 @@ let saveBridgeState () : BridgeTabState = {
     AnnouncedFetchResponses = announcedFetchResponses
     LiveFetchBodyChainRefs = liveFetchBodyChainRefs
     FetchBaseUrl = fetchBaseUrl
+    ModuleLoads = moduleLoadState
     TotalFetchesStarted = totalFetchesStarted
     TotalFetchesCompleted = totalFetchesCompleted
     WsConnections = wsConnections
@@ -1327,6 +1384,7 @@ let restoreBridgeState (s: BridgeTabState) =
     announcedFetchResponses <- s.AnnouncedFetchResponses
     liveFetchBodyChainRefs <- s.LiveFetchBodyChainRefs
     fetchBaseUrl <- s.FetchBaseUrl
+    moduleLoadState <- s.ModuleLoads
     pendingHostBufferBuilders <- System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
     nextHostBufferBuilderId <- 0
     totalFetchesStarted <- s.TotalFetchesStarted
@@ -1357,6 +1415,7 @@ let freshBridgeState () : BridgeTabState = {
     AnnouncedFetchResponses = System.Collections.Generic.HashSet<int>()
     LiveFetchBodyChainRefs = System.Collections.Generic.Dictionary<int, int>()
     FetchBaseUrl = ""
+    ModuleLoads = freshModuleLoadState()
     TotalFetchesStarted = 0
     TotalFetchesCompleted = 0
     WsConnections = new App.DocumentSocketServices.Session(onReady = wakeHostWait)
@@ -2085,6 +2144,5 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) (documen
     if vmTestReportRuntime then installTestReportRuntimeSurface jit
     App.BrowserWasm.install jit
     Js.Program.runPageScriptForEffects textCodingScript.Value
-    Js.Compile.Compile.dynamicImportFetcher <- Some fetchDocumentString
     Js.Compile.BaselineV4.invalidateAllICSlots()
 

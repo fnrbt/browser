@@ -59,6 +59,10 @@ type CommandId =
     | PointerDown = 15
     | PointerUp = 16
     | PointerLeave = 17
+    | GetShellGeometry = 18
+    | SetVideoCapture = 19
+    | StepVideoCapture = 20
+    | AckVideoCapture = 21
 
 type private PendingCommand = {
     CmdId: int
@@ -213,6 +217,13 @@ type ControlServer() =
 
     /// Callback to get viewport dimensions (width, height).
     member val GetViewportHandler: (unit -> int * int) option = None with get, set
+
+    /// Client-local rectangles of laid-out chrome and content, encoded as JSON.
+    member val GetShellGeometryHandler: (unit -> byte[] option) option = None with get, set
+
+    member val SetVideoCaptureHandler: (bool -> unit) option = None with get, set
+    member val StepVideoCaptureHandler: (int64 -> Task<byte[]>) option = None with get, set
+    member val AckVideoCaptureHandler: (int64 -> unit) option = None with get, set
 
     /// Callback to click content at viewport coordinates (x, y).
     /// Returns true if a target was hit/handled.
@@ -506,6 +517,41 @@ type ControlServer() =
                                     this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("Invalid pointer coordinates"))
                     | None ->
                         this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No pointer handler"))
+
+                | CommandId.GetShellGeometry ->
+                    match this.GetShellGeometryHandler |> Option.bind (fun handler -> handler ()) with
+                    | Some json -> this.WriteResponse cmd.CmdId 0 json
+                    | None ->
+                        this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("Shell geometry is not available"))
+
+                | CommandId.SetVideoCapture ->
+                    let enabled =
+                        match Text.Encoding.UTF8.GetString(cmd.Payload) with
+                        | "on" -> true
+                        | "off" -> false
+                        | _ -> invalidArg "mode" "Expected on or off"
+                    match this.SetVideoCaptureHandler with
+                    | Some handler ->
+                        handler enabled
+                        this.WriteResponse cmd.CmdId 0 Array.empty
+                    | None -> invalidOp "Video capture requires a headed Wayland window"
+
+                | CommandId.StepVideoCapture | CommandId.AckVideoCapture ->
+                    let index =
+                        match Int64.TryParse(Text.Encoding.UTF8.GetString(cmd.Payload), Globalization.NumberStyles.None,
+                                             Globalization.CultureInfo.InvariantCulture) with
+                        | true, index -> index
+                        | _ -> invalidArg "frame" "Expected a nonnegative frame index"
+                    if cmd.CmdId = int CommandId.StepVideoCapture then
+                        match this.StepVideoCaptureHandler with
+                        | Some handler -> this.Defer(cmd.CmdId, handler index, id)
+                        | None -> invalidOp "Video capture requires a headed Wayland window"
+                    else
+                        match this.AckVideoCaptureHandler with
+                        | Some handler ->
+                            handler index
+                            this.WriteResponse cmd.CmdId 0 Array.empty
+                        | None -> invalidOp "Video capture requires a headed Wayland window"
 
                 | _ ->
                     this.WriteResponse cmd.CmdId 1

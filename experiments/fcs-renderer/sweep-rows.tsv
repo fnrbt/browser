@@ -184,6 +184,7 @@ render:cssScanBench	cssScanBench	100	render
 render:textPiecesGluedBench	textPiecesGluedBench	100	render
 render:inlineMaxContentBench	inlineMaxContentBench	100	render
 render:flexCacheBench	flexCacheBench	3	render
+render:gridPlacementBench	gridPlacementBench	1	render
 render:cssUrlRewriteBench	cssUrlRewriteBench	100	render
 dictionary-order	dictionaryOrderBench	200	collections	stress
 hashset-order	hashSetOrderBench	200	collections
@@ -212,6 +213,8 @@ array-boundary	arrayBoundaryBench	3	collections	stress
 array-larger-than-nursery	arrayLargerThanNurseryBench	3	collections	stress
 array-old-to-young-stores	arrayOldToYoungStoresBench	20	collections	stress
 render:staticRenderBench	staticRenderBench	3	render
+render:svgAutoWidthBench	svgAutoWidthBench	1	render
+render:flexResponsiveImagesBench	flexResponsiveImagesBench	1	render
 unicode-char-class	charClassBench	1	unicode
 unicode-char-case	charCaseBench	1	unicode
 unicode-string-case	stringCaseBench	1	unicode
@@ -227,6 +230,7 @@ render:mathRoundMidpointBench	mathRoundMidpointBench	100	render
 render:vmNestedIframeBench	vmNestedIframeBench	1	render
 render:mutableParserDocumentBench	mutableParserDocumentBench	1	render
 render:svgImagePaintBench	svgImagePaintBench	3	render
+render:videoIntrinsicSizeBench	videoIntrinsicSizeBench	1	render
 render:fontsBench	fontsBench	2	render
 render:fontInflateBench	fontInflateBench	1	render
 render:webFontShapingBench	webFontShapingBench	2	render

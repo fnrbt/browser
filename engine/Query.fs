@@ -19,6 +19,12 @@ type AttrSelector = {
     Value: string option
 }
 
+type CombinatorType =
+    | Descendant        // (space) div p
+    | Child             // > div > p
+    | NextSibling       // + div + p
+    | SubsequentSibling // ~ div ~ p
+
 type PseudoClass =
     | FirstChild
     | LastChild
@@ -26,10 +32,11 @@ type PseudoClass =
     | Empty
     | NthChild of int                    // :nth-child(3)
     | NthChildFormula of int * int       // :nth-child(2n+1) → (2, 1)
-    | Not of SimpleSelector list         // :not(.hidden)
+    | Not of Selector list               // :not(.hidden)
     | FirstOfType
     | LastOfType
     | Root
+    | Scope
     | Checked                            // :checked (checkedness, selectedness)
     | Modal                              // :modal (an element in the top layer)
 
@@ -41,13 +48,7 @@ and SimpleSelector =
     | Attribute of AttrSelector           // [attr=value]
     | Pseudo of PseudoClass               // :first-child
 
-type CombinatorType =
-    | Descendant        // (space) div p
-    | Child             // > div > p
-    | NextSibling       // + div + p
-    | SubsequentSibling // ~ div ~ p
-
-type Selector =
+and Selector =
     | Simple of SimpleSelector
     | Sequence of SimpleSelector list     // div.container#main
     | Combinator of Selector * CombinatorType * Selector
@@ -267,22 +268,14 @@ let private parseNthArg (tokens: Token list) : (PseudoClass * Token list) option
                 | _ -> None
         | _ -> None
 
-/// Parse :not(...) argument as list of simple selectors
-let rec private parseNotArg (tokens: Token list) : (SimpleSelector list * Token list) option =
-    let rec skipWs ts = match ts with Whitespace :: r -> skipWs r | _ -> ts
-    let rec loop acc ts =
-        let ts = skipWs ts
-        match ts with
-        | RParen :: rest -> Some (List.rev acc, rest)
-        | Comma :: rest -> loop acc rest
-        | _ ->
-            match parseSimpleSelectorInner ts with
-            | Some (sel, rest) -> loop (sel :: acc) rest
-            | None ->
-                match ts with
-                | RParen :: rest -> Some (List.rev acc, rest)
-                | _ -> None
-    loop [] tokens
+/// Parse :not(...) as a nonempty list of selectors.
+let rec private parseNotArg (tokens: Token list) : (Selector list * Token list) option =
+    let tokens = List.skipWhile ((=) Whitespace) tokens
+    match parseCombinator tokens with
+    | Some (selector, RParen :: rest) -> Some ([selector], rest)
+    | Some (selector, Comma :: rest) ->
+        parseNotArg rest |> Option.map (fun (selectors, remaining) -> selector :: selectors, remaining)
+    | _ -> None
 
 and private parseSimpleSelectorInner (tokens: Token list) : (SimpleSelector * Token list) option =
     match tokens with
@@ -303,13 +296,17 @@ and private parsePseudoInner (tokens: Token list) : (SimpleSelector * Token list
     | Ident "first-of-type" :: rest -> Some (Pseudo FirstOfType, rest)
     | Ident "last-of-type" :: rest -> Some (Pseudo LastOfType, rest)
     | Ident "root" :: rest -> Some (Pseudo Root, rest)
+    | Ident name :: rest when name.Equals("scope", System.StringComparison.OrdinalIgnoreCase) ->
+        match rest with
+        | LParen :: _ -> None
+        | _ -> Some (Pseudo Scope, rest)
     | Ident "checked" :: rest -> Some (Pseudo Checked, rest)
     | Ident "modal" :: rest -> Some (Pseudo Modal, rest)
     | Ident "nth-child" :: LParen :: rest ->
         match parseNthArg rest with
         | Some (pseudo, rest') -> Some (Pseudo pseudo, rest')
         | None -> None
-    | Ident "not" :: LParen :: rest ->
+    | Ident name :: LParen :: rest when name.Equals("not", System.StringComparison.OrdinalIgnoreCase) ->
         match parseNotArg rest with
         | Some (sels, rest') -> Some (Pseudo (Not sels), rest')
         | None -> None
@@ -364,12 +361,9 @@ and private parseAttribute (tokens: Token list) : (SimpleSelector * Token list) 
         Some (Attribute { Name = name; Op = AttrOperator.Exists; Value = None }, rest)
     | _ -> None
 
-let rec private parseSimpleSelector (tokens: Token list) : (SimpleSelector * Token list) option =
-    parseSimpleSelectorInner tokens
-
-let rec private parseSequence (tokens: Token list) : (Selector * Token list) option =
+and private parseSequence (tokens: Token list) : (Selector * Token list) option =
     let rec loop acc tokens =
-        match parseSimpleSelector tokens with
+        match parseSimpleSelectorInner tokens with
         | Some (sel, rest) ->
             // Check if we can continue the sequence
             match rest with
@@ -396,43 +390,23 @@ let rec private parseSequence (tokens: Token list) : (Selector * Token list) opt
 
     loop [] tokens
 
-let rec private parseCombinator (tokens: Token list) : (Selector * Token list) option =
-    match parseSequence tokens with
-    | None -> None
-    | Some (left, rest) ->
-        // Skip whitespace and check for combinator
-        let rest = rest |> List.skipWhile (fun t -> t = Whitespace)
-
+and private parseCombinator (tokens: Token list) : (Selector * Token list) option =
+    let rec loop left remaining =
+        let rest = List.skipWhile ((=) Whitespace) remaining
         match rest with
-        | Greater :: rest' ->
-            let rest' = rest' |> List.skipWhile (fun t -> t = Whitespace)
-            match parseCombinator rest' with
-            | Some (right, rest'') ->
-                Some (Combinator(left, Child, right), rest'')
-            | None -> Some (left, rest)
-
-        | Plus :: rest' ->
-            let rest' = rest' |> List.skipWhile (fun t -> t = Whitespace)
-            match parseCombinator rest' with
-            | Some (right, rest'') ->
-                Some (Combinator(left, NextSibling, right), rest'')
-            | None -> Some (left, rest)
-
-        | Tilde :: rest' ->
-            let rest' = rest' |> List.skipWhile (fun t -> t = Whitespace)
-            match parseCombinator rest' with
-            | Some (right, rest'') ->
-                Some (Combinator(left, SubsequentSibling, right), rest'')
-            | None -> Some (left, rest)
-
-        | (Ident _ :: _ | Hash _ :: _ | Dot _ :: _ | Star :: _ | LBracket :: _ | Colon :: _) as rest' ->
-            // Descendant combinator (implicit whitespace)
-            match parseCombinator rest' with
-            | Some (right, rest'') ->
-                Some (Combinator(left, Descendant, right), rest'')
-            | None -> Some (left, rest)
-
+        | Greater :: next -> extend left Child next rest
+        | Plus :: next -> extend left NextSibling next rest
+        | Tilde :: next -> extend left SubsequentSibling next rest
+        | Ident _ :: _ | Hash _ :: _ | Dot _ :: _ | Star :: _ | LBracket :: _ | Colon :: _ ->
+            extend left Descendant rest rest
         | _ -> Some (left, rest)
+    and extend left combinator next rest =
+        match parseSequence (List.skipWhile ((=) Whitespace) next) with
+        | Some (right, remaining) -> loop (Combinator(left, combinator, right)) remaining
+        | None -> Some (left, rest)
+    match parseSequence tokens with
+    | Some (left, rest) -> loop left rest
+    | None -> None
 
 let parse (selectorString: string) : Selector option =
     let tokens = tokenize selectorString
@@ -496,16 +470,23 @@ let private matchesAttrSelector (node: DomNode) (attrSel: AttrSelector) : bool =
 
 /// Get only element children (skip text nodes)
 let private elementChildren (node: DomNode) =
-    node.children |> List.filter (fun c ->
-        match c.kind with ElementNode _ -> true | _ -> false)
+    node.children |> List.filter (fun c -> nodeKind c = 1)
 
 let private getTag (node: DomNode) =
     match node.kind with ElementNode (tag, _, _, _) -> Some tag | _ -> None
 
-let private isElement (node: DomNode) =
-    match node.kind with
-    | ElementNode _ -> true
-    | _ -> false
+let private isElement (node: DomNode) = nodeKind node = 1
+
+/// Documents scope to their document element; fragments have no scoping element.
+let private queryScope (root: DomNode) =
+    match nodeKind root with
+    | 1 -> Some root
+    | 9 ->
+        let mutable child = root.firstChild
+        while child.IsSome && not (isElement child.Value) do
+            child <- child.Value.nextSibling
+        child
+    | _ -> None
 
 let private collectPreOrder (predicate: DomNode -> bool) (root: DomNode) : DomNode list =
     let rec collect acc (node: DomNode) =
@@ -513,7 +494,7 @@ let private collectPreOrder (predicate: DomNode -> bool) (root: DomNode) : DomNo
         node.children |> List.fold collect acc
     collect [] root |> List.rev
 
-let rec private matchesPseudo (node: DomNode) (pseudo: PseudoClass) : bool =
+let rec private matchesPseudo (scope: DomNode option) (node: DomNode) (pseudo: PseudoClass) : bool =
     match pseudo with
     | FirstChild ->
         match node.parent with
@@ -561,7 +542,7 @@ let rec private matchesPseudo (node: DomNode) (pseudo: PseudoClass) : bool =
         | None -> false
 
     | Not sels ->
-        sels |> List.forall (fun s -> not (matchesSimpleSelector node s))
+        not (List.exists (matchesSelector scope node) sels)
 
     | FirstOfType ->
         match node.parent with
@@ -597,14 +578,15 @@ let rec private matchesPseudo (node: DomNode) (pseudo: PseudoClass) : bool =
 
     | Root ->
         match node.parent with
-        | None -> true
-        | Some p ->
-            // Root is the document element (html), whose parent is the document root
-            match p.kind with
-            | ElementNode _ -> false
-            | _ -> true
+        | Some p -> nodeKind p = 9
+        | None -> false
 
-and private matchesSimpleSelector (node: DomNode) (selector: SimpleSelector) : bool =
+    | Scope ->
+        match scope with
+        | Some root -> obj.ReferenceEquals(root, node)
+        | None -> false
+
+and private matchesSimpleSelector (scope: DomNode option) (node: DomNode) (selector: SimpleSelector) : bool =
     match selector with
     | Universal -> true
 
@@ -629,101 +611,77 @@ and private matchesSimpleSelector (node: DomNode) (selector: SimpleSelector) : b
         matchesAttrSelector node attrSel
 
     | Pseudo pseudo ->
-        matchesPseudo node pseudo
+        matchesPseudo scope node pseudo
 
-let private getPreviousSibling (node: DomNode) : DomNode option =
-    match node.parent with
-    | None -> None
-    | Some parent ->
-        let elems = elementChildren parent
-        let rec findPrev prev remaining =
-            match remaining with
-            | [] -> None
-            | current :: _ when current.id = node.id -> prev
-            | current :: rest -> findPrev (Some current) rest
-        findPrev None elems
+and private matchesSelector (scope: DomNode option) (node: DomNode) (selector: Selector) : bool =
+    if not (isElement node) then false
+    else
+        match selector with
+        | Simple simple -> matchesSimpleSelector scope node simple
+        | Sequence selectors -> List.forall (matchesSimpleSelector scope node) selectors
+        | Combinator(left, combType, right) ->
+            matchesSelector scope node right &&
+            (match combType with
+             | Descendant -> hasAncestorMatching scope node left
+             | Child ->
+                 match node.parent with
+                 | Some parent -> matchesSelector scope parent left
+                 | None -> false
+             | NextSibling -> hasPrecedingSiblingMatching scope node left false
+             | SubsequentSibling -> hasPrecedingSiblingMatching scope node left true)
 
-let rec private hasAncestorMatching (node: DomNode) (selector: Selector) : bool =
+and private hasAncestorMatching scope (node: DomNode) selector =
     match node.parent with
+    | Some parent -> matchesSelector scope parent selector || hasAncestorMatching scope parent selector
     | None -> false
-    | Some parent ->
-        if matchesSelector parent selector then true
-        else hasAncestorMatching parent selector
 
-and private hasPrecedingSiblingMatching (node: DomNode) (selector: Selector) : bool =
-    match node.parent with
-    | None -> false
-    | Some parent ->
-        let elems = elementChildren parent
-        let rec checkSiblings siblings =
-            match siblings with
-            | [] -> false
-            | current :: _ when current.id = node.id -> false
-            | current :: rest ->
-                if matchesSelector current selector then true
-                else checkSiblings rest
-        checkSiblings elems
-
-and matchesSelector (node: DomNode) (selector: Selector) : bool =
-    match selector with
-    | Simple simple ->
-        matchesSimpleSelector node simple
-
-    | Sequence selectors ->
-        selectors |> List.forall (matchesSimpleSelector node)
-
-    | Combinator(left, combType, right) ->
-        // Check if node matches right selector
-        if not (matchesSelector node right) then false
+and private hasPrecedingSiblingMatching scope (node: DomNode) selector allowGaps =
+    match node.previousSibling with
+    | Some prev ->
+        if isElement prev then
+            matchesSelector scope prev selector || (allowGaps && hasPrecedingSiblingMatching scope prev selector true)
         else
-            // Check if there's an ancestor/sibling matching left
-            match combType with
-            | Descendant ->
-                hasAncestorMatching node left
-
-            | Child ->
-                match node.parent with
-                | Some parent -> matchesSelector parent left
-                | None -> false
-
-            | NextSibling ->
-                match getPreviousSibling node with
-                | Some prev -> matchesSelector prev left
-                | None -> false
-
-            | SubsequentSibling ->
-                hasPrecedingSiblingMatching node left
+            hasPrecedingSiblingMatching scope prev selector allowGaps
+    | None -> false
 
 /// Match against a list of selectors (any match = true)
-let matchesSelectorList (node: DomNode) (selectors: Selector list) : bool =
-    selectors |> List.exists (matchesSelector node)
+let matchesSelectorList scope node selectors =
+    List.exists (matchesSelector scope node) selectors
 
 // --- Traversal ---
 
-let querySelector (root: DomNode) (selectorString: string) : DomNode option =
-    if selectorString.Trim() = "*" then
+let selectFirst (root: DomNode) selectors =
+    if List.isEmpty selectors then None
+    else
+        let scope = queryScope root
         let rec search (node: DomNode) =
-            if isElement node then Some node
-            else node.children |> List.tryPick search
+            let mutable child = node.firstChild
+            let mutable found = None
+            while found.IsNone && child.IsSome do
+                let c = child.Value
+                if matchesSelectorList scope c selectors then found <- Some c
+                else found <- search c
+                child <- c.nextSibling
+            found
         search root
-    else
-        let selectors = parseList selectorString
-        if selectors.IsEmpty then None
-        else
-            let rec search (node: DomNode) =
-                if matchesSelectorList node selectors then
-                    Some node
-                else
-                    node.children |> List.tryPick search
-            search root
 
-let querySelectorAll (root: DomNode) (selectorString: string) : DomNode list =
-    if selectorString.Trim() = "*" then
-        collectPreOrder isElement root
+let selectAll (root: DomNode) selectors =
+    if List.isEmpty selectors then []
     else
-        let selectors = parseList selectorString
-        if selectors.IsEmpty then []
-        else collectPreOrder (fun node -> matchesSelectorList node selectors) root
+        let scope = queryScope root
+        let rec search acc (node: DomNode) =
+            let mutable child = node.firstChild
+            let mutable results = acc
+            while child.IsSome do
+                let c = child.Value
+                if matchesSelectorList scope c selectors then results <- c :: results
+                results <- search results c
+                child <- c.nextSibling
+            results
+        search [] root |> List.rev
+
+let querySelector root selectorString = selectFirst root (parseList selectorString)
+let querySelectorAll root selectorString = selectAll root (parseList selectorString)
 
 let getElementsByTagName (root: DomNode) (tagName: string) : DomNode list =
     let tag = tagName.ToLowerInvariant()
@@ -747,16 +705,17 @@ let getElementsByClassName (root: DomNode) (className: string) : DomNode list =
             | _ -> false)
         root
 
-let closest (node: DomNode) (selectorString: string) : DomNode option =
-    let selectors = parseList selectorString
-    if selectors.IsEmpty then None
+let closestFrom (node: DomNode) selectors =
+    if List.isEmpty selectors then None
     else
+        let scope = Some node
         let rec walkUp (n: DomNode) =
-            if matchesSelectorList n selectors then Some n
+            if not (isElement n) then None
+            elif matchesSelectorList scope n selectors then Some n
             else match n.parent with Some p -> walkUp p | None -> None
         walkUp node
 
-let matches (node: DomNode) (selectorString: string) : bool =
-    let selectors = parseList selectorString
-    if selectors.IsEmpty then false
-    else matchesSelectorList node selectors
+let closest node selectorString = closestFrom node (parseList selectorString)
+
+let matches node selectorString =
+    matchesSelectorList (Some node) node (parseList selectorString)

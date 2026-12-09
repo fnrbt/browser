@@ -25,6 +25,8 @@ module Kind =
     /// HTMLOptionsCollection (a select's options) and a select's selectedOptions.
     let options = 9
     let selectedOptions = 10
+    /// A form's elements (HTMLFormControlsCollection).
+    let formControls = 11
 
 [<SharedJsObject>]
 type CollectionState = {
@@ -120,6 +122,8 @@ let private refresh (state: CollectionState) =
             for o in Selects.optionsOf root do items.Add o
         elif kind = Kind.selectedOptions then
             for o in Selects.selectedOptions root do items.Add o
+        elif kind = Kind.formControls then
+            for c in FormOwner.elementsOf root do items.Add c
         state.Items <- items
 
 let length (state: CollectionState) =
@@ -162,7 +166,7 @@ let private supportedNames (state: CollectionState) : string list =
 // ---- the traps ---------------------------------------------------------------------------------
 
 /// The array index a property key stands for, or -1.
-let private indexOfKey (key: JsValue) : int =
+let internal indexOfKey (key: JsValue) : int =
     let kind = JsInterop.valueKind key
     if kind = 4 then
         let n = JsInterop.toNumber key
@@ -195,6 +199,7 @@ let private indexed (state: CollectionState) (index: int) : JsValue =
 let isHtmlCollection (state: CollectionState) =
     state.Kind = Kind.children || state.Kind = Kind.byTagName || state.Kind = Kind.byTagNameNS
     || state.Kind = Kind.byClassName || state.Kind = Kind.options || state.Kind = Kind.selectedOptions
+    || state.Kind = Kind.formControls
 
 /// The value a (non-index) name of the collection has, or undefined: HTMLCollection's named
 /// items, NamedNodeMap's attributes by qualified name.
@@ -468,6 +473,16 @@ let selectedOptions (select: DomNode) : JsValue =
     | None ->
         let list = create "HTMLCollection" Kind.selectedOptions select "" None (ResizeArray<DomNode>())
         state.SelectedOptions <- Some list
+        list
+
+/// A form's elements ([SameObject]: an HTMLFormControlsCollection).
+let formElements (form: DomNode) : JsValue =
+    let state = nodeState form
+    match state.FormElements with
+    | Some list -> list
+    | None ->
+        let list = create "HTMLFormControlsCollection" Kind.formControls form "" None (ResizeArray<DomNode>())
+        state.FormElements <- Some list
         list
 
 /// attributes ([SameObject]).

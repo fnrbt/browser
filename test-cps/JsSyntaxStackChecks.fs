@@ -219,27 +219,19 @@ let private urlModules depth =
     Modules.resolveModulesFromUrl testResolveSpecifier (path 0) (path 0) (moduleSource 0 depth) fetch |> checkOrder depth path
     if count <> depth then failwith "wrong number of chain fetches"
 
-    // A failed child's *resolution* (not just a throwing fetch) is caught by
-    // its importing edge. Its successful child stays published. Revisiting the
-    // failed child fetches again and sees a back-edge, just like an entry cycle.
+    // A broken transitive dependency must fail graph resolution with its original error.
     let entry = root + "entry.js"
-    let src = "import './bad.js'; import './bad.js'; export * from './sibling.js';"
-    let names = ResizeArray<string>()
-    let fetchFailure (url:string) =
-        let name = url.Substring(root.Length)
-        names.Add name
-        match name with
-        | "bad.js" -> "import './leaf.js'; import 'unresolved';"
-        | "leaf.js" -> "import './entry.js';"
-        | "entry.js" -> src
-        | "sibling.js" -> "import './leaf.js'; import './absent.js';"
-        | "absent.js" -> failwith "missing source"
-        | _ -> failwith "unexpected fetch"
-    let result = Modules.resolveModulesFromUrl testResolveSpecifier entry entry src fetchFailure
-    if List.ofSeq names <> ["bad.js";"leaf.js";"entry.js";"bad.js";"sibling.js";"absent.js"] then
-        failwith "wrong fetch/cycle/failure order"
-    if List.map (fun (m:Modules.ResolvedModule) -> m.Path) result <> [root+"leaf.js";root+"sibling.js";entry] then
-        failwith "unpublished dependency leaked, a sibling was lost, or a leaf was published twice"
+    let src = "import './child.js';"
+    let fetchFailure (url: string) =
+        if url = root + "child.js" then "import './missing.js';"
+        else failwith "missing source"
+    let failure =
+        try
+            Modules.resolveModulesFromUrl testResolveSpecifier entry entry src fetchFailure |> ignore
+            None
+        with ex -> Some ex.Message
+    if failure <> Some "missing source" then
+        failwithf "transitive module load failure lost: %A" failure
 
 // An object with both a leading computed member and a computed member after
 // a spread exercises two different lowering orders. The *lowering* order is

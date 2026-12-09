@@ -33,6 +33,9 @@
     <Compile Include="Units.fs" />
     <Compile Include="Cascade.fs" />
     <Compile Include="ImageSource.fs" />
+    <Compile Include="CanvasBacking.fs" />
+    <Compile Include="CanvasWire.fs" />
+    <Compile Include="IdbWire.fs" />
     <Compile Include="ResourceStore.fs" />
     <Compile Include="MathLayout.fs" />
     <Compile Include="TextLayout.fs" />

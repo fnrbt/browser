@@ -7,6 +7,7 @@
     <Compile Include="BPlusTree.fs" />
     <Compile Include="StoragePage.fs" />
     <Compile Include="ObjectStore.fs" />
+    <Compile Include="IdbLog.fs" />
     <Compile Include="IndexedDb.fs" />
     <Compile Include="WebStorage.fs" />
     <Compile Include="StorageEngine.fs" />

@@ -13,9 +13,13 @@ open System.Threading
 open Rbt.Renderer
 open Rbt.Image
 
+type private EncodedImage =
+    | LocalFile of string
+    | Download of byte[] * (unit -> unit)
+
 type private Request =
     { Url: string
-      Path: string
+      Source: EncodedImage
       TargetW: int
       TargetH: int
       Fit: byte }
@@ -79,8 +83,16 @@ let private decodeFile (path: string) (targetW: int) (targetH: int) (fit: byte) 
 let private worker () =
     for req in queue.GetConsumingEnumerable() do
         let result =
-            try decodeFile req.Path req.TargetW req.TargetH req.Fit
+            try
+                match req.Source with
+                | LocalFile path -> decodeFile path req.TargetW req.TargetH req.Fit
+                | Download (data, _) -> decodeBytes data req.TargetW req.TargetH req.Fit
             with ex -> Error (sprintf "image decoder error: %s" ex.Message)
+        // Publish the original response for the SVG fallback before making a
+        // decode failure visible to the resource polling thread.
+        match req.Source, result with
+        | Download (_, onRejected), Error _ -> onRejected()
+        | _ -> ()
         cache.[req.Url] <- result
         let mutable ignored = 0uy
         pending.TryRemove(req.Url, &ignored) |> ignore
@@ -103,20 +115,22 @@ let init (onImageReady: unit -> unit) =
 /// (result in the cache, Ok or Error). One listener: the image-element load tracker.
 let setDecodedListener (listener: string -> unit) = onDecoded <- listener
 
-/// Start an async decode. Returns immediately.
-/// `fit`: 0=fill 1=contain 2=cover 3=none 4=scale_down. cropX/cropY are accepted for
-/// compatibility and ignored (the decoder does not crop).
-/// Returns true when the decode was queued (or is already queued or done).
-let requestDecode (url: string) (filePath: string) (targetW: int) (targetH: int) (fit: byte) (cropX: byte) (cropY: byte) : bool =
-    ignore cropX
-    ignore cropY
+let private enqueue url source targetW targetH fit =
     if started = 0 then
         cache.[url] <- Error "decoder not initialized"
         false
     elif cache.ContainsKey url || not (pending.TryAdd(url, 0uy)) then true
     else
-        queue.Add { Url = url; Path = filePath; TargetW = targetW; TargetH = targetH; Fit = fit }
+        queue.Add { Url = url; Source = source; TargetW = targetW; TargetH = targetH; Fit = fit }
         true
+
+/// Start an async file decode. Crop arguments are accepted for compatibility.
+let requestDecode (url: string) (filePath: string) (targetW: int) (targetH: int) (fit: byte) (_cropX: byte) (_cropY: byte) : bool =
+    enqueue url (LocalFile filePath) targetW targetH fit
+
+/// Decode the already fetched response. The HTTP cache need not retain its body.
+let requestDecodeBytes url bytes onRejected =
+    enqueue url (Download (bytes, onRejected)) 4096 4096 4uy
 
 /// Check the cache for a previously decoded image.
 let tryGetResult (url: string) : Result<Framebuffer, string> option =

@@ -50,7 +50,9 @@ let private number p : float option =
             advance p
             if not (eof p) && (peek p = '-' || peek p = '+') then advance p
             while not (eof p) && isDigit (peek p) do advance p
-        try Some (float (p.Input.Substring(start, p.Pos - start)))
+        try
+            let value = float (p.Input.Substring(start, p.Pos - start))
+            if value >= -System.Double.MaxValue && value <= System.Double.MaxValue then Some value else None
         with
         | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
         | _ -> None
@@ -161,6 +163,31 @@ let parse (d: string) : PathCmd list =
                 | None -> p.Pos <- p.Input.Length
 
     cmds |> List.ofSeq
+
+/// An SVG elliptical arc after converting endpoint parameters to center parameters.
+/// The caller handles coincident endpoints and zero radii before converting.
+type CenterArc =
+    { X: float; Y: float; Rx: float; Ry: float; Rotation: float; Start: float; Sweep: float }
+
+let arcCenter x y px py radiusX radiusY degrees large sweep =
+    let rotation = (degrees % 360.) * System.Math.PI / 180.
+    let c, s = cos rotation, sin rotation
+    let dx, dy = x / 2. - px / 2., y / 2. - py / 2.
+    let u, v = c * dx + s * dy, -s * dx + c * dy
+    let rx, ry = abs radiusX, abs radiusY
+    let adjust = max 1. (sqrt ((u / rx) * (u / rx) + (v / ry) * (v / ry)))
+    let rx, ry = rx * adjust, ry * adjust
+    let u, v = u / rx, v / ry
+    let n = u * u + v * v
+    let k = (if large = sweep then -1. else 1.) * sqrt (max 0. ((1. - n) / n))
+    let cu, cv = k * v, -k * u
+    let start = atan2 (v - cv) (u - cu)
+    let delta = atan2 (-v - cv) (-u - cu) - start
+    let tau = 2. * System.Math.PI
+    let delta = if sweep && delta < 0. then delta + tau elif not sweep && delta > 0. then delta - tau else delta
+    { X = c * rx * cu - s * ry * cv + (x / 2. + px / 2.)
+      Y = s * rx * cu + c * ry * cv + (y / 2. + py / 2.)
+      Rx = rx; Ry = ry; Rotation = rotation; Start = start; Sweep = delta }
 
 // =============================================================================
 // Path to normalized form (for rendering)

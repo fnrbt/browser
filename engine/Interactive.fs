@@ -79,17 +79,20 @@ let private permitsChildHit x y boxX boxY (box: MLayoutBox) =
 /// Hit test to find which box is under a point (x, y)
 /// Returns the nodeId of the deepest (most specific) box containing the point
 /// Skips boxes with nodeId <= 0 (text runs, pseudo-elements) and returns parent instead
-let rec hitTest (x: float) (y: float) (box: MLayoutBox) (absX: float) (absY: float) : NodeId option =
+let rec private hitStacked (stacking: StackingPlan) (x: float) (y: float) (box: MLayoutBox) (absX: float) (absY: float) : NodeId option =
     let boxX = absX + box.x
     let boxY = absY + box.y
     match SvgLayout.outerMatrix box with
-    | None -> hitInBox x y box boxX boxY
+    | None when Browser.Style.insidePositionedClip box.style box.width box.height (x-boxX) (y-boxY) ->
+        hitInBox stacking x y box boxX boxY
+    | None -> None
     | Some m ->
         match Browser.Svg.Geometry.invertPoint m (x - boxX, y - boxY) with
-        | Some (lx, ly) -> hitInBox (lx + boxX) (ly + boxY) box boxX boxY
-        | None -> None
+        | Some (lx, ly) when Browser.Style.insidePositionedClip box.style box.width box.height lx ly ->
+            hitInBox stacking (lx + boxX) (ly + boxY) box boxX boxY
+        | _ -> None
 
-and private hitInBox x y (box: MLayoutBox) boxX boxY =
+and private hitInBox (stacking: StackingPlan) x y (box: MLayoutBox) boxX boxY =
 
     let inside = x >= boxX && x < boxX + box.width && y >= boxY && y < boxY + box.height
     let hitChild =
@@ -105,30 +108,25 @@ and private hitInBox x y (box: MLayoutBox) boxX boxY =
                         scene
                 SvgLayout.hit scene (x - boxX) (y - boxY) |> Option.map (fun shape -> shape.nodeId)
         elif permitsChildHit x y boxX boxY box then
-            // The topmost hit in paint order: positioned children paint above in-flow ones
-            // (negative z-index below them, positive above z-index auto/0), and within a layer
-            // later siblings above earlier ones. Source order alone let TodoMVC's label take the
-            // click meant for the transparent absolutely positioned checkbox under the circle.
-            let layer (child: MLayoutBox) =
-                match child.style.Position with
-                | Browser.Style.Static -> struct (0, 0)
-                | _ ->
-                    match child.style.ZIndex with
-                    | Some z when z < 0 -> struct (-1, z)
-                    | Some z when z > 0 -> struct (2, z)
-                    | _ -> struct (1, 0)
             let mutable best = None
-            let mutable bestLayer = struct (System.Int32.MinValue, 0)
-            for child in box.children do
-                match hitTest x y child boxX boxY with
-                | Some nodeId when nodeId > 0 ->
-                    let l = layer child
-                    let struct (r, z) = l
-                    let struct (br, bz) = bestLayer
-                    if r > br || (r = br && z >= bz) then
-                        best <- Some nodeId
-                        bestLayer <- l
-                | _ -> ()
+            match stacking.TryGetValue(box :> obj) with
+            | true, children ->
+                for child in children do
+                    match hitStacked stacking x y child.Box (boxX + child.OffsetX) (boxY + child.OffsetY) with
+                    | Some nodeId when nodeId > 0 -> best <- Some nodeId
+                    | _ -> ()
+            | false, _ ->
+                let mutable bestLayer = struct (System.Int32.MinValue, 0)
+                for child in box.children do
+                    match hitStacked stacking x y child boxX boxY with
+                    | Some nodeId when nodeId > 0 ->
+                        let l = childStackLayer box child
+                        let struct (r, z) = l
+                        let struct (br, bz) = bestLayer
+                        if r > br || (r = br && z >= bz) then
+                            best <- Some nodeId
+                            bestLayer <- l
+                    | _ -> ()
             best
         else None
     match hitChild with
@@ -138,6 +136,9 @@ and private hitInBox x y (box: MLayoutBox) boxX boxY =
                 box.style.Visibility <> Some Browser.Style.VisibilityCollapse -> Some box.nodeId
     | None -> None
 
+let hitTest x y box absX absY =
+    hitStacked (stackingPlan box) x y box absX absY
+
 /// Hit test to find which text node and character offset is under a point
 /// Returns Some (nodeId, charOffset) for the deepest text node at the given position
 let rec hitTestText (x: float) (y: float) (box: MLayoutBox) (absX: float) (absY: float) : (MutableDom.NodeId * int) option =
@@ -145,7 +146,8 @@ let rec hitTestText (x: float) (y: float) (box: MLayoutBox) (absX: float) (absY:
     let boxY = absY + box.y
 
     // Check if point is within this box
-    if x >= boxX && x < boxX + box.width && y >= boxY && y < boxY + box.height then
+    if x >= boxX && x < boxX + box.width && y >= boxY && y < boxY + box.height &&
+       Browser.Style.insidePositionedClip box.style box.width box.height (x-boxX) (y-boxY) then
         // Check children first (front-to-back, last child painted last = on top)
         let hitChild =
             box.children

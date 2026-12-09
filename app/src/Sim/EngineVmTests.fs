@@ -3,6 +3,444 @@ module App.Sim.EngineVmTests
 
 open System
 
+let private checkInsetGridPointerTargets () =
+    let html = """<!doctype html><style>
+        body { margin:0 }
+        main { display:flex; position:relative; width:300px; height:200px }
+        canvas, #overlay { position:absolute; width:100%; height:100% }
+        #overlay { pointer-events:none }
+        #controls { position:absolute; inset:10px; display:grid;
+                    grid-template-columns:minmax(0,1fr) var(--middle, 60px) minmax(0,1fr);
+                    grid-template-rows:30px minmax(0,1fr) 20px;
+                    pointer-events:var(--hitTest, auto) }
+        #tool { grid-column:2; grid-row:1; pointer-events:auto }
+        #icon-slot { width:18px }
+        #footer { grid-column:1; grid-row:3 }
+        </style><main>
+            <canvas id="scene" width="300" height="200"></canvas>
+            <div id="overlay"><div id="controls" style="--middle:100px">
+                <div id="tool"><div id="icon-slot"><svg id="icon" viewBox="0 0 6 3"><rect width="6" height="3"/></svg></div></div><div id="footer"></div>
+            </div></div>
+        </main><script>
+        function rect(id) {
+            var r = document.getElementById(id).getBoundingClientRect();
+            return [r.left, r.top, r.width, r.height].join(',');
+        }
+        var before = rect('tool');
+        var style = document.getElementById('controls').style;
+        style.removeProperty('--middle');
+        style.setProperty('--hitTest', 'none');
+        var icon = document.getElementById('icon').getBoundingClientRect();
+        document.title = [before, rect('tool'), rect('footer'), rect('scene'), icon.width + 'x' + icon.height].join('|');
+        document.addEventListener('pointerdown', e => { document.title += '|' + e.target.id; });
+        </script>"""
+    match App.EngineVm.tryOpenDocument("https://example.invalid/inset-grid", html) with
+    | Error reason -> failwith reason
+    | Ok doc ->
+        try
+            let frame () = doc.Tick(320.0, 220.0, 1.0, 0.0, 0.0)
+            frame () |> ignore
+            doc.Input(Browser.VmWire.PointerDown(145.0, 25.0)) |> ignore
+            doc.Input(Browser.VmWire.PointerUp(145.0, 25.0)) |> ignore
+            doc.Input(Browser.VmWire.PointerDown(145.0, 120.0)) |> ignore
+            let actual = (frame ()).Title
+            let expected = "100,10,100,30|120,10,60,30|10,170,110,20|0,0,300,200|18x9|tool|scene"
+            if actual <> expected then
+                failwithf "Inset grid descendant geometry and pointer targets: expected %s, got %s" expected actual
+        finally doc.Dispose()
+
+let private checkPointerStateGeometry () =
+    let html = """<!doctype html><title>waiting</title><style>
+        body{margin:0}
+        #surface{width:100px;height:40px}
+        @media (min-width:1px) {
+            #surface:not(:hover){width:80px}
+            #surface:is(:active){width:120px}
+        }
+        #surface[data-expanded]{height:58px}
+        #old-zone,#new-zone{position:absolute;top:100px;width:36px;height:20px}
+        #old-zone{left:8px}
+        #new-zone{left:80px}
+        #new-zone:hover{width:56px}
+        #old-hit,#new-hit{display:block;width:100%;height:12px}
+        </style><div id=surface data-probe=old></div>
+        <div id=old-zone><i id=old-hit></i></div><div id=new-zone><i id=new-hit></i></div>
+        <script>
+        var surface = document.getElementById('surface'), observed = [];
+        var zone = document.getElementById('new-zone'), oldHit = document.getElementById('old-hit');
+        document.addEventListener('pointermove', e => {
+            if (e.target.id === 'new-hit') zone.appendChild(oldHit);
+        });
+        new MutationObserver(records => {
+            for (var r of records) observed.push(r.oldValue);
+        }).observe(surface,{attributes:true,attributeOldValue:true,attributeFilter:['data-probe']});
+        document.addEventListener('keydown', e => {
+            if (e.key === 'h') {
+                document.title = String(zone.getBoundingClientRect().width);
+                return;
+            }
+            if (e.key === 'x') {
+                surface.setAttribute('data-probe','old');
+                surface.setAttribute('data-expanded','');
+                surface.style.borderTop = '2px solid black';
+            }
+            var r = surface.getBoundingClientRect();
+            document.title = r.width + 'x' + r.height + '|' + observed.join(',');
+        });
+        </script>"""
+    match App.EngineVm.tryOpenDocument("https://example.invalid/pointer-state", html) with
+    | Error reason -> failwith reason
+    | Ok doc ->
+        try
+            let title () = (doc.Tick(320.0, 180.0, 1.0, 0.0, 0.0)).Title
+            let input event = doc.Input(event)
+            let check key expected =
+                input (Browser.VmWire.KeyDown(key, false, false)) |> ignore
+                let actual = title ()
+                if actual <> expected then
+                    failwithf "Pointer state and synchronous geometry: expected %s, got %s" expected actual
+            title () |> ignore
+            let idle = input (Browser.VmWire.PointerMove(200., 20.))
+            if idle.LayoutDirty then failwith "Unstyled pointer state requested layout"
+            check "g" "80x40|"
+            input (Browser.VmWire.PointerMove(20., 20.)) |> ignore
+            check "g" "100x40|"
+            input (Browser.VmWire.PointerDown(20., 20.)) |> ignore
+            check "g" "120x40|"
+            input (Browser.VmWire.PointerUp(20., 20.)) |> ignore
+            check "x" "100x60|"
+            input (Browser.VmWire.PointerLeave) |> ignore
+            check "g" "80x60|old"
+            input (Browser.VmWire.PointerMove(12., 105.)) |> ignore
+            input (Browser.VmWire.PointerMove(84., 105.)) |> ignore
+            check "h" "56"
+        finally doc.Dispose()
+
+let runPointerDrag () =
+    App.EngineVm.configureVm()
+    let html = """<!doctype html><title>waiting</title><style>body{margin:0}div{width:120px;height:80px}</style>
+        <div></div><script>
+        var pointer, path = [];
+        for (var name of ['pointerdown', 'pointermove', 'pointerup']) {
+            document.addEventListener(name, e => {
+                if (e.type === 'pointerdown') pointer = e.pointerId;
+                if (pointer === e.pointerId && e.isPrimary && e.pointerType === 'mouse')
+                    path.push([e.type, e.target.localName, e.button, e.buttons, e.pressure].join(':'));
+                document.title = path.join('|');
+            });
+        }</script>"""
+    match App.EngineVm.tryOpenDocument("https://example.invalid/pointer-drag", html) with
+    | Error reason -> eprintfn "FAIL engine-vm pointer drag: %s" reason; false
+    | Ok doc ->
+        try
+            let frame () = doc.Tick(320.0, 180.0, 1.0, 0.0, 0.0)
+            frame () |> ignore
+            doc.Input(Browser.VmWire.PointerDown(20.0, 30.0)) |> ignore
+            doc.Input(Browser.VmWire.PointerMove(150.0, 35.0)) |> ignore
+            doc.Input(Browser.VmWire.PointerUp(150.0, 35.0)) |> ignore
+            doc.Input(Browser.VmWire.PointerMove(25.0, 35.0)) |> ignore
+            let actual = (frame ()).Title
+            if actual = "pointerdown:div:0:1:0.5|pointermove:body:-1:1:0.5|pointerup:body:0:0:0|pointermove:div:-1:0:0" then
+                checkInsetGridPointerTargets ()
+                checkPointerStateGeometry ()
+                printfn "PASS engine-vm pointer drag, pointer-state styles and synchronous geometry"; true
+            else eprintfn "FAIL engine-vm pointer drag: %s" actual; false
+        finally doc.Dispose()
+
+let runCrypto () =
+    App.EngineVm.configureVm()
+    let html = """<!doctype html><title>waiting</title><script>
+        var whole = new Uint8Array(36);
+        whole[0] = 51; whole[1] = 102; whole[34] = 153; whole[35] = 204;
+        var part = new Uint16Array(whole.buffer, 2, 16);
+        Object.defineProperty(part, 'byteLength', {value: 70000});
+        Object.defineProperty(part, 'byteOffset', {value: 0});
+        var same = crypto.getRandomValues(part) === part;
+        var first = Array.from(whole).join(',');
+        crypto.getRandomValues(part);
+        var second = Array.from(whole).join(',');
+        var firstId = crypto.getRandomValues(new Uint8Array(24)).join(',');
+        var secondId = crypto.getRandomValues(new Uint8Array(24)).join(',');
+        var uuid = crypto.randomUUID();
+        function rejected(value) {
+            try { crypto.getRandomValues(value); return 'accepted'; }
+            catch (e) { return e.name; }
+        }
+        document.title = [same, first !== second, firstId !== secondId,
+            whole[0], whole[1], whole[34], whole[35],
+            /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(uuid),
+            uuid !== crypto.randomUUID(), rejected(new Float32Array(2)), rejected({length: 1}),
+            rejected(new Uint8Array(65537))].join('|');
+        </script>"""
+    match App.EngineVm.tryOpenDocument("https://example.invalid/crypto", html) with
+    | Error reason -> eprintfn "FAIL engine-vm crypto: %s" reason; false
+    | Ok doc ->
+        try
+            let actual = (doc.Tick(320., 180., 1., 0., 0.)).Title
+            let expected = "true|true|true|51|102|153|204|true|true|TypeMismatchError|TypeError|QuotaExceededError"
+            if actual = expected then
+                printfn "PASS engine-vm crypto: independent IDs, bounded view writes and UUIDs"
+                true
+            else eprintfn "FAIL engine-vm crypto: expected %s, got %s" expected actual; false
+        finally doc.Dispose()
+
+let runKeyboardTarget () =
+    App.EngineVm.configureVm()
+    let html = """<!doctype html><title>waiting</title><body><button id="button">button</button>
+        <script>
+        document.addEventListener('keydown', e => {
+            if (e.key === 'ArrowLeft' && e.target === document.body) {
+                document.title = 'body-down';
+                document.querySelector('button').focus();
+            }
+        });
+        document.addEventListener('keyup', e => {
+            if (e.key === 'ArrowLeft' && e.target.id === 'button') document.title += '|button-up';
+        });
+        </script>"""
+    match App.EngineVm.tryOpenDocument("https://example.invalid/keyboard-target", html) with
+    | Error reason -> eprintfn "FAIL engine-vm keyboard targets: %s" reason; false
+    | Ok doc ->
+        try
+            let frame () = doc.Tick(320.0, 180.0, 1.0, 0.0, 0.0)
+            frame () |> ignore
+            doc.Input(Browser.VmWire.KeyDown("ArrowLeft", false, false)) |> ignore
+            doc.Input(Browser.VmWire.KeyUp("ArrowLeft", false, false)) |> ignore
+            let actual = (frame ()).Title
+            if actual = "body-down|button-up" then
+                printfn "PASS engine-vm keyboard targets"; true
+            else
+                eprintfn "FAIL engine-vm keyboard targets: %s" actual; false
+        finally doc.Dispose()
+
+let private checkDevicePixelRatio () =
+    let html = """<!doctype html><title>waiting</title>
+        <style>#wrap{position:relative;width:120px;height:120px}#mounted{position:absolute;top:0;left:0}</style>
+        <div id="wrap"></div><script>
+        var wrap = document.getElementById('wrap');
+        var mounted = document.createElement('div');
+        mounted.id = 'mounted';
+        wrap.appendChild(mounted);
+        function measure() {
+            var rect = wrap.getBoundingClientRect();
+            var ratio = window.devicePixelRatio;
+            var width = Math.floor(rect.width * ratio / 8) * 8 / ratio;
+            mounted.style.width = width + 'px';
+            mounted.style.height = (width * rect.height / rect.width) + 'px';
+            var size = mounted.getBoundingClientRect();
+            document.title = ratio + '|' + Math.round(size.width * 100) + 'x' + Math.round(size.height * 100);
+        }
+        window.addEventListener('resize', measure);
+        measure();
+        </script>"""
+    match App.EngineVm.tryOpenDocumentWithViewport("https://example.invalid/device-pixel-ratio", html, 500.0, 375.0, 1.25) with
+    | Error reason -> failwith reason
+    | Ok doc ->
+        try
+            let initial = (doc.Tick(500.0, 375.0, 1.25, 0.0, 0.0)).Title
+            let resized = (doc.Tick(640.0, 480.0, 2.0, 0.0, 0.0)).Title
+            if initial <> "1.25|11520x11520" || resized <> "2|12000x12000" then
+                failwithf "unexpected mounted size at initial scale and after zoom: %s; %s" initial resized
+            printfn "PASS engine-vm device pixel ratio and hydrated geometry"
+        finally doc.Dispose()
+
+let runDevicePixelRatio () =
+    try
+        App.EngineVm.configureVm()
+        checkDevicePixelRatio ()
+        true
+    with ex ->
+        eprintfn "FAIL engine-vm device pixel ratio: %s" ex.Message
+        false
+
+let runCanvasPixels () =
+    let html = """<!doctype html><style>
+        html,body { margin:0;background:white }
+        canvas { display:block;position:absolute;left:0;top:0;width:60px;height:32px }
+        </style><canvas id="stage" width="60" height="32"><button style="position:absolute;left:0;top:25px;width:10px;height:7px;background:red;border:0">Fallback</button></canvas><script>
+        var stage = document.getElementById('stage');
+        var ctx = stage.getContext('2d');
+        var source = document.createElement('canvas');
+        source.width = source.height = 4;
+        var off = source.getContext('2d');
+        // Keep this detached bitmap across frames, with the context obtained
+        // both before resizing and again by the painter.
+        var cached = document.createElement('canvas');
+        var setup = cached.getContext('2d');
+        cached.width = 20;
+        cached.height = 16;
+        setup.save();
+        setup.translate(4, 5);
+        var painter = cached.getContext('2d');
+        painter.beginPath();
+        painter.moveTo(0, 0);
+        painter.bezierCurveTo(3, 0, 7, 0, 10, 0);
+        painter.lineTo(10, 7);
+        painter.lineTo(0, 7);
+        painter.closePath();
+        painter.lineWidth = 4;
+        painter.strokeStyle = '#1b1b1f';
+        painter.stroke();
+        setup.restore();
+        function draw(x) {
+            ctx.clearRect(0, 0, 60, 32);
+            ctx.save();
+            ctx.translate(x, 4);
+            ctx.beginPath();
+            ctx.rect(0, 0, 12, 10);
+            ctx.fillStyle = '#ff0000';
+            ctx.fill();
+            ctx.strokeStyle = '#0000ff';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.restore();
+            ctx.save();
+            ctx.setTransform(1, 0, 0, 1, x, 14);
+            ctx.drawImage(cached, 0, 0, 20, 16);
+            ctx.restore();
+        }
+        draw(4);
+        off.fillStyle = '#00ff00';
+        off.fillRect(0, 0, 4, 4);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(source, 0, 0, 4, 4, 30, 4, 8, 8);
+        off.fillStyle = '#0000ff';
+        off.fillRect(0, 0, 4, 4);
+        ctx.drawImage(source, 42, 4);
+        source.height = 8;
+        ctx.drawImage(source, 50, 4);
+        ctx.save();
+        ctx.translate(30, 4);
+        ctx.beginPath();
+        ctx.rect(1, 1, 3, 4);
+        ctx.clip();
+        ctx.clearRect(0, 0, 8, 8);
+        ctx.restore();
+        ctx.save();
+        ctx.globalAlpha = 0.5;
+        ctx.fillStyle = '#ff0000';
+        ctx.fillRect(55, 20, 4, 6);
+        ctx.restore();
+        document.addEventListener('keydown', event => {
+            if (event.key === 'ArrowRight') draw(20);
+            if (event.key === 'ArrowLeft') draw(4);
+            if (event.key === 'r') {
+                ctx.fillStyle = '#0000ff';
+                ctx.translate(20, 0);
+                ctx.save();
+                ctx.rect(20, 20, 8, 8);
+                stage.width = stage.width;
+                ctx.restore();
+                ctx.fill();
+                ctx.fillRect(1, 20, 4, 4);
+            }
+        });
+        </script>"""
+    let wait (task: Threading.Tasks.Task<'T>) = task.WaitAsync(TimeSpan.FromSeconds 6.).GetAwaiter().GetResult()
+    let draw (frame: App.EngineVm.Frame) =
+        let b = frame.Background
+        let background = Rbt.Renderer.Types.Color.rgba b.R b.G b.B b.A
+        Rbt.Renderer.Scene.render (Rbt.Renderer.Raster.create()) 60 32
+            (Rbt.Renderer.Cmd.Clear background :: Browser.RendererBackend.translate frame.Ops)
+    let pixel (fb: Rbt.Renderer.Types.Framebuffer) x y r g b =
+        let expected = Rbt.Renderer.Types.Color.rgb r g b
+        if not (ImageCompare.pixelMatches fb x y expected 0) then
+            failwithf "canvas pixel (%d,%d): expected %A, got %08x" x y expected fb.Px.Span.[y * fb.W + x]
+    try
+        use doc = App.EngineDocumentSession.Session.StartAsync("https://example.invalid/canvas-pixels", html, 60., 32., 1.) |> wait
+        let first = doc.PumpFrameAsync(60., 32., 1., 0., 0.) |> wait
+        let input key =
+            let result, frame = doc.InputFrameAsync(Browser.VmWire.KeyDown(key, false, false), 60., 32., 1., 0., 0.) |> wait
+            match result.PaintDirty, frame with
+            | true, Some rendered -> draw rendered
+            | _ -> failwithf "Canvas-only input %s did not publish a paint frame" key
+        let initial = draw first
+        pixel initial 5 28 255uy 255uy 255uy
+        pixel initial 8 8 255uy 0uy 0uy
+        pixel initial 4 8 0uy 0uy 255uy
+        pixel initial 13 19 27uy 27uy 31uy
+        pixel initial 13 22 255uy 255uy 255uy
+        pixel initial 36 7 0uy 255uy 0uy
+        pixel initial 32 7 255uy 255uy 255uy
+        pixel initial 43 6 0uy 0uy 255uy
+        pixel initial 51 6 255uy 255uy 255uy
+        pixel initial 56 22 255uy 127uy 127uy
+        let moved = input "ArrowRight"
+        pixel moved 8 8 255uy 255uy 255uy
+        pixel moved 24 8 255uy 0uy 0uy
+        pixel moved 36 7 255uy 255uy 255uy
+        pixel moved 13 19 255uy 255uy 255uy
+        pixel moved 29 19 27uy 27uy 31uy
+        let undone = input "ArrowLeft"
+        pixel undone 8 8 255uy 0uy 0uy
+        pixel undone 24 8 255uy 255uy 255uy
+        pixel undone 13 19 27uy 27uy 31uy
+        pixel undone 29 19 255uy 255uy 255uy
+        let resized = input "r"
+        pixel resized 8 8 255uy 255uy 255uy
+        pixel resized 2 21 0uy 0uy 0uy
+        pixel resized 22 21 255uy 255uy 255uy
+        pixel (draw first) 36 7 0uy 255uy 0uy
+        printfn "PASS engine-vm canvas pixels: move, undo, resize, clip and offscreen snapshots"
+        true
+    with ex ->
+        eprintfn "FAIL engine-vm canvas pixels: %O" ex
+        false
+
+let runFontLoading () =
+    let html = """<!doctype html><title>waiting</title>
+        <style>body { font: 24px "VM Font Probe", sans-serif }</style><p>PROBE</p>
+        <script>
+        var set = document.fonts;
+        var good = new FontFace("VM Font Probe", "url(broken.ttf), url(real.ttf)", {unicodeRange:"U+0041-005A"});
+        var bad = new FontFace("VM Bad Probe", "url(broken.ttf)");
+        var font = '24px "VM Font Probe"';
+        var initial = !set.has(good) && set === document.fonts && set.add(good) === set
+                   && set.has(good) && good.status === 'unloaded'
+                   && !set.check(font, 'PROBE') && set.check(font, 'lower');
+        var loaded = good.loaded;
+        var match = set.load(font, 'PROBE');
+        var starting = good.status === 'loading' && set.status === 'loading' && good.load() === loaded;
+        Promise.all([match, loaded, bad.load().then(
+            () => 'unexpected success', error => error.name
+        )]).then(([faces, face, reason]) => {
+            var ok = initial && starting && faces.length === 1 && faces[0] === good && face === good
+                  && good.status === 'loaded' && bad.status === 'error' && reason === 'NetworkError'
+                  && set.check(font, 'PROBE') && set.status === 'loaded';
+            document.title = ok ? 'loaded' : 'wrong|' + [initial, starting, faces.length, good.status, bad.status, reason].join(',');
+        });
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'x') document.title = set.delete(good) && !set.has(good) && good.status === 'loaded'
+                ? 'removed' : 'wrong removal';
+        });
+        </script>"""
+    let wait (task: Threading.Tasks.Task<'T>) = task.WaitAsync(TimeSpan.FromSeconds 7.).GetAwaiter().GetResult()
+    let url = "https://example.invalid/font-list/"
+    let response name bytes : App.EngineVmInputs.ResourceResponse =
+        { Status = 200; Bytes = bytes; ContentType = Some "font/ttf"; EffectiveUrl = url + name }
+    let face (frame: App.EngineVm.Frame) =
+        frame.Ops
+        |> List.tryPick (function Browser.DrawOp.DrawGlyphs(_, _, handle, _, _, _, "PROBE") -> Some handle | _ -> None)
+        |> Option.defaultWith (fun () -> failwith "Font probe emitted no glyph run")
+    try
+        let bytes = IO.File.ReadAllBytes(IO.Path.Combine(AppContext.BaseDirectory, "NotoSans-Regular.ttf"))
+        let inputs =
+            App.EngineVmInputs.ReplayInputs(0L,
+                [url + "broken.ttf", response "broken.ttf" [|0uy; 1uy; 2uy; 3uy|]
+                 url + "real.ttf", response "real.ttf" bytes])
+        use doc = App.EngineDocumentSession.Session.StartAsync(url, html, 220., 100., 1., inputs = inputs) |> wait
+        let loaded = doc.PumpFrameAsync(220., 100., 1., 0., 0.) |> wait
+        if loaded.Title <> "loaded" then failwithf "Font load did not fulfill and reject as expected: %s" loaded.Title
+        let _, removed = doc.InputFrameAsync(Browser.VmWire.KeyDown("x", false, false), 220., 100., 1., 0., 0.) |> wait
+        match removed with
+        | Some frame when frame.Title = "removed" && face frame <> face loaded -> ()
+        | _ -> failwith "Deleting the loaded font did not remove its face from paint"
+        printfn "PASS engine-vm font loading: source fallback, rejection, CSS registration and removal"
+        true
+    with ex ->
+        eprintfn "FAIL engine-vm font loading: %O" ex
+        false
+
 let private runInteractions () =
     let check name expected actual =
         if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
@@ -119,19 +557,76 @@ let private runInteractions () =
             check "initial scrollport hit" "https://example.invalid/top"
                 (scroller.Input(Browser.VmWire.LinkAt(20.0, 20.0))).HoveredLink
             check "wheel scrolls inner scrollport" true
-                (scroller.Input(Browser.VmWire.Wheel(20.0, 20.0, 60.0))).Handled
+                (scroller.Input(Browser.VmWire.Wheel(20.0, 20.0, 0.0, 60.0))).Handled
             // Script sees the wheel offset before the next frame/observer sample.
             sample "x"
             scroller.Tick(300.0, 200.0, 1.0, 0.0, 0.0) |> ignore
             check "hit follows inner scroll" "https://example.invalid/bottom"
                 (scroller.Input(Browser.VmWire.LinkAt(20.0, 20.0))).HoveredLink
             check "wheel chains at scroll boundary" false
-                (scroller.Input(Browser.VmWire.Wheel(20.0, 20.0, 60.0))).Handled
+                (scroller.Input(Browser.VmWire.Wheel(20.0, 20.0, 0.0, 60.0))).Handled
             scroller.Tick(300.0, 200.0, 1.0, 0.0, 30.0) |> ignore
             sample "s"
             check "rects and observer clips track both scrolls, fixed boxes, inline fragments and synchronous mutation"
                 "7,65,9,48,0|7,5,9,48,0|7,-25,9,48,35|24" (scroller.Tick(300.0, 200.0, 1.0, 0.0, 30.0)).Title
         finally scroller.Dispose()
+        let dropdown = openDocument """<!doctype html><style>
+            body { margin: 0; } button { display: block; width: 100px; height: 30px; }
+            </style><button data-menu="first">First</button><button data-menu="second">Second</button>
+            <div id="first" hidden><a href="/first">First link</a></div>
+            <div id="second" hidden><a href="/second">Second link</a></div>
+            <script>
+            const controls = {length: 0};
+            Array.prototype.push.apply(controls, document.querySelectorAll('button'));
+            for (let i = 0; i < controls.length; i++) {
+                controls[i].addEventListener('click', function () {
+                    document.getElementById(this.getAttribute('data-menu')).removeAttribute('hidden');
+                });
+            }
+            document.addEventListener('keyup', function (event) {
+                if (event instanceof KeyboardEvent && event.key === 'Escape' && event.target === controls[1]) {
+                    document.getElementById('second').setAttribute('hidden', '');
+                }
+            });
+            </script>"""
+        try
+            dropdown.Tick(300.0, 200.0, 1.0, 0.0, 0.0) |> ignore
+            let menuLink () = (dropdown.Input(Browser.VmWire.LinkAt(18.0, 68.0))).HoveredLink
+            check "a hidden menu is not clickable" "" (menuLink ())
+            dropdown.Input(Browser.VmWire.PointerDown(30.0, 45.0)) |> ignore
+            dropdown.Input(Browser.VmWire.PointerUp(30.0, 45.0)) |> ignore
+            dropdown.Tick(300.0, 200.0, 1.0, 0.0, 0.0) |> ignore
+            check "listeners installed through NodeList push/apply reveal the clicked menu"
+                "https://example.invalid/second" (menuLink ())
+            dropdown.Input(Browser.VmWire.KeyDown("Escape", false, false)) |> ignore
+            check "pressing Escape leaves the menu open until release"
+                "https://example.invalid/second" (menuLink ())
+            let released = dropdown.Input(Browser.VmWire.KeyUp("Escape", false, false))
+            check "bubbling key release from the focused control invalidates layout" true released.LayoutDirty
+            dropdown.Tick(300.0, 200.0, 1.0, 0.0, 0.0) |> ignore
+            check "Escape release hides the menu" "" (menuLink ())
+        finally dropdown.Dispose()
+        let rotated = openDocument """<!doctype html><title>collapsed</title><style>
+            html{height:100%;overflow-x:hidden} body{margin:0}
+            section{position:relative;width:250px;height:200px}
+            a{position:absolute;right:20px;bottom:0;width:100px;height:20px;z-index:2;
+                transform:rotate(90deg);transform-origin:top right}
+            </style><div style="height:500px"></div><section><a id=toggle>toggle</a></section>
+            <script>var toggle=document.getElementById('toggle');
+            toggle.addEventListener('click',function(){
+                document.title=document.title==='collapsed'?'expanded':'collapsed';
+            });</script>"""
+        try
+            let render () = rotated.Tick(300.0, 200.0, 1.0, 0.0, 500.0).Title
+            let click x y =
+                rotated.Input(Browser.VmWire.PointerDown(x, y)) |> ignore
+                rotated.Input(Browser.VmWire.PointerUp(x, y)) |> ignore
+                render ()
+            render () |> ignore
+            check "scrolled corner-origin rotation receives clicks through root overflow" "expanded" (click 220.0 100.0)
+            check "point inside center-origin rotation misses the control" "expanded" (click 180.0 180.0)
+            check "same painted control receives the second click" "collapsed" (click 220.0 100.0)
+        finally rotated.Dispose()
         let update = openDocument """<title>initial</title><p id="counter">server<!--boundary--></p><script>
             document.addEventListener('keydown', () => Promise.resolve().then(() => {
                 const p = document.getElementById('counter'), text = p.firstChild, comment = p.lastChild;
@@ -156,21 +651,26 @@ let private runInteractions () =
 let private runDelayedImage () =
     let check name expected actual =
         if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
-    let image =
-        System.IO.File.ReadAllBytes(
-            System.IO.Path.Combine(System.AppContext.BaseDirectory, "..", "..", "..", "..",
-                                  "tests", "rendering", "picture-srcset", "red-1x.png"))
-    match Platform.ImageDecode.decodeBytesToFramebuffer image with
-    | Ok bitmap -> check "delayed-image fixture dimensions" (100, 60) (bitmap.W, bitmap.H)
-    | Error reason -> failwithf "Delayed-image fixture cannot be decoded: %s" reason
+    let pngPath =
+        System.IO.Path.Combine(System.AppContext.BaseDirectory, "..", "..", "..", "..",
+                               "tests", "rendering", "picture-srcset", "red-1x.png")
+    let jpegPath =
+        System.IO.Path.Combine(System.AppContext.BaseDirectory, "test-images", "thumb-480x360.jpg")
     // The headed browser starts these workers at startup. This standalone VM test
     // must do the same before asking ImageLoader to queue an asynchronous decode.
     Platform.ImageDecode.init ignore
-    let runOrdering pumpFirst pumpBeforeAnyFrame =
+    let runOrdering pumpFirst pumpBeforeAnyFrame imagePath contentType cacheControl bitmapSize =
+        let image = System.IO.File.ReadAllBytes imagePath
+        let reference =
+            match Platform.ImageDecode.decodeBytesToFramebuffer image with
+            | Ok bitmap -> bitmap
+            | Error reason -> failwithf "Delayed-image fixture cannot be decoded: %s" reason
+        let imageWidth, imageHeight = bitmapSize
+        let loadedTitle = sprintf "1|0|1|%dx%d|%dx%d|false|true" imageWidth imageHeight imageWidth imageHeight
         use listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
         listener.Start()
         let port = (listener.LocalEndpoint :?> System.Net.IPEndPoint).Port
-        let imagePath = sprintf "/image-%s.png" (System.Guid.NewGuid().ToString("N"))
+        let imagePath = sprintf "/image-%s%s" (System.Guid.NewGuid().ToString("N")) (System.IO.Path.GetExtension imagePath)
         use stop = new System.Threading.CancellationTokenSource()
         let requested = System.Threading.Tasks.TaskCompletionSource<unit>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
         let release = System.Threading.Tasks.TaskCompletionSource<unit>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
@@ -190,7 +690,8 @@ let private runDelayedImage () =
                 reading <- line <> ""
             System.Threading.Interlocked.Increment(&requestCount.[0]) |> ignore
             let header = System.Text.Encoding.ASCII.GetBytes(
-                sprintf "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: %d\r\nCache-Control: public, max-age=60\r\nConnection: close\r\n\r\n" image.Length)
+                sprintf "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: %s\r\nConnection: close\r\n\r\n"
+                    contentType image.Length cacheControl)
             do! stream.WriteAsync(header.AsMemory(), stop.Token)
             do! stream.FlushAsync(stop.Token)
             requested.TrySetResult(()) |> ignore
@@ -232,7 +733,7 @@ let private runDelayedImage () =
             let mutable tickCount = 0
             let tick () =
                 tickCount <- tickCount + 1
-                doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)
+                doc.Tick(640.0, 480.0, 1.0, 0.0, 0.0)
             let drive () =
                 if pumpFirst then
                     doc.Pump()
@@ -251,7 +752,11 @@ let private runDelayedImage () =
                 frame.Ops |> List.exists (function
                     | Browser.DrawOp.DrawImage(_, _, w, h, bitmap)
                     | Browser.DrawOp.DrawImageNearest(_, _, w, h, bitmap) ->
-                        w = 100.0 && h = 60.0 && bitmap.W = 100 && bitmap.H = 60
+                        if w <> float imageWidth || h <> float imageHeight || (bitmap.W, bitmap.H) <> bitmapSize then false
+                        else
+                            let painted = Browser.ImageHandles.framebufferOf bitmap
+                            let middle = (imageHeight / 2) * imageWidth + imageWidth / 2
+                            painted.Px.Span.[middle] = reference.Px.Span.[middle]
                     | _ -> false)
             if not pumpBeforeAnyFrame then
                 // The request can start during Pump after the last frame.
@@ -285,7 +790,7 @@ let private runDelayedImage () =
                 System.Threading.Thread.Sleep 1
                 decoded <- Platform.ImageDecode.tryGetResult imageUrl
             match decoded with
-            | Some (Ok bitmap) -> check "HTTP image decoder dimensions" (100, 60) (bitmap.W, bitmap.H)
+            | Some (Ok bitmap) -> check "HTTP image decoder dimensions" bitmapSize (bitmap.W, bitmap.H)
             | Some (Error reason) -> failwithf "HTTP image decoder failed: %s" reason
             | None -> failwith "HTTP image decoder did not complete"
             let mutable frame =
@@ -299,23 +804,23 @@ let private runDelayedImage () =
                     check "frame-first delivery paints decoded image at intrinsic size" true (painted first)
                     if first.Ready then
                         check "first ready frame has delivered load events and geometry"
-                            "1|0|1|100x60|100x60|false|true" first.Title
+                            loadedTitle first.Title
                     doc.Pump()
                     tick ()
             if pumpBeforeAnyFrame then
                 check "pump-only first frame ready" true frame.Ready
-                check "pump-only first frame callback geometry" "1|0|1|100x60|100x60|false|true" frame.Title
+                check "pump-only first frame callback geometry" loadedTitle frame.Title
                 check "pump-only first frame paints intrinsic bitmap" true (painted frame)
             while not frame.Ready && deadline.ElapsedMilliseconds < 20000L do
                 System.Threading.Thread.Sleep 1
                 frame <- drive ()
             check "completed image frame ready" true frame.Ready
-            check "image/window loads, onload natural and rect dimensions, complete timing" "1|0|1|100x60|100x60|false|true" frame.Title
+            check "image/window loads, onload natural and rect dimensions, complete timing" loadedTitle frame.Title
             check "completed image painted at intrinsic size" true (painted frame)
             for _ in 1 .. 4 do
                 let stable = drive ()
                 check "image remains ready" true stable.Ready
-                check "image events and dimensions remain exactly once" "1|0|1|100x60|100x60|false|true" stable.Title
+                check "image events and dimensions remain exactly once" loadedTitle stable.Title
                 check "image remains painted" true (painted stable)
             check "successful image does not need a fallback HTTP request" 1
                 (System.Threading.Volatile.Read(&requestCount.[0]))
@@ -331,9 +836,10 @@ let private runDelayedImage () =
             try
                 System.Threading.Tasks.Task.WhenAll(handlers).WaitAsync(System.TimeSpan.FromSeconds 10.0).GetAwaiter().GetResult()
             with :? System.OperationCanceledException -> ()
-    runOrdering false false
-    runOrdering true false
-    runOrdering true true
+    runOrdering false false pngPath "image/png" "public, max-age=60" (100, 60)
+    runOrdering true false pngPath "image/png" "public, max-age=60" (100, 60)
+    // Like a cold photo request, there is no reusable encoded body on disk.
+    runOrdering true true jpegPath "image/jpeg" "no-store" (480, 360)
 
 /// Measure only synchronous JS walks in the compiled DOM world. Document setup,
 /// warmup, endpoint lookup, result checks and painting are outside the timer.
@@ -415,6 +921,103 @@ let runSiblingWalks () =
     with ex ->
         eprintfn "FAIL engine-vm sibling walks: %s" ex.Message
         false
+
+let private runResizeObserver () =
+    let source = """<!doctype html><title>pending</title><style>
+        #target { width:40px; height:20px; padding:2px 3px; border:1px solid; }
+        </style><div id="target"></div><script>
+        var target = document.getElementById('target'), messages = [];
+        function record(label, entry) {
+            var r = entry.contentRect, c = entry.contentBoxSize[0], b = entry.borderBoxSize[0];
+            messages.push([label, entry.target === target, r.left, r.top, r.width, r.height,
+                c.inlineSize, b.inlineSize, entry.devicePixelContentBoxSize[0].inlineSize].join(','));
+            document.title = messages.join('|');
+        }
+        var content = new ResizeObserver(function(entries, observer) {
+            record(this === observer && observer === content ? 'content' : 'wrong', entries[0]);
+        });
+        var border = new ResizeObserver(function(entries) { record('border', entries[0]); });
+        content.observe(target);
+        border.observe(target, {box:'border-box'});
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 't') target.style.transform = 'scale(2)';
+            if (e.key === 'p') target.style.paddingLeft = '8px';
+            if (e.key === 'u') { content.unobserve(target); target.style.width = '50px'; }
+            if (e.key === 'd') { border.disconnect(); target.style.width = '60px'; }
+        });
+        </script>"""
+    match App.EngineVm.tryOpenDocument("https://example.invalid/resize-observer", source) with
+    | Error why ->
+        eprintfn "FAIL engine-vm resize observer: %s" why
+        false
+    | Ok doc ->
+        try
+            let tick () = (doc.Tick(400.0, 300.0, 2.0, 0.0, 0.0)).Title
+            let key k =
+                doc.Input(Browser.VmWire.KeyDown(k, false, false)) |> ignore
+                tick ()
+            let initial = tick ()
+            let transformed = key "t"
+            let padding = key "p"
+            let unobserved = key "u"
+            let disconnected = key "d"
+            let expected = "content,true,3,2,40,20,40,48,80|border,true,3,2,40,20,40,48,80"
+            let padded = expected + "|border,true,8,2,40,20,40,53,80"
+            let remaining = padded + "|border,true,8,2,50,20,50,63,100"
+            let ok = initial = expected && transformed = expected && padding = padded && unobserved = remaining && disconnected = remaining
+            if ok then printfn "PASS engine-vm resize observer: observes the selected layout box until disconnected"
+            else eprintfn "FAIL engine-vm resize observer: %A" [initial; transformed; padding; unobserved; disconnected]
+            ok
+        finally doc.Dispose()
+
+let private runTextEditing () =
+    let source = """<!doctype html><title>pending</title>
+        <form><input id="single"><textarea id="multi"></textarea><button>Done</button></form>
+        <script>
+        var single = document.getElementById('single'), multi = document.getElementById('multi'), log = [];
+        function record(message) { log.push(message); document.title = log.join('|'); }
+        multi.value = 'YZ';
+        multi.setSelectionRange(0, 1);
+        document.addEventListener('keypress', function(e) {
+            if (e.key === 'a') record('keypress:' + e.which + ':' + e.target.value);
+        });
+        document.addEventListener('beforeinput', function(e) {
+            if (e.data === 'x') { e.preventDefault(); record('canceled:' + e.target.value); }
+        });
+        document.addEventListener('input', function(e) {
+            var t = e.target;
+            var data = e.data === null ? '' : e.data.split('\r\n').join('~');
+            record([t.id,e.inputType,data,t.value.split('\n').join('/'),t.selectionStart,t.selectionEnd].join(':'));
+        });
+        document.addEventListener('change', function(e) {
+            record('change:' + e.target.id + ':' + e.target.value.split('\n').join('/'));
+        });
+        document.querySelector('form').addEventListener('submit', function(e) { e.preventDefault(); record('submit'); });
+        single.focus();
+        </script>"""
+    match App.EngineVm.tryOpenDocument("https://example.invalid/text-editing", source) with
+    | Error why ->
+        eprintfn "FAIL engine-vm text editing: %s" why
+        false
+    | Ok doc ->
+        try
+            doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+            let key k =
+                doc.Input(Browser.VmWire.KeyDown(k, false, false)) |> ignore
+                doc.Input(Browser.VmWire.KeyUp(k, false, false)) |> ignore
+            for k in [ "a"; "x"; "Enter"; "Tab"; "b"; "Enter"; "Backspace" ] do key k
+            doc.Input(Browser.VmWire.Paste "\r\nc") |> ignore
+            key "Tab"
+            let actual = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            let expected =
+                "keypress:97:|single:insertText:a:a:1:1|canceled:a|change:single:a|submit|" +
+                "multi:insertText:b:bZ:1:1|multi:insertLineBreak::b/Z:2:2|multi:deleteContentBackward::bZ:1:1|" +
+                "multi:insertFromPaste:~c:b/cZ:3:3|change:multi:b/cZ"
+            let ok = actual = expected
+            if ok then printfn "PASS engine-vm text editing: single-line commit and multiline selection, keyboard and paste"
+            else eprintfn "FAIL engine-vm text editing: got %A expected %A" actual expected
+            ok
+        finally doc.Dispose()
 
 /// The DOM members bound from WebIDL in F# (engine/dom, docs/DOM-BINDINGS-DESIGN.md), each
 /// against the value a browser gives. The page puts the mismatches in its title.
@@ -735,6 +1338,108 @@ let private runWptUrl () =
             false
     finally doc.Dispose()
 
+let runCanvas () =
+    let source = """<!doctype html><title>pending</title><style>
+        body{margin:0;background:white}canvas{display:block}
+        </style><canvas id="target" width="64" height="48"></canvas><script>
+        const surface = document.getElementById('target'), ctx = surface.getContext('2d');
+        const tile = document.createElement('canvas'), layer = document.createElement('canvas');
+        tile.width = tile.height = 16;
+        layer.width = layer.height = 32;
+        const ink = tile.getContext('2d'), offscreen = layer.getContext('2d');
+        ink.translate(3, 4);
+        ink.beginPath(); ink.rect(0, 0, 8, 8);
+        // Path coordinates are fixed when appended, not by the transform at fill().
+        ink.resetTransform();
+        ink.fillStyle = '#ff0000'; ink.fill();
+        offscreen.imageSmoothingEnabled = false;
+        offscreen.drawImage(tile, 0, 0, 32, 32);
+        ctx.drawImage(layer, 6, 8, 16, 16, 8, 8, 16, 16);
+        function move() {
+            ctx.clearRect(0, 0, surface.width, surface.height);
+            ctx.drawImage(tile, 32, 20);
+        }
+        function resize() {
+            ctx.save(); ctx.translate(5, 6); ctx.scale(2, 3);
+            const matrix = ctx.getTransform();
+            matrix.e = 7;
+            if (matrix.m41 !== 7 || ctx.getTransform().e !== 5) throw new Error('transform snapshot');
+            ctx.setTransform(matrix);
+            if (ctx.getTransform().e !== 7 || ctx.getTransform().d !== 3) throw new Error('transform round trip');
+            ctx.restore();
+            if (!ctx.getTransform().isIdentity) throw new Error('transform restore');
+            ctx.setLineDash([2, 3, 4]);
+            ctx.save(); ctx.setLineDash([9, 10]); ctx.restore();
+            if (ctx.getLineDash().join(',') !== '2,3,4,2,3,4') throw new Error('dash restore');
+            ctx.font = '12px monospace';
+            const small = ctx.measureText('Hello');
+            ctx.font = '24px monospace';
+            const large = ctx.measureText('Hello');
+            if (!(large.width > small.width && large.actualBoundingBoxAscent > 0)) throw new Error('text metrics');
+            ctx.save(); ctx.lineWidth = 7;
+            surface.width = surface.width;
+            ctx.restore();
+            if (ctx.lineWidth !== 1 || ctx.getLineDash().length !== 0 || surface.getContext('2d') !== ctx)
+                throw new Error('resize state and identity');
+            document.title = 'resized';
+        }
+        function renderPaths() {
+            const source = new Path2D('M2 2h20v20H2z M8 8h8v8H8z');
+            const copy = new Path2D(source);
+            source.rect(24, 2, 12, 12);
+            ctx.beginPath(); ctx.rect(30, 28, 4, 4);
+            ctx.fillStyle = '#ff0000';
+            ctx.translate(4, 4); ctx.fill(copy, 'evenodd'); ctx.resetTransform();
+            ctx.fill(); // Filling a Path2D does not replace the context's current path.
+            const clip = new Path2D();
+            clip.addPath(copy, {e: 34, f: 3});
+            ctx.save(); ctx.clip(clip, 'evenodd');
+            clip.rect(0, 0, 4, 4); // The active clip is already fixed.
+            ctx.fillStyle = '#0000ff'; ctx.fillRect(0, 0, 64, 48); ctx.restore();
+            const line = new Path2D();
+            line.moveTo(3, 4); line.lineTo(16, 4);
+            ctx.save(); ctx.translate(8, 34); ctx.strokeStyle = '#0000ff';
+            ctx.lineWidth = 4; ctx.stroke(line); ctx.restore();
+            ctx.fill(new Path2D('M48 36a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z'));
+            document.title = 'paths';
+        }
+        document.title = 'painted';
+        </script>"""
+    try
+        App.EngineVm.configureVm()
+        let doc =
+            match App.EngineVm.tryOpenDocument("https://example.invalid/canvas-2d", source) with
+            | Ok d -> d
+            | Error why -> failwith why
+        try
+            let white = Rbt.Renderer.Types.Color.white
+            let red = Rbt.Renderer.Types.Color.rgb 255uy 0uy 0uy
+            let blue = Rbt.Renderer.Types.Color.rgb 0uy 0uy 255uy
+            let assertFrame title points =
+                let frame = doc.Tick(64.0, 48.0, 1.0, 0.0, 0.0)
+                if frame.Title <> title then failwithf "expected canvas phase %s, got %s" title frame.Title
+                let fb =
+                    Rbt.Renderer.Scene.render (Rbt.Renderer.Raster.create()) 64 48
+                        (Rbt.Renderer.Cmd.Clear white :: Browser.RendererBackend.translate frame.Ops)
+                for x, y, color in points do
+                    if not (ImageCompare.pixelMatches fb x y color 0) then
+                        failwithf "canvas phase %s: unexpected pixel at (%d, %d)" title x y
+            assertFrame "painted" [ 12, 12, red; 26, 12, white; 36, 26, white ]
+            doc.NavigateJavascript("javascript:move();void 0")
+            assertFrame "painted" [ 12, 12, white; 36, 26, red ]
+            doc.NavigateJavascript("javascript:resize();void 0")
+            assertFrame "resized" [ 12, 12, white; 36, 26, white ]
+            doc.NavigateJavascript("javascript:renderPaths();void 0")
+            assertFrame "paths"
+                [ 8, 8, red; 16, 16, white; 30, 10, white; 31, 29, red
+                  39, 8, blue; 46, 15, white; 2, 2, white; 17, 38, blue; 53, 36, red; 46, 36, white ]
+            printfn "PASS engine-vm canvas bitmap, redraw, reset, and Path2D"
+            true
+        finally doc.Dispose()
+    with ex ->
+        eprintfn "FAIL engine-vm canvas bitmap, redraw, reset, and Path2D: %s" ex.Message
+        false
+
 let runDomBindings () =
     let source = """<!doctype html><title>pending</title><body><div id=host><p id=a>A</p><!--c--><p id=b>B</p></div>
         <template id=tpl><x-t></x-t><span>s</span><script>window.tplRan = (window.tplRan || 0) + 1</script></template>
@@ -789,6 +1494,25 @@ let runDomBindings () =
             a.isDefaultNamespace('http://www.w3.org/1999/xhtml'), a.lookupPrefix('x'), a.isSameNode(a), a.hasChildNodes(), typeof a.baseURI].join(); });
         t('feature detection', 'true,true,true,true,false', function () { return ['before' in a, 'after' in new Text(''), 'replaceChildren' in document,
             'toggleAttribute' in a, 'moveBefore' in a].join(); });
+        t('canvas context feature detection', 'true,true,true,false,true,true,true', function () {
+            var canvas = document.createElement('canvas');
+            var ctx = canvas.getContext('2d');
+            return [canvas instanceof HTMLCanvasElement, canvas.getContext('unknown') === null,
+                    canvas.getContext('webgl') === null, 'getContext' in a, ctx instanceof CanvasRenderingContext2D,
+                    ctx.canvas === canvas, canvas.getContext('2d') === ctx].join();
+        });
+        t('canvas context requires an argument', 'THROW TypeError', function () {
+            return document.createElement('canvas').getContext();
+        });
+        t('canvas context requires a canvas receiver', 'THROW TypeError', function () {
+            return HTMLCanvasElement.prototype.getContext.call(a, '2d');
+        });
+        t('canvas context converts the context ID', 'id converted', function () {
+            var canvas = document.createElement('canvas');
+            try { canvas.getContext({toString: function () { throw new Error('id converted'); }}); }
+            catch (e) { return e.message; }
+            return 'not converted';
+        });
         t('template anchor', '8,4,U', function () { var tp = document.createElement('template'); tp.innerHTML = '<!> <i>x</i>';
             var f = tp.content.cloneNode(true), anchor = f.firstChild; anchor.before(document.createElement('u'));
             return [anchor.nodeType, f.childNodes.length, f.firstChild.nodeName].join(); });
@@ -837,6 +1561,29 @@ let runDomBindings () =
             return r.join(); });
         t('static querySelectorAll', '2,2,true', function () { var d = document.createElement('div'); d.innerHTML = '<i></i><i></i>';
             var all = d.querySelectorAll('i'); d.removeChild(d.firstChild); return [all.length, [...all].length, all instanceof NodeList].join(); });
+        t('query scope filters direct region children', 'b/a,true,true,n/b/a,n/a,b', function () {
+            var d = document.createElement('div');
+            d.innerHTML = '<p><i data-region-item id=n></i></p><i data-region-item id=b></i><!--gap--><i data-region-item id=a></i>';
+            function ids(nodes) { return Array.from(nodes, function (e) { return e.id; }).join('/'); }
+            var direct = d.querySelectorAll(':scope > [data-region-item]');
+            return [ids(direct), d.querySelector(':scope > [data-region-item]') === direct[0], d.querySelector(':scope') === null,
+                ids(d.querySelectorAll(':scope > [data-region-item], #n, #a')),
+                ids(d.querySelectorAll(':scope > #b + #a, :scope > p > #n')),
+                ids(d.querySelectorAll(':scope > p ~ #b'))].join(); });
+        t('negative scopes preserve their original receiver', 'nested,true,true,true', function () {
+            var d = document.createElement('div');
+            d.className = 'root';
+            d.innerHTML = '<p><i id=nested></i></p><i id=direct></i>';
+            var nested = d.querySelector(':not(:scope) > i');
+            return [nested.id, d.querySelector(':scope > i:not(:scope, #nested)') === d.lastChild,
+                d.querySelector(':not(:scope.root) > #direct') === null,
+                d.querySelector(':scope > i:not(:scope > #direct)') === null].join(); });
+        t('document scope is the document element, fragments have no scope element', 'true,true,true,0,0,true', function () {
+            var frag = document.createDocumentFragment(), child = document.createElement('i');
+            frag.appendChild(child);
+            return [document.querySelector(':scope') === document.documentElement, document.querySelector(':SCOPE > body') === document.body,
+                frag.querySelector(':scope') === null, frag.querySelectorAll(':scope > i').length,
+                frag.querySelectorAll(':not(:scope) > i').length, frag.querySelector('i:not(:scope)') === child].join(); });
         t('collection instanceof', 'true,true,false,false,false,false', function () { var d = document.createElement('div');
             return [d.attributes instanceof NamedNodeMap, d.classList instanceof DOMTokenList, d.childNodes instanceof HTMLCollection,
                 d.children instanceof NodeList, NodeList.hasOwnProperty(Symbol.hasInstance), [] instanceof NodeList].join(); });
@@ -860,6 +1607,13 @@ let runDomBindings () =
         t('classList errors', 'THROW SyntaxError', function () { return document.createElement('i').classList.add(''); });
         t('closest/matches', 'DIV,true,', function () { var d = document.createElement('div'); d.innerHTML = '<p><i></i></p>'; var i = d.querySelector('i');
             return [i.closest('div').nodeName, i.matches('p > i'), i.closest('span')].join(); });
+        t('closest and matches scope to the original element', 'true,true,true,true,true,true,true', function () {
+            var d = document.createElement('div');
+            d.innerHTML = '<p><i></i></p>';
+            var i = d.querySelector('i');
+            return [i.matches('p > :scope'), !i.matches(':scope > i'), !i.matches(':not(:scope)'),
+                i.closest(':scope') === i, i.closest('p:scope') === null, i.closest('p:not(:scope)') === i.parentElement,
+                i.closest('p:not(:scope) > :scope') === i].join(); });
         t('setAttribute name', 'THROW InvalidCharacterError', function () { return document.createElement('i').setAttribute('a b', '1'); });
         t('createElementNS', 'http://www.w3.org/2000/svg,svg,circle,svg:circle', function () { var c = document.createElementNS('http://www.w3.org/2000/svg', 'svg:circle');
             return [c.namespaceURI, c.prefix, c.localName, c.tagName].join(); });
@@ -1125,7 +1879,7 @@ let runDomBindings () =
                     for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom bindings: %s" failure
                     false
             finally doc.Dispose()
-        bindings && runPageConsole () && runErrorEvents () && runWptUrl () && runWptImportMaps ()
+        bindings && runCanvas () && runResizeObserver () && runTextEditing () && runPageConsole () && runErrorEvents () && runWptUrl () && runWptImportMaps ()
     with ex ->
         eprintfn "FAIL engine-vm dom bindings: %s" ex.Message
         false
@@ -1140,6 +1894,7 @@ let runDomEvents () =
             onclick="clicks.push('attr:' + event.type + ':' + event.isTrusted + ':' + (this === btn))">B</button></div></div>
         <a id=lnk href="https://example.invalid/next" style="position:absolute;left:10px;top:100px;width:100px;height:30px;display:block">L</a>
         <a id=lnk2 href="https://example.invalid/blocked" onclick="return false" style="position:absolute;left:10px;top:150px;width:100px;height:30px;display:block">M</a>
+        <div id=selectable style="position:absolute;left:20px;top:200px;font:20px monospace">selectable text</div>
         <script>
         var failures = [], lifecycle = [], clicks = [];
         function t(name, expected, f) {
@@ -1414,6 +2169,13 @@ let runDomEvents () =
             t('microtask checkpoint after a host listener', 'first,micro,second', function () { return order.join(); });
             t('lifecycle', 'dcl:true:true,rs:complete,body-onload:true:true,load:true:true:2', function () {
                 return lifecycle.filter(function (x) { return x !== 'rs:interactive'; }).join(); });
+            t('pointer text selection can be cleared from script', 'true,true,true,1,Range,false,true|0,None,true,true,', function () {
+                var sel = document.getSelection(), text = document.getElementById('selectable').firstChild;
+                var before = [sel === window.getSelection(), sel.anchorNode === text, sel.focusNode === text,
+                    sel.rangeCount, sel.type, sel.isCollapsed, String(sel).length > 0];
+                sel.removeAllRanges();
+                return before.join() + '|' + [sel.rangeCount, sel.type, sel.isCollapsed, sel.anchorNode === null, String(sel)].join();
+            });
             document.title = failures.length ? failures.join(' || ') : 'ok';
         });
         </script></body>"""
@@ -1437,6 +2199,9 @@ let runDomEvents () =
                 (doc.Input(Browser.VmWire.PointerUp(30.0, y))).Navigate
             let followed = clickAt 110.0
             let blocked = clickAt 160.0
+            doc.Input(Browser.VmWire.PointerDown(21.0, 210.0)) |> ignore
+            doc.Input(Browser.VmWire.PointerMove(120.0, 210.0)) |> ignore
+            doc.Input(Browser.VmWire.PointerUp(120.0, 210.0)) |> ignore
             doc.Input(Browser.VmWire.KeyDown("q", false, false)) |> ignore
             let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
             let linkFailures =
@@ -2082,6 +2847,89 @@ let runLocationComponents () =
         eprintfn "FAIL engine-vm location: %s" ex.Message
         false
 
+let private checkDynamicModuleImport () =
+    let directory = System.IO.Directory.CreateTempSubdirectory("browser-vm-import-")
+    try
+        let write path (text: string) =
+            let target = System.IO.Path.Combine(directory.FullName, path)
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName target) |> ignore
+            System.IO.File.WriteAllText(target, text)
+        write "base/pkg/dep.mjs" """
+            globalThis.depRuns++;
+            export let answer = 41;
+            export default function initModule() { return ++answer; }
+        """
+        write "base/pkg/early.mjs" "globalThis.earlyRuns++; export const token = {};"
+        write "base/entry/relative.mjs" "export const location = 'module-and-classic-referrer';"
+        write "base/entry/classic.js" "globalThis.fromClassic = function () { return import('./relative.mjs'); };"
+        write "base/pkg/throw.mjs" "globalThis.throwRuns++; throw globalThis.moduleFault;"
+        write "base/pkg/link.mjs" "import {absent} from './dep.mjs'; export {absent};"
+        write "base/entry/main.mjs" """
+            import * as before from 'fixture';
+            import * as earlyStatic from '../pkg/early.mjs';
+            (async function () {
+                try {
+                    const specifier = ['fix', 'ture'].join('');
+                    const ns = await import(specifier);
+                    const again = await import('../pkg/dep.mjs');
+                    const early = await globalThis.earlyImport;
+                    const sibling = await import('./relative.mjs');
+                    const fromClassic = await globalThis.fromClassic();
+                    const updated = ns.default() === 42 && before.answer === 42;
+                    let rejected = 0;
+                    for (const path of ['unknown', '../pkg/missing.mjs', '../pkg/link.mjs']) {
+                        try { await import(path); } catch (e) { if (e instanceof TypeError) rejected++; }
+                    }
+                    for (let i = 0; i < 2; i++) {
+                        try { await import('../pkg/throw.mjs'); } catch (e) { if (e === globalThis.moduleFault) rejected++; }
+                    }
+                    try { await import({toString() { throw globalThis.moduleFault; }}); }
+                    catch (e) { if (e === globalThis.moduleFault) rejected++; }
+                    document.title = [
+                        ns === before && ns === again, updated, Object.getPrototypeOf(ns) === null,
+                        Object.prototype.toString.call(ns), early === earlyStatic,
+                        sibling === fromClassic && sibling.location === 'module-and-classic-referrer',
+                        globalThis.depRuns, globalThis.earlyRuns, globalThis.throwRuns, rejected
+                    ].join('|');
+                } catch (error) { document.title = 'unexpected:' + error; }
+            })();
+        """
+        let url = System.Uri(System.IO.Path.Combine(directory.FullName, "page.html")).AbsoluteUri
+        let html = """<!doctype html><title>waiting</title><base href="./base/">
+            <script type="importmap">{"imports":{"fixture":"./pkg/dep.mjs"}}</script>
+            <script>
+                globalThis.depRuns = globalThis.earlyRuns = globalThis.throwRuns = 0;
+                globalThis.moduleFault = {};
+                globalThis.earlyImport = import('./pkg/early.mjs');
+            </script>
+            <script src="./entry/classic.js"></script>
+            <script type="module" src="./entry/main.mjs"></script>"""
+        let document =
+            match App.EngineVm.tryOpenDocument(url, html) with
+            | Ok document -> document
+            | Error reason -> failwith reason
+        try
+            let timeout = System.Diagnostics.Stopwatch.StartNew()
+            let mutable title = "waiting"
+            while title = "waiting" && timeout.ElapsedMilliseconds < 8000L do
+                document.Pump()
+                title <- (document.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                if title = "waiting" then System.Threading.Thread.Sleep 1
+            let expected = "true|true|true|[object Module]|true|true|1|1|1|6"
+            if title <> expected then failwithf "dynamic module import: expected %s, got %s" expected title
+            printfn "PASS engine-vm dynamic import: namespace, URL/referrer, shared evaluation, rejection"
+        finally document.Dispose()
+    finally directory.Delete true
+
+let runDynamicModuleImport () =
+    try
+        App.EngineVm.configureVm()
+        checkDynamicModuleImport()
+        true
+    with ex ->
+        eprintfn "FAIL engine-vm dynamic import: %s" ex.Message
+        false
+
 let run () =
     let check name expected actual =
         if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
@@ -2096,6 +2944,8 @@ let run () =
         "</div></body></html>"
     try
         App.EngineVm.configureVm()
+        checkDynamicModuleImport()
+        checkDevicePixelRatio ()
         let firstHtml = source "Document A" "#ccddff"
         let secondHtml = source "Document B" "#ffeecc"
         printfn "CASE engine-vm: open first document"
@@ -2941,7 +3791,7 @@ let runReplay () =
             let painted, buckets = attributedFrame imageDoc
             observe "fixed-size replay image first frame performs one layout" 1L
                 (bucketCount "worker.vm.frame.style-layout" buckets)
-            observe "fixed-size replay image settle repaint reuses layout" 1L
+            observe "already decoded fixed-size image needs no extra paint" 0L
                 (bucketCount "worker.vm.frame.layout-reuse" buckets)
             let images =
                 [ for op in painted.Ops do
@@ -2969,8 +3819,20 @@ let runReplay () =
                   fallbackUrl, { imageRecording "blue-fallback.png" with EffectiveUrl = fallbackUrl } ])
         let pictureDoc =
             openReplay "https://replay.invalid/images/page.html"
-                """<!doctype html><html><head><title>starting</title></head><body>
-                <picture><source id="small" media="(max-width:500px)"><img id="photo"></picture>
+                """<!doctype html><html><head><title>starting</title><style>
+                body { margin: 0; }
+                .row { display: flex; width: 320px; }
+                .contents { display: contents; }
+                .contents > .card { display: flex; flex-direction: column; width: 100%; }
+                .card-body { display: flex; flex-direction: row-reverse; width: 100%; }
+                .media { flex: 0 0 200px; }
+                .headline { flex: 1; }
+                picture { display: block; position: relative; padding-top: 80%; }
+                picture > img { display: block; position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+                </style></head><body>
+                <div class="row"><div class="contents"><article class="card"><div class="card-body">
+                <div class="media"><picture><source id="small" media="(max-width:500px)"><img id="photo"></picture></div>
+                <div class="headline">Headline</div></div></article></div></div>
                 <script>
                 var photo=document.getElementById('photo');
                 var blank=photo.currentSrc;
@@ -2989,6 +3851,12 @@ let runReplay () =
             let checkPicture label width url color painted =
                 observe (label + " paints the selected recorded bitmap before JS reads currentSrc")
                     [ true ] (imagePixelsMatch color painted)
+                let destinations =
+                    painted.Ops |> List.choose (function
+                        | Browser.DrawOp.DrawImage(x, y, w, h, _) -> Some (x, y, w, h)
+                        | _ -> None)
+                observe (label + " paints inside the flex card's assigned width")
+                    [ 120.0, 0.0, 200.0, 160.0 ] destinations
                 pictureDoc.Input(Browser.VmWire.KeyDown("i", false, false)) |> ignore
                 let after = tick width
                 observe (label + " reflects the absolute fallback src and stable currentSrc")
@@ -3004,8 +3872,8 @@ let runReplay () =
                 """<!doctype html><html><head><style>body{margin:0}</style></head><body><img src="red.png"></body></html>""" intrinsicInputs
         try
             let painted, buckets = attributedFrame intrinsicDoc
-            observe "undimensioned replay image relayouts after delivery" true
-                (bucketCount "worker.vm.frame.style-layout" buckets >= 2L)
+            observe "already decoded intrinsic image is laid out just once" 1L
+                (bucketCount "worker.vm.frame.style-layout" buckets)
             let images =
                 [ for op in painted.Ops do
                     match op with
@@ -3018,6 +3886,84 @@ let runReplay () =
             observe "undimensioned replay image settles at intrinsic geometry"
                 [ 100.0, 60.0, 100, 60, true ] images
         finally intrinsicDoc.Dispose()
+        let clippedDoc =
+            openReplay "https://replay.invalid/images/page.html"
+                """<!doctype html><style>body{margin:0;background:white}
+                img{position:absolute;top:8px;width:40px;height:40px;object-fit:cover}
+                .round{left:16px;border-radius:100%}.square{left:88px}</style>
+                <img class=round src=red.png><img class=square src=red.png>"""
+                (App.EngineVmInputs.ReplayInputs(0L, [ imageUrl, imageRecording "red-1x.png" ]))
+        try
+            clippedDoc.Pump()
+            let painted = frame clippedDoc
+            let white = Rbt.Renderer.Types.Color.white
+            let fb = Rbt.Renderer.Scene.render (Rbt.Renderer.Raster.create()) 160 64
+                         (Rbt.Renderer.Cmd.Clear white :: Browser.RendererBackend.translate painted.Ops)
+            let matches x y color = App.Sim.ImageCompare.pixelMatches fb x y color 0
+            observe "round photo crops its corners; square cover photo crops only outside its box"
+                [true;true;true;true;true] [matches 17 9 white; matches 36 28 red; matches 87 28 white;
+                                           matches 89 9 red; matches 128 28 white]
+        finally clippedDoc.Dispose()
+        // Unlike <img>, a CSS background first requests its image while rendering. Even a
+        // replay completion must not cause another paint before delivering the first frame.
+        let backgroundInputs = App.EngineVmInputs.ReplayInputs(0L, [ imageUrl, imageRecording "red-1x.png" ])
+        let backgroundDoc =
+            openReplay "https://replay.invalid/images/page.html"
+                """<!doctype html><style>
+                body{margin:0}main{height:60px;width:100px;background-color:lime;background-image:url(red.png);background-repeat:no-repeat}
+                </style><main></main>"""
+                backgroundInputs
+        try
+            backgroundDoc.Pump()
+            let first = frame backgroundDoc
+            let background = Browser.DrawOp.Color.rgba 0uy 255uy 0uy 255uy
+            observe "first frame paints the element while its background image is pending"
+                (false, [ 0.0, 0.0, 100.0, 60.0 ], []) (first.Ready, coloredRects background first, imagePixelsMatch red first)
+            let next = frame backgroundDoc
+            observe "next frame paints the completed CSS background" (true, [ true ])
+                (next.Ready, imagePixelsMatch red next)
+        finally backgroundDoc.Dispose()
+        // Model a saturated image connection: the first image admitted can complete,
+        // while the next response is held. The first story must paint before the later one.
+        let laterUrl = "https://replay.invalid/images/blue.png"
+        let priorityInputs =
+            App.EngineVmInputs.ReplayInputs(0L,
+                [ imageUrl, imageRecording "red-1x.png"
+                  laterUrl, { imageRecording "blue-fallback.png" with EffectiveUrl = laterUrl } ])
+        use priorityBroker = new App.EngineNativeBroker.Session(Some priorityInputs)
+        use priorityClient =
+            new App.EngineNativeClient.Session(fun bytes ->
+                priorityBroker.HandleAsync(bytes, System.Threading.CancellationToken.None).GetAwaiter().GetResult())
+        let priorityTransport = priorityClient.Services
+        let mutable firstPhoto = None
+        let mutable releaseLater = false
+        let priorityServices =
+            { priorityTransport with
+                Query = fun bytes ->
+                    let r = App.EngineNativeProtocol.reader bytes
+                    if r.Byte() <> 7 || releaseLater then priorityTransport.Query bytes
+                    else
+                        let url = Browser.VmWire.readString r
+                        if firstPhoto.IsNone then firstPhoto <- Some url
+                        if firstPhoto = Some url then priorityTransport.Query bytes else [| 12uy |], None }
+        let priorityDoc =
+            match App.EngineVm.Document.TryCreate("https://replay.invalid/images/page.html",
+                """<!doctype html><picture><source media="(min-width:300px)" srcset="red.png">
+                <img src="blue.png" width="100" height="60"></picture>
+                <div style="height:100px"></div><img src="blue.png" width="100" height="60" loading="lazy">""",
+                400.0, 300.0, 1.0, inputs = priorityInputs, nativeServices = priorityServices) with
+            | Ok doc -> doc
+            | Error reason -> failwithf "Photo admission document refused: %s" reason
+        let priorityFrame () =
+            App.EngineVm.decodeFrame (priorityDoc.TickBytes(400.0, 300.0, 1.0, 0.0, 0.0)) priorityBroker.ResolveImage
+        try
+            let first = priorityFrame ()
+            observe "first story photo paints while the later photo is held" (false, [ true ])
+                (first.Ready, imagePixelsMatch red first)
+            releaseLater <- true
+            let completed = priorityFrame ()
+            observe "later photo paints after its response is released" [ false; true ] (imagePixelsMatch blue completed)
+        finally priorityDoc.Dispose()
         // Hold the native image poll, rather than the replay resource request: images use
         // the synchronous native query path and ReplayInputs cannot delay that response.
         let delayedInputs = App.EngineVmInputs.ReplayInputs(0L, [ imageUrl, imageRecording "red-1x.png" ])
@@ -3868,3 +4814,151 @@ let runWorkerTests () =
     with ex ->
         eprintfn "FAIL document worker: %O" ex
         false
+
+let runVideoPlaybackTest () =
+    // A 16x16, 2 fps VP9 WebM: two red frames followed by two blue frames.
+    let clip =
+        "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwH/////////EU2bdKtNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHLTbuMU6uEElTDZ1OsggEY7AEAAAAAAABoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmpSrXsYMPQkBNgIxMYXZmNjIuMy4xMDBXQYxMYXZmNjIuMy4xMDAWVK5ryK4BAAAAAAAAP9eBAXPFiEyVL5mXCxHAnIEAIrWcg3VuZIiBAIaFVl9WUDmDgQEj44OEHc1lAOCQsIEQuoEQmoECVbCEVbmBARJUw2fbc3OfY8CAZ8iZRaOHRU5DT0RFUkSHjExhdmY2Mi4zLjEwMHNztmPAi2PFiEyVL5mXCxHAZ8ilRaOHRU5DT0RFUkSHmExhdmM2Mi4xMS4xMDAgbGlidnB4LXZwOR9DtnVAiueBAKOrgQAAgIJJg0IAAPAA9gA4JBwYSgAAMGAAABC///cdr////1/f////8irAAKOrgQH0gIJJg0IAAPAA9gA4JBwYSgAAMGAAABC///cdr////1/f////8irAAKOrgQPogIJJg0IAAPAA9gA4JBwYSgAAMGAAABC///wQsf////8irP///n/AAB9DtnWx54IF3KOrgQAAgIJJg0IAAPAA9gA4JBwYSgAAMGAAABC///wQsf////8irP///n/AAA=="
+    // Red pixels with three alpha bands (0, 128, 255) in WebM BlockAdditional.
+    let alphaClip =
+        "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAIxEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEnTbuMU6uEHFO7a1OsggIb7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjIuMy4xMDBXQYxMYXZmNjIuMy4xMDBEiYhAf0AAAAAAABZUrmvMrgEAAAAAAABD14EBc8WI5Q3Di1/kqAOcgQAitZyDdW5kiIEAhoVWX1ZQOYOBASPjg4QdzWUA4JSwgRC6gRCagQJTwIEBVbCEVbmBARJUw2dAf3Nzn2PAgGfImUWjh0VOQ09ERVJEh4xMYXZmNjIuMy4xMDBzc9pjwItjxYjlDcOLX+SoA2fIpUWjh0VOQ09ERVJEh5hMYXZjNjIuMTEuMTAwIGxpYnZweC12cDlnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAwLjUwMDAwMDAwMAAfQ7Z16ueBAKDlobGBAAAAgkmDQgAA8AD2ADgkHBgAAAAgAABXR///+blQN////+sFoP////2cJgd3zxxAdaGvpq3ugQGlqIJJg0IAAPAA9gA4JBwYAAAAIAAAWXV///+6fnfsYAoF////dK9AAAAcU7trkbuPs4EAt4r3gQHxggGs8IED"
+    let html =
+        ("""<!doctype html><title>waiting</title><style>
+        body { margin: 0; } section { display: flex; width: 64px; }
+        video { display: block; width: 100%; background: #112233; }
+        </style><section><video id=v muted autoplay loop playsinline>
+        <source id=s type='video/webm; codecs="vp9"' src="data:video/webm;base64,CLIP"></video></section>
+        <script>var v = document.getElementById('v');
+        v.addEventListener('playing', function () {
+            document.title = v.videoWidth + 'x' + v.videoHeight + ':' + v.offsetWidth + 'x' + v.offsetHeight;
+        });</script>""").Replace("CLIP", clip)
+    let timeout = TimeSpan.FromSeconds 15.0
+    let awaitResult (operation: Threading.Tasks.Task<'T>) =
+        operation.WaitAsync(timeout).GetAwaiter().GetResult()
+    let awaitTask (operation: Threading.Tasks.Task) =
+        operation.WaitAsync(timeout).GetAwaiter().GetResult()
+    try
+        use document =
+            App.EngineDocumentSession.Session.StartAsync("https://example.invalid/video", html, 80.0, 80.0, 1.0)
+            |> awaitResult
+        let window = App.Sim.SimWindow.SimWindow(80, 80)
+        let draw (frame: App.EngineVm.Frame) =
+            window.RenderSingle(fun _ _ -> Browser.RenderService.translate frame.Ops)
+        let pump () =
+            document.PumpFrameAsync(80.0, 80.0, 1.0, 0.0, 0.0) |> awaitResult
+        let waitForColor color =
+            let elapsed = Diagnostics.Stopwatch.StartNew()
+            let mutable seen = false
+            let mutable title = ""
+            let mutable pixel = 0u
+            while not seen && elapsed.ElapsedMilliseconds < 4000L do
+                let frame = pump ()
+                let raster = draw frame
+                title <- frame.Title
+                pixel <- raster.Px.Span.[32 * raster.W + 32]
+                seen <- title = "16x16:64x64" && ImageCompare.pixelMatches raster 32 32 color 25
+                if not seen then Threading.Thread.Sleep 15
+            if not seen then
+                failwithf "Expected painted video color %A; got pixel %08x, title %A, console %A"
+                    color pixel title document.ConsoleDiagnostics
+        waitForColor (Rbt.Renderer.Types.Color.rgb 255uy 0uy 0uy)
+        waitForColor (Rbt.Renderer.Types.Color.rgb 0uy 0uy 255uy)
+        waitForColor (Rbt.Renderer.Types.Color.rgb 255uy 0uy 0uy)
+        document.NavigateJavascriptAsync("javascript:v.removeChild(document.getElementById('s'));v.load();document.title=String(v.offsetHeight);void 0") |> awaitTask
+        let background = Rbt.Renderer.Types.Color.rgb 17uy 34uy 51uy
+        let cleared = pump ()
+        if cleared.Title <> "150" || not (ImageCompare.pixelMatches (draw cleared) 32 32 background 0) then
+            failwith "Removing the video source did not clear its painted frame and intrinsic size"
+        document.NavigateJavascriptAsync($"javascript:v.loop=false;v.src='data:video/webm;base64,{alphaClip}';v.play();void 0") |> awaitTask
+        let elapsed = Diagnostics.Stopwatch.StartNew()
+        let mutable alphaDrawn = false
+        while not alphaDrawn && elapsed.ElapsedMilliseconds < 4000L do
+            let frame = pump ()
+            let raster = draw frame
+            alphaDrawn <-
+                frame.Title = "16x16:64x64" &&
+                ImageCompare.pixelMatches raster 8 50 background 0 &&
+                ImageCompare.pixelMatches raster 32 50 (Rbt.Renderer.Types.Color.rgb 128uy 17uy 25uy) 8 &&
+                ImageCompare.pixelMatches raster 56 50 (Rbt.Renderer.Types.Color.rgb 239uy 0uy 0uy) 8
+            if not alphaDrawn then Threading.Thread.Sleep 15
+        if not alphaDrawn then failwith "WebM transparent, partial-alpha, and opaque bands did not composite over the CSS background"
+        printfn "PASS direct VP9 WebM: successive frames, intrinsic sizing, source removal and alpha compositing"
+        true
+    with ex ->
+        eprintfn "FAIL direct VP9 WebM: %O" ex
+        false
+
+let private checkCaptureViewportGeometry () =
+    let rect = Rbt.Renderer.Types.rect
+    let point = Rbt.Renderer.Types.vec2
+    let mk pixel = Rbt.Renderer.Types.Framebuffer.ofArray [| pixel |] 1 1
+    let hero, other = mk 0xFFFF0000u, mk 0xFF0000FFu
+    let draw fb y = Rbt.Renderer.Cmd.DrawImage(fb, rect 0.0 0.0 1.0 1.0, rect 5.0 y 5.0 5.0, false)
+    let pageClip =
+        let move x y = Rbt.Renderer.Types.PathSeg.MoveTo(point x y)
+        let line x y = Rbt.Renderer.Types.PathSeg.LineTo(point x y)
+        [ move 0.0 20.0; line 80.0 20.0; line 80.0 80.0; line 0.0 80.0; Rbt.Renderer.Types.PathSeg.Close ]
+    let visibleAt scroll =
+        let group xform children = Rbt.Renderer.Cmd.Group(xform, 1.0, children)
+        let page = group (Rbt.Renderer.Types.Matrix3x2.scale 2.0 2.0) [ draw hero 115.0; draw other 101.0 ]
+        let scrolled = group (Rbt.Renderer.Types.Matrix3x2.translate 0.0 (-scroll)) [ page ]
+        let commands = [ Rbt.Renderer.Cmd.Clip(pageClip, Rbt.Renderer.Types.NonZero, [ scrolled ]) ]
+        let draws fb = App.BrowserApp.drawsVideoFrame (rect 0.0 0.0 80.0 80.0) fb commands
+        draws hero, draws other
+    if visibleAt 200.0 <> (true, false) then failwith "A video behind the browser chrome was treated as visible"
+    if visibleAt 185.0 <> (true, true) then failwith "Two videos intersecting the page clip must both remain candidates"
+    if visibleAt 300.0 <> (false, false) then failwith "Videos scrolled fully outside the window were treated as visible"
+
+let runVideoCaptureTest () =
+    // Three different frames, 25 fps; the fourth step wraps without resetting the capture index.
+    let clip = "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwH/////////EU2bdKtNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHLTbuMU6uEElTDZ1OsggEY7AEAAAAAAABoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmpSrXsYMPQkBNgIxMYXZmNjIuMy4xMDBXQYxMYXZmNjIuMy4xMDAWVK5ryK4BAAAAAAAAP9eBAXPFiJVH1zpAmksFnIEAIrWcg3VuZIiBAIaFVl9WUDmDgQEj44OEAmJaAOCQsIEQuoEQmoECVbCEVbmBARJUw2fbc3OfY8CAZ8iZRaOHRU5DT0RFUkSHjExhdmY2Mi4zLjEwMHNztmPAi2PFiJVH1zpAmksFZ8ilRaOHRU5DT0RFUkSHmExhdmM2Mi4xMS4xMDAgbGlidnB4LXZwOR9DtnXz54EAo6uBAACAgkmDQgAA8AD2ADgkHBhKAAAwYAAAEL//9x2v////X9/////yKsAAo5+BACgAhgBAkvABQAAADGAAAADJ34f///ehf///uQgAo6CBAFAAhgBAkvABO4AADGAAAAES//+trv///+TT//egAA=="
+    let html = $"""<!doctype html><style>body {{ margin: 0 }} video {{ width:64px;height:64px }}</style>
+        <video muted autoplay loop playsinline src="data:video/webm;base64,{clip}"></video>"""
+    let awaitResult (task: Threading.Tasks.Task<'T>) = task.WaitAsync(TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult()
+    Platform.VideoDecode.setExternalClock true
+    try
+        try
+            checkCaptureViewportGeometry ()
+            use document =
+                App.EngineDocumentSession.Session.StartAsync("https://example.invalid/capture", html, 80.0, 80.0, 1.0)
+                |> awaitResult
+            let window = App.Sim.SimWindow.SimWindow(80, 80)
+            let waitForFrame sessionId index expectedPts color =
+                let elapsed = Diagnostics.Stopwatch.StartNew()
+                let mutable found = None
+                while found.IsNone && elapsed.ElapsedMilliseconds < 4000L do
+                    let page = document.PumpFrameAsync(80.0, 80.0, 1.0, 0.0, 0.0) |> awaitResult
+                    let commands = Browser.RenderService.translate page.Ops
+                    let draws pixels = App.BrowserApp.drawsVideoFrame (Rbt.Renderer.Types.rect 0.0 0.0 80.0 80.0) pixels commands
+                    let step =
+                        match sessionId with
+                        | None -> Platform.VideoDecode.findCaptureFrame draws
+                        | Some id -> Platform.VideoDecode.stepCaptureFrame id index
+                    match step with
+                    | Platform.VideoDecode.Current frame when draws frame.Pixels ->
+                        let actual = frame.Frame, frame.PtsUs, frame.FpsNum, frame.FpsDen
+                        let expected = index, expectedPts, 25, 1
+                        if actual <> expected then failwithf "Capture frame timing: expected %A, got %A" expected actual
+                        let raster = window.RenderSingle(fun _ _ -> commands)
+                        if not (ImageCompare.pixelMatches raster 32 32 color 25) then
+                            failwithf "Incorrect painted color for frame %d (pixel %08x)" index raster.Px.Span.[32 * raster.W + 32]
+                        found <- Some frame.SessionId
+                    | Platform.VideoDecode.Unavailable message -> failwith message
+                    | _ -> Threading.Thread.Sleep 10
+                found |> Option.defaultWith (fun () -> failwithf "Video frame %d never reached the page display list" index)
+            let red = Rbt.Renderer.Types.Color.rgb 255uy 0uy 0uy
+            let green = Rbt.Renderer.Types.Color.rgb 0uy 255uy 0uy
+            let blue = Rbt.Renderer.Types.Color.rgb 0uy 0uy 255uy
+            let session = Some (waitForFrame None 0L 0L red)
+            Threading.Thread.Sleep 200
+            waitForFrame session 0L 0L red |> ignore
+            waitForFrame session 1L 40_000L green |> ignore
+            waitForFrame session 2L 80_000L blue |> ignore
+            waitForFrame session 3L 0L red |> ignore
+            printfn "PASS external video capture: held frame, distinct 25 fps source frames and loop"
+            true
+        with ex ->
+            eprintfn "FAIL external video capture: %O" ex
+            false
+    finally
+        Platform.VideoDecode.setExternalClock false

@@ -16,6 +16,9 @@ let private firstElementChild (node: DomNode) =
 
 let get_documentElement (self: DomNode) = firstElementChild self
 
+let get_doctype (self: DomNode) =
+    self.children |> List.tryFind (fun child -> nodeKind child = 10)
+
 let private htmlChild (parent: DomNode option) (test: string -> bool) =
     match parent with
     | Some p ->

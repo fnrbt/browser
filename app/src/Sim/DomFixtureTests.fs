@@ -1334,9 +1334,9 @@ hostInput.setAttribute('data-custom-results', canceled === false && noncancelabl
                 doc.Input Browser.VmWire.Blur |> ignore
                 let sample script = doc.InWorld(fun () -> Js.Program.runPageScriptStringCompletion script)
                 let beforeScroll = sample "String(scrollContent.getBoundingClientRect().top)"
-                let canceledWheel = doc.Input(Browser.VmWire.Wheel(7.0, 55.0, 7.0))
+                let canceledWheel = doc.Input(Browser.VmWire.Wheel(7.0, 55.0, 0.0, 7.0))
                 let afterCancel = sample "String(scrollContent.getBoundingClientRect().top)"
-                let wheel = doc.Input(Browser.VmWire.Wheel(7.0, 55.0, 22.0))
+                let wheel = doc.Input(Browser.VmWire.Wheel(7.0, 55.0, 0.0, 22.0))
                 let afterScroll = sample "String(scrollContent.getBoundingClientRect().top)"
                 doc.Tick(333.0, 222.0, 1.0, 0.0, 0.0) |> ignore
                 doc.Pump()

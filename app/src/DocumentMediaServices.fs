@@ -1,5 +1,5 @@
-/// Native media ownership for one document. The current decoder reports unsupported
-/// formats; this owner preserves that behavior without retaining appended media bytes.
+/// Document-scoped MediaSource bookkeeping. Direct video decoding is separate;
+/// appended MediaSource bytes still count toward state but are not retained.
 module App.DocumentMediaServices
 
 open System

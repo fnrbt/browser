@@ -95,6 +95,19 @@ let installDataTransferItemList (realm: Binding.Realm) (ctx: VmDom.Context) =
         Browser.DomImpl.DataTransferItemList.clear (Binding.receiverOf "DataTransferItemList" Browser.DomImpl.DataTransferItemList.receiver this)
         JsInterop.undefined ())
 
+let installDOMStringList (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "DOMStringList" None 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "length"
+        (fun this -> Binding.ofInt64 (Browser.DomImpl.DOMStringList.get_length (Binding.receiverOf "DOMStringList" Browser.DomImpl.DOMStringList.receiver this)))
+        None
+    Binding.operation1 realm target "item" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "DOMStringList" "item" 1 argc
+        Binding.ofStringOption (Browser.DomImpl.DOMStringList.item (Binding.receiverOf "DOMStringList" Browser.DomImpl.DOMStringList.receiver this) (Binding.toUnsignedLong a0)))
+    Binding.operation1 realm target "contains" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "DOMStringList" "contains" 1 argc
+        JsInterop.ofBoolean (Browser.DomImpl.DOMStringList.contains (Binding.receiverOf "DOMStringList" Browser.DomImpl.DOMStringList.receiver this) (Binding.toDOMString a0)))
+
 let installValidityState (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "ValidityState" None 0 (None)
     ctx |> ignore
@@ -214,6 +227,10 @@ let installHashChangeEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "newURL"
         (fun this -> Events.field "HashChangeEvent" this "newURL")
         None
+
+let installHTMLFormControlsCollection (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLFormControlsCollection" (Some "HTMLCollection") 0 (None)
+    ctx |> ignore
 
 let installHTMLOptionsCollection (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "HTMLOptionsCollection" (Some "HTMLCollection") 0 (None)
@@ -718,6 +735,9 @@ let installWindow (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "onunload"
         (fun this -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.getHandler this "unload")
         (Some (fun this value -> ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this); Events.setHandler this "unload" value))
+    Binding.attribute realm target "indexedDB"
+        (fun this -> Browser.DomImpl.WindowOrWorkerGlobalScope.get_indexedDB (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this))
+        None
 
 let installDragEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "DragEvent" (Some "MouseEvent") 1 (Some (fun this args ->
@@ -1211,9 +1231,42 @@ let installHTMLDialogElement (realm: Binding.Realm) (ctx: VmDom.Context) =
 let installHTMLFormElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "HTMLFormElement" (Some "HTMLElement") 0 (None)
     ctx |> ignore
+    Binding.attribute realm target "acceptCharset"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_acceptCharset (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_acceptCharset ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "action"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_action ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_action ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toUSVString value))))
+    Binding.attribute realm target "autocomplete"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_autocomplete (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_autocomplete ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "enctype"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_enctype (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_enctype ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "encoding"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_encoding (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_encoding ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "method"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_method (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_method ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "name"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_name (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_name ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "noValidate"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLFormElement.get_noValidate (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
         (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_noValidate ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (JsInterop.toBoolean value))))
+    Binding.attribute realm target "target"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_target (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_target ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "rel"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_rel (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_rel ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+    Binding.attribute realm target "elements"
+        (fun this -> Browser.DomImpl.HTMLFormElement.get_elements (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this))
+        None
+    Binding.attribute realm target "length"
+        (fun this -> Binding.ofInt64 (Browser.DomImpl.HTMLFormElement.get_length (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+        None
     Binding.operation0 realm target "submit" 0 (fun this argc ->
         argc |> ignore
         Browser.DomImpl.HTMLFormElement.submit (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)
@@ -1429,6 +1482,26 @@ let installHTMLSelectElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         Browser.DomImpl.HTMLSelectElement.setCustomValidity (Binding.receiver "HTMLSelectElement" Browser.DomImpl.HTMLSelectElement.is this) (Binding.toDOMString a0)
         JsInterop.undefined ())
 
+let installHTMLSlotElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLSlotElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "name"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLSlotElement.get_name (Binding.receiver "HTMLSlotElement" Browser.DomImpl.HTMLSlotElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLSlotElement.set_name ctx (Binding.receiver "HTMLSlotElement" Browser.DomImpl.HTMLSlotElement.is this) (Binding.toDOMString value))))
+    Binding.operation1 realm target "assignedNodes" 0 (fun this argc a0 ->
+        argc |> ignore
+        Browser.DomImpl.HTMLSlotElement.assignedNodes (Binding.receiver "HTMLSlotElement" Browser.DomImpl.HTMLSlotElement.is this) a0)
+    Binding.operation1 realm target "assignedElements" 0 (fun this argc a0 ->
+        argc |> ignore
+        Browser.DomImpl.HTMLSlotElement.assignedElements (Binding.receiver "HTMLSlotElement" Browser.DomImpl.HTMLSlotElement.is this) a0)
+
+let installHTMLStyleElement (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "HTMLStyleElement" (Some "HTMLElement") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "sheet"
+        (fun this -> Browser.DomImpl.HTMLStyleElement.get_sheet (Binding.receiver "HTMLStyleElement" Browser.DomImpl.HTMLStyleElement.is this))
+        None
+
 let installHTMLTextAreaElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "HTMLTextAreaElement" (Some "HTMLElement") 0 (None)
     ctx |> ignore
@@ -1479,10 +1552,12 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installDataTransfer realm ctx
     installDataTransferItem realm ctx
     installDataTransferItemList realm ctx
+    installDOMStringList realm ctx
     installValidityState realm ctx
     installErrorEvent realm ctx
     installFormDataEvent realm ctx
     installHashChangeEvent realm ctx
+    installHTMLFormControlsCollection realm ctx
     installHTMLOptionsCollection realm ctx
     installMessageEvent realm ctx
     installPageTransitionEvent realm ctx
@@ -1500,4 +1575,6 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installHTMLInputElement realm ctx
     installHTMLOptionElement realm ctx
     installHTMLSelectElement realm ctx
+    installHTMLSlotElement realm ctx
+    installHTMLStyleElement realm ctx
     installHTMLTextAreaElement realm ctx

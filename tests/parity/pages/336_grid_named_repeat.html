@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Named grid lines around and inside integer repeat()</title>
+<style>
+  body { margin: 0; }
+  .section {
+    display: grid;
+    width: 340px;
+    grid-template-columns: 30px [title-start] repeat(2, 60px) [title-end content-start]
+                           repeat(2, [story-track] minmax(0, 1fr)) [content-end] 30px;
+    grid-template-rows: [headline-start] 10px [cards-start] 30px [cards-end headline-end] 5px;
+    column-gap: 10px;
+    row-gap: 6px;
+  }
+  .title { grid-column: title; grid-row: headline; background: red; }
+  .cards { grid-column: content; grid-row: cards; margin: 0 -5px; display: flex; background: blue; }
+  .card { flex: 0 0 50%; }
+  .marker { grid-column: story-track; grid-row: 3 / 4; background: orange; }
+</style>
+<div class="section">
+  <div class="title">News</div>
+  <div class="cards"><div class="card">First</div><div class="card">Second</div></div>
+  <div class="marker"></div>
+</div>

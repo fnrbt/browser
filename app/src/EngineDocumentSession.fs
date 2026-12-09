@@ -145,6 +145,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     member _.Refresh = lock gate (fun () -> refresh)
     member _.NextWakeDelayMs = lock gate (fun () -> wake)
     member _.HasPendingWork = lock gate (fun () -> pending) || broker.HasPendingWork
+    member _.HasVideoFrame = broker.HasVideoFrame
     member _.Stats = lock gate (fun () -> stats)
     member _.ConsoleDiagnostics = lock gate (fun () -> console |> Seq.toList)
     member _.NetworkDiagnostics = lock gate (fun () -> network |> Seq.toList)

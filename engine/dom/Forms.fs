@@ -14,9 +14,6 @@ open Browser.DomBindings.Types
 
 let private isElementNamed (node: DomNode) (name: string) = isHtmlElement node && localNameOf node = name
 
-let private formAssociated =
-    [ "button"; "fieldset"; "input"; "object"; "output"; "select"; "textarea"; "img" ]
-
 /// The input element's type, lowercased ("text" when it has none).
 let inputType (node: DomNode) = (defaultArg (getAttribute node "type") "text").ToLowerInvariant()
 
@@ -26,41 +23,13 @@ let rec textOf (node: DomNode) : string =
     | TextNode text -> text
     | _ -> node.children |> Seq.map textOf |> String.concat ""
 
-let private rootOf (node: DomNode) =
-    let mutable current = node
-    while (treeParent current).IsSome do current <- (treeParent current).Value
-    current
+let private rootOf (node: DomNode) = FormOwner.rootOf node
 
 /// The descendants of a node in tree order (not into shadow trees).
-let descendants (node: DomNode) : DomNode list =
-    let found = ResizeArray<DomNode>()
-    let rec walk (n: DomNode) =
-        for child in n.children do
-            found.Add child
-            walk child
-    walk node
-    List.ofSeq found
+let descendants (node: DomNode) : DomNode list = FormOwner.descendants node
 
-/// The form owner of a form-associated element: the form its form attribute names (in its
-/// tree), or its nearest form ancestor.
-let formOwnerNode (element: DomNode) : DomNode option =
-    if isHtmlElement element && List.contains (localNameOf element) formAssociated then
-        match getAttribute element "form" with
-        | Some id ->
-            if id = "" then None
-            else
-                descendants (rootOf element)
-                |> List.tryFind (fun n -> getAttribute n "id" = Some id)
-                |> Option.filter (fun n -> isElementNamed n "form")
-        | None ->
-            let mutable current = element.parent
-            let mutable form = None
-            while form.IsNone && current.IsSome do
-                let c = current.Value
-                if isElementNamed c "form" then form <- Some c
-                current <- c.parent
-            form
-    else None
+/// The form owner of a form-associated element (FormOwner.fs).
+let formOwnerNode (element: DomNode) : DomNode option = FormOwner.formOwnerNode element
 
 /// A button (the concept: a button element, an input of type submit, image, reset or button).
 let isButton (node: DomNode) =
@@ -102,11 +71,7 @@ let isDisabled (node: DomNode) =
         disabled
 
 /// The form's controls (listed form-associated elements whose form owner it is), in tree order.
-let controlsOf (form: DomNode) : DomNode list =
-    descendants (rootOf form)
-    |> List.filter (fun n ->
-        isHtmlElement n && List.contains (localNameOf n) [ "button"; "fieldset"; "input"; "object"; "output"; "select"; "textarea" ]
-        && (match formOwnerNode n with Some f -> obj.ReferenceEquals(f, form) | None -> false))
+let controlsOf (form: DomNode) : DomNode list = FormOwner.controlsOf form
 
 let optionsOf (select: DomNode) = Selects.optionsOf select
 let optionText (option: DomNode) = Selects.optionText option

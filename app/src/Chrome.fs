@@ -1,39 +1,29 @@
-/// Browser chrome (tab strip, toolbar, URL bar, bookmark bar), built on Wisp.
-///
-/// The element tree is retained: it is built once per ChromeState and then only mutated on the
-/// UI thread. Chrome signals (Url, IsLoading, ...) may be written from anywhere, so nothing in
-/// the tree subscribes to them — they are read at paint time, and structural changes (tabs,
-/// bookmarks) are detected in `render` and applied there.
+/// Browser tabs, navigation and bookmarks in the retained Wisp shell tree.
 module App.Chrome
 
 open Rbt.Renderer
 open Wisp.Reactive
 open Wisp.Layout
 open App.Shell.TextField
-open App.Shell.Pointer
-
-module ChromeColors =
-    let toolbar = Color.rgb 38uy 38uy 48uy
-    let tabBar = Color.rgb 30uy 30uy 38uy
-    let activeTab = Color.rgb 50uy 50uy 62uy
-    let inactiveTab = Color.rgb 35uy 35uy 45uy
-    let urlBar = Color.rgb 25uy 25uy 32uy
-    let urlBarFocused = Color.rgb 20uy 20uy 28uy
-    let urlBarBorder = Color.rgb 60uy 60uy 75uy
-    let urlBarBorderFocused = Color.rgb 100uy 140uy 255uy
-    let urlText = Color.rgb 220uy 220uy 220uy
-    let urlSelection = Color.rgb 60uy 90uy 160uy
-    let navButton = Color.rgb 180uy 180uy 180uy
-    let navButtonHover = Color.rgb 255uy 255uy 255uy
-    let navButtonDisabled = Color.rgb 80uy 80uy 90uy
-    let text = Color.rgb 228uy 230uy 234uy
-    let textDim = Color.rgb 150uy 154uy 162uy
-    let bookmarked = Color.rgb 255uy 200uy 50uy
+open App.Shell.Controls
 
 type TabInfo = {
     Id: int
     Title: string
     Url: string
+}
+
+type ChromeView = private {
+    Root: Element
+    TabStrip: Element
+    TabControls: (int * Element * Element) list ref
+    NewTab: Element
+    Back: Element
+    Forward: Element
+    Reload: Element
+    Address: Element
+    Bookmark: Element
+    Settings: Element
 }
 
 type ChromeState = {
@@ -48,27 +38,26 @@ type ChromeState = {
     UrlInputFocusId: int
     SearchEngine: Signal<string>
     IsBookmarked: Signal<bool>
-    /// Bumped (on the UI thread, from `render`) when tabs or bookmarks change shape.
-    Structure: Signal<int>
-    mutable Root: Element option
-    mutable SeenTabs: TabInfo list
-    mutable SeenActiveTab: int
-    mutable SeenBookmarks: (string * string) list
-    Pointer: Pointer
+    Bookmarks: RefSignal<(string * string) list>
+    mutable ObservedTabs: TabInfo list
+    // The driver publishes tab changes into this UI-thread-only signal.
+    VisibleTabs: RefSignal<TabInfo list>
+    mutable View: ChromeView option
 }
 
 let defaultSearchEngine = "https://www.google.com/search?q=%s"
 
 let createChromeState () =
+    let tabs = [ { Id = 0; Title = "New Tab"; Url = "" } ]
     let urlInput = signal ""
     let field =
         TextField(urlInput, "Search or enter URL...",
-                  { FontSize = 13.0
-                    Text = ChromeColors.urlText
-                    Placeholder = ChromeColors.textDim
-                    Selection = ChromeColors.urlSelection
-                    Caret = ChromeColors.urlText })
-    { Tabs = refSignal [ { Id = 0; Title = "New Tab"; Url = "" } ]
+                  { FontSize = theme.Font
+                    Text = theme.Text
+                    Placeholder = theme.Dim
+                    Selection = theme.Sel
+                    Caret = theme.Text })
+    { Tabs = refSignal tabs
       ActiveTabId = signal 0
       Url = signal ""
       CanGoBack = signal false
@@ -79,12 +68,10 @@ let createChromeState () =
       UrlInputFocusId = field.FocusId
       SearchEngine = signal defaultSearchEngine
       IsBookmarked = signal false
-      Structure = signal 0
-      Root = None
-      SeenTabs = []
-      SeenActiveTab = 0
-      SeenBookmarks = []
-      Pointer = Pointer() }
+      Bookmarks = refSignal []
+      ObservedTabs = tabs
+      VisibleTabs = refSignal tabs
+      View = None }
 
 type ChromeCallbacks = {
     OnNavigate: string -> unit
@@ -120,178 +107,126 @@ let private normalizeUrl (rawUrl: string) (searchEngine: string) =
         let encoded = System.Uri.EscapeDataString(url)
         searchEngine.Replace("%s", encoded)
 
-/// Text whose string and colour are read when laid out / painted (no reactive subscription).
-let private glyphText (size: float) (color: unit -> Color) (s: unit -> string) : Element =
-    let e = Element()
-    let font = Font.regular ()
-    let lineH = Text.ascender font size - Text.descender font size
-    e.LayoutFn <- fun e c -> e.Size <- BoxConstraints.constrain c { W = Text.measureWidth font size (s ()); H = lineH }
-    e.PaintFn <- fun _ x y ->
-        [ DrawGlyphs(vec2 x (y + Text.ascender font size), Text.layout font size (s ()), Solid(color ())) ]
-    e
-
-let private navButton (icon: unit -> string) (size: float) (enabled: unit -> bool) (idle: unit -> Color) onClick =
-    let hovered = signal false
-    let color () =
-        if not (enabled ()) then ChromeColors.navButtonDisabled
-        elif hovered.Peek() then ChromeColors.navButtonHover
-        else idle ()
-    hoverable (fun h -> hovered.Value <- h)
-        (clickable (fun () -> if enabled () then onClick ())
-            (padXY 7.0 4.0 (glyphText size color icon)))
-
-let private always () = true
-let private navIdle () = ChromeColors.navButton
-
-let private tabWidget (state: ChromeState) (callbacks: unit -> ChromeCallbacks) (tab: TabInfo) (isActive: bool) =
-    let hovered = signal false
-    let bg () =
-        if isActive then ChromeColors.activeTab
-        elif hovered.Peek() then ChromeColors.inactiveTab
-        else ChromeColors.tabBar
-    let title = if tab.Title.Length > 20 then tab.Title.Substring(0, 17) + "..." else tab.Title
-    hoverable (fun h -> hovered.Value <- h)
-        (clickable (fun () -> (callbacks ()).OnSelectTab tab.Id)
-            (roundedBackgroundf 4.0 bg
-                (padXY 12.0 5.0
-                    (rowA MStart CCenter 8.0 [
-                        text 12.0 (if isActive then ChromeColors.text else ChromeColors.textDim) title
-                        show (fun () -> isActive || hovered.Value) (fun () ->
-                            clickable (fun () -> (callbacks ()).OnCloseTab tab.Id)
-                                (text 10.0 ChromeColors.textDim "✕"))
-                    ]))))
-
 let private tabBarHeight = 28.0
 let private toolbarHeight = 34.0
-let private bookmarkBarHeight = 20.0
+let private bookmarkBarHeight = 28.0
+let chromeHeight = tabBarHeight + toolbarHeight
 
-let private tabBar (state: ChromeState) (callbacks: unit -> ChromeCallbacks) =
-    background ChromeColors.tabBar
-        (heightBox tabBarHeight
-            (padXY 4.0 2.0
-                (dyn (fun () -> state.Structure.Value) (fun () ->
-                    let active = state.ActiveTabId.Peek()
-                    rowA MStart CCenter 2.0 [
-                        for tab in state.Tabs.Peek() -> tabWidget state callbacks tab (tab.Id = active)
-                        yield navButton (fun () -> "+") 16.0 always navIdle (fun () -> (callbacks ()).OnNewTab())
-                    ]))))
+let currentHeight (state: ChromeState) =
+    if state.Bookmarks.Peek().IsEmpty then chromeHeight else chromeHeight + bookmarkBarHeight
 
-let private urlBar (state: ChromeState) =
-    let field = state.UrlField
-    let padX, padY = 10.0, 4.0
-    let child = field.Element
-    let e = Element()
-    child.Parent <- Some e
-    e.Children.Add child
-    e.LayoutFn <- fun e c ->
-        let innerW = max 0.0 (c.MaxW - 2.0 * padX)
-        child.Layout { MinW = innerW; MaxW = innerW; MinH = 0.0; MaxH = max 0.0 (c.MaxH - 2.0 * padY) }
-        e.Size <- BoxConstraints.constrain c { W = c.MaxW; H = child.Size.H + 2.0 * padY }
-        child.X <- padX
-        child.Y <- (e.Size.H - child.Size.H) / 2.0
-    e.PaintFn <- fun e x y ->
-        let focused = field.IsFocused
-        let border = if focused then ChromeColors.urlBarBorderFocused else ChromeColors.urlBarBorder
-        let bg = if focused then ChromeColors.urlBarFocused else ChromeColors.urlBar
-        [ FillRoundedRect(rect x y e.Size.W e.Size.H, 4.0<px>, border)
-          FillRoundedRect(rect (x + 1.0) (y + 1.0) (e.Size.W - 2.0) (e.Size.H - 2.0), 3.0<px>, bg) ]
-        @ child.Paint(x, y)
-    // A click on the padding still lands in the field.
-    e.OnPointer <- Some(fun kind lx _ -> match kind with Down -> field.FocusAt(lx - padX) | _ -> ())
-    e
+let private shortTitle (title: string) =
+    if title.Length > 20 then title.Substring(0, 17) + "..." else title
 
-let private toolbar (state: ChromeState) (callbacks: unit -> ChromeCallbacks) =
+let private toolButton (label: unit -> string) enabled active action =
+    let mutable cachedLabel = ""
+    let mutable cached = struct ([], 0.0, 0.0)
+    let glyph x y w h color =
+        let label = label ()
+        if label <> cachedLabel then
+            let font = Font.regular ()
+            let fontSize = 15.0
+            let runs = Text.layout font fontSize label
+            let width = runs |> List.sumBy (fun run -> run.Glyphs |> Array.sumBy (fun g -> g.XAdv))
+            let ascent, descent = Text.ascender font fontSize, Text.descender font fontSize
+            cached <- struct (runs, width, (ascent + descent) / 2.0)
+            cachedLabel <- label
+        let struct (runs, width, midline) = cached
+        [ DrawGlyphs(vec2 (x + (w - width) / 2.0) (y + h / 2.0 + midline), runs,
+                     Solid(if enabled () then color else theme.Mute)) ]
+    button enabled action (iconButton glyph active)
+
+let rec private sameTabLabels (left: TabInfo list) (right: TabInfo list) =
+    match left, right with
+    | [], [] -> true
+    | a :: rest, b :: other -> a.Id = b.Id && a.Title = b.Title && sameTabLabels rest other
+    | _ -> false
+
+let refresh (state: ChromeState) =
+    let tabs = state.Tabs.Peek()
+    if not (obj.ReferenceEquals(tabs, state.ObservedTabs)) then
+        state.ObservedTabs <- tabs
+        if not (sameTabLabels tabs (state.VisibleTabs.Peek())) then
+            state.VisibleTabs.Value <- tabs
+
+let mount (state: ChromeState) (callbacks: unit -> ChromeCallbacks) =
+    let tabControls = ref []
+    let newTab = button always (fun () -> (callbacks ()).OnNewTab()) (smallButton "+")
+    let tabs = dyn (fun () -> state.VisibleTabs.Value) (fun () ->
+        let items = state.VisibleTabs.Peek()
+        let closable = items.Length > 1
+        let controls =
+            items |> List.map (fun tab ->
+                let selected () = state.ActiveTabId.Peek() = tab.Id
+                let select =
+                    button always (fun () -> (callbacks ()).OnSelectTab tab.Id)
+                        (toggleButton (shortTitle tab.Title) selected)
+                let close =
+                    button (fun () -> closable) (fun () -> (callbacks ()).OnCloseTab tab.Id)
+                        (if closable then smallButton "\u00d7" else fun _ -> padXY 7.0 5.0 (labelDim "\u00d7"))
+                tab.Id, select, close)
+        tabControls.Value <- controls
+        rowA MStart CCenter 4.0 [
+            for _, select, close in controls -> rowA MStart CCenter 0.0 [ select; close ]
+        ])
+    let tabStrip =
+        background theme.Bg (
+            heightBox tabBarHeight (
+                padXY 4.0 1.0 (rowA MStart CCenter 4.0 [ expanded 1 tabs; newTab ])))
+
     state.UrlField.OnSubmit <- fun rawUrl ->
         let finalUrl = normalizeUrl rawUrl (state.SearchEngine.Peek())
         if finalUrl <> "" then (callbacks ()).OnNavigate finalUrl
-    background ChromeColors.toolbar
-        (heightBox toolbarHeight
-            (padXY 8.0 4.0
-                (rowA MStart CCenter 4.0 [
-                    navButton (fun () -> "◀") 14.0 (fun () -> state.CanGoBack.Peek()) navIdle (fun () -> (callbacks ()).OnBack())
-                    navButton (fun () -> "▶") 14.0 (fun () -> state.CanGoForward.Peek()) navIdle (fun () -> (callbacks ()).OnForward())
-                    navButton (fun () -> "↻") 16.0 always navIdle (fun () -> (callbacks ()).OnReload())
-                    expanded 1 (urlBar state)
-                    navButton (fun () -> if state.IsBookmarked.Peek() then "★" else "☆") 16.0 always
-                        (fun () -> if state.IsBookmarked.Peek() then ChromeColors.bookmarked else ChromeColors.navButton)
-                        (fun () -> (callbacks ()).OnToggleBookmark())
-                    navButton (fun () -> "⚙") 15.0 always navIdle (fun () -> (callbacks ()).OnOpenSettings())
-                ])))
+    let idle () = false
+    let back = toolButton (fun () -> "←") state.CanGoBack.Peek idle (fun () -> (callbacks ()).OnBack())
+    let forward = toolButton (fun () -> "→") state.CanGoForward.Peek idle (fun () -> (callbacks ()).OnForward())
+    let reload = toolButton (fun () -> "↻") always idle (fun () -> (callbacks ()).OnReload())
+    let address = entry state.UrlField
+    let bookmark =
+        toolButton (fun () -> if state.IsBookmarked.Peek() then "★" else "☆") always state.IsBookmarked.Peek
+            (fun () -> (callbacks ()).OnToggleBookmark())
+    let settings = toolButton (fun () -> "⚙") always idle (fun () -> (callbacks ()).OnOpenSettings())
+    let toolbar =
+        background theme.Panel (
+            heightBox toolbarHeight (
+                padXY 8.0 0.0 (
+                    rowA MStart CCenter 4.0 [ back; forward; reload; expanded 1 address; bookmark; settings ])))
+    let bookmarks =
+        dyn (fun () -> state.Bookmarks.Value) (fun () ->
+            match state.Bookmarks.Peek() with
+            | [] -> Element()
+            | items ->
+                background theme.Bg (
+                    heightBox bookmarkBarHeight (
+                        padXY 8.0 1.0 (
+                            rowA MStart CCenter 4.0 [
+                                for title, url in items ->
+                                    button always (fun () -> (callbacks ()).OnNavigate url) (smallButton (shortTitle title))
+                            ]))))
+    let root = columnA MStart CStretch 0.0 [ tabStrip; toolbar; bookmarks ]
+    state.View <- Some {
+        Root = root; TabStrip = tabStrip; TabControls = tabControls; NewTab = newTab
+        Back = back; Forward = forward; Reload = reload; Address = address
+        Bookmark = bookmark; Settings = settings
+    }
+    root
 
-/// Bookmark bar data: list of (title, url) pairs for display
-let mutable bookmarkBarItems : (string * string) list = []
-
-let chromeHeight = tabBarHeight + toolbarHeight
-let currentHeight () = if bookmarkBarItems.IsEmpty then chromeHeight else chromeHeight + bookmarkBarHeight
-
-let private bookmarkBar (state: ChromeState) (callbacks: unit -> ChromeCallbacks) =
-    dyn (fun () -> state.Structure.Value) (fun () ->
-        if bookmarkBarItems.IsEmpty then empty
+/// Client-local rectangles from the laid-out widgets, independent of the active theme.
+let geometry (state: ChromeState) =
+    state.View |> Option.bind (fun view ->
+        if view.Root.Size.W <= 0.0 then None
         else
-            background ChromeColors.tabBar
-                (heightBox bookmarkBarHeight
-                    (padXY 8.0 2.0
-                        (rowA MStart CCenter 4.0 [
-                            for (title, url) in bookmarkBarItems ->
-                                let hovered = signal false
-                                let bg () = if hovered.Peek() then ChromeColors.activeTab else ChromeColors.tabBar
-                                let displayTitle = if title.Length > 20 then title.Substring(0, 17) + "..." else title
-                                hoverable (fun h -> hovered.Value <- h)
-                                    (clickable (fun () -> (callbacks ()).OnNavigate url)
-                                        (roundedBackgroundf 3.0 bg (padXY 8.0 2.0 (text 11.0 ChromeColors.textDim displayTitle))))
-                        ]))))
-
-let private chromeElement (state: ChromeState) (callbacks: unit -> ChromeCallbacks) : Element =
-    columnA MStart CStretch 0.0 [
-        tabBar state callbacks
-        toolbar state callbacks
-        bookmarkBar state callbacks
-    ]
-
-let private ensureRoot (state: ChromeState) (callbacks: unit -> ChromeCallbacks) : Element =
-    match state.Root with
-    | Some root -> root
-    | None ->
-        let root = createRoot (fun _ -> chromeElement state callbacks)
-        state.Root <- Some root
-        root
-
-let rec private invalidate (e: Element) =
-    e.NeedsLayout <- true
-    for child in e.Children do invalidate child
-
-/// Lay out and paint the chrome at the top of a window `width` wide.
-/// Returns the draw commands and the height the chrome occupies.
-let render (state: ChromeState) (callbacks: unit -> ChromeCallbacks) (width: float) : Cmd list * float =
-    let root = ensureRoot state callbacks
-    let tabs = state.Tabs.Peek()
-    let active = state.ActiveTabId.Peek()
-    if not (obj.ReferenceEquals(tabs, state.SeenTabs)) || active <> state.SeenActiveTab
-       || not (obj.ReferenceEquals(bookmarkBarItems, state.SeenBookmarks)) then
-        state.SeenTabs <- tabs
-        state.SeenActiveTab <- active
-        state.SeenBookmarks <- bookmarkBarItems
-        state.Pointer.Cancel()
-        state.Structure.Value <- state.Structure.Peek() + 1
-    // Labels are read at layout time rather than subscribed to, so measure the (small) tree afresh.
-    invalidate root
-    root.Layout { MinW = width; MaxW = width; MinH = 0.0; MaxH = 1.0e6 }
-    root.Paint(0.0, 0.0), root.Size.H
-
-// -- input ------------------------------------------------------------------
-
-
-/// Left button pressed. Returns true when a chrome control took the press.
-let pointerDown (state: ChromeState) (x: float) (y: float) : bool =
-    state.UrlField.Blur()
-    match state.Root with Some root -> state.Pointer.Down(root, x, y) | None -> false
-
-/// Pointer moved: drives drags on the captured control and hover highlights.
-let pointerMove (state: ChromeState) (x: float) (y: float) =
-    state.Root |> Option.iter (fun root -> state.Pointer.Move(root, x, y))
-
-let pointerUp (state: ChromeState) (x: float) (y: float) =
-    state.Pointer.Up(x, y)
+            let active = state.ActiveTabId.Peek()
+            Some {|
+                tabStrip = bounds view.TabStrip
+                newTab = bounds view.NewTab
+                tabs =
+                    [| for id, select, close in view.TabControls.Value ->
+                        {| id = id; active = id = active; select = bounds select; close = bounds close |} |]
+                toolbar = {|
+                    back = bounds view.Back; forward = bounds view.Forward; reload = bounds view.Reload
+                    address = bounds view.Address; bookmark = bounds view.Bookmark; settings = bounds view.Settings
+                |}
+            |})
 
 let focusUrlBar (state: ChromeState) = state.UrlField.Focus()
-let blur (state: ChromeState) = state.UrlField.Blur()

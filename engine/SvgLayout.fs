@@ -39,9 +39,7 @@ let cssMatrix (transforms: Style.TransformFunction list) ox oy w h =
 /// Matrix of a CSS border box, in coordinates relative to its top-left.
 /// An outer SVG's transform attribute transforms the border box as well.
 let outerMatrix (box: MLayoutBox) : Affine option =
-    let origin () =
-        let ox,oy = box.style.TransformOrigin |> Option.defaultValue (50.,50.)
-        box.width*ox/100.,box.height*oy/100.
+    let origin () = Style.transformOrigin box.style box.width box.height
     match box.style.Transform with
     | Some (_::_ as ts) ->
         let ox,oy = origin ()
@@ -67,6 +65,25 @@ let private transform (box: MLayoutBox) w h =
 let internal svgProperty (box: MLayoutBox) name =
     Map.tryFind name box.computed |> Option.map (Cascade.resolveVar box.computed)
 
+let private clipShapePath (child: MLayoutBox) w h =
+    match child.tag with
+    | "path" -> child.attrs.TryFind "d"
+    | "rect" ->
+        match shape child.tag child.attrs w h child.style.FontSize 0. with
+        | Some (Rectangle (x, y, rw, rh, rx, ry)) ->
+            if rx = 0. || ry = 0. then
+                Some (sprintf "M%g %g h%g v%g h%g Z" x y rw rh (-rw))
+            else
+                let dx, dy = rw - 2. * rx, rh - 2. * ry
+                Some (String.concat " " [
+                    sprintf "M%g %g h%g" (x + rx) y dx
+                    sprintf "a%g %g 0 0 1 %g %g v%g" rx ry rx ry dy
+                    sprintf "a%g %g 0 0 1 %g %g h%g" rx ry (-rx) ry (-dx)
+                    sprintf "a%g %g 0 0 1 %g %g v%g" rx ry (-rx) (-ry) (-dy)
+                    sprintf "a%g %g 0 0 1 %g %g Z" rx ry rx (-ry) ])
+        | _ -> None
+    | _ -> None
+
 /// Presentation attributes participate in the cascade; never fall back to the
 /// attribute when the winning declaration says "none" or names a missing clip.
 let internal clipFigures box (resolve: string -> MLayoutBox option) w h : DrawOp.ClipFigure list option =
@@ -76,10 +93,10 @@ let internal clipFigures box (resolve: string -> MLayoutBox option) w h : DrawOp
         | Some def when def.tag = "clipPath" ->
             let outer = transform def w h
             def.children |> List.choose (fun child ->
-                if child.tag <> "path" || child.style.Display = Style.DisplayNone ||
+                if child.style.Display = Style.DisplayNone ||
                    child.style.Visibility = Some Style.VisibilityHidden || child.style.Visibility = Some Style.VisibilityCollapse then None
                 else
-                    child.attrs.TryFind "d" |> Option.map (fun data ->
+                    clipShapePath child w h |> Option.map (fun data ->
                         let rule =
                             match svgProperty child "clip-rule" with
                             | Some (CssParser.Keyword "evenodd") -> DrawOp.EvenOdd
@@ -293,6 +310,17 @@ let boxes scene toClient depth asRect parents emit =
     let userToClient = mul toClient scene.View
     let clips = (depth,outerClip)::parents
     for child in scene.Children do walk userToClient (depth+1) clips child
+
+/// Observe the SVG geometry in its own user space, not its transformed client rect.
+let localSizes scene (ids: Set<int>) emit =
+    let rec walk el =
+        if Set.contains el.Layout.nodeId ids then
+            match el.Bounds with
+            | Some (_, _, width, height) -> emit el.Layout.nodeId el.Layout.style width height
+            | None -> ()
+        if not el.Instance then
+            for child in el.Children do walk child
+    for child in scene.Children do walk child
 
 /// x,y are local border-box CSS coordinates with CSS ancestor transforms removed.
 /// The outer CSS box itself remains the caller's fallback target.

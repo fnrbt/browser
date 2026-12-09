@@ -60,7 +60,7 @@ module private OnVm =
     /// Runs the parser scripts, including external ones, and takes a first frame.
     let openPage (width: int) (height: int) (url: string) (html: string) =
         close ()
-        let chromeH = int (App.Chrome.currentHeight ())
+        let chromeH = int App.Chrome.chromeHeight
         viewport <- float width, float (max 1 (height - chromeH))
         let url = if url = "" then "https://example.test/" else url
         let w, h = viewport
@@ -266,16 +266,51 @@ let private testChromeRendersWithContent () =
         let fb = TestHelpers.renderToFb state
         writePng "/tmp/sim-chrome-content.png" fb
 
-        // Chrome area (top 62px) should be dark (chrome toolbar/tab bar)
-        // Content area (below 62px) should be red
-        let chromeColor = Color.rgb 38uy 38uy 48uy  // ChromeColors.toolbar
         let redColor = Color.rgba 255uy 0uy 0uy 255uy
-        let chromePx = countColor fb 10 30 100 20 chromeColor 30
+        let chromePx = countColor fb 0 0 400 (int App.Chrome.chromeHeight) redColor 0
         let contentPx = countColor fb 10 100 100 50 redColor 30
-        eprintfn "  chrome dark=%d content red=%d" chromePx contentPx
-        let passed = chromePx > 50 && contentPx > 50
-        passed, sprintf "chrome=%d content=%d" chromePx contentPx
+        chromePx = 0 && contentPx > 50, sprintf "page red in chrome=%d content=%d" chromePx contentPx
     )
+
+let private testNeutralChromeAndFocus () =
+    test "Neutral chrome surfaces keep keyboard focus visible" (fun () ->
+        let state = TestHelpers.createBlankBrowser 420 240
+        let input ev = TestHelpers.sendInput state ev |> ignore
+        let pixel (fb: Framebuffer) x y =
+            let p = fb.Px.Span.[y * fb.W + x]
+            Color.rgb (Pixel.r p) (Pixel.g p) (Pixel.b p)
+        let neutral (c: Color) =
+            int (max c.R (max c.G c.B)) - int (min c.R (min c.G c.B)) <= 2
+        let luminance (c: Color) =
+            let linear channel =
+                let value = float channel / 255.0
+                if value <= 0.04045 then value / 12.92 else ((value + 0.055) / 1.055) ** 2.4
+            0.2126 * linear c.R + 0.7152 * linear c.G + 0.0722 * linear c.B
+        let contrast a b =
+            let la, lb = luminance a, luminance b
+            (max la lb + 0.05) / (min la lb + 0.05)
+        try
+            let idle = TestHelpers.renderToFb state
+            let geometry = (App.Chrome.geometry state.Chrome).Value
+            let address, back = geometry.toolbar.address, geometry.toolbar.back
+            let tab = geometry.tabs.[0].select
+            let mid (r: {| x: float; y: float; width: float; height: float |}) = int (r.y + r.height / 2.0)
+            let strip = pixel idle (state.Width / 2) (mid geometry.tabStrip)
+            let toolbar = pixel idle 1 (mid address)
+            let well = pixel idle (int (address.x + address.width - 8.0)) (mid address)
+            let button = pixel idle (int (back.x + 6.0)) (mid back)
+            let selected = pixel idle (int (tab.x + tab.width / 2.0)) (int tab.y + 3)
+            let ringX, ringY = int address.x, mid address
+            let unfocused = pixel idle ringX ringY
+            input (KeyDown(72, 0u)) // F6 focuses the address bar.
+            input (KeyUp(72, 0u))
+            let ring = pixel (TestHelpers.renderToFb state) ringX ringY
+            let againstToolbar, againstWell = contrast ring unfocused, contrast ring well
+            let grays = List.forall neutral [ strip; toolbar; well; button; selected ]
+            grays && abs (int strip.R - int toolbar.R) >= 6 && againstToolbar >= 3.0 && againstWell >= 3.0,
+            sprintf "strip=%A toolbar=%A well=%A button=%A selected=%A focus contrast=%.2f/%.2f"
+                strip toolbar well button selected againstToolbar againstWell
+        finally input (FocusChange false))
 
 let private testViewportHeightRootClipping () =
     test "Viewport-height root clips absolute body" (fun () ->
@@ -292,6 +327,50 @@ let private testViewportHeightRootClipping () =
         passed, sprintf "content=%d contentHeight=%.0f" contentPx tab.ContentHeight
     )
 
+let private testFixedHeaderDuringScroll () =
+    test "Fixed header stays pinned across pending scroll ticks" (fun () ->
+        let html = """<!doctype html>
+          <style>
+            body { margin: 0; }
+            header { position: fixed; top: 0; left: 0; width: 24px; height: 20px; background: red; }
+            main > div { width: 800px; height: 100px; }
+          </style>
+          <header></header>
+          <main>
+            <div style="background:blue"></div>
+            <div style="background:lime"></div>
+            <div style="background:yellow"></div>
+            <div style="height:600px"></div>
+          </main>"""
+        let state = TestHelpers.createDocumentBrowser 400 300 "" html
+        let tab = TestHelpers.getActiveTab state
+        state.ZoomLevel <- 1.25
+        App.BrowserApp.TestHelpers.settleVm state
+        let scroll x y =
+            tab.ContentScrollX.Value <- x
+            tab.ContentScrollY.Value <- y
+        let sample viewportOnly =
+            let fb = App.BrowserApp.TestHelpers.renderPresentedToFb state viewportOnly
+            let top = if viewportOnly then 0 else int state.ContentViewport.Value.Y
+            let pixel x y =
+                let px = fb.Px.Span.[(top + y) * fb.W + x]
+                Color.rgb (Pixel.r px) (Pixel.g px) (Pixel.b px)
+            pixel 8 8, pixel 80 35
+        scroll 55.0 125.0
+        let pending =
+            App.BrowserApp.TestHelpers.showVmFrameAfter state (fun () ->
+                scroll 90.0 250.0
+                sample true)
+        let intermediate = sample false, sample true
+        App.BrowserApp.TestHelpers.settleVm state
+        let latest = sample false, sample true
+        let expectedIntermediate = Color.red, Color.rgb 0uy 255uy 0uy
+        let expectedLatest = Color.red, Color.rgb 255uy 255uy 0uy
+        pending = (Color.red, Color.blue)
+        && intermediate = (expectedIntermediate, expectedIntermediate)
+        && latest = (expectedLatest, expectedLatest),
+        sprintf "shown before tick=%A after first tick=%A after latest tick=%A" pending intermediate latest)
+
 let private testStyleBlocksAreFaultIsolated () =
     test "Later style blocks survive malformed earlier CSS" (fun () ->
         let html = "<html><head><style>@media (max-width: 1px) { .broken { color: red; </style><style>body { margin: 0; } #ok { height: 200px; background: red; }</style></head><body><div id='ok'></div></body></html>"
@@ -304,6 +383,116 @@ let private testStyleBlocksAreFaultIsolated () =
         let passed = contentPx > 50
         passed, sprintf "content=%d" contentPx
     )
+
+let private testInlineCssomChangesCascade () =
+    test "CSSOM mutations change the cascade without changing style text" (fun () ->
+        openPage 400 300 """<!doctype html><div id="target"></div>"""
+        let actual =
+            OnVm.evalString """(() => {
+                const style = document.createElement('style');
+                const target = document.getElementById('target');
+                const width = () => target.getBoundingClientRect().width;
+                const text = '#target{width:17px}';
+                style.textContent = text;
+                document.head.appendChild(style);
+                const sheet = style.sheet;
+                const rules = sheet.cssRules;
+                const initial = width();
+                const observer = new MutationObserver(() => {});
+                observer.observe(style, {childList:true, characterData:true, subtree:true});
+                sheet.insertRule('@media (min-width: 200px) { #target { width: 46px } }', 1);
+                const inserted = rules[1];
+                const updated = width();
+                const live = rules.length === 2 && rules.item(1) === inserted &&
+                    inserted.parentStyleSheet === sheet && inserted.type === 4;
+                let invalid;
+                try { sheet.insertRule('#target{width:51px} #target{width:63px}', 2); }
+                catch (e) { invalid = e.name; }
+                sheet.deleteRule(1);
+                const deleted = width();
+                const intact = style.textContent === text && observer.takeRecords().length === 0 &&
+                    rules.length === 1 && inserted.parentStyleSheet === null;
+                style.firstChild.data = '#target{width:29px}';
+                const replaced = sheet.ownerNode === null && style.sheet !== sheet && style.sheet.ownerNode === style;
+                return [initial, updated, deleted, width(), live, intact, replaced, invalid].join('|');
+            })()"""
+        let expected = "17|46|17|29|true|true|true|SyntaxError"
+        actual = expected, sprintf "expected %s, got %s" expected actual)
+
+let private testWindowFrameLookup () =
+    test "Window frames tracks locator iframe identity, nesting and removal" (fun () ->
+        openPage 400 300 """<!doctype html><body></body>"""
+        let actual =
+            OnVm.evalString """(() => {
+                const name = '__gppLocator';
+                const addLocator = () => {
+                    if (!window.frames[name]) {
+                        const iframe = document.createElement('iframe');
+                        iframe.name = name;
+                        iframe.style.display = 'none';
+                        document.body.appendChild(iframe);
+                    }
+                };
+                const absent = window.frames === window && frames.length === 0 && frames[name] === undefined;
+                addLocator();
+                addLocator();
+                const frame = document.querySelector('iframe');
+                const child = frame.contentWindow;
+                const lookup = child === frames[name] && child === frames[0] && frames.length === 1;
+                const identity = child.parent === window && child.top === window && child.frames === child &&
+                    child.document === frame.contentDocument && child.document.defaultView === child && child.frameElement === frame;
+                const nested = child.document.createElement('iframe');
+                nested.name = 'nested';
+                child.document.body.appendChild(nested);
+                const deep = child.frames.nested;
+                const nesting = child.frames[0] === deep && child.length === 1 && deep.parent === child &&
+                    deep.top === window && window.length === 1 && window.nested === undefined;
+                child.name = 'newLocator';
+                const rename = frames[name] === undefined && frames.newLocator === child && frame.name === name;
+                frame.remove();
+                const removal = frames.newLocator === undefined && frames[0] === undefined && frames.length === 0 &&
+                    frame.contentWindow === null && child.closed && deep.closed;
+                document.body.appendChild(frame);
+                const fresh = frame.contentWindow !== child && frames[name] === frame.contentWindow;
+                const opaque = document.createElement('iframe');
+                opaque.setAttribute('sandbox', '');
+                opaque.name = 'opaque';
+                document.body.appendChild(opaque);
+                const foreign = frames.opaque;
+                let denied;
+                try { void foreign.document; } catch (error) { denied = error.name; }
+                const sandboxed = foreign === opaque.contentWindow && foreign === frames[1] &&
+                    foreign.parent === window && foreign.frames === foreign && opaque.contentDocument === null;
+                return [absent, lookup, identity, nesting, rename, removal, fresh, sandboxed, denied].join('|');
+            })()"""
+        let expected = "true|true|true|true|true|true|true|true|SecurityError"
+        actual = expected, sprintf "expected %s, got %s" expected actual)
+
+let private testDocumentTypeNode () =
+    test "DocumentType exposes parsed declarations and supports document insertion" (fun () ->
+        openPage 400 300 """<!DOCTYPE html PUBLIC "-//example//DTD Test//EN" "test.dtd"><meta charset="utf-8"><body></body>"""
+        let actual =
+            OnVm.evalString """(() => {
+                const declaration = document.doctype;
+                const parserNode = declaration instanceof DocumentType && declaration instanceof Node &&
+                    declaration.parentNode === document && declaration.nextSibling === document.documentElement &&
+                    document.querySelector('*') === document.documentElement && declaration.nodeType === Node.DOCUMENT_TYPE_NODE;
+                const ids = [declaration.name, declaration.nodeName, declaration.publicId, declaration.systemId].join('/');
+                const clone = declaration.cloneNode();
+                declaration.textContent = 'not a child';
+                const semantics = declaration.textContent === null && declaration.nodeValue === null &&
+                    clone !== declaration && clone instanceof DocumentType && clone.isEqualNode(declaration);
+                const created = document.implementation.createDocumentType('t:root', 'pid', 'sid');
+                const xml = document.implementation.createDocument('urn:test', 't:root', created);
+                const xmlTree = xml.doctype === created && created.ownerDocument === xml && xml.firstChild === created;
+                let invalid;
+                try { document.body.appendChild(clone); } catch (error) { invalid = error.name; }
+                declaration.remove();
+                const removed = document.doctype === null && declaration.parentNode === null;
+                return [parserNode, ids, semantics, xmlTree, invalid, removed].join('|');
+            })()"""
+        let expected = "true|html/html/-//example//DTD Test//EN/test.dtd|true|true|HierarchyRequestError|true"
+        actual = expected, sprintf "expected %s, got %s" expected actual)
 
 let private allocateLoopbackPort () =
     let listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
@@ -1779,6 +1968,29 @@ let private testZeroDelayTimerNotStarvedByAnimationFramesOnly () =
             sprintf "%s timerEntries=%d" reportText timerEntries
     )
 
+let private testOverBudgetAnimationFramesDoNotStarveTimers () =
+    test "Over-budget animation frames do not starve timers" (fun () ->
+        let html = """<!doctype html><script>
+        var frames = 0;
+        var observedFrames = -1;
+        function frame() {
+            frames++;
+            var deadline = Date.now() + 9;
+            while (Date.now() < deadline) {}
+            if (frames < 8 && observedFrames < 0) requestAnimationFrame(frame);
+        }
+        function start() {
+            requestAnimationFrame(frame);
+            setTimeout(function() { observedFrames = frames; }, 0);
+        }
+        </script>"""
+        openPage 400 300 html
+        pageEffects "start();"
+        OnVm.pump 4
+        let actual = pageEvalString "frames > 0 && observedFrames >= 0 && observedFrames < 8"
+        actual = "true", pageEvalString "'frames=' + frames + ', frames at timer=' + observedFrames"
+    )
+
 let private testLifecycleZeroDelayTimerBudgetOnly () =
     test "Lifecycle zero-delay recurring timers do not monopolize event-loop tick" (fun () ->
         resetBrowserTestReports()
@@ -2314,6 +2526,13 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
             malformedTarget.insertAdjacentHTML('beforeend', '<strong id="chain-mal-insert-before">A</strong><section /`bad></section><i id="chain-mal-insert-after">B</i>');
             if (!document.getElementById('chain-mal-insert-before') || !document.getElementById('chain-mal-insert-after')) throw new Error('malformed insertAdjacentHTML recovery');
 
+            if (htmlTarget.content !== undefined || 'content' in htmlTarget) throw new Error('content on ordinary element');
+            var meta = document.createElement('meta');
+            if (meta.content !== '') throw new Error('missing meta content');
+            meta.setAttribute('content', 'attribute');
+            if (meta.content !== 'attribute') throw new Error('meta content read');
+            meta.content = 'property';
+            if (meta.getAttribute('content') !== 'property') throw new Error('meta content write');
             var tpl = document.createElement('template');
             tpl.innerHTML = '<span id="tpl-source" class="tpl">Template</span><em class="tpl">Two</em>';
             if (!tpl.content || tpl.content !== tpl.content || tpl.content.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) throw new Error('template content');
@@ -3274,7 +3493,7 @@ let private testMediaElementBootstrapSurfaceOnly () =
         root.appendChild(container);
         player.appendChild(root);
         var value = out.join('|');
-        // No decoder: every type is unsupported (canPlayType '', isTypeSupported false).
+        // MP4 playback and MSE remain unsupported.
         var expected = 'true|true|function|true||false|true|true|true|true||player-test|player-test|function';
         __browserTestReport(1214, value === expected, 'expected ' + expected + ', got ' + value);
         </script></body></html>"""
@@ -3291,7 +3510,7 @@ let private testMediaElementStateAndEventsOnly () =
         var v = document.getElementById('v');
         var events = [];
         ['loadstart','loadedmetadata','loadeddata','canplay','play','playing','pause','error'].forEach(function(t) { v.addEventListener(t, function(ev) { events.push(ev.type); }); });
-        // No decoder: the source fails with MEDIA_ERR_SRC_NOT_SUPPORTED and play() rejects.
+        // MP4 is unsupported: the source raises MEDIA_ERR_SRC_NOT_SUPPORTED and play() rejects.
         v.addEventListener('error', function() { setTimeout(report, 0); });
         v.src = 'https://cdn.example.test/video.mp4';
         v.load();
@@ -3386,7 +3605,7 @@ let private testMediaElementAutoplayBridgeSurfaceOnly () =
                 typeof v.onplaying,
                 events.join(',')
               ].join('|');
-              // No decoder: the source fails (MEDIA_ERR_SRC_NOT_SUPPORTED) and play() rejects.
+              // MP4 is unsupported even for a muted element.
               var expected = 'function|allowed-muted|allowed|allowed|true|true|true|0|1|2|3|0|1|2|3|4|2|4|true|true|true|true|true|true|4|function|play-rejected:NotSupportedError,loadstart,error,inline-error';
               __browserTestReport(1247, value === expected, 'expected ' + expected + ', got ' + value);
             }
@@ -3414,7 +3633,7 @@ let private testMediaSourceYoutubeCapabilityMatrixOnly () =
             function expectBool(name, actual, expected) {
               if (!!actual !== expected) failures.push(name + '=' + actual + ' expected ' + expected);
             }
-            // No decoder: every type is unsupported, with or without codecs.
+            // Direct WebM/VP9 and MSE are separate capabilities.
             step = 'canPlayType matrix';
             expectText('can-avc', v.canPlayType('video/mp4; codecs="avc1.42001E"'), '');
             expectText('can-youtube-avc-high', v.canPlayType('video/mp4; codecs="avc1.640028"'), '');
@@ -3426,7 +3645,8 @@ let private testMediaSourceYoutubeCapabilityMatrixOnly () =
             expectText('can-av1', v.canPlayType('video/mp4; codecs="av01.0.08M.08"'), '');
             expectText('can-vp9-bad-profile', v.canPlayType('video/webm; codecs="vp09.02.51.10.01.09.99.99.00"'), '');
             expectText('can-mp4', v.canPlayType('video/mp4'), '');
-            expectText('can-webm', v.canPlayType('video/webm'), '');
+            expectText('can-webm', v.canPlayType('video/webm'), 'maybe');
+            expectText('can-vp9', v.canPlayType('video/webm; codecs="vp09.00.10.08"'), 'probably');
             expectText('can-gif', v.canPlayType('video/gif'), '');
             step = 'mse matrix';
             expectBool('mse-avc', MediaSource.isTypeSupported('video/mp4; codecs="avc1.42001E"'), false);
@@ -3598,7 +3818,7 @@ let private testMediaElementPrototypeSplitOnly () =
     )
 
 let private testMediaSourceSourceBufferOnly () =
-    test "MediaSource addSourceBuffer rejects every type without a decoder" (fun () ->
+    test "MediaSource addSourceBuffer rejects unsupported MSE types" (fun () ->
         resetBrowserTestReports()
         let html = """<html><body><script>
         var step = 'start';
@@ -4223,7 +4443,7 @@ let private testFetchArrayBufferMseBridgeOnly () =
     )
 
 let private testMediaElementDirectSrcDecodeOnly () =
-    test "HTMLMediaElement direct src is unsupported and paints nothing" (fun () ->
+    test "HTMLMediaElement unsupported GIF src paints nothing" (fun () ->
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         VideoDecode.resetDebugStats()
@@ -4291,7 +4511,7 @@ let private testMediaElementDirectSrcDecodeOnly () =
         let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
         let decode = VideoDecode.getDebugStats()
         let bridgePassed = bridge.Creates = 0 && bridge.Appends = 0 && bridge.Ends = 0
-        // No decoder: nothing is fetched, opened or decoded.
+        // GIF is not delivered to the video decoder.
         let decodePassed =
             decode.OpenStreamAttempts = 0
             && decode.DecodeFrames = 0
@@ -4307,6 +4527,63 @@ let private testMediaElementDirectSrcDecodeOnly () =
                 greenPixels
                 blackPixels
                 whitePixels
+    )
+
+let private testMediaElementResponsiveWebmOnly () =
+    test "HTMLMediaElement selects and plays responsive WebM" (fun () ->
+        resetBrowserTestReports()
+        let html = """<!doctype html><video id="v" muted loop playsinline>
+              <source media="(min-width: 500px)" src="/wide.webm" type='video/webm; codecs="vp09.00.10.08"'>
+              <source media="(min-width: 0px)" src="/small.mp4" type='video/mp4; codecs="hvc1.1.6.L90.90"'>
+              <source media="(min-width: 0px)" src="__WEBM_URL__" type='video/webm; codecs="vp09.00.10.08"'>
+            </video><script>
+            var v = document.getElementById('v');
+            var events = [];
+            var initiallyIdle = v.paused && v.currentSrc === '' && v.muted && v.loop;
+            var started = false;
+            v.addEventListener('play', function() { events.push('play'); });
+            v.addEventListener('playing', function() {
+              events.push('playing');
+              started = !v.paused && v.readyState >= v.HAVE_CURRENT_DATA && v.videoWidth === 32 && v.videoHeight === 16;
+            });
+            v.addEventListener('playing', function() { events.push('late-playing'); });
+            var p = v.play();
+            var waitedForFrame = v.paused && events.length === 0;
+            p.then(function() {
+              var got = events.join(',');
+              var selected = v.currentSrc === '__WEBM_URL__';
+              __browserTestReport(1317, initiallyIdle && waitedForFrame && started && selected && got === 'play,playing,late-playing',
+                got + ' selected=' + selected + ' started=' + started + ' waited=' + waitedForFrame + ' initiallyIdle=' + initiallyIdle);
+            }, function(error) {
+              __browserTestReport(1317, false, 'rejected: ' + error.name + ' src=' + v.currentSrc.slice(0, 40));
+            });
+            </script>"""
+        // A one-second VP9 profile-0 clip. No network or test-time encoding needed.
+        let url = "data:video/webm;base64,GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAJ4EU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHGTbuMU6uEElTDZ1OsggETTbuMU6uEHFO7a1OsggIt7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmoCrXsYMPQkBNgIRMYXZmV0GETGF2ZkSJiECPQAAAAAAAFlSua8iuAQAAAAAAAD/XgQFzxYgAAAAAAAAAAZyBACK1nIN1bmSIgQCGhVZfVlA5g4EBI+ODhA7msoDgkLCBILqBEJqBAlWwhFW5gQESVMNn1HNz0WPAi2PFiAAAAAAAAAABZ8icRaOHRU5DT0RFUkSHj0xhdmMgbGlidnB4LXZwOWfIoUWjiERVUkFUSU9ORIeTMDA6MDA6MDEuMDAwMDAwMDAwAB9DtnVAu+eBAKOsgQAAgIJJg0IAAfAA9gA4JBwYSgAAMGAAACI///cdr////1/f////8irG8ACjrIEA+oCCSYNCAAHwAPYAOCQcGEoAADBgAAAiP//3Ha////9f3/////IqxvAAo6yBAfSAgkmDQgAB8AD2ADgkHBhKAAAwcAAAU43+jgG////u2Qf///8z6OOSAKOsgQLugIJJg0IAAfAA9gA4JBwYSgAAMHAAAFON/o4Bv///7tkH////M+jjkgAcU7trxruPs4EAt4r3gQHxggFs8IEDu4+zgfq3iveBAfGCAWzwgTG7kLOCAfS3iveBAfGCAWzwgV+7kLOCAu63iveBAfGCAWzwgY0="
+        OnVm.openPage 200 140 "https://example.test/responsive-webm" (html.Replace("__WEBM_URL__", url))
+        waitForTestReport 1317 600
+    )
+
+let private testMediaElementInvalidWebmOnly () =
+    test "HTMLMediaElement rejects corrupt WebM without playback" (fun () ->
+        resetBrowserTestReports()
+        let html = """<!doctype html><video id="v" muted><source src="data:video/webm;base64,RkFLRQ==" type="video/webm"></video>
+            <script>
+            var v = document.getElementById('v');
+            var events = [];
+            v.addEventListener('play', function() { events.push('play'); });
+            v.addEventListener('playing', function() { events.push('playing'); });
+            v.addEventListener('error', function() { events.push('error'); });
+            v.play().then(function() {
+              __browserTestReport(1318, false, 'corrupt WebM resolved play()');
+            }, function(error) {
+              var ok = v.paused && v.readyState === v.HAVE_NOTHING && v.error instanceof MediaError &&
+                error.name === 'NotSupportedError' && events.join(',') === 'error';
+              __browserTestReport(1318, ok, error.name + ' events=' + events.join(',') + ' ready=' + v.readyState);
+            });
+            </script>"""
+        OnVm.openPage 200 140 "https://example.test/corrupt-webm" html
+        waitForTestReport 1318 500
     )
 
 let private testMediaElementDirectSrcErrorOnly () =
@@ -4551,6 +4828,85 @@ let private withVmObserverPage html run =
     | Ok doc ->
         try run doc inputs
         finally doc.Dispose()
+
+let private testComputedStyleAfterHidingSubtree () =
+    test "CSSOM reads fresh styles after a rendered subtree is hidden" (fun () ->
+        let html = """<!doctype html><style>#panel { display: block } #item { color: red }</style>
+            <div id="panel"><span id="item">Item</span></div><script>
+            var panel = document.getElementById('panel');
+            var item = document.getElementById('item');
+            function readPanel() {
+                return getComputedStyle(panel).display + '|' + getComputedStyle(item).color;
+            }
+            </script>"""
+        openPage 300 200 html
+        let initial = pageEvalString "readPanel()"
+        let hidden = pageEvalString "panel.style.display = 'none'; item.style.color = 'blue'; readPanel()"
+        let presented = pageEvalString "panel.style.display = ''; readPanel()"
+        (initial, hidden, presented) = ("block|rgb(255, 0, 0)", "none|rgb(0, 0, 255)", "block|rgb(0, 0, 255)"),
+        sprintf "initial=%s hidden=%s presented=%s" initial hidden presented
+    )
+
+let private testCustomPropertyUrls () =
+    test "CSSOM custom property URLs preserve author syntax and use the consumer base" (fun () ->
+        let origin = "https://css-url.invalid"
+        let sheetUrl = origin + "/definitions/vars.css"
+        let css = """body {
+            --plain: url(icon.svg);
+            --double: url("/double.svg");
+            --single: url('a b.svg');
+            --escaped: url(/a\20 b\).svg);
+            --alias: var(--plain);
+            --native: url(native.svg);
+        }
+        #sheet { background-image: var(--alias); }
+        #sheet, #inline { width: 20px; height: 20px; }"""
+        let html = """<!doctype html><base href="/page-assets/"><link rel="stylesheet" href="/definitions/vars.css">
+            <div id="sheet"></div><div id="inline" style="background-image: var(--upper); --upper: URL(icon.svg); --local: url('relative.svg')"></div>"""
+        let resource url mime (text: string) : string * App.EngineVmInputs.ResourceResponse =
+            url, { Status = 200; Bytes = System.Text.Encoding.UTF8.GetBytes text
+                   ContentType = Some mime; EffectiveUrl = url }
+        let images =
+            [ origin + "/definitions/icon.svg", 21uy
+              origin + "/page-assets/icon.svg", 42uy
+              origin + "/page-assets/native.svg", 63uy ]
+        let recordings =
+            resource sheetUrl "text/css" css ::
+            (images |> List.map (fun (url, red) ->
+                let svg = sprintf """<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="rgb(%d,210,30)"/></svg>""" red
+                resource url "image/svg+xml" svg))
+        let inputs = App.EngineVmInputs.ReplayInputs(0L, recordings)
+        let check (doc: App.EngineVm.Document) =
+            let actual =
+                doc.InWorld(fun () -> Js.Program.runToString """(function () {
+                    var style = getComputedStyle(document.body);
+                    var inline = getComputedStyle(document.getElementById('inline'));
+                    var image = new Image();
+                    image.src = style.getPropertyValue('--native').slice(4, -1);
+                    document.body.appendChild(image);
+                    return [style.getPropertyValue('--plain'), style.getPropertyValue('--double'),
+                        style.getPropertyValue('--single'), style.getPropertyValue('--escaped'),
+                        style.getPropertyValue('--alias'), inline.getPropertyValue('--upper'),
+                        inline.getPropertyValue('--local'), image.src].join('|');
+                })()""")
+            let expected =
+                """url(icon.svg)|url("/double.svg")|url('a b.svg')|url(/a\20 b\).svg)|url(icon.svg)|URL(icon.svg)|url('relative.svg')|"""
+                + origin + "/page-assets/native.svg"
+            // CSS backgrounds are discovered during paint and settled on the next turn.
+            doc.Tick(240.0, 160.0, 1.0, 0.0, 0.0) |> ignore
+            doc.Pump()
+            let painted = doc.Tick(240.0, 160.0, 1.0, 0.0, 0.0)
+            let missing =
+                images |> List.filter (fun (_, red) ->
+                    let color = Browser.DrawOp.Color.rgba red 210uy 30uy 255uy
+                    not (List.contains (Browser.DrawOp.SetFillColor color) painted.Ops))
+            actual = expected && missing.IsEmpty, sprintf "CSSOM: %s; missing images: %A" actual (List.map fst missing)
+        match App.EngineVm.Document.TryCreate(origin + "/page/index.html", html, 240.0, 160.0, 1.0, inputs = inputs) with
+        | Error why -> false, why
+        | Ok doc ->
+            try check doc
+            finally doc.Dispose()
+    )
 
 let private testVisibilityIntersectionRafOnly () =
     test "visibility intersection and RAF surface works" (fun () ->
@@ -9086,6 +9442,7 @@ let private testKeyboardCtrlL () =
     test "Ctrl+L focuses URL bar" (fun () ->
         let state = TestHelpers.createBlankBrowser 400 300
         let focusId = state.Chrome.UrlInputFocusId
+        state.Chrome.UrlInput.Value <- "https://old.example/path"
         let beforeFocused = (Wisp.Layout.Focus.currentId.Peek() = focusId)
 
         // Press Ctrl+L (Ctrl=37, L=46)
@@ -9095,8 +9452,12 @@ let private testKeyboardCtrlL () =
         TestHelpers.sendInput state (KeyUp(37, 0u)) |> ignore
         let afterFocused = (Wisp.Layout.Focus.currentId.Peek() = focusId)
 
-        let passed = not beforeFocused && afterFocused
-        passed, sprintf "before=%b after=%b" beforeFocused afterFocused
+        TestHelpers.sendInput state (KeyDown(38, 0u)) |> ignore
+        TestHelpers.sendInput state (KeyUp(38, 0u)) |> ignore
+        let value = state.Chrome.UrlInput.Peek()
+        TestHelpers.sendInput state (FocusChange false) |> ignore
+        let passed = not beforeFocused && afterFocused && value = "a"
+        passed, sprintf "before=%b after=%b replacement=%s" beforeFocused afterFocused value
     )
 
 let private testContentPointerRelease () =
@@ -9142,17 +9503,28 @@ let private testContentPointerRelease () =
         sprintf "down=%s released=%s unpaired=%s outside=%s leave=%s clipped=%s"
             down released unpaired outside left clipped)
 
+let private chromeCenter (rect: {| x: float; y: float; width: float; height: float |}) =
+    rect.x + rect.width / 2.0, rect.y + rect.height / 2.0
+
+let private clickChrome state rect =
+    let x, y = chromeCenter rect
+    TestHelpers.sendInput state (MouseButton(0, true, x, y)) |> ignore
+    TestHelpers.sendInput state (MouseButton(0, false, x, y)) |> ignore
+
 let private testUrlBarTypingNavigates () =
     test "URL bar accepts typing, editing and Enter" (fun () ->
         let state = TestHelpers.createBlankBrowser 400 300
         let navigated = ref ""
         state.Callbacks <- { state.Callbacks with OnNavigate = fun url -> navigated.Value <- url }
-        state.Chrome.UrlInput.Value <- ""
+        state.Chrome.UrlInput.Value <- "old.example"
         TestHelpers.renderFull state |> ignore
 
-        // Click inside the URL bar, type "a.bn", delete the stray "n", submit.
-        TestHelpers.sendInput state (MouseButton(0, true, 200.0, 45.0)) |> ignore
-        TestHelpers.sendInput state (MouseButton(0, false, 200.0, 45.0)) |> ignore
+        // Drag across the old address from the padding into the editor, then replace it.
+        let address = (App.Chrome.geometry state.Chrome).Value.toolbar.address
+        let _, y = chromeCenter address
+        TestHelpers.sendInput state (MouseButton(0, true, address.x + 2.0, y)) |> ignore
+        TestHelpers.sendInput state (MouseMove(address.x + address.width - 2.0, y)) |> ignore
+        TestHelpers.sendInput state (MouseButton(0, false, address.x + address.width - 2.0, y)) |> ignore
         let focused = Wisp.Layout.Focus.currentId.Peek() = state.Chrome.UrlInputFocusId
         for keycode in [ 38; 60; 56; 57; 22 ] do
             TestHelpers.sendInput state (KeyDown(keycode, 0u)) |> ignore
@@ -9182,29 +9554,68 @@ let private testUrlBarTypingNavigates () =
     )
 
 let private testTabStripButtons () =
-    test "Tab strip: + opens a tab, close button closes it" (fun () ->
+    test "Tab strip opens, selects and closes the clicked tabs" (fun () ->
         let state = TestHelpers.createBlankBrowser 400 300
         TestHelpers.renderFull state |> ignore
-        let tabCount () = state.Chrome.Tabs.Peek().Length
-        let before = tabCount ()
+        let geometry () = (App.Chrome.geometry state.Chrome).Value
+        let original = state.ActiveTabId
+        clickChrome state (geometry ()).newTab
+        let opened = state.ActiveTabId
+        TestHelpers.renderFull state |> ignore
 
-        // Sweep the tab strip left to right until a press changes the tab count. Presses on a
-        // tab body only select it, so the first change comes from the button under test.
-        let sweepUntil (target: int) =
-            let mutable x = 6.0
-            while tabCount () <> target && x < 396.0 do
-                TestHelpers.sendInput state (MouseButton(0, true, x, 14.0)) |> ignore
-                TestHelpers.sendInput state (MouseButton(0, false, x, 14.0)) |> ignore
-                TestHelpers.renderFull state |> ignore
-                x <- x + 3.0
-        sweepUntil (before + 1)
-        let afterOpen = tabCount ()
-        sweepUntil before
-        let afterClose = tabCount ()
+        let tabs = (geometry ()).tabs
+        let first = tabs |> Array.find (fun tab -> tab.id = original)
+        let second = tabs |> Array.find (fun tab -> tab.id = opened)
+        clickChrome state first.select
+        let selected = state.ActiveTabId
+        clickChrome state second.close
 
-        let passed = afterOpen = before + 1 && afterClose = before
-        passed, sprintf "before=%d afterOpen=%d afterClose=%d" before afterOpen afterClose
-    )
+        opened <> original && selected = original && state.ActiveTabId = original && not (state.Tabs.ContainsKey opened),
+        sprintf "original=%d opened=%d selected=%d tabs=%A" original opened selected (state.Tabs |> Map.toList |> List.map fst))
+
+let private testToolbarControls () =
+    test "Toolbar skips disabled controls and activates by pointer and keyboard" (fun () ->
+        let state = TestHelpers.createBlankBrowser 400 300
+        let calls = ResizeArray<string>()
+        state.Callbacks <-
+            { state.Callbacks with
+                OnBack = fun () -> calls.Add "back"
+                OnForward = fun () -> calls.Add "forward"
+                OnNewTab = fun () -> calls.Add "new tab"
+                OnReload = fun () -> calls.Add "reload" }
+        TestHelpers.renderFull state |> ignore
+        let toolbar = (App.Chrome.geometry state.Chrome).Value.toolbar
+        let input ev = TestHelpers.sendInput state ev |> ignore
+        let press key = input (KeyDown(key, 0u)); input (KeyUp(key, 0u))
+        clickChrome state toolbar.back
+        clickChrome state toolbar.forward
+        let x, y = chromeCenter toolbar.reload
+        input (MouseButton(0, true, x, y))
+        let down = calls.Count
+        input (MouseButton(0, false, x, y + 100.0))
+        clickChrome state toolbar.reload
+
+        // Reverse Tab reaches Reload, then skips disabled Forward and Back.
+        let previous () =
+            input (KeyDown(50, 0u))
+            press 23
+            input (KeyUp(50, 0u))
+        press 72 // F6: address bar
+        previous ()
+        press 36
+        previous ()
+        press 36
+        state.Chrome.CanGoBack.Value <- true
+        state.Chrome.CanGoForward.Value <- true
+        press 72
+        previous ()
+        previous ()
+        press 65
+        clickChrome state toolbar.back
+
+        let actual = List.ofSeq calls
+        down = 0 && actual = [ "reload"; "reload"; "new tab"; "forward"; "back" ],
+        sprintf "calls on press=%d, all=%A" down actual)
 
 let private testKeyboardAltNavigation () =
     test "Alt+Left/Right navigates back/forward" (fun () ->
@@ -9259,7 +9670,7 @@ let private testDevToolsPanelRender () =
         writePng "/tmp/sim-devtools-open.png" fb2
 
         // With devtools open, the bottom area should have dark panel background
-        let panelBg = Color.rgb 30uy 30uy 38uy  // DevToolsColors.panelBg
+        let panelBg = Color.rgb 32uy 32uy 32uy
         let panelPx = countColor fb2 50 350 200 80 panelBg 20
         // Without devtools, that same area should NOT be panel colored
         let noPanelPx = countColor fb1 50 350 200 80 panelBg 20
@@ -9279,7 +9690,7 @@ let private testDevToolsConsoleEntries () =
         let fb = TestHelpers.renderToFb state
         writePng "/tmp/sim-devtools-console.png" fb
 
-        let panelBg = Color.rgb 30uy 30uy 38uy
+        let panelBg = Color.rgb 32uy 32uy 32uy
         let panelPx = countColor fb 50 350 200 80 panelBg 20
         let messages = dt.ConsoleEntries.Peek() |> List.map (fun entry -> entry.Message)
         let messagesVisible =
@@ -9311,6 +9722,47 @@ let private testDevToolsConsoleScroll () =
         hidden = 0 && revealed > 50 && leaked = 0 && remaining = 0,
         sprintf "red pixels before=%d, at bottom=%d, above the panel=%d, after scrolling back=%d" hidden revealed leaked remaining)
 
+let private testHttpErrorDocumentNavigation () =
+    test "HTTP error document navigation preserves body and status" (fun () ->
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let path = "/" + System.Guid.NewGuid().ToString("N")
+        let target = path + "/forbidden.pdf"
+        let framePath = path + "/challenge"
+        let html = "<!doctype html><title>Access denied</title><p>This document is forbidden.</p><iframe src='" + framePath + "'></iframe>"
+        let body = System.Text.Encoding.UTF8.GetBytes html
+        server.AddHandler(path, fun ctx ->
+            ctx.Response.Redirect target
+            ctx.Response.Close())
+        server.AddHandler(target, fun ctx ->
+            ctx.Response.StatusCode <- 403
+            ctx.Response.ContentType <- "text/html"
+            ctx.Response.Headers.["Cache-Control"] <- "max-age=3600"
+            ctx.Response.Close(body, false))
+        server.AddHandler(framePath, fun ctx ->
+            ctx.Response.ContentType <- "text/html"
+            ctx.Response.Close(System.Text.Encoding.UTF8.GetBytes("<script>document.title='child only'</script>"), false))
+        server.Start()
+
+        let url = server.BaseUrl + path
+        let finalUrl = server.BaseUrl + target
+        let state = TestHelpers.createBlankBrowser 400 300
+        state.Callbacks.OnNavigate url
+        App.BrowserApp.TestHelpers.settleVm state
+        let tab = TestHelpers.getActiveTab state
+        let completed =
+            state.DevTools.Value.NetworkEntries.Peek()
+            |> List.tryFind (fun entry -> entry.Url = finalUrl && entry.Method = "GET" && entry.EndTime.IsSome)
+        let displayed = tab.History.Current = finalUrl && tab.CurrentHtml = html && tab.VmTitle = "Access denied"
+        let recorded = completed |> Option.exists (fun entry -> entry.Status = 403 && entry.Size = body.Length)
+        let resourceRejected =
+            try
+                Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url System.Threading.CancellationToken.None |> ignore
+                false
+            with :? System.Net.Http.HttpRequestException as ex ->
+                ex.StatusCode = System.Nullable(System.Net.HttpStatusCode.Forbidden)
+        displayed && recorded && resourceRejected,
+        sprintf "displayed=%b, request=%A, resource rejected=%b" displayed completed resourceRejected)
+
 let private testDevToolsNetworkEntries () =
     test "DevTools network tab shows entries" (fun () ->
         use server = new App.Sim.SimTests.TestHttpServer()
@@ -9337,7 +9789,7 @@ let private testDevToolsNetworkEntries () =
         let fb = TestHelpers.renderToFb state
         writePng "/tmp/sim-devtools-network.png" fb
 
-        let panelBg = Color.rgb 30uy 30uy 38uy
+        let panelBg = Color.rgb 32uy 32uy 32uy
         let panelPx = countColor fb 50 350 200 80 panelBg 20
         let recorded = request |> Option.exists (fun entry -> entry.Method = "GET" && entry.Status = 200 && entry.Size = body.Length)
         panelPx > 100 && recorded, sprintf "panel=%d request=%A" panelPx request
@@ -9363,7 +9815,7 @@ let private testContextMenuRightClick () =
         let fb = TestHelpers.renderToFb state
         writePng "/tmp/sim-context-menu.png" fb
 
-        let menuColor = Color.rgb 35uy 35uy 45uy
+        let menuColor = Color.rgb 38uy 38uy 38uy
         let painted = countColor fb 200 200 200 150 menuColor 6
         not beforeMenu && afterMenu && painted > 100, sprintf "before=%b after=%b menu pixels=%d" beforeMenu afterMenu painted
     )
@@ -9437,8 +9889,8 @@ let private testStatusBarLoading () =
         let fb = TestHelpers.renderToFb state
         writePng "/tmp/sim-statusbar-loading.png" fb
 
-        // Loading bar text is blue-ish (80,80,160), look for that in the bottom area
-        let textColor = Color.rgb 80uy 80uy 160uy
+        // Look for the loading accent in the bottom area.
+        let textColor = App.Shell.Controls.theme.Accent
         let textPx = countColor fb 0 (state.Height - 25) 200 25 textColor 40
         eprintfn "  loading text pixels=%d" textPx
 
@@ -9457,7 +9909,7 @@ let private testStatusBarHoverLink () =
     test "Status bar shows hovered link URL" (fun () ->
         let html = """<body style="background:white;margin:0"><a href="/link" style="display:block;width:100px;height:40px">Link</a></body>"""
         let state = TestHelpers.createDocumentBrowser 400 300 "https://example.test/" html
-        TestHelpers.sendInput state (MouseMove(20.0, App.Chrome.currentHeight () + 10.0)) |> ignore
+        TestHelpers.sendInput state (MouseMove(20.0, App.Chrome.currentHeight state.Chrome + 10.0)) |> ignore
         App.BrowserApp.TestHelpers.settleVm state
         let hovered = state.HoveredLink.Peek()
         let fb = TestHelpers.renderToFb state
@@ -9544,11 +9996,11 @@ let private testFullChromeRender () =
         let fb5 = TestHelpers.renderToFb state
         writePng "/tmp/sim-full-chrome-contextmenu.png" fb5
 
-        // Verify chrome area is dark at top
-        let chromeBg = Color.rgb 38uy 38uy 48uy
+        // Verify the toolbar is painted above the page.
+        let chromeBg = App.Shell.Controls.theme.Panel
         let chromePx = countColor fb1 10 30 100 20 chromeBg 30
         // Verify devtools panel is present in fb2
-        let panelBg = Color.rgb 30uy 30uy 38uy
+        let panelBg = Color.rgb 32uy 32uy 32uy
         let panelPx = countColor fb2 50 400 200 80 panelBg 20
         eprintfn "  chrome=%d panel=%d" chromePx panelPx
         let passed = chromePx > 50 && panelPx > 50
@@ -9800,25 +10252,27 @@ let private testProxyConfig () =
         passed, sprintf "proxy=%b type=%s host=%s port=%d" hasProxy ptype host port
     )
 
-let private testSettingsRender () =
-    test "Settings panel renders without crash" (fun () ->
+let private testSettingsControls () =
+    test "Settings opens by pointer and updates search engine by keyboard" (fun () ->
         let state = TestHelpers.createBlankBrowser 600 500
+        TestHelpers.renderFull state |> ignore
+        clickChrome state (App.Chrome.geometry state.Chrome).Value.toolbar.settings
+        let settings = state.Settings.Value
+        let opened = settings.IsOpen.Peek()
+        TestHelpers.renderFull state |> ignore
 
-        // Open settings
-        state.Settings.Value.IsOpen.Value <- true
-
-        // Render — should not crash
-        let fb = TestHelpers.renderToFb state
-        writePng "/tmp/sim-settings-panel.png" fb
-
-        // Check for dark panel background somewhere in the center
-        let panelBg = Color.rgb 35uy 35uy 45uy  // SettingsColors.panelBg
-        let panelPx = countColor fb 200 150 200 200 panelBg 20
-        eprintfn "  settings panel pixels=%d" panelPx
-
-        let passed = panelPx > 50
-        passed, sprintf "panel bg pixels=%d" panelPx
-    )
+        let input ev = TestHelpers.sendInput state ev |> ignore
+        let press key = input (KeyDown(key, 0u)); input (KeyUp(key, 0u))
+        press 23 // Close
+        press 23 // Google
+        press 23 // DuckDuckGo
+        press 65
+        press 9
+        let expected = "https://duckduckgo.com/?q=%s"
+        let selected = settings.SearchEngine.Peek()
+        let closed = not (settings.IsOpen.Peek())
+        opened && closed && selected = expected && state.Chrome.SearchEngine.Peek() = expected,
+        sprintf "opened=%b closed=%b search=%s" opened closed selected)
 
 // =============================================================================
 // Adblock integration
@@ -9856,25 +10310,22 @@ let private testAdblockParsesFilterString () =
     )
 
 let private testBookmarkBarPopulates () =
-    test "Bookmark bar populates from storage" (fun () ->
+    test "Bookmark bar opens a bookmark from this browser's storage" (fun () ->
         let state = TestHelpers.createBlankBrowser 800 600
         let tmpDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-test-bar-" + System.Guid.NewGuid().ToString("N").[..7])
-        state.Storage <- Some (Storage.StorageEngine.initWithDir tmpDir)
-
-        // Add root bookmarks
-        Storage.StorageEngine.addBookmarkEntry state.Storage.Value "https://example.com" "Example" ""
-        Storage.StorageEngine.addBookmarkEntry state.Storage.Value "https://news.ycombinator.com" "HN" ""
-
-        // Sync bookmark bar
-        TestHelpers.syncBookmarkBar state
-        let items = App.Chrome.bookmarkBarItems
-
-        try System.IO.Directory.Delete(tmpDir, true) with _ -> ()
-
-        let passed = items.Length = 2
-        let titles = items |> List.map fst
-        passed, sprintf "items=%d titles=%A" items.Length titles
-    )
+        try
+            state.Storage <- Some (Storage.StorageEngine.initWithDir tmpDir)
+            let url = "https://example.com"
+            Storage.StorageEngine.addBookmarkEntry state.Storage.Value url "Example" ""
+            let mutable navigated = ""
+            state.Callbacks <- { state.Callbacks with OnNavigate = fun value -> navigated <- value }
+            TestHelpers.syncBookmarkBar state
+            TestHelpers.renderFull state |> ignore
+            let y = App.Chrome.chromeHeight + 14.0
+            TestHelpers.sendInput state (MouseButton(0, true, 35.0, y)) |> ignore
+            TestHelpers.sendInput state (MouseButton(0, false, 35.0, y)) |> ignore
+            navigated = url, sprintf "navigated=%s" navigated
+        finally System.IO.Directory.Delete(tmpDir, true))
 
 let private testEmbeddedPdfPageNavigation () =
     test "Embedded PDF paints both pages and preserves page navigation" (fun () ->
@@ -9913,8 +10364,13 @@ let runAll () =
 
     printfn "--- Chrome Rendering ---"
     testChromeRendersWithContent()
+    testNeutralChromeAndFocus()
     testViewportHeightRootClipping()
+    testFixedHeaderDuringScroll()
     testStyleBlocksAreFaultIsolated()
+    testInlineCssomChangesCascade()
+    testWindowFrameLookup()
+    testDocumentTypeNode()
     testWebFontsDoNotBlockDocumentLoad()
     testDocumentQuerySelectorAvailableToScripts()
     testParserExternalScriptDomOnly()
@@ -9945,7 +10401,9 @@ let runAll () =
     testUrlBarTypingNavigates()
     testContentPointerRelease()
     testTabStripButtons()
+    testToolbarControls()
     testKeyboardAltNavigation()
+    testHttpErrorDocumentNavigation()
 
     printfn ""
     printfn "--- DevTools Panel ---"
@@ -9992,7 +10450,7 @@ let runAll () =
     testSettingsCtrlComma()
     testSettingsPersistence()
     testProxyConfig()
-    testSettingsRender()
+    testSettingsControls()
 
     printfn ""
     printfn "--- PDF Viewer ---"
@@ -10034,21 +10492,27 @@ let runChromeRenderSmokeOnly () =
     printfn "Browser Chrome Render Smoke Test"
     printfn "================================"
     testChromeRendersWithContent()
+    testNeutralChromeAndFocus()
     testViewportHeightRootClipping()
+    testFixedHeaderDuringScroll()
     testStyleBlocksAreFaultIsolated()
     results |> List.forall (fun r -> r.Passed)
 
 let runChromeShellOnly () =
     results <- []
     testChromeRendersWithContent()
+    testNeutralChromeAndFocus()
+    testFixedHeaderDuringScroll()
     testKeyboardCtrlL()
     testUrlBarTypingNavigates()
     testContentPointerRelease()
     testTabStripButtons()
+    testToolbarControls()
     testDevToolsPanelRender()
     testDevToolsConsoleEntries()
     testDevToolsConsoleScroll()
     testDevToolsNetworkEntries()
+    testHttpErrorDocumentNavigation()
     testContextMenuRightClick()
     testContextMenuDismissOnClick()
     testContextMenuActions()
@@ -10057,7 +10521,7 @@ let runChromeShellOnly () =
     testStatusBarHoverLink()
     testBookmarkBarPopulates()
     testSettingsCtrlComma()
-    testSettingsRender()
+    testSettingsControls()
     testEmbeddedPdfPageNavigation()
     results |> List.forall (fun r -> r.Passed)
 
@@ -10159,6 +10623,7 @@ let runTimerCallbackDomOnly () =
     testTimerActiveListSkipsCanceledChurnOnly()
     testAnimationFrameNotStarvedByTimerChurnOnly()
     testZeroDelayTimerNotStarvedByAnimationFramesOnly()
+    testOverBudgetAnimationFramesDoNotStarveTimers()
     testLifecycleZeroDelayTimerBudgetOnly()
     testTimerAndMicrotaskGlobalSurfaceOnly()
     testTimerCallbackReceiversOnly()
@@ -10209,6 +10674,7 @@ let runYoutubeBootstrapApiSurfaceOnly () =
     testMediaSourceSourceOpenBeforeFetchReadOnly()
     testPostMessageSurfaceOnly()
     testVisibilityIntersectionRafOnly()
+    testComputedStyleAfterHidingSubtree()
     testIntersectionObserverNativeSurfaceOnly()
     testWebAnimationsNativeSurfaceOnly()
     testBigIntCompatibilitySurfaceOnly()
@@ -10324,6 +10790,8 @@ let runCallbackSurfaceOnly (name: string) =
     | "fetch-arraybuffer-mse" -> testFetchArrayBufferMseBridgeOnly()
     | "media-direct-src-decode" -> testMediaElementDirectSrcDecodeOnly()
     | "media-direct-src-error" -> testMediaElementDirectSrcErrorOnly()
+    | "media-responsive-webm" -> testMediaElementResponsiveWebmOnly()
+    | "media-invalid-webm" -> testMediaElementInvalidWebmOnly()
     | "mse-play-before-attach" -> testMediaSourcePlayBeforeAttachDecodeOnly()
     | "mse-multi-video-isolation" -> testMediaSourceMultipleVideoIsolationOnly()
     | "mse-lifecycle-detach" -> testMediaSourceLifecycleDetachOnly()
@@ -10723,6 +11191,10 @@ let runDomBridgeSurfaceOnly () =
     printfn ""
     printfn "Browser DOM Bridge Surface Tests"
     printfn "================================"
+    testInlineCssomChangesCascade()
+    testCustomPropertyUrls()
+    testWindowFrameLookup()
+    testDocumentTypeNode()
     testParserExternalScriptDomOnly()
     testParserExternalScriptLoaderCallbackOnly()
     testDynamicScriptDomOnly()

@@ -44,6 +44,9 @@ let cases : Case list =
     c "ordinary-js" "string-replace-all"
         """var r=[]; function t(f){try{r.push(String(f()))}catch(e){r.push(e.constructor.name)}} t(()=>'<!> <main><!></main>'.replaceAll('<!>','<!---->')); t(()=>'aXa'.replaceAll('a',(m,p,s)=>m+p+s.length)); t(()=>'a.b.c'.replaceAll(/\./g,'-')); t(()=>'a.b'.replaceAll(/\./,'-')); t(()=>'ab'.replaceAll('','_')); t(()=>'aaa'.replaceAll('aa','b')); t(()=>'x-y'.replaceAll('-','[$&]')); t(()=>'abc'.replaceAll('z','q')); t(()=>String.prototype.replaceAll.length); log(r.join('|'));"""
         "<!----> <main><!----></main>|a03Xa23|a-b-c|TypeError|_a_b_|ba|x[-]y|abc|2"
+    c "ordinary-js" "string-locale-case"
+        """var upper = String.prototype.toLocaleUpperCase; var lower = String.prototype.toLocaleLowerCase; log('Abc012'.toLocaleUpperCase()); log('Straße'.toLocaleUpperCase()); log('ΟΣ'.toLocaleLowerCase()); log('istanbul'.toLocaleUpperCase(['tr-TR','en-US'])); log(lower.call({toString(){return 'Iİ'}}, {1:'tr',length:2})); try { upper.call('i',['tr','en-abc']); } catch(e) { log(e instanceof RangeError); } try { lower.call(null); } catch(e) { log(e instanceof TypeError); }"""
+        "ABC012,STRASSE,ος,İSTANBUL,ıi,true,true"
     c "ordinary-js" "reflect-get-calls-getters-with-receiver"
         """var cur={value:{path:'/p'}}; var o={}; Object.defineProperty(o,'path',{get:()=>cur.value.path,enumerable:true}); Object.defineProperty(o,'m',{get:function(){return this===o?'self':(this&&this.tag)},enumerable:true}); var other={tag:'other'}; var r=[o.path, Reflect.get(o,'path'), Reflect.get(o,'path',o), Reflect.get(o,'path',other), Reflect.get(o,'m'), Reflect.get(o,'m',other)]; var p=new Proxy(o,{get:function(t,k,rcv){return Reflect.get(t,k,rcv)}}); r.push(p.path, p.m===undefined?'u':p.m, Reflect.get({a:1},'a'), Reflect.get([5,6],1)); log(r.map(String).join(','))"""
         "/p,/p,/p,/p,self,other,/p,u,1,6"
@@ -533,6 +536,7 @@ let cases : Case list =
     // the raw int64 bits of the infinities, and an environment slot holds a 32-bit JS value.
     // The QuoteLang raw-capture rule rejected those captures; the constants are functions now.
     c "plain-coercion" "math-functions-coerce-objects" """var a={valueOf(){ return 1 }}, b={valueOf(){ return 5 }}; log(Math.max(a,b)); log(Math.min(a,b)); log(Math.abs({valueOf(){ return -3 }})); log(Math.floor({valueOf(){ return 2.7 }})); log(Math.pow(b,2)); log(Math.max('3',[4],true)); log(Math.min()); log(Math.max()); log(Math.round('2.5')); log(Math.sqrt([16]))""" "5,1,3,2,25,4,Infinity,-Infinity,3,4"
+    c "plain-coercion" "math-imul-preserves-signed-32-bit-product" """log(Math.imul(0x40000001, 3)); log(Math.imul(0x40000001, -3));""" "-1073741821,1073741821"
     c "plain-coercion" "relational-and-equality-with-objects" """var d={valueOf(){ return 2 }}; log(d<3); log(3>d); log(d>=2); log(d==2); log(d!=2); log(d===2); log([2]>1); log('b'>{toString(){ return 'a' }}); log(null==0); log(undefined==null); log('1'==1); log(true==1); log([0]==false); log(({})=='[object Object]')""" "true,true,true,true,false,false,true,true,false,true,true,true,true,true"
     c "plain-coercion" "string-methods-coerce-arguments" """var o={toString(){ return 'b' }}; log('abc'.indexOf(o)); log('abc'.includes(o)); log('abc'.startsWith({toString(){ return 'a' }})); log('a-b'.split({toString(){ return '-' }}).length); log('abc'.replace(o,'X')); log('x'.concat(1,null,undefined,[2,3],o)); log('abc'.charAt({valueOf(){ return 1 }})); log('abc'.slice('1')); log('5'.padStart({valueOf(){ return 3 }},o)); log('ab'.repeat('2'))""" "1,true,true,2,aXc,x1nullundefined2,3b,b,bc,bb5,abab"
     c "plain-coercion" "number-and-parse-coerce" """log(Number([5])); log(Number([])); log(Number([1,2])); log(Number({})); log(Number(null)); log(Number(undefined)); log(Number('  12  ')); log(Number('0x10')); log(Number(true)); log(parseInt({toString(){ return '42px' }})); log(parseFloat([3.5])); log(isNaN({valueOf(){ return NaN }})); log(Number(new Date(5)))""" "5,0,NaN,NaN,0,NaN,12,16,1,42,3.5,true,5"
@@ -632,6 +636,7 @@ let cases : Case list =
     c "plain-reported" "math-min-max-edge-cases" """log(Math.min()); log(Math.max()); log(Math.min(1,NaN)); log(Math.max(NaN,1)); log(Object.is(Math.min(0,-0),-0)); log(Object.is(Math.max(-0,0),0)); log(Math.max('3',2)); log(Math.min('a',1)); log(Math.max(1,{valueOf(){ return 5 }})); log(Math.min(null,1)); log(Math.max(undefined,1)); log(Math.max(1,2,3,4,5)); log(Math.min.length+':'+Math.max.length); var c=[]; Math.max({valueOf(){ c.push('a'); return NaN }},{valueOf(){ c.push('b'); return 1 }}); log(c.join()); log(Math.max.apply(null,[1,5,3])); log(Math.min(...[4,2,8])); log(Object.is(Math.max(-0,-0),-0)); log(Math.max(true,false)); log(Math.min([])); log(Math.max([2])); log(Math.min(1.5,2.5)+':'+Math.max(-Infinity,Infinity)+':'+Math.min(-Infinity,Infinity)); log(Object.is(Math.min(-0),-0)); log(Math.min(3))""" "Infinity,-Infinity,NaN,NaN,true,true,3,NaN,5,0,NaN,5,2:2,a,b,5,2,true,1,0,2,1.5:Infinity:-Infinity,true,3"
     // observed: an anonymous class expression is named after the parser's temporary ('classExprTmp1'); no NamedEvaluation for classes
     c "plain-reported" "class-expression-names" """var A=class{}; log(A.name); var B=class Inner{ static n(){ return Inner.name } }; log(B.name+':'+B.n()); var o={ C: class{} , D: class Named{} }; log(o.C.name+':'+o.D.name); let E=class{ static name(){ return 'own' } }; log(typeof E.name); var arr=[class{}]; log('<'+arr[0].name+'>'); function f(k=class{}){ return k.name } log(f())""" "A,Inner:Inner,C:Named,function,<>,k"
+    c "plain-reported" "contextual-class-bindings" """class as { value(){return 7} } const C = class from extends as {}; log(as.name); log(C.name); log(new C().value())""" "as,from,7"
     c "plain-reported" "then-getter-throws-async-and-await" """var t={ get then(){ throw new Error('boom') } }; (async function(){ return t })().then(function(){ log('res') }, function(e){ log('rej:'+e.message) }); (async function(){ try{ await t; log('awaited') }catch(e){ log('caught:'+e.message) } })(); Promise.reject(1).catch(function(){ return t }).then(function(){ log('r3') }, function(e){ log('rej3:'+e.message) })""" "rej:boom,caught:boom,rej3:boom"
     // observed: 'all' - Promise.all does not resolve its elements through `then`, so a thenable element (and its throwing getter) is taken as a plain value
     x "plain-reported" "promise-all-throwing-then-getter" """var t={ get then(){ throw new Error('boom') } }; Promise.all([t]).then(function(){ log('all') }, function(e){ log('allrej:'+e.message) })""" "allrej:boom"
@@ -778,6 +783,7 @@ let cases : Case list =
     c "async" "params-and-locals-preserved" """async function f(a){ var x=a*2; var o={k:x}; await 1; x+=1; await 2; return [a,x,o.k].join('+') } f(5).then(log)""" "5+11+10"
     c "async" "closure-captures-across-await" """async function f(){ var fs=[]; for(var i=0;i<3;i++){ await 0; fs.push(function(){return i}) } log(fs.map(function(g){return g()}).join('+')) } f()""" "3+3+3"
     c "async" "return-await" """async function f(){ return await Promise.resolve('ra') } f().then(log)""" "ra"
+    c "async" "promise-finally-preserves-outcomes" """async function run(){ var original={signedIn:false}, reason={}, finish, settled=false; var wait=new Promise(function(r){finish=r}); var done=Promise.resolve(original).finally(function(){log('args:'+arguments.length);return wait}); done.then(function(){settled=true}); await 0; await 0; log('pending:'+!settled); finish('ignored'); log('same value:'+(await done===original)); try{await Promise.reject(reason).finally(function(){return 23})}catch(e){log('same rejection:'+(e===reason))} try{await Promise.resolve(original).finally(function(){return Promise.reject(reason)})}catch(e){log('cleanup rejection:'+(e===reason))} } run()""" "args:0,pending:true,same value:true,same rejection:true,cleanup rejection:true"
     c "async" "nested-async-calls" """async function inner(){ await 1; return 'in' } async function outer(){ var v=await inner(); return v+'-out' } outer().then(log)""" "in-out"
     c "async" "await-promise-all" """async function f(){ var r=await Promise.all([1,Promise.resolve(2),(async function(){await 0;return 3})()]); log(r.join('+')) } f()""" "1+2+3"
     c "async" "rest-parameters" """async function f(...r){ await 1; return r.length } f(1,2,3).then(log)""" "3"
@@ -902,14 +908,16 @@ let cases : Case list =
     // ---- end of stage S4 cases ----
 
     // ---- async generators and for await ----
-    x "async-gen" "basic-next" """async function* g(){ yield 1; yield 2 } var it=g(); it.next().then(function(r){ log(r.value+':'+r.done) })""" "1:false"
-    x "async-gen" "for-await-async-generator" """async function* g(){ yield 'a'; await 0; yield 'b' } (async function(){ var o=[]; for await (var x of g()) o.push(x); log(o.join('+')) })()""" "a+b"
-    x "async-gen" "for-await-array-of-promises" """(async function(){ var o=[]; for await (var x of [Promise.resolve(1),2,Promise.resolve(3)]) o.push(x); log(o.join('+')) })()""" "1+2+3"
-    x "async-gen" "ag-return-value" """async function* g(){ yield 1; return 'R' } var it=g(); it.next().then(function(){ return it.next() }).then(function(r){ log(r.value+':'+r.done) })""" "R:true"
-    x "async-gen" "await-then-yield" """async function* g(){ var x=await Promise.resolve(7); yield x*2 } g().next().then(function(r){log(r.value)})""" "14"
-    x "async-gen" "for-await-break-closes" """async function* g(){ try{ yield 1; yield 2 }finally{ log('closed') } } (async function(){ for await (var x of g()){ log(x); break } log('end') })()""" "1,closed,end"
-    x "async-gen" "ag-object-method" """var o={async *g(){ yield 1 }}; o.g().next().then(function(r){log(r.value)})""" "1"
-    x "async-gen" "yield-star-async" """async function* i(){yield 1;yield 2} async function* o(){ yield* i(); yield 3 } (async function(){ var a=[]; for await(var x of o()) a.push(x); log(a.join('+'))})()""" "1+2+3"
+    c "async-gen" "basic-next" """async function* g(){ yield 1; yield 2 } var it=g(); it.next().then(function(r){ log(r.value+':'+r.done) })""" "1:false"
+    c "async-gen" "for-await-async-generator" """async function* g(){ yield 'a'; await 0; yield 'b' } (async function(){ var o=[]; for await (var x of g()) o.push(x); log(o.join('+')) })()""" "a+b"
+    c "async" "for-await-array-of-promises" """(async function(){ var o=[]; for await (var x of [Promise.resolve(1),2,Promise.resolve(3)]) o.push(x); log(o.join('+')) })()""" "1+2+3"
+    c "async" "for-await-close-awaits-iterator-return" """(async()=>{let i=0;const seen=[];const source={ [Symbol.asyncIterator](){return this}, get next(){seen.push('next');return async()=>({value:++i,done:false})}, async return(){await 0;seen.push('closed');throw 'close error'} }; try{outer: for await(const x of source){seen.push(x);if(x===1)continue outer;throw 'body error'}}catch(e){seen.push(e)} log(seen.join('+'))})()""" "next+1+2+closed+body error"
+    c "async-gen" "ag-return-value" """async function* g(){ yield 1; return 'R' } var it=g(); it.next().then(function(){ return it.next() }).then(function(r){ log(r.value+':'+r.done) })""" "R:true"
+    c "async-gen" "await-then-yield" """async function* g(){ var x=await Promise.resolve(7); yield x*2 } g().next().then(function(r){log(r.value)})""" "14"
+    c "async-gen" "for-await-break-closes" """async function* g(){ try{ yield 1; yield 2 }finally{ log('closed') } } (async function(){ for await (var x of g()){ log(x); break } log('end') })()""" "1,closed,end"
+    c "async-gen" "ag-object-method" """var o={async *g(){ yield 1 }}; o.g().next().then(function(r){log(r.value)})""" "1"
+    c "async-gen" "yield-star-async" """async function* i(){yield 1;yield 2} async function* o(){ yield* i(); yield 3 } (async function(){ var a=[]; for await(var x of o()) a.push(x); log(a.join('+'))})()""" "1+2+3"
+    c "async-gen" "queued-next-and-return" """async function* f(){try{yield await 1;yield 2}catch(e){yield e}finally{log('finally')}} const g=f(); Promise.all([g.next(),g.return(Promise.reject('sent')),g.next(),g.next()]).then(r=>log(r.map(x=>x.value+':'+x.done).join('|')))""" "finally,1:false|sent:false|undefined:true|undefined:true"
 
     // ---- engine-correctness regressions (expectations from Node) ----
     // A value a QuoteLang runtime read from a runtime-context slot into a local (the
@@ -1290,8 +1298,9 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     // baseline: got 'PROBE error: Uncaught JavaScript exception in builtin-access len=544: 0xC628 detail=value=TypeError: Cannot read properties of undefined name=TypeError message=Cannot read properties of undefined missingGlobalName=undefined stack...'
     x "polyfill-detection" "corejs-split-exec-delegation" """var execCalled = false; var re = /a/; var constructor = {}; constructor[Symbol.species] = function () { return re; }; re = { constructor: constructor, flags: '' }; re[Symbol.split] = /./[Symbol.split]; re.exec = function () { execCalled = true; return null; }; re[Symbol.split](''); log(execCalled)""" "true"
     c "polyfill-detection" "corejs-regexp-exec-lastindex" """var re1 = /a/; var re2 = /b*/g; re1.exec('a'); re2.exec('a'); log(re1.lastIndex + ':' + re2.lastIndex); log(/()??/.exec('')[1] === undefined)""" "0:0,true"
-    // baseline: got 'a,undefined,null'
-    x "polyfill-detection" "corejs-regexp-sticky" """var re = RegExp('a', 'y'); re.lastIndex = 2; log(re.exec('abcd')); log(RegExp('a', 'y').sticky); var re2 = RegExp('^r', 'gy'); re2.lastIndex = 2; log(re2.exec('str'))""" "null,true,null"
+    c "polyfill-detection" "corejs-regexp-sticky" """var re = RegExp('a', 'y'); re.lastIndex = 2; log(re.exec('abcd')); log(RegExp('a', 'y').sticky); var re2 = RegExp('^r', 'gy'); re2.lastIndex = 2; log(re2.exec('str'))""" "null,true,null"
+    c "polyfill-detection" "regexp-legacy-numbered-captures" """'use strict'; var m = 'M 1 2'.match(/^([A-Z])(?: ([a-z]))?/); m[1] = 'changed'; RegExp.$1 = 'ignored'; /[z]/.test('x'); log([RegExp.$1, RegExp.$2, RegExp.$9].join(':')); /([a-z])/g.test('x'); log(RegExp.$1); 'a1 b2'.match(/([a-z])([0-9])/g); log(RegExp.$1 + RegExp.$2); /x/.exec('x'); log(RegExp.$1 === '');""" "M::,x,b2,true"
+    c "polyfill-detection" "regexp-sticky-cursor" """var re = /\w+/y; re.lastIndex = 2; var m = re.exec('x abc'); var key = ['fl', 'ags'].join(''); log([m.index,re.lastIndex,re.flags,new RegExp('x','ysig')[key]].join(':')); re.lastIndex = 1; log(re.test('x abc')+':'+re.lastIndex); re.lastIndex = 2; log(re.test('x abc')+':'+re.lastIndex); log('x abc'.search(/\w/y)); log('x abc'.search(/abc/y)); var sep=/abc/gy; sep.lastIndex=1; log('x abc abc'.split(sep).join(':')+'|'+sep.lastIndex)""" "2:5:y:gisy,false:0,true:5,0,-1,x : :|1"
     // baseline: got 'undefined,true,s'
     x "polyfill-detection" "corejs-regexp-dotall" """var re = RegExp('.', 's'); log(re.dotAll); log(re.test('\n')); log(re.flags)""" "true,true,s"
     // baseline: got 'PROBE error: Uncaught JavaScript exception in builtin-access len=336: 0xC3C0 detail=value=TypeError: Cannot read properties of null name=TypeError message=Cannot read properties of null missingGlobalName=undefined stack=TypeError...'
@@ -1736,8 +1745,6 @@ module HlTierExpectations =
         yield! [ "corejs-symbol-exec-delegation"
                  "corejs-split-exec-delegation" ]
                |> List.map (fun name -> name, HlXfail "observed: error: Uncaught JavaScript exception in builtin-access detail=value=TypeError: Cannot read properties of undefined name=TypeError m...")
-        yield! [ "corejs-regexp-sticky" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'a,undefined,null', expected 'null,true,null'")
         yield! [ "corejs-regexp-dotall" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'undefined,true,s', expected 'true,true,s'")
         yield! [ "corejs-regexp-ncg" ]

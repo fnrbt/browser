@@ -53,7 +53,6 @@ let private renderStaticOracle (input: Browser.VmWire.Reader) : int =
 module private DocumentRuntime =
     open Browser
     open Browser.VmWire
-    let mutable pending = false
 
     let reader chain =
         let length = Native.hostBufferLength chain
@@ -92,6 +91,22 @@ module private DocumentRuntime =
         try readResponse (reader response)
         finally Native.hostBufferRelease response |> ignore
 
+    let flushCanvases store =
+        let rec send batch count remaining =
+            match remaining with
+            | op :: rest when count < 128 -> send (op :: batch) (count + 1) rest
+            | _ when count > 0 ->
+                query
+                    (fun w -> w.Byte CanvasWire.QueryTag; CanvasWire.writeOps w (List.rev batch))
+                    (fun r ->
+                        match r.Byte() with
+                        | 9 -> ()
+                        | 2 -> failwith (readString r)
+                        | _ -> failwith "Invalid canvas raster reply")
+                send [] 0 remaining
+            | _ -> ()
+        send [] 0 (CanvasBacking.takePending store)
+
     /// One diagnostic snapshot, no page text or attribute values. Preorder
     /// preserves anonymous boxes, repeated node IDs and child ordering.
     let captureScrollbar full narrow (work: System.Collections.Generic.Dictionary<int,int>) =
@@ -114,7 +129,7 @@ module private DocumentRuntime =
     let failure r = readString r
     /// A cost-attribution timestamp (app/src/EngineAttribution.fs). The host answers it locally
     /// and it has no effect on the document; ids: 1 resources settled, 8 layout start,
-    /// 10 cached layout reused, 2 laid out, 3 painted, 9 settle rounds done,
+    /// 10 cached layout reused, 2 laid out, 3 painted, 9 readiness checked,
     /// 4 serialized; 5-6 input phases, 7 entered.
     let mark (id: int) = query (fun w -> w.Byte 200; w.Byte id) (fun r -> r.Byte () |> ignore)
     let textQuery tag url =
@@ -255,6 +270,13 @@ module private DocumentRuntime =
             Native.hostBufferBytes chain 0 (Native.hostBufferLength chain)
         finally Native.hostBufferRelease chain |> ignore
 
+    let randomBytes count =
+        query (fun w -> w.Byte RandomBytesQuery; writeInt w count) (fun r ->
+            match r.Byte () with
+            | 10 -> chainBytes (readInt r)
+            | 2 -> failwith (failure r)
+            | _ -> failwith "Invalid entropy response")
+
     /// A web font: the host fetches `url` and answers with its bytes and its handle for them,
     /// or that the download has not ended yet.
     let fontFace url : VmDocument.FontAnswer =
@@ -341,7 +363,7 @@ module private DocumentRuntime =
         Fonts.install fonts
 
     /// Deliver the font answers the document waits for: the catalog, system answers, face bytes.
-    let settleFonts (doc: VmDocument.Document) =
+    let private deliverFonts (doc: VmDocument.Document) =
         let fonts = doc.Fonts
         let mutable delivered = false
         if Fonts.catalogPending fonts then
@@ -361,17 +383,16 @@ module private DocumentRuntime =
             | Some bytes -> Fonts.deliverFace fonts handle bytes
             | None -> Fonts.failFace fonts handle "font face unavailable"
             delivered <- true
-        if delivered then VmDocument.invalidateResourceLayout doc
         delivered
 
-    /// Deliver the completions that have arrived into the document's store, at a defined point
-    /// (before layout, after paint, at a checkpoint), never during layout or paint. The store keys
-    /// URLs as the document wrote them; they are resolved against its base URL here. Iframe
-    /// documents are the ones the document prepared (VmDocument.refreshResources). True when
-    /// something arrived.
+    let settleFonts doc =
+        if deliverFonts doc then VmDocument.invalidateResourceLayout doc
+
+    /// Deliver the completions that have arrived into the document's store before layout or
+    /// at a checkpoint. The store keys URLs as authored; resolve them against the base here.
+    /// Iframe documents are the ones the document prepared (VmDocument.refreshResources).
     let settle (doc: VmDocument.Document) =
         let store = doc.Resources
-        let mutable delivered = false
         let mutable fullLayoutClear = false
         let mutable imagePaths: System.Collections.Generic.HashSet<int> option = None
         for url in ResourceStore.pendingImages store do
@@ -393,7 +414,6 @@ module private DocumentRuntime =
                         | None -> imagePaths <- Some paths
                     | None -> fullLayoutClear <- true
                 ResourceStore.deliverImage store url completion
-                delivered <- true
             | None -> ()
         for url in store.Documents.Keys |> Seq.toList do
             let absolute = resolve store.Base url
@@ -407,16 +427,15 @@ module private DocumentRuntime =
             | _ ->
                 ResourceStore.deliverPreparedDocument store url frame
                 if wasPending then
-                    delivered <- true
                     fullLayoutClear <- true
-        if fullLayoutClear then
+        let fontsDelivered = deliverFonts doc
+        if fullLayoutClear || fontsDelivered then
             VmDocument.invalidateResourceLayout doc
-            mark 12
+            if fullLayoutClear then mark 12
         else
             match imagePaths with
             | Some ids -> mark (if VmDocument.invalidateIntrinsicImageLayout doc ids then 11 else 12)
             | None -> ()
-        settleFonts doc || delivered
 
     let extent (root: IncrementalLayout.MLayoutBox) =
         let rec walk ax ay (box: IncrementalLayout.MLayoutBox) =
@@ -443,18 +462,23 @@ module private DocumentRuntime =
         let body = html.children |> List.tryFind (fun b -> b.tag = "body")
         html, body
 
+    let layoutForFrame (doc: VmDocument.Document) =
+        // Resize callbacks can change the title or stylesheet before this frame
+        // is painted. Refresh only newly dirtied metadata, not pending resources.
+        if doc.ResourcesDirty then VmDocument.refreshResources doc
+        match doc.Layout with
+        | Some previous when not doc.Root.subtreeDirty ->
+            mark 10
+            previous
+        | _ ->
+            mark 8
+            VmDocument.layout doc doc.ViewWidth doc.ViewHeight
+
     /// Layout (unless the previous one stands) and paint, reading only the document's store.
     let private render (doc: VmDocument.Document) =
         let width, height = doc.ViewWidth, doc.ViewHeight
         let scrollX, scrollY = doc.ScrollX, doc.ScrollY
-        let root =
-            match doc.Layout with
-            | Some previous when not doc.Root.subtreeDirty ->
-                mark 10
-                previous
-            | _ ->
-                mark 8
-                VmDocument.layout doc width height
+        let root = layoutForFrame doc
         mark 2
         doc.Layout <- Some root
         let html, body = canvasBox root
@@ -501,7 +525,7 @@ module private DocumentRuntime =
                 Paint.selectionTextNodes <- Some doc.Nodes
                 Paint.selectionTextOffsets <- Map.empty
                 Paint.topLayer <- topLayer
-                bgOps @ Paint.paint root
+                bgOps @ Paint.paintWithStacking (VmDocument.stackingFor doc root) root
             finally
                 Browser.Selection.currentSelection <- oldSelection
                 Browser.Selection.domRoot <- oldRoot
@@ -530,29 +554,79 @@ module private DocumentRuntime =
                     doc.ReadyState images.Length (first images) documents.Length (first documents)
                     doc.PendingImages.Length doc.ResourceEvents.Count
 
-    /// The number of times a frame is laid out and painted again when loads complete at once
-    /// (replayed or cached): the same bound as the .NET host (engine/host/EngineResources.fs).
-    let maxSettleRounds = 4
-
-    /// A frame: completions that arrived since the last one are delivered before layout; after
-    /// paint the frame is rendered again while loads complete at once. Anything still loading
-    /// leaves the frame not ready, and the shell asks for another.
-    let frame (doc: VmDocument.Document) settleFirstPaint =
-        VmDocument.refreshResources doc
-        install doc.Resources doc.Fonts
-        settle doc |> ignore
+    /// A frame publishes one coherent layout and paint. Requests first discovered during
+    /// layout or paint are settled before a later frame, rather than replaying this one.
+    let frame (doc: VmDocument.Document) =
         mark 1
         ImageSource.setDevicePixelRatio doc.LastScale
-        let mutable result = render doc
-        let mutable rounds = 0
-        let mutable repaint = settleFirstPaint ()
-        while rounds < maxSettleRounds && repaint do
-            result <- render doc
-            rounds <- rounds + 1
-            repaint <- rounds < maxSettleRounds && settle doc
-        pending <- ResourceStore.hasPending doc.Resources
-        mark 9
-        result
+        let w = Browser.DomBindings.Types.world ()
+        if not w.ResizeObservers.IsEmpty then
+            let saved = Browser.DomBindings.Events.enterHostTask ()
+            try
+                if Browser.DomBindings.Observers.Resize.sample (fun () -> layoutForFrame doc) doc then
+                    Browser.DomBindings.Events.reportResizeLoopError ()
+                    w.RequestResizeFrame ()
+            finally Browser.DomBindings.Events.leaveHostTask saved
+        flushCanvases doc.Resources.Canvases
+        render doc
+
+module private Crypto =
+    open Browser
+    open Browser.DomBindings
+
+    let install (realm: Binding.Realm) =
+        let prototype = Binding.defineInterface realm "Crypto" None 0 None
+        let crypto = JsInterop.newObject ()
+        Binding.setPrototype realm crypto prototype
+        Binding.defineValue realm realm.Global "crypto" crypto false true true
+        let checkReceiver this =
+            if not (JsInterop.strictEquals this crypto) then Binding.typeError<unit> "Illegal invocation"
+
+        // Capture intrinsic getters before page scripts can shadow them on a view.
+        let uint8 = JsInterop.get realm.Global "Uint8Array"
+        let arrayBuffer = JsInterop.get realm.Global "ArrayBuffer"
+        let isView = JsInterop.get arrayBuffer "isView"
+        let typedProto = Binding.callMethod realm.ObjectCtor "getPrototypeOf" [ JsInterop.get uint8 "prototype" ]
+        let getter key =
+            JsInterop.get (Binding.callMethod realm.ObjectCtor "getOwnPropertyDescriptor" [ typedProto; key ]) "get"
+        let kind = getter realm.ToStringTag
+        let buffer = getter (JsInterop.ofString "buffer")
+        let byteOffset = getter (JsInterop.ofString "byteOffset")
+        let byteLength = getter (JsInterop.ofString "byteLength")
+        Binding.operation1 realm prototype "getRandomValues" 1 (fun this count value ->
+            checkReceiver this
+            Binding.requireArgumentCount "Crypto" "getRandomValues" 1 count
+            match JsInterop.toString (Binding.callWith kind value []) with
+            | "Int8Array" | "Uint8Array" | "Uint8ClampedArray"
+            | "Int16Array" | "Uint16Array" | "Int32Array" | "Uint32Array"
+            | "BigInt64Array" | "BigUint64Array" ->
+                let length = JsInterop.toNumber (Binding.callWith byteLength value [])
+                if length > float VmWire.MaxRandomBytes then
+                    Binding.throwDomException<JsValue> "QuotaExceededError" "The requested view exceeds 65536 bytes."
+                else
+                    let length = int length
+                    if length <> 0 then
+                        let bytes = DocumentRuntime.randomBytes length
+                        let view = Binding.construct realm uint8
+                                       [ Binding.callWith buffer value []; Binding.callWith byteOffset value []
+                                         JsInterop.ofInt length ]
+                        for i in 0 .. length - 1 do JsInterop.setIndex view i (JsInterop.ofInt (int bytes.[i]))
+                    value
+            | _ when JsInterop.toBoolean (Binding.callWith isView arrayBuffer [ value ]) ->
+                Binding.throwDomException<JsValue> "TypeMismatchError" "An integer typed array is required."
+            | _ -> Binding.typeError<JsValue> "An ArrayBufferView is required.")
+        Binding.operation0 realm prototype "randomUUID" 0 (fun this _ ->
+            checkReceiver this
+            let bytes = DocumentRuntime.randomBytes 16
+            let hex = "0123456789abcdef"
+            let uuid = System.Text.StringBuilder(36)
+            for i in 0 .. 15 do
+                if i = 4 || i = 6 || i = 8 || i = 10 then uuid.Append('-') |> ignore
+                let b = int bytes.[i]
+                let b = if i = 6 then (b &&& 15) ||| 64 elif i = 8 then (b &&& 63) ||| 128 else b
+                uuid.Append(hex.[b >>> 4]) |> ignore
+                uuid.Append(hex.[b &&& 15]) |> ignore
+            JsInterop.ofString (uuid.ToString()))
 
 module private DocumentJs =
     let private table (doc: VmDocument.Document) =
@@ -583,7 +657,7 @@ module private DocumentJs =
         doc.ResolvedModules.AddRange(ImportMap.parseRecords (JsInterop.toString taken))
 
     let private executePageScript (doc: VmDocument.Document) source isModule url =
-        let arguments = JsInterop.newArray (if isModule then 3 else 2)
+        let arguments = JsInterop.newArray 3
         let value =
             match source with
             | VmDocument.ScriptText text -> JsInterop.ofString text
@@ -591,13 +665,15 @@ module private DocumentJs =
         JsInterop.setIndex arguments 0 value
         // The module's URL; for a classic script the URL its errors are reported with.
         JsInterop.setIndex arguments 1 (JsInterop.ofString url)
+        let isInline = doc.RunningScript.Value.SourceUrl.IsNone
         if isModule then
-            // What the host's module loader resolves specifiers with (HTML "resolve a module
-            // specifier"): the base URL of the entry's imports (the document base URL for an
-            // inline module script) and the import map, one line each.
-            let isInline = match doc.RunningScript with Some job -> job.SourceUrl.IsNone | None -> false
+            // The document's inline module entries are distinct even when their script URLs
+            // are the same. External entries can share their URL identity with imports.
             let baseUrl = if isInline then VmDocument.documentBaseUrl doc else url
-            JsInterop.setIndex arguments 2 (JsInterop.ofString (baseUrl + "\n" + ImportMap.serialize doc.ImportMap))
+            let identity = if isInline then "0" else "1"
+            JsInterop.setIndex arguments 2 (JsInterop.ofString (baseUrl + "\n" + ImportMap.serialize doc.ImportMap + "\n" + identity))
+        else
+            JsInterop.setIndex arguments 2 (JsInterop.ofString (if isInline then "" else url))
         // Custom element reactions waiting in the backup element queue run before a script
         // (HTML "execute the script element": the parser's "perform a microtask checkpoint").
         Browser.DomBindings.Reactions.flushBackup ()
@@ -626,7 +702,7 @@ module private DocumentJs =
         VmDocument.refreshResources doc
         DocumentRuntime.install doc.Resources doc.Fonts
         // A layout a script asked for: the font answers that arrived come first.
-        DocumentRuntime.settleFonts doc |> ignore
+        DocumentRuntime.settleFonts doc
         setImageViewport doc
 
     let private selectedImage doc node =
@@ -669,8 +745,7 @@ module private DocumentJs =
                     | _ -> failwith "Unexpected media allocation response")
         node.mediaResource
 
-    let private mediaCommand (doc: VmDocument.Document) node tag payload =
-        let resource = mediaResource node
+    let private mediaQuery resource tag payload =
         DocumentRuntime.query
             (fun w -> w.Byte tag; VmWire.writeInt w resource; payload w)
             (fun r ->
@@ -678,18 +753,37 @@ module private DocumentJs =
                 | 9 -> ()
                 | 2 -> failwith (VmWire.readString r)
                 | _ -> failwith "Unexpected media command response")
+
+    let private mediaCommand (doc: VmDocument.Document) node tag payload =
+        mediaQuery (mediaResource node) tag payload
         if not (containsNode node.id doc.PendingMedia) then
             doc.PendingMedia <- node :: doc.PendingMedia
 
+    let private clearVideo (doc: VmDocument.Document) (node: MutableDom.DomNode) =
+        doc.Resources.VideoFrames.Remove node.id |> ignore
+        if doc.Resources.VideoSizes.Remove node.id then VmDocument.invalidateResourceLayout doc
+
+    let private inputEventDetails (related: MutableDom.DomNode option) eventType bubbles cancelable =
+        let details = JsInterop.newObject ()
+        JsInterop.set details "type" (JsInterop.ofString eventType)
+        JsInterop.set details "bubbles" (JsInterop.ofBoolean bubbles)
+        JsInterop.set details "cancelable" (JsInterop.ofBoolean cancelable)
+        JsInterop.set details "relatedTarget"
+            (match related with Some other -> JsInterop.ofShared other | None -> JsInterop.nullValue ())
+        details
+
     let context (doc: VmDocument.Document) : VmDom.Context =
+        let focusEvent node related eventType bubbles cancelable =
+            Browser.DomBindings.Events.dispatchInput node (inputEventDetails related eventType bubbles cancelable)
         { Document = doc.DocumentNode
           Factory = doc.Factory
           CurrentScript = fun () -> doc.CurrentScript
           FocusedElement = fun () -> doc.Focused
+          SetFocus = VmDocument.setProgrammaticFocus doc focusEvent
           ReadyState = fun () -> doc.ReadyState
           Write = VmDocument.writeDocument doc
           InvalidateLayout = VmDocument.invalidateLayout doc
-          ImageCreated = VmDocument.imageCreated doc
+          ElementCreated = VmDocument.elementCreated doc
           Layout = fun node -> prepareLayout doc; VmDocument.layoutNode doc node
           IntersectionBoxes = fun ids -> (doc.ViewWidth, doc.ViewHeight), VmDocument.intersectionBoxes doc ids
           ComputedStyle = fun node name -> prepareLayout doc; VmDocument.computedStyle doc node name
@@ -710,14 +804,30 @@ module private DocumentJs =
           LocationComponent = fun part -> DocumentRuntime.locationComponent doc part
           ViewportWidth = fun () -> int (doc.ViewWidth / doc.LastScale)
           ViewportHeight = fun () -> int (doc.ViewHeight / doc.LastScale)
+          DevicePixelRatio = fun () -> doc.LastScale
           MatchMedia = fun query -> DocumentRuntime.matchMedia query (doc.ViewWidth / doc.LastScale) (doc.ViewHeight / doc.LastScale)
           ResolveUrl = fun url ->
               DocumentRuntime.resolve (VmDocument.documentBaseUrl doc) url
-          MediaLoadSrc = fun node url ->
-              mediaCommand doc node 11 (fun w -> VmWire.writeString w (DocumentRuntime.resolve (VmDocument.documentBaseUrl doc) url))
+          ModuleResolution = fun () -> VmDocument.documentBaseUrl doc + "\n" + ImportMap.serialize doc.ImportMap
+          FrameResource = fun url ->
+              match Map.tryFind url doc.Iframes with
+              | Some (Ok frame) -> Some frame
+              | _ -> None
+          MediaLoadSrc = fun node url loop ->
+              clearVideo doc node
+              mediaCommand doc node 11 (fun w -> VmWire.writeString w url; VmWire.writeBool w loop)
+          MediaUnload = fun node ->
+              if node.mediaResource <> 0 then
+                  mediaQuery node.mediaResource 26 (fun _ -> ())
+                  clearVideo doc node
+                  doc.PendingMedia <- doc.PendingMedia |> List.filter (fun pending -> pending.id <> node.id)
           MediaPlay = fun node -> mediaCommand doc node 12 (fun _ -> ())
           MediaPause = fun node -> mediaCommand doc node 13 (fun _ -> ())
-          MediaMseAttach = fun node resource -> mediaCommand doc node 14 (fun w -> VmWire.writeInt w resource) }
+          MediaMseAttach = fun node resource ->
+              clearVideo doc node
+              mediaCommand doc node 14 (fun w -> VmWire.writeInt w resource)
+          MediaLoop = fun node loop -> mediaQuery node.mediaResource 25 (fun w -> VmWire.writeBool w loop)
+          IdbQuery = fun write read -> DocumentRuntime.query (fun w -> w.Byte IdbWire.QueryTag; write w) read }
 
     let initialize doc =
         let operations = VmDom.createOperations (context doc)
@@ -776,7 +886,16 @@ module private DocumentJs =
         let ctx = context doc
         VmDom.finishInstall ctx (table doc)
         Browser.DomBindings.Install.install ctx
+        let attributeChanged = ctx.Factory.hooks.attributeChanged
+        ctx.Factory.hooks.attributeChanged <- Some (fun node name value ->
+            if name = "loop" && node.mediaResource <> 0 then ctx.MediaLoop node value.IsSome
+            match attributeChanged with
+            | Some changed -> changed node name value
+            | None -> ())
         let world = Browser.DomBindings.Types.world ()
+        Crypto.install world.Realm
+        Browser.DomBindings.FontLoading.install world.Realm doc
+        Browser.DomBindings.Install.installSelection world.Realm doc
         world.MicrotaskCheckpoint <- fun () -> invoke0 doc "drainMicrotasks"
         world.FollowHyperlink <- followHyperlink doc
         world.SubmitForm <- submitForm doc
@@ -813,7 +932,10 @@ module private DocumentJs =
         VmDocument.refreshResources doc
         let pending = VmDocument.takePendingImages doc
         if not pending.IsEmpty then setImageViewport doc
-        pending |> List.map (fun node ->
+        // Pending nodes are pushed onto a list as they are discovered. Admit
+        // the first cards first instead of letting later images fill the HTTP
+        // connection and decode queues before the top of the document.
+        pending |> List.fold (fun requests node ->
                 let source = ImageSource.selectWithDensityForNode node
                 let key = source |> Option.map fst
                 if node.imageRequestKey <> key then
@@ -832,13 +954,12 @@ module private DocumentJs =
                     if key.IsNone then
                         node.imageSource <- None
                         node.imageCurrentKey <- None
-                node, source, key)
+                (node, source, key) :: requests) []
 
     let settleImageRequests (doc: VmDocument.Document) (requests: (MutableDom.DomNode * (string * float) option * string option) list) dispatchEvents =
         for node, source, _ in requests do
             if node.imageStatus = 1 then imageStateFor doc source |> ignore
-        let delivered = DocumentRuntime.settle doc
-        let mutable switched = false
+        DocumentRuntime.settle doc
         for node, source, key in requests do
             if node.imageStatus = 1 then
                 let status = int (imageStateFor doc source >>> 40)
@@ -847,7 +968,6 @@ module private DocumentJs =
                     match doc.Resources.ImageUrls.TryGetValue url with
                     | true, absolute when node.imageSource.IsNone || status <> 1 ->
                         if node.imageCurrentKey.IsSome && node.imageCurrentKey <> key then
-                            switched <- true
                             MutableDom.markDirty node
                             doc.Layout <- None
                         node.imageSource <- Some absolute
@@ -861,15 +981,59 @@ module private DocumentJs =
                     let eventType = if status = 2 then "load" else "error"
                     if dispatchEvents then lifecycle doc (JsInterop.ofShared node) eventType false
                     else doc.ResourceEvents.Add({ Target = Some node; EventType = eventType; Bubbles = false })
-        delivered || switched
+
+    let private updateMediaProgress (doc: VmDocument.Document) (node: MutableDom.DomNode) =
+        let networkState, width, height, currentTime, duration, paused, frameHandle, frameWidth, frameHeight =
+            DocumentRuntime.query
+                (fun w -> w.Byte 24; VmWire.writeInt w node.mediaResource)
+                (fun r ->
+                    match r.Byte () with
+                    | 24 ->
+                        let networkState = VmWire.readInt r
+                        let width = VmWire.readInt r
+                        let height = VmWire.readInt r
+                        let currentTime = VmWire.readFloat r
+                        let duration = VmWire.readFloat r
+                        let paused = VmWire.readBool r
+                        let frameHandle = VmWire.readInt r
+                        let frameWidth = VmWire.readInt r
+                        let frameHeight = VmWire.readInt r
+                        networkState, width, height, currentTime, duration, paused, frameHandle, frameWidth, frameHeight
+                    | 2 -> failwith (VmWire.readString r)
+                    | _ -> failwith "Unexpected media state response")
+        if frameHandle = 0 then clearVideo doc node
+        else
+            // The host resolves this handle to the current native frame when it consumes paint.
+            match doc.Resources.VideoFrames.TryGetValue node.id with
+            | true, bitmap when bitmap.W = frameWidth && bitmap.H = frameHeight && unbox<int> bitmap.Pixels = frameHandle -> ()
+            | _ -> doc.Resources.VideoFrames.[node.id] <- { W = frameWidth; H = frameHeight; Pixels = box frameHandle }
+        if width > 0 then
+            match doc.Resources.VideoSizes.TryGetValue node.id with
+            | true, (w, h) when w = width && h = height -> ()
+            | _ ->
+                doc.Resources.VideoSizes.[node.id] <- width, height
+                VmDocument.invalidateResourceLayout doc
+            let progress = JsInterop.newArray 4
+            JsInterop.setIndex progress 0 (JsInterop.ofInt width)
+            JsInterop.setIndex progress 1 (JsInterop.ofInt height)
+            JsInterop.setIndex progress 2 (JsInterop.ofNumber currentTime)
+            JsInterop.setIndex progress 3 (JsInterop.ofNumber duration)
+            let arguments = JsInterop.newArray 2
+            JsInterop.setIndex arguments 0 (JsInterop.ofShared node)
+            JsInterop.setIndex arguments 1 progress
+            invoke doc "applyMediaProgress" arguments |> ignore
+        networkState = 2 || not paused, frameHandle <> 0
 
     let private pollMedia (doc: VmDocument.Document) =
         let pending = doc.PendingMedia
         doc.PendingMedia <- []
         for node in pending do
+            let isActive, frameAvailable = updateMediaProgress doc node
+            let mutable active = isActive
+            let mutable hasFrame = frameAvailable
             let mutable polling = true
             let mutable terminal = false
-            while polling && not terminal do
+            while polling && not terminal && not (containsNode node.id doc.PendingMedia) do
                 let state =
                     DocumentRuntime.query
                         (fun w -> w.Byte 16; VmWire.writeInt w node.mediaResource)
@@ -888,16 +1052,32 @@ module private DocumentJs =
                 match state with
                 | None -> polling <- false
                 | Some (eventType, readyState, networkState, errorCode, message) ->
-                    let arguments = JsInterop.newArray 5
-                    JsInterop.setIndex arguments 0 (JsInterop.ofShared node)
-                    JsInterop.setIndex arguments 1 (JsInterop.ofInt readyState)
-                    JsInterop.setIndex arguments 2 (JsInterop.ofInt networkState)
-                    JsInterop.setIndex arguments 3 (JsInterop.ofInt errorCode)
-                    JsInterop.setIndex arguments 4 (JsInterop.ofString message)
-                    invoke doc "applyMediaState" arguments |> ignore
+                    // A decoder may have delivered its first frame since the progress query.
+                    if not hasFrame && (eventType = "loadedmetadata" || eventType = "playing") then
+                        let nowActive, nowHasFrame = updateMediaProgress doc node
+                        active <- nowActive
+                        hasFrame <- nowHasFrame
+                    let details = JsInterop.newArray 4
+                    JsInterop.setIndex details 0 (JsInterop.ofInt readyState)
+                    JsInterop.setIndex details 1 (JsInterop.ofInt networkState)
+                    JsInterop.setIndex details 2 (JsInterop.ofInt errorCode)
+                    JsInterop.setIndex details 3 (JsInterop.ofString message)
+                    let arguments = JsInterop.newArray 3
+                    let target = JsInterop.ofShared node
+                    JsInterop.setIndex arguments 0 target
+                    JsInterop.setIndex arguments 1 (JsInterop.ofString eventType)
+                    JsInterop.setIndex arguments 2 details
+                    let result = invoke doc "applyMediaState" arguments
                     terminal <- eventType = "error" || eventType = "ended" || eventType = "emptied"
-                    lifecycle doc (JsInterop.ofShared node) eventType false
-            if not terminal && not (containsNode node.id doc.PendingMedia) then
+                    if JsInterop.toBoolean result then
+                        lifecycle doc target eventType false
+                        if JsInterop.valueKind result >= 6 then
+                            // Settle the play promise after every lifecycle listener has run.
+                            let completion = JsInterop.newArray 2
+                            JsInterop.setIndex completion 0 result
+                            JsInterop.setIndex completion 1 (JsInterop.ofBoolean (eventType = "playing"))
+                            invoke doc "completeMediaPlay" completion |> ignore
+            if active && not terminal && not (containsNode node.id doc.PendingMedia) then
                 doc.PendingMedia <- node :: doc.PendingMedia
 
     let turnTrace (doc: VmDocument.Document) label =
@@ -906,6 +1086,7 @@ module private DocumentJs =
         | None -> ()
 
     let microtaskCheckpoint doc =
+        Browser.DomBindings.FontLoading.checkpoint ()
         turnTrace doc "turn:microtasks"
         invoke0 doc "drainMicrotasks"
         turnTrace doc "turn:browser-checkpoint"
@@ -915,8 +1096,9 @@ module private DocumentJs =
 
     let checkpoint doc =
         let requests = prepareImageRequests doc
-        if not requests.IsEmpty then settleImageRequests doc requests true |> ignore
+        if not requests.IsEmpty then settleImageRequests doc requests true
         pollMedia doc
+        VmDocument.pollOutstandingWebFonts doc
         for event in VmDocument.drainResourceEvents doc do
             let target =
                 match event.Target with
@@ -963,6 +1145,10 @@ module private DocumentJs =
                     microtaskCheckpoint doc
                 turnTrace doc "turn:advance"
             | VmDocument.WaitingResource | VmDocument.ParsingComplete -> running <- false
+        VmDocument.runPendingAutoplay doc (fun node ->
+            let arguments = JsInterop.newArray 1
+            JsInterop.setIndex arguments 0 (JsInterop.ofShared node)
+            invoke doc "autoplayMedia" arguments |> ignore)
         backgroundRemaining = 0
 
     let turn (doc: VmDocument.Document) =
@@ -975,7 +1161,9 @@ module private DocumentJs =
         turnTrace doc "turn:end"
         more
 
-    let input doc event =
+    let input (doc: VmDocument.Document) event =
+        let canvasVersion = CanvasBacking.version doc.Resources.Canvases
+        let selection = doc.Selection
         // The drag data store of a paste, copy or drop (HTML §6.11): made at its first event,
         // its mode set for each event (read/write for copy, read-only for paste and drop,
         // protected for the other drag events), disabled when the input is over.
@@ -1007,18 +1195,22 @@ module private DocumentJs =
                 let picked = if (MutableDom.getAttribute node "multiple").IsSome then list.Items else List.truncate 1 list.Items
                 Browser.DomImpl.HTMLInputElement.set_files node (Browser.DomBindings.Files.newFileList picked)
             | None -> ()
-        let dispatch (target: MutableDom.DomNode) (related: MutableDom.DomNode option) eventType bubbles cancelable =
-            let details = JsInterop.newObject()
-            JsInterop.set details "type" (JsInterop.ofString eventType)
-            JsInterop.set details "bubbles" (JsInterop.ofBoolean bubbles)
-            JsInterop.set details "cancelable" (JsInterop.ofBoolean cancelable)
-            JsInterop.set details "relatedTarget"
-                (match related with Some node -> JsInterop.ofShared node | None -> JsInterop.nullValue())
+        let dispatchWithEdit (target: MutableDom.DomNode) (related: MutableDom.DomNode option) eventType bubbles cancelable edit =
+            let details = inputEventDetails related eventType bubbles cancelable
             match event with
             | VmWire.PointerMove (x, y) | VmWire.PointerDown (x, y) | VmWire.PointerUp (x, y) ->
                 JsInterop.set details "clientX" (JsInterop.ofNumber x)
                 JsInterop.set details "clientY" (JsInterop.ofNumber y)
-                JsInterop.set details "button" (JsInterop.ofInt 0)
+                let pointer = eventType.StartsWith("pointer")
+                let button = if pointer && eventType <> "pointerdown" && eventType <> "pointerup" then -1 else 0
+                JsInterop.set details "button" (JsInterop.ofInt button)
+                JsInterop.set details "buttons" (JsInterop.ofInt (if doc.PrimaryButtonDown then 1 else 0))
+                if pointer then
+                    JsInterop.set details "pointerType" (JsInterop.ofString "mouse")
+                    JsInterop.set details "pointerId" (JsInterop.ofInt 1)
+                    JsInterop.set details "isPrimary" (JsInterop.ofBoolean true)
+                    JsInterop.set details "pressure" (JsInterop.ofNumber (if doc.PrimaryButtonDown then 0.5 else 0.0))
+            | VmWire.KeyUp (key, shift, ctrl)
             | VmWire.KeyDown (key, shift, ctrl) ->
                 JsInterop.set details "key" (JsInterop.ofString key)
                 JsInterop.set details "shiftKey" (JsInterop.ofBoolean shift)
@@ -1028,14 +1220,17 @@ module private DocumentJs =
                 JsInterop.set details "clientY" (JsInterop.ofNumber y)
             | _ -> ()
             match event, eventType with
-            | VmWire.Wheel (x, y, dy), "wheel" ->
+            | VmWire.Wheel (x, y, dx, dy), "wheel" ->
                 JsInterop.set details "clientX" (JsInterop.ofNumber x)
                 JsInterop.set details "clientY" (JsInterop.ofNumber y)
+                JsInterop.set details "deltaX" (JsInterop.ofNumber dx)
                 JsInterop.set details "deltaY" (JsInterop.ofNumber dy)
-            | VmWire.Paste text, ("beforeinput" | "input") ->
-                JsInterop.set details "data" (JsInterop.ofString text)
-                JsInterop.set details "inputType" (JsInterop.ofString "insertFromPaste")
             | _ -> ()
+            match edit with
+            | Some (inputType, data) ->
+                JsInterop.set details "data" (match data with Some text -> JsInterop.ofString text | None -> JsInterop.nullValue ())
+                JsInterop.set details "inputType" (JsInterop.ofString inputType)
+            | None -> ()
             match eventType with
             | "paste" -> JsInterop.set details "clipboardData" (JsInterop.ofShared (transferFor 1))
             | "copy" -> JsInterop.set details "clipboardData" (JsInterop.ofShared (transferFor 0))
@@ -1045,13 +1240,17 @@ module private DocumentJs =
             let allowed = Browser.DomBindings.Events.dispatchInput target details
             if eventType = "copy" && not allowed then copyCanceled.Value <- true
             allowed
+        let dispatch target related eventType bubbles cancelable =
+            dispatchWithEdit target related eventType bubbles cancelable None
+        let dispatchEdit target eventType inputType data =
+            dispatchWithEdit target None eventType true (eventType = "beforeinput") (Some (inputType, data))
         prepareLayout doc
         let saved = Browser.DomBindings.Events.enterHostTask ()
         inInput <- true
         inputLinks <- []
         let mutable result =
             try VmDocument.inputWithEvents doc (fun () -> DocumentRuntime.mark 5) true
-                    Browser.DomBindings.Events.implicitSubmission fillFileInput dispatch event
+                    Browser.DomBindings.Events.implicitSubmission fillFileInput dispatch dispatchEdit event
             finally
                 inInput <- false
                 Browser.DomBindings.Events.leaveHostTask saved
@@ -1079,6 +1278,8 @@ module private DocumentJs =
         let version = doc.InvalidationVersion
         microtaskCheckpoint doc
         if version <> doc.InvalidationVersion then { result with LayoutDirty = true; PaintDirty = true }
+        elif selection <> doc.Selection || canvasVersion <> CanvasBacking.version doc.Resources.Canvases then
+            { result with PaintDirty = true }
         else result
 
     let viewportEvents (doc: VmDocument.Document) resized scrolled =
@@ -1092,6 +1293,7 @@ module private DocumentJs =
             | Some _ -> invoke0 doc "teardown"
             | None -> ()
         finally
+            Browser.DomBindings.FontLoading.detach ()
             VmDom.detach (context doc)
             VmDocument.dispose doc
 
@@ -1169,29 +1371,39 @@ let documentMain (iterations: int) : int64 =
                     doc.ScrollX <- scrollX
                     doc.ScrollY <- scrollY
                     DocumentJs.viewportEvents doc resized scrolled
+                    DocumentRuntime.install doc.Resources doc.Fonts
                     let requests = DocumentJs.prepareImageRequests doc
-                    let w, h, color, ops =
-                        DocumentRuntime.frame doc (fun () -> DocumentJs.settleImageRequests doc requests false)
+                    DocumentJs.settleImageRequests doc requests false
+                    let w, h, color, ops = DocumentRuntime.frame doc
                     DocumentJs.sampleIntersections doc
+                    let ready =
+                        doc.ReadyState = "complete" && doc.PendingImages.IsEmpty && doc.ResourceEvents.Count = 0
+                        && not doc.PendingFonts && not (ResourceStore.hasPending doc.Resources)
+                        && not (Fonts.hasPending doc.Fonts)
+                    DocumentRuntime.noteReadiness doc ready
+                    DocumentRuntime.mark 9
                     output.Byte 0
                     Browser.VmWire.writeFloat output w
                     Browser.VmWire.writeFloat output h
                     Browser.VmWire.writeString output doc.Title
                     output.Byte (int color.R); output.Byte (int color.G); output.Byte (int color.B); output.Byte (int color.A)
-                    let rootColors =
-                        doc.Layout |> Option.bind (fun root ->
+                    let rootScrollbarWidth, rootColors =
+                        match doc.Layout with
+                        | Some root ->
                             let html, _ = DocumentRuntime.canvasBox root
-                            html.style.ScrollbarColor)
+                            let width =
+                                match html.style.OverflowY with
+                                | Some Style.Hidden | Some Style.Clip -> 0.0
+                                | _ -> html.style.ScrollbarWidth
+                            width, html.style.ScrollbarColor
+                        | None -> 0.0, None
+                    Browser.VmWire.writeFloat output rootScrollbarWidth
                     Browser.VmWire.writeBool output rootColors.IsSome
                     match rootColors with
                     | Some (thumb, track) ->
                         output.Byte (int thumb.R); output.Byte (int thumb.G); output.Byte (int thumb.B); output.Byte (int thumb.A)
                         output.Byte (int track.R); output.Byte (int track.G); output.Byte (int track.B); output.Byte (int track.A)
                     | None -> ()
-                    let ready =
-                        not DocumentRuntime.pending && doc.ReadyState = "complete" && doc.PendingImages.IsEmpty && doc.ResourceEvents.Count = 0
-                        && not doc.PendingFonts
-                    DocumentRuntime.noteReadiness doc ready
                     Browser.VmWire.writeBool output ready
                     Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops
                     flushOutput ()

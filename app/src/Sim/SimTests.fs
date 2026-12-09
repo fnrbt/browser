@@ -4330,7 +4330,7 @@ let private testUaDetailsSummaryDisclosureMarker () =
             let matchCtx parent : Browser.Cascade.MatchContext option =
                 Some {
                     Ancestors = [parent]
-                    AncestorSiblingCtxs = [None]
+                    AncestorSiblingCtxs = [None, [], []]
                     PrecedingSiblings = []
                     FollowingSiblings = []
                     SiblingCtx = siblingCtx
@@ -4583,24 +4583,6 @@ let private testNestedEmptyBlockMarginsCollapseThroughParent () =
         | _ -> false, "missing parent or after layout box"
     )
 
-let private testGridTemplateAreasParsing () =
-    test "grid-template-areas: parsed into area map" (fun () ->
-        let html = """<html><head><style>
-            #grid { display: grid; grid-template-areas: "header header" "sidebar content" "footer footer"; grid-template-columns: 1fr 2fr; }
-            #h { grid-area: header; }
-        </style></head><body>
-            <div id="grid"><div id="h">H</div><div>S</div><div>C</div><div>F</div></div>
-        </body></html>"""
-        let computed = computeStyleForId html "grid"
-        let ctx = Browser.Units.Context.defaults
-        let style = Browser.Cascade.valueToStyle ctx computed
-        let hasAreas = style.GridTemplateAreas.IsSome
-        let headerArea = style.GridTemplateAreas |> Option.bind (Map.tryFind "header")
-        let passed = hasAreas && headerArea.IsSome
-        let areaStr = match headerArea with Some (rs, cs, re, ce) -> sprintf "(%d,%d,%d,%d)" rs cs re ce | None -> "none"
-        passed, sprintf "hasAreas=%b header=%s" hasAreas areaStr
-    )
-
 let private testGridAreaOnChild () =
     test "grid-area: child gets area name" (fun () ->
         let html = """<html><head><style>
@@ -4721,6 +4703,39 @@ let private layoutFor (html: string) (width: float) =
                 mutableRoot width Map.empty stylesheet ctx Map.empty stats None (Some indexed) (Some styleCache) [] [] [] []
         layoutBox)
 
+let private testGridTemplateAreasParsing () =
+    let controlsGeometry declarations =
+        let html = """<!doctype html><style>
+            #grid { display: grid; grid-template-columns: 20px 30px 40px 50px;
+                    grid-template-rows: 25px 35px; """ + declarations + """ }
+            #controls { grid-area: controls; }
+            </style><div id="grid"><div id="controls"></div></div>"""
+        let rec find (box: Browser.IncrementalLayout.MLayoutBox) =
+            if box.attrs.TryFind "id" = Some "controls" then Some (box.x, box.y, box.width, box.height)
+            else box.children |> List.tryPick find
+        layoutFor html 200.0 |> find
+    test "grid-template-areas: adjacent dots and quoted rows place a rectangle" (fun () ->
+        let geometry =
+            controlsGeometry """grid-template-areas: "kb-move..controls controls"'footer ...controls controls';"""
+        geometry = Some (50.0, 0.0, 90.0, 60.0), sprintf "controls=%A" geometry
+    )
+    test "grid-template-areas: invalid declarations do not override valid placement" (fun () ->
+        let invalid =
+            [ "'controls controls' 'controls .'"   // L shape
+              "'controls' 'controls .'"            // unequal row lengths
+              "'controls' ''"                      // empty row
+              "'controls#'"                        // trash token
+              "'controls' stray"                    // non-string value
+              "'controls\" \"controls'"             // quote inside one row, not a row boundary
+              "none @stray" ]                       // garbage after a keyword
+        let fallback = """grid-template-areas: ". controls" ". controls"; """
+        let failed =
+            invalid |> List.tryPick (fun value ->
+                let geometry = controlsGeometry (fallback + "grid-template-areas: " + value + ";")
+                if geometry = Some (20.0, 0.0, 30.0, 60.0) then None else Some (value, geometry))
+        failed.IsNone, sprintf "invalid override=%A" failed
+    )
+
 let private testFlexGridItemsBlockifyDisplay () =
     test "flex/grid items blockify inline outer display" (fun () ->
         let html = """<html><head><style>
@@ -4814,6 +4829,35 @@ let private testColumnFlexAutoMinHeightUsesContentHeight () =
             visibleFloored && hiddenShrunk,
             sprintf "visible=%.1f hidden=%.1f" visible.height hidden.height
         | _ -> false, "flex items not found"
+    )
+
+let private testFlexRowStretchReflowsColumn () =
+    test "flex row stretch gives its nested column a definite height" (fun () ->
+        let html = """<html><head><style>
+            .row { display: flex; flex-direction: row-reverse; width: 280px; }
+            .art { flex: 0 0 160px; height: 180px; }
+            .article { flex: 1; display: flex; flex-direction: column; justify-content: space-between;
+                       margin: 4px 0 6px; padding: 5px 0 7px; }
+            .title { flex: 1 0 auto; height: 24px; }
+            .related { height: 30px; }
+        </style></head><body><div class="row">
+            <div class="art" id="art"></div><div class="article" id="article">
+                <div class="title" id="title">Main</div><div class="related" id="related">Related</div>
+            </div>
+        </div></body></html>"""
+        let root = layoutFor html 280.0
+        let rec findY id parentY (box: Browser.IncrementalLayout.MLayoutBox) =
+            let y = parentY + box.y
+            if box.attrs.TryFind "id" = Some id then Some (y, box.height)
+            else box.children |> List.tryPick (findY id y)
+        let art = findY "art" 0.0 root
+        let article = findY "article" 0.0 root
+        let title = findY "title" 0.0 root
+        let related = findY "related" 0.0 root
+        let passed =
+            art = Some (0.0, 180.0) && article = Some (4.0, 170.0)
+            && title = Some (9.0, 128.0) && related = Some (137.0, 30.0)
+        passed, sprintf "art=%A article=%A title=%A related=%A" art article title related
     )
 
 /// Find a layout box by tag and occurrence index (0-based)
@@ -5136,12 +5180,7 @@ module private CssScanSpec =
     let numbers (s: string) =
         [ for m in Regex.Matches(s, @"\d+\.?\d*%?") -> m.Value ]
     let stripUrl (s: string) = Regex.Replace(s, @"url\([^)]*\)", " ")
-    let firstUrl (s: string) =
-        let m = Regex.Match(s, "url\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)")
-        if m.Success then Some m.Groups.[1].Value else None
     let units (s: string) = Regex.Replace(s, @"(\d+\.?\d*)\s+(px|em|rem|%|vw|vh)", "$1$2")
-    let quoted (s: string) =
-        [ for m in Regex.Matches(s, "\"([^\"]+)\"") -> m.Groups.[1].Value ]
     let calls (pattern: string) (s: string) =
         [ for m in Regex.Matches(s, pattern) -> m.Value ]
     let language (range: string) (lang: string) =
@@ -5167,7 +5206,6 @@ let private testCssScanEdgeCases () =
         let strip = Browser.CssParser.CssScan.stripUrlFunctions
         let url = Browser.CssParser.CssScan.firstUrlArgument
         let units = Browser.CssParser.CssScan.collapseUnitSpacing
-        let quoted = Browser.CssParser.CssScan.doubleQuotedStrings
         let calls = Browser.CssParser.CssScan.functionCalls CssScanSpec.isTransformName
         let lang (r: string) l = Browser.CssParser.CssScan.matchesExtendedLanguageRange (r.Split('-')) l
         let checks =
@@ -5180,16 +5218,13 @@ let private testCssScanEdgeCases () =
               "url keeps case sensitivity", strip "URL(x)" = "URL(x)"
               "url arg double", url "x url( \"a b.png\" ) y" = Some "a b.png"
               "url arg single", url "url('a.png')" = Some "a.png"
-              "url arg bare keeps trailing space", url "url(a.png )" = Some "a.png "
-              "url arg mismatch tries next", url "url(\"a'b) url(c)" = Some "c"
+              "url arg trims token whitespace", url "url(a.png )" = Some "a.png"
+              "url arg decodes escapes and skips strings", url """ "url(ignored)" URL(a\20 b\).png) """ = Some "a b).png"
               "url arg empty", url "url()" = None
               "url arg blank", url "url(  )" = None
               "unit spacing", units "min-width: 500 px and 1.5\t em" = "min-width: 500px and 1.5em"
               "unit spacing unknown unit", units "5 pt 6px" = "5 pt 6px"
               "unit spacing percent", units "50 % 7 rem" = "50% 7rem"
-              "quoted rows", quoted "\"a b\"  \"c\"" = [ "a b"; "c" ]
-              "quoted single quotes ignored", quoted "'a'" = []
-              "quoted unterminated", quoted "\"a\" \"b" = [ "a" ]
               "calls basic", calls "rotate3d(1, 2) translateX(1px)" = [ "rotate3d(1, 2)"; "translateX(1px)" ]
               "calls cut nested parens at the first close",
               calls "translate(calc(1px + 2px)) scale(2)" = [ "translate(calc(1px + 2px)"; "scale(2)" ]
@@ -5222,13 +5257,8 @@ let private testCssScanMatchesRegexes () =
             check "numbers" s (Browser.CssParser.CssScan.numberTokens s = CssScanSpec.numbers s)
             check "stripUrl" s (Browser.CssParser.CssScan.stripUrlFunctions s = CssScanSpec.stripUrl s)
             check "units" s (Browser.CssParser.CssScan.collapseUnitSpacing s = CssScanSpec.units s)
-            check "quoted" s (Browser.CssParser.CssScan.doubleQuotedStrings s = CssScanSpec.quoted s)
             check "transforms" s (Browser.CssParser.CssScan.functionCalls CssScanSpec.isTransformName s = CssScanSpec.calls @"[a-zA-Z3]+\([^)]+\)" s)
             check "filters" s (Browser.CssParser.CssScan.functionCalls CssScanSpec.isFilterName s = CssScanSpec.calls @"[a-z-]+\([^)]+\)" s)
-            // The one intended difference: the pattern could capture a blank "url".
-            match CssScanSpec.firstUrl s with
-            | Some u when u.Trim() = "" -> ()
-            | expected -> check "firstUrl" s (Browser.CssParser.CssScan.firstUrlArgument s = expected)
             let range = CssScanSpec.randomText rng langBits
             let lang = CssScanSpec.randomText rng langBits
             let parts = range.Split([| '-' |], System.StringSplitOptions.RemoveEmptyEntries)
@@ -5837,6 +5867,240 @@ let private testGridTrackListNamedLinesAndRem () =
         | _ -> false, "boxes not found"
     )
 
+let private testGridMathTracksAndBorderBoxSquare () =
+    test "grid: a supported math track sizes a percentage-padded border-box square" (fun () ->
+        let html = """<!doctype html><style>
+            * { box-sizing: border-box; }
+            body { --gap: 15px; --page-margin: 1vw; --header: 60px; --sticky-gap: .5vmin;
+                   --scale: calc((var(--zoom) / 100) * .75 + .25);
+                   --main-track: calc(min(calc(100vw - var(--gap) - 240px - 2 * var(--page-margin) - 20px),
+                                          calc(100vh - calc(var(--header) + var(--sticky-gap)) - 1rem)) * var(--scale)); }
+            @supports not (width:min(1px, 2px)) {
+                body { --main-track: minmax(calc(70vmin * var(--scale)),
+                                            calc(100vh * var(--scale) - calc(var(--header) + var(--sticky-gap)) - 3rem)); }
+            }
+            main { display: grid; width: 836.65px; --offset: calc(var(--gap) - 4px);
+                   grid-template-columns: var(--main-track) var(--gap)
+                       minmax(calc(240px - var(--offset)), calc(400px - var(--offset))); }
+            #panel { position: relative; width: 100%; height: 0; padding-bottom: 100%; }
+            .layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+            main .layer > #surface::before { content: ""; position: absolute; top: 0; left: 0;
+                                            width: 100%; height: 100%; }
+            body[data-theme=light] main #surface::before { background: tan; }
+            body[data-theme=dark] main #surface::before { width: 50%; background: blue; }
+            </style><body style="--zoom:80" data-theme="light"><main>
+            <div id="panel"><div class="layer"><div class="layer" id="surface"></div></div></div>
+            <div></div><div id="tools"></div></main></body>"""
+        let cb: Browser.IncrementalLayout.ContainingBlock = { X = 0.0; Y = 0.0; Width = 800.0; Height = 600.0 }
+        let root = Browser.IncrementalLayout.positionAbsoluteElements (layoutFor html 800.0) cb 0.0 0.0 800.0 600.0
+        let rec find matches (box: Browser.IncrementalLayout.MLayoutBox) =
+            if matches box then Some (box.x, box.width, box.height)
+            else box.children |> List.tryPick (find matches)
+        let close expectedX expectedWidth expectedHeight = function
+            | Some (x, width, height) ->
+                abs (x - expectedX) < 0.05 && abs (width - expectedWidth) < 0.05 && abs (height - expectedHeight) < 0.05
+            | None -> false
+        // The 509px inline bound beats the 521px block bound, then scales by .85.
+        let item id = find (fun box -> box.attrs.TryFind "id" = Some id) root
+        let panel, surface, tools = item "panel", item "surface", item "tools"
+        let image = find (fun box -> box.tag = "pseudo") root
+        (close 0.0 432.65 432.65 panel && close 0.0 432.65 432.65 surface && close 0.0 432.65 432.65 image
+         && close 447.65 389.0 432.65 tools),
+        sprintf "panel=%A surface=%A image=%A tools=%A" panel surface image tools
+    )
+
+let private testNestedGridIntrinsicTrackSizes () =
+    test "grid: nested fixed tracks contribute their bases and limits to an intrinsic column" (fun () ->
+        let geometry width =
+            let html = """<!doctype html><style>
+                #frame { display: grid; grid-template-columns: 10.24px 1fr minmax(auto, auto) 1fr 10.24px; }
+                #inner { display: grid; grid-column: 3; grid-template-columns: 532.84px 15px minmax(229px, 389px); }
+                #square { width: 100%; height: 0; padding-bottom: 100%; }
+                </style><div id="frame"><div id="inner"><div id="square"></div><div></div><div id="tools"></div></div></div>"""
+            let rec find id ox (box: Browser.IncrementalLayout.MLayoutBox) =
+                let x = ox + box.x
+                if box.attrs.TryFind "id" = Some id then Some (x, box.width)
+                else box.children |> List.tryPick (find id x)
+            let root = layoutFor html width
+            find "square" 0.0 root, find "tools" 0.0 root
+        let roomy, narrow, overflow = geometry 1024.0, geometry 800.0, geometry 740.0
+        let close x width = function
+            | Some (actualX, actualWidth) -> abs (x - actualX) < 0.05 && abs (width - actualWidth) < 0.05
+            | None -> false
+        // The middle column gets its max-content limit with room to spare, then
+        // only the available width down to its min-content base.
+        (close 43.58 532.84 (fst roomy) && close 591.42 389.0 (snd roomy)
+         && close 10.24 532.84 (fst narrow) && close 558.08 231.68 (snd narrow)
+         && close 10.24 532.84 (fst overflow) && close 558.08 229.0 (snd overflow)),
+        sprintf "roomy=%A narrow=%A overflow=%A" roomy narrow overflow
+    )
+
+let private testGridMinContentIncludesDefiniteItemWidth () =
+    test "grid: a min-content track reserves the definite width of its item" (fun () ->
+        let html = """<!doctype html><style>
+            .grid { display: grid; width: 400px; grid-template-columns: min-content;
+                    grid-template-areas: "signup links" ". links"; column-gap: 12px; }
+            .signup { grid-area: signup; width: 210px; max-width: 180px; padding: 0 5px; margin-right: 6px; }
+            .links { grid-area: links; }
+            </style><div class="grid"><div class="signup" id="signup">Short label</div>
+            <div class="links" id="links">Link</div></div>"""
+        let rec find id (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.attrs.TryFind "id" = Some id then Some (b.x, b.width)
+            else b.children |> List.tryPick (find id)
+        let root = layoutFor html 500.0
+        let signup, links = find "signup" root, find "links" root
+        (signup = Some (0.0, 190.0) && links = Some (208.0, 192.0)),
+        sprintf "signup=%A links=%A" signup links
+    )
+
+let private testGridMinContentSumsColumns () =
+    // Excalidraw's toolbar: a column-flow grid of buttons inside a flex island,
+    // in an outer grid's min-content column. The island's min-content is every
+    // column of the inner grid side by side, not its widest button.
+    test "grid: min-content of a column-flow grid sums its columns and gutters" (fun () ->
+        let html = """<!doctype html><style>
+            .outer { display: inline-grid; grid-auto-flow: column; grid-auto-columns: min-content; }
+            .island { display: flex; padding: 4px; }
+            .row { display: grid; grid-template-rows: auto; grid-auto-flow: column; grid-auto-columns: min-content; gap: 2px; }
+            .b { width: 38px; height: 38px; }
+            .wide { grid-column: span 2; width: 100px; height: 10px; }
+            .fixed { display: grid; grid-template-columns: 30px auto; column-gap: 5px; }
+            </style><div class="outer"><div class="island" id="island"><div class="row" id="row">
+            <div class="b"></div><div class="b" style="margin-right:4px"></div><div class="b"></div></div></div>
+            <div class="fixed" id="fixed"><div class="b" style="grid-column:2"></div><div class="wide" style="grid-row:2;grid-column:1 / 3"></div></div></div>"""
+        let rec find id ox (b: Browser.IncrementalLayout.MLayoutBox) =
+            let x = ox + b.x
+            if b.attrs.TryFind "id" = Some id then Some (x, b.width)
+            else b.children |> List.tryPick (find id x)
+        let root = layoutFor html 800.0
+        let island, row, fixedGrid = find "island" 0.0 root, find "row" 0.0 root, find "fixed" 0.0 root
+        // row: 3 x 38 + 4 (margin) + 2 x 2 (gaps) = 122; island adds 8 of padding.
+        // fixed: 30 + 5 + max(38, 100 - 35) = 100 (the spanning item widens the last column).
+        let close x w = function Some (ax, aw) -> abs (ax - x) < 0.05 && abs (aw - w) < 0.05 | None -> false
+        (close 0.0 130.0 island && close 4.0 122.0 row && close 130.0 100.0 fixedGrid),
+        sprintf "island=%A row=%A fixed=%A" island row fixedGrid
+    )
+    // Excalidraw's compact toolbar with its own rules (lock, divider, 11 tools, divider,
+    // more); the expected rects are Chromium's DOMRects of the live page at 1024px.
+    test "grid: column-flow toolbar island matches Chromium's toolbar rects" (fun () ->
+        let tool id = sprintf """<label class="ToolIcon" id="%s"><div class="ToolIcon__icon"><svg viewBox="0 0 20 20"></svg></div></label>""" id
+        let divider = """<div class="App-toolbar__divider" style="margin-right:0.25rem"></div>"""
+        let tools = tool "lock" + divider + (List.init 11 (sprintf "t%d" >> tool) |> String.concat "") + divider + tool "more"
+        let html =
+            """<!doctype html><style>
+            .x { --space-factor: .25rem; --lg-button-size: 2.375rem; --lg-icon-size: 1.25rem; }
+            .Island { --padding: 0; box-sizing: border-box; padding: calc(var(--padding) * var(--space-factor)); position: relative; }
+            .Stack { --gap: 0; display: grid; gap: calc(var(--space-factor) * var(--gap)); }
+            .Stack_vertical { grid-template-columns: auto; grid-auto-flow: row; grid-auto-rows: min-content; }
+            .Stack_horizontal { grid-template-rows: auto; grid-auto-flow: column; grid-auto-columns: min-content; }
+            .App-toolbar { display: flex; justify-content: center; }
+            .ToolIcon { display: inline-flex; align-items: center; position: relative; }
+            .ToolIcon__icon { box-sizing: border-box; width: var(--lg-button-size); height: var(--lg-button-size); display: flex; }
+            .ToolIcon__icon svg { width: var(--lg-icon-size); height: var(--lg-icon-size); }
+            .App-toolbar__divider { width: 1px; height: 1.5rem; align-self: center; }
+            #center { display: flex; justify-content: center; width: 992px; margin-left: 16px; }
+            </style><div class="x"><div id="center"><section><div><div class="Stack Stack_vertical">
+            <div class="Stack Stack_horizontal App-toolbar-container"><div id="island" class="Island App-toolbar" style="--padding:1">
+            <div id="stack" class="Stack Stack_horizontal" style="--gap:0.5">""" + tools + "</div></div></div></div></div></section></div></div>"
+        let rec find id ox (b: Browser.IncrementalLayout.MLayoutBox) =
+            let x = ox + b.x
+            if b.attrs.TryFind "id" = Some id then Some (x, b.width)
+            else b.children |> List.tryPick (find id x)
+        let root = layoutFor html 1024.0
+        let rects = [ "island"; "stack"; "lock"; "t0"; "t1"; "t10"; "more" ] |> List.map (fun id -> find id 0.0 root)
+        let chromium = [ 242.0, 540.0; 246.0, 532.0; 246.0, 38.0; 293.0, 38.0; 333.0, 38.0; 693.0, 38.0; 740.0, 38.0 ]
+        let close (x, w) = function Some (ax, aw) -> abs (ax - x) < 0.05 && abs (aw - w) < 0.05 | None -> false
+        List.forall2 close chromium rects, sprintf "rects=%A" rects
+    )
+
+let private testAbsposWithFloatInInlineWrapper () =
+    test "absolute auto width packs an inline label and its floated icon" (fun () ->
+        let html = """<!doctype html><style>
+            #frame { position: relative; width: 300px; height: 100px; border: 1px solid; }
+            #box { position: absolute; right: 20px; bottom: -21px; padding: 0 5px; }
+            #label { display: inline-block; width: 64px; height: 20px; }
+            #icon { float: right; position: relative; min-width: 42px; height: 42px; }
+            #icon i::before { content: ''; position: absolute; inset: 0; margin: auto; width: 12px; height: 12px; }
+            </style><div id="frame"><div id="box"><a href="#"><span id="label"></span><span id="icon"><i></i></span></a></div></div>"""
+        let width = 500.0
+        let cb: Browser.IncrementalLayout.ContainingBlock = { X = 0.0; Y = 0.0; Width = width; Height = width }
+        let root = Browser.IncrementalLayout.positionAbsoluteElements (layoutFor html width) cb 0.0 0.0 width width
+        let rec find id (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.attrs.TryFind "id" = Some id then Some (b.x, b.y, b.width, b.height)
+            else b.children |> List.tryPick (find id)
+        let box, icon = find "box" root, find "icon" root
+        (box = Some (165.0, 80.0, 116.0, 42.0) && icon = Some (69.0, 0.0, 42.0, 42.0)),
+        sprintf "box=%A icon=%A" box icon
+    )
+
+let private testDefiniteBlockHeightWithVisibleOverflow () =
+    test "definite block height does not move later siblings but preserves scroll overflow" (fun () ->
+        let html = """<!doctype html><style>
+            body { margin: 0; }
+            #scroller { height: 100px; overflow: auto; }
+            header { height: 24px; }
+            #panel { height: 0; visibility: hidden; }
+            #child { height: 140px; }
+            #following { height: 36px; }
+            </style><div id="scroller"><header></header><div id="panel"><div id="child"></div></div>
+            <main id="following"></main></div>"""
+        let rec find id (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.attrs.TryFind "id" = Some id then Some b
+            else b.children |> List.tryPick (find id)
+        let root = layoutFor html 300.0
+        match find "scroller" root, find "panel" root, find "following" root with
+        | Some scroller, Some panel, Some following ->
+            let _, scrollHeight = Browser.IncrementalLayout.scrollContentSize scroller
+            (panel.height = 0.0 && following.y = 24.0 && scrollHeight = 164.0),
+            sprintf "panel=%g following=%g scroll height=%g" panel.height following.y scrollHeight
+        | _ -> false, "layout boxes not found"
+    )
+
+let private testDefiniteGridHeightWithOverflowingTracks () =
+    test "grid: overflowing tracks keep their sizes without growing a definite-height container" (fun () ->
+        let html height = sprintf """<!doctype html><html><head><style>
+            body { margin: 0; }
+            .frame { height: %dpx; }
+            .grid { display: grid; height: 100%%; grid-template-rows: max-content 1fr max-content 7px; }
+            </style></head><body><div class="frame" id="frame">
+            <div class="grid" id="grid"><div><div style="height:20px"></div></div>
+            <div id="flexible"><div style="height:65px"></div></div>
+            <div id="tail"><div style="height:25px"></div></div></div>
+            </div><div id="following" style="height:1px"></div></body></html>""" height
+        let rec find id parentY (b: Browser.IncrementalLayout.MLayoutBox) =
+            let y = parentY + b.y
+            if b.attrs.TryFind "id" = Some id then Some (y, b.height)
+            else b.children |> List.tryPick (find id y)
+        let measure height =
+            let root = layoutFor (html height) 240.0
+            [ "frame"; "grid"; "flexible"; "tail"; "following" ] |> List.map (fun id -> find id 0.0 root)
+        let narrow, wide = measure 80, measure 160
+        (narrow = List.map Some [0.0, 80.0; 0.0, 80.0; 20.0, 65.0; 85.0, 25.0; 80.0, 1.0]
+         && wide = List.map Some [0.0, 160.0; 0.0, 160.0; 20.0, 108.0; 128.0, 25.0; 160.0, 1.0]),
+        sprintf "narrow=%A wide=%A" narrow wide
+    )
+
+let private testGridStretchReflowsFlexItems () =
+    test "grid stretch uses the assigned block size for flex alignment" (fun () ->
+        let html = """<!doctype html><style>
+            #grid { display: grid; width: 300px; height: 280px;
+                    grid-template-rows: 20px 1fr 30px 10px; grid-template-columns: 1fr 1fr; }
+            #wrapper { grid-row: 2; grid-column: 1; display: flex; align-items: flex-end; justify-content: center;
+                       box-sizing: border-box; padding: 5px 0; border-top: 2px solid; border-bottom: 2px solid; }
+            #art { width: 60px; height: 40px; margin-bottom: 10px; }
+            #short { grid-row: 2; grid-column: 2; height: 25px; }
+            </style><div id="grid"><div id="wrapper"><div id="art"></div></div><div id="short"></div></div>"""
+        let rec find id parentX parentY (box: Browser.IncrementalLayout.MLayoutBox) =
+            let x, y = parentX + box.x, parentY + box.y
+            if box.attrs.TryFind "id" = Some id then Some (x, y, box.width, box.height)
+            else box.children |> List.tryPick (find id x y)
+        let root = layoutFor html 300.0
+        let wrapper, art, short = find "wrapper" 0.0 0.0 root, find "art" 0.0 0.0 root, find "short" 0.0 0.0 root
+        (wrapper = Some (0.0, 20.0, 150.0, 220.0) && art = Some (45.0, 183.0, 60.0, 40.0)
+         && short = Some (150.0, 20.0, 150.0, 25.0)),
+        sprintf "wrapper=%A art=%A short=%A" wrapper art short
+    )
+
 let private testGridMinmaxFixedMaxSharesFreeSpace () =
     test "grid: minmax(0, fixed) grows only into free space; fr tracks share what is left" (fun () ->
         // MDN at 1024px: minmax(15rem,1fr) 2rem minmax(0,48rem) minmax(0,1fr) in 992px gave the sidebar
@@ -6238,6 +6502,25 @@ let private testSvgGroupClipPathIsRestored () =
         let saves = ops |> List.filter (function Browser.DrawOp.SaveClip _ | Browser.DrawOp.SaveClipPath _ -> true | _ -> false) |> List.length
         let restores = ops |> List.filter (function Browser.DrawOp.RestoreClip -> true | _ -> false) |> List.length
         saves > 0 && saves = restores, sprintf "clip saves=%d restores=%d" saves restores
+    )
+
+let private testSvgClipPathRectPixels () =
+    test "paint: SVG clipPath rectangles keep the interior and clip the exterior" (fun () ->
+        let svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 32">
+          <defs><clipPath id="window">
+            <rect x="8" y="6" width="24" height="20"/>
+            <rect x="38" y="6" width="24" height="20" rx="8" ry="5"/>
+          </clipPath></defs>
+          <g clip-path="url(#window)"><path fill="#121212" d="M0 0H72V32H0Z"/></g>
+        </svg>"""
+        let cmds = Browser.Paint.renderSvgImage svg 0.0 0.0 72.0 32.0 |> Browser.RendererBackend.translate
+        let window = SimWindow(72, 32)
+        let fb = window.RenderSingle(fun _ _ -> Clear Color.white :: cmds)
+        let dark = Color.rgba 18uy 18uy 18uy 255uy
+        let inside = pixelMatches fb 9 7 dark 0 && pixelMatches fb 50 15 dark 0
+        let outside = pixelMatches fb 2 15 Color.white 0 && pixelMatches fb 35 15 Color.white 0
+                      && pixelMatches fb 38 6 Color.white 0
+        inside && outside, sprintf "clip interiors=%b exterior and rounded corner=%b" inside outside
     )
 
 let private testTabSizeAffectsPreservedWhitespace () =
@@ -7344,6 +7627,29 @@ let private paintOpsFor (html: string) (width: float) =
             Browser.Paint.paint layoutBox, layoutBox)
     (ops, layoutBox, mutableRoot)
 
+let private testAxisTranslatePercentUsesOwnBox () =
+    test "transform: translateX/translateY percentages use the painted box dimensions" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            #host { width: 100px; height: 60px; padding: 60px 0 0 100px; }
+            #host::before {
+                content: ''; display: block;
+                width: 80px; height: 40px; background: red;
+                transform: translateX(-50%) translateY(-50%);
+            }
+        </style></head><body><div id="host"></div></body></html>"""
+        let ops, _, _ = paintOpsFor html 200.0
+        let cmds = Browser.RendererBackend.translate ops
+        let window = App.Sim.SimWindow.SimWindow(200, 120)
+        let fb = window.RenderSingle(fun _ _ -> Clear Color.white :: cmds)
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let inside = pixelMatches fb 61 41 red 0 && pixelMatches fb 138 78 red 0
+        let outside =
+            pixelMatches fb 59 60 Color.white 0 && pixelMatches fb 140 60 Color.white 0 &&
+            pixelMatches fb 100 39 Color.white 0 && pixelMatches fb 100 80 Color.white 0
+        inside && outside, sprintf "translated interior=%b exterior=%b" inside outside
+    )
+
 let private emittedText (ops: Browser.DrawOp.DrawOp list) =
     ops
     |> List.choose (function
@@ -7622,6 +7928,23 @@ let private testWebFontLoadOrder () =
         sprintf "loads=%A primary=%A/%A/%A" got afterExt afterLatin afterCyrillic
     )
 
+let private testWebFontWeightSelection () =
+    test "@font-face: exact and nearby weights select the CSS face" (fun () ->
+        let bytes = System.IO.File.ReadAllBytes dejaVuSansPath
+        let family = "Sim Exact Weight"
+        let store = Browser.Fonts.create ()
+        let previous = Browser.Fonts.installed ()
+        try
+            for (weight, handle) in [ 700, 9207; 300, 9203; 500, 9205 ] do
+                Browser.Fonts.registerWebFont store family weight false handle bytes |> ignore
+            Browser.Fonts.install store
+            let got = [ 300; 400; 500; 600; 700 ] |> List.map (fun weight -> Browser.Fonts.resolvedFace [ family ] weight false)
+            got = [ Some 9203; Some 9205; Some 9205; Some 9207; Some 9207 ],
+            sprintf "handles for 300/400/500/600/700=%A" got
+        finally
+            Browser.Fonts.install previous
+    )
+
 let private testMeasurementIndependentOfHistory () =
     test "text: a measurement does not depend on what was measured before" (fun () ->
         if not (System.IO.File.Exists dejaVuSansPath) then false, "DejaVuSans.ttf not found" else
@@ -7795,6 +8118,46 @@ let private testTextOverflowEllipsisRequiresClipAndNowrap () =
         passed, sprintf "eligible=%b visibleOverflow=%b wrapping=%b" eligible visibleOverflow wrapping
     )
 
+let private testScrolledRootOverflowAndVideoPosition () =
+    test "viewport overflow keeps a bottom-aligned video visible after scrolling" (fun () ->
+        let html = """<!doctype html><style>
+            html { height:100%; overflow-x:hidden; }
+            body { margin:0; overflow-x:hidden; }
+            section { position:relative; height:100px; overflow:hidden; }
+            video { position:absolute; inset:0; display:block; width:100%; height:100%;
+                    object-fit:cover; object-position:bottom; }
+            </style><section><video></video></section>"""
+        let dom = Browser.HtmlParser.parse html
+        let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory ()) dom
+        let sheet = Browser.ResourceStore.extractStyleText dom |> String.concat "\n" |> Browser.CssParser.parse
+        let stats = Browser.IncrementalLayout.createStats ()
+        let layout, _ = Browser.IncrementalLayout.layoutRoot root 80.0 64.0 sheet Browser.Units.Context.defaults Map.empty stats
+        let rec findVideo (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.tag = "video" then Some b.nodeId else b.children |> List.tryPick findVideo
+        match findVideo layout with
+        | None -> false, "missing video box"
+        | Some id ->
+            let source = Raster.create()
+            source.Init 40 80
+            source.Submit [ Clear Color.red; FillRect(rect 0.0 64.0 40.0 16.0, Color.blue) ]
+            let store = Browser.ResourceStore.create ()
+            Browser.ResourceStore.setVideoFrames store [id, Browser.ImageHandles.ofFramebuffer (source.Finish())]
+            let previous = Browser.ResourceStore.installed ()
+            let ops =
+                Browser.ResourceStore.install store
+                try Browser.Paint.paint layout
+                finally Browser.ResourceStore.install previous
+            let framebuffer = Raster.create()
+            framebuffer.Init 80 64
+            framebuffer.Submit [ Clear Color.white; Group(Matrix3x2.translate 0.0 -40.0, 1.0, Browser.RendererBackend.translate ops) ]
+            let fb = framebuffer.Finish()
+            let belowInitialViewport = pixelMatches fb 40 25 Color.red 0
+            let visibleBottomBand = pixelMatches fb 40 34 Color.blue 0
+            let stopsAtHero = pixelMatches fb 40 61 Color.white 0
+            belowInitialViewport && visibleBottomBand && stopsAtHero,
+            sprintf "scrolled content=%b bottom band=%b hero clip=%b" belowInitialViewport visibleBottomBand stopsAtHero
+    )
+
 let private testOverflowClipClipsWithoutScrollbar () =
     test "overflow:clip clips child paint" (fun () ->
         let html = """<html><head><style>
@@ -7959,6 +8322,28 @@ let private testBackgroundImageClipsToBorderRadius () =
                 | _ -> false)
         let passed = hasRoundedClip
         passed, sprintf "roundedClip=%b" hasRoundedClip
+    )
+
+let private testPercentageBorderRadiusUsesOwnBoxAxes () =
+    test "border-radius percentages use each border-box axis" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .pill { box-sizing: border-box; width: 120px; height: 40px; background: red; }
+            #implicit { border-radius: 100%; }
+            #explicit { border-radius: 50% / 8px; }
+        </style></head><body><div class="pill" id="implicit"></div><div class="pill" id="explicit"></div></body></html>"""
+        let ops, _, _ = paintOpsFor html 200.0
+        let cmds = Browser.RendererBackend.translate ops
+        let window = App.Sim.SimWindow.SimWindow(200, 80)
+        let fb = window.RenderSingle(fun _ _ -> Clear Color.white :: cmds)
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let implicitAxes =
+            pixelMatches fb 5 8 Color.white 0 && pixelMatches fb 25 8 red 0 &&
+            pixelMatches fb 2 20 red 0
+        let explicitAxes =
+            pixelMatches fb 5 42 Color.white 0 && pixelMatches fb 5 50 red 0
+        implicitAxes && explicitAxes,
+        sprintf "implicit axes=%b explicit px axis=%b" implicitAxes explicitAxes
     )
 
 let private testRoundedDashedDottedBordersUseRoundedStroke () =
@@ -9060,6 +9445,7 @@ let runAll () =
     testFlexGridItemsBlockifyDisplay()
     testHeightIntrinsicKeywordsUseContentHeight()
     testColumnFlexAutoMinHeightUsesContentHeight()
+    testFlexRowStretchReflowsColumn()
     testFlexBaselineAlignment()
     testInlineBlockLayout()
     testCssClassSelector()
@@ -9077,6 +9463,7 @@ let runAll () =
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
     testSvgGroupClipPathIsRestored()
+    testSvgClipPathRectPixels()
     testInheritedEmFontSizeDoesNotCompound()
     testTransparentBorderColorDrawsNothing()
     testRootFontAndColorReachBody()
@@ -9090,6 +9477,14 @@ let runAll () =
     testFlexItemMarginsDoNotWrapItsText()
     testInsetStrokeShadowIsARing()
     testGridTrackListNamedLinesAndRem()
+    testGridMathTracksAndBorderBoxSquare()
+    testNestedGridIntrinsicTrackSizes()
+    testGridMinContentIncludesDefiniteItemWidth()
+    testGridMinContentSumsColumns()
+    testAbsposWithFloatInInlineWrapper()
+    testDefiniteBlockHeightWithVisibleOverflow()
+    testDefiniteGridHeightWithOverflowingTracks()
+    testGridStretchReflowsFlexItems()
     testGridMinmaxFixedMaxSharesFreeSpace()
     testGridItemsInDisplayContentsFitTheirCells()
     testImgTakesItsNaturalWidth()
@@ -9125,6 +9520,7 @@ let runAll () =
     testRtlTextDrawnInDisplayOrder()
     testVariableFaceDrawnAtRequestedWeight()
     testWebFontLoadOrder()
+    testWebFontWeightSelection()
     testMeasurementIndependentOfHistory()
     testAutoTableCellKeepsSpacesAndAlignment()
     testAutoTableCellCountsLeadingSpaceOfText()
@@ -9281,6 +9677,7 @@ let runAll () =
     testGridAreaOnChild()
     testTransform3dParsing()
     testTransformTranslateXY()
+    testAxisTranslatePercentUsesOwnBox()
     testBackdropFilterParsed()
     testMixBlendModeParsed()
     testTransformMatrix()
@@ -9361,12 +9758,14 @@ let runAll () =
     testCSSAwareCheckboxAccentColor()
     testCollectFocusableSkipsDisabled()
     testTextOverflowEllipsisRequiresClipAndNowrap()
+    testScrolledRootOverflowAndVideoPosition()
     testOverflowClipClipsWithoutScrollbar()
     testOverflowClipMarginExpandsClipEdge()
     testOverflowClipsToPaddingBox()
     testOverflowClipMarginVisualBoxKeywords()
     testScrollbarGutterStableReservesInlineSpace()
     testBackgroundImageClipsToBorderRadius()
+    testPercentageBorderRadiusUsesOwnBoxAxes()
     testRoundedDashedDottedBordersUseRoundedStroke()
     testEllipticalBorderAndOutlineUseStrokePath()
     testBorderImageRepeatModesTileEdges()

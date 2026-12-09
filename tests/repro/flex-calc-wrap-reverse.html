@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Flex calc() basis and reverse line packing</title>
+<style>
+  body { margin: 0; }
+  section { display: flex; width: 240px; gap: 8px 12px; }
+  .row { flex-wrap: wrap; }
+  .row > div { height: 24px; background: skyblue; }
+  #shorthand > div { flex: 0 0 calc(50% - 6px); }
+  #longhand > div { flex-basis: calc(50% - 6px); }
+  #reverse { flex-wrap: wrap-reverse; align-content: flex-start; height: 100px; }
+  #reverse > div { flex: 0 0 112px; }
+  .column {
+    flex-flow: column wrap-reverse;
+    align-content: flex-start;
+    box-sizing: border-box;
+    width: 100px;
+    height: 260px;
+    padding: 10px;
+    gap: 12px 8px;
+  }
+  .column > div { flex: 0 0 calc(50% - 0.5em); font-size: 12px; width: 24px; background: coral; }
+  #auto-width { width: auto; }
+  #indefinite { flex-direction: column; gap: 0; }
+  #indefinite > div { font-size: 14px; min-height: 0; background: skyblue; }
+  #indefinite > :first-child { flex: 0 0 calc(50% - 6px); }
+  #indefinite > :last-child { flex: 0 0 calc(2em - 4px); }
+</style>
+<section class="row" id="shorthand"><div></div><div></div><div></div></section>
+<section class="row" id="longhand"><div></div><div></div><div></div></section>
+<section class="row" id="reverse"><div></div><div></div><div></div></section>
+<section class="column" id="columns"><div></div><div></div><div></div></section>
+<section class="column" id="one-column"><div></div></section>
+<section id="indefinite"><div><div style="height:24px"></div></div><div></div></section>
+<article style="width:100px"><section class="column" id="auto-width"><div></div><div></div><div></div></section></article>
+<pre id="result"></pre>
+<script>
+function check(id, expected) {
+  var box = document.getElementById(id);
+  var bounds = box.getBoundingClientRect();
+  var actual = bounds.width + ',' + bounds.height;
+  for (var i = 0; i < box.children.length; i++) {
+    var item = box.children[i].getBoundingClientRect();
+    actual += ' ' + [item.left - bounds.left, item.top - bounds.top, item.width, item.height].join(',');
+  }
+  return actual === expected ? '' : id + ': expected ' + expected + '; got ' + actual + '\n';
+}
+var errors =
+    check('shorthand', '240,56 0,0,114,24 126,0,114,24 0,32,114,24')
+  + check('longhand',  '240,56 0,0,114,24 126,0,114,24 0,32,114,24')
+  + check('reverse',   '240,100 0,76,112,24 124,76,112,24 0,44,112,24')
+  + check('columns',   '100,260 66,10,24,114 66,136,24,114 34,10,24,114')
+  + check('one-column','100,260 66,10,24,114')
+  + check('auto-width', '100,260 66,10,24,114 66,136,24,114 34,10,24,114')
+  + check('indefinite','240,48 0,0,240,24 0,24,240,24');
+var result = errors ? 'FAIL\n' + errors : 'PASS flex geometry';
+document.getElementById('result').textContent = result;
+console.log(result);
+</script>

@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Grid masthead geometry</title>
+<style>
+  body { margin: 0; }
+  .highlights { position: relative; padding: 8px 10px; }
+  .tiles { display: grid; grid-template-columns: repeat(2, 1fr); }
+  .tiles > i { height: 90px; }
+  .overlay { position: absolute; top: 0; right: 10px; width: 40px; height: 100%;
+    display: flex; justify-content: end; align-items: center; }
+  .overlay > i { width: 20px; height: 20px; }
+  nav { display: grid; grid-template-columns: 20px 1fr 20px; grid-template-rows: auto auto;
+    width: 340px; }
+  #narrow { width: 260px; }
+  nav > * { grid-column: 2; }
+  .wordmark { grid-row: 1; justify-self: end; display: flex; }
+  .wordmark svg { display: block; width: 90px; }
+  .links { grid-row: 2; align-self: end; }
+  .link-list { display: flex; width: fit-content; gap: 8px; }
+  .link-list > i { width: 30px; height: 24px; }
+  .link-list > i + i { width: 40px; }
+  .toggle { grid-row: 2; justify-self: end; align-self: end; display: flex;
+    position: relative; right: 7px; bottom: 3px; }
+  .toggle > i { width: 15px; height: 15px; }
+  .subnav { grid-row: 3; }
+  .subnav > i { display: block; margin-top: 12px; height: 10px; }
+</style>
+<header>
+  <div class="highlights"><div class="tiles"><i></i><i></i></div><span><span class="overlay"><i></i></span></span></div>
+  <nav id="wide">
+    <div class="wordmark"><svg viewBox="0 0 90 30"><rect width="90" height="30"/></svg></div>
+    <div class="links"><div class="link-list"><i></i><i></i></div></div>
+    <div class="toggle"><i></i></div><div class="subnav"><i></i></div>
+  </nav>
+  <nav id="narrow">
+    <div class="wordmark"><svg viewBox="0 0 90 30"><rect width="90" height="30"/></svg></div>
+    <div class="links"><div class="link-list"><i></i><i></i></div></div>
+    <div class="toggle"><i></i></div><div class="subnav"><i></i></div>
+  </nav>
+</header>
+<script>
+  function check(sel, left, top, width, height) {
+    var r = document.querySelector(sel).getBoundingClientRect();
+    var ok = r.left === left && r.top === top && r.width === width && r.height === height;
+    console.log((ok ? 'PASS ' : 'FAIL ') + sel + ': ' + [r.left,r.top,r.width,r.height].join(','));
+  }
+  check('.highlights', 0, 0, document.documentElement.clientWidth, 106);
+  check('.overlay > i', document.documentElement.clientWidth - 30, 43, 20, 20);
+  check('#wide .wordmark svg', 230, 106, 90, 30);
+  check('#wide .link-list', 20, 136, 78, 24);
+  check('#wide .toggle', 298, 142, 15, 15);
+  check('#wide .subnav', 20, 160, 300, 22);
+  check('#narrow .wordmark svg', 150, 182, 90, 30);
+  check('#narrow .link-list', 20, 212, 78, 24);
+  check('#narrow .toggle', 218, 218, 15, 15);
+  check('#narrow .subnav', 20, 236, 220, 22);
+</script>

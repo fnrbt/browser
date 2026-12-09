@@ -35,6 +35,8 @@ let main args =
     elif args = [| "--lowir-optimize-test" |] then
         Js.Runtime.FSharpRuntimeBuiltins.install ()
         TestCps.LowIROptimizeTests.runAll ()
+    elif args = [| "--current-stack-module-test" |] then
+        TestCps.FunConvTests.runCurrentStackModuleEntry ()
     elif args |> Array.contains "--cfg-assembly-bench" then
         TestCps.CfgAssemblyTests.bench ()
         0

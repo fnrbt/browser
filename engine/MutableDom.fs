@@ -38,6 +38,7 @@ type ControlState = {
     /// is what the user's edit left, before sanitization (badInput).
     mutable UserEdited: bool
     mutable Raw: string
+    mutable TextSelection: (int * int * string) option
     /// A checkbox's indeterminate IDL attribute.
     mutable Indeterminate: bool
     /// A file input's selected file names, for its rendering (the FileList itself is the DOM's).
@@ -53,6 +54,9 @@ type MutationHooks = {
     mutable childrenChanged: (DomNode -> DomNode list -> DomNode list -> unit) option
     /// None for character data, Some name for an attribute.
     mutable valueChanged: (DomNode -> string option -> unit) option
+    mutable stylesheetChanged: (DomNode -> unit) option
+    /// Only worlds that have handed a style sheet to script need to detach sheets on removal.
+    mutable activeInlineSheets: int
     /// Selector inputs that can change without an attribute or child-list mutation.
     mutable selectorStateVersion: int
 }
@@ -82,6 +86,7 @@ and [<Browser.SharedJsObject>] DomNode = {
     mutable focusedDescendants: int
     mutable shadowRoot: DomNode option
     mutable shadowStyles: obj option
+    mutable inlineSheet: InlineCssSheet option
     mutable templateContent: DomNode option
     /// On a document: its associated inert template document (HTML "appropriate template
     /// contents owner document"), made when its first template is. On that inert document:
@@ -125,12 +130,28 @@ with
             node.childSnapshot <- children
         node.childSnapshot
 
+and [<Browser.SharedJsObject>] InlineCssSheet = {
+    mutable Owner: DomNode option
+    Rules: ResizeArray<InlineCssRule>
+    mutable RuleList: Browser.JsValue option
+    mutable Text: string option
+    mutable Disabled: bool
+}
+
+and [<Browser.SharedJsObject>] InlineCssRule = {
+    Source: string
+    Kind: int
+    mutable Sheet: InlineCssSheet option
+    mutable Value: Browser.JsValue option
+}
+
 /// DOM nodeType (internal document and fragment containers are not elements).
 let nodeKind (node: DomNode) =
     match node.kind with
     | TextNode _ -> 3
     | CommentNode _ -> 8
     | ElementNode ("#document", _, _, _) -> 9
+    | ElementNode ("#doctype", _, _, _) -> 10
     | ElementNode (("#fragment" | "#shadow-root"), _, _, _) -> 11
     | ElementNode _ -> 1
 
@@ -182,7 +203,8 @@ type NodeFactory = {
 
 let createFactory () =
     { nextId = 1; ownerDocument = None; created = None
-      hooks = { record = None; attributeChanged = None; childrenChanged = None; valueChanged = None; selectorStateVersion = 0 } }
+      hooks = { record = None; attributeChanged = None; childrenChanged = None; valueChanged = None
+                stylesheetChanged = None; activeInlineSheets = 0; selectorStateVersion = 0 } }
 
 let private allocId (f: NodeFactory) =
     let id = f.nextId
@@ -197,15 +219,17 @@ let private finishNode (factory: NodeFactory) (node: DomNode) =
 
 let private normalizeCssPropertyName (prop: string) =
     let text = prop.Trim()
-    let sb = System.Text.StringBuilder(text.Length + 4)
-    for c in text do
-        if System.Char.IsUpper c then
-            if sb.Length > 0 && sb.[sb.Length - 1] <> '-' then
-                sb.Append('-') |> ignore
-            sb.Append(System.Char.ToLowerInvariant c) |> ignore
-        else
-            sb.Append(System.Char.ToLowerInvariant c) |> ignore
-    sb.ToString()
+    if text.StartsWith("--") then text
+    else
+        let sb = System.Text.StringBuilder(text.Length + 4)
+        for c in text do
+            if System.Char.IsUpper c then
+                if sb.Length > 0 && sb.[sb.Length - 1] <> '-' then
+                    sb.Append('-') |> ignore
+                sb.Append(System.Char.ToLowerInvariant c) |> ignore
+            else
+                sb.Append(System.Char.ToLowerInvariant c) |> ignore
+        sb.ToString()
 
 let private parseStyleAttr (styleText: string) : Map<string, string> =
     styleText.Split([| ';' |], System.StringSplitOptions.RemoveEmptyEntries)
@@ -245,6 +269,7 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       focusedDescendants = 0
       shadowRoot = None
       shadowStyles = None
+      inlineSheet = None
       templateContent = None
       templateOwner = None
       xmlDocument = false
@@ -286,6 +311,7 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           focusedDescendants = 0
           shadowRoot = None
           shadowStyles = None
+          inlineSheet = None
           templateContent = None
           templateOwner = None
           xmlDocument = false
@@ -353,6 +379,12 @@ let createDocument (f: NodeFactory) : DomNode =
     try createElement f "#document" []
     finally f.ownerDocument <- previous
 
+let documentTypeAttributes name publicId systemId =
+    [ "name", name; "publicId", publicId; "systemId", systemId ]
+
+let createDocumentType (f: NodeFactory) name publicId systemId =
+    createElement f "#doctype" (documentTypeAttributes name publicId systemId)
+
 let createComment (f: NodeFactory) (text: string) : DomNode =
     { id = allocId f
       kind = CommentNode text
@@ -374,6 +406,7 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       focusedDescendants = 0
       shadowRoot = None
       shadowStyles = None
+      inlineSheet = None
       templateContent = None
       templateOwner = None
       xmlDocument = false
@@ -432,6 +465,7 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                focusedDescendants = 0
                shadowRoot = None
                shadowStyles = None
+               inlineSheet = None
                templateContent = None
                templateOwner = None
                xmlDocument = false
@@ -450,9 +484,53 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
 let effectiveChildren (node: DomNode) =
     match node.shadowRoot with
     | Some sr -> sr.children
+    | None when nodeKind node = 9 -> node.children |> List.filter (fun child -> nodeKind child <> 10)
     | None -> node.children
 
 // --- Mutations ---
+
+let attachInlineSheet (node: DomNode) (sheet: InlineCssSheet) =
+    node.inlineSheet <- Some sheet
+    node.hooks.activeInlineSheets <- node.hooks.activeInlineSheets + 1
+
+let private detachInlineSheet (node: DomNode) =
+    match node.inlineSheet with
+    | Some sheet ->
+        sheet.Owner <- None
+        node.inlineSheet <- None
+        node.hooks.activeInlineSheets <- node.hooks.activeInlineSheets - 1
+    | None -> ()
+
+let rec private detachInlineSheets (node: DomNode) =
+    detachInlineSheet node
+    for child in node.children do detachInlineSheets child
+    match node.shadowRoot with
+    | Some root -> detachInlineSheets root
+    | None -> ()
+
+let private clearShadowSheetCache (node: DomNode) =
+    let rec walk (current: DomNode) =
+        match current.kind, current.parent with
+        | ElementNode ("#shadow-root", _, _, _), _ -> current.shadowStyles <- None
+        | _, Some parent -> walk parent
+        | _ -> ()
+    walk node
+
+let private resetInlineSheet (node: DomNode) =
+    match node.kind with
+    | ElementNode ("style", _, _, _) ->
+        detachInlineSheet node
+        clearShadowSheetCache node
+    | _ -> ()
+
+/// CSSOM mutations change the cascade, not DOM text or MutationObserver records.
+let inlineSheetChanged (sheet: InlineCssSheet) =
+    match sheet.Owner with
+    | Some node ->
+        markDirty node
+        clearShadowSheetCache node
+        match node.hooks.stylesheetChanged with Some changed -> changed node | None -> ()
+    | None -> ()
 
 let private valueChanged (node: DomNode) attribute =
     match node.hooks.valueChanged with Some changed -> changed node attribute | None -> ()
@@ -463,6 +541,9 @@ let private notify (node: DomNode) kind attr oldValue added removed prev next =
     | None -> ()
 
 let private notifyChildren (parent: DomNode) added removed prev next =
+    resetInlineSheet parent
+    if parent.hooks.activeInlineSheets > 0 then
+        for child in removed do detachInlineSheets child
     match parent.hooks.childrenChanged with Some changed -> changed parent added removed | None -> ()
     notify parent "childList" None None added removed prev next
 
@@ -474,6 +555,7 @@ let setCharacterData (node: DomNode) (text: string) =
     match node.kind with
     | TextNode previous ->
         node.kind <- TextNode text
+        match node.parent with Some parent -> resetInlineSheet parent | None -> ()
         markDirty node
         valueChanged node None
         if node.hooks.record.IsSome then
@@ -504,15 +586,25 @@ let private syncControlAttribute (node: DomNode) (key: string) (present: bool) =
 let setAttribute (node: DomNode) (key: string) (value: string) =
     match node.kind with
     | ElementNode (tag, attrs, styles, listeners) ->
-        let nextStyles =
-            if key.Equals("style", System.StringComparison.OrdinalIgnoreCase) then parseStyleAttr value
-            else styles
-        node.kind <- ElementNode (tag, Map.add key value attrs, nextStyles, listeners)
+        let previous = Map.tryFind key attrs
+        // Keep the same-value setter effects of resource and control attributes.
+        let inlineStyle = key.Equals("style", System.StringComparison.OrdinalIgnoreCase)
+        let unchanged = (inlineStyle || key.StartsWith("data-", System.StringComparison.Ordinal)) && previous = Some value
+        if not unchanged then
+            let nextStyles =
+                if inlineStyle then parseStyleAttr value
+                else styles
+            node.kind <- ElementNode (tag, Map.add key value attrs, nextStyles, listeners)
+        if key = "type" then resetInlineSheet node
+        elif key = "media" && tag = "style" then clearShadowSheetCache node
         syncControlAttribute node key true
-        markDirty node
-        valueChanged node (Some key)
+        // An equal write still queues a mutation record and calls attribute
+        // hooks, but leaves every style/geometry input unchanged.
+        if not unchanged then
+            markDirty node
+            valueChanged node (Some key)
         if node.hooks.record.IsSome then
-            notify node "attributes" (Some key) (Map.tryFind key attrs) [] [] None None
+            notify node "attributes" (Some key) previous [] [] None None
         match node.hooks.attributeChanged with
         | Some changed -> changed node key (Some value)
         | None -> ()
@@ -527,6 +619,8 @@ let removeAttribute (node: DomNode) (key: string) =
             let nextStyles =
                 if key.Equals("style", System.StringComparison.OrdinalIgnoreCase) then Map.empty else styles
             node.kind <- ElementNode (tag, Map.remove key attrs, nextStyles, listeners)
+            if key = "type" then resetInlineSheet node
+            elif key = "media" && tag = "style" then clearShadowSheetCache node
             syncControlAttribute node key false
             markDirty node
             valueChanged node (Some key)
@@ -541,20 +635,27 @@ let setStyle (node: DomNode) (prop: string) (value: string) =
     match node.kind with
     | ElementNode (tag, attrs, styles, listeners) ->
         let normProp = normalizeCssPropertyName prop
-        let mergedStyles =
+        let inlineStyles =
             match Map.tryFind "style" attrs with
-            | Some inlineStyle -> parseStyleAttr inlineStyle |> Map.add normProp value
-            | None -> Map.add normProp value styles
-        let styleText = formatStyleAttr mergedStyles
-        let attrsWithStyle = Map.add "style" styleText attrs
-        node.kind <- ElementNode (tag, attrsWithStyle, mergedStyles, listeners)
-        markDirty node
-        valueChanged node (Some "style")
-        if node.hooks.record.IsSome then
-            notify node "attributes" (Some "style") (Map.tryFind "style" attrs) [] [] None None
-        match node.hooks.attributeChanged with
-        | Some changed -> changed node "style" (Some styleText)
-        | None -> ()
+            | Some inlineStyle -> parseStyleAttr inlineStyle
+            | None -> styles
+        // CSSOM setProperty(name, "") and removeProperty both drop the declaration.
+        // An empty custom property is still defined and suppresses var()'s fallback.
+        if value <> "" || Map.containsKey normProp inlineStyles then
+            let mergedStyles =
+                if value = "" then Map.remove normProp inlineStyles
+                else Map.add normProp value inlineStyles
+            let styleText = formatStyleAttr mergedStyles
+            let previous = Map.tryFind "style" attrs
+            if previous <> Some styleText then
+                node.kind <- ElementNode (tag, Map.add "style" styleText attrs, mergedStyles, listeners)
+                markDirty node
+                valueChanged node (Some "style")
+            if node.hooks.record.IsSome then
+                notify node "attributes" (Some "style") previous [] [] None None
+            match node.hooks.attributeChanged with
+            | Some changed -> changed node "style" (Some styleText)
+            | None -> ()
     | _ -> ()
 
 let addEventListener (node: DomNode) (eventType: string) (callbackId: int) =
@@ -879,6 +980,7 @@ let private sanitize (node: DomNode) (value: string) =
         | "datetime-local" -> defaultArg (normalizedLocalDateTime value) ""
         | "color" -> defaultArg (simpleColor value) "#000000"
         | _ -> value
+    elif isHtmlControl node "textarea" then value.Replace("\r\n", "\n").Replace("\r", "\n")
     else value
 
 /// The value a reset gives a control: a textarea's child text content, an input's value
@@ -905,7 +1007,7 @@ let private controlState (node: DomNode) =
         let c = { Value = ""; DirtyValue = false
                   Checked = (getAttribute node "checked").IsSome; DirtyChecked = false
                   Selected = (getAttribute node "selected").IsSome; DirtySelected = false
-                  UserEdited = false; Raw = ""; Indeterminate = false; FileNames = [] }
+                  UserEdited = false; Raw = ""; TextSelection = None; Indeterminate = false; FileNames = [] }
         node.control <- Some c
         c
 
@@ -951,6 +1053,7 @@ let setControlValue (node: DomNode) (value: string) =
     if not c.DirtyValue || c.Value <> value then
         c.Value <- value
         c.DirtyValue <- true
+        c.TextSelection <- Some (value.Length, value.Length, "none")
         controlChanged node
 
 /// A user edit: the value (sanitized) and its dirty flag, and what the user entered.
@@ -969,6 +1072,20 @@ let controlEditText (node: DomNode) =
     match node.control with
     | Some c when c.UserEdited -> c.Raw
     | _ -> controlValue node
+
+let controlSelection (node: DomNode) =
+    let length = (controlEditText node).Length
+    match node.control |> Option.bind (fun c -> c.TextSelection) with
+    | Some (start, finish, direction) -> min start length, min finish length, direction
+    // Focused text controls previously edited at their end; preserve that initial caret.
+    | None -> length, length, "none"
+
+let setControlSelection (node: DomNode) start finish direction =
+    let length = (controlEditText node).Length
+    let finish = max 0 (min finish length)
+    let start = max 0 (min start finish)
+    let direction = if direction = "forward" || direction = "backward" then direction else "none"
+    (controlState node).TextSelection <- Some (start, finish, direction)
 
 /// Whether the value was last changed by a user edit (and the text the user entered).
 let userEditedText (node: DomNode) : string option =
@@ -1030,7 +1147,7 @@ let resetControlState (node: DomNode) =
 let copyControlState (source: DomNode) (copy: DomNode) =
     match source.control with
     | Some c when isHtmlControl source "input" || isHtmlControl source "textarea" ->
-        copy.control <- Some { c with Selected = (getAttribute copy "selected").IsSome; DirtySelected = false; FileNames = [] }
+        copy.control <- Some { c with Selected = (getAttribute copy "selected").IsSome; DirtySelected = false; FileNames = []; TextSelection = None }
     | _ -> ()
 
 /// The attributes the renderer sees: a control's value (when dirty) and checkedness in place
@@ -1077,12 +1194,16 @@ let getEventListeners (node: DomNode) (eventType: string) : int list =
 
 // --- Interactive State Management ---
 
-/// Set hover state on a node (marks as dirty if changed)
-let setHovered (node: DomNode) (hovered: bool) =
-    if node.interactiveState.IsHovered <> hovered then
+/// Change selector state separately from the caller's decision to dirty layout.
+let updateHovered (node: DomNode) (hovered: bool) =
+    if node.interactiveState.IsHovered = hovered then false
+    else
         node.interactiveState.IsHovered <- hovered
         node.hooks.selectorStateVersion <- node.hooks.selectorStateVersion + 1
-        markDirty node
+        true
+
+let setHovered node hovered =
+    if updateHovered node hovered then markDirty node
 
 /// Set focus state on a node (marks as dirty if changed)
 let setFocused (node: DomNode) (focused: bool) =
@@ -1095,12 +1216,15 @@ let setFocused (node: DomNode) (focused: bool) =
         | _ -> ()
         markDirty node
 
-/// Set active state on a node (marks as dirty if changed)
-let setActive (node: DomNode) (active: bool) =
-    if node.interactiveState.IsActive <> active then
+let updateActive (node: DomNode) (active: bool) =
+    if node.interactiveState.IsActive = active then false
+    else
         node.interactiveState.IsActive <- active
         node.hooks.selectorStateVersion <- node.hooks.selectorStateVersion + 1
-        markDirty node
+        true
+
+let setActive node active =
+    if updateActive node active then markDirty node
 
 /// Clear all hover states in the tree
 let rec clearAllHover (node: DomNode) =
@@ -1150,6 +1274,38 @@ let rec getTextContent (node: DomNode) : string =
             match c.kind with
             | CommentNode _ -> ""  // DOM spec: Element.textContent skips comments
             | _ -> getTextContent c) |> String.concat ""
+
+let isCssStyleType (value: string option) =
+    match value with
+    | None | Some "" -> true
+    | Some text -> text.Equals("text/css", System.StringComparison.OrdinalIgnoreCase)
+
+let isCssStyleElement (node: DomNode) =
+    match node.kind with
+    | ElementNode ("style", attrs, _, _) -> isCssStyleType (Map.tryFind "type" attrs)
+    | _ -> false
+
+/// HTML uses child text content, not the sheet's mutable rule list or descendant text.
+let styleElementSource (node: DomNode) =
+    match node.firstChild with
+    | None -> ""
+    | Some child when child.nextSibling.IsNone ->
+        match child.kind with TextNode text -> text | _ -> ""
+    | _ -> node.children |> List.choose (fun child -> match child.kind with TextNode text -> Some text | _ -> None) |> String.concat ""
+
+let inlineStyleText (node: DomNode) =
+    if not (isCssStyleElement node) then None
+    else
+        match node.inlineSheet with
+        | None -> Some (styleElementSource node)
+        | Some sheet when sheet.Disabled -> None
+        | Some sheet ->
+            match sheet.Text with
+            | Some text -> Some text
+            | None ->
+                let text = sheet.Rules |> Seq.map (fun rule -> rule.Source) |> String.concat "\n"
+                sheet.Text <- Some text
+                sheet.Text
 
 /// Get next sibling of a node
 let getNextSibling (node: DomNode) : DomNode option =
@@ -1268,6 +1424,7 @@ and serializeNode (node: DomNode) : string =
     match node.kind with
     | TextNode text -> htmlEscapeText text
     | CommentNode text -> sprintf "<!--%s-->" text
+    | ElementNode ("#doctype", attrs, _, _) -> "<!DOCTYPE " + attrs.["name"] + ">"
     | ElementNode (tag, attrs, _, _) ->
         let attrStr =
             attrs |> Map.toList |> List.map (fun (k, v) ->

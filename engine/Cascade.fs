@@ -18,10 +18,14 @@ type SiblingContext = {
     TagName: string         // Tag name for type-based matching
 }
 
+/// Position and adjacent lists at one level of ancestry. The lists are shared
+/// with the traversal, not rebuilt when a selector crosses a combinator.
+type AncestorSiblings = SiblingContext option * Element list * Element list
+
 /// Context for combinator selector matching
 type MatchContext = {
     Ancestors: Element list           // List of ancestors, closest first
-    AncestorSiblingCtxs: SiblingContext option list  // Each ancestor's sibling position, parallel to Ancestors (for structural pseudos left of a combinator, e.g. `tr:nth-child(even) td`)
+    AncestorSiblingCtxs: AncestorSiblings list // Parallel to Ancestors, nearest first
     PrecedingSiblings: Element list   // List of preceding siblings, closest first
     FollowingSiblings: Element list   // List of following siblings, nearest first (for :has(+/~ sel))
     SiblingCtx: SiblingContext option // Sibling position info
@@ -119,6 +123,7 @@ type IndexedStylesheet = {
     /// Longhands before selector matching. Order is relative to the original declaration
     /// block; specificity, layer, origin and absolute order are supplied by the match.
     PreparedDeclarations: System.Collections.Generic.Dictionary<obj, MatchedDecl list>
+    ScrollbarRules: System.Collections.Generic.Dictionary<obj, (Selector * Selector) list * (int * Declaration) list>
     /// Rules with RuleIndex < UaRuleCount are user-agent origin. The following UserRuleCount
     /// rules are user origin; remaining rules are author origin.
     UaRuleCount: int
@@ -417,6 +422,20 @@ let private originForRuleIndex uaRuleCount userRuleCount ruleIndex =
 // A top-level item's declarations and its nested rules share this source-order range.
 let private itemOrderStride = 100000
 
+let rec private pseudoElementSubject pseudoElem = function
+    | WithPseudoElement (subject, pe) when pe = pseudoElem -> Some subject
+    | Combined (left, comb, right) ->
+        pseudoElementSubject pseudoElem right |> Option.map (fun subject -> Combined (left, comb, subject))
+    | _ -> None
+
+let private scrollbarRule (rule: CssParser.Rule) =
+    let selectors = rule.Selectors |> List.choose (fun sel -> pseudoElementSubject WebKitScrollbar sel |> Option.map (fun subject -> sel, subject))
+    if selectors.IsEmpty then None
+    else
+        let declarations =
+            rule.Declarations |> List.indexed |> List.filter (fun (_, decl) -> decl.Property = "display")
+        if declarations.IsEmpty then None else Some (selectors, declarations)
+
 let private buildStylesheetIndex (prepareRule: CssParser.Rule -> MatchedDecl list) prepareBase (stylesheet: StyleSheet) (uaRuleCount: int) (userRuleCount: int) : IndexedStylesheet =
     let mutable byId = Map.empty<string, IndexedRule list>
     let mutable byClass = Map.empty<string, IndexedRule list>
@@ -430,10 +449,16 @@ let private buildStylesheetIndex (prepareRule: CssParser.Rule -> MatchedDecl lis
     let customProperties = extractCustomPropertyRegistrations stylesheet
     let mutable ruleIndex = 0
     let prepared = System.Collections.Generic.Dictionary<obj, MatchedDecl list>(HashIdentity.Reference)
+    let scrollbarRules = System.Collections.Generic.Dictionary<obj, (Selector * Selector) list * (int * Declaration) list>(HashIdentity.Reference)
     let rec prepareItem item =
         match item with
         | CssParser.NormalRule rule ->
-            if not (prepared.ContainsKey(box rule)) then prepared.[box rule] <- prepareRule rule
+            let key = box rule
+            if not (prepared.ContainsKey key) then
+                prepared.[key] <- prepareRule rule
+                match scrollbarRule rule with
+                | Some scrollbar -> scrollbarRules.[key] <- scrollbar
+                | None -> ()
         | CssParser.MediaRule mr -> List.iter prepareItem mr.Items
         | CssParser.SupportsRule sr -> List.iter prepareItem sr.Items
         | CssParser.LayerRule lr -> List.iter prepareItem lr.Items
@@ -448,8 +473,12 @@ let private buildStylesheetIndex (prepareRule: CssParser.Rule -> MatchedDecl lis
             // These arms have no keyed bucket. Every ordinary element matches with
             // exactly zero specificity; pseudo-element matching still uses Universal.
             let hoist =
+                not (scrollbarRules.ContainsKey(box rule)) &&
                 List.exists (function CssParser.Universal -> true | _ -> false) rule.Selectors &&
-                (rule.Selectors |> List.forall (function CssParser.Universal | CssParser.WithPseudoElement (CssParser.Universal, _) -> true | _ -> false))
+                (rule.Selectors |> List.forall (function
+                    | CssParser.Universal -> true
+                    | CssParser.WithPseudoElement (CssParser.Universal, _) -> true
+                    | _ -> false))
             if hoist then
                 let origin = originForRuleIndex uaRuleCount userRuleCount ruleIndex
                 for d in prepared.[box rule] do
@@ -511,6 +540,7 @@ let private buildStylesheetIndex (prepareRule: CssParser.Rule -> MatchedDecl lis
         OtherRules = List.rev otherRules
         CustomProperties = customProperties
         PreparedDeclarations = prepared
+        ScrollbarRules = scrollbarRules
         UaRuleCount = uaRuleCount
         UserRuleCount = userRuleCount
     }
@@ -1124,6 +1154,72 @@ let private hasClassToken (classes: string) (token: string) =
             else search (i+1)
     token.Length > 0 && search 0
 
+/// Necessary subject keys of rules that can read the subject's pointer state.
+/// Ancestor and sibling combinators match their left operand without this
+/// state (see matches), whereas functional pseudos can pass it on.
+let pointerStateDependencies (sheet: StyleSheet) =
+    let rec reads relative state selector =
+        match selector with
+        | Combined (left, _, subject) -> reads relative state subject || (relative && reads relative state left)
+        | Compound (a, b) -> reads relative state a || reads relative state b
+        | WithPseudoElement (s, _) | WithAttribute (s, _, _, _) -> reads relative state s
+        | WithPseudoClass (s, p) ->
+            p = state || reads relative state s ||
+            (match p with
+             | Is xs | Where xs | Not xs -> List.exists (reads relative state) xs
+             | Has xs -> List.exists (snd >> reads true state) xs
+             | _ -> false)
+        | _ -> false
+    let rec unsupportedSubject = function
+        | WithPseudoElement (_, UnknownPseudoElement _) -> true
+        | WithPseudoElement (s, _) | WithPseudoClass (s, _) | WithAttribute (s, _, _, _)
+        | Combined (_, _, s) -> unsupportedSubject s
+        | Compound (a, b) -> unsupportedSubject a || unsupportedSubject b
+        | _ -> false
+    let mutable hover = Set.empty
+    let mutable active = Set.empty
+    let add selector =
+        if not (unsupportedSubject selector) then
+            if reads false Hover selector then
+                for key in getSelectorKeys selector do hover <- Set.add key hover
+            if reads false Active selector then
+                for key in getSelectorKeys selector do active <- Set.add key active
+    let rec visit = function
+        | NormalRule rule -> List.iter add rule.Selectors
+        | MediaRule rule -> List.iter visit rule.Items
+        | SupportsRule rule -> List.iter visit rule.Items
+        | LayerRule rule -> List.iter visit rule.Items
+        | ContainerRule rule -> List.iter visit rule.Items
+        | ScopeRule rule ->
+            // Boundaries can affect subjects other than the boundary element.
+            for boundary in [rule.Root; rule.Limit] do
+                match Option.bind CssParser.tryParseSelectorList boundary with
+                | Some selectors ->
+                    if List.exists (reads true Hover) selectors then hover <- Set.add UniversalKey hover
+                    if List.exists (reads true Active) selectors then active <- Set.add UniversalKey active
+                | None -> ()
+            List.iter visit rule.Items
+        | _ -> ()
+    List.iter visit sheet
+    hover, active
+
+let pointerStateMayAffect (keys: Set<SelectorKey>) (node: MutableDom.DomNode) =
+    match node.kind with
+    | MutableDom.ElementNode (tag, attrs, _, _) when MutableDom.nodeKind node = 1 && not keys.IsEmpty ->
+        if Set.contains UniversalKey keys || Set.contains (TagKey (tag.ToLowerInvariant())) keys then true
+        else
+            // Match HTML attribute names case-insensitively, including names
+            // introduced by a namespace-aware DOM operation.
+            let named name matches =
+                Map.exists (fun k v ->
+                    (k = name || (node.namespaceKind = Dom.HTML &&
+                                  System.String.Equals(k, name, System.StringComparison.OrdinalIgnoreCase))) &&
+                    matches v) attrs
+            named "id" (fun id -> Set.contains (IdKey id) keys) ||
+            named "class" (fun value ->
+                keys |> Set.exists (function ClassKey cls -> hasClassToken value cls | _ -> false))
+    | _ -> false
+
 /// Check if a simple selector matches element (for :is()/:where()/:not() arguments).
 /// siblingCtx/matchCtx carry the subject element's structural position so structural
 /// pseudo-classes (:nth-child, :first-child, :empty, :root, …) work inside these
@@ -1305,7 +1401,7 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                                 }
                             let childMatchCtx =
                                 { Ancestors = parent :: parentMatchCtx.Ancestors
-                                  AncestorSiblingCtxs = parentSiblingCtx :: parentMatchCtx.AncestorSiblingCtxs
+                                  AncestorSiblingCtxs = (parentSiblingCtx, parentMatchCtx.PrecedingSiblings, parentMatchCtx.FollowingSiblings) :: parentMatchCtx.AncestorSiblingCtxs
                                   PrecedingSiblings = children |> List.take idx |> List.rev
                                   FollowingSiblings = if idx + 1 < children.Length then children |> List.skip (idx + 1) else []
                                   SiblingCtx = childSiblingCtx
@@ -1568,11 +1664,16 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
             match matchCtx with
             | None -> false  // No context, can't match combinators
             | Some ctx ->
-                // Sibling contexts parallel to ctx.Ancestors. Padded with None so a
-                // shorter/absent list never throws; lets structural pseudos (`:nth-child`,
-                // `:first-child`, …) on the left of a combinator resolve against the
-                // ancestor's real position rather than always failing.
-                let ancCtxAt i = ctx.AncestorSiblingCtxs |> List.tryItem i |> Option.flatten
+                let matchAncestor selector anc rest positions =
+                    let position, preceding, following, outer =
+                        match positions with
+                        | (position, before, after) :: tail -> position, before, after, tail
+                        | [] -> None, [], [], []
+                    let parentCtx =
+                        { ctx with Ancestors = rest; AncestorSiblingCtxs = outer
+                                   SiblingCtx = position; PrecedingSiblings = preceding; FollowingSiblings = following
+                                   IsRoot = List.isEmpty rest }
+                    matches anc None position (Some parentCtx) selector
                 let elementTag = function
                     | Dom.Element (tag, _, _, _) -> tag
                     | _ -> ""
@@ -1607,22 +1708,17 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 let matchesParent selector =
                     match ctx.Ancestors with
                     | parent :: grandparents ->
-                        let parentSib = ancCtxAt 0
-                        let parentCtx = Some { ctx with Ancestors = grandparents; AncestorSiblingCtxs = (match ctx.AncestorSiblingCtxs with _ :: r -> r | [] -> []); PrecedingSiblings = []; SiblingCtx = parentSib }
-                        matches parent None parentSib parentCtx selector
+                        matchAncestor selector parent grandparents ctx.AncestorSiblingCtxs
                     | [] -> false
                 match combinator with
                 | CssParser.Descendant ->
                     // Left selector must match some ancestor, passing ancestor context for multi-level
-                    let rec walkAncestors (remaining: Element list) (sibs: SiblingContext option list) =
+                    let rec walkAncestors (remaining: Element list) (sibs: AncestorSiblings list) =
                         match remaining with
                         | [] -> false
                         | anc :: rest ->
-                            let ancSib = match sibs with s :: _ -> s | [] -> None
-                            let restSibs = match sibs with _ :: r -> r | [] -> []
-                            let ancCtx = Some { ctx with Ancestors = rest; AncestorSiblingCtxs = restSibs; PrecedingSiblings = []; SiblingCtx = ancSib }
-                            if matches anc None ancSib ancCtx leftSel then true
-                            else walkAncestors rest restSibs
+                            if matchAncestor leftSel anc rest sibs then true
+                            else walkAncestors rest (match sibs with _ :: r -> r | [] -> [])
                     match leftSel with
                     | Class _ | Id _ | Element _ | Attribute _ ->
                         ctx.Ancestors |> List.exists (fun anc -> matches anc None None None leftSel)
@@ -1729,45 +1825,18 @@ let private svgPresentationProperties =
 let getInlineStyle (elem: Element) : MatchedDecl list =
     match htmlAttr "style" elem with
     | Some styleAttr ->
-        // Parse inline style (property: value; property: value)
-        styleAttr.Split(';')
-        |> Array.mapi (fun i declStr ->
-            // Split on first colon only (values may contain colons in URLs like file://)
-            let colonIdx = declStr.IndexOf(':')
-            if colonIdx > 0 then
-                let name = declStr.Substring(0, colonIdx).Trim()
-                let prop = if name.StartsWith("--") then name else name.ToLowerInvariant()
-                let rawValue = declStr.Substring(colonIdx + 1).Trim()
-                // Detect !important in inline styles
-                let important, value =
-                    let mutable bang = rawValue.Length - 1
-                    while bang >= 0 && rawValue.[bang] <> '!' do bang <- bang - 1
-                    if bang >= 0 && rawValue.Substring(bang + 1).Trim().Equals("important", System.StringComparison.OrdinalIgnoreCase) then
-                        true, rawValue.Substring(0, bang).Trim()
-                    else false, rawValue
-                if prop.Length > 0 && value.Length > 0 then
-                    let parsed = parseValue value
-                    Some {
-                        Property = prop
-                        Value = parsed
-                        Specificity = Specificity.inline_
-                        Order = i
-                        Important = important
-                        LayerOrder = -1
-                        Origin = Author
-                    }
-                else None
-            else None)
-        |> Array.choose id
-        |> Array.toList
+        CssParser.parseInlineDeclarations styleAttr
+        |> List.mapi (fun i decl ->
+            { Property = decl.Property; Value = decl.Value; Specificity = Specificity.inline_
+              Order = i; Important = decl.Important; LayerOrder = -1; Origin = Author })
     | None -> []
 
 let private elementDeclarations elem =
     let inlineDecls = getInlineStyle elem
     match elem with
-    | Dom.Element (_, Dom.SVG, attrs, _) ->
+    | Dom.Element (tag, Dom.SVG, attrs, _) ->
         List.fold (fun decls (name, value) ->
-            if Set.contains name svgPresentationProperties then
+            if Set.contains name svgPresentationProperties || (tag = "svg" && (name = "width" || name = "height")) then
                 { Property = name; Value = parseValue value; Specificity = Specificity.zero
                   Order = -1; LayerOrder = 0; Origin = Author; Important = false } :: decls
             else decls) inlineDecls attrs
@@ -1994,15 +2063,17 @@ let private knownSupportsProperties =
         "display"; "color"; "background-color"; "background"; "background-image"; "background-position"; "background-size"
         "background-repeat"; "background-origin"; "background-clip"; "background-attachment"; "width"; "height"; "margin"; "padding"
         "font-size"; "font-family"; "font-weight"; "font-style"; "line-height"; "text-align"
-        "position"; "top"; "right"; "bottom"; "left"; "z-index"; "overflow"; "scrollbar-gutter"; "scrollbar-color"; "opacity"
+        "position"; "top"; "right"; "bottom"; "left"; "z-index"; "overflow"; "scrollbar-gutter"; "scrollbar-width"; "scrollbar-color"; "opacity"
         "flex"; "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"
         "flex-grow"; "flex-shrink"; "flex-basis"; "order"; "align-self"
         "grid-template-columns"; "grid-template-rows"; "grid-auto-flow"; "grid-column"; "grid-row"; "gap"
+        "grid-column-start"; "grid-column-end"; "grid-row-start"; "grid-row-end"
         "border"; "border-top"; "border-right"; "border-bottom"; "border-left"
         "border-width"; "border-style"; "border-color"; "border-radius"
         "border-top-left-radius"; "border-top-right-radius"; "border-bottom-right-radius"; "border-bottom-left-radius"
         "margin-inline"; "margin-block"; "margin-inline-start"; "margin-inline-end"; "margin-block-start"; "margin-block-end"
         "padding-inline"; "padding-block"; "padding-inline-start"; "padding-inline-end"; "padding-block-start"; "padding-block-end"
+        "inset"; "inset-inline"; "inset-block"; "inset-inline-start"; "inset-inline-end"; "inset-block-start"; "inset-block-end"
         "border-start-start-radius"; "border-start-end-radius"; "border-end-start-radius"; "border-end-end-radius"
         "box-shadow"; "text-shadow"; "transform"; "transition"; "animation"
         "animation-timeline"; "animation-range"; "scroll-timeline"; "view-timeline"
@@ -2034,11 +2105,12 @@ let private allShorthandLonghands =
         "text-align"; "text-align-last"; "text-indent"; "text-overflow"; "white-space"; "word-break"
         "overflow-wrap"; "text-decoration"; "text-decoration-line"; "text-decoration-style"; "text-decoration-color"
         "text-transform"; "letter-spacing"; "word-spacing"; "text-shadow"; "tab-size"; "hyphens"
-        "visibility"; "opacity"; "overflow-x"; "overflow-y"; "scrollbar-gutter"; "scrollbar-color"; "overflow-clip-margin"; "cursor"; "pointer-events"; "resize"; "user-select"
+        "visibility"; "opacity"; "overflow-x"; "overflow-y"; "scrollbar-gutter"; "scrollbar-width"; "scrollbar-color"; "overflow-clip-margin"; "cursor"; "pointer-events"; "resize"; "user-select"
         "list-style-type"; "list-style-position"; "list-style-image"; "content"
         "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"; "align-self"
         "flex-grow"; "flex-shrink"; "flex-basis"; "order"; "gap"; "row-gap"; "column-gap"
-        "grid-template-columns"; "grid-template-rows"; "grid-auto-flow"; "grid-column"; "grid-row"; "grid-area"
+        "grid-template-columns"; "grid-template-rows"; "grid-auto-flow"; "grid-area"
+        "grid-column-start"; "grid-column-end"; "grid-row-start"; "grid-row-end"
         "border-collapse"; "border-spacing"; "table-layout"; "caption-side"; "empty-cells"; "vertical-align"
         "column-count"; "column-width"; "column-gap"; "column-rule-width"; "column-rule-style"; "column-rule-color"
         "object-fit"; "object-position"; "aspect-ratio"; "filter"; "backdrop-filter"; "mix-blend-mode"
@@ -2120,6 +2192,7 @@ let private supportedKeywordValues =
         "vertical-align", Set.ofList ["top"; "middle"; "bottom"; "text-top"; "text-bottom"; "baseline"; "sub"; "super"; "sup"]
         "object-fit", Set.ofList ["fill"; "contain"; "cover"; "none"; "scale-down"]
         "resize", Set.ofList ["none"; "both"; "horizontal"; "vertical"]
+        "scrollbar-width", Set.ofList ["auto"; "thin"; "none"]
         "user-select", Set.ofList ["auto"; "text"; "none"; "all"]
         "pointer-events", Set.ofList ["auto"; "none"; "visiblepainted"; "visiblefill"; "visiblestroke"; "visible"; "painted"; "fill"; "stroke"; "all"; "bounding-box"]
         "mix-blend-mode", Set.ofList ["normal"; "multiply"; "screen"; "overlay"; "darken"; "lighten"; "color-dodge"; "color-burn"; "hard-light"; "soft-light"; "difference"; "exclusion"; "hue"; "saturation"; "color"; "luminosity"]
@@ -2169,9 +2242,26 @@ let private supportsNumberValue allowNegative value =
         | _ -> false
     | _ -> false
 
+// CSS integers may exceed the implementation's range. Saturate rather than
+// wrapping a foreground stacking level into a negative one.
+let private cssInteger (text: string) =
+    let negative = text.StartsWith("-")
+    let mutable i = if negative || text.StartsWith("+") then 1 else 0
+    let mutable valid = i < text.Length
+    // Accumulate negatively so that Int32.MinValue is representable.
+    let limit = if negative then System.Int32.MinValue else -System.Int32.MaxValue
+    let mutable n = 0
+    while valid && i < text.Length do
+        let digit = int text.[i] - int '0'
+        if digit < 0 || digit > 9 then valid <- false
+        elif n < (limit + digit) / 10 then n <- limit
+        else n <- n * 10 - digit
+        i <- i + 1
+    if valid then Some (if negative then n else -n) else None
+
 let private supportsIntegerValue allowNegative (value: string) =
-    match System.Int32.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture) with
-    | true, n -> allowNegative || n >= 0
+    match cssInteger value with
+    | Some n -> allowNegative || n >= 0
     | _ -> false
 
 let private splitTopLevelWhitespace (value: string) =
@@ -2426,6 +2516,7 @@ let private supportsKnownPropertyValue prop value =
             || supportsLengthValue false false value
         | "top" | "right" | "bottom" | "left" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
         | "margin-inline-start" | "margin-inline-end" | "margin-block-start" | "margin-block-end"
+        | "inset-inline-start" | "inset-inline-end" | "inset-block-start" | "inset-block-end"
         | "letter-spacing" | "word-spacing" | "text-indent" | "outline-offset" ->
             value = "auto" || value = "normal" || supportsLengthValue true false value
         | "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
@@ -2436,7 +2527,7 @@ let private supportsKnownPropertyValue prop value =
             value = "normal" || value = "thin" || value = "medium" || value = "thick" || supportsLengthValue false false value
         | "margin" -> supportsLengthList 1 4 true true false value
         | "padding" -> supportsLengthList 1 4 false false false value
-        | "margin-inline" | "margin-block" -> supportsLengthList 1 2 true true false value
+        | "margin-inline" | "margin-block" | "inset-inline" | "inset-block" -> supportsLengthList 1 2 true true false value
         | "padding-inline" | "padding-block" -> supportsLengthList 1 2 false false false value
         | "border-width" -> supportsTokenList 1 4 supportsBorderWidthValue value
         | "border-style" -> supportsTokenList 1 4 supportsBorderStyleValue value
@@ -2476,7 +2567,7 @@ let rec evaluateSupportsCondition (condition: string) : bool =
     let c = condition.Trim()
     // Handle "not (...)"
     if c.StartsWith("not ") || c.StartsWith("not(") then
-        not (evaluateSupportsCondition (c.Substring(3).Trim().TrimStart('(').TrimEnd(')')))
+        not (evaluateSupportsCondition (stripBalancedOuterParens (c.Substring(3))))
     // Handle "(...) and (...)" / "(...) or (...)"
     elif c.Contains(") and (") then
         c.Split(") and (", System.StringSplitOptions.RemoveEmptyEntries)
@@ -2698,26 +2789,35 @@ let private preparedRuleDeclarations (indexed: IndexedStylesheet) origin orderBa
     |> List.map (fun d ->
         { d with Order = orderBase + d.Order; Origin = origin; Specificity = spec; LayerOrder = layerOrder })
 
+// This pseudo-element styles a platform control, not the originating element or a
+// generated box. Cascade its display separately, with the original selector weight.
+let private scrollbarDisplayProperty = "\u0002scrollbar-display"
+
+let private scrollbarDeclarations origin orderBase layerOrder predicate (selectors, decls) =
+    let mutable specificityOfMatch = None
+    for selector, subject in selectors do
+        if predicate subject then
+            let spec = specificity selector
+            specificityOfMatch <- Some (match specificityOfMatch with Some current -> Specificity.max current spec | None -> spec)
+    match specificityOfMatch with
+    | Some spec ->
+        decls |> List.map (fun (i, (decl: Declaration)) ->
+            { Property = scrollbarDisplayProperty; Value = decl.Value; Important = decl.Important; Order = orderBase + i
+              Origin = origin; Specificity = spec; LayerOrder = layerOrder })
+    | None -> []
+
 /// Match stylesheet rules against element (with optional interactive state and sibling context)
 let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) : MatchedDecl list =
     let collectRuleDecls orderBase (rule: CssParser.Rule) =
-        let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
-        match matched with
-        | Some selector ->
-            let spec = specificity selector
-            let origin = originForRuleIndex documentUaRuleCount documentUserRuleCount (orderBase / 1000)
-            rule.Declarations
-            |> List.mapi (fun declIdx decl ->
-                {
-                    Property = decl.Property
-                    Value = decl.Value
-                    Specificity = spec
-                    Order = orderBase + declIdx
-                    Important = decl.Important
-                    LayerOrder = -1
-                    Origin = origin
-                })
-        | None -> []
+        let predicate = matches elem interactiveState siblingCtx matchCtx
+        let origin = originForRuleIndex documentUaRuleCount documentUserRuleCount (orderBase / 1000)
+        let ordinary =
+            match rule.Selectors |> List.tryFind predicate with
+            | Some selector -> rawRuleDeclarations origin orderBase -1 (specificity selector) rule
+            | None -> []
+        match scrollbarRule rule with
+        | Some scrollbar -> ordinary @ scrollbarDeclarations origin orderBase -1 predicate scrollbar
+        | None -> ordinary
     collectLayeredStyleDecls viewportWidth viewportHeight collectRuleDecls stylesheet
 
 /// Recursively collect declarations from indexed conditional/group rules while carrying
@@ -2981,9 +3081,15 @@ let private matchRulesIndexedUsing trace declarations universal (indexed: Indexe
             match trace with
             | None -> rule.Selectors |> List.tryFind predicate
             | Some t -> traceCandidate t source orderBase rule elemId elemClasses elemTag predicate
-        match matched with
-        | Some selector -> declarations origin orderBase layerOrder (specificity selector) rule
-        | None -> []
+        let ordinary =
+            match matched with
+            | Some selector -> declarations origin orderBase layerOrder (specificity selector) rule
+            | None -> []
+        if indexed.ScrollbarRules.Count = 0 then ordinary
+        else
+            match indexed.ScrollbarRules.TryGetValue(box rule) with
+            | true, scrollbar -> ordinary @ scrollbarDeclarations origin orderBase layerOrder predicate scrollbar
+            | _ -> ordinary
 
     // Collect candidate rules from relevant buckets (avoiding duplicates)
     let seen = System.Collections.Generic.HashSet<int>()
@@ -3055,7 +3161,21 @@ let matchRulesIndexed (indexed: IndexedStylesheet) elem interactiveState sibling
     matchRulesIndexedUsing None rawRuleDeclarations indexed.Universal indexed elem interactiveState siblingCtx matchCtx viewportWidth viewportHeight containers
 
 /// Expand CSS shorthand properties
-let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
+let private retainUrlBase baseUrl value =
+    match value with
+    | Var _ -> WithUrlBase (baseUrl, value)
+    | Keyword text when text.Contains("var(") -> WithUrlBase (baseUrl, value)
+    | _ -> value
+
+let private atUrlBase baseUrl (decl: MatchedDecl) =
+    let value = retainUrlBase baseUrl decl.Value
+    if obj.ReferenceEquals(value, decl.Value) then decl else { decl with Value = value }
+
+let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
+    match decl.Value with
+    | WithUrlBase (baseUrl, value) ->
+        expandShorthand { decl with Value = value } |> List.map (atUrlBase baseUrl)
+    | _ ->
     // A CSS-wide keyword (inherit/initial/unset/revert) on a shorthand applies to every
     // one of its longhands (CSS Cascade §7.3). Expand it directly so computeStyle resolves
     // each longhand; non-shorthands keep the keyword and are resolved as-is.
@@ -3067,8 +3187,10 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         match decl.Property with
         | "margin" -> Some ["margin-top"; "margin-right"; "margin-bottom"; "margin-left"]
         | "padding" -> Some ["padding-top"; "padding-right"; "padding-bottom"; "padding-left"]
-        | "margin-inline" | "margin-block" | "padding-inline" | "padding-block" ->
+        | "margin-inline" | "margin-block" | "padding-inline" | "padding-block" | "inset-inline" | "inset-block" ->
             Some [decl.Property + "-start"; decl.Property + "-end"]
+        | "inset" -> Some ["top"; "right"; "bottom"; "left"]
+        | "grid-column" | "grid-row" -> Some [decl.Property + "-start"; decl.Property + "-end"]
         | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius"
         | "border-start-start-radius" | "border-start-end-radius" | "border-end-start-radius" | "border-end-end-radius" ->
             Some [decl.Property; decl.Property + "-y"]
@@ -3393,7 +3515,7 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         | [a] -> [{ decl with Value = a }; { decl with Property = decl.Property + "-y"; Value = a }]
         | [a; b] -> [{ decl with Value = a }; { decl with Property = decl.Property + "-y"; Value = b }]
         | _ -> []
-    | "margin-inline" | "margin-block" | "padding-inline" | "padding-block" ->
+    | "margin-inline" | "margin-block" | "padding-inline" | "padding-block" | "inset-inline" | "inset-block" ->
         let values =
             match decl.Value with
             | Keyword s -> splitTopLevelWhitespace s |> List.map CssParser.parseValue
@@ -3446,13 +3568,45 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             { decl with Property = prefix + "-bottom"; Value = bottom }
             { decl with Property = prefix + "-left"; Value = left }
         ]
+    | "grid-column" | "grid-row" ->
+        // <line> [ / <line> ]: the start and end longhands (CSS Grid §8.4). A lone custom ident
+        // is also the end; anything else leaves the end auto. Kept as text: the computed style
+        // joins the two again (gridPlacementOf).
+        let text =
+            match decl.Value with
+            | Keyword v -> Some v
+            | Length (n, "") when floor n = n -> Some (string (int64 n))
+            | _ -> None
+        match text with
+        | Some t ->
+            match t.Split('/') |> Array.map (fun part -> part.Trim()) with
+            | [| a |] ->
+                let isIdent = a <> "auto" && a.Length > 0 && not (System.Char.IsDigit a.[0]) && a.[0] <> '-' && a.[0] <> '+' && not (a.StartsWith "span")
+                [ { decl with Property = decl.Property + "-start"; Value = Keyword a }
+                  { decl with Property = decl.Property + "-end"; Value = Keyword (if isIdent then a else "auto") } ]
+            | [| a; b |] ->
+                [ { decl with Property = decl.Property + "-start"; Value = Keyword a }
+                  { decl with Property = decl.Property + "-end"; Value = Keyword b } ]
+            | _ -> []
+        | None -> []
     | "inset" ->
-        // inset: 10px expands to top, right, bottom, left
+        // inset: 1 to 4 values for top, right, bottom, left (as margin).
+        let values =
+            match decl.Value with
+            | Keyword v -> splitTopLevelWhitespace v |> List.map CssParser.parseValue
+            | value -> [value]
+        let top, right, bottom, left =
+            match values with
+            | [a] -> a, a, a, a
+            | [a; b] -> a, b, a, b
+            | [a; b; c] -> a, b, c, b
+            | [a; b; c; d] -> a, b, c, d
+            | _ -> decl.Value, decl.Value, decl.Value, decl.Value
         [
-            { decl with Property = "top" }
-            { decl with Property = "right" }
-            { decl with Property = "bottom" }
-            { decl with Property = "left" }
+            { decl with Property = "top"; Value = top }
+            { decl with Property = "right"; Value = right }
+            { decl with Property = "bottom"; Value = bottom }
+            { decl with Property = "left"; Value = left }
         ]
     | "gap" ->
         // gap: <row-gap> [<column-gap>]. Two values map row then column; one
@@ -3516,41 +3670,39 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             [{ decl with Property = "container-type"; Value = Keyword (s.Trim()) }]
         | _ -> [decl]
     | "flex" ->
-        // flex shorthand: flex: <grow> [<shrink>] [<basis>]
-        // flex: none → 0 0 auto
-        // flex: auto → 1 1 auto
-        // flex: <number> → <number> 1 0%
-        // flex: <number> <number> → <number> <number> 0%
-        // flex: <number> <number> <length> → <number> <number> <length>
-        let parseFlexValue (v: CssParser.Value) =
-            match v with
-            | CssParser.Keyword "none" ->
-                (CssParser.Length (0.0, ""), CssParser.Length (0.0, ""), CssParser.Keyword "auto")
-            | CssParser.Keyword "auto" ->
-                (CssParser.Length (1.0, ""), CssParser.Length (1.0, ""), CssParser.Keyword "auto")
-            | CssParser.Keyword s when s.Contains(" ") ->
-                let parts = s.Split(' ', System.StringSplitOptions.RemoveEmptyEntries)
-                let grow = CssParser.parseValue parts.[0]
-                if parts.Length >= 3 then
-                    let shrink = CssParser.parseValue parts.[1]
-                    let basis = CssParser.parseValue parts.[2]
-                    (grow, shrink, basis)
-                elif parts.Length = 2 then
-                    // 2nd value is <shrink> if it is a unitless number, else it is the <basis>.
-                    let p1 = parts.[1]
-                    match System.Double.TryParse(p1, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-                    | (true, _) -> (grow, CssParser.parseValue p1, CssParser.Length (0.0, "%"))
-                    | _ -> (grow, CssParser.Length (1.0, ""), CssParser.parseValue p1)
-                else
-                    (grow, CssParser.Length (1.0, ""), CssParser.Length (0.0, "%"))
-            | _ ->
-                (v, CssParser.Length (1.0, ""), CssParser.Length (0.0, "%"))
-        let (grow, shrink, basis) = parseFlexValue decl.Value
-        [
-            { decl with Property = "flex-grow"; Value = grow }
-            { decl with Property = "flex-shrink"; Value = shrink }
-            { decl with Property = "flex-basis"; Value = basis }
-        ]
+        // The basis can be a math function containing whitespace or can appear
+        // before the factors. A bare zero is a basis only after both factors.
+        let zero = Length (0.0, "")
+        let one = Length (1.0, "")
+        let zeroPercent = Length (0.0, "%")
+        let auto = Keyword "auto"
+        let isFactor = function Length (n, "") -> n >= 0.0 | _ -> false
+        let isBasis = function
+            | Length (n, unit) -> n >= 0.0 && (unit <> "" || n = 0.0)
+            | Calc _ | Keyword ("auto" | "content" | "min-content" | "max-content" | "fit-content") -> true
+            | _ -> false
+        let values =
+            match decl.Value with
+            | Keyword s -> splitTopLevelWhitespace s |> List.map CssParser.parseValue
+            | v -> [v]
+        let parts =
+            match values with
+            | [Keyword "none"] -> Some (zero, zero, auto)
+            | [Keyword "auto"] -> Some (one, one, auto)
+            | [g] when isFactor g -> Some (g, one, zeroPercent)
+            | [b] when isBasis b -> Some (one, one, b)
+            | [g; s] when isFactor g && isFactor s -> Some (g, s, zeroPercent)
+            | [g; b] when isFactor g && isBasis b -> Some (g, one, b)
+            | [b; g] when isBasis b && isFactor g -> Some (g, one, b)
+            | [g; s; b] when isFactor g && isFactor s && isBasis b -> Some (g, s, b)
+            | [b; g; s] when isBasis b && isFactor g && isFactor s -> Some (g, s, b)
+            | _ -> None
+        match parts with
+        | Some (grow, shrink, basis) ->
+            [ { decl with Property = "flex-grow"; Value = grow }
+              { decl with Property = "flex-shrink"; Value = shrink }
+              { decl with Property = "flex-basis"; Value = basis } ]
+        | None -> [decl]
     | "flex-flow" ->
         // flex-flow: <flex-direction> || <flex-wrap>, in any order.
         match decl.Value with
@@ -3969,8 +4121,10 @@ let private varShorthandLonghands (prop: string) : string list option =
     | "outline" -> Some [ "outline-width"; "outline-style"; "outline-color" ]
     | "margin" -> Some [ "margin-top"; "margin-right"; "margin-bottom"; "margin-left" ]
     | "padding" -> Some [ "padding-top"; "padding-right"; "padding-bottom"; "padding-left" ]
-    | "margin-inline" | "margin-block" | "padding-inline" | "padding-block" ->
+    | "margin-inline" | "margin-block" | "padding-inline" | "padding-block" | "inset-inline" | "inset-block" ->
         Some [prop + "-start"; prop + "-end"]
+    | "inset" -> Some [ "top"; "right"; "bottom"; "left" ]
+    | "grid-column" | "grid-row" -> Some [ prop + "-start"; prop + "-end" ]
     | "gap" -> Some [ "row-gap"; "column-gap" ]
     | "flex" -> Some [ "flex-grow"; "flex-shrink"; "flex-basis" ]
     | "flex-flow" -> Some [ "flex-direction"; "flex-wrap" ]
@@ -3981,7 +4135,11 @@ let private varShorthandLonghands (prop: string) : string list option =
     | "font" | "list-style" -> leafShorthandLonghands prop
     | _ -> None
 
-let expandShorthandWithReset (decl: MatchedDecl) : MatchedDecl list =
+let rec expandShorthandWithReset (decl: MatchedDecl) : MatchedDecl list =
+    match decl.Value with
+    | WithUrlBase (baseUrl, value) ->
+        expandShorthandWithReset { decl with Value = value } |> List.map (atUrlBase baseUrl)
+    | _ ->
     match varShorthandLonghands decl.Property, valueSourceText decl.Value with
     | Some longhands, Some text when text.Contains("var(") ->
         longhands |> List.map (fun lh -> { decl with Property = lh; Value = Keyword (pendingShorthandMarker + decl.Property + "\u0003" + text) })
@@ -4005,10 +4163,68 @@ let expandShorthandWithReset (decl: MatchedDecl) : MatchedDecl list =
         expanded @ resets
     | _ -> expanded
 
+/// CSS Grid §7.3: each string is a row, and whitespace need not separate a
+/// named cell from a null cell (one or more consecutive dots).
+let private parseGridTemplateAreas tokens =
+    let isName c =
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        || c = '-' || c = '_' || c >= '\u0080'
+    let mutable bounds = Map.empty
+    let mutable columns = 0
+    let mutable row = 1
+    let parseRow (text: string) =
+        let mutable col = 1
+        let mutable pos = 0
+        let mutable valid = true
+        while valid && pos < text.Length do
+            match text.[pos] with
+            | ' ' | '\t' | '\n' | '\r' | '\f' -> pos <- pos + 1
+            | '.' ->
+                while pos < text.Length && text.[pos] = '.' do pos <- pos + 1
+                col <- col + 1
+            | c when isName c ->
+                let start = pos
+                while pos < text.Length && isName text.[pos] do pos <- pos + 1
+                let name = text.Substring(start, pos - start)
+                let rect =
+                    match Map.tryFind name bounds with
+                    | Some (rs, cs, _, ce, count) ->
+                        rs, min cs col, row + 1, max ce (col + 1), count + 1
+                    | None -> row, col, row + 1, col + 1, 1
+                bounds <- Map.add name rect bounds
+                col <- col + 1
+            | _ -> valid <- false
+        if row = 1 then columns <- col - 1
+        row <- row + 1
+        valid && columns > 0 && col - 1 = columns
+    let rec parseRows = function
+        | TWhitespace :: rest -> parseRows rest
+        | TString text :: rest when parseRow text -> parseRows rest
+        | [TEof] -> columns > 0
+        | _ -> false
+    let isRectangle _ (rs, cs, re, ce, count) = count = (re - rs) * (ce - cs)
+    if parseRows tokens && Map.forall isRectangle bounds then Some bounds else None
+
+let rec private isValidGridTemplateAreas value =
+    let rec hasVar = function
+        | TIdent name :: TLParen :: _ when name.ToLowerInvariant() = "var" -> true
+        | _ :: rest -> hasVar rest
+        | [] -> false
+    match value with
+    | WithUrlBase (_, inner) -> isValidGridTemplateAreas inner
+    | Var _ | Keyword ("none" | "inherit" | "initial" | "unset" | "revert" | "revert-layer") -> true
+    | Keyword text ->
+        let tokens = CssParser.tokenize text
+        (parseGridTemplateAreas tokens).IsSome || hasVar tokens
+    | _ -> false
+
 // The second pass expands intermediate shorthands (e.g. border -> border-width -> sides).
 // Pending var() longhands are markers here, not substituted values.
 let private expandDeclarations decls =
-    decls |> List.collect expandShorthandWithReset |> List.collect expandShorthand
+    decls
+    |> List.collect expandShorthandWithReset
+    |> List.collect expandShorthand
+    |> List.filter (fun d -> d.Property <> "grid-template-areas" || isValidGridTemplateAreas d.Value)
 
 
 let private compareInt left right =
@@ -4083,6 +4299,10 @@ let private physicalLogicalProperty rtl (property: string) =
       | "margin-block-end" -> "margin-bottom"
       | "padding-block-start" -> "padding-top"
       | "padding-block-end" -> "padding-bottom"
+      | "inset-inline-start" -> startSide
+      | "inset-inline-end" -> endSide
+      | "inset-block-start" -> "top"
+      | "inset-block-end" -> "bottom"
       | "border-start-start-radius" -> "border-top-" + startSide + "-radius"
       | "border-start-end-radius" -> "border-top-" + endSide + "-radius"
       | "border-end-start-radius" -> "border-bottom-" + startSide + "-radius"
@@ -4105,6 +4325,7 @@ let private cascadeWinners hasLogical (expanded: MatchedDecl list) =
                 let isBoxSide =
                     left.StartsWith("margin-") || left.StartsWith("padding-")
                     || (left.StartsWith("border-") && left.Contains("-radius"))
+                    || left = "left" || left = "right" || left = "top" || left = "bottom"
                 if isBoxSide then
                     [{ d with Property = logicalCascadePrefix + "ltr:" + left }
                      { d with Property = logicalCascadePrefix + "rtl:" + right }]
@@ -4328,6 +4549,7 @@ let initialValues = Map.ofList [
     "stroke-dasharray", Keyword "none"
     "stroke-dashoffset", Length (0.0, "")
     "scrollbar-gutter", Keyword "auto"
+    "scrollbar-width", Keyword "auto"
     "overflow-clip-margin", Length (0.0, "px")
     "transform", Keyword "none"
     "transform-origin", Keyword "50% 50%"
@@ -4347,8 +4569,33 @@ let initialValues = Map.ofList [
     "animation-range", Keyword "normal"
 ]
 
-/// Get element-specific default display value (user-agent stylesheet)
-let getElementDefaultDisplay (tagName: string) : Value =
+/// HTML elements whose default display is block and that the table in `elementDefaultDisplay`
+/// does not name otherwise. First the block-level elements of the HTML Rendering section
+/// (flow content, sections and headings, lists, fieldset, details, frames). Then elements that are not block in the
+/// HTML rendering section but keep the block default they had here, so this table changes
+/// nothing for them: embedded content, whose sizing layout decides by tag (canvas, video,
+/// audio, iframe, object, embed, applet, picture, marquee); `slot` (HTML: contents); and
+/// the elements the UA sheet hides, which matter only to a consumer without that sheet.
+let private htmlBlockDefaultElements = Set.ofList [
+    "html"; "body"; "address"; "blockquote"; "center"; "dialog"; "div"; "figure"; "figcaption"
+    "footer"; "form"; "header"; "hr"; "legend"; "listing"; "main"; "p"; "plaintext"; "pre"
+    "search"; "xmp"
+    "article"; "aside"; "h1"; "h2"; "h3"; "h4"; "h5"; "h6"; "hgroup"; "nav"; "section"
+    "dir"; "dd"; "dl"; "dt"; "menu"; "ol"; "ul"
+    "fieldset"; "details"; "frameset"; "frame"; "optgroup"
+    "canvas"; "video"; "audio"; "iframe"; "object"; "embed"; "applet"; "picture"; "marquee"
+    "slot"
+    "head"; "title"; "meta"; "link"; "style"; "script"; "base"; "basefont"; "template"
+    "noscript"; "noframes"; "noembed"; "datalist"; "param"; "source"; "track"; "option"
+]
+
+/// The display an element has before any style sheet. CSS Display §2: the initial value
+/// of `display` is inline, so an HTML element the HTML rendering section gives no other
+/// display is inline, and so is every unknown or custom element (`<x-label>`,
+/// `<gu-island>`): HTMLUnknownElement and autonomous custom elements have no UA rule.
+/// Elements of other namespaces (`isHtml` false: SVG, MathML) keep the block fallback;
+/// SVG content is laid out by tag and the UA sheet names the inline MathML elements.
+let elementDefaultDisplay (isHtml: bool) (tagName: string) : Value =
     match tagName.ToLower() with
     // Inline elements
     | "span" | "a" | "strong" | "em" | "b" | "i" | "u" | "s" | "code" | "small"
@@ -4370,14 +4617,32 @@ let getElementDefaultDisplay (tagName: string) : Value =
     | "caption" -> Keyword "table-caption"
     | "col" -> Keyword "table-column"
     | "colgroup" -> Keyword "table-column-group"
-    // Everything else is block
-    | _ -> Keyword "block"
+    | tag when not isHtml || Set.contains tag htmlBlockDefaultElements -> Keyword "block"
+    // Every other HTML element, known or not, is inline.
+    | _ -> Keyword "inline"
 
-/// Apply user-agent default styles for an element (lowest priority, overridden by author/inline)
-let applyUADefaults (tagName: string) (style: Map<string, Value>) : Map<string, Value> =
+/// Default display of an HTML element (see `elementDefaultDisplay`).
+let getElementDefaultDisplay (tagName: string) : Value = elementDefaultDisplay true tagName
+
+/// Whether the element's UA defaults are the HTML ones. No element (a pseudo-element's
+/// style, ::backdrop) counts as HTML.
+let private hasHtmlUaDefaults (elem: Element option) =
+    match elem with
+    | Some (Dom.Element (_, ns, _, _)) -> ns = Dom.HTML
+    | _ -> true
+
+/// The key of an element's UA defaults in the per-tag caches: the tag, and for an element
+/// of another namespace the tag with a suffix no tag name can contain, so an SVG `text`
+/// and an unknown HTML `text` do not share defaults.
+let private uaDefaultsKey (isHtml: bool) (tagName: string) =
+    if isHtml then tagName else tagName + " foreign"
+
+/// Apply user-agent default styles for an element of the given namespace kind (lowest
+/// priority, overridden by author/inline)
+let applyUADefaultsFor (isHtml: bool) (tagName: string) (style: Map<string, Value>) : Map<string, Value> =
     let mutable s = style
     // Display
-    s <- Map.add "display" (getElementDefaultDisplay tagName) s
+    s <- Map.add "display" (elementDefaultDisplay isHtml tagName) s
     // Tag-specific defaults
     match tagName.ToLower() with
     // Headings
@@ -4496,6 +4761,10 @@ let applyUADefaults (tagName: string) (style: Map<string, Value>) : Map<string, 
         s <- Map.add "margin-left" (Length (8.0, "px")) s
     | _ -> ()
     s
+
+/// Apply the user-agent default styles of an HTML element.
+let applyUADefaults (tagName: string) (style: Map<string, Value>) : Map<string, Value> =
+    applyUADefaultsFor true tagName style
 
 /// Map presentational HTML attributes to CSS property values.
 /// These have lower specificity than author CSS but override UA defaults.
@@ -4681,13 +4950,14 @@ let private initialAndInherited (registrations: Map<string, CustomPropertyRegist
 let private uaDefaultsByTag = System.Collections.Generic.Dictionary<string, Map<string, Value>>()
 
 /// Just the tag-specific overrides. The common initial values are already in the base.
-let private uaDefaults (tagName: string) : Map<string, Value> =
+let private uaDefaults (isHtml: bool) (tagName: string) : Map<string, Value> =
+    let key = uaDefaultsKey isHtml tagName
     lock uaDefaultsByTag (fun () ->
-        match uaDefaultsByTag.TryGetValue tagName with
+        match uaDefaultsByTag.TryGetValue key with
         | true, b -> b
         | _ ->
-            let b = applyUADefaults tagName Map.empty
-            uaDefaultsByTag.[tagName] <- b
+            let b = applyUADefaultsFor isHtml tagName Map.empty
+            uaDefaultsByTag.[key] <- b
             b)
 
 /// Per parent Map (by identity; equal computed styles are one object) and registrations: the
@@ -4706,7 +4976,8 @@ let resetInheritedBaseCache () =
 
 /// The computed style an element starts from: initial values, under its tag's UA defaults,
 /// under what it inherits from `parentStyle`. Same precedence as adding them in that order.
-let private inheritedBase (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) (tagName: string) : Map<string, Value> =
+let private inheritedBase (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) (isHtml: bool) (tagName: string) : Map<string, Value> =
+    let key = uaDefaultsKey isHtml tagName
     lock inheritedBaseCache (fun () ->
         let (layer, byTag) =
             match inheritedBaseCache.TryGetValue (box parentStyle) with
@@ -4717,20 +4988,20 @@ let private inheritedBase (registrations: Map<string, CustomPropertyRegistration
                 let byTag = System.Collections.Generic.Dictionary<string, Map<string, Value>>()
                 inheritedBaseCache.[box parentStyle] <- (box registrations, layer, byTag)
                 (layer, byTag)
-        match byTag.TryGetValue tagName with
+        match byTag.TryGetValue key with
         | true, b -> b
         | _ ->
             let mutable b = layer
-            for KeyValue(prop, value) in uaDefaults tagName do
+            for KeyValue(prop, value) in uaDefaults isHtml tagName do
                 if not (Set.contains prop inheritedProperties && Map.containsKey prop parentStyle) then
                     b <- Map.add prop value b
-            byTag.[tagName] <- b
+            byTag.[key] <- b
             b)
 
 /// Apply inheritance and initial values
 let computeStyleWithRegistrations (ctx: Units.Context) (registrations: Map<string, CustomPropertyRegistration>) (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (tagName: string) (elem: Element option) : Map<string, Value> =
-    // Initial values, under the UA defaults of the tag, under what the element inherits.
-    let mutable style = inheritedBase registrations parentStyle tagName
+    // Initial values, under the UA defaults of the tag (by namespace), under what the element inherits.
+    let mutable style = inheritedBase registrations parentStyle (hasHtmlUaDefaults elem) tagName
 
     // Apply presentational HTML attributes (lower priority than CSS)
     match elem with
@@ -4854,6 +5125,7 @@ let rec valueToString (v: Value) : string =
     // border, var(--product-border-color) set inline to var(--brand-color-border-subtle), lost its colour).
     | Var (name, None) -> "var(" + name + ")"
     | Var (name, Some fallback) -> "var(" + name + ", " + valueToString fallback + ")"
+    | WithUrlBase (_, value) -> valueToString value
     | _ -> ""
 
 /// What a var() with no value and no fallback substitutes: the value that holds it is invalid at
@@ -4862,30 +5134,16 @@ let rec valueToString (v: Value) : string =
 /// property set to initial, and its backgrounds came out as no colour at all.
 let private invalidVarMarker = "\u0001invalid-var\u0001"
 
-/// Resolve a single var() reference in a string, returning (resolved_value, end_index)
-let private resolveVarInString (computed: Map<string, Value>) (s: string) (startIdx: int) : (string * int) option =
-    // startIdx points to the 'v' in "var("
-    if startIdx + 4 > s.Length then None
-    else
-        // Find matching closing paren (handle nesting)
-        let mutable depth = 1
-        let mutable i = startIdx + 4
-        while i < s.Length && depth > 0 do
-            if s.[i] = '(' then depth <- depth + 1
-            elif s.[i] = ')' then depth <- depth - 1
-            if depth > 0 then i <- i + 1
-        if depth <> 0 then None
-        else
-            let inner = s.Substring(startIdx + 4, i - startIdx - 4).Trim()
-            let (name, fallback) =
-                match inner.IndexOf(',') with
-                | -1 -> (inner.Trim(), None)
-                | commaIdx -> (inner.Substring(0, commaIdx).Trim(), Some (inner.Substring(commaIdx + 1).Trim()))
-            let resolved =
-                match Map.tryFind name computed with
-                | Some v -> valueToString v
-                | None -> fallback |> Option.defaultValue invalidVarMarker
-            Some (resolved, i + 1)
+/// Resolve a var() reference after the scanner has found its token boundaries.
+let private resolveVarInString (computed: Map<string, Value>) (s: string) argument endIndex =
+    let inner = s.Substring(argument, endIndex - argument - 1)
+    let name, fallback =
+        match inner.IndexOf(',') with
+        | -1 -> inner.Trim(), None
+        | comma -> inner.Substring(0, comma).Trim(), Some (inner.Substring(comma + 1).Trim())
+    match Map.tryFind name computed with
+    | Some value -> valueToString value
+    | None -> fallback |> Option.defaultValue invalidVarMarker
 
 /// Inspect a `color-scheme` keyword value and decide whether dark applies.
 /// "dark" alone or "only dark" → dark. "dark light"/"light dark"/"normal"/
@@ -4931,33 +5189,39 @@ let private substituteLightDark (isDark: bool) (s: string) : string =
                 searchStart <- idx + 11
     result
 
-/// Substitute all var() references in a string
-let private substituteVars (computed: Map<string, Value>) (s: string) : string =
-    let isDark =
-        match Map.tryFind "color-scheme" computed with
-        | Some (Keyword cs) -> isColorSchemeDark cs
-        | _ -> false
-    let mutable result = substituteLightDark isDark s
+let private substituteReferences (transform: string -> string) (computed: Map<string, Value>) (s: string) =
+    let mutable result = transform s
     let mutable changed = true
     let mutable iterations = 0
     while changed && iterations < 10 do
         changed <- false
         iterations <- iterations + 1
-        match result.IndexOf("var(") with
-        | -1 -> ()
-        | idx ->
-            match resolveVarInString computed result idx with
-            | Some (resolved, endIdx) ->
-                let resolved = substituteLightDark isDark resolved
-                result <- result.Substring(0, idx) + resolved + result.Substring(endIdx)
-                changed <- true
-            | None -> ()
+        match CssScan.tryVarFunction result with
+        | Some (start, argument, endIndex) ->
+            let replacement = resolveVarInString computed result argument endIndex |> transform
+            let next = result.Substring(0, start) + replacement + result.Substring(endIndex)
+            changed <- next <> result
+            result <- next
+        | None -> ()
     result
+
+let private substituteVars (computed: Map<string, Value>) (s: string) =
+    let isDark =
+        match Map.tryFind "color-scheme" computed with
+        | Some (Keyword cs) -> isColorSchemeDark cs
+        | _ -> false
+    substituteReferences (substituteLightDark isDark) computed s
+
 
 /// Resolve var() references in a CSS Value. The internal option result lets cyclic
 /// custom properties become invalid so an outer var() can still use its fallback.
 let rec private tryResolveVar (computed: Map<string, Value>) (seen: Set<string>) (v: Value) : Value option =
     match v with
+    | WithUrlBase (baseUrl, value) ->
+        tryResolveVar computed seen value
+        |> Option.map (function
+            | Keyword text -> Keyword (CssScan.rewriteUrls (WhatwgUrl.resolveOrKeep baseUrl) text)
+            | other -> other)
     | Var(name, fallback) ->
         let fallbackValue () =
             fallback |> Option.bind (tryResolveVar computed seen)
@@ -4995,6 +5259,15 @@ let rec private tryResolveVar (computed: Map<string, Value>) (seen: Set<string>)
 let resolveVar (computed: Map<string, Value>) (v: Value) : Value =
     tryResolveVar computed Set.empty v |> Option.defaultValue (Keyword "unset")
 
+let computedValueText (computed: Map<string, Value>) (name: string) =
+    match Map.tryFind name computed with
+    | Some value when name.StartsWith("--") ->
+        let resolved = valueToString value |> substituteReferences id computed
+        if resolved.Contains(invalidVarMarker) || (CssScan.tryVarFunction resolved).IsSome then "" else resolved
+    | Some (WithUrlBase _ as value) -> resolveVar computed value |> valueToString
+    | Some value -> valueToString value
+    | None -> ""
+
 /// Parse a single grid track size token (e.g. "1fr", "100px", "auto", "50%")
 let rec private parseGridTrack (t: string) : Style.GridTrackSize =
     let t = t.Trim()
@@ -5024,37 +5297,28 @@ let rec private parseGridTrack (t: string) : Style.GridTrackSize =
     else
         Style.GridAuto
 
-/// Parse track tokens from a string, respecting parentheses for minmax() etc.
+let private gridWhitespace c =
+    c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\u000C'
+
+let private gridTrackTokenEnd (s: string) start stop =
+    let mutable i = start
+    let mutable depth = 0
+    while i < stop && (depth > 0 || (not (gridWhitespace s.[i]) && s.[i] <> '[')) do
+        if s.[i] = '(' then depth <- depth + 1
+        elif s.[i] = ')' then depth <- depth - 1
+        i <- i + 1
+    i
+
+/// Parse the normalized list inside a repeat(), respecting functions in track sizes.
 let private parseTrackTokens (s: string) : Style.GridTrackSize list =
     let result = ResizeArray<Style.GridTrackSize>()
     let mutable i = 0
     while i < s.Length do
-        while i < s.Length && s.[i] = ' ' do i <- i + 1
-        if i < s.Length then
-            let start = i
-            if s.Substring(i).StartsWith("minmax(") then
-                // Read until matching close paren
-                let mutable depth = 0
-                while i < s.Length do
-                    if s.[i] = '(' then depth <- depth + 1
-                    elif s.[i] = ')' then depth <- depth - 1; if depth = 0 then i <- i + 1; i <- i - 1  // will be incremented below
-                    if depth = 0 then i <- i + 1; i <- i - 1  // break
-                    i <- i + 1
-                // Actually, let me just find the matching paren properly
-                () // fall through below
-            else ()
-            // Reset and use a proper approach: read token accounting for parens
-            i <- start
-            let mutable depth = 0
-            let mutable cont = true
-            while i < s.Length && cont do
-                if s.[i] = '(' then depth <- depth + 1; i <- i + 1
-                elif s.[i] = ')' then depth <- depth - 1; i <- i + 1
-                elif s.[i] = ' ' && depth = 0 then cont <- false
-                else i <- i + 1
-            let token = s.Substring(start, i - start).Trim()
-            if token.Length > 0 then
-                result.Add(parseGridTrack token)
+        if gridWhitespace s.[i] then i <- i + 1
+        else
+            let stop = gridTrackTokenEnd s i s.Length
+            result.Add(parseGridTrack (s.Substring(i, stop - i)))
+            i <- stop
     result |> Seq.toList
 
 /// Parse grid track list, handling repeat() function and space-separated values
@@ -5121,40 +5385,54 @@ let private normalizeGridTrackText (ctx: Units.Context) (s: string) : string =
             i <- i + 1
     sb.ToString().Trim()
 
-/// The named lines of a track list: name -> 1-based line number. [full-start content-start] 1fr
-/// [content-end] gives full-start 1, content-start 1, content-end 2. A list with repeat() has no
-/// names here (its track count needs the expansion).
+/// First occurrence of each named line. An integer repeat contributes every
+/// copy's tracks, but no copy can introduce a name absent from its first copy.
 let private gridLineNames (s: string) : Map<string, int> =
-    if s.Contains("repeat(") then Map.empty
-    else
-        let mutable names = Map.empty
-        let mutable tracks = 0
-        let mutable depth = 0
-        let mutable inToken = false
-        let mutable i = 0
-        while i < s.Length do
-            let c = s.[i]
-            if c = '[' && depth = 0 then
-                let close = s.IndexOf(']', i)
-                let stop = if close < 0 then s.Length else close
-                for name in s.Substring(i + 1, stop - i - 1).Split([| ' '; '\t'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries) do
-                    names <- Map.add name (tracks + 1) names
-                inToken <- false
-                i <- stop + 1
-            else
-                if c = '(' then depth <- depth + 1
-                elif c = ')' then depth <- depth - 1
-                let isSpace = c = ' ' || c = '\t' || c = '\n'
-                if depth = 0 && isSpace then inToken <- false
-                elif not inToken && not isSpace then
-                    inToken <- true
-                    tracks <- tracks + 1
+    let mutable names = Map.empty
+    let mutable line = 1
+    let mutable knownLine = true
+    let rec scan first stop =
+        let mutable i = first
+        while i < stop && knownLine do
+            if gridWhitespace s.[i] then
                 i <- i + 1
-        names
+            elif s.[i] = '[' then
+                let close = s.IndexOf(']', i + 1)
+                if close < 0 || close >= stop then
+                    i <- stop
+                else
+                    i <- i + 1
+                    while i < close do
+                        if gridWhitespace s.[i] then i <- i + 1
+                        else
+                            let start = i
+                            while i < close && not (gridWhitespace s.[i]) do i <- i + 1
+                            let name = s.Substring(start, i - start)
+                            if not (Map.containsKey name names) then names <- Map.add name line names
+                    i <- close + 1
+            else
+                let start = i
+                i <- gridTrackTokenEnd s start stop
+                if i - start >= 8 && s.Substring(start, 7) = "repeat(" then
+                    let countStart = start + 7
+                    let comma = s.IndexOf(',', countStart)
+                    if comma < 0 || comma >= i - 1 then knownLine <- false
+                    else
+                        match System.Int32.TryParse(s.Substring(countStart, comma - countStart).Trim()) with
+                        | (true, count) when count > 0 ->
+                            let firstLine = line
+                            scan (comma + 1) (i - 1)
+                            line <- firstLine + (line - firstLine) * count
+                        // Auto-repeat line numbers depend on the used track count.
+                        | _ -> knownLine <- false
+                else
+                    line <- line + 1
+    scan 0 s.Length
+    names
 
-/// The line names of grid-column (a name, or names around "/"): MDN's .homepage > * { grid-column:
-/// content } spans the lines content-start / content-end.
-let private gridColumnNames (s: string) : string option * string option =
+/// A single grid placement name supplies both edges, e.g. grid-column:
+/// content resolves against content-start / content-end.
+let private gridPlacementNames (s: string) : string option * string option =
     let isName (p: string) =
         let p = p.Trim()
         p.Length > 0 && not (p.StartsWith("span")) && p <> "auto"
@@ -5166,66 +5444,30 @@ let private gridColumnNames (s: string) : string option * string option =
     | _ -> (None, None)
 
 let private parseGridTrackList (s: string) : Style.GridTrackSize list =
-    let s = s.Trim()
     let result = ResizeArray<Style.GridTrackSize>()
     let mutable i = 0
     while i < s.Length do
-        // Skip whitespace
-        while i < s.Length && s.[i] = ' ' do i <- i + 1
-        if i < s.Length then
-            if s.Substring(i).StartsWith("repeat(") then
-                // Parse repeat(count, track-list)
-                let repeatStart = i + 7  // skip "repeat("
-                // Find matching closing paren
-                let mutable depth = 1
-                let mutable j = repeatStart
-                while j < s.Length && depth > 0 do
-                    if s.[j] = '(' then depth <- depth + 1
-                    elif s.[j] = ')' then depth <- depth - 1
-                    if depth > 0 then j <- j + 1
-                let inner = s.Substring(repeatStart, j - repeatStart)
-                // Split on first comma: "3, 1fr" or "auto-fill, minmax(260px, 1fr)"
-                let commaIdx = inner.IndexOf(',')
-                if commaIdx > 0 then
-                    let countStr = inner.Substring(0, commaIdx).Trim()
-                    let trackStr = inner.Substring(commaIdx + 1).Trim()
-                    if countStr = "auto-fill" then
-                        let tracks = parseTrackTokens trackStr
-                        result.Add(Style.GridAutoFill tracks)
-                    elif countStr = "auto-fit" then
-                        let tracks = parseTrackTokens trackStr
-                        result.Add(Style.GridAutoFit tracks)
-                    else
-                        match System.Int32.TryParse(countStr) with
-                        | (true, count) ->
-                            let tracks = parseTrackTokens trackStr
-                            for _ in 1..count do
-                                for t in tracks do result.Add(t)
+        if gridWhitespace s.[i] then i <- i + 1
+        else
+            let stop = gridTrackTokenEnd s i s.Length
+            if stop - i >= 8 && s.Substring(i, 7) = "repeat(" then
+                let repeatStart = i + 7
+                let comma = s.IndexOf(',', repeatStart)
+                if comma >= 0 && comma < stop - 1 then
+                    let count = s.Substring(repeatStart, comma - repeatStart).Trim()
+                    let tracks = parseTrackTokens (s.Substring(comma + 1, stop - comma - 2))
+                    match count with
+                    | "auto-fill" -> result.Add(Style.GridAutoFill tracks)
+                    | "auto-fit" -> result.Add(Style.GridAutoFit tracks)
+                    | _ ->
+                        match System.Int32.TryParse count with
+                        | (true, n) ->
+                            for _ in 1 .. n do
+                                for track in tracks do result.Add(track)
                         | _ -> ()
-                i <- j + 1  // skip past ')'
-            elif s.Substring(i).StartsWith("minmax(") then
-                // Read minmax() as a single token
-                let start = i
-                let mutable depth = 0
-                let mutable cont = true
-                while i < s.Length && cont do
-                    if s.[i] = '(' then depth <- depth + 1; i <- i + 1
-                    elif s.[i] = ')' then depth <- depth - 1; i <- i + 1; if depth = 0 then cont <- false
-                    else i <- i + 1
-                let token = s.Substring(start, i - start).Trim()
-                result.Add(parseGridTrack token)
             else
-                // Regular token: read until a space outside parentheses, or the end (a function with
-                // spaces inside is one track).
-                let start = i
-                let mutable depth = 0
-                while i < s.Length && (s.[i] <> ' ' || depth > 0) do
-                    if s.[i] = '(' then depth <- depth + 1
-                    elif s.[i] = ')' then depth <- depth - 1
-                    i <- i + 1
-                let token = s.Substring(start, i - start)
-                if token.Length > 0 then
-                    result.Add(parseGridTrack token)
+                result.Add(parseGridTrack (s.Substring(i, stop - i)))
+            i <- stop
     result |> Seq.toList
 
 /// Parse `animation-timeline`: auto | none | scroll([scroller] [axis]) | view([axis] [inset]) | <name>
@@ -5284,31 +5526,7 @@ let private parseAnimationRange (raw: string) : Style.RangeBound * Style.RangeBo
     | [a] -> (parseRangeBound a, Style.RangeNormal)
     | a :: b :: _ -> (parseRangeBound a, parseRangeBound b)
 
-/// Extract every url() target (unquoted) from a value string, in source order.
-/// Used for multi-layer background-image (e.g. "url(a.png), url(b.png)").
-let private extractAllUrls (s: string) : string list =
-    let urls = ResizeArray<string>()
-    let mutable idx = s.IndexOf("url(")
-    while idx >= 0 do
-        let urlStart = idx + 4
-        let mutable depth = 0
-        let mutable i = urlStart
-        let mutable urlEnd = s.Length
-        let mutable found = false
-        while i < s.Length && not found do
-            (if s.[i] = '(' then depth <- depth + 1
-             elif s.[i] = ')' then
-                 if depth = 0 then urlEnd <- i; found <- true
-                 else depth <- depth - 1)
-            i <- i + 1
-        let inner = s.Substring(urlStart, urlEnd - urlStart).Trim()
-        let cleaned =
-            if inner.Length >= 2 && ((inner.StartsWith("\"") && inner.EndsWith("\"")) || (inner.StartsWith("'") && inner.EndsWith("'")))
-            then inner.Substring(1, inner.Length - 2)
-            else inner
-        if cleaned.Length > 0 then urls.Add(cleaned)
-        idx <- s.IndexOf("url(", max urlEnd (idx + 4))
-    List.ofSeq urls
+let private extractAllUrls = CssScan.urlArguments
 
 let private splitTopLevelCommas (s: string) =
     let parts = ResizeArray<string>()
@@ -5358,12 +5576,214 @@ let private resolveFontSizePx (ctx: Units.Context) (value: Value option) : float
         |> Option.defaultValue ctx.FontSize |> max 0.0
     | None -> ctx.FontSize
 
+let private gridTemplateTracks (ctx: Units.Context) fontSize parseLength value =
+    match value with
+    | Some (Keyword s) when s.Trim() <> "subgrid" ->
+        let tracks = parseGridTrackList (normalizeGridTrackText { ctx with FontSize = fontSize } s)
+        if tracks.IsEmpty then None else Some tracks
+    | Some (Length (v, "%")) -> Some [Style.GridPercent v]
+    | Some v -> parseLength v |> Option.map (fun px -> [Style.GridPx px])
+    | None -> None
+
+let private gridTemplateLineNames value =
+    match value with
+    | Some (Keyword s) when s.Contains("[") -> gridLineNames s
+    | _ -> Map.empty
+
+let private gridPlacementLineNames value =
+    match value with
+    | Some (Keyword s) -> gridPlacementNames s
+    | _ -> None, None
+
+let private isSubgrid value =
+    match value with
+    | Some (Keyword s) -> s.Trim() = "subgrid"
+    | _ -> false
+
+let private gridAutoFlowValue value =
+    match value with
+    | Some (Keyword s) ->
+        match splitTopLevelWhitespace s with
+        | ["row"] -> Some Style.GridRow
+        | ["column"] -> Some Style.GridColumn
+        | ["dense"] | ["row"; "dense"] | ["dense"; "row"] -> Some Style.GridRowDense
+        | ["column"; "dense"] | ["dense"; "column"] -> Some Style.GridColumnDense
+        | _ -> None
+    | _ -> None
+
+let private gridAutoTrack parseLength value =
+    match value with
+    | Some (Keyword "auto") -> Some Style.GridAuto
+    | Some (Keyword s) when s.EndsWith("px") ->
+        match System.Double.TryParse(s.Substring(0, s.Length - 2)) with
+        | (true, v) -> Some (Style.GridPx v)
+        | _ -> None
+    | Some (Length (v, "%")) -> Some (Style.GridPercent v)
+    | Some v -> parseLength v |> Option.map Style.GridPx
+    | None -> None
+
+let private parseGridPlacement value =
+    let parseNumber (s: string) =
+        match System.Int32.TryParse(s) with
+        | (true, n) -> Some n
+        | _ -> None
+    let parseLine (s: string) =
+        if s.StartsWith("span") then None, parseNumber (s.Substring(4).Trim())
+        else parseNumber s, None
+    match value with
+    | Some (Keyword s) ->
+        let slash = s.IndexOf('/')
+        if slash < 0 then
+            let start, span = parseLine s
+            if start.IsNone && span.IsNone then None
+            else Some { Style.GridPlacement.Start = start; End = None; Span = span }
+        elif s.IndexOf('/', slash + 1) >= 0 then None
+        else
+            let start, startSpan = parseLine (s.Substring(0, slash).Trim())
+            let finish, endSpan = parseLine (s.Substring(slash + 1).Trim())
+            Some { Style.GridPlacement.Start = start; End = finish; Span = endSpan |> Option.orElse startSpan }
+    // A standalone CSS number arrives as a unitless Length, unlike the
+    // compound keyword form containing a slash, name, or span.
+    | Some (Length (n, "")) when n <> 0.0 && n >= float System.Int32.MinValue && n <= float System.Int32.MaxValue && floor n = n ->
+        Some { Style.GridPlacement.Start = Some (int n); End = None; Span = None }
+    | _ -> None
+
+let private gridTemplateAreasValue value =
+    match value with
+    | Some (Keyword text) when text <> "none" ->
+        match parseGridTemplateAreas (CssParser.tokenize text) with
+        | Some bounds when not (Map.isEmpty bounds) ->
+            Some (bounds |> Map.map (fun _ (rs, cs, re, ce, _) -> rs, cs, re, ce))
+        | _ -> None
+    | _ -> None
+
+let private gridAreaValue value =
+    match value with
+    | Some (Keyword s) when s <> "auto" -> Some s
+    | _ -> None
+
+let private contentValue value =
+    let parseContentPart (s: string) : Style.ContentValue option =
+        let s = s.Trim()
+        match s with
+        | "none" -> Some Style.ContentNone
+        | "normal" -> Some Style.ContentNormal
+        | "open-quote" -> Some Style.ContentOpenQuote
+        | "close-quote" -> Some Style.ContentCloseQuote
+        | _ when s.StartsWith("\"") && s.EndsWith("\"") ->
+            Some (Style.ContentString (s.Substring(1, s.Length - 2)))
+        | _ when s.StartsWith("'") && s.EndsWith("'") ->
+            Some (Style.ContentString (s.Substring(1, s.Length - 2)))
+        | _ when s.StartsWith("attr(") && s.EndsWith(")") ->
+            let attrName = s.Substring(5, s.Length - 6).Trim()
+            Some (Style.ContentAttr attrName)
+        | _ when s.StartsWith("counter(") && s.EndsWith(")") ->
+            let counterName = s.Substring(8, s.Length - 9).Trim()
+            Some (Style.ContentCounter counterName)
+        | _ when s.StartsWith("url(") && s.EndsWith(")") ->
+            let inner = s.Substring(4, s.Length - 5).Trim()
+            let url =
+                if inner.StartsWith("\"") && inner.EndsWith("\"") then
+                    inner.Substring(1, inner.Length - 2)
+                elif inner.StartsWith("'") && inner.EndsWith("'") then
+                    inner.Substring(1, inner.Length - 2)
+                else inner
+            Some (Style.ContentUrl url)
+        | "" -> None
+        | _ ->
+            // The parser strips quotes from strings, so any remaining nonempty value is text.
+            Some (Style.ContentString s)
+
+    match value with
+    | Some (Keyword s) -> parseContentPart s
+    | _ -> None
+
+let private animationValue (get: string -> Value option) : Style.Animation list option =
+    let parseDuration value =
+        match value with
+        | Some (Keyword s) when s.EndsWith("ms") ->
+            match System.Double.TryParse(s.Substring(0, s.Length - 2)) with
+            | (true, v) -> v
+            | _ -> 0.0
+        | Some (Keyword s) when s.EndsWith("s") ->
+            match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
+            | (true, v) -> v * 1000.0
+            | _ -> 0.0
+        | _ -> 0.0
+
+    match get "animation-name" with
+    | Some (Keyword name) when name <> "none" ->
+        let duration = parseDuration (get "animation-duration")
+        let timing =
+            match get "animation-timing-function" with
+            | Some (Keyword "linear") -> Style.Linear
+            | Some (Keyword "ease") -> Style.Ease
+            | Some (Keyword "ease-in") -> Style.EaseIn
+            | Some (Keyword "ease-out") -> Style.EaseOut
+            | Some (Keyword "ease-in-out") -> Style.EaseInOut
+            | _ -> Style.Ease
+        let delay = parseDuration (get "animation-delay")
+        let iterationCount =
+            match get "animation-iteration-count" with
+            | Some (Keyword "infinite") -> None
+            | Some (Length (n, _)) -> Some n
+            | Some (Keyword s) ->
+                match System.Double.TryParse(s) with
+                | (true, n) -> Some n
+                | _ -> Some 1.0
+            | _ -> Some 1.0
+        let direction =
+            match get "animation-direction" with
+            | Some (Keyword "reverse") -> Style.AnimationReverse
+            | Some (Keyword "alternate") -> Style.AnimationAlternate
+            | Some (Keyword "alternate-reverse") -> Style.AnimationAlternateReverse
+            | _ -> Style.AnimationNormal
+        let fillMode =
+            match get "animation-fill-mode" with
+            | Some (Keyword "forwards") -> Style.AnimationForwards
+            | Some (Keyword "backwards") -> Style.AnimationBackwards
+            | Some (Keyword "both") -> Style.AnimationBoth
+            | _ -> Style.AnimationNone
+        let playState =
+            match get "animation-play-state" with
+            | Some (Keyword "paused") -> Style.AnimationPaused
+            | _ -> Style.AnimationRunning
+        let timeline =
+            match get "animation-timeline" with
+            | Some (Keyword kw) -> parseAnimationTimeline kw
+            | _ -> Style.TimelineAuto
+        let rangeStart, rangeEnd =
+            match get "animation-range" with
+            | Some (Keyword kw) -> parseAnimationRange kw
+            | _ -> Style.RangeNormal, Style.RangeNormal
+
+        Some [{
+            Name = name
+            Duration = duration
+            Timing = timing
+            Delay = delay
+            IterationCount = iterationCount
+            Direction = direction
+            FillMode = fillMode
+            PlayState = playState
+            Timeline = timeline
+            RangeStart = rangeStart
+            RangeEnd = rangeEnd
+        }]
+    | _ -> None
+
 /// Convert CSS Value to Style properties with unit resolution
 let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Style =
     let get (key: string) : Value option =
         match Map.tryFind key computed with
         | Some v -> Some (resolveVar computed v)
         | None -> None
+
+    let ctx =
+        match ctx.PositionedContainingSize, get "position" with
+        | ValueSome (width, height), Some (Keyword "absolute") ->
+            { ctx with ContainingWidth = width; ContainingHeight = height }
+        | _ -> ctx
 
     let parseLengthFromString (s: string) : Value option = parseLengthString s
 
@@ -5697,7 +6117,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     let width, height = get "width", get "height"
     let image = get "background-image"
     let backgroundValue = match image with Some _ -> image | None -> get "background"
-    let urls = match image with Some (Keyword s) when s.Contains("url(") -> extractAllUrls s | _ -> []
+    let urls = match image with Some (Keyword s) -> extractAllUrls s | _ -> []
     let borderImage, borderSource = get "border-image", get "border-image-source"
     let bgSize, bgRepeat = get "background-size", get "background-repeat"
     let positionValues =
@@ -5709,6 +6129,56 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             parseBackgroundPositionValues (v.ToString(System.Globalization.CultureInfo.InvariantCulture) + (if unit = "" && v = 0.0 then "" else unit))
         | _ -> []
     let positions = percentPositions positionValues
+    let gridColumns = get "grid-template-columns"
+    let gridRows = get "grid-template-rows"
+    // The placement longhands joined as "start / end" for the placement parsers.
+    let gridPlacementOf (startName: string) (endName: string) =
+        let lineText value =
+            match value with
+            | Some (Keyword t) -> t.Trim()
+            | Some (Length (n, "")) when floor n = n -> string (int64 n)
+            | _ -> "auto"
+        match get startName, get endName with
+        | None, None -> None
+        | start, finish ->
+            let a, b = lineText start, lineText finish
+            Some (Keyword (if b = "auto" then a else a + " / " + b))
+    let gridColumn = gridPlacementOf "grid-column-start" "grid-column-end"
+    let gridRow = gridPlacementOf "grid-row-start" "grid-row-end"
+    let columnStart, columnEnd = gridPlacementLineNames gridColumn
+    let rowStart, rowEnd = gridPlacementLineNames gridRow
+    let scrollbarColor =
+        match get "scrollbar-color" with
+        | Some (Keyword s) when s <> "auto" ->
+            let parseScrollbarColor = function
+                | Color (r, g, b, a) -> Some (DrawOp.Color.rgba r g b a)
+                | other -> parseColor other
+            match splitTopLevelWhitespace s with
+            | [thumb; track] ->
+                match parseScrollbarColor (CssParser.parseValue thumb), parseScrollbarColor (CssParser.parseValue track) with
+                | Some a, Some b -> Some (a, b)
+                | _ -> None
+            | _ -> None
+        | _ -> None
+    let splitRadius value =
+        match value with
+        | Some (Length (v, "%")) -> struct (None, ValueSome v)
+        | _ -> struct (Option.bind parseLength value, ValueNone)
+    let cornerRadius name verticalName =
+        let struct (x, xp) = splitRadius (get name)
+        let struct (y, yp) =
+            match get verticalName with
+            | None -> struct (None, xp)
+            | value -> splitRadius value
+        struct (x, y, struct (xp, yp))
+    let struct (tl, tly, tlp) = cornerRadius "border-top-left-radius" "border-top-left-radius-y"
+    let struct (tr, try_, trp) = cornerRadius "border-top-right-radius" "border-top-right-radius-y"
+    let struct (br, bry, brp) = cornerRadius "border-bottom-right-radius" "border-bottom-right-radius-y"
+    let struct (bl, bly, blp) = cornerRadius "border-bottom-left-radius" "border-bottom-left-radius-y"
+    let noPercentage = struct (ValueNone, ValueNone)
+    let radiusPercentages =
+        if tlp = noPercentage && trp = noPercentage && brp = noPercentage && blp = noPercentage then None
+        else Some (struct (tlp, trp, brp, blp))
     {
         Display = display
         Width = width |> Option.bind parseLength
@@ -5755,15 +6225,16 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 |> List.choose (fun layer ->
                     let text = layer.Trim()
                     if text = "" || text = "none" then None
-                    elif text.Contains("url(") then
-                        extractAllUrls text |> List.tryHead |> Option.map Style.BackgroundUrl
                     else
-                        CssParser.parseGradientLayer text |> Option.map (convertGradientLayer >> Style.BackgroundGradient))
+                        match CssScan.firstUrlArgument text with
+                        | Some url -> Some (Style.BackgroundUrl url)
+                        | None ->
+                            CssParser.parseGradientLayer text |> Option.map (convertGradientLayer >> Style.BackgroundGradient))
             | _ -> []
         BackgroundImage = List.tryHead urls
         BorderImageSource =
             // `border-image-source` longhand, else the url in the `border-image` shorthand.
-            let urlOf v = match v with Some (Keyword s) when s.Contains("url(") -> extractAllUrls s |> List.tryHead | _ -> None
+            let urlOf v = match v with Some (Keyword s) -> CssScan.firstUrlArgument s | _ -> None
             match urlOf borderSource with Some u -> Some u | None -> urlOf borderImage
         BorderImageGradient =
             let convertStop (s: GradientStop) : Style.GradientColorStop =
@@ -6005,15 +6476,16 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "local") -> Some Style.AttachLocal
             | _ -> None
         BorderRadius = get "border-radius" |> Option.bind parseLength
-        BorderTopLeftRadius = get "border-top-left-radius" |> Option.bind parseLength
-        BorderTopRightRadius = get "border-top-right-radius" |> Option.bind parseLength
-        BorderBottomLeftRadius = get "border-bottom-left-radius" |> Option.bind parseLength
-        BorderBottomRightRadius = get "border-bottom-right-radius" |> Option.bind parseLength
+        BorderTopLeftRadius = tl
+        BorderTopRightRadius = tr
+        BorderBottomLeftRadius = bl
+        BorderBottomRightRadius = br
         BorderRadiusY = get "border-radius-y" |> Option.bind parseLength
-        BorderTopLeftRadiusY = get "border-top-left-radius-y" |> Option.bind parseLength
-        BorderTopRightRadiusY = get "border-top-right-radius-y" |> Option.bind parseLength
-        BorderBottomLeftRadiusY = get "border-bottom-left-radius-y" |> Option.bind parseLength
-        BorderBottomRightRadiusY = get "border-bottom-right-radius-y" |> Option.bind parseLength
+        BorderTopLeftRadiusY = tly
+        BorderTopRightRadiusY = try_
+        BorderBottomLeftRadiusY = bly
+        BorderBottomRightRadiusY = bry
+        BorderRadiusPercentages = radiusPercentages
         FontSize = fontSize
         FontFamily =
             let rawValue = get "font-family"
@@ -6186,15 +6658,17 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | _ -> None
             | _ -> None
         FlexBasis =
-            // A percentage flex-basis must NOT be resolved here: at cascade time the
-            // child's ContainingWidth is the intrinsic-measure placeholder, so %
-            // would resolve against ~100000px. Keep it for FlexBasisPercent instead.
+            // Flex children can be measured with an indefinite or placeholder
+            // containing width. Resolve percentages only in the flex container.
             match get "flex-basis" with
-            | Some (Length (_, "%")) -> None
-            | other -> other |> Option.bind parseLength
-        FlexBasisPercent =
-            match get "flex-basis" with
-            | Some (Length (v, "%")) -> Some v
+            | Some (Length (p, "%")) when p >= 0.0 -> Some (Style.FlexBasis.Percentage p)
+            | Some (Calc expr) ->
+                match Units.evalCalcTypedWithPercentageBase None selfCtx expr with
+                | Some (px, Units.CalcLengthPercentageValue) -> Some (Style.FlexBasis.Pixels (max 0.0 px))
+                | None -> Units.deferCalcPercentage selfCtx expr |> Option.map Style.FlexBasis.Calculation
+                | _ -> None
+            | Some (Length (n, unit)) when n >= 0.0 ->
+                Units.lengthToPixelsWithPercentageBase None selfCtx n unit |> Option.map Style.FlexBasis.Pixels
             | _ -> None
         AlignSelf =
             match get "align-self" with
@@ -6222,169 +6696,23 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | _ -> None
             | _ -> None
 
-        // Grid container properties
-        GridTemplateColumns =
-            match get "grid-template-columns" with
-            | Some (Keyword s) when s.Trim() <> "subgrid" ->
-                let tracks = parseGridTrackList (normalizeGridTrackText { ctx with FontSize = fontSize } s)
-                if tracks.IsEmpty then None else Some tracks
-            | Some (Length (v, "%")) -> Some [Style.GridPercent v]
-            | Some v ->
-                parseLength v |> Option.map (fun px -> [Style.GridPx px])
-            | _ -> None
-        GridTemplateRows =
-            match get "grid-template-rows" with
-            | Some (Keyword s) when s.Trim() <> "subgrid" ->
-                let tracks = parseGridTrackList (normalizeGridTrackText { ctx with FontSize = fontSize } s)
-                if tracks.IsEmpty then None else Some tracks
-            | Some (Length (v, "%")) -> Some [Style.GridPercent v]
-            | Some v ->
-                parseLength v |> Option.map (fun px -> [Style.GridPx px])
-            | _ -> None
-        GridColumnLineNames =
-            match get "grid-template-columns" with
-            | Some (Keyword s) when s.Contains("[") -> gridLineNames s
-            | _ -> Map.empty
-        GridColumnStartName =
-            match get "grid-column" with
-            | Some (Keyword s) -> fst (gridColumnNames s)
-            | _ -> None
-        GridColumnEndName =
-            match get "grid-column" with
-            | Some (Keyword s) -> snd (gridColumnNames s)
-            | _ -> None
-        SubgridColumns =
-            match get "grid-template-columns" with
-            | Some (Keyword s) when s.Trim() = "subgrid" -> true
-            | _ -> false
-        SubgridRows =
-            match get "grid-template-rows" with
-            | Some (Keyword s) when s.Trim() = "subgrid" -> true
-            | _ -> false
-        GridAutoFlow =
-            match get "grid-auto-flow" with
-            | Some (Keyword "row") -> Some Style.GridRow
-            | Some (Keyword "column") -> Some Style.GridColumn
-            | Some (Keyword "row dense") -> Some Style.GridRowDense
-            | Some (Keyword "column dense") -> Some Style.GridColumnDense
-            | _ -> None
-        GridAutoRows =
-            match get "grid-auto-rows" with
-            | Some (Keyword "auto") -> Some Style.GridAuto
-            | Some (Keyword s) when s.EndsWith("px") ->
-                match System.Double.TryParse(s.Substring(0, s.Length - 2)) with
-                | (true, v) -> Some (Style.GridPx v)
-                | _ -> None
-            | Some (Length (v, "%")) -> Some (Style.GridPercent v)
-            | Some v ->
-                parseLength v |> Option.map Style.GridPx
-            | _ -> None
-        GridAutoColumns =
-            match get "grid-auto-columns" with
-            | Some (Keyword "auto") -> Some Style.GridAuto
-            | Some (Keyword s) when s.EndsWith("px") ->
-                match System.Double.TryParse(s.Substring(0, s.Length - 2)) with
-                | (true, v) -> Some (Style.GridPx v)
-                | _ -> None
-            | Some (Length (v, "%")) -> Some (Style.GridPercent v)
-            | Some v ->
-                parseLength v |> Option.map Style.GridPx
-            | _ -> None
-
-        // Grid item properties
-        GridColumn =
-            match get "grid-column" with
-            | Some (Keyword s) ->
-                // Parse "1 / 3" or "span 2" or "1"
-                if s.Contains("/") then
-                    let parts = s.Split('/') |> Array.map (fun p -> p.Trim())
-                    if parts.Length = 2 then
-                        let parseGridLine (s: string) =
-                            if s.StartsWith("span") then
-                                let span = s.Substring(4).Trim()
-                                match System.Int32.TryParse(span) with
-                                | (true, n) -> (None, None, Some n)
-                                | _ -> (None, None, None)
-                            else
-                                match System.Int32.TryParse(s) with
-                                | (true, n) -> (Some n, None, None)
-                                | _ -> (None, None, None)
-                        let (start1, _, span1) = parseGridLine parts.[0]
-                        let (end1, _, span2) = parseGridLine parts.[1]
-                        // "1 / span 18": the span is on the end side (BBC's story columns spanned
-                        // one track of 24 because it was dropped).
-                        Some { Style.GridPlacement.Start = start1; End = end1; Span = (match span2 with Some n -> Some n | None -> span1) }
-                    else
-                        None
-                elif s.StartsWith("span") then
-                    let span = s.Substring(4).Trim()
-                    match System.Int32.TryParse(span) with
-                    | (true, n) -> Some { Style.GridPlacement.Start = None; End = None; Span = Some n }
-                    | _ -> None
-                else
-                    match System.Int32.TryParse(s) with
-                    | (true, n) -> Some { Style.GridPlacement.Start = Some n; End = None; Span = None }
-                    | _ -> None
-            | _ -> None
-        GridRow =
-            match get "grid-row" with
-            | Some (Keyword s) ->
-                if s.Contains("/") then
-                    let parts = s.Split('/') |> Array.map (fun p -> p.Trim())
-                    if parts.Length = 2 then
-                        let parseGridLine (s: string) =
-                            if s.StartsWith("span") then
-                                let span = s.Substring(4).Trim()
-                                match System.Int32.TryParse(span) with
-                                | (true, n) -> (None, None, Some n)
-                                | _ -> (None, None, None)
-                            else
-                                match System.Int32.TryParse(s) with
-                                | (true, n) -> (Some n, None, None)
-                                | _ -> (None, None, None)
-                        let (start1, _, span1) = parseGridLine parts.[0]
-                        let (end1, _, span2) = parseGridLine parts.[1]
-                        // "1 / span 18": the span is on the end side (BBC's story columns spanned
-                        // one track of 24 because it was dropped).
-                        Some { Style.GridPlacement.Start = start1; End = end1; Span = (match span2 with Some n -> Some n | None -> span1) }
-                    else
-                        None
-                elif s.StartsWith("span") then
-                    let span = s.Substring(4).Trim()
-                    match System.Int32.TryParse(span) with
-                    | (true, n) -> Some { Style.GridPlacement.Start = None; End = None; Span = Some n }
-                    | _ -> None
-                else
-                    match System.Int32.TryParse(s) with
-                    | (true, n) -> Some { Style.GridPlacement.Start = Some n; End = None; Span = None }
-                    | _ -> None
-            | _ -> None
-
-        // Grid template areas
-        GridTemplateAreas =
-            match get "grid-template-areas" with
-            | Some (Keyword s) when s <> "none" ->
-                // Parse quoted row strings: "header header" "sidebar content" "footer footer"
-                let rows = CssScan.doubleQuotedStrings s
-                if rows.IsEmpty then None
-                else
-                    let mutable areas : Map<string, int * int * int * int> = Map.empty
-                    for rowIdx in 0 .. rows.Length - 1 do
-                        let cells = rows.[rowIdx].Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
-                        for colIdx in 0 .. cells.Length - 1 do
-                            let name = cells.[colIdx]
-                            if name <> "." then
-                                match Map.tryFind name areas with
-                                | Some (rs, cs, _, _) ->
-                                    areas <- Map.add name (rs, cs, rowIdx + 2, colIdx + 2) areas
-                                | None ->
-                                    areas <- Map.add name (rowIdx + 1, colIdx + 1, rowIdx + 2, colIdx + 2) areas
-                    if Map.isEmpty areas then None else Some areas
-            | _ -> None
-        GridArea =
-            match get "grid-area" with
-            | Some (Keyword s) when s <> "auto" -> Some s
-            | _ -> None
+        GridTemplateColumns = gridTemplateTracks ctx fontSize parseLength gridColumns
+        GridTemplateRows = gridTemplateTracks ctx fontSize parseLength gridRows
+        GridColumnLineNames = gridTemplateLineNames gridColumns
+        GridRowLineNames = gridTemplateLineNames gridRows
+        GridColumnStartName = columnStart
+        GridColumnEndName = columnEnd
+        GridRowStartName = rowStart
+        GridRowEndName = rowEnd
+        SubgridColumns = isSubgrid gridColumns
+        SubgridRows = isSubgrid gridRows
+        GridAutoFlow = gridAutoFlowValue (get "grid-auto-flow")
+        GridAutoRows = gridAutoTrack parseLength (get "grid-auto-rows")
+        GridAutoColumns = gridAutoTrack parseLength (get "grid-auto-columns")
+        GridColumn = parseGridPlacement gridColumn
+        GridRow = parseGridPlacement gridRow
+        GridTemplateAreas = gridTemplateAreasValue (get "grid-template-areas")
+        GridArea = gridAreaValue (get "grid-area")
 
         // Multi-column layout
         ColumnCount =
@@ -6436,11 +6764,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         Left = get "left" |> Option.bind parseLength
         ZIndex =
             match get "z-index" with
-            | Some (Length (z, _)) -> Some (int z)
-            | Some (Keyword s) ->
-                match System.Int32.TryParse(s) with
-                | (true, z) -> Some z
-                | _ -> None
+            | Some (Length (z, _)) -> Some (int (max -2147483648.0 (min 2147483647.0 z)))
+            | Some (Keyword s) -> cssInteger s
             | _ -> None
 
         // Overflow
@@ -6476,16 +6801,16 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | Some (Keyword "auto") -> Some Style.Auto
                 | Some (Keyword "clip") -> Some Style.Clip
                 | _ -> None
-        ScrollbarColor =
-            match get "scrollbar-color" with
-            | Some (Keyword s) ->
-                match splitTopLevelWhitespace s with
-                | [thumb; track] ->
-                    match parseColor (CssParser.parseValue thumb), parseColor (CssParser.parseValue track) with
-                    | Some a, Some b -> Some (a, b)
-                    | _ -> None
-                | _ -> None
-            | _ -> None
+        ScrollbarWidth =
+            match get "scrollbar-width" with
+            | Some (Keyword "none") -> 0.0
+            | Some (Keyword "thin") -> 10.0
+            | _ ->
+                // A non-auto standard scrollbar color overrides legacy customization.
+                match get scrollbarDisplayProperty, scrollbarColor with
+                | Some (Keyword "none"), None -> 0.0
+                | _ -> Style.ClassicScrollbarWidth
+        ScrollbarColor = scrollbarColor
         ScrollbarGutter =
             match get "scrollbar-gutter" with
             | Some (Keyword "auto") -> Some Style.ScrollbarGutterAuto
@@ -6504,6 +6829,25 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             get "overflow-clip-margin"
             |> Option.bind parseOverflowClipMargin
             |> Option.map fst
+        ClipRect =
+            match get "clip" with
+            | Some (Keyword s) when s.StartsWith("rect(") && s.EndsWith(")") ->
+                let args = s.Substring(5, s.Length - 6)
+                let edges =
+                    if args.Contains(",") then args.Split(',')
+                    else args.Split([|' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
+                let edge (token: string) =
+                    match token.Trim() with
+                    | "auto" -> Some None
+                    | value ->
+                        match parseLengthFromString value with
+                        | Some (Length (_, "%")) | None -> None
+                        | Some len -> Units.resolve selfCtx len |> Option.map Some
+                if edges.Length <> 4 then None else
+                match edge edges.[0], edge edges.[1], edge edges.[2], edge edges.[3] with
+                | Some t, Some r, Some b, Some l -> Some { Top=t; Right=r; Bottom=b; Left=l }
+                | _ -> None
+            | _ -> None
 
         // Float Layout
         Float =
@@ -6691,6 +7035,14 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "none") -> None
             | Some (Keyword transformStr) ->
                 // Simple transform parsing - handles: translate(), rotate(), scale(), skew()
+                let parseAxisTranslation horizontal text =
+                    match parseLengthFromString text with
+                    | Some (Length (percent, "%")) ->
+                        Some (if horizontal then Style.TranslatePercent(percent, 0.0) else Style.TranslatePercent(0.0, percent))
+                    | Some length ->
+                        Units.resolve ctx length
+                        |> Option.map (fun px -> if horizontal then Style.Translate(px, 0.0) else Style.Translate(0.0, px))
+                    | None -> None
                 let parseTransformFunc (s: string) : Style.TransformFunction option =
                     let s = s.Trim()
                     if s.StartsWith("translate(") && s.EndsWith(")") then
@@ -6749,13 +7101,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                             | _ -> None
                         else None
                     elif s.StartsWith("translateX(") && s.EndsWith(")") then
-                        match parseLengthFromString (s.Substring(11, s.Length - 12)) |> Option.bind (Units.resolve ctx) with
-                        | Some x -> Some (Style.Translate(x, 0.0))
-                        | None -> None
+                        parseAxisTranslation true (s.Substring(11, s.Length - 12))
                     elif s.StartsWith("translateY(") && s.EndsWith(")") then
-                        match parseLengthFromString (s.Substring(11, s.Length - 12)) |> Option.bind (Units.resolve ctx) with
-                        | Some y -> Some (Style.Translate(0.0, y))
-                        | None -> None
+                        parseAxisTranslation false (s.Substring(11, s.Length - 12))
                     elif s.StartsWith("scale3d(") && s.EndsWith(")") then
                         let args = s.Substring(8, s.Length - 9).Split(',')
                         if args.Length >= 3 then
@@ -6806,12 +7154,45 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
 
         TransformOrigin =
+            let center = Style.OriginPercent 50.0
+            let horizontal = function
+                | "left" -> Some (Style.OriginPercent 0.0)
+                | "right" -> Some (Style.OriginPercent 100.0)
+                | "center" -> Some center
+                | _ -> None
+            let vertical = function
+                | "top" -> Some (Style.OriginPercent 0.0)
+                | "bottom" -> Some (Style.OriginPercent 100.0)
+                | "center" -> Some center
+                | _ -> None
+            let measure token =
+                match parseLengthFromString token with
+                | Some (Length (v, "%")) -> Some (Style.OriginPercent v)
+                | Some length -> Units.resolve selfCtx length |> Option.map Style.OriginPixels
+                | None -> None
+            let pair x y =
+                match (horizontal x |> Option.orElseWith (fun () -> measure x)),
+                      (vertical y |> Option.orElseWith (fun () -> measure y)) with
+                | Some ox, Some oy -> Some (ox, oy)
+                | _ ->
+                    match horizontal y, vertical x with
+                    | Some ox, Some oy -> Some (ox, oy)
+                    | _ -> None
             match get "transform-origin" with
-            | Some (Keyword originStr) ->
-                // Parse "50% 50%" or "center center" etc.
-                // For now, default to 50% 50%
-                Some (50.0, 50.0)
-            | _ -> None
+            | None | Some (Keyword "50% 50%") -> None
+            | Some origin ->
+                match splitTopLevelWhitespace ((valueToString origin).ToLowerInvariant()) with
+                | [x] ->
+                    match horizontal x |> Option.orElseWith (fun () -> measure x) with
+                    | Some ox -> Some (ox, center)
+                    | None -> vertical x |> Option.map (fun oy -> center, oy)
+                | [x; y] -> pair x y
+                | [x; y; z] ->
+                    // Only the horizontal and vertical components affect 2D transforms.
+                    match measure z with
+                    | Some (Style.OriginPixels _) -> pair x y
+                    | _ -> None
+                | _ -> None
 
         Filter =
             match get "filter" with
@@ -6987,89 +7368,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
 
         // Pseudo-element content
-        Content =
-            let rec parseContentPart (s: string) : Style.ContentValue option =
-                let s = s.Trim()
-                match s with
-                | "none" -> Some Style.ContentNone
-                | "normal" -> Some Style.ContentNormal
-                | "open-quote" -> Some Style.ContentOpenQuote
-                | "close-quote" -> Some Style.ContentCloseQuote
-                | _ when s.StartsWith("\"") && s.EndsWith("\"") ->
-                    Some (Style.ContentString (s.Substring(1, s.Length - 2)))
-                | _ when s.StartsWith("'") && s.EndsWith("'") ->
-                    Some (Style.ContentString (s.Substring(1, s.Length - 2)))
-                | _ when s.StartsWith("attr(") && s.EndsWith(")") ->
-                    let attrName = s.Substring(5, s.Length - 6).Trim()
-                    Some (Style.ContentAttr attrName)
-                | _ when s.StartsWith("counter(") && s.EndsWith(")") ->
-                    let counterName = s.Substring(8, s.Length - 9).Trim()
-                    Some (Style.ContentCounter counterName)
-                | _ when s.StartsWith("url(") && s.EndsWith(")") ->
-                    let inner = s.Substring(4, s.Length - 5).Trim()
-                    let url = if inner.StartsWith("\"") && inner.EndsWith("\"") then
-                                  inner.Substring(1, inner.Length - 2)
-                              elif inner.StartsWith("'") && inner.EndsWith("'") then
-                                  inner.Substring(1, inner.Length - 2)
-                              else inner
-                    Some (Style.ContentUrl url)
-                | "" -> None
-                | _ ->
-                    // CSS parser strips quotes from strings, so treat any remaining
-                    // non-empty value as a string (for content property, this is valid)
-                    Some (Style.ContentString s)
-
-            match get "content" with
-            | Some (Keyword s) ->
-                // Try to parse as single value first
-                match parseContentPart s with
-                | Some v -> Some v
-                | None ->
-                    // Try to parse as multiple space-separated values
-                    // This is a simplified parser that handles common cases
-                    let parts = ResizeArray<Style.ContentValue>()
-                    let mutable remaining = s.Trim()
-                    while remaining.Length > 0 do
-                        // Find the next content token
-                        if remaining.StartsWith("\"") then
-                            let endIdx = remaining.IndexOf('"', 1)
-                            if endIdx > 0 then
-                                let str = remaining.Substring(1, endIdx - 1)
-                                parts.Add(Style.ContentString str)
-                                remaining <- remaining.Substring(endIdx + 1).TrimStart()
-                            else
-                                remaining <- ""
-                        elif remaining.StartsWith("'") then
-                            let endIdx = remaining.IndexOf(''', 1)
-                            if endIdx > 0 then
-                                let str = remaining.Substring(1, endIdx - 1)
-                                parts.Add(Style.ContentString str)
-                                remaining <- remaining.Substring(endIdx + 1).TrimStart()
-                            else
-                                remaining <- ""
-                        elif remaining.StartsWith("attr(") || remaining.StartsWith("counter(") || remaining.StartsWith("url(") then
-                            let endIdx = remaining.IndexOf(')')
-                            if endIdx > 0 then
-                                let func = remaining.Substring(0, endIdx + 1)
-                                match parseContentPart func with
-                                | Some v -> parts.Add(v)
-                                | None -> ()
-                                remaining <- remaining.Substring(endIdx + 1).TrimStart()
-                            else
-                                remaining <- ""
-                        else
-                            // Find next space or end
-                            let spaceIdx = remaining.IndexOf(' ')
-                            let word = if spaceIdx > 0 then remaining.Substring(0, spaceIdx) else remaining
-                            match parseContentPart word with
-                            | Some v -> parts.Add(v)
-                            | None -> ()
-                            remaining <- if spaceIdx > 0 then remaining.Substring(spaceIdx + 1).TrimStart() else ""
-
-                    if parts.Count = 0 then None
-                    elif parts.Count = 1 then Some (parts.[0])
-                    else Some (Style.ContentMultiple (List.ofSeq parts))
-            | _ -> None
+        Content = contentValue (get "content")
 
         // Outline (doesn't affect layout, rendered outside border)
         OutlineWidth = get "outline-width" |> Option.bind parseLength
@@ -7086,90 +7385,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         OutlineOffset = get "outline-offset" |> Option.bind parseLength
 
         // CSS Animations
-        Animation =
-            match get "animation-name" with
-            | Some (Keyword "none") -> None
-            | Some (Keyword name) ->
-                let parseDuration (v: Value option) =
-                    match v with
-                    | Some (Keyword s) when s.EndsWith("ms") ->
-                        match System.Double.TryParse(s.Substring(0, s.Length - 2)) with
-                        | (true, v) -> v
-                        | _ -> 0.0
-                    | Some (Keyword s) when s.EndsWith("s") ->
-                        match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
-                        | (true, v) -> v * 1000.0
-                        | _ -> 0.0
-                    | _ -> 0.0
-
-                let duration = parseDuration (get "animation-duration")
-
-                let timing =
-                    match get "animation-timing-function" with
-                    | Some (Keyword "linear") -> Style.Linear
-                    | Some (Keyword "ease") -> Style.Ease
-                    | Some (Keyword "ease-in") -> Style.EaseIn
-                    | Some (Keyword "ease-out") -> Style.EaseOut
-                    | Some (Keyword "ease-in-out") -> Style.EaseInOut
-                    | _ -> Style.Ease
-
-                let delay = parseDuration (get "animation-delay")
-
-                let iterationCount =
-                    match get "animation-iteration-count" with
-                    | Some (Keyword "infinite") -> None
-                    | Some (Length (n, _)) -> Some n
-                    | Some (Keyword s) ->
-                        match System.Double.TryParse(s) with
-                        | (true, n) -> Some n
-                        | _ -> Some 1.0
-                    | _ -> Some 1.0
-
-                let direction =
-                    match get "animation-direction" with
-                    | Some (Keyword "normal") -> Style.AnimationNormal
-                    | Some (Keyword "reverse") -> Style.AnimationReverse
-                    | Some (Keyword "alternate") -> Style.AnimationAlternate
-                    | Some (Keyword "alternate-reverse") -> Style.AnimationAlternateReverse
-                    | _ -> Style.AnimationNormal
-
-                let fillMode =
-                    match get "animation-fill-mode" with
-                    | Some (Keyword "none") -> Style.AnimationNone
-                    | Some (Keyword "forwards") -> Style.AnimationForwards
-                    | Some (Keyword "backwards") -> Style.AnimationBackwards
-                    | Some (Keyword "both") -> Style.AnimationBoth
-                    | _ -> Style.AnimationNone
-
-                let playState =
-                    match get "animation-play-state" with
-                    | Some (Keyword "running") -> Style.AnimationRunning
-                    | Some (Keyword "paused") -> Style.AnimationPaused
-                    | _ -> Style.AnimationRunning
-
-                let timeline =
-                    match get "animation-timeline" with
-                    | Some (Keyword kw) -> parseAnimationTimeline kw
-                    | _ -> Style.TimelineAuto
-                let (rangeStart, rangeEnd) =
-                    match get "animation-range" with
-                    | Some (Keyword kw) -> parseAnimationRange kw
-                    | _ -> (Style.RangeNormal, Style.RangeNormal)
-
-                Some [{
-                    Name = name
-                    Duration = duration
-                    Timing = timing
-                    Delay = delay
-                    IterationCount = iterationCount
-                    Direction = direction
-                    FillMode = fillMode
-                    PlayState = playState
-                    Timeline = timeline
-                    RangeStart = rangeStart
-                    RangeEnd = rangeEnd
-                }]
-            | _ -> None
+        Animation = animationValue get
 
         // List styles
         ListStyleType =
@@ -7378,32 +7594,41 @@ let resolvePendingShorthands (parentComputed: Map<string, Value>) (computed: Map
                 | Some resolved -> resolved
             Map.add prop value style
         match Map.tryFind prop style with
+        | Some (WithUrlBase _ as v) -> substitute v
         | Some (Var _ as v) -> substitute v
         | Some (Keyword s as v) when s.Contains("var(") || s.Contains("light-dark(") -> substitute v
         | _ -> style
     let computed = computed |> computedPaint "fill" |> computedPaint "stroke"
-    let pending =
-        computed |> Map.filter (fun _ v -> match v with Keyword s -> s.StartsWith(pendingShorthandMarker) | _ -> false)
+    let pendingText = function
+        | Keyword s when s.StartsWith(pendingShorthandMarker) -> Some (s, "")
+        | WithUrlBase (baseUrl, Keyword s) when s.StartsWith(pendingShorthandMarker) -> Some (s, baseUrl)
+        | _ -> None
+    let pending = computed |> Map.filter (fun _ v -> (pendingText v).IsSome)
     if pending.IsEmpty then computed
     else
-        let expansions = System.Collections.Generic.Dictionary<string, MatchedDecl list>()
+        let expansions = System.Collections.Generic.Dictionary<string * string, MatchedDecl list>()
         let mutable result = computed
         for KeyValue(prop, value) in pending do
-            let text = match value with Keyword s -> s.Substring(pendingShorthandMarker.Length) | _ -> ""
+            let text, baseUrl = (pendingText value).Value
+            let text = text.Substring(pendingShorthandMarker.Length)
+            let key = (text, baseUrl)
             let sep = text.IndexOf('\u0003')
             let shorthand, source = text.Substring(0, sep), text.Substring(sep + 1)
             let longhands =
-                match expansions.TryGetValue text with
+                match expansions.TryGetValue key with
                 | true, ds -> ds
                 | _ ->
                     let substituted = substituteVars computed source
+                    let substituted =
+                        if baseUrl = "" then substituted
+                        else CssScan.rewriteUrls (WhatwgUrl.resolveOrKeep baseUrl) substituted
                     let ds =
                         if substituted.Contains(invalidVarMarker) then []
                         else
                             let decl = { Property = shorthand; Value = CssParser.parseValue substituted; Specificity = (0, 0, 0, 0)
                                          Order = 0; Important = false; LayerOrder = -1; Origin = Author }
                             expandShorthandWithReset decl |> List.collect expandShorthand
-                    expansions.[text] <- ds
+                    expansions.[key] <- ds
                     ds
             let unset () =
                 if Set.contains prop inheritedProperties then Map.tryFind prop parentComputed
@@ -7521,51 +7746,22 @@ let computeElementStyleOptimized (ctx: Units.Context) (stylesheet: StyleSheet) (
         state.Update(key, style)
         (style, shared)
 
-/// Check if base selector matches element (ignoring pseudo-element part)
-/// Used for pseudo-element matching where we have no interactive state or match context.
-let rec baseMatches (elem: Element) (selector: Selector) : bool =
-    match selector with
-    | Universal -> true
-    | Element _ -> matches elem None None None selector
-    | Class _ -> matches elem None None None selector
-    | Id _ -> matches elem None None None selector
-    | Attribute _ -> matches elem None None None selector
-    | WithAttribute (baseSelector, attrName, op, value) ->
-        baseMatches elem baseSelector && matchesAttribute elem attrName op value
-    | WithPseudoClass (baseSelector, pseudo) ->
-        match pseudo with
-        | CssParser.Hover | CssParser.Focus | CssParser.Active | CssParser.FocusWithin | CssParser.FocusVisible ->
-            // Interactive pseudo-classes: no interactive state available, so don't match
-            false
-        | CssParser.Not inners ->
-            // :not(list) matches when the base matches and none of the inner selectors match
-            baseMatches elem baseSelector && not (inners |> List.exists (baseMatches elem))
-        | CssParser.Is inners
-        | CssParser.Where inners ->
-            // :is(list) / :where(list) match when one of the inner selectors does, by the same
-            // rules as everywhere here. Matching the base alone made :is(.dark .x)::after match
-            // every element and give each one a box.
-            baseMatches elem baseSelector && (inners |> List.exists (baseMatches elem))
-        | _ ->
-            // Structural pseudo-classes: match the base and let the pseudo-class be lenient
-            baseMatches elem baseSelector
-    | WithPseudoElement (baseSelector, _) -> baseMatches elem baseSelector
-    | Compound (left, right) -> baseMatches elem left && baseMatches elem right
-    | Combined (_, _, _) ->
-        // Combinators require ancestor/sibling context which we don't have
-        // for pseudo-element matching; conservatively don't match
-        false
+let private matchesPseudoElement pseudoElem matchesSubject selector =
+    match pseudoElementSubject pseudoElem selector with
+    | Some subject -> matchesSubject subject
+    | None -> false
 
 /// Extract pseudo-element style for ::before or ::after
-let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) : Style.Style option =
+/// The pseudo-element's style and its computed values (a percentage inset stays a
+/// percentage there, for layout to resolve against the containing block).
+let computePseudoElementStyleResolved (ctx: Units.Context) (stylesheet: StyleSheet) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) (matchesSubject: Selector -> bool) : (Style.Style * Map<string, Value>) option =
     // Match rules where selector has the target pseudo-element
     let pseudoDecls =
         flattenRules ctx.ViewportWidth ctx.ViewportHeight stylesheet
         |> List.mapi (fun ruleIdx rule ->
             rule.Selectors
             |> List.tryPick (fun selector ->
-                match selector with
-                | WithPseudoElement (baseSelector, pe) when pe = pseudoElem && baseMatches elem baseSelector ->
+                if matchesPseudoElement pseudoElem matchesSubject selector then
                     let spec = specificity selector
                     Some (rule.Declarations |> List.mapi (fun declIdx decl ->
                         {
@@ -7577,7 +7773,7 @@ let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (ele
                             LayerOrder = -1
                             Origin = Author
                         }))
-                | _ -> None)
+                else None)
             |> Option.defaultValue [])
         |> List.concat
 
@@ -7591,7 +7787,10 @@ let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (ele
         // Only generate pseudo-element if content property is set
         match style.Content with
         | Some Style.ContentNone | None -> None
-        | Some _ -> Some style
+        | Some _ -> Some (style, computed)
+
+let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) : Style.Style option =
+    computePseudoElementStyleResolved ctx stylesheet parentComputed pseudoElem (matches elem None None None) |> Option.map fst
 
 let private pseudoContentRulesCache =
     System.Collections.Generic.Dictionary<obj, ((CssParser.PseudoElement * float * float * MediaEnvironment) * Map<SelectorKey, CssParser.Selector list>) list>(HashIdentity.Reference)
@@ -7619,15 +7818,10 @@ let private pseudoContentRules (indexed: IndexedStylesheet) (pseudoElem: CssPars
                 |> Array.toList |> List.map (fun r -> r.Rule)
             let rules =
                 topLevel @ grouped
-                |> List.filter (fun rule ->
-                    rule.Declarations |> List.exists (fun d -> d.Property = "content")
-                    && rule.Selectors |> List.exists (function
-                        | WithPseudoElement (_, pe) -> pe = pseudoElem
-                        | _ -> false))
                 |> List.collect (fun rule ->
-                    rule.Selectors |> List.filter (function
-                        | WithPseudoElement (_, pe) -> pe = pseudoElem
-                        | _ -> false))
+                    if rule.Declarations |> List.exists (fun d -> d.Property = "content") then
+                        rule.Selectors |> List.choose (pseudoElementSubject pseudoElem)
+                    else [])
                 |> List.distinct
                 |> List.fold (fun (byKey: Map<SelectorKey, CssParser.Selector list>) selector ->
                     getSelectorKeys selector
@@ -7660,13 +7854,12 @@ let computeBackdropStyle (ctx: Units.Context) (indexed: IndexedStylesheet) (elem
         |> List.mapi (fun ruleIdx (rule: CssParser.Rule) ->
             rule.Selectors
             |> List.tryPick (fun selector ->
-                match selector with
-                | WithPseudoElement (baseSelector, CssParser.Backdrop) when baseMatches elem baseSelector ->
+                if matchesPseudoElement CssParser.Backdrop (matches elem None None None) selector then
                     let spec = specificity selector
                     Some (rule.Declarations |> List.mapi (fun declIdx decl ->
                         { Property = decl.Property; Value = decl.Value; Specificity = spec
                           Order = ruleIdx * 1000 + declIdx; Important = decl.Important; LayerOrder = -1; Origin = Author }))
-                | _ -> None)
+                else None)
             |> Option.defaultValue [])
         |> List.concat
     if List.isEmpty declarations then None
@@ -7674,7 +7867,7 @@ let computeBackdropStyle (ctx: Units.Context) (indexed: IndexedStylesheet) (elem
         let computed = computeStyle (cascade declarations) initialValues "div" None |> resolvePendingShorthands initialValues
         Some (valueToStyle ctx computed)
 
-let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) : Style.Style option =
+let computePseudoElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) (matchesSubject: Selector -> bool) : (Style.Style * Map<string, Value>) option =
     // No box without a `content` declaration (it does not inherit; its initial value, `normal`,
     // generates nothing): when no rule that declares it can match, there is nothing to collect.
     let canHaveContent =
@@ -7692,19 +7885,14 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
                   | None -> () ]
             keys |> List.exists (fun key ->
                 match Map.tryFind key byKey with
-                | Some selectors ->
-                    selectors |> List.exists (function
-                        | WithPseudoElement (baseSelector, _) -> baseMatches elem baseSelector
-                        | _ -> false)
+                | Some subjects -> subjects |> List.exists matchesSubject
                 | None -> false)
     if not canHaveContent then None else
     let ruleOrderStride = 1000
     let collectRuleDecls orderBase layerOrder (rule: CssParser.Rule) =
         let matched =
             rule.Selectors
-            |> List.tryFind (function
-                | WithPseudoElement (baseSelector, pe) when pe = pseudoElem && baseMatches elem baseSelector -> true
-                | _ -> false)
+            |> List.tryFind (matchesPseudoElement pseudoElem matchesSubject)
         match matched with
         | Some selector -> preparedRuleDeclarations indexed Author orderBase layerOrder (specificity selector) rule
         | None -> []
@@ -7763,7 +7951,10 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
         let style = valueToStyle ctx computed
         match style.Content with
         | Some Style.ContentNone | None -> None
-        | Some _ -> Some style
+        | Some _ -> Some (style, computed)
+
+let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) : Style.Style option =
+    computePseudoElementStyleIndexedResolved ctx indexed elem parentComputed pseudoElem (matches elem None None None) |> Option.map fst
 
 // ============================================================================
 // Indexed Style Computation (uses pre-built index for faster matching)
@@ -7816,7 +8007,8 @@ let resolveCascadedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (ele
             computeShared ()
         else
             let key =
-                { Parent = parentComputed; Registrations = indexed.CustomProperties; Tag = tagName
+                { Parent = parentComputed; Registrations = indexed.CustomProperties
+                  Tag = uaDefaultsKey (hasHtmlUaDefaults (Some elem)) tagName
                   Cascaded = cascaded; Context = ctx }
             match cache.ByInputs with
             | PlainInputs table ->

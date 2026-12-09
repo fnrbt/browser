@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RbtImageVersion Condition="'$(RbtImageVersion)' == ''">0.1.6</RbtImageVersion>
+    <RbtRendererVersion Condition="'$(RbtRendererVersion)' == ''">0.1.17</RbtRendererVersion>
     <OutputType>Library</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -15,7 +16,7 @@
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Rbt.EventLoop" Version="0.2.0" />
-    <PackageReference Include="Rbt.Renderer" Version="0.1.17" />
+    <PackageReference Include="Rbt.Renderer" Version="$(RbtRendererVersion)" />
     <PackageReference Include="Rbt.Image" Version="$(RbtImageVersion)" />
     <PackageReference Include="Sfu.Domain" Version="0.1.1" />
     <PackageReference Include="Sfu.Protocols" Version="0.1.1" />

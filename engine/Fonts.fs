@@ -14,7 +14,7 @@
 /// (`catalogSpecs`), which the host delivers before the first layout.
 ///
 /// The semantics are those of the host's former FontCache over Rbt.Renderer.Text 0.1.4: the
-/// same family resolution (exact face, nearest registered web font weight, the system answer,
+/// same family resolution (CSS font matching among a family's web font faces, the system answer,
 /// then the next family, then sans-serif, then the default face), the same synthetic bold, the
 /// same web font subset chains and per-glyph fallback, and the same rounding of monospace
 /// advances.
@@ -81,9 +81,10 @@ type FontResolution = {
     Italic: bool
     Generation: int
     Answer: (Face * bool) option
+    /// The web font face key (`webKey`) the answer came from, "" when it is not a web font.
+    /// When set, measurement and paint both take that face's subset chain (`fontChain`).
+    WebKey: string
     mutable Chain: Face list option
-    /// -1 not computed yet, 0 no, 1 yes.
-    mutable MeasuresWithChain: int
 }
 
 /// Per-layout counters for BROWSER_VM_LAYOUT_TRACE; never retained across passes.
@@ -106,19 +107,23 @@ type Store = {
     /// fontconfig answers by lower-cased spec ("family", "family:bold:italic").
     Matches: Dictionary<string, MatchState>
     Faces: Dictionary<int, FaceState>
-    /// The face a lower-cased spec resolved to (the former font cache).
+    /// The face a lower-cased system spec resolved to (the former font cache). Web fonts are
+    /// not cached here: a family with web font faces is matched among them (`webMatch`).
     Resolved: Dictionary<string, int>
-    /// Specs that hold a real @font-face web font, as opposed to a system answer cached for the
-    /// same family name.
+    /// The registered web font faces by `webKey` (family, exact weight, style).
     WebFontKeys: HashSet<string>
-    /// Every web font face registered under a spec, in registration order: a family split into
+    /// Every web font face registered under a `webKey`, in rank order: a family split into
     /// unicode-range subsets (latin, latin-ext, ...) needs all of them for per-glyph fallback.
     WebFontChains: Dictionary<string, ResizeArray<int>>
-    /// The registration rank of each face of a web font chain, by "spec#handle"
-    /// (`registerWebFontAt`; one file can serve several weights at different ranks).
-    WebFontRanks: Dictionary<string, int>
-    /// Specs whose face is a lighter face standing in for a requested bold weight.
-    SyntheticBoldKeys: HashSet<string>
+    /// The registration rank of each face, keyed by (webKey, handle). One file can serve
+    /// several variants at different ranks.
+    WebFontRanks: Dictionary<string * int, int>
+    /// Stylesheet ownership survives deletion of a script FontFace sharing the same handle.
+    SheetFontHandles: HashSet<string * int>
+    ScriptFontHandles: Dictionary<string * int, int>
+    /// The weights and styles registered for each lower-cased web font family, as
+    /// weight * 2 + 1 when italic (+ 0 when not): what CSS font matching chooses from.
+    WebFontFaces: Dictionary<string, ResizeArray<int>>
     /// Lower-cased families whose text resolved to a web font.
     WebFontApplied: HashSet<string>
     /// Changes whenever a delivery can change a measurement.
@@ -136,8 +141,11 @@ let private buildSpec (family: string) (weight: int) (italic: bool) : string =
     let i = if italic then ":italic" else ""
     family + w + i
 
-let private specKey (family: string) (weight: int) (italic: bool) : string =
-    (buildSpec family weight italic).ToLowerInvariant()
+/// The key of a web font face: its family, its exact registered weight and its style. Apart from
+/// the system specs (`buildSpec`), which know only normal and bold: two web faces of one family
+/// on the same side of 700 (a Light 300 and a Medium 500) are different faces.
+let private webKey (family: string) (weight: int) (italic: bool) : string =
+    family.ToLowerInvariant() + "@" + string weight + (if italic then ":italic" else "")
 
 let private genericFamilies =
     [ "serif"; "sans-serif"; "monospace"; "cursive"; "fantasy"; "system-ui"
@@ -172,12 +180,13 @@ let private resolutionSlots = 256
 
 /// An entry no generation matches: the store's generation starts at 0 and only grows.
 let private noResolution : FontResolution =
-    { Families = []; Weight = -1; Italic = false; Generation = -1; Answer = None; Chain = None; MeasuresWithChain = -1 }
+    { Families = []; Weight = -1; Italic = false; Generation = -1; Answer = None; WebKey = ""; Chain = None }
 
 let private emptyStore (offline: bool) : Store =
     { TraceText = None; Offline = offline; CatalogPending = not offline; DefaultFace = None
       Matches = Dictionary(); Faces = Dictionary(); Resolved = Dictionary()
-      WebFontKeys = HashSet(); WebFontChains = Dictionary(); WebFontRanks = Dictionary(); SyntheticBoldKeys = HashSet()
+      WebFontKeys = HashSet(); WebFontChains = Dictionary(); WebFontRanks = Dictionary(); WebFontFaces = Dictionary()
+      SheetFontHandles = HashSet(); ScriptFontHandles = Dictionary()
       WebFontApplied = HashSet(); Generation = 0; Shaped = Dictionary(); ShapedCount = 0
       Resolutions = Array.create resolutionSlots noResolution }
 
@@ -367,8 +376,7 @@ let private familyIsInstalled (store: Store) (family: string) : bool option =
             None
 
 let private familyHasWebFont (store: Store) (family: string) : bool =
-    let name = family.ToLowerInvariant()
-    store.WebFontKeys |> Seq.exists (fun k -> k = name || k.StartsWith(name + ":"))
+    store.WebFontFaces.ContainsKey(family.ToLowerInvariant())
 
 /// The font-family list as CSS resolves it: a family that is neither a web font nor installed
 /// is skipped. Applies only ahead of a web font: otherwise the system's substitute (its
@@ -397,23 +405,59 @@ let private cachedFace (store: Store) (key: string) : Face option =
     | true, handle -> readyFace store handle
     | _ -> None
 
-/// The specs of a family's faces in the order a request for (weight, italic) prefers them,
-/// after the exact one: the nearest registered weight within the family.
-let private variantSpecs (family: string) (weight: int) (italic: bool) : string list =
-    let snap = if weight >= 700 then 700 else 400
-    let other = if snap = 700 then 400 else 700
-    [ buildSpec family snap false
-      buildSpec family snap true
-      buildSpec family other italic
-      buildSpec family 400 false
-      buildSpec family 700 false ]
-    |> List.map (fun s -> s.ToLowerInvariant())
+/// CSS font matching's order of the available weights for a desired one (css-fonts-4, "Font
+/// style matching", font-weight): lower is preferred. Desired 400 to 500: the weights from it up
+/// to 500 ascending, then those below it descending, then those above 500 ascending. Below 400:
+/// those at or below it descending, then those above ascending. Above 500: those at or above it
+/// ascending, then those below descending.
+let fontWeightPreference (desired: int) (available: int) : int =
+    if desired >= 400 && desired <= 500 then
+        if available >= desired && available <= 500 then available - desired
+        elif available < desired then 1000 + desired - available
+        else 2000 + available
+    elif desired < 400 then
+        if available <= desired then desired - available else 1000 + available
+    elif available >= desired then available - desired
+    else 1000 + desired - available
 
-/// Resolve a font-family list and weight/italic to a face, plus a synthetic-bold flag: true when
-/// a bold weight was requested but the family only has a lighter face. A family whose system
-/// answer is pending is passed over until it arrives (the next family, sans-serif or the default
-/// face stands in).
-let private resolveFontUncached (store: Store) (families: string list) (weight: int) (italic: bool) : (Face * bool) option =
+/// The web font face CSS font matching picks in `family` for (weight, italic): the requested
+/// style if the family has it, the other otherwise, then the nearest weight in that style
+/// (`fontWeightPreference`). (its `webKey`, its registered weight); None when the family has no web
+/// font face.
+let private webMatch (store: Store) (family: string) (weight: int) (italic: bool) : (string * int) option =
+    match store.WebFontFaces.TryGetValue(family.ToLowerInvariant()) with
+    | true, variants when variants.Count > 0 ->
+        let requested = if italic then 1 else 0
+        let mutable hasRequested = false
+        for k in 0 .. variants.Count - 1 do
+            if (variants.[k] &&& 1) = requested then hasRequested <- true
+        let style = if hasRequested then requested else 1 - requested
+        let mutable best = -1
+        let mutable bestScore = System.Int32.MaxValue
+        for k in 0 .. variants.Count - 1 do
+            let v = variants.[k]
+            if (v &&& 1) = style then
+                let score = fontWeightPreference weight (v >>> 1)
+                if score < bestScore then
+                    best <- v
+                    bestScore <- score
+        let faceWeight = best >>> 1
+        Some (webKey family faceWeight (style = 1), faceWeight)
+    | _ -> None
+
+/// The ready faces of a web font face's subset chain, in rank order (the first is its face).
+let private webChainFaces (store: Store) (key: string) : Face list =
+    match store.WebFontChains.TryGetValue key with
+    | true, chain -> chain |> Seq.choose (readyFace store) |> List.ofSeq
+    | _ -> []
+
+/// Resolve a font-family list and weight/italic to a face, plus a synthetic-bold flag (true when
+/// a bold weight was requested but the face CSS matching picked is lighter than 600), and the
+/// `webKey` of the face when it is a web font ("" otherwise). A family with web font faces is
+/// matched among them only (CSS matches the family first, then style and weight in it); another
+/// family takes the system answer. A family whose system answer is pending is passed over until
+/// it arrives (the next family, sans-serif or the default face stands in).
+let private resolveFontUncached (store: Store) (families: string list) (weight: int) (italic: bool) : (Face * bool) option * string =
     let families = effectiveFamilies store families
     let standIn () = defaultFace store |> Option.map (fun f -> (f, false))
     let rec tryFamilies fams =
@@ -422,43 +466,32 @@ let private resolveFontUncached (store: Store) (families: string list) (weight: 
             let spec = buildSpec "sans-serif" weight italic
             let key = spec.ToLowerInvariant()
             match cachedFace store key with
-            | Some face -> Some (face, false)
+            | Some face -> Some (face, false), ""
             | None ->
                 match systemFace store spec with
                 | Found face ->
                     store.Resolved.[key] <- face.Handle
-                    Some (face, false)
-                | Missing | Waiting -> standIn ()
+                    Some (face, false), ""
+                | Missing | Waiting -> standIn (), ""
         | family :: rest ->
-            let spec = buildSpec family weight italic
-            let key = spec.ToLowerInvariant()
-            match cachedFace store key with
-            | Some face ->
-                if store.WebFontKeys.Contains key then store.WebFontApplied.Add(family.ToLowerInvariant()) |> ignore
-                Some (face, store.SyntheticBoldKeys.Contains key)
+            let web =
+                webMatch store family weight italic
+                |> Option.bind (fun (key, faceWeight) ->
+                    webChainFaces store key |> List.tryHead |> Option.map (fun face -> (face, faceWeight, key)))
+            match web with
+            | Some (face, faceWeight, key) ->
+                store.WebFontApplied.Add(family.ToLowerInvariant()) |> ignore
+                Some (face, weight >= 600 && faceWeight < 600), key
             | None ->
-                // No exact face. If this family is a web font at another weight or style, use the
-                // nearest such face: CSS matches the family first, then the nearest weight in it.
-                let webVariant =
-                    variantSpecs family weight italic
-                    |> List.tryPick (fun k ->
-                        if store.WebFontKeys.Contains k then
-                            cachedFace store k |> Option.map (fun f -> (f, k))
-                        else None)
-                match webVariant with
-                | Some (face, matchedKey) ->
-                    // Bold requested and only a lighter face exists: faux-bold. Cached under the
-                    // exact key but not marked a web font, so a later exact face can replace it.
-                    let syntheticBold = weight >= 600 && not (matchedKey.Contains ":bold")
-                    store.Resolved.[key] <- face.Handle
-                    store.WebFontApplied.Add(family.ToLowerInvariant()) |> ignore
-                    if syntheticBold then store.SyntheticBoldKeys.Add key |> ignore
-                    Some (face, syntheticBold)
+                let spec = buildSpec family weight italic
+                let key = spec.ToLowerInvariant()
+                match cachedFace store key with
+                | Some face -> Some (face, false), ""
                 | None ->
                     match systemFace store spec with
                     | Found face ->
                         store.Resolved.[key] <- face.Handle
-                        Some (face, false)
+                        Some (face, false), ""
                     | Missing | Waiting -> tryFamilies rest
     tryFamilies families
 
@@ -481,30 +514,24 @@ let private resolution (store: Store) (families: string list) (weight: int) (ita
         entry
     else
         let generation = store.Generation
-        let resolved = resolveFontUncached store families weight italic
+        let resolved, resolvedKey = resolveFontUncached store families weight italic
         let fresh : FontResolution =
             { Families = families; Weight = weight; Italic = italic; Generation = generation
-              Answer = resolved; Chain = None; MeasuresWithChain = -1 }
+              Answer = resolved; WebKey = resolvedKey; Chain = None }
         store.Resolutions.[index] <- fresh
         fresh
 
 let private resolveFont (store: Store) (families: string list) (weight: int) (italic: bool) : (Face * bool) option =
     (resolution store families weight italic).Answer
 
-/// The per-glyph fallback chain for a family list: the matching web font's subset faces, then
-/// the resolved face and the default face, so any glyph missing from every subset still renders.
-let private fontChainUncached (store: Store) (families: string list) (weight: int) (italic: bool) : Face list =
-    let effective = effectiveFamilies store families
-    let chainForFamily family =
-        (specKey family weight italic :: variantSpecs family weight italic)
-        |> List.tryPick (fun k ->
-            match store.WebFontChains.TryGetValue k with
-            | true, chain when chain.Count > 0 ->
-                Some (chain |> Seq.choose (readyFace store) |> List.ofSeq)
-            | _ -> None)
-    let webChain = effective |> List.tryPick chainForFamily |> Option.defaultValue []
+/// The per-glyph fallback chain of a resolution: when it resolved to a web font, that face's
+/// subset faces (its own first); then the resolved face and the default face, so any glyph
+/// missing from every subset still renders. The chain starts with the resolved face, so
+/// measurement and paint draw the same face.
+let private fontChainUncached (store: Store) (entry: FontResolution) : Face list =
+    let webChain = if entry.WebKey = "" then [] else webChainFaces store entry.WebKey
     let fallback =
-        match resolveFont store families weight italic |> Option.map fst, defaultFace store with
+        match entry.Answer |> Option.map fst, defaultFace store with
         | Some f, Some d -> [ f; d ]
         | Some f, None -> [ f ]
         | None, Some d -> [ d ]
@@ -517,7 +544,7 @@ let private fontChain (store: Store) (families: string list) (weight: int) (ital
     match entry.Chain with
     | Some chain -> chain
     | None ->
-        let chain = fontChainUncached store families weight italic
+        let chain = fontChainUncached store entry
         entry.Chain <- Some chain
         chain
 
@@ -764,20 +791,13 @@ let measureTextForStyle (style: Browser.Style.Style) (text: string) : float =
     if store.WebFontKeys.Count = 0 then fast ()
     else
         let entry = resolution store style.FontFamily w i
-        if entry.MeasuresWithChain < 0 then
-            let familyHasWebChain family =
-                (specKey family w i :: variantSpecs family w i)
-                |> List.exists (fun k -> store.WebFontChains.ContainsKey k)
-            // The face paint uses is the first family's: a web font further down is only its fallback.
-            entry.MeasuresWithChain <-
-                if effectiveFamilies store style.FontFamily |> List.tryHead |> Option.exists familyHasWebChain then 1 else 0
-        if entry.MeasuresWithChain = 1 then
+        // Resolved to a web font: measured over the chain paint draws (`fallbackTextOps`).
+        if entry.WebKey = "" then fast ()
+        else
+            let synthetic = entry.Answer |> Option.exists snd
             match fontChain store style.FontFamily w i with
             | [] -> fast ()
-            | chain ->
-                let synthetic = resolveFont store style.FontFamily w i |> Option.exists snd
-                totalAdvance (layoutWithFallback store chain style.FontSize (drawWeight w synthetic) text)
-        else fast ()
+            | chain -> totalAdvance (layoutWithFallback store chain style.FontSize (drawWeight w synthetic) text)
 
 /// Ascender and descender in pixels (descender negative).
 let metricsForStyle (style: Browser.Style.Style) : float * float =
@@ -871,6 +891,12 @@ let fallbackTextOps (families: string list) (size: float) (weight: int) (italic:
 /// Whether the store still waits for its catalog (the default face).
 let catalogPending (store: Store) : bool = store.CatalogPending
 
+/// Work discovered by layout and paint is consumed when preparing the next frame.
+let hasPending (store: Store) =
+    store.CatalogPending
+    || (store.Matches |> Seq.exists (fun entry -> match entry.Value with MatchPending _ -> true | _ -> false))
+    || (store.Faces |> Seq.exists (fun entry -> match entry.Value with FacePending -> true | _ -> false))
+
 /// The catalog: the default face (the font of last resort), if the host has one.
 let deliverCatalog (store: Store) (defaultFace: int option) =
     store.CatalogPending <- false
@@ -909,50 +935,98 @@ let failFace (store: Store) (handle: int) (reason: string) =
     store.Faces.[handle] <- FaceFailed reason
     store.Generation <- store.Generation + 1
 
-/// Register an @font-face web font: its bytes (sfnt, as the host delivers them) under the host's
-/// handle, at `rank` in registration order (Cascade.webFontLoads). The faces of a
-/// family/weight/style form a chain in rank order (faces that arrive in any order, as background
-/// loads do, still take their places); the first is the family's face, the others (the other
-/// unicode-range subsets) its per-glyph fallback. A system answer cached for the family is
-/// dropped, so text re-resolves to the web font. False when the bytes do not parse.
-let registerWebFontAt (store: Store) (rank: int) (family: string) (weight: int) (italic: bool) (handle: int) (data: byte[]) : bool =
-    let key = specKey family weight italic
-    let alreadyPrimary = store.WebFontKeys.Contains key
-    match tryParseFace handle data with
-    | FaceReady face ->
-        store.Faces.[handle] <- FaceReady face
-        let rankOf (h: int) = store.WebFontRanks.[key + "#" + string h]
-        store.WebFontRanks.[key + "#" + string handle] <- rank
-        let chain =
-            match store.WebFontChains.TryGetValue key with
-            | true, chain -> chain
-            | _ ->
-                let chain = ResizeArray<int>()
-                store.WebFontChains.[key] <- chain
-                chain
-        if not (chain.Contains handle) then
-            let mutable at = chain.Count
-            while at > 0 && rankOf chain.[at - 1] > rank do at <- at - 1
-            chain.Insert(at, handle)
-        // The chain's first face is the family's face: a face ranked ahead of the current one
-        // replaces it.
-        store.Resolved.[key] <- chain.[0]
-        if not alreadyPrimary then
-            store.WebFontKeys.Add key |> ignore
-            store.SyntheticBoldKeys.Remove key |> ignore
-            // System answers cached for other weights and styles of this family stay cache hits,
-            // so the nearest-variant rule would never replace them: drop them.
-            let prefix = family.ToLowerInvariant()
-            let stale =
-                store.Resolved.Keys
-                |> Seq.filter (fun k -> not (store.WebFontKeys.Contains k) && (k = prefix || k.StartsWith(prefix + ":")))
-                |> List.ofSeq
-            for k in stale do
-                store.Resolved.Remove k |> ignore
-                store.SyntheticBoldKeys.Remove k |> ignore
+/// Decode a delivered font without making the face available to CSS matching.
+let prepareWebFont (store: Store) (handle: int) (data: byte[]) =
+    match store.Faces.TryGetValue handle with
+    | true, FaceReady _ -> true
+    | _ ->
+        let state = tryParseFace handle data
+        store.Faces.[handle] <- state
+        match state with FaceReady _ -> true | _ -> false
+
+let private removeFontIndex (entries: ResizeArray<int>) value =
+    let mutable i = 0
+    while i < entries.Count && entries.[i] <> value do i <- i + 1
+    if i < entries.Count then entries.RemoveAt i
+
+let private linkWebFont (store: Store) (rank: int) (family: string) (weight: int) (italic: bool) (handle: int) =
+    let key = webKey family weight italic
+    let id = key, handle
+    let chain =
+        match store.WebFontChains.TryGetValue key with
+        | true, chain -> chain
+        | _ ->
+            let chain = ResizeArray<int>()
+            store.WebFontChains.[key] <- chain
+            chain
+    match store.WebFontRanks.TryGetValue id with
+    | true, existing when existing = rank -> false
+    | _ ->
+        removeFontIndex chain handle
+        store.WebFontRanks.[id] <- rank
+        let mutable at = chain.Count
+        while at > 0 && store.WebFontRanks.[(key, chain.[at - 1])] > rank do at <- at - 1
+        chain.Insert(at, handle)
+        if store.WebFontKeys.Add key then
+            let name = family.ToLowerInvariant()
+            let variants =
+                match store.WebFontFaces.TryGetValue name with
+                | true, variants -> variants
+                | _ ->
+                    let variants = ResizeArray<int>()
+                    store.WebFontFaces.[name] <- variants
+                    variants
+            variants.Add(weight * 2 + (if italic then 1 else 0))
         store.Generation <- store.Generation + 1
         true
+
+let addScriptFont (store: Store) (family: string) (weight: int) (italic: bool) (handle: int) =
+    let id = webKey family weight italic, handle
+    match store.ScriptFontHandles.TryGetValue id with
+    | true, count -> store.ScriptFontHandles.[id] <- count + 1; false
+    | _ ->
+        store.ScriptFontHandles.[id] <- 1
+        if store.SheetFontHandles.Contains id then false
+        else linkWebFont store System.Int32.MaxValue family weight italic handle
+
+let removeScriptFont (store: Store) (family: string) (weight: int) (italic: bool) (handle: int) =
+    let key = webKey family weight italic
+    let id = key, handle
+    match store.ScriptFontHandles.TryGetValue id with
+    | true, count when count > 1 -> store.ScriptFontHandles.[id] <- count - 1; false
+    | true, _ ->
+        store.ScriptFontHandles.Remove id |> ignore
+        if store.SheetFontHandles.Contains id then false
+        else
+            store.WebFontRanks.Remove id |> ignore
+            let chain = store.WebFontChains.[key]
+            removeFontIndex chain handle
+            if chain.Count = 0 then
+                store.WebFontChains.Remove key |> ignore
+                store.WebFontKeys.Remove key |> ignore
+                let name = family.ToLowerInvariant()
+                let variants = store.WebFontFaces.[name]
+                removeFontIndex variants (weight * 2 + (if italic then 1 else 0))
+                if variants.Count = 0 then store.WebFontFaces.Remove name |> ignore
+            store.Generation <- store.Generation + 1
+            true
     | _ -> false
+
+/// Register an @font-face web font: its bytes (sfnt, as the host delivers them) under the host's
+/// handle, at `rank` in registration order (Cascade.webFontLoads). The faces of a family, exact
+/// weight and style form a chain in rank order (faces that arrive in any order, as background
+/// loads do, still take their places); the first is that weight and style's face, the others
+/// (the other unicode-range subsets) its per-glyph fallback. Text in the family is matched among
+/// its registered weights and styles (`webMatch`) from the next resolution on: the generation
+/// moves. False when the bytes do not parse.
+let registerWebFontAt (store: Store) (rank: int) (family: string) (weight: int) (italic: bool) (handle: int) (data: byte[]) : bool =
+    let weight = max 1 (min 1000 weight)
+    if prepareWebFont store handle data then
+        let id = webKey family weight italic, handle
+        store.SheetFontHandles.Add id |> ignore
+        linkWebFont store rank family weight italic handle |> ignore
+        true
+    else false
 
 /// Register a web font after every face registered so far (tests, single faces).
 let registerWebFont (store: Store) (family: string) (weight: int) (italic: bool) (handle: int) (data: byte[]) : bool =

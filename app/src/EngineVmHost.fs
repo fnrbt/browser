@@ -9,12 +9,79 @@ open Rbt.Renderer.Types
 
 module Wire = Browser.VmWire
 module Buffers = Browser.SharedMemory
-type MediaResource =
+type private MediaDownload = Threading.CancellationTokenSource * Threading.Tasks.Task<(byte[] * int) option>
+
+/// A source's download and decoder callbacks can outlive the query that started
+/// them. Suppress old wakeups on replacement, and coalesce frames until polled.
+type private MediaNotifications(id: int, gate: obj, pending: HashSet<int>, wake: unit -> unit) =
+    let mutable enabled = true
+    member _.Signal() =
+        let added = lock gate (fun () -> enabled && pending.Add id)
+        if added then wake()
+    member _.Acknowledge() =
+        lock gate (fun () -> pending.Remove id |> ignore)
+    member _.Silence() =
+        lock gate (fun () ->
+            enabled <- false
+            pending.Remove id |> ignore)
+    member _.Resume() = lock gate (fun () -> enabled <- true)
+
+type private MediaResource =
     { mutable DecoderSession: int
-      mutable DecoderErrorReported: bool
-      Events: Queue<int * int * int * int * string> }
+      mutable Notifications: MediaNotifications option
+      mutable Download: MediaDownload option
+      mutable WantsPlay: bool
+      mutable Loop: bool
+      mutable Playing: bool
+      mutable NetworkState: int
+      mutable FrameHandle: int
+      mutable FrameSerial: int64 voption
+      Events: Queue<string * int * int * int * string> }
 
 let mutable private nextMediaId = 0
+let mutable private nextImageId = 0
+
+let private allocateImageHandle () =
+    let id = Threading.Interlocked.Increment(&nextImageId)
+    if id <= 0 then failwith "VM image handle space exhausted"
+    id
+
+let private enqueue resource name ready error message =
+    resource.Events.Enqueue(name, ready, resource.NetworkState, error, message)
+
+let private unsupportedMedia = "MEDIA_ELEMENT_ERROR: Format error"
+
+let private isDirectWebmCandidate (url: string) =
+    url.StartsWith("data:video/webm,", StringComparison.OrdinalIgnoreCase)
+    || url.StartsWith("data:video/webm;", StringComparison.OrdinalIgnoreCase)
+    || (Browser.UrlService.isHttpUrl url
+        && (match Uri.TryCreate(url, UriKind.Absolute) with
+            | true, uri ->
+                match IO.Path.GetExtension(uri.AbsolutePath).ToLowerInvariant() with
+                | ".mp4" | ".m4v" | ".mov" | ".gif" | ".m3u8" | ".ogg" | ".ogv" | ".mpd" -> false
+                | _ -> true
+            | _ -> false))
+
+let private decoderInput (segments: ArraySegment<byte> list) =
+    let count = segments |> List.sumBy (fun segment -> int64 segment.Count)
+    if count < 4L || count > int64 Platform.VideoDecode.maxDirectSourceBytes then
+        None
+    else
+        let count = int count
+        let bytes =
+            match segments with
+            | [segment] when segment.Offset = 0 -> segment.Array
+            | _ ->
+                let bytes = Array.zeroCreate<byte> count
+                let mutable offset = 0
+                for segment in segments do
+                    if segment.Count > 0 then
+                        Array.Copy(segment.Array, segment.Offset, bytes, offset, segment.Count)
+                        offset <- offset + segment.Count
+                bytes
+        if bytes.[0] = 0x1Auy && bytes.[1] = 0x45uy && bytes.[2] = 0xDFuy && bytes.[3] = 0xA3uy then
+            Some (bytes, count)
+        else None
 
 type QueryResponse =
     { Payload: byte[]
@@ -26,6 +93,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
              ?onReady: unit -> unit, ?cancellationToken: Threading.CancellationToken,
              ?maxResourceFetches: int, ?maxResourceBytes: int64) =
     let images = Dictionary<int, Framebuffer>()
+    let canvases = Browser.CanvasRaster.Session()
     let imageUrls = Dictionary<string, int>(StringComparer.Ordinal)
     let scriptFetches = Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<byte[] * string>>(StringComparer.Ordinal)
     let replayScriptFetches = Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse>>(StringComparer.Ordinal)
@@ -40,6 +108,11 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     let stylesheetSlots =
         Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<Result<ArraySegment<byte> list * string, string>>>(StringComparer.Ordinal)
     let media = Dictionary<int, MediaResource>()
+    let mediaWakeGate = obj()
+    let readyMedia = HashSet<int>()
+    // Display-list image handles resolve in the parent, not in the VM. A frame
+    // is immutable and retained by the translated commands after this map changes.
+    let videoFrames = Collections.Concurrent.ConcurrentDictionary<int, Framebuffer>()
     let mutable disposed = false
     let cancellationToken = defaultArg cancellationToken Threading.CancellationToken.None
     let maxResourceFetches = defaultArg maxResourceFetches Int32.MaxValue
@@ -49,6 +122,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     member _.HasReadyScriptFetches =
         (scriptFetches.Values |> Seq.exists (fun fetch -> fetch.IsCompleted))
         || (replayScriptFetches.Values |> Seq.exists (fun fetch -> fetch.IsCompleted))
+    member _.HasReadyWebFonts = webFonts.Values |> Seq.exists (fun fetch -> fetch.IsCompleted)
     member _.NotifyReady() =
         if not disposed then
             match onReady with
@@ -62,7 +136,6 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     member _.Query = query
     member _.CancellationToken = cancellationToken
     member _.MaxResourceFetches = maxResourceFetches
-    member _.MediaServices = mediaServices
     member _.ReplayScriptFetches = replayScriptFetches
     member internal _.OwnScriptBuffer(chain) = scriptBuffers <- chain :: scriptBuffers
     member _.PrefetchStylesheets(urls: string list) =
@@ -96,32 +169,216 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
         if stylesheetSlots.TryRemove(url, &pending) then Some (pending.GetAwaiter().GetResult())
         else None
     member _.ReplayImages = replayImages
-    member _.Media = media
-    member _.GetMedia(id: int) =
+    member private _.GetMedia(id: int) =
         match media.TryGetValue id with
         | true, resource -> resource
         | _ -> failwithf "VM media resource %d does not belong to this document" id
+    member internal _.CreateMedia() =
+        let id = Threading.Interlocked.Increment(&nextMediaId)
+        if id <= 0 then failwith "VM media resource space exhausted"
+        media.[id] <-
+            { DecoderSession = 0; Notifications = None; Download = None; WantsPlay = false
+              Loop = false; Playing = false; NetworkState = 0; FrameHandle = 0
+              FrameSerial = ValueNone; Events = Queue() }
+        id
+    member private _.ClearMediaFrame(resource: MediaResource) =
+        if resource.FrameHandle <> 0 then
+            videoFrames.TryRemove resource.FrameHandle |> ignore
+            resource.FrameHandle <- 0
+            resource.FrameSerial <- ValueNone
+    member private this.ResetMedia(resource: MediaResource) =
+        resource.Notifications |> Option.iter (fun notifications -> notifications.Silence())
+        match resource.Download with
+        | Some (cancellation, pending) ->
+            let canceled = cancellation.CancelAsync()
+            let finished = Threading.Tasks.Task.WhenAll(canceled, pending :> Threading.Tasks.Task)
+            finished.ContinueWith(Action<Threading.Tasks.Task>(fun _ -> cancellation.Dispose()),
+                                  Threading.Tasks.TaskScheduler.Default) |> ignore
+        | None -> ()
+        if resource.DecoderSession <> 0 then
+            if resource.Notifications.IsSome then Platform.VideoDecode.closeSession resource.DecoderSession
+            else mediaServices.ReleaseDecoder resource.DecoderSession
+        this.ClearMediaFrame resource
+        resource.Notifications <- None
+        resource.Download <- None
+        resource.DecoderSession <- 0
+        resource.Events.Clear()
+        resource.WantsPlay <- false
+        resource.Playing <- false
+        resource.NetworkState <- 0
+    member internal this.LoadMedia(id: int, url: string, loop: bool) =
+        let resource = this.GetMedia id
+        this.ResetMedia resource
+        resource.Loop <- loop
+        if not (url.StartsWith("blob:", StringComparison.OrdinalIgnoreCase)) then
+            resource.NetworkState <- 2
+            enqueue resource "loadstart" 0 0 ""
+            if Platform.VideoDecode.decoderAvailable && isDirectWebmCandidate url then
+                let notifications = MediaNotifications(id, mediaWakeGate, readyMedia, this.NotifyReady)
+                let cancellation = Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+                let token = cancellation.Token
+                let pending =
+                    Threading.Tasks.Task.Run<(byte[] * int) option>(fun () ->
+                        try
+                            let segments =
+                                match inputs with
+                                | Some replay ->
+                                    let response = replay.ReadResource url
+                                    if response.Status < 200 || response.Status >= 300 then
+                                        failwithf "HTTP %d" response.Status
+                                    [ ArraySegment<byte>(response.Bytes) ]
+                                | None ->
+                                    let segments, _ =
+                                        Browser.HttpFetch.fetchByteSegmentsBounded
+                                            url (int64 Platform.VideoDecode.maxDirectSourceBytes) token
+                                    segments
+                            token.ThrowIfCancellationRequested()
+                            decoderInput segments
+                        with _ -> None)
+                resource.Notifications <- Some notifications
+                resource.Download <- Some (cancellation, pending)
+                pending.ContinueWith(
+                    Action<Threading.Tasks.Task<_>>(fun _ -> notifications.Signal()),
+                    Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
+            else
+                resource.NetworkState <- 3
+                enqueue resource "error" 0 4 unsupportedMedia
+    member internal this.AttachMedia(id: int, mseId: int) =
+        let resource = this.GetMedia id
+        this.ResetMedia resource
+        resource.DecoderSession <- mediaServices.Attach(mseId, id)
+        resource.NetworkState <- 2
+    member internal this.UnloadMedia(id: int) =
+        this.ResetMedia(this.GetMedia id)
+    member internal this.PollMedia(id: int) =
+        let resource = this.GetMedia id
+        let mutable width = 0
+        let mutable height = 0
+        let mutable frameWidth = 0
+        let mutable frameHeight = 0
+        let mutable currentTime = 0.0
+        let mutable duration = 0.0
+        let reportError message =
+            resource.Notifications |> Option.iter (fun notifications -> notifications.Silence())
+            this.ClearMediaFrame resource
+            resource.NetworkState <- 3
+            resource.WantsPlay <- false
+            resource.Playing <- false
+            enqueue resource "error" 0 4 message
+        match resource.Notifications with
+        | Some notifications ->
+            notifications.Acknowledge()
+            match resource.Download with
+            | Some (cancellation, pending) when pending.IsCompleted ->
+                resource.Download <- None
+                cancellation.Dispose()
+                match pending.Result with
+                | Some (bytes, count) when not cancellationToken.IsCancellationRequested ->
+                    let decoder = Platform.VideoDecode.allocateSessionId()
+                    Platform.VideoDecode.openVideoDirect decoder id bytes count notifications.Signal
+                    resource.DecoderSession <- decoder
+                    Platform.VideoDecode.setLoop decoder resource.Loop
+                    if resource.WantsPlay then Platform.VideoDecode.play decoder
+                | _ -> reportError unsupportedMedia
+            | _ -> ()
+            let decoder = resource.DecoderSession
+            if decoder <> 0 then
+                match Platform.VideoDecode.getSessionState decoder with
+                | Some (Platform.VideoDecode.ErrorState, _) ->
+                    Platform.VideoDecode.closeSession decoder
+                    resource.DecoderSession <- 0
+                    reportError unsupportedMedia
+                | Some (state, _) ->
+                    match Platform.VideoDecode.tryGetFrame decoder with
+                    | Some (serial, frame) ->
+                        let first = resource.FrameHandle = 0
+                        if first then resource.FrameHandle <- allocateImageHandle()
+                        if resource.FrameSerial <> ValueSome serial then
+                            videoFrames.[resource.FrameHandle] <- frame
+                            resource.FrameSerial <- ValueSome serial
+                        width <- Platform.VideoDecode.getVideoWidth decoder
+                        height <- Platform.VideoDecode.getVideoHeight decoder
+                        frameWidth <- frame.W
+                        frameHeight <- frame.H
+                        let ready = 4
+                        currentTime <- Platform.VideoDecode.getCurrentTime decoder
+                        duration <- Platform.VideoDecode.getDuration decoder
+                        resource.NetworkState <- 1
+                        if first then
+                            enqueue resource "loadedmetadata" 1 0 ""
+                            enqueue resource "loadeddata" ready 0 ""
+                            enqueue resource "canplay" ready 0 ""
+                        match state with
+                        | Platform.VideoDecode.Playing when not resource.Playing ->
+                            resource.Playing <- true
+                            enqueue resource "playing" ready 0 ""
+                        | Platform.VideoDecode.Paused when resource.Playing ->
+                            resource.Playing <- false
+                            enqueue resource "pause" ready 0 ""
+                        | Platform.VideoDecode.Ended when resource.WantsPlay ->
+                            resource.WantsPlay <- false
+                            resource.Playing <- false
+                            enqueue resource "ended" ready 0 ""
+                            notifications.Silence()
+                        | _ -> ()
+                    | None -> ()
+                | None -> ()
+        | None -> ()
+        resource.NetworkState, width, height, currentTime, duration, not resource.WantsPlay, resource.FrameHandle, frameWidth, frameHeight
+    member internal this.PlayMedia(id: int) =
+        let resource = this.GetMedia id
+        resource.WantsPlay <- true
+        resource.Notifications |> Option.iter (fun notifications -> notifications.Resume())
+        if resource.DecoderSession <> 0 then Platform.VideoDecode.play resource.DecoderSession
+    member internal this.PauseMedia(id: int) =
+        let resource = this.GetMedia id
+        resource.WantsPlay <- false
+        if resource.DecoderSession <> 0 then Platform.VideoDecode.pause resource.DecoderSession
+    member internal this.SetMediaLoop(id: int, loop: bool) =
+        let resource = this.GetMedia id
+        resource.Loop <- loop
+        if resource.Notifications.IsSome && resource.DecoderSession <> 0 then
+            Platform.VideoDecode.setLoop resource.DecoderSession loop
+    member internal this.PollMediaEvent(id: int) =
+        let resource = this.GetMedia id
+        // MSE continues to report unsupported independently of the direct decoder.
+        if resource.Notifications.IsNone && resource.DecoderSession <> 0 && resource.NetworkState <> 3 then
+            match Platform.VideoDecode.getSessionState resource.DecoderSession with
+            | Some (Platform.VideoDecode.ErrorState, _) ->
+                resource.NetworkState <- 3
+                enqueue resource "error" 0 4 unsupportedMedia
+            | _ -> ()
+        if resource.Events.Count = 0 then None else Some (resource.Events.Dequeue())
+    member _.HasReadyMedia = lock mediaWakeGate (fun () -> readyMedia.Count > 0)
+    member _.HasVideoFrame = not videoFrames.IsEmpty
+    member internal _.RasterCanvases operations = canvases.Apply operations
     member _.ResolveImage(handle: int) : obj =
-        match images.TryGetValue handle with
-        | true, framebuffer -> box framebuffer
-        | _ -> failwithf "VM image handle %d does not belong to this document" handle
+        if handle < 0 then box (canvases.Resolve(-handle))
+        else
+            match images.TryGetValue handle with
+            | true, framebuffer -> box framebuffer
+            | _ ->
+                match videoFrames.TryGetValue handle with
+                | true, framebuffer -> box framebuffer
+                | _ -> failwithf "VM image handle %d does not belong to this document" handle
     interface IDisposable with
-        member _.Dispose() =
+        member this.Dispose() =
             disposed <- true
             inputs |> Option.iter (fun controller -> controller.CancelPending())
             imageUrls.Clear()
             scriptFetches.Clear()
             replayScriptFetches.Clear()
+            webFonts.Clear()
             for chain in scriptBuffers do Buffers.releaseImmutableBufferChain chain |> ignore
             scriptBuffers <- []
             stylesheetSlots.Clear()
             replayImages.Clear()
-            for resource in media.Values do mediaServices.ReleaseDecoder resource.DecoderSession
+            for resource in media.Values do this.ResetMedia resource
             media.Clear()
             images.Clear()
+            canvases.Clear()
 
 let mutable private current: Session option = None
-let mutable private nextImageId = 0
 
 let withSession (session: Session) (callback: unit -> 'T) : 'T =
     if current.IsSome then failwith "Reentrant VM document host query"
@@ -300,8 +557,7 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
                         owner.Images.[id] <- framebuffer
                         id
                     | _ ->
-                        let id = Threading.Interlocked.Increment(&nextImageId)
-                        if id <= 0 then failwith "VM image handle space exhausted"
+                        let id = allocateImageHandle()
                         owner.ImageUrls.[url] <- id
                         owner.Images.[id] <- framebuffer
                         id
@@ -322,20 +578,26 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             let url = Wire.readString reader
             let downloaded =
                 match owner.Inputs with
-                | Some inputs -> Some (Ok (inputs.ReadResource url).Bytes)
+                | Some inputs ->
+                    let response = inputs.ReadResource url
+                    if response.Status >= 200 && response.Status < 300 then Some (Ok response.Bytes)
+                    else Some (Error (sprintf "Web font request returned HTTP %d" response.Status))
                 | None ->
                     let token = owner.CancellationToken
                     let download =
                         owner.WebFonts.GetOrAdd(url, fun url ->
-                            Threading.Tasks.Task.Run(fun () ->
+                            if owner.WebFonts.Count >= owner.MaxResourceFetches then failwith "Native font resource registration limit exceeded"
+                            let task = Threading.Tasks.Task.Run(fun () ->
                                 let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url token
-                                owner.NotifyReady()
-                                bytes))
+                                bytes)
+                            task.ContinueWith(Action<Threading.Tasks.Task<byte[]>>(fun _ -> owner.NotifyReady()),
+                                              Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
+                            task)
                     if not download.IsCompleted then None
-                    elif download.IsCompletedSuccessfully then Some (Ok download.Result)
                     else
-                        owner.NotifyReady()
-                        Some (Error "Web font download failed")
+                        owner.WebFonts.TryRemove url |> ignore
+                        if download.IsCompletedSuccessfully then Some (Ok download.Result)
+                        else Some (Error "Web font download failed")
             match downloaded with
             | None -> writer.Byte 12
             | Some (Error reason) -> failure reason
@@ -349,55 +611,66 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
                 Wire.writeInt writer handle
             | None -> failure "Web font does not load"
         | 10 ->
-            let id = Threading.Interlocked.Increment(&nextMediaId)
-            if id <= 0 then failwith "VM media resource space exhausted"
-            owner.Media.[id] <- { DecoderSession = 0; DecoderErrorReported = false; Events = Queue() }
+            let id = owner.CreateMedia()
             writer.Byte 11
             Wire.writeInt writer id
         | 11 ->
-            let resource = owner.GetMedia(Wire.readInt reader)
+            let id = Wire.readInt reader
             let url = Wire.readString reader
-            owner.MediaServices.ReleaseDecoder resource.DecoderSession
-            resource.DecoderSession <- 0
-            resource.Events.Clear()
-            if not (String.IsNullOrWhiteSpace url) && not (url.StartsWith("blob:", StringComparison.OrdinalIgnoreCase)) then
-                resource.Events.Enqueue(2, 0, 2, 0, "")
-                resource.Events.Enqueue(1, 0, 3, 4, "MEDIA_ELEMENT_ERROR: Format error")
+            owner.LoadMedia(id, url, Wire.readBool reader)
             success()
         | 12 ->
-            let resource = owner.GetMedia(Wire.readInt reader)
-            if resource.DecoderSession > 0 then Platform.VideoDecode.play resource.DecoderSession
+            owner.PlayMedia(Wire.readInt reader)
             success()
         | 13 ->
-            let resource = owner.GetMedia(Wire.readInt reader)
-            if resource.DecoderSession > 0 then Platform.VideoDecode.pause resource.DecoderSession
+            owner.PauseMedia(Wire.readInt reader)
             success()
         | 14 ->
             let id = Wire.readInt reader
             let mseId = Wire.readInt reader
-            let resource = owner.GetMedia id
-            owner.MediaServices.ReleaseDecoder resource.DecoderSession
-            resource.Events.Clear()
-            resource.DecoderSession <- owner.MediaServices.Attach(mseId, id)
-            resource.DecoderErrorReported <- false
+            owner.AttachMedia(id, mseId)
             success()
         | 16 ->
-            let resource = owner.GetMedia(Wire.readInt reader)
-            if resource.DecoderSession > 0 && not resource.DecoderErrorReported then
-                match Platform.VideoDecode.getSessionState resource.DecoderSession with
-                | Some (Platform.VideoDecode.ErrorState, _) ->
-                    resource.DecoderErrorReported <- true
-                    resource.Events.Enqueue(1, 0, 3, 4, "MEDIA_ELEMENT_ERROR: Format error")
-                | _ -> ()
-            if resource.Events.Count = 0 then writer.Byte 12
-            else
-                let code, readyState, networkState, errorCode, message = resource.Events.Dequeue()
+            match owner.PollMediaEvent(Wire.readInt reader) with
+            | None -> writer.Byte 12
+            | Some (eventType, readyState, networkState, errorCode, message) ->
                 writer.Byte 13
-                Wire.writeString writer (if code = 2 then "loadstart" else "error")
+                Wire.writeString writer eventType
                 Wire.writeInt writer readyState
                 Wire.writeInt writer networkState
                 Wire.writeInt writer errorCode
                 Wire.writeString writer message
+        | 24 ->
+            let network, width, height, time, duration, paused, handle, frameWidth, frameHeight =
+                owner.PollMedia(Wire.readInt reader)
+            writer.Byte 24
+            Wire.writeInt writer network
+            Wire.writeInt writer width
+            Wire.writeInt writer height
+            Wire.writeFloat writer time
+            Wire.writeFloat writer duration
+            Wire.writeBool writer paused
+            Wire.writeInt writer handle
+            Wire.writeInt writer frameWidth
+            Wire.writeInt writer frameHeight
+        | 25 ->
+            owner.SetMediaLoop(Wire.readInt reader, Wire.readBool reader)
+            success()
+        | 26 ->
+            owner.UnloadMedia(Wire.readInt reader)
+            success()
+        | Browser.CanvasWire.QueryTag ->
+            let operations = Browser.CanvasWire.readOps reader
+            if offset <> bytes.Length then failwith "Trailing canvas raster request bytes"
+            owner.RasterCanvases operations
+            success()
+        | Wire.RandomBytesQuery ->
+            let count = Wire.readInt reader
+            if count <= 0 || count > Wire.MaxRandomBytes then failwith "Invalid entropy request length"
+            let random = System.Security.Cryptography.RandomNumberGenerator.GetBytes(count)
+            writer.Byte 10
+            body <- Some [ ArraySegment<byte>(random) ]
+            Wire.writeInt writer 0
         | 15 ->
             let url = Wire.readString reader
             let ready =
@@ -473,6 +746,8 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             let height = Wire.readFloat reader
             writer.Byte 14
             Wire.writeBool writer (Browser.StyleService.evaluateMediaQuery query width height)
+        | tag when tag = Browser.IdbWire.QueryTag ->
+            App.IndexedDbHost.execute (box owner) reader (fun emit -> emit writer)
         | tag -> failwithf "Unknown VM host query tag %d" tag
         if offset <> bytes.Length then failwith "Trailing VM query bytes"
     with ex ->
@@ -500,6 +775,10 @@ let private query (requestChain: int) : int =
             App.EngineAttribution.Child.mark (int bytes.[1])
             { Payload = [| 9uy |]; Body = None }
         elif bytes.Length > 0 && bytes.[0] >= 201uy && bytes.[0] <= 203uy then executeQuery owner bytes
+        elif bytes.Length > 0 && int bytes.[0] = Wire.RandomBytesQuery then executeQuery owner bytes
+        // A form submission only queues a window command: the queue is this process's (the document's
+        // TakeWindowCommands carries it to the browser); the parent's broker has none and would drop it.
+        elif bytes.Length > 0 && bytes.[0] = 23uy then executeQuery owner bytes
         else
             match owner.Query with
             | Some remote ->

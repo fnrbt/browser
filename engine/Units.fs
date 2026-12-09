@@ -21,6 +21,8 @@ type Context = {
     ContainingWidth: float option
     /// Parent height (for % in heights)
     ContainingHeight: float option
+    /// Definite padding-box axes of the absolute containing block during layout.
+    PositionedContainingSize: (float option * float option) voption
     /// HTML document quirks mode: 0 = no-quirks, 1 = quirks, 2 = limited-quirks.
     QuirksMode: int
     /// Nearest query container inline/width axis in px (for cqw/cqi/cqmin/cqmax)
@@ -51,6 +53,7 @@ module Context =
         ViewportHeight = 600.0
         ContainingWidth = None
         ContainingHeight = None
+        PositionedContainingSize = ValueNone
         QuirksMode = 0
         QueryContainerWidth = None
         QueryContainerHeight = None
@@ -126,6 +129,34 @@ let lengthToPixelsWithPercentageBase (percentageBase: float option) (ctx: Contex
 /// Convert length with unit to pixels
 let lengthToPixels (ctx: Context) (v: float) (unit: string) : float option =
     lengthToPixelsWithPercentageBase ctx.ContainingWidth ctx v unit
+
+/// Normalize the length leaves of percentage-dependent math while the element's
+/// font, viewport and query-container units are known. Keep percentages for layout.
+let deferCalcPercentage (ctx: Context) (expr: CalcExpr) =
+    let mutable hasPercentage = false
+    let rec normalize expr =
+        match expr with
+        | CalcLength (_, "%") ->
+            hasPercentage <- true
+            expr
+        | CalcLength (_, "px") | CalcNum _ -> expr
+        | CalcLength (n, unit) ->
+            match lengthToPixelsWithPercentageBase None ctx n unit with
+            | Some px -> CalcLength (px, "px")
+            | None -> expr
+        | CalcAdd (l, r) -> CalcAdd (normalize l, normalize r)
+        | CalcSub (l, r) -> CalcSub (normalize l, normalize r)
+        | CalcMul (l, r) -> CalcMul (normalize l, normalize r)
+        | CalcDiv (l, r) -> CalcDiv (normalize l, normalize r)
+        | CalcMin args -> CalcMin (List.map normalize args)
+        | CalcMax args -> CalcMax (List.map normalize args)
+        | CalcClamp (l, v, r) -> CalcClamp (normalize l, normalize v, normalize r)
+        | CalcUnary (f, v) -> CalcUnary (f, normalize v)
+        | CalcBinary (f, l, r) -> CalcBinary (f, normalize l, normalize r)
+        | CalcVariadic (f, args) -> CalcVariadic (f, List.map normalize args)
+        | CalcRound (s, v, step) -> CalcRound (s, normalize v, Option.map normalize step)
+    let normalized = normalize expr
+    if hasPercentage then Some normalized else None
 
 /// Evaluate a calc() expression to a (value, isDimension) pair, enforcing CSS Values §10
 /// calc type rules. `isDimension` is true for lengths/percentages (a "length-percentage")

@@ -131,20 +131,13 @@ let private selectorList (operation: string) (selectors: string) =
     else parsed
 
 let matches (self: DomNode) (selectors: string) =
-    Query.matchesSelectorList self (selectorList "matches" selectors)
+    Query.matchesSelectorList (Some self) self (selectorList "matches" selectors)
 
 let webkitMatchesSelector (self: DomNode) (selectors: string) =
-    Query.matchesSelectorList self (selectorList "webkitMatchesSelector" selectors)
+    Query.matchesSelectorList (Some self) self (selectorList "webkitMatchesSelector" selectors)
 
 let closest (self: DomNode) (selectors: string) : DomNode option =
-    let parsed = selectorList "closest" selectors
-    let mutable current = Some self
-    let mutable found = None
-    while found.IsNone && current.IsSome do
-        let n = current.Value
-        if nodeKind n = 1 && Query.matchesSelectorList n parsed then found <- Some n
-        current <- match treeParent n with Some p when nodeKind p = 1 -> Some p | _ -> None
-    found
+    Query.closestFrom self (selectorList "closest" selectors)
 
 let getElementsByTagName (self: DomNode) (qualifiedName: string) = Collections.byTagName self qualifiedName
 

@@ -91,6 +91,17 @@ let private instanceOf (handle: int) (weight: int) : (Rbt.OpenType.Font.Font * f
             | None -> None
         | None -> None)
 
+let private rendererOutline font glyph coords =
+    [ for cmd in Rbt.OpenType.Font.outlineAt font glyph coords do
+        match cmd with
+        | Rbt.OpenType.Outline.MoveTo (x, y) -> yield Rbt.Renderer.Types.MoveTo (Rbt.Renderer.Types.vec2 x (-y))
+        | Rbt.OpenType.Outline.LineTo (x, y) -> yield Rbt.Renderer.Types.LineTo (Rbt.Renderer.Types.vec2 x (-y))
+        | Rbt.OpenType.Outline.QuadTo (cx, cy, x, y) ->
+            yield Rbt.Renderer.Types.QuadTo (Rbt.Renderer.Types.vec2 cx (-cy), Rbt.Renderer.Types.vec2 x (-y))
+        | Rbt.OpenType.Outline.CubicTo (cx1, cy1, cx2, cy2, x, y) ->
+            yield Rbt.Renderer.Types.CubicTo (Rbt.Renderer.Types.vec2 cx1 (-cy1), Rbt.Renderer.Types.vec2 cx2 (-cy2), Rbt.Renderer.Types.vec2 x (-y))
+        | Rbt.OpenType.Outline.Close -> yield Rbt.Renderer.Types.Close ]
+
 /// The outlines of a variable face drawn at a CSS weight (the display list's DrawGlyphs weight):
 /// glyph id -> path in font units, y down, at the face's wght coordinate
 /// (Browser.Fonts.weightCoordinate, the instance the engine measured). None when the face is not
@@ -101,17 +112,12 @@ let instanceOutline (handle: int) (weight: int) : (int -> Rbt.Renderer.Types.Pat
     | Some (font, coordinate) ->
         let coords = Map.ofList [ "wght", coordinate ]
         Some (fun glyph ->
-            instanceOutlines.GetOrAdd(struct (handle, weight, glyph), fun _ ->
-                [ for cmd in Rbt.OpenType.Font.outlineAt font glyph coords do
-                    match cmd with
-                    | Rbt.OpenType.Outline.MoveTo (x, y) -> yield Rbt.Renderer.Types.MoveTo (Rbt.Renderer.Types.vec2 x (-y))
-                    | Rbt.OpenType.Outline.LineTo (x, y) -> yield Rbt.Renderer.Types.LineTo (Rbt.Renderer.Types.vec2 x (-y))
-                    | Rbt.OpenType.Outline.QuadTo (cx, cy, x, y) ->
-                        yield Rbt.Renderer.Types.QuadTo (Rbt.Renderer.Types.vec2 cx (-cy), Rbt.Renderer.Types.vec2 x (-y))
-                    | Rbt.OpenType.Outline.CubicTo (cx1, cy1, cx2, cy2, x, y) ->
-                        yield Rbt.Renderer.Types.CubicTo (Rbt.Renderer.Types.vec2 cx1 (-cy1), Rbt.Renderer.Types.vec2 cx2 (-cy2), Rbt.Renderer.Types.vec2 x (-y))
-                    | Rbt.OpenType.Outline.Close -> yield Rbt.Renderer.Types.Close ]))
+            instanceOutlines.GetOrAdd(struct (handle, weight, glyph), fun _ -> rendererOutline font glyph coords))
     | None -> None
+
+let defaultOutline handle =
+    fontData handle |> Option.bind Rbt.Renderer.Text.tryOpenTypeFont
+    |> Option.map (fun font glyph -> rendererOutline font glyph Map.empty)
 
 /// Units per em of a face (instance outlines are in font units).
 let unitsPerEm (handle: int) : float =

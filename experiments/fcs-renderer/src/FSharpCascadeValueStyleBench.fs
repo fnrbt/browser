@@ -192,7 +192,11 @@ let private scoreStyleFlex (style: Style) =
     + scoreFloatOption style.Gap
     + scoreFloatOption style.FlexGrow
     + scoreFloatOption style.FlexShrink
-    + scoreFloatOption style.FlexBasis
+    + (match style.FlexBasis with
+       | Some (FlexBasis.Pixels px) | Some (FlexBasis.Percentage px) -> scoreFloatOption (Some px)
+       | Some (FlexBasis.Calculation expr) ->
+           scoreFloatOption (Browser.Units.evalCalcWithPercentageBase (Some 100.0) Browser.Units.Context.defaults expr)
+       | None -> scoreFloatOption None)
     + scoreAlignItems style.AlignSelf
     + scoreFloatOption (style.Order |> Option.map float)
 

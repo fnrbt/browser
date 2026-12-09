@@ -472,6 +472,9 @@ let installCharacterData (realm: Binding.Realm) (ctx: VmDom.Context) =
 let installDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "Document" (Some "Node") 0 (None)
     ctx |> ignore
+    Binding.attribute realm target "doctype"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.Document.get_doctype (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
+        None
     Binding.attribute realm target "documentElement"
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.Document.get_documentElement (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
         None
@@ -897,6 +900,32 @@ let installDocumentFragment (realm: Binding.Realm) (ctx: VmDom.Context) =
         Binding.requireArgumentCount "DocumentFragment" "querySelectorAll" 1 argc
         Browser.DomImpl.ParentNode.querySelectorAll (Binding.receiver "DocumentFragment" Browser.DomImpl.DocumentFragment.is this) (Binding.toDOMString a0))
 
+let installDocumentType (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "DocumentType" (Some "Node") 0 (None)
+    ctx |> ignore
+    Binding.attribute realm target "name"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.DocumentType.get_name (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this)))
+        None
+    Binding.attribute realm target "publicId"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.DocumentType.get_publicId (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this)))
+        None
+    Binding.attribute realm target "systemId"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.DocumentType.get_systemId (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this)))
+        None
+    Binding.operation realm target "before" 0 (fun this args ->
+        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.before ctx (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this) (Binding.rest args 0))
+        JsInterop.undefined ())
+    Binding.operation realm target "after" 0 (fun this args ->
+        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.after ctx (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this) (Binding.rest args 0))
+        JsInterop.undefined ())
+    Binding.operation realm target "replaceWith" 0 (fun this args ->
+        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.replaceWith ctx (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this) (Binding.rest args 0))
+        JsInterop.undefined ())
+    Binding.operation0 realm target "remove" 0 (fun this argc ->
+        argc |> ignore
+        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.remove (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this))
+        JsInterop.undefined ())
+
 let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "Element" (Some "Node") 0 (None)
     ctx |> ignore
@@ -1102,6 +1131,7 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installCharacterData realm ctx
     installDocument realm ctx
     installDocumentFragment realm ctx
+    installDocumentType realm ctx
     installElement realm ctx
     installComment realm ctx
     installText realm ctx

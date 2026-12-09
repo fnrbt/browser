@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <!-- Use the same runtime as app/App.fsproj, rather than the SDK's FSI runtime. -->
+    <FSharpCoreImplicitPackageVersion>10.1.403</FSharpCoreImplicitPackageVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="bounded-media-fetch.fs" />
+    <ProjectReference Include="../../engine/host/Engine.Host.fsproj" />
+  </ItemGroup>
+</Project>

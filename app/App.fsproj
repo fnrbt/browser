@@ -4,6 +4,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <FSharpCoreImplicitPackageVersion>10.1.403</FSharpCoreImplicitPackageVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RbtRendererVersion Condition="'$(RbtRendererVersion)' == ''">0.1.17</RbtRendererVersion>
   </PropertyGroup>
   <ItemGroup>
     <!-- Key mapping -->
@@ -12,6 +13,7 @@
     <Compile Include="src/Shell/Xdnd.fs" />
     <!-- Browser chrome -->
     <Compile Include="src/Shell/TextField.fs" />
+    <Compile Include="src/Shell/Controls.fs" />
     <Compile Include="src/Chrome.fs" />
     <!-- Simulation framework -->
     <Compile Include="src/Sim/SimWindow.fs" />
@@ -32,6 +34,7 @@
     <!-- Browser DOM/JS bridge -->
     <Compile Include="src/BrowserDomBridge.fs" />
     <!-- VM host query and persistent document API precede browser shell consumers. -->
+    <Compile Include="src/IndexedDbHost.fs" />
     <Compile Include="src/EngineVmHost.fs" />
     <Compile Include="src/EngineNativeBroker.fs" />
     <Compile Include="src/EngineNativeClient.fs" />
@@ -52,6 +55,7 @@
     <Compile Include="src/Sim/SuspendConformanceTests.fs" />
     <Compile Include="src/Sim/Test262Runner.fs" />
     <Compile Include="src/Sim/EngineVmTests.fs" />
+    <Compile Include="src/Sim/IndexedDbTests.fs" />
     <!-- Entry point -->
     <Compile Include="src/Main.fs" />
   </ItemGroup>
@@ -66,7 +70,7 @@
     <EmbeddedResource Include="src/TextCoding.js" LogicalName="Browser.TextCoding.js" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Rbt.Renderer" Version="0.1.17" />
+    <PackageReference Include="Rbt.Renderer" Version="$(RbtRendererVersion)" />
     <PackageReference Include="Rbt.Platform" Version="0.1.0" />
     <PackageReference Include="Rbt.Wisp" Version="0.2.6-tk86.2" />
     <PackageReference Include="Rbt.Wisp.PdfView" Version="0.2.6-tk86.2" />

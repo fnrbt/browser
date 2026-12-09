@@ -39,27 +39,7 @@ let private selectorList (operation: string) (selectors: string) =
     else parsed
 
 let querySelector (self: DomNode) (selectors: string) : DomNode option =
-    let parsed = selectorList "querySelector" selectors
-    let rec search (node: DomNode) =
-        let mutable child = node.firstChild
-        let mutable found = None
-        while found.IsNone && child.IsSome do
-            let c = child.Value
-            if nodeKind c = 1 && Query.matchesSelectorList c parsed then found <- Some c
-            else found <- search c
-            child <- c.nextSibling
-        found
-    search self
+    Query.selectFirst self (selectorList "querySelector" selectors)
 
 let querySelectorAll (self: DomNode) (selectors: string) : JsValue =
-    let parsed = selectorList "querySelectorAll" selectors
-    let results = ResizeArray<DomNode>()
-    let rec search (node: DomNode) =
-        let mutable child = node.firstChild
-        while child.IsSome do
-            let c = child.Value
-            if nodeKind c = 1 && Query.matchesSelectorList c parsed then results.Add c
-            search c
-            child <- c.nextSibling
-    search self
-    Collections.staticNodeList (List.ofSeq results)
+    Collections.staticNodeList (Query.selectAll self (selectorList "querySelectorAll" selectors))

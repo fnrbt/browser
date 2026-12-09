@@ -89,7 +89,6 @@ let private scoreCssScan (s: string) =
     + scoreText (CssScan.stripUrlFunctions s) * 5L
     + url * 7L
     + scoreText (CssScan.collapseUnitSpacing s) * 11L
-    + scoreTexts (CssScan.doubleQuotedStrings s) * 13L
     + scoreTexts (CssScan.functionCalls isTransformName s) * 17L
     + scoreTexts (CssScan.functionCalls isFilterName s) * 19L
     + flag (CssScan.parensBalanced s) * 23L
@@ -177,6 +176,58 @@ let flexCacheBench (iterations: int) =
         total <- total + score box + int64 stats.layoutsComputed * 1000003L + int64 i
     total
 
+let gridPlacementBench (iterations: int) =
+    let check gridStyle items =
+        let factory = Browser.MutableDom.createFactory ()
+        let grid = Browser.MutableDom.createElement factory "section" ["style", "display:grid;align-items:start;" + gridStyle]
+        let mutable expected = []
+        for itemStyle, contentStyle, x, y, w in items do
+            let item = Browser.MutableDom.createElement factory "div" ["style", "height:20px;" + itemStyle]
+            Browser.MutableDom.appendChild grid item
+            match contentStyle with
+            | Some css -> Browser.MutableDom.appendChild item (Browser.MutableDom.createElement factory "span" ["style", css])
+            | None -> ()
+            expected <- (x, y, w) :: expected
+        let stats = Browser.IncrementalLayout.createStats ()
+        let (box, _) =
+            Browser.IncrementalLayout.layoutIncremental
+                grid 800.0 Map.empty [] Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+        let mutable score = 0L
+        if box.children.Length <> expected.Length then failwith "Missing or unexpected grid item"
+        let actual = List.toArray box.children
+        let mutable index = 0
+        for x, y, w in List.rev expected do
+            let item = actual.[index]
+            index <- index + 1
+            if item.x <> x || item.y <> y || item.width <> w then
+                failwithf "Grid item: expected (%g, %g) width %g, got (%g, %g) width %g" x y w item.x item.y item.width
+            score <- score * 31L + scaled item.x + scaled item.y * 3L + scaled item.width * 5L
+        score
+    let mutable total = 0L
+    for _ in 1 .. iterations do
+        total <- total + check
+            "width:200px;grid-auto-flow:column;grid-template-columns:40px;grid-template-rows:30px 30px;grid-auto-columns:60px;gap:8px 10px"
+            [ "", None, 0.0, 0.0, 40.0
+              "", None, 0.0, 38.0, 40.0
+              "", None, 50.0, 0.0, 60.0
+              "", None, 50.0, 38.0, 60.0 ]
+        let spans = "width:420px;grid-template-columns:repeat(4,90px);grid-template-rows:30px;grid-auto-rows:30px;gap:8px 20px"
+        total <- total + check spans
+            [ "grid-column:span 3", None, 0.0, 0.0, 310.0
+              "grid-column:span 2", None, 0.0, 38.0, 200.0
+              "", None, 220.0, 38.0, 90.0 ]
+        total <- total + check (spans + ";grid-auto-flow:dense")
+            [ "grid-column:span 3", None, 0.0, 0.0, 310.0
+              "grid-column:span 2", None, 0.0, 38.0, 200.0
+              "", None, 330.0, 0.0, 90.0 ]
+        total <- total + check
+            "width:420px;grid-template-columns:[logo-start] 200px 200px [logo-end];grid-template-rows:30px 30px;column-gap:20px"
+            [ "grid-column:logo-start/logo-end;grid-row:1;width:fit-content", Some "display:block;width:80px;height:20px", 0.0, 0.0, 80.0
+              "grid-column:logo-start/logo-end;grid-row:2;width:80px", None, 0.0, 30.0, 80.0
+              "grid-column:1/-1;grid-row:1", None, 0.0, 0.0, 420.0
+              "grid-column:2;grid-row:1;width:20px", None, 220.0, 0.0, 20.0 ]
+    total
+
 /// url() rewriting skips strings, comments and data: addresses.
 let cssUrlRewriteBench (iterations: int) =
     let css = ".a{background:url(img/a.png)} .b{--icon:url(\"data:image/svg+xml,%3Csvg mask='url(%23m)'%3E\")} .c{content:\"url(x)\"} /* url(y) */ .d{background:url( 'img/d.png' )} .e{x:url(unclosed"
@@ -252,6 +303,45 @@ let imageSourceBench (iterations: int) =
         total <- total + int64 (Browser.ImageSource.sourceSize env (Some "calc(100vw - 2em)") |> int) + int64 i
     total
 
+let svgAutoWidthBench (iterations: int) =
+    let html =
+        "<!doctype html><style>body{margin:0}a svg{width:auto;height:20px;vertical-align:top}</style>"
+        + "<a href='#details'><svg width='600' height='200' viewBox='0 0 600 200'>"
+        + "<rect width='600' height='200' fill='red'/></svg></a>"
+    Browser.StaticRender.installOracleHost ()
+    let mutable total = 0L
+    for _ in 1 .. iterations do
+        let ops = Browser.StaticRender.render html 120.0 60.0
+        let fit =
+            ops |> List.exists (function
+                | Browser.DrawOp.SaveClip (_, _, w, h) -> abs (w - 60.0) < 0.01 && abs (h - 20.0) < 0.01
+                | _ -> false)
+        if not fit then
+            failwithf "svgAutoWidthBench: the SVG did not paint into a 60×20 viewport:\n%s" (Browser.StaticRender.toText ops)
+        total <- total + int64 ops.Length
+    total
+
+let flexResponsiveImagesBench (iterations: int) =
+    let html =
+        "<!doctype html><style>body{margin:0}section{display:flex;width:200px;gap:20px}"
+        + "section div{flex-basis:50%}img{display:block}"
+        + "#fluid{width:100%}#capped{width:400px;max-width:100%}</style><section>"
+        + "<div><img id=fluid src=wide.png></div><div><img id=capped src=wide.png></div></section>"
+    Browser.StaticRender.installOracleHost ()
+    let mutable total = 0L
+    for _ in 1 .. iterations do
+        let store = Browser.ResourceStore.create ()
+        let bitmap: Browser.DrawOp.ImageBitmap = { W = 400; H = 200; Pixels = box 1 }
+        Browser.ResourceStore.deliverImage store "wide.png" (Browser.ResourceStore.Decoded bitmap)
+        Browser.ResourceStore.install store
+        let ops = Browser.StaticRender.render html 200.0 120.0
+        let images = ops |> List.choose (function Browser.DrawOp.DrawImage(x, y, w, h, _) -> Some (x, y, w, h) | _ -> None)
+        if images <> [ (0.0, 0.0, 90.0, 45.0); (110.0, 0.0, 90.0, 45.0) ] then
+            failwithf "Responsive images did not fit their flex columns: %A" images
+        total <- total + int64 ops.Length
+    Browser.ResourceStore.install (Browser.ResourceStore.offline "oracle host: no resources")
+    total
+
 /// The static document path of the engine in the VM (docs/ARCHITECTURE-BOUNDARY.md, plan for item
 /// 5): HTML to display list through Browser.StaticRender under the oracle's host, scored on the
 /// canonical text form the oracle compares.
@@ -300,6 +390,27 @@ let svgImagePaintBench (iterations: int) =
         for c in text do
             h <- h * 31L + int64 c
         total <- total * 7L + h + int64 i + int64 (text.Split('\n').Length) * 1000003L
+    Browser.ResourceStore.install (Browser.ResourceStore.offline "oracle host: no resources")
+    total
+
+let videoIntrinsicSizeBench (iterations: int) =
+    let html =
+        "<!doctype html><style>body{margin:0}section{display:flex;width:320px;align-items:flex-start}"
+        + "video{display:block} #wide{width:100%} #tall{height:60px}</style>"
+        + "<section><video id=wide poster=poster.png></video></section>"
+        + "<video id=tall poster=poster.png></video>"
+    Browser.StaticRender.installOracleHost ()
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        let store = Browser.ResourceStore.create ()
+        let bitmap: Browser.DrawOp.ImageBitmap = { W = 40; H = 30; Pixels = box 1 }
+        Browser.ResourceStore.deliverImage store "poster.png" (Browser.ResourceStore.Decoded bitmap)
+        Browser.ResourceStore.install store
+        let ops = Browser.StaticRender.render html 320.0 400.0
+        let images = ops |> List.choose (function Browser.DrawOp.DrawImage(x, y, w, h, _) -> Some (x, y, w, h) | _ -> None)
+        if images <> [ (0.0, 0.0, 320.0, 240.0); (0.0, 240.0, 80.0, 60.0) ] then
+            failwithf "Unexpected width- and height-constrained video poster placement: %A" images
+        total <- total * 7L + int64 ops.Length + int64 i
     Browser.ResourceStore.install (Browser.ResourceStore.offline "oracle host: no resources")
     total
 

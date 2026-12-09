@@ -267,6 +267,11 @@ let private assignedSlot (node: DomNode) (openOnly: bool) : DomNode option =
 let slotOf (node: DomNode) : DomNode option = assignedSlot node true
 
 /// "Get the parent" (DOM §2.9, §4.2.2, §4.5, §4.8; HTML Window).
+/// "Get the parent" of a target that is neither a node nor the window: none, unless the module
+/// that makes such targets says otherwise (IndexedDB: a request's transaction, a transaction's
+/// database).
+let mutable objectTargetParent : TargetState -> Target option = fun _ -> None
+
 let private parentOf (target: Target) (event: EventState) : Target option =
     match target with
     | NodeTarget node ->
@@ -289,7 +294,7 @@ let private parentOf (target: Target) (event: EventState) : Target option =
                 match node.parent with
                 | Some parent -> Some (NodeTarget parent)
                 | None -> None
-    | ObjectTarget _ -> None
+    | ObjectTarget state -> if isWindowTarget target then None else objectTargetParent state
 
 let private appendToPath (event: EventState) (item: Target) (shadowAdjustedTarget: JsValue) (relatedTarget: JsValue)
                          (slotInClosedTree: bool) =
@@ -1230,12 +1235,20 @@ let private keyCode (key: string) =
 let dispatchInput (node: DomNode) (details: JsValue) : bool =
     let eventType = JsInterop.toString (JsInterop.get details "type")
     let iface = interfaceFor eventType
-    // Element scroll is a plain, non-composed event, unlike the UI event that caused it.
-    if eventType <> "scroll" then
+    // Plain scroll and change events do not cross a shadow boundary.
+    if eventType <> "scroll" && eventType <> "change" then
         JsInterop.set details "composed" (JsInterop.ofBoolean true)
         JsInterop.set details "view" (world ()).Realm.Global
     if iface = "KeyboardEvent" then
-        let code = keyCode (JsInterop.toString (JsInterop.get details "key"))
+        let key = JsInterop.toString (JsInterop.get details "key")
+        let code =
+            if eventType <> "keypress" then keyCode key
+            elif key = "Enter" then 13
+            elif key.Length = 2 then
+                0x10000 + ((int key.[0] - 0xD800) <<< 10) + int key.[1] - 0xDC00
+            elif key.Length = 1 then int key.[0]
+            else 0
+        if eventType = "keypress" then JsInterop.set details "charCode" (JsInterop.ofInt code)
         JsInterop.set details "keyCode" (JsInterop.ofInt code)
         JsInterop.set details "which" (JsInterop.ofInt code)
     elif iface = "MouseEvent" || iface = "PointerEvent" then
@@ -1243,7 +1256,6 @@ let dispatchInput (node: DomNode) (details: JsValue) : bool =
         if eventType = "mousedown" || eventType = "mouseup" || eventType = "click" || eventType = "pointerdown" || eventType = "pointerup" then
             JsInterop.set details "detail" (JsInterop.ofInt 1)
             if not (Binding.isUndefined button) then JsInterop.set details "which" (JsInterop.ofInt (JsInterop.toInt button + 1))
-        if eventType = "mousedown" || eventType = "pointerdown" then JsInterop.set details "buttons" (JsInterop.ofInt 1)
     let allowed = fire (JsInterop.ofShared node) eventType details None
     // Escape not canceled: the close watcher of the last modal dialog opened asks it to close.
     if allowed && eventType = "keydown" && JsInterop.toString (JsInterop.get details "key") = "Escape" then
@@ -1366,3 +1378,13 @@ let reportException (error: JsValue) (filename: string) (lineno: int) (colno: in
 /// "Report an exception" for an error with no known script location (window.reportError, a
 /// callback's exception).
 let reportError (error: JsValue) = reportException error "" 0 0 |> ignore
+
+let reportResizeLoopError () =
+    let w = world ()
+    let message = JsInterop.ofString "ResizeObserver loop completed with undelivered notifications."
+    let init = JsInterop.newObject ()
+    JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
+    JsInterop.set init "message" message
+    let event = construct "ErrorEvent" "error" init
+    event.Trusted <- true
+    if dispatch event (ObjectTarget w.Window) then w.ReportToConsole message ""

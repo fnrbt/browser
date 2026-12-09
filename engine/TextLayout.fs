@@ -489,9 +489,15 @@ type BreakItem<'p> =
       Below: float            // extent below the line baseline (line descent contribution)
       StrutAbove: float       // extra ascent folded in unconditionally (atomic strut); 0 if none
       StrutBelow: float       // extra descent folded in unconditionally (atomic strut); 0 if none
+      // A box aligned to the line box edges (vertical-align top / bottom, CSS 2.1 §10.8.1) is
+      // outside the baseline extents: its height only makes the line at least that tall, after
+      // the baseline-aligned content (strut included) is sized. 0 if not such a box.
+      TopAlignedHeight: float
+      BottomAlignedHeight: float
       LeadingSpace: float     // collapsible whitespace before this item
       TrailingSpace: float    // collapsible whitespace after this item
       IsSignal: bool          // zero-width whitespace marker: records pending space, occupies no width
+      IsOutOfFlow: bool       // static-position marker, with no effect on the line
       IsBr: bool              // forced line break (<br>)
       BrAscent: float         // ascent reserved for an otherwise-empty <br> line
       BrDefaultHeight: float  // line-height reserved for an otherwise-empty <br> line
@@ -529,8 +535,9 @@ let inlineMaxContentWidth (lineEnds: bool) (isCollapsedSpace: 'a -> bool) (space
 /// Default item: a plain run with no margins/spaces/strut/br.
 let breakItem (width: float) (above: float) (below: float) (payload: 'p) : BreakItem<'p> =
     { Width = width; MarginLeft = 0.0; MarginRight = 0.0; Above = above; Below = below
-      StrutAbove = 0.0; StrutBelow = 0.0; LeadingSpace = 0.0; TrailingSpace = 0.0
-      IsSignal = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
+      StrutAbove = 0.0; StrutBelow = 0.0; TopAlignedHeight = 0.0; BottomAlignedHeight = 0.0
+      LeadingSpace = 0.0; TrailingSpace = 0.0
+      IsSignal = false; IsOutOfFlow = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
       BreakSuffixWidth = 0.0; BreakSuffixPayload = None; Payload = payload }
 
 /// How far a line may run over its available width and still fit (one 1/64px layout unit).
@@ -549,10 +556,20 @@ let breakIntoLines (items: BreakItem<'p> list)
     let mutable currentX = 0.0
     let mutable lineAscent = 0.0
     let mutable lineDescent = 0.0
+    let mutable lineTopAligned = 0.0
+    let mutable lineBottomAligned = 0.0
     let mutable currentY = startY
     let mutable pendingSpace = 0.0
     let mutable currentBreakSuffix : ('p * float * float) option = None
-    let currentLineHeight () = if lineAscent + lineDescent > 0.0 then lineAscent + lineDescent else 20.0
+    // The line's final ascent / descent: a bottom-aligned box taller than the baseline content
+    // pushes the baseline down, then a top-aligned one taller than that extends the line below.
+    let lineExtents () =
+        let ascent = lineAscent + max 0.0 (lineBottomAligned - (lineAscent + lineDescent))
+        let descent = lineDescent + max 0.0 (lineTopAligned - (ascent + lineDescent))
+        (ascent, descent)
+    let currentLineHeight () =
+        let (ascent, descent) = lineExtents ()
+        if ascent + descent > 0.0 then ascent + descent else 20.0
     let applyBreakSuffix () =
         match currentBreakSuffix with
         | Some (payload, width, x) ->
@@ -561,27 +578,32 @@ let breakIntoLines (items: BreakItem<'p> list)
             currentBreakSuffix <- None
         | None -> ()
     let finishLine () =
-        if not (List.isEmpty currentLine) || lineAscent + lineDescent > 0.0 then
+        let (ascent, descent) = lineExtents ()
+        if not (List.isEmpty currentLine) || ascent + descent > 0.0 then
             let (availW, leftOff) = widthAt currentY (currentLineHeight ())
             lines.Add
                 { Items = List.rev currentLine
                   Y = currentY; LeftOffset = leftOff; AvailWidth = availW
-                  Width = currentX; Height = lineAscent + lineDescent; Baseline = lineAscent }
-            currentY <- currentY + lineAscent + lineDescent
+                  Width = currentX; Height = ascent + descent; Baseline = ascent }
+            currentY <- currentY + ascent + descent
             currentLine <- []
             currentX <- 0.0
             lineAscent <- 0.0
             lineDescent <- 0.0
+            lineTopAligned <- 0.0
+            lineBottomAligned <- 0.0
             currentBreakSuffix <- None
     for item in items do
-        if item.IsSignal then
+        if item.IsOutOfFlow then
+            currentLine <- (item.Payload, currentX) :: currentLine
+        elif item.IsSignal then
             // Whitespace-only run that collapsed to zero width: record the pending
             // space and keep the marker in the line so it survives relayout.
             pendingSpace <- max pendingSpace item.LeadingSpace
             currentLine <- (item.Payload, currentX) :: currentLine
             currentBreakSuffix <- None
         elif item.IsBr then
-            if List.isEmpty currentLine then
+            if lineAscent + lineDescent = 0.0 then
                 lineAscent <- max lineAscent item.BrAscent
                 lineDescent <- max lineDescent (max 0.0 (item.BrDefaultHeight - item.BrAscent))
             // The break's payload ends the line it breaks (zero size), so the line boxes keep it.
@@ -613,6 +635,8 @@ let breakIntoLines (items: BreakItem<'p> list)
             lineDescent <- max lineDescent item.Below
             lineAscent <- max lineAscent item.StrutAbove
             lineDescent <- max lineDescent item.StrutBelow
+            lineTopAligned <- max lineTopAligned item.TopAlignedHeight
+            lineBottomAligned <- max lineBottomAligned item.BottomAlignedHeight
             pendingSpace <- item.TrailingSpace
             currentBreakSuffix <-
                 item.BreakSuffixPayload
@@ -838,9 +862,9 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                     items.Add
                         { Width = part.Width; MarginLeft = 0.0; MarginRight = 0.0
                           Above = part.Height; Below = 0.0
-                          StrutAbove = 0.0; StrutBelow = 0.0
+                          StrutAbove = 0.0; StrutBelow = 0.0; TopAlignedHeight = 0.0; BottomAlignedHeight = 0.0
                           LeadingSpace = leading; TrailingSpace = 0.0
-                          IsSignal = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
+                          IsSignal = false; IsOutOfFlow = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
                           BreakSuffixWidth = breakSuffix |> Option.map (fun s -> s.Width) |> Option.defaultValue 0.0
                           BreakSuffixPayload = breakSuffix |> Option.map (fun s -> (s, true))
                           Payload = (part, k > 0) })

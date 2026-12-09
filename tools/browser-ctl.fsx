@@ -212,6 +212,12 @@ let pointer (inPath: string) (respPath: string) (command: string) (x: string) (y
         failwithf "Pointer command failed: %s" (Text.Encoding.UTF8.GetString(response))
     printfn "Pointer %s sent." command
 
+let videoCapture inPath respPath cmdId (value: string) =
+    let (_, status, response) = sendAndReceive inPath respPath cmdId (Text.Encoding.UTF8.GetBytes(value))
+    let message = Text.Encoding.UTF8.GetString(response)
+    if status <> 0 then failwith message
+    if cmdId = 20 then printfn "%s" message
+
 // =============================================================================
 // CLI
 // =============================================================================
@@ -267,6 +273,12 @@ match filteredArgs with
     pointer inPath respPath command x y
 | "pointer-leave" :: _ ->
     pointer inPath respPath "pointer-leave" "" ""
+| [ "video-capture"; mode ] ->
+    videoCapture inPath respPath 19 mode
+| [ "video-step"; index ] ->
+    videoCapture inPath respPath 20 index
+| [ "video-ack"; index ] ->
+    videoCapture inPath respPath 21 index
 | _ ->
     eprintfn "Usage:"
     eprintfn "  dotnet fsi tools/browser-ctl.fsx screenshot /tmp/shot.png [--viewport] [--pid PID]"
@@ -284,4 +296,7 @@ match filteredArgs with
     eprintfn "  dotnet fsi tools/browser-ctl.fsx key <value> [--pid PID]"
     eprintfn "  dotnet fsi tools/browser-ctl.fsx pointer-move|pointer-down|pointer-up <window-x> <window-y> [--pid PID]"
     eprintfn "  dotnet fsi tools/browser-ctl.fsx pointer-leave [--pid PID]"
+    eprintfn "  dotnet fsi tools/browser-ctl.fsx video-capture on|off [--pid PID]"
+    eprintfn "  dotnet fsi tools/browser-ctl.fsx video-step <frame-index> [--pid PID]"
+    eprintfn "  dotnet fsi tools/browser-ctl.fsx video-ack <frame-index> [--pid PID]"
     exit 1

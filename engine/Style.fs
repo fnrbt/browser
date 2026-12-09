@@ -19,6 +19,13 @@ type JustifyContent = JustifyFlexStart | JustifyFlexEnd | JustifyCenter | SpaceB
 type AlignItems = AlignFlexStart | AlignFlexEnd | AlignCenter | AlignStretch | AlignBaseline
 type AlignContent = AlignContentFlexStart | AlignContentFlexEnd | AlignContentCenter | AlignContentSpaceBetween | AlignContentSpaceAround | AlignContentSpaceEvenly | AlignContentStretch
 
+/// A computed flex basis not yet resolved against its container's main size.
+[<RequireQualifiedAccess>]
+type FlexBasis =
+    | Pixels of float
+    | Percentage of float
+    | Calculation of CssParser.CalcExpr
+
 // Grid Layout
 type GridTrackSize =
     | GridAuto
@@ -44,6 +51,10 @@ type Position = Static | Relative | Absolute | Fixed | Sticky
 
 // Overflow
 type Overflow = Visible | Hidden | Scroll | Auto | Clip
+
+let userScrollable = function
+    | Some Scroll | Some Auto -> true
+    | _ -> false
 
 type ScrollbarGutter =
     | ScrollbarGutterAuto
@@ -125,6 +136,10 @@ type TransformFunction =
     | Translate3d of x: float * y: float * z: float
     | Scale3d of x: float * y: float * z: float
     | Perspective of d: float
+
+type TransformOriginAxis =
+    | OriginPercent of float
+    | OriginPixels of float
 
 // CSS Filter functions
 type FilterFunction =
@@ -351,6 +366,10 @@ type Style = {
     BorderTopRightRadiusY: float option
     BorderBottomLeftRadiusY: float option
     BorderBottomRightRadiusY: float option
+    // Unresolved percentage components, in top-left, top-right, bottom-right, bottom-left order.
+    BorderRadiusPercentages:
+        struct (struct (float voption * float voption) * struct (float voption * float voption) *
+                struct (float voption * float voption) * struct (float voption * float voption)) option
     FontSize: float
     FontFamily: string list  // Fallback chain: ["Helvetica", "Arial", "sans-serif"]
     FontWeight: FontWeight
@@ -383,11 +402,7 @@ type Style = {
     // Flexbox item properties
     FlexGrow: float option
     FlexShrink: float option
-    FlexBasis: float option
-    /// flex-basis given as a percentage (unresolved). Resolved in the flex layout
-    /// against the real container main size, not at cascade time (where the available
-    /// width is the intrinsic-measure placeholder). None unless flex-basis was a %.
-    FlexBasisPercent: float option
+    FlexBasis: FlexBasis option
     AlignSelf: AlignItems option
     JustifySelf: AlignItems option
     Order: int option
@@ -406,11 +421,14 @@ type Style = {
     // Grid template areas
     GridTemplateAreas: Map<string, int * int * int * int> option  // name -> (rowStart, colStart, rowEnd, colEnd)
     GridArea: string option
-    // Named column lines of a grid container ([content-start] ...): name -> 1-based line number
+    // Named lines of a grid container ([content-start] ...): name -> 1-based line number
     GridColumnLineNames: Map<string, int>
-    // A grid item's grid-column given by line names (grid-column: content / a-start / b-end)
+    GridRowLineNames: Map<string, int>
+    // A grid item's placement given by line names (grid-column: content; grid-row: a / b)
     GridColumnStartName: string option
     GridColumnEndName: string option
+    GridRowStartName: string option
+    GridRowEndName: string option
 
     // Subgrid: inherit parent grid tracks instead of defining own
     SubgridColumns: bool
@@ -438,10 +456,12 @@ type Style = {
     // Overflow
     OverflowX: Overflow option
     OverflowY: Overflow option
+    ScrollbarWidth: float
     ScrollbarGutter: ScrollbarGutter option
     ScrollbarColor: (Color * Color) option
     OverflowClipMargin: float option
     OverflowClipBox: BackgroundClip option
+    ClipRect: BoxModel.Sides<float option> option
 
     // Float Layout
     Float: Float
@@ -455,7 +475,7 @@ type Style = {
 
     // CSS Transforms
     Transform: TransformFunction list option
-    TransformOrigin: (float * float) option  // (x%, y%) - default (50%, 50%)
+    TransformOrigin: (TransformOriginAxis * TransformOriginAxis) option
     Filter: FilterFunction list option
     BackdropFilter: FilterFunction list option
     MixBlendMode: string option
@@ -537,6 +557,27 @@ type Style = {
     Appearance: string option          // none, auto (for form control styling)
 }
 
+let transformOrigin (style: Style) width height =
+    let resolve size = function
+        | OriginPercent percent -> size * percent / 100.0
+        | OriginPixels pixels -> pixels
+    match style.TransformOrigin with
+    | Some (x, y) -> resolve width x, resolve height y
+    | None -> width * 0.5, height * 0.5
+
+// CSS2 rect() offsets are all measured from the top-left border edge.
+let positionedClip (style: Style) width height =
+    match style.Position, style.ClipRect with
+    | (Absolute | Fixed), Some rect ->
+        ValueSome (struct (defaultArg rect.Left 0.0, defaultArg rect.Top 0.0,
+                           defaultArg rect.Right width, defaultArg rect.Bottom height))
+    | _ -> ValueNone
+
+let insidePositionedClip style width height x y =
+    match positionedClip style width height with
+    | ValueSome (struct (l,t,r,b)) -> x >= l && x < r && y >= t && y < b
+    | ValueNone -> true
+
 module Style =
     let defaults = {
         Display = Block
@@ -582,6 +623,7 @@ module Style =
         BorderTopRightRadiusY = None
         BorderBottomLeftRadiusY = None
         BorderBottomRightRadiusY = None
+        BorderRadiusPercentages = None
         FontSize = 16.0
         FontFamily = ["sans-serif"]  // Default fallback chain
         FontWeight = Normal
@@ -610,7 +652,6 @@ module Style =
         FlexGrow = None
         FlexShrink = None
         FlexBasis = None
-        FlexBasisPercent = None
         JustifySelf = None
         AlignSelf = None
         Order = None
@@ -624,8 +665,11 @@ module Style =
         GridTemplateAreas = None
         GridArea = None
         GridColumnLineNames = Map.empty
+        GridRowLineNames = Map.empty
         GridColumnStartName = None
         GridColumnEndName = None
+        GridRowStartName = None
+        GridRowEndName = None
         SubgridColumns = false
         SubgridRows = false
         ColumnCount = None
@@ -643,10 +687,12 @@ module Style =
         ZIndex = None
         OverflowX = None
         OverflowY = None
+        ScrollbarWidth = ClassicScrollbarWidth
         ScrollbarGutter = None
         ScrollbarColor = None
         OverflowClipMargin = None
         OverflowClipBox = None
+        ClipRect = None
         Float = FloatNone
         Clear = ClearNone
         BoxShadow = None

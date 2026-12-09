@@ -12,8 +12,8 @@ let is (node: DomNode) = isHtmlElement node && localNameOf node = "textarea"
 let get_type (_self: DomNode) = "textarea"
 
 /// The API value: the raw value with line breaks normalized to LF.
-let get_value (self: DomNode) = (controlValue self).Replace("\r\n", "\n").Replace("\r", "\n")
-let set_value (self: DomNode) (value: string) = setControlValue self (value.Replace("\r\n", "\n").Replace("\r", "\n"))
+let get_value (self: DomNode) = controlValue self
+let set_value (self: DomNode) (value: string) = setControlValue self value
 
 let get_defaultValue (self: DomNode) = defaultControlValue self
 let set_defaultValue (ctx: VmDom.Context) (self: DomNode) (value: string) = Tree.stringReplaceAll ctx value self

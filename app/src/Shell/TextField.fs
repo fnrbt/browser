@@ -1,5 +1,4 @@
-/// Single-line text field for the browser shell, built on Wisp primitives.
-/// Wisp's own `textInput` is append-only; the URL bar needs a caret, selection and clipboard.
+/// Browser single-line editor for the Wisp entry well.
 module App.Shell.TextField
 
 open System
@@ -161,7 +160,6 @@ type TextField(value: Signal<string>, placeholder: string, style: TextFieldStyle
     member _.FocusId = id
     member _.IsFocused = Focus.currentId.Peek() = id
     member _.OnSubmit with get () = onSubmit and set f = onSubmit <- f
-    member _.MoveToEnd() = moveTo (current ()).Length false
 
     /// Focus programmatically (keyboard shortcut): selects the whole value, ready to overtype.
     member _.Focus() =
@@ -169,11 +167,6 @@ type TextField(value: Signal<string>, placeholder: string, style: TextFieldStyle
         let t = current ()
         anchor <- 0
         cursor <- t.Length
-
-    /// Focus from a click in the surrounding chrome, placing the caret at a local x.
-    member _.FocusAt(lx: float) =
-        takeFocus ()
-        moveTo (indexAt lx) false
 
     member _.Blur() = if this.IsFocused then Focus.blur ()
 

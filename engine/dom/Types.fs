@@ -44,6 +44,36 @@ type MutationRecordState = {
     mutable RemovedList: JsValue option
 }
 
+type ResizeBoxOption = ContentBox | BorderBox | DevicePixelContentBox
+
+type ResizeObservation = {
+    Node: DomNode
+    Box: ResizeBoxOption
+    mutable LastReported: float * float
+}
+
+[<SharedJsObject>]
+type ResizeObserverState = {
+    Callback: JsValue
+    Sequence: int
+    mutable Targets: ResizeObservation list
+}
+
+[<SharedJsObject>]
+type ResizeObserverEntryState = {
+    Target: DomNode
+    Rect: JsValue
+    ContentSize: JsValue
+    BorderSize: JsValue
+    DeviceSize: JsValue
+}
+
+[<SharedJsObject>]
+type ResizeObserverSizeState = { Inline: float; Block: float }
+
+[<SharedJsObject>]
+type DomRectReadOnlyState = { Rect: DamageTracker.Rect }
+
 /// A MutationObserver (DOM §4.3.1). `Sequence` orders the observers as they were created.
 [<SharedJsObject>]
 type MutationObserverState = {
@@ -210,7 +240,21 @@ type EventState = {
     Fields: JsValue
 }
 
+/// The stable WindowProxy of one connected frame element, independent of its active document.
+[<SharedJsObject>]
+type FrameContext = {
+    Element: DomNode
+    Parent: FrameContext option
+    mutable Name: string
+    mutable Proxy: JsValue
+    mutable OpaqueSandbox: bool
+    mutable Document: (string * DomNode) option
+    mutable Closed: bool
+}
+
 type NodeState = {
+    /// On a frame element, its current context; on a frame document, its window.
+    mutable Frame: FrameContext option
     /// Names of attributes the bindings added, newest first: they follow the attributes the
     /// node was created with (which keep the tree's order).
     mutable AttributeOrder: string list
@@ -223,6 +267,8 @@ type NodeState = {
     /// A select's options and selectedOptions.
     mutable Options: JsValue option
     mutable SelectedOptions: JsValue option
+    /// A form's elements (an HTMLFormControlsCollection).
+    mutable FormElements: JsValue option
     /// How many index properties (0, 1, ...) the select element has as own accessors.
     mutable SelectIndexCount: int
     mutable Attributes: JsValue option
@@ -243,6 +289,8 @@ type NodeState = {
     mutable Modal: bool
     /// A file input's selected files: its FileList (HTML §4.10.5.1.18), once asked for or set.
     mutable Files: JsValue option
+    /// The HTML canvas's one 2D context; changing bitmap dimensions does not replace it.
+    mutable CanvasContext: JsValue option
 }
 
 /// One world's DOM binding state.
@@ -258,6 +306,10 @@ type World = {
     mutable Suppress: int
     /// The task that notifies mutation observers.
     mutable NotifyTask: JsValue
+    mutable ResizeObservers: ResizeObserverState list
+    mutable NextResizeObserver: int
+    mutable ResizeSample: (IncrementalLayout.MLayoutBox * float) option
+    mutable RequestResizeFrame: unit -> unit
     // Custom elements (HTML §4.13).
     mutable Definitions: Definition list
     /// whenDefined promises not yet resolved: name, promise, resolve function.
@@ -271,6 +323,7 @@ type World = {
     mutable Version: int
     mutable Prototypes: (string * JsValue) list
     mutable CollectionTraps: JsValue
+    mutable CssRuleListTraps: JsValue
     /// The key under which a collection proxy answers its own state (a symbol of this world).
     mutable CollectionKey: JsValue
     /// What a protected call returns when the callee threw (after reporting it).
@@ -279,6 +332,11 @@ type World = {
     // Events.
     /// The window's listeners and handlers.
     Window: TargetState
+    mutable FrameTraps: JsValue
+    mutable FramePrototype: JsValue
+    mutable WindowNames: JsValue
+    mutable PublishedFrameNames: Set<string>
+    mutable PublishedFrameCount: int
     /// The key under which an object of the QuoteLang surface keeps its TargetState.
     mutable TargetKey: JsValue
     mutable EventTargetPrototype: JsValue
@@ -360,11 +418,11 @@ let nodeState (node: DomNode) : NodeState =
     | Some state -> unbox<NodeState> state
     | None ->
         let state =
-            { AttributeOrder = []; AttributeNames = []; AttrObjects = []
-              ChildNodes = None; Children = None; ClassList = None; Options = None; SelectedOptions = None; SelectIndexCount = 0; Attributes = None
+            { Frame = None; AttributeOrder = []; AttributeNames = []; AttrObjects = []
+              ChildNodes = None; Children = None; ClassList = None; Options = None; SelectedOptions = None; FormElements = None; SelectIndexCount = 0; Attributes = None
               Observers = []
               CeState = CeState.unset; CeDefinition = None; CeReactions = []; IsValue = None; Events = None
-              CustomValidity = ""; Validity = None; ReturnValue = ""; Modal = false; Files = None }
+              CustomValidity = ""; Validity = None; ReturnValue = ""; Modal = false; Files = None; CanvasContext = None }
         node.bindingState <- Some (box state)
         state
 

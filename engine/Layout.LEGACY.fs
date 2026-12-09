@@ -564,8 +564,8 @@ module Rules =
                 let flexShrink = child.Style.FlexShrink |> Option.defaultValue 1.0
                 let flexBasis =
                     match child.Style.FlexBasis with
-                    | Some basis -> basis
-                    | None ->
+                    | Some (FlexBasis.Pixels basis) -> basis
+                    | _ ->
                         // Use main axis size or content size
                         if isRow then syn.Width else syn.Height
                 let alignSelf = child.Style.AlignSelf |> Option.orElse (Some alignItems)

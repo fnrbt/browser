@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Flex heading with a percentage width limit</title>
+<style>
+  .row { display: flex; justify-content: space-between; width: 240px; }
+  .item { max-width: 75%; }
+  h2 { margin: 0; padding: 4px 0; font-family: monospace; font-size: 16px; line-height: 20px; font-weight: 700; overflow-wrap: break-word; }
+  #narrow { width: 80px; }
+  #shrink .item { width: 180px; }
+  #shrink aside { flex: none; width: 100px; }
+</style>
+<section class="row" id="wide"><div class="item"><div><h2>SectionTitle</h2></div></div></section>
+<section class="row" id="narrow"><div class="item"><div><h2>SectionTitle</h2></div></div></section>
+<section class="row" id="shrink"><div class="item"><div><h2>SectionTitle</h2></div></div><aside></aside></section>
+<output id="result"></output>
+<script>
+  const rect = (id, selector) => document.querySelector('#' + id + ' ' + selector).getBoundingClientRect();
+  const near = (a, b) => Math.abs(a - b) < 0.1;
+  const wide = rect('wide', 'h2');
+  const narrow = rect('narrow', 'h2');
+  const shrink = rect('shrink', 'h2');
+  const checks = {
+    intrinsicHeadingFits: near(wide.height, 28) && near(wide.width, rect('wide', '.item').width),
+    narrowHeadingWrapsAtLimit: narrow.height > 28 && near(narrow.width, 60) && near(rect('narrow', '.item').width, 60),
+    shrunkHeadingFillsItem: near(shrink.height, 28) && near(shrink.width, 140) && near(shrink.right, rect('shrink', 'aside').left)
+  };
+  document.querySelector('#result').textContent = JSON.stringify(checks);
+  console.log('FLEX-HEADING ' + JSON.stringify(checks));
+</script>

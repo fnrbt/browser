@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Absolute padding box and flex static position</title>
+<style>
+  section { margin: 0 0 8px; }
+  .rail { box-sizing: border-box; position: relative; width: 96px; height: 54px;
+          padding: 10px; border: 2px solid; }
+  #media { flex: none; overflow: hidden; }
+  #image { position: absolute; left: 0; top: 0; width: 100%; height: 100%; object-fit: cover; }
+  #fill { position: absolute; inset: 0; background: skyblue; }
+  #far { position: absolute; right: 25%; bottom: 20%; width: 50%; height: 50%;
+         background: rebeccapurple; }
+  #badges { position: relative; display: flex; justify-content: center; align-items: center;
+            width: 240px; height: 44px; }
+  #item { flex: none; width: 96px; height: 16px; background: silver; }
+  #badge { position: absolute; width: 48px; height: 16px; background: skyblue; }
+  #nested { position: relative; box-sizing: border-box; width: 200px; height: 84px;
+            border: 2px solid; padding: 8px; }
+  #column { display: flex; flex-direction: column-reverse; align-items: center;
+            width: 120px; height: 60px; padding: 4px; }
+  #end { position: absolute; right: 8px; width: 50%; height: 12px; background: skyblue; }
+</style>
+<section style="display:flex;width:240px">
+  <div id="media" class="rail">
+    <img id="image" alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='24'%3E%3Crect width='32' height='24' fill='skyblue'/%3E%3C/svg%3E">
+  </div>
+</section>
+<section id="insets" class="rail"><div id="fill"></div><div id="far"></div></section>
+<section id="badges"><div id="item"></div><div id="badge"></div></section>
+<section id="nested"><div id="column"><div id="end"></div></div></section>
+<pre id="result"></pre>
+<script>
+var cases = [
+  ['media', 'image', '2,2,92,50'],
+  ['insets', 'fill', '2,2,92,50'],
+  ['insets', 'far', '25,17,46,25'],
+  ['badges', 'item', '72,14,96,16'],
+  ['badges', 'badge', '96,14,48,16'],
+  ['nested', 'end', '92,62,98,12']
+];
+var lines = [];
+for (var i = 0; i < cases.length; i++) {
+  var row = cases[i];
+  var parent = document.getElementById(row[0]).getBoundingClientRect();
+  var child = document.getElementById(row[1]).getBoundingClientRect();
+  var actual = [child.left - parent.left, child.top - parent.top, child.width, child.height].join(',');
+  var line = (actual === row[2] ? 'PASS ' : 'FAIL ') + row[1] + ': ' + actual + ' (expected ' + row[2] + ')';
+  lines.push(line);
+  console.log(line);
+}
+document.getElementById('result').textContent = lines.join('\n');
+</script>

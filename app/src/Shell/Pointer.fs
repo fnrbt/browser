@@ -2,36 +2,42 @@ module App.Shell.Pointer
 
 open Wisp.Layout
 
-let rec private origin (e: Element) x y =
-    match e.Parent with
-    | Some parent -> origin parent (x + e.X) (y + e.Y)
-    | None -> x + e.X, y + e.Y
+// A layout effect can replace the pressed subtree between events.
+let rec private capturedOrigin (root: Element) (e: Element) x y =
+    let x, y = x + e.X, y + e.Y
+    if obj.ReferenceEquals(root, e) then ValueSome(struct (x, y))
+    else
+        match e.Parent with
+        | Some parent when parent.Children.Contains e -> capturedOrigin root parent x y
+        | _ -> ValueNone
 
 /// Retain the pressed element for drags and releases outside its bounds.
 type Pointer() =
-    let mutable captured: Element option = None
+    let mutable captured = ValueNone
     let mutable hovered: (bool -> unit) option = None
 
     member _.Down(root: Element, x: float, y: float) =
         match hitTest root x y with
         | Some(e, lx, ly) ->
-            captured <- Some e
+            captured <- ValueSome(struct (root, e))
             e.OnPointer |> Option.iter (fun handle -> handle Down lx ly)
             true
         | None ->
-            captured <- None
+            captured <- ValueNone
             false
 
     member private _.Capture(kind, x, y) =
         match captured with
-        | Some e ->
-            let ax, ay = origin e 0.0 0.0
-            e.OnPointer |> Option.iter (fun handle -> handle kind (x - ax) (y - ay))
-        | None -> ()
+        | ValueSome(struct (root, e)) ->
+            match capturedOrigin root e 0.0 0.0 with
+            | ValueSome(struct (ax, ay)) ->
+                e.OnPointer |> Option.iter (fun handle -> handle kind (x - ax) (y - ay))
+            | ValueNone -> captured <- ValueNone
+        | ValueNone -> ()
 
     member this.Up(x, y) =
         this.Capture(Up, x, y)
-        captured <- None
+        captured <- ValueNone
 
     member this.Move(root: Element, x, y) =
         this.Capture(Move, x, y)
@@ -47,4 +53,4 @@ type Pointer() =
 
     member this.Cancel() =
         this.Leave()
-        captured <- None
+        captured <- ValueNone

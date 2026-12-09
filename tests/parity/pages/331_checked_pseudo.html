@@ -11,17 +11,22 @@
   /* shown when adjacent checkbox is :checked */
   input.toggle:checked ~ .menu { opacity: 1; height: auto; visibility: visible; }
   input.toggle { transform: scale(1.5); }
+  .open-icon, .close-icon { display: inline-block; width: 48px; }
+  input.toggle:not(:checked) ~ div .close-icon,
+  input.toggle:checked + div > .open-icon { display: none; }
 </style>
 </head>
 <body>
   <div class="panel">
     <strong>A: Unchecked (default) — menu should be HIDDEN</strong>
     <input class="toggle" type="checkbox">
+    <div><span class="open-icon">Open</span><span class="close-icon">Close</span></div>
     <div class="menu">A menu items (should NOT show)</div>
   </div>
   <div class="panel">
     <strong>B: Checked attribute set — menu should be SHOWN</strong>
     <input class="toggle" type="checkbox" checked>
+    <div><span class="open-icon">Open</span><span class="close-icon">Close</span></div>
     <div class="menu">B menu items (SHOULD show)</div>
   </div>
 </body>

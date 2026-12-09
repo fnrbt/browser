@@ -140,6 +140,7 @@ type Frame =
       ContentHeight: float
       Title: string
       Background: Browser.DrawOp.Color
+      ScrollbarWidth: float
       ScrollbarColor: (Browser.DrawOp.Color * Browser.DrawOp.Color) option
       Ready: bool }
 
@@ -168,6 +169,7 @@ let decodeFrame (bytes: byte[]) (resolveImage: int -> obj) : Frame =
         let title = Browser.VmWire.readString r
         let color: Browser.DrawOp.Color =
             { R = byte (r.Byte()); G = byte (r.Byte()); B = byte (r.Byte()); A = byte (r.Byte()) }
+        let scrollbarWidth = Browser.VmWire.readFloat r
         let scrollbarColor =
             if Browser.VmWire.readBool r then
                 let readColor () : Browser.DrawOp.Color =
@@ -177,7 +179,7 @@ let decodeFrame (bytes: byte[]) (resolveImage: int -> obj) : Frame =
         let ready = Browser.VmWire.readBool r
         let ops = Browser.VmWire.readDrawOps r resolveImage
         { Ops = ops; ContentWidth = w; ContentHeight = h
-          Title = title; Background = color; ScrollbarColor = scrollbarColor; Ready = ready }) with
+          Title = title; Background = color; ScrollbarWidth = scrollbarWidth; ScrollbarColor = scrollbarColor; Ready = ready }) with
     | Ok frame -> frame
     | Error (_, why) -> failwithf "VM document tick failed: %s" why
 

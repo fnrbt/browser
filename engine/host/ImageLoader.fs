@@ -32,7 +32,7 @@ let mutable syncMode = false
 /// Completed decodes are reported by Platform.ImageDecode's decoded listener.
 let mutable onLoadSettled : string -> unit = ignore
 
-let private maxDecodeDim = 4096
+let private undecoded = ConcurrentDictionary<string, Result<string * byte[], string>>()
 let private httpLoadsInFlight = ConcurrentDictionary<string, byte>()
 
 let private traceTimingEnabled () =
@@ -84,17 +84,16 @@ let private startHttpLoad (url: string) =
                     | None -> ()
                 try
                     try
-                        let! filePath = HttpFetch.fetchToFileAsync url
+                        let! bytes, contentType = HttpFetch.fetchBytesWithContentTypeAsync url
                         logStage "fetch"
-                        if String.IsNullOrEmpty(filePath) then
-                            cache.[url] <- Error "download failed"
-                            onLoadSettled url
+                        let rememberResponse () =
+                            undecoded.[url] <- Ok (defaultArg contentType "", bytes)
+                        if Platform.ImageDecode.requestDecodeBytes url bytes rememberResponse then
+                            logStage "decodeQueued"
                         else
-                            if Platform.ImageDecode.requestDecode url filePath maxDecodeDim maxDecodeDim 4uy 50uy 50uy then
-                                logStage "decodeQueued"
-                            else
-                                // The decoder already cached its initialization error.
-                                onLoadSettled url
+                            // The decoder already cached its initialization error.
+                            rememberResponse()
+                            onLoadSettled url
                     with ex ->
                         cache.[url] <- Error (sprintf "download failed: %s" ex.Message)
                         logStage "failed"
@@ -183,10 +182,18 @@ let private loadImageLive (url: string) : Result<Framebuffer, string> =
                 Error "loading"
             elif syncMode then
                 try
-                    let path = HttpFetch.fetchToFile url
                     let result =
-                        if String.IsNullOrEmpty(path) then Error "download failed"
-                        else Platform.ImageDecode.decodeToFramebuffer path
+                        if isHttp then
+                            let bytes, contentType = HttpFetch.fetchBytesWithContentType url
+                            let decoded = Platform.ImageDecode.decodeBytesToFramebuffer bytes
+                            match decoded with
+                            | Ok _ -> ()
+                            | Error _ -> undecoded.[url] <- Ok (defaultArg contentType "", bytes)
+                            decoded
+                        else
+                            let path = HttpFetch.fetchToFile url
+                            if String.IsNullOrEmpty(path) then Error "download failed"
+                            else Platform.ImageDecode.decodeToFramebuffer path
                     cache.[url] <- result
                     result
                 with ex ->
@@ -196,7 +203,7 @@ let private loadImageLive (url: string) : Result<Framebuffer, string> =
             else
                 match HttpFetch.tryGetCachedFile url with
                 | Some path when path <> "" ->
-                    if Platform.ImageDecode.requestDecode url path maxDecodeDim maxDecodeDim 4uy 50uy 50uy then
+                    if Platform.ImageDecode.requestDecode url path 4096 4096 4uy 50uy 50uy then
                         cache.[url] <- Error "loading"
                     Error "loading"
                 | _ -> Error "download failed"
@@ -282,7 +289,6 @@ type ImageResource =
     | UndecodedImage of contentType: string * bytes: byte[]
     | FailedImage of string
 
-let private undecoded = ConcurrentDictionary<string, Result<string * byte[], string>>()
 let private undecodedInFlight = ConcurrentDictionary<string, byte>()
 
 let private fetchUndecoded (url: string) : Result<string * byte[], string> =

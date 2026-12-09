@@ -30,7 +30,7 @@ let yOf d id = let _, y, _, _ = rect d id in y
 // rather than consulting either the published cache or an internal scroll-offset map.
 let scrollRange d port payload expected =
     let x, y, w, h = rect d port
-    let wheel dy = (VmDocument.input d (VmWire.Wheel (x + w - 2., y + h / 2., dy))).Handled
+    let wheel dy = (VmDocument.input d (VmWire.Wheel (x + w - 2., y + h / 2., 0., dy))).Handled
     let start = yOf d payload
     check (port + " wheel down") true (wheel 10000.)
     check (port + " maximum offset") expected (start - yOf d payload)

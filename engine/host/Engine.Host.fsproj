@@ -9,6 +9,7 @@
     <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('Windows'))">net10.0;net10.0-windows</TargetFrameworks>
     <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('Windows'))">net10.0</TargetFrameworks>
     <UseWindowsForms Condition="'$(TargetFramework)' == 'net10.0-windows'">true</UseWindowsForms>
+    <RbtRendererVersion Condition="'$(RbtRendererVersion)' == ''">0.1.17</RbtRendererVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -25,6 +26,7 @@
     <Compile Include="IframeLoader.fs" />
     <Compile Include="EngineResources.fs" />
     <Compile Include="RendererBackend.fs" />
+    <Compile Include="CanvasRaster.fs" />
     <Compile Include="BrowserServices.fs" />
     <Compile Include="WasmHost.fs" />
     <Compile Include="EngineHost.fs" />
@@ -47,7 +49,7 @@
     <ProjectReference Include="..\..\js\Js.fsproj" />
     <ProjectReference Include="..\..\platform\Platform.fsproj" />
     <ProjectReference Include="..\..\storage\Storage.fsproj" />
-    <PackageReference Include="Rbt.Renderer" Version="0.1.17" />
+    <PackageReference Include="Rbt.Renderer" Version="$(RbtRendererVersion)" />
     <PackageReference Include="XParsec" Version="0.3.1" />
   </ItemGroup>
 </Project>

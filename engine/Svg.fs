@@ -574,26 +574,14 @@ module Geometry =
                     curve (max (abs (6.*ax+2.*bx) + abs (6.*ay+2.*by)) (2.*(abs bx + abs by))) sample
                     x <- px; y <- py
                 | "A",[radiusX;radiusY;degrees;large;sweep;px;py] ->
-                    // SVG endpoint-to-center conversion, including radius correction.
-                    let mutable rx, ry = abs radiusX, abs radiusY
-                    if rx = 0. || ry = 0. then add (px,py)
+                    if radiusX = 0. || radiusY = 0. then add (px,py)
                     elif px <> x || py <> y then
-                        let rad = degrees * System.Math.PI / 180.
-                        let c,s = cos rad, sin rad
-                        let dx,dy = (x-px)/2., (y-py)/2.
-                        let u,v = c*dx+s*dy, -s*dx+c*dy
-                        let adjust = max 1. (sqrt ((u/rx)*(u/rx)+(v/ry)*(v/ry)))
-                        rx <- rx*adjust; ry <- ry*adjust
-                        let u1,v1 = u/rx,v/ry
-                        let n = u1*u1+v1*v1
-                        let k = (if large = sweep then -1. else 1.) * sqrt (max 0. ((1.-n)/n))
-                        let cu,cv = k*v1, -k*u1
-                        let cx,cy = c*rx*cu - s*ry*cv + (x+px)/2., s*rx*cu + c*ry*cv + (y+py)/2.
-                        let a = atan2 (v1-cv) (u1-cu)
-                        let tau = 2.*System.Math.PI
-                        let mutable delta = atan2 (-v1-cv) (-u1-cu) - a
-                        if sweep <> 0. && delta < 0. then delta <- delta+tau
-                        if sweep = 0. && delta > 0. then delta <- delta-tau
+                        let arc = SvgPath.arcCenter x y px py radiusX radiusY degrees (large <> 0.) (sweep <> 0.)
+                        let rx, ry = arc.Rx, arc.Ry
+                        let cx, cy = arc.X, arc.Y
+                        let a, delta = arc.Start, arc.Sweep
+                        let c, s = cos arc.Rotation, sin arc.Rotation
+                        let tau = 2. * System.Math.PI
                         let point t = cx+c*rx*cos t-s*ry*sin t, cy+s*rx*cos t+c*ry*sin t
                         let extreme angle =
                             let dist = if delta > 0. then angle-a else a-angle

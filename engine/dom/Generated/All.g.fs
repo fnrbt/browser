@@ -9,20 +9,28 @@ open Browser.DomBindings
 let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     Dom.installAbortController realm ctx
     FileAPI.installBlob realm ctx
+    Cssom.installCSSRule realm ctx
+    Cssom.installCSSRuleList realm ctx
     Html.installCustomElementRegistry realm ctx
     Html.installDataTransfer realm ctx
     Html.installDataTransferItem realm ctx
     Html.installDataTransferItemList realm ctx
+    Html.installDOMStringList realm ctx
     Dom.installDOMTokenList realm ctx
     Dom.installEvent realm ctx
     Dom.installEventTarget realm ctx
     FileAPI.installFileList realm ctx
     Xhr.installFormData realm ctx
     Dom.installHTMLCollection realm ctx
+    IndexedDB.installIDBCursor realm ctx
+    IndexedDB.installIDBFactory realm ctx
+    IndexedDB.installIDBKeyRange realm ctx
+    IndexedDB.installIDBObjectStore realm ctx
     Dom.installMutationObserver realm ctx
     Dom.installMutationRecord realm ctx
     Dom.installNamedNodeMap realm ctx
     Dom.installNodeList realm ctx
+    Cssom.installStyleSheet realm ctx
     Encoding.installTextDecoder realm ctx
     Url.installURL realm ctx
     Url.installURLSearchParams realm ctx
@@ -31,13 +39,20 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     CssAnimations.installAnimationEvent realm ctx
     ClipboardApis.installClipboardEvent realm ctx
     Websockets.installCloseEvent realm ctx
+    Cssom.installCSSStyleSheet realm ctx
     Dom.installCustomEvent realm ctx
     Html.installErrorEvent realm ctx
     FileAPI.installFile realm ctx
     FileAPI.installFileReader realm ctx
     Html.installFormDataEvent realm ctx
     Html.installHashChangeEvent realm ctx
+    Html.installHTMLFormControlsCollection realm ctx
     Html.installHTMLOptionsCollection realm ctx
+    IndexedDB.installIDBCursorWithValue realm ctx
+    IndexedDB.installIDBDatabase realm ctx
+    IndexedDB.installIDBRequest realm ctx
+    IndexedDB.installIDBTransaction realm ctx
+    IndexedDB.installIDBVersionChangeEvent realm ctx
     Html.installMessageEvent realm ctx
     Dom.installNode realm ctx
     Html.installPageTransitionEvent realm ctx
@@ -53,8 +68,10 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     Uievents.installCompositionEvent realm ctx
     Dom.installDocument realm ctx
     Dom.installDocumentFragment realm ctx
+    Dom.installDocumentType realm ctx
     Dom.installElement realm ctx
     Uievents.installFocusEvent realm ctx
+    IndexedDB.installIDBOpenDBRequest realm ctx
     Uievents.installInputEvent realm ctx
     Uievents.installKeyboardEvent realm ctx
     Pointerevents.installMouseEvent realm ctx
@@ -73,4 +90,6 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     Html.installHTMLInputElement realm ctx
     Html.installHTMLOptionElement realm ctx
     Html.installHTMLSelectElement realm ctx
+    Html.installHTMLSlotElement realm ctx
+    Html.installHTMLStyleElement realm ctx
     Html.installHTMLTextAreaElement realm ctx

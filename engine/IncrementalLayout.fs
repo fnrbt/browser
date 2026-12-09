@@ -20,7 +20,8 @@ let private imageSizeOf (url: string) : (int * int) option = ResourceStore.image
 /// Set by a Grid container before re-laying-out a subgrid child.
 let mutable private parentGridColumns: float[] option = None
 let mutable private parentGridRows: float[] option = None
-let mutable private parentGridGap: float = 0.0
+let mutable private parentGridColumnGap = 0.0
+let mutable private parentGridRowGap = 0.0
 /// Container query context: list of ancestor containers (nearest first)
 let mutable private containerStack: Cascade.ContainerInfo list = []
 /// A collapsible space in the sense of CSS Text 4.1: space, tab, line feed, carriage return, form
@@ -249,6 +250,117 @@ type MLayoutBox = {
     recomputed: bool        // True if freshly computed this frame (not cache hit)
 }
 
+/// Back-to-front sibling order for both painting and pointer targeting.
+let childStackLayer (parent: MLayoutBox) (child: MLayoutBox) =
+    let applies =
+        child.style.Position <> Style.Static ||
+        (child.style.ZIndex.IsSome &&
+         (match parent.style.Display with
+          | Style.Flex | Style.InlineFlex | Style.Grid | Style.InlineGrid -> true
+          | _ -> false))
+    if not applies then struct (0, 0)
+    else
+        match child.style.ZIndex with
+        | Some z when z < 0 -> struct (-1, z)
+        | Some z when z > 0 -> struct (2, z)
+        | _ -> struct (1, 0)
+
+type StackedChild = {
+    Box: MLayoutBox
+    ParentTag: string
+    SourceIndex: int
+    OffsetX: float
+    OffsetY: float
+}
+
+type StackingPlan = System.Collections.Generic.Dictionary<obj, StackedChild list>
+
+let private stackFence (parent: MLayoutBox) (box: MLayoutBox) =
+    let style = box.style
+    let layer = childStackLayer parent box
+    let clips = function None | Some Visible -> false | _ -> true
+    // Effects establish a stacking context, or need their full subtree in the
+    // same paint group so its clip and scroll state remain in force.
+    (style.ZIndex.IsSome && layer <> struct (0, 0))
+    || style.Position = Fixed || style.Position = Sticky
+    || (style.Opacity |> Option.exists (fun opacity -> opacity < 1.0))
+    || style.Transform.IsSome || style.Filter.IsSome || style.BackdropFilter.IsSome
+    || style.MixBlendMode.IsSome || style.Isolation = Some "isolate"
+    || style.ClipRect.IsSome || clips style.OverflowX || clips style.OverflowY
+    || Map.containsKey "contain" box.computed || Map.containsKey "clip-path" box.computed
+    || Map.containsKey "mask" box.computed || Map.containsKey "mask-image" box.computed
+    || Map.containsKey "-webkit-mask" box.computed || Map.containsKey "-webkit-mask-image" box.computed
+
+let private stacksAcrossAncestors parent (box: MLayoutBox) =
+    let struct (_, z) = childStackLayer parent box
+    z <> 0 && box.style.Display <> ListItem && box.style.Display <> DisplayNone
+
+/// Explicit nonzero stacking contexts belong to the nearest enclosing paint group,
+/// not the nearest positioned ancestor. Retain the physical tree for geometry and
+/// DOM queries; record only the affected child lists, using offsets across the
+/// transparent ancestors that a layer passes through.
+let stackingPlan (root: MLayoutBox) : StackingPlan =
+    let plan = StackingPlan(HashIdentity.Reference)
+    let entry (parent: MLayoutBox) index x y child =
+        { Box = child; ParentTag = parent.tag; SourceIndex = index; OffsetX = x; OffsetY = y }
+    let semanticGroup (box: MLayoutBox) =
+        box.tag = "svg" || box.tag = "math" || box.tag = "ruby" || box.style.Display = DisplayNone
+    let rec scope (root: MLayoutBox) =
+        if not root.children.IsEmpty && not (semanticGroup root) then
+            let mutable lifted: ResizeArray<struct (int * int) * int * int * StackedChild> option = None
+            let rec walk (parent: MLayoutBox) isRoot branch x y =
+                let mutable removed = false
+                let mutable index = 0
+                for child in parent.children do
+                    if stacksAcrossAncestors parent child then
+                        scope child
+                        if not isRoot then
+                            let children =
+                                match lifted with
+                                | Some existing -> existing
+                                | None ->
+                                    let created = ResizeArray()
+                                    lifted <- Some created
+                                    created
+                            children.Add(childStackLayer parent child, branch, children.Count + 1, entry parent index x y child)
+                            removed <- true
+                    elif not child.children.IsEmpty && not (semanticGroup child) then
+                        if stackFence parent child then scope child
+                        else walk child false (if isRoot then index else branch) (x + child.x) (y + child.y)
+                    index <- index + 1
+                if removed then
+                    plan.[box parent] <-
+                        parent.children
+                        |> List.mapi (fun i child -> i, child)
+                        |> List.filter (fun (_, child) -> not (stacksAcrossAncestors parent child))
+                        |> List.sortBy (fun (i, child) -> childStackLayer parent child, i)
+                        |> List.map (fun (i, child) -> entry parent i 0.0 0.0 child)
+            walk root true 0 0.0 0.0
+            match lifted with
+            | Some children ->
+                root.children |> List.iteri (fun i child ->
+                    children.Add(childStackLayer root child, i, 0, entry root i 0.0 0.0 child))
+                plan.[box root] <-
+                    children |> Seq.sortBy (fun (layer, branch, order, _) -> layer, branch, order)
+                    |> Seq.map (fun (_, _, _, child) -> child) |> List.ofSeq
+            | None -> ()
+    scope root
+    plan
+
+let scrollContentSize (box: MLayoutBox) =
+    let mutable width, height = box.width, box.height
+    let rec includeChildren ax ay propagateX propagateY (children: MLayoutBox list) =
+        for child in children do
+            if child.style.Position <> Fixed then
+                let x, y = ax + child.x, ay + child.y
+                if propagateX then width <- max width (x + child.width)
+                if propagateY then height <- max height (y + child.height)
+                let visibleX = propagateX && (child.style.OverflowX |> Option.defaultValue Visible) = Visible
+                let visibleY = propagateY && (child.style.OverflowY |> Option.defaultValue Visible) = Visible
+                if visibleX || visibleY then includeChildren x y visibleX visibleY child.children
+    includeChildren 0.0 0.0 true true box.children
+    width, height
+
 /// Width assignments to standalone text must reflow its prepared lines here,
 /// not leave stale paint geometry from its earlier containing width.
 let private withTextWidth (box: MLayoutBox) (width: float) : MLayoutBox =
@@ -277,11 +389,12 @@ type CacheEntry = {
     box: MLayoutBox
     computedMap: Map<string, Value>  // Passed to children as parent computed style
     availableWidth: float            // Must match current context for cache hit
+    assignedHeight: float voption     // Definite border-box height assigned by a parent
     blockifiedAsItem: bool            // Flex/grid-item blockification affects computed display
     parentComputed: Map<string, Value>  // Inherited style it was computed under
     stylesheet: StyleSheet            // By identity: a replaced sheet invalidates everything
     pass: int                         // The layout pass that computed it
-    layoutContext: Units.Context      // Context it was computed under, without ContainingWidth
+    layoutContext: Units.Context      // Includes the percentage reference for an assigned flex width
     fontGeneration: int               // Browser.Fonts.generation (): fonts that arrived since invalidate it
     alternates: CacheEntry list       // The same node at other widths
 }
@@ -300,12 +413,13 @@ let mutable private layoutPass = 0
 let captureLayoutPass () = layoutPass
 let restoreLayoutPass pass = layoutPass <- pass
 
-let private layoutContextKey (ctx: Units.Context) : Units.Context =
-    { ctx with ContainingWidth = None }
+let private layoutContextKey assignedWidthReference (ctx: Units.Context) : Units.Context =
+    { ctx with ContainingWidth = assignedWidthReference }
 
-let private cacheEntry box computedMap parentComputed stylesheet availWidth blockified ctx =
-    { box = box; computedMap = computedMap; availableWidth = availWidth; blockifiedAsItem = blockified
-      parentComputed = parentComputed; stylesheet = stylesheet; pass = layoutPass; layoutContext = layoutContextKey ctx
+let private cacheEntry box computedMap parentComputed stylesheet availWidth assignedHeight blockified assignedWidthReference ctx =
+    { box = box; computedMap = computedMap; availableWidth = availWidth; assignedHeight = assignedHeight
+      blockifiedAsItem = blockified; parentComputed = parentComputed; stylesheet = stylesheet
+      pass = layoutPass; layoutContext = layoutContextKey assignedWidthReference ctx
       fontGeneration = Browser.Fonts.generation (); alternates = [] }
 
 /// True while laying out inside a changed node (or under a sibling of one, if selectors can see
@@ -322,7 +436,9 @@ let private storeCacheEntry (nodeId: NodeId) (entry: CacheEntry) (cache: LayoutC
         | Some previous when previous.pass = layoutPass ->
             ({ previous with alternates = [] } :: previous.alternates)
             |> List.filter (fun e ->
-                e.availableWidth <> entry.availableWidth || e.blockifiedAsItem <> entry.blockifiedAsItem)
+                e.availableWidth <> entry.availableWidth || e.assignedHeight <> entry.assignedHeight
+                || e.blockifiedAsItem <> entry.blockifiedAsItem
+                || e.layoutContext.ContainingWidth <> entry.layoutContext.ContainingWidth)
             |> List.truncate (maxCachedWidthsPerNode - 1)
         | _ -> []
     Map.add nodeId { entry with alternates = alternates } cache
@@ -703,6 +819,8 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
     children |> List.collect (fun child ->
         if child.tag = "comment" then
             []  // Comment nodes generate no box and don't affect inline flow.
+        elif child.style.Position = Absolute || child.style.Position = Fixed then
+            [child]
         elif child.tag = "text" then
             let text = child.text |> Option.defaultValue ""
             let whiteSpace = TextLayout.parseWhiteSpace child.style.WhiteSpace
@@ -942,7 +1060,7 @@ let private reservedScrollbarGutterWidth isRoot (style: Style.Style) =
          | _ -> false)
     match style.ScrollbarGutter, canReserve with
     | Some (Style.ScrollbarGutterStable bothEdges), true ->
-        if bothEdges then Style.ClassicScrollbarWidth * 2.0 else Style.ClassicScrollbarWidth
+        if bothEdges then style.ScrollbarWidth * 2.0 else style.ScrollbarWidth
     | _ -> 0.0
 
 /// Check if parent margin can collapse with first child margin
@@ -1026,7 +1144,24 @@ let private pseudoIsVisible (style: Style.Style) : bool =
     || style.BoxModel.Border.Top.Width > 0.0 || style.BoxModel.Border.Right.Width > 0.0
     || style.BoxModel.Border.Bottom.Width > 0.0 || style.BoxModel.Border.Left.Width > 0.0
 
-let createPseudoElementBox (pseudoStyle: Style.Style) (text: string) (availWidth: float) (nodeId: int) : MLayoutBox option =
+/// Keep the percentage geometry that positioning resolves against the final
+/// containing block, not the size available when cascading the pseudo-element.
+let private pseudoPositionComputed position (computed: Map<string, Value>) : Map<string, Value> =
+    let mutable kept = Map.empty
+    for property in [ "top"; "right"; "bottom"; "left" ] do
+        match Map.tryFind property computed with
+        | Some value -> kept <- Map.add property value kept
+        | None -> ()
+    match position with
+    | Absolute | Fixed ->
+        for property in [ "width"; "height"; "min-width"; "max-width"; "min-height"; "max-height" ] do
+            match Map.tryFind property computed with
+            | Some (Length (_, "%") as value) -> kept <- Map.add property value kept
+            | _ -> ()
+    | _ -> ()
+    kept
+
+let createPseudoElementBox (pseudoStyle: Style.Style) (computed: Map<string, Value>) (text: string) (availWidth: float) (nodeId: int) : MLayoutBox option =
     let isEmpty = System.String.IsNullOrEmpty(text)
     if isEmpty && not (pseudoIsVisible pseudoStyle) then
         None
@@ -1039,7 +1174,7 @@ let createPseudoElementBox (pseudoStyle: Style.Style) (text: string) (availWidth
             tag = "pseudo"
             text = if isEmpty then None else Some text
             attrs = Map.empty
-            computed = Map.empty
+            computed = pseudoPositionComputed pseudoStyle.Position computed
             style = pseudoStyle
             x = 0.0
             y = 0.0
@@ -1070,6 +1205,34 @@ let private flexBorderBox isRow (item: MLayoutBox) size =
     let edges = flexMainEdges isRow item
     if item.style.BoxModel.BoxSizing = ContentBox then size + edges else max edges size
 
+// The declared ratio uses the same box-sizing as the cross-size properties.
+let private flexRatioMainSize isRow (item: MLayoutBox) rw rh crossSize =
+    let projected = if isRow then crossSize * rw / rh else crossSize * rh / rw
+    flexBorderBox isRow item projected
+
+let private flexRatioCrossLimits isRow (item: MLayoutBox) =
+    let bm = item.style.BoxModel
+    if isRow then bm.MinHeight, bm.MaxHeight else bm.MinWidth, bm.MaxWidth
+
+let private flexTransferredMainSize isRow (item: MLayoutBox) rw rh =
+    let cross = if isRow then item.style.Height else item.style.Width
+    match cross with
+    | Some size ->
+        let minCross, maxCross = flexRatioCrossLimits isRow item
+        let clamped = max (minCross |> Option.defaultValue 0.0) (min (maxCross |> Option.defaultValue size) size)
+        Some (flexRatioMainSize isRow item rw rh clamped)
+    | None -> None
+
+let private flexNaturalMainSize isRow (item: MLayoutBox) natural =
+    match item.style.AspectRatio with
+    | Some (rw, rh) ->
+        let mainAuto =
+            if isRow then item.style.Width.IsNone && item.style.WidthKeyword.IsNone
+            else item.style.Height.IsNone && item.style.HeightKeyword.IsNone
+        if mainAuto then flexTransferredMainSize isRow item rw rh |> Option.defaultValue natural
+        else natural
+    | None -> natural
+
 // Flexbox §9.9.3: cap/floor an intrinsic contribution in a direction in
 // which the item cannot flex.
 let private flexContribution grow shrink basis size =
@@ -1077,55 +1240,52 @@ let private flexContribution grow shrink basis size =
     if shrink = 0.0 then max basis upper else upper
 
 let private intrinsicFlexBasis isRow (item: MLayoutBox) natural =
-    // An indefinite percentage (including 0%) uses content.
+    // A basis that depends on the container's main size uses content here.
     match item.style.FlexBasis with
-    | Some px -> flexBorderBox isRow item px
-    | None -> natural
+    | Some (FlexBasis.Pixels px) -> flexBorderBox isRow item px
+    | _ -> natural
 
-/// Border-box min-content inline size, excluding the box's own preferred width.
-let rec minContentInlineSize (b: MLayoutBox) : float =
-    if b.tag = "text" then
-        match b.text with
-        | Some text when b.style.WhiteSpace = Some "nowrap" -> Browser.TextMetrics.measureTextForStyle b.style text
-        | Some text ->
-            let words = text.Split([| ' '; '\t'; '\n'; '\r' |], System.StringSplitOptions.RemoveEmptyEntries)
-            words |> Array.fold (fun acc w -> max acc (Browser.TextMetrics.measureTextForStyle b.style w)) 0.0
-        | None -> 0.0
-    elif isReplacedTag b.tag then b.width
-    else
-        let flexRow =
-            (b.style.Display = Flex || b.style.Display = InlineFlex)
-            && b.style.FlexDirection <> Some Column && b.style.FlexDirection <> Some ColumnReverse
-        let singleLine = flexRow && (b.style.FlexWrap |> Option.defaultValue NoWrap) = NoWrap
-        let gap = b.style.ColumnGap |> Option.orElse b.style.Gap |> Option.defaultValue 0.0
-        let mutable size = 0.0
-        let mutable first = true
-        for c in b.children do
-            if c.style.Display <> DisplayNone && c.style.Position <> Absolute && c.style.Position <> Fixed
-               && c.tag <> "comment" && not (flexRow && isWhitespaceOnly c) then
-                let bm = c.style.BoxModel
-                // A cyclic percentage is auto for an intrinsic contribution,
-                // even if a prior layout resolved it against a definite width.
-                let preferred =
-                    match Map.tryFind "width" c.computed with
-                    | Some (Length (_, "%")) -> None
-                    | _ -> c.style.Width |> Option.map (flexBorderBox true c)
-                let contribution =
-                    if flexRow then
-                        let content = minContentInlineSize c
-                        let natural = max content (preferred |> Option.defaultValue 0.0)
-                        let basis = intrinsicFlexBasis true c (preferred |> Option.defaultValue natural)
-                        flexContribution (c.style.FlexGrow |> Option.defaultValue 0.0)
-                            (c.style.FlexShrink |> Option.defaultValue 1.0) basis natural
-                    else
-                        match preferred with Some w -> w | None -> minContentInlineSize c
-                let bounded = match bm.MaxWidth with Some w -> min contribution (flexBorderBox true c w) | None -> contribution
-                let outer = (match bm.MinWidth with Some w -> max bounded (flexBorderBox true c w) | None -> bounded) + bm.Margin.Left + bm.Margin.Right
-                // §9.9.1.2/3: nowrap needs all items on the same line. A wrapping
-                // row can place each on a line by itself.
-                size <- if singleLine then size + outer + (if first then 0.0 else gap) else max size outer
-                first <- false
-        size + flexMainEdges true b
+let private intrinsicWidthAtZero (ctx: Units.Context) (box: MLayoutBox) property =
+    match box.computed.TryFind property |> Option.map (Cascade.resolveVar box.computed) with
+    | Some (Length (_, "%")) -> Some 0.0
+    | Some (Calc _ as value) ->
+        let fontSize = box.style.FontSize
+        let selfCtx = { ctx with FontSize = fontSize; LineHeight = fontSize * (box.style.LineHeight |> Option.defaultValue 1.15) }
+        if (Units.resolveWithPercentageBase None selfCtx value).IsNone then
+            Units.resolveWithPercentageBase (Some 0.0) selfCtx value |> Option.map (max 0.0)
+        else None
+    | _ -> None
+
+/// Explicit fixed tracks (including empty tracks) contribute in parallel to a grid's
+/// intrinsic inline size. The descendant-content estimate alone can only see the
+/// widest item; use the fixed track bases/limits and gutters as a lower bound.
+let private gridFixedTrackFloor maximum (ctx: Units.Context) (b: MLayoutBox) =
+    let style = b.style
+    match style.Display, style.GridTemplateColumns with
+    | (Grid | InlineGrid), Some tracks when not style.SubgridColumns ->
+        let rec breadth track =
+            match track with
+            | Style.GridPx px -> px
+            | Style.GridMinMax (lower, upper) ->
+                let baseSize = breadth lower
+                if maximum then max baseSize (breadth upper) else baseSize
+            | _ -> 0.0
+        let mutable width = 0.0
+        let mutable count = 0
+        for track in tracks do
+            match track with
+            | Style.GridAutoFill _ | Style.GridAutoFit _ -> ()
+            | _ ->
+                width <- width + breadth track
+                count <- count + 1
+        if count < 2 then width
+        else
+            let gap =
+                match intrinsicWidthAtZero ctx b "column-gap" with
+                | Some px -> px
+                | None -> style.ColumnGap |> Option.orElse style.Gap |> Option.defaultValue 0.0
+            width + float (count - 1) * gap
+    | _ -> 0.0
 
 /// Approximate min-content block size for column flex automatic minimum size.
 /// The subtree has already been laid out, so the used block size is the best local
@@ -1222,7 +1382,10 @@ let buildLineBoxesWithFloatsAndLast
     let items =
         children |> List.choose (fun child ->
             // Skip display:none children entirely — they shouldn't break whitespace collapsing
-            if child.style.Display = DisplayNone then None else
+            if child.style.Display = DisplayNone then None
+            elif child.style.Position = Absolute || child.style.Position = Fixed then
+                Some { TextLayout.breakItem 0.0 0.0 0.0 (InlineElement (child, 0.0)) with IsOutOfFlow = true }
+            else
 
             let childWidth = child.width
             let childHeight = child.height
@@ -1275,7 +1438,18 @@ let buildLineBoxesWithFloatsAndLast
                 | Some Browser.Style.Sub ->
                     let off = -0.2 * child.style.FontSize
                     (max 0.0 (baseAbove + off), max 0.0 (baseBelow - off))
+                | Some Browser.Style.Top | Some Browser.Style.Bottom when child.tag <> "text" ->
+                    // Aligned to the line box edge, not the baseline (CSS 2.1 §10.8.1): no
+                    // ascent or descent. Counting it as resting on the baseline added the
+                    // strut's descent below a box already as tall as the line (a 20px top-
+                    // aligned inline-block in a 20px line made a 25.2px line).
+                    (0.0, 0.0)
                 | _ -> (baseAbove, baseBelow)
+            let (topAligned, bottomAligned) =
+                match child.style.VerticalAlign with
+                | Some Browser.Style.Top when child.tag <> "text" -> (childHeight, 0.0)
+                | Some Browser.Style.Bottom when child.tag <> "text" -> (0.0, childHeight)
+                | _ -> (0.0, 0.0)
 
             // Inline elements have horizontal margins
             let marginLeft = if child.tag <> "text" then child.style.BoxModel.Margin.Left else 0.0
@@ -1368,8 +1542,9 @@ let buildLineBoxesWithFloatsAndLast
                 Some { Width = childWidth; MarginLeft = marginLeft; MarginRight = marginRight
                        Above = childAbove; Below = childBelow
                        StrutAbove = strutAbove; StrutBelow = strutBelow
+                       TopAlignedHeight = topAligned; BottomAlignedHeight = bottomAligned
                        LeadingSpace = leadingSpace; TrailingSpace = trailingSpace
-                       IsSignal = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
+                       IsSignal = false; IsOutOfFlow = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
                        BreakSuffixWidth = breakSuffix |> Option.map snd |> Option.defaultValue 0.0
                        BreakSuffixPayload = breakSuffix |> Option.map fst
                        Payload = inlineBox })
@@ -1408,7 +1583,9 @@ let buildLineBoxesWithFloatsAndLast
             | LineBreak -> 0.0
         let hasInkOrAdvance = function
             | TextRun (text, _, width, _, _, _, _) -> width > 0.0 && text <> ""
-            | InlineElement (box, _) -> box.width > 0.0 || box.height > 0.0
+            | InlineElement (box, _) ->
+                box.style.Position <> Absolute && box.style.Position <> Fixed
+                && (box.width > 0.0 || box.height > 0.0)
             | LineBreak -> false
         let countJustifyGaps (items: (InlineBox * float) list) =
             let mutable previousEnd = 0.0
@@ -1504,6 +1681,7 @@ let layoutInlineFormattingContextWithFloatsAndLast
                 // is the distance from line top to the baseline).
                 let yOffset =
                     match child.style.VerticalAlign with
+                    | _ when child.style.Position = Absolute || child.style.Position = Fixed -> 0.0
                     | Some va when va = Browser.Style.Top -> 0.0
                     | Some va when va = Browser.Style.Bottom -> line.Height - child.height
                     | Some va when va = Browser.Style.TextTop ->
@@ -1570,94 +1748,112 @@ let layoutInlineFormattingContextWithLast
     : float * float * MLayoutBox list =
     layoutInlineFormattingContextWithFloatsAndLast children availWidth padding textAlign textAlignLast []
 
-/// Compute desired absolute position (and optional size override) for an absolutely/fixed positioned element
-let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBlock) (staticAbsX: float) (staticAbsY: float) (viewportWidth: float) (viewportHeight: float) : float * float * float option * float option =
-    let style = child.style
-    let isFixed = style.Position = Fixed
+let private absolutePercentage (child: MLayoutBox) property basis =
+    match Map.tryFind property child.computed with
+    | Some (Length (pct, "%")) -> Some (basis * pct / 100.0)
+    | _ -> None
 
-    // For fixed: use viewport. For absolute: use containing block
-    let (cbX, cbY, cbWidth, cbHeight) =
-        if isFixed then
-            (0.0, 0.0, viewportWidth, viewportHeight)
+let private absoluteLength child property basis resolved =
+    match absolutePercentage child property basis with
+    | Some px -> Some px
+    | None -> resolved
+
+let private absolutePercentageSize (child: MLayoutBox) horizontal basis =
+    let bm = child.style.BoxModel
+    let property = if horizontal then "width" else "height"
+    match absolutePercentage child property basis with
+    | None -> None
+    | Some size ->
+        let minSize, maxSize =
+            if horizontal then
+                absoluteLength child "min-width" basis bm.MinWidth,
+                absoluteLength child "max-width" basis bm.MaxWidth
+            else
+                absoluteLength child "min-height" basis bm.MinHeight,
+                absoluteLength child "max-height" basis bm.MaxHeight
+        let size = max (Option.defaultValue 0.0 minSize) (min (Option.defaultValue size maxSize) size)
+        let edges =
+            if horizontal then bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width
+            else bm.Padding.Top + bm.Padding.Bottom + bm.Border.Top.Width + bm.Border.Bottom.Width
+        Some (if bm.BoxSizing = ContentBox then size + edges else max edges size)
+
+let private absoluteAxis origin available leading trailing leadingMargin trailingMargin leadingAuto trailingAuto
+                         measuredSize percentageSize hasPreferredSize =
+    let size = Option.defaultValue measuredSize percentageSize
+    match leading, trailing with
+    | Some start, Some finish ->
+        // An explicit (including intrinsic keyword) size wins over stretching.
+        let available = available - start - finish
+        if hasPreferredSize || percentageSize.IsSome then
+            let slack = available - size
+            let margin =
+                if leadingAuto && trailingAuto then max 0.0 (slack / 2.0)
+                elif leadingAuto then slack - trailingMargin
+                else leadingMargin
+            Some (origin + start + margin), percentageSize
         else
-            (containingBlock.X, containingBlock.Y, containingBlock.Width, containingBlock.Height)
+            Some (origin + start + leadingMargin), Some (max 0.0 (available - leadingMargin - trailingMargin))
+    | Some start, None -> Some (origin + start + leadingMargin), percentageSize
+    | None, Some finish -> Some (origin + available - finish - trailingMargin - size), percentageSize
+    | None, None -> None, percentageSize
 
-    // Calculate absolute position based on top/right/bottom/left.
-    // When both left+right or top+bottom are specified, compute width/height
-    // from them. When NEITHER is specified, fall back to the element's static
-    // position — where it would have ended up in normal flow — not the
-    // containing block's origin. Margins are added on top of the resolved
-    // offset (a common centering pattern uses left:50% + margin-left:-h/2).
-    let marginL = style.BoxModel.Margin.Left
-    let marginT = style.BoxModel.Margin.Top
-    let marginR = style.BoxModel.Margin.Right
-    let marginB = style.BoxModel.Margin.Bottom
-    let mLAuto = style.BoxModel.MarginLeftAuto
-    let mRAuto = style.BoxModel.MarginRightAuto
-    let (x, newWidth) =
-        match style.Left, style.Right with
-        | Some left, Some right ->
-            // CSS 2.1 §10.3.7: with left, right and an explicit width, the slack
-            // goes to auto margins — both auto centers, one auto absorbs; otherwise
-            // it is over-constrained and `right` is ignored (LTR, left+width win).
-            // An intrinsic width keyword (fit-content, as on a modal dialog) keeps the
-            // shrink-to-fit width layout gave the box, as an explicit width would.
-            let intrinsicW = if style.Width.IsNone && style.WidthKeyword.IsSome then Some child.width else None
-            match (match style.Width with Some w -> Some w | None -> intrinsicW) with
-            | Some w ->
-                let slack = cbWidth - left - right - w
-                if mLAuto && mRAuto then (cbX + left + slack / 2.0, Some w)
-                elif mLAuto then (cbX + left + slack - marginR, Some w)
-                else (cbX + left + marginL, Some w)
-            | None -> (cbX + left + marginL, Some (cbWidth - left - right - marginL - marginR))
-        | Some left, None -> (cbX + left + marginL, None)
-        | None, Some right -> (cbX + cbWidth - child.width - right - marginR, None)
-        | None, None -> (staticAbsX, None)
+/// An out-of-flow child aligns as the only flex item of its used size. Its
+/// static-position rectangle uses the flex parent's content box, not its
+/// absolute containing block (which may belong to a different ancestor).
+let private absoluteFlexStaticPosition (parent: MLayoutBox) (child: MLayoutBox) width height =
+    let p = parent.style.BoxModel
+    let m = child.style.BoxModel.Margin
+    let left = p.Border.Left.Width + p.Padding.Left
+    let top = p.Border.Top.Width + p.Padding.Top
+    let freeX = parent.width - left - p.Border.Right.Width - p.Padding.Right - width - m.Left - m.Right
+    let freeY = parent.height - top - p.Border.Bottom.Width - p.Padding.Bottom - height - m.Top - m.Bottom
+    let isRow, reversed =
+        match parent.style.FlexDirection with
+        | Some RowReverse -> true, true
+        | Some Column -> false, false
+        | Some ColumnReverse -> false, true
+        | _ -> true, false
+    let rtl = parent.style.Direction = Some "rtl"
+    let mainReversed = reversed <> (isRow && rtl)
+    let crossReversed = (parent.style.FlexWrap = Some WrapReverse) <> (not isRow && rtl)
+    let mainFree, crossFree = if isRow then freeX, freeY else freeY, freeX
+    let main =
+        match parent.style.JustifyContent with
+        | Some JustifyCenter -> mainFree / 2.0
+        | Some (SpaceAround | SpaceEvenly) when mainFree >= 0.0 -> mainFree / 2.0
+        | Some JustifyFlexEnd -> if mainReversed then 0.0 else mainFree
+        | _ -> if mainReversed then mainFree else 0.0
+    let cross =
+        match child.style.AlignSelf |> Option.orElse parent.style.AlignItems with
+        | Some AlignCenter -> crossFree / 2.0
+        | Some AlignFlexEnd -> if crossReversed then 0.0 else crossFree
+        | _ -> if crossReversed then crossFree else 0.0
+    let x, y = if isRow then main, cross else cross, main
+    left + x + m.Left, top + y + m.Top
 
-    let (y, newHeight) =
-        match style.Top, style.Bottom with
-        | Some top, Some bottom ->
-            let intrinsicH = if style.Height.IsNone && style.HeightKeyword.IsSome then Some child.height else None
-            match (match style.Height with Some h -> Some h | None -> intrinsicH) with
-            | Some h ->
-                let slack = cbHeight - top - bottom - h
-                if style.BoxModel.MarginTopAuto && style.BoxModel.MarginBottomAuto then (cbY + top + slack / 2.0, Some h)
-                elif style.BoxModel.MarginTopAuto then (cbY + top + slack - marginB, Some h)
-                else (cbY + top + marginT, Some h)
-            | None -> (cbY + top + marginT, Some (cbHeight - top - bottom - marginT - marginB))
-        | Some top, None -> (cbY + top + marginT, None)
-        | None, Some bottom -> (cbY + cbHeight - child.height - bottom - marginB, None)
-        | None, None -> (staticAbsY, None)
-
-    // A percentage height of an absolutely positioned box resolves against its containing
-    // block, whose height is known only now (CSS 2.1 §10.5): during layout an auto-height
-    // parent left it unresolved, and a replaced element fell back to its default size
-    // (lobste.rs' logo: an <svg> at height:100% of an 18px h1 was drawn 150px tall).
-    let newHeight =
-        match newHeight, style.Height with
-        | None, None ->
-            let pct =
-                match child.computed |> Map.tryFind "height" with
-                | Some (Length (pct, "%")) -> Some pct
-                | _ -> None
-            match pct with
-            | Some pct ->
-                let frame =
-                    match style.BoxModel.BoxSizing with
-                    | BorderBox -> 0.0
-                    | ContentBox ->
-                        style.BoxModel.Padding.Top + style.BoxModel.Padding.Bottom
-                        + style.BoxModel.Border.Top.Width + style.BoxModel.Border.Bottom.Width
-                Some (max 0.0 (cbHeight * pct / 100.0) + frame)
-            | None -> None
-        | h, _ -> h
-    // `bottom` placed the box by its old height: place it by the resolved one.
-    let y =
-        match style.Top, style.Bottom, newHeight with
-        | None, Some bottom, Some h when style.Height.IsNone -> cbY + cbHeight - h - bottom - marginB
-        | _ -> y
-
-    (x, y, newWidth, newHeight)
+/// Resolve percentages and insets after the containing block's used size is known.
+let private computeAbsolutePosition (parent: MLayoutBox) (child: MLayoutBox) (containingBlock: ContainingBlock)
+                                    absX absY viewportWidth viewportHeight =
+    let cbX, cbY, cbWidth, cbHeight =
+        if child.style.Position = Fixed then 0.0, 0.0, viewportWidth, viewportHeight
+        else containingBlock.X, containingBlock.Y, containingBlock.Width, containingBlock.Height
+    let style = child.style
+    let bm = style.BoxModel
+    let x, newWidth =
+        absoluteAxis cbX cbWidth
+            (absoluteLength child "left" cbWidth style.Left) (absoluteLength child "right" cbWidth style.Right)
+            bm.Margin.Left bm.Margin.Right bm.MarginLeftAuto bm.MarginRightAuto child.width
+            (absolutePercentageSize child true cbWidth) (style.Width.IsSome || style.WidthKeyword.IsSome)
+    let y, newHeight =
+        absoluteAxis cbY cbHeight
+            (absoluteLength child "top" cbHeight style.Top) (absoluteLength child "bottom" cbHeight style.Bottom)
+            bm.Margin.Top bm.Margin.Bottom bm.MarginTopAuto bm.MarginBottomAuto child.height
+            (absolutePercentageSize child false cbHeight) (style.Height.IsSome || style.HeightKeyword.IsSome)
+    let staticX, staticY =
+        if (x.IsNone || y.IsNone) && (parent.style.Display = Flex || parent.style.Display = InlineFlex) then
+            absoluteFlexStaticPosition parent child (Option.defaultValue child.width newWidth) (Option.defaultValue child.height newHeight)
+        else child.x, child.y
+    Option.defaultValue (absX + staticX) x, Option.defaultValue (absY + staticY) y, newWidth, newHeight
 
 /// Recursively position absolute/fixed elements in a layout tree.
 /// Tracks absolute coordinates through recursion since the layout tree uses local coordinates.
@@ -1672,10 +1868,14 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
         | Relative | Absolute | Fixed | Sticky -> true
         | Static -> false
 
-    // New containing block for descendants (in absolute coordinates)
+    // A positioned ancestor establishes an absolute containing block at its
+    // padding edges. The layout box itself includes its borders.
     let newContainingBlock =
         if isPositioned then
-            { X = absX; Y = absY; Width = box.width; Height = box.height }
+            let b = box.style.BoxModel.Border
+            { X = absX + b.Left.Width; Y = absY + b.Top.Width
+              Width = max 0.0 (box.width - b.Left.Width - b.Right.Width)
+              Height = max 0.0 (box.height - b.Top.Width - b.Bottom.Width) }
         else
             containingBlock
 
@@ -1685,13 +1885,8 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
         |> List.map (fun child ->
             match child.style.Position with
             | Absolute | Fixed ->
-                // Child's static position (where it would have been in normal flow):
-                // its local x,y carried from the BFC pass, made absolute via the
-                // current parent's absX/absY.
-                let staticAbsX = absX + child.x
-                let staticAbsY = absY + child.y
-                // Compute desired absolute position (and size if both sides specified)
-                let (desiredAbsX, desiredAbsY, newWidth, newHeight) = computeAbsolutePosition child newContainingBlock staticAbsX staticAbsY viewportWidth viewportHeight
+                let (desiredAbsX, desiredAbsY, newWidth, newHeight) =
+                    computeAbsolutePosition box child newContainingBlock absX absY viewportWidth viewportHeight
                 // Convert to local coordinates (relative to this box)
                 let localX = desiredAbsX - absX
                 let localY = desiredAbsY - absY
@@ -1719,6 +1914,24 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
                        && flowChildren |> List.forall isInlineLevel then
                         { resized with
                             children = resized.children |> List.map (fun c -> if inFlow c then { c with x = c.x + shift } else c) }
+                    else resized
+                // A single flex row centers/end-aligns against its used cross size,
+                // including a percentage height resolved only in this positioning pass.
+                let resized =
+                    let extraHeight = h - child.height
+                    let s = child.style
+                    if extraHeight <> 0.0 && (s.Display = Flex || s.Display = InlineFlex)
+                       && s.FlexDirection <> Some Column && s.FlexDirection <> Some ColumnReverse
+                       && (s.FlexWrap |> Option.defaultValue NoWrap) = NoWrap then
+                        let align = s.AlignItems |> Option.defaultValue AlignStretch
+                        let children = resized.children |> List.map (fun item ->
+                            if item.style.Position = Absolute || item.style.Position = Fixed then item
+                            else
+                                match item.style.AlignSelf |> Option.defaultValue align with
+                                | AlignCenter -> { item with y = item.y + extraHeight / 2.0 }
+                                | AlignFlexEnd -> { item with y = item.y + extraHeight }
+                                | _ -> item)
+                        { resized with children = children }
                     else resized
                 let positioned = { resized with x = localX; y = localY; width = w
                                                 height = if newHeight.IsSome then h else resized.height }
@@ -1748,8 +1961,8 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
 /// Relayouts of the children of display: contents elements, by nodeId. Those children are items of
 /// the nearest box ancestor (a grid or flex container) but were laid out by the contents element,
 /// with its style, ancestors and siblings; the container uses these to lay one out again at its
-/// cell width (MDN's main.layout__content is display: contents around its grid's header and body).
-type ContentsRelayout = Map<int, LayoutStats -> Cascade.StyleCache option -> float -> LayoutCache -> MLayoutBox * LayoutCache>
+/// cell size (MDN's main.layout__content is display: contents around its grid's header and body).
+type ContentsRelayout = Map<int, LayoutStats -> Cascade.StyleCache option -> float option -> float -> float voption -> LayoutCache -> MLayoutBox * LayoutCache>
 let mutable private contentsChildRelayout : ContentsRelayout = Map.empty
 
 /// The callback context belongs to the cache of the pass that laid out the contents wrapper.
@@ -1772,13 +1985,323 @@ let private markSelectiveImageUnsafe (reason: string) =
     if not selectiveImageUnsafe then selectiveImageUnsafeReason <- reason
     selectiveImageUnsafe <- true
 
+// CSS Grid 8.5: transpose the axes for column flow. The resulting cells are
+// shared by track sizing, subgrid inheritance, and final item layout.
+// CSS Grid 5.4 permits a limit on tracks added by authored indices.
+// Resolve negative lines against the explicit grid before adding implicit tracks.
+let private resolveGridLine line numTracks =
+    let limit = max 1000 (numTracks + 1)
+    let n = max (-limit) (min limit line)
+    if n < 0 then numTracks + n + 1 else n - 1
+
+// Resolve either axis's named and numeric edges before using it for
+// track sizing or placement. The area-like form X prefers X-start
+// / X-end, falling back to a line named X.
+let private gridAxisPlacement lineNames startName endName (placement: Style.GridPlacement option) trackCount =
+    let edge suffix name number =
+        let named =
+            name |> Option.bind (fun n ->
+                match Map.tryFind (n + suffix) lineNames with
+                | Some l -> Some l
+                | None -> Map.tryFind n lineNames)
+        match named with
+        | Some l -> Some (l - 1)
+        | None -> number |> Option.filter ((<>) 0) |> Option.map (fun n -> resolveGridLine n trackCount)
+    let first = edge "-start" startName (placement |> Option.bind (fun p -> p.Start))
+    let last = edge "-end" endName (placement |> Option.bind (fun p -> p.End))
+    let span = placement |> Option.bind (fun p -> p.Span) |> Option.defaultValue 1 |> max 1 |> min (max 1000 trackCount)
+    match first, last with
+    | Some a, Some b -> Some (min a b), max 1 (abs (b - a))
+    | Some a, None -> Some a, span
+    | None, Some b -> Some (b - span), span
+    | None, None -> None, span
+
+/// The columns and rows named by grid-template-areas.
+let private gridAreaExtent (style: Style.Style) =
+    match style.GridTemplateAreas with
+    | Some areas ->
+        areas |> Map.fold (fun (cols, rows) _ (_, _, re, ce) -> max cols (ce - 1), max rows (re - 1)) (0, 0)
+    | None -> 0, 0
+
+/// An item's authored (column, column span, row, row span) before auto-placement.
+let private gridItemPlacement (style: Style.Style) (item: Style.Style) explicitCols explicitRows =
+    let area =
+        match item.GridArea, style.GridTemplateAreas with
+        | Some name, Some areas -> Map.tryFind name areas
+        | _ -> None
+    match area with
+    | Some (rs, cs, re, ce) -> Some (cs - 1), max 1 (ce - cs), Some (rs - 1), max 1 (re - rs)
+    | None ->
+        let col, colSpan =
+            gridAxisPlacement style.GridColumnLineNames item.GridColumnStartName item.GridColumnEndName item.GridColumn explicitCols
+        let row, rowSpan =
+            gridAxisPlacement style.GridRowLineNames item.GridRowStartName item.GridRowEndName item.GridRow explicitRows
+        col, colSpan, row, rowSpan
+
+let private placeGridItems flow explicitCols explicitRows subgridCols subgridRows
+                           (items: (int option * int * int option * int)[]) =
+    let columnFlow, dense =
+        match flow with
+        | Some GridAutoFlow.GridColumn -> true, false
+        | Some GridAutoFlow.GridColumnDense -> true, true
+        | Some GridAutoFlow.GridRowDense -> false, true
+        | _ -> false, false
+    let explicitMajor, explicitMinor =
+        if columnFlow then explicitCols, explicitRows else explicitRows, explicitCols
+    let oriented =
+        if columnFlow then items
+        else items |> Array.map (fun (col, colSpan, row, rowSpan) -> row, rowSpan, col, colSpan)
+    let positions = Array.zeroCreate<int * int * int * int> items.Length
+    let mutable firstMajor = 0
+    let mutable firstMinor = 0
+    let mutable endMajor = explicitMajor
+    let mutable endMinor = explicitMinor
+    let mutable widestAuto = 0
+    for major, majorSpan, minor, minorSpan in oriented do
+        match major with
+        | Some start ->
+            firstMajor <- min firstMajor start
+            endMajor <- max endMajor (start + majorSpan)
+        | None -> ()
+        match minor with
+        | Some start ->
+            firstMinor <- min firstMinor start
+            endMinor <- max endMinor (start + minorSpan)
+        | None -> widestAuto <- max widestAuto minorSpan
+
+    // Store intervals by major track, not one entry per spanned cell.
+    let occupied = System.Collections.Generic.Dictionary<int, ResizeArray<int * int>>()
+    let place index major majorSpan minor minorSpan =
+        positions.[index] <- (major, majorSpan, minor, minorSpan)
+        endMajor <- max endMajor (major + majorSpan)
+        endMinor <- max endMinor (minor + minorSpan)
+        for track in major .. major + majorSpan - 1 do
+            let intervals =
+                match occupied.TryGetValue track with
+                | true, ranges -> ranges
+                | _ ->
+                    let ranges = ResizeArray<int * int>()
+                    occupied.[track] <- ranges
+                    ranges
+            let last = intervals.Count - 1
+            if last >= 0 && snd intervals.[last] = minor then
+                intervals.[last] <- (fst intervals.[last], minor + minorSpan)
+            else
+                intervals.Add((minor, minor + minorSpan))
+    let skipOccupied major majorSpan minor minorSpan =
+        let mutable next = minor
+        for track in major .. major + majorSpan - 1 do
+            match occupied.TryGetValue track with
+            | true, ranges ->
+                for low, high in ranges do
+                    if low < minor + minorSpan && high > next then next <- high
+            | _ -> ()
+        next
+
+    // Fully positioned items reserve cells first, and may overlap one another.
+    for i in 0 .. oriented.Length - 1 do
+        match oriented.[i] with
+        | Some major, majorSpan, Some minor, minorSpan -> place i major majorSpan minor minorSpan
+        | _ -> ()
+
+    // Items locked to a major track can extend the grid along the minor axis.
+    let lockedEnd = System.Collections.Generic.Dictionary<int, int>()
+    for i in 0 .. oriented.Length - 1 do
+        match oriented.[i] with
+        | Some major, majorSpan, None, minorSpan ->
+            let mutable minor = firstMinor
+            if not dense then
+                match lockedEnd.TryGetValue major with
+                | true, endTrack -> minor <- endTrack
+                | _ -> ()
+            let mutable next = skipOccupied major majorSpan minor minorSpan
+            while next > minor do
+                minor <- next
+                next <- skipOccupied major majorSpan minor minorSpan
+            place i major majorSpan minor minorSpan
+            if not dense then lockedEnd.[major] <- minor + minorSpan
+        | _ -> ()
+
+    // Establish the minor extent before advancing the cursor. A span that
+    // doesn't fit at the cursor wraps instead of extending into another track.
+    endMinor <- max endMinor (firstMinor + widestAuto)
+    let mutable major = firstMajor
+    let mutable minor = firstMinor
+    for i in 0 .. oriented.Length - 1 do
+        match oriented.[i] with
+        | None, majorSpan, givenMinor, minorSpan ->
+            if dense then
+                major <- firstMajor
+                minor <- firstMinor
+            match givenMinor with
+            | Some start ->
+                if start < minor then major <- major + 1
+                minor <- start
+                while skipOccupied major majorSpan minor minorSpan > minor do
+                    major <- major + 1
+            | None ->
+                let mutable found = false
+                while not found do
+                    if minor + minorSpan > endMinor then
+                        major <- major + 1
+                        minor <- firstMinor
+                    else
+                        let next = skipOccupied major majorSpan minor minorSpan
+                        found <- next = minor
+                        minor <- next
+            place i major majorSpan minor minorSpan
+        | _ -> ()
+
+    let firstCol, endCol, firstRow, endRow =
+        if columnFlow then firstMajor, endMajor, firstMinor, endMinor
+        else firstMinor, endMinor, firstMajor, endMajor
+    // A subgrid cannot grow implicit tracks. On normal axes we just translate
+    // indices past any implicit tracks before the first explicit track.
+    let normalize inheritedCount first start span =
+        if inheritedCount = 0 then start - first, span
+        else
+            let index = max 0 (min (inheritedCount - 1) start)
+            let last = max (index + 1) (min inheritedCount (start + span))
+            index, last - index
+    for i in 0 .. positions.Length - 1 do
+        let major, majorSpan, minor, minorSpan = positions.[i]
+        let col, colSpan, row, rowSpan =
+            if columnFlow then major, majorSpan, minor, minorSpan else minor, minorSpan, major, majorSpan
+        let x, w = normalize subgridCols firstCol col colSpan
+        let y, h = normalize subgridRows firstRow row rowSpan
+        positions.[i] <- (x, w, y, h)
+    firstCol, endCol, firstRow, endRow, positions
+
+let private gridTracks firstTrack endTrack implicitTrack (explicitTracks: Style.GridTrackSize list) =
+    let tracks = Array.create (endTrack - firstTrack) (implicitTrack |> Option.defaultValue Style.GridAuto)
+    let mutable idx = -firstTrack
+    for track in explicitTracks do
+        tracks.[idx] <- track
+        idx <- idx + 1
+    tracks
+
+let private gridTrackOffsets (sizes: float[]) =
+    let offsets = Array.zeroCreate<float> (sizes.Length + 1)
+    for i in 0 .. sizes.Length - 1 do
+        offsets.[i + 1] <- offsets.[i] + sizes.[i]
+    offsets
+
+let private gridTrackSpan (offsets: float[]) gap start span =
+    offsets.[start + span] - offsets.[start] + gap * float (span - 1)
+
+/// Min-content inline size of a grid's columns (CSS Grid 11.5 under a min-content
+/// constraint): the items are placed as layout places them, each column takes its
+/// widest single-column item, a spanning item widens the last column it spans
+/// when the spanned columns and gutters are narrower, and the gutters are added.
+/// An automatic repetition counts once; a fixed track keeps its size.
+let private gridMinContentColumns (ctx: Units.Context) (b: MLayoutBox) (items: ResizeArray<MLayoutBox * float>) =
+    let style = b.style
+    let templateCount tracks =
+        tracks |> List.sumBy (function Style.GridAutoFill pattern | Style.GridAutoFit pattern -> List.length pattern | _ -> 1)
+    let colTemplate = style.GridTemplateColumns |> Option.defaultValue []
+    let areaCols, areaRows = gridAreaExtent style
+    let explicitCols = max (templateCount colTemplate) areaCols
+    let explicitRows = max (templateCount (style.GridTemplateRows |> Option.defaultValue [])) areaRows
+    let placements =
+        Array.init items.Count (fun i -> gridItemPlacement style (fst items.[i]).style explicitCols explicitRows)
+    let firstCol, endCol, _, _, positions = placeGridItems style.GridAutoFlow explicitCols explicitRows 0 0 placements
+    let sizes = Array.zeroCreate<float> (max 0 (endCol - firstCol))
+    let mutable index = -firstCol
+    for track in colTemplate do
+        match track with
+        | Style.GridAutoFill pattern | Style.GridAutoFit pattern -> index <- index + List.length pattern
+        | _ ->
+            let rec fixedBase t =
+                match t with
+                | Style.GridPx px -> px
+                | Style.GridMinMax (lower, _) -> fixedBase lower
+                | _ -> 0.0
+            if index >= 0 && index < sizes.Length then sizes.[index] <- fixedBase track
+            index <- index + 1
+    let gap =
+        match intrinsicWidthAtZero ctx b "column-gap" with
+        | Some px -> px
+        | None -> style.ColumnGap |> Option.orElse style.Gap |> Option.defaultValue 0.0
+    for i in 0 .. items.Count - 1 do
+        let col, span, _, _ = positions.[i]
+        if span = 1 && col >= 0 && col < sizes.Length then sizes.[col] <- max sizes.[col] (snd items.[i])
+    for i in 0 .. items.Count - 1 do
+        let col, span, _, _ = positions.[i]
+        if span > 1 && col >= 0 && col + span <= sizes.Length then
+            let spanned = Array.sum sizes.[col .. col + span - 1] + gap * float (span - 1)
+            let outer = snd items.[i]
+            if outer > spanned then sizes.[col + span - 1] <- sizes.[col + span - 1] + outer - spanned
+    Array.sum sizes + gap * float (max 0 (sizes.Length - 1))
+
+/// Border-box min-content inline size, excluding the box's own preferred width.
+let rec private minContentInlineSize (ctx: Units.Context) (b: MLayoutBox) : float =
+    if b.tag = "text" then
+        match b.text with
+        | Some text when b.style.WhiteSpace = Some "nowrap" -> Browser.TextMetrics.measureTextForStyle b.style text
+        | Some text ->
+            let words = text.Split([| ' '; '\t'; '\n'; '\r' |], System.StringSplitOptions.RemoveEmptyEntries)
+            words |> Array.fold (fun acc w -> max acc (Browser.TextMetrics.measureTextForStyle b.style w)) 0.0
+        | None -> 0.0
+    elif isReplacedTag b.tag then b.width
+    else
+        let flexRow =
+            (b.style.Display = Flex || b.style.Display = InlineFlex)
+            && b.style.FlexDirection <> Some Column && b.style.FlexDirection <> Some ColumnReverse
+        let singleLine = flexRow && (b.style.FlexWrap |> Option.defaultValue NoWrap) = NoWrap
+        // A grid's items sit in columns side by side: each column takes its widest item.
+        let grid = (b.style.Display = Grid || b.style.Display = InlineGrid) && not b.style.SubgridColumns
+        let gap = b.style.ColumnGap |> Option.orElse b.style.Gap |> Option.defaultValue 0.0
+        let mutable size = 0.0
+        let mutable first = true
+        let gridItems = ResizeArray<MLayoutBox * float>()
+        for c in b.children do
+            if c.style.Display <> DisplayNone && c.style.Position <> Absolute && c.style.Position <> Fixed
+               && c.tag <> "comment" && not ((flexRow || grid) && isWhitespaceOnly c) then
+                let bm = c.style.BoxModel
+                let replaced = isReplacedTag c.tag
+                let relativeWidth = intrinsicWidthAtZero ctx c "width"
+                let borderBox w = max (flexMainEdges true c) (flexBorderBox true c w)
+                // CSS Sizing §5.2: cyclic percentages in a replaced box's
+                // preferred/max width resolve against zero for min-content.
+                let replacedWidth = if replaced then relativeWidth |> Option.map borderBox else None
+                let preferred =
+                    if relativeWidth.IsSome then replacedWidth
+                    else c.style.Width |> Option.map (flexBorderBox true c)
+                let contribution =
+                    if flexRow then
+                        let content = replacedWidth |> Option.defaultWith (fun () -> minContentInlineSize ctx c)
+                        let natural = max content (preferred |> Option.defaultValue 0.0)
+                        let basis = intrinsicFlexBasis true c (preferred |> Option.defaultValue natural)
+                        flexContribution (c.style.FlexGrow |> Option.defaultValue 0.0)
+                            (c.style.FlexShrink |> Option.defaultValue 1.0) basis natural
+                    else
+                        match preferred with Some w -> w | None -> minContentInlineSize ctx c
+                let maxWidth =
+                    if replaced then intrinsicWidthAtZero ctx c "max-width" |> Option.orElse bm.MaxWidth
+                    elif (intrinsicWidthAtZero ctx c "max-width").IsSome then None
+                    else bm.MaxWidth
+                let bounded = match maxWidth with Some w -> min contribution (borderBox w) | None -> contribution
+                let minWidth = intrinsicWidthAtZero ctx c "min-width" |> Option.orElse bm.MinWidth
+                let outer = (match minWidth with Some w -> max bounded (borderBox w) | None -> bounded) + bm.Margin.Left + bm.Margin.Right
+                // §9.9.1.2/3: nowrap needs all items on the same line. A wrapping
+                // row can place each on a line by itself.
+                if grid then gridItems.Add((c, outer))
+                else size <- if singleLine then size + outer + (if first then 0.0 else gap) else max size outer
+                first <- false
+        if grid then size <- gridMinContentColumns ctx b gridItems
+        max size (gridFixedTrackFloor false ctx b) + flexMainEdges true b
+
 let private intrinsicFlexWidth = 100000.0
 
 /// A row's first layout is definitive for out-of-flow or filtered children.
 /// Normal items are measured, then published by their assigned-width layout.
 /// A column fit-content probe only asks for a width and never publishes.
-let private measureFlexChild selectors canonical (bidi: (bool * string option) option) (ctx: Units.Context) parent sheet id
-                             isMeasurement layout (published: LayoutCache) =
+type private LayoutChildAtSize = float option -> float -> float voption -> LayoutCache -> MLayoutBox * LayoutCache
+
+let private measureFlexChild (selectors: LayoutSelectors option) (canonical: bool)
+                             (bidi: (bool * string option) option) (ctx: Units.Context)
+                             (parent: Map<string, Value>) (sheet: StyleSheet) (id: NodeId)
+                             (isMeasurement: MLayoutBox -> bool) (layout: LayoutChildAtSize) (published: LayoutCache) =
     let canMemo =
         canonical && bidi.IsNone && containerStack.IsEmpty && parentGridColumns.IsNone &&
         parentGridRows.IsNone && animStyleOverrides.IsEmpty && not selectiveImageUnsafe
@@ -1800,7 +2323,7 @@ let private measureFlexChild selectors canonical (bidi: (bool * string option) o
         let callbacks = contentsChildRelayout
         let mutable publish = false
         try
-            let box, writes = layout intrinsicFlexWidth published
+            let box, writes = layout None intrinsicFlexWidth ValueNone published
             if not (isMeasurement box) then
                 publish <- true
                 box, writes
@@ -1821,9 +2344,28 @@ let private selectorProjection sheet =
     elif Cascade.siblingReadsChildren sheet then SiblingChildren
     else Shallow
 
+let private inlineShadowStyles (root: DomNode) : StyleSheet =
+    match root.shadowStyles with
+    | Some cached -> cached :?> StyleSheet
+    | None ->
+        let sheet =
+            root.children |> List.collect (fun child ->
+                match MutableDom.inlineStyleText child with
+                | Some text when text <> "" ->
+                    let rules = CssParser.parse text
+                    match MutableDom.getAttribute child "media" with
+                    | Some media when media <> "" && media.ToLowerInvariant() <> "all" ->
+                        [ CssParser.MediaRule { Query = media; Items = rules } ]
+                    | _ -> rules
+                | _ -> [])
+        root.shadowStyles <- Some (box sheet)
+        sheet
+
 let rec private layoutNodeInContext canonical projection
     (node: DomNode)
+    (assignedWidthReference: float option)
     (availWidth: float)
+    (assignedHeight: float voption)
     (parentComputed: Map<string, Value>)
     (stylesheet: StyleSheet)
     (ctx: Units.Context)
@@ -1835,7 +2377,7 @@ let rec private layoutNodeInContext canonical projection
     (ancestors: Dom.Element list)
     (precedingSiblings: Dom.Element list)
     (followingSiblings: Dom.Element list)
-    (ancestorSibCtxs: Cascade.SiblingContext option list)
+    (ancestorSibCtxs: Cascade.AncestorSiblings list)
     (blockifyAsFlexGridItem: bool)
     (bidiOverrideContext: (bool * string option) option) : MLayoutBox * LayoutCache =
 
@@ -1843,11 +2385,13 @@ let rec private layoutNodeInContext canonical projection
     let cached = Map.tryFind node.id cache
     let forThisWidth (entry: CacheEntry) =
         entry :: entry.alternates
-        |> List.tryFind (fun e -> e.availableWidth = availWidth && e.blockifiedAsItem = blockifyAsFlexGridItem)
+        |> List.tryFind (fun e -> e.availableWidth = availWidth && e.assignedHeight = assignedHeight
+                                  && e.blockifiedAsItem = blockifyAsFlexGridItem
+                                  && e.layoutContext.ContainingWidth = assignedWidthReference)
     let animated = Map.containsKey node.id animStyleOverrides
     // Inputs a subtree reads that live outside the key: see `thisPass`.
     let moduleStateInUse = not containerStack.IsEmpty || parentGridColumns.IsSome || parentGridRows.IsSome
-    let sameContext (entry: CacheEntry) = entry.layoutContext = layoutContextKey ctx
+    let sameContext (entry: CacheEntry) = entry.layoutContext = layoutContextKey assignedWidthReference ctx
     let unchanged =
         if not node.dirty && not node.subtreeDirty && not animated && not styleInvalidated && not moduleStateInUse then
             match cached |> Option.bind forThisWidth with
@@ -1943,7 +2487,10 @@ let rec private layoutNodeInContext canonical projection
                 // The intrinsic-measuring sentinel is no containing width: a percentage of an
                 // indefinite size behaves as auto (CSS Sizing 3, cyclic percentages). Resolving
                 // width:100% against it made a flex item 100000px wide while measuring.
-                ContainingWidth = if availWidth >= 50000.0 then None else Some availWidth
+                ContainingWidth =
+                    match assignedWidthReference with
+                    | Some _ -> assignedWidthReference
+                    | None -> if availWidth >= 50000.0 then None else Some availWidth
                 QueryContainerWidth = queryContainerWidth ()
                 QueryContainerHeight = queryContainerHeight () }
         let styleStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
@@ -1984,26 +2531,7 @@ let rec private layoutNodeInContext canonical projection
         let (style, computedMap) =
             match node.shadowRoot with
             | Some sr ->
-                // Get or build shadow stylesheet
-                let shadowSheet =
-                    match sr.shadowStyles with
-                    | Some cached -> cached :?> StyleSheet
-                    | None ->
-                        let cssTexts =
-                            sr.children |> List.choose (fun child ->
-                                match child.kind with
-                                | MutableDom.ElementNode ("style", _, _, _) ->
-                                    let text =
-                                        child.children |> List.choose (fun tc ->
-                                            match tc.kind with
-                                            | MutableDom.TextNode t -> Some t
-                                            | _ -> None)
-                                        |> String.concat ""
-                                    if text.Length > 0 then Some text else None
-                                | _ -> None)
-                        let sheet = cssTexts |> List.collect (fun css -> CssParser.parse css)
-                        sr.shadowStyles <- Some (box sheet)
-                        sheet
+                let shadowSheet = inlineShadowStyles sr
                 // Extract :host rules and apply their declarations
                 let rec isHostSelector (sel: CssParser.Selector) =
                     match sel with
@@ -2042,10 +2570,48 @@ let rec private layoutNodeInContext canonical projection
             | _ -> style
 
         // Apply animation/transition overrides (layout-affecting properties like width/height/margin)
-        let style =
+        let cascadedStyle =
             match Map.tryFind node.id animStyleOverrides with
             | Some s -> s
             | None -> style
+        // Solve over-constrained auto sizes before visiting descendants. Expanding
+        // only the outer box in the positioning pass leaves flex/grid tracks laid
+        // out at the shrink-to-fit measuring width and an indefinite height.
+        let cascadedStyle =
+            match cascadedStyle.Position, ctx.PositionedContainingSize with
+            | Absolute, ValueSome (width, height) ->
+                let bm = cascadedStyle.BoxModel
+                let stretch basis start finish margins edges =
+                    match basis, start, finish with
+                    | Some size, Some leading, Some trailing ->
+                        let borderBox = size - leading - trailing - margins
+                        Some (max 0.0 (if bm.BoxSizing = ContentBox then borderBox - edges else borderBox))
+                    | _ -> None
+                let width =
+                    if cascadedStyle.Width.IsSome || cascadedStyle.WidthKeyword.IsSome then cascadedStyle.Width
+                    else stretch width cascadedStyle.Left cascadedStyle.Right (bm.Margin.Left + bm.Margin.Right)
+                                    (bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width)
+                let height =
+                    if cascadedStyle.Height.IsSome || cascadedStyle.HeightKeyword.IsSome then cascadedStyle.Height
+                    else stretch height cascadedStyle.Top cascadedStyle.Bottom (bm.Margin.Top + bm.Margin.Bottom)
+                                    (bm.Padding.Top + bm.Padding.Bottom + bm.Border.Top.Width + bm.Border.Bottom.Width)
+                if width = cascadedStyle.Width && height = cascadedStyle.Height then cascadedStyle
+                else { cascadedStyle with Width = width; Height = height }
+            | _ -> cascadedStyle
+        // A stretched item's used block size is definite for its own layout, but
+        // does not change its computed height for subsequent parent measurements.
+        let assignedContentHeight =
+            match assignedHeight with
+            | ValueSome h ->
+                let bm = cascadedStyle.BoxModel
+                ValueSome (max 0.0 (h - bm.Padding.Top - bm.Padding.Bottom - bm.Border.Top.Width - bm.Border.Bottom.Width))
+            | ValueNone -> ValueNone
+        let style =
+            match assignedHeight with
+            | ValueNone -> cascadedStyle
+            | ValueSome h ->
+                let cssHeight = if cascadedStyle.BoxModel.BoxSizing = ContentBox then assignedContentHeight.Value else h
+                { cascadedStyle with Height = Some cssHeight }
 
         // Context for laying out THIS element's children: their em/ex/ch units and their
         // own font-size:em resolve against this element's computed font-size, not the root.
@@ -2068,11 +2634,12 @@ let rec private layoutNodeInContext canonical projection
                 && ctx.QuirksMode = 1
                 && (match node.kind with | ElementNode (tag, _, _, _) -> tag = "html" | _ -> false)
                 && style.Height.IsNone
-            match style.Height with
-            | None when forceQuirksRootBodyHeightBasis ->
+            match assignedContentHeight, style.Height with
+            | ValueSome h, _ -> { c with ContainingHeight = Some h }
+            | _, None when forceQuirksRootBodyHeightBasis ->
                 { c with ContainingHeight = Some ctx.ViewportHeight }
-            | Some _ when c.ContainingHeight = style.Height -> c
-            | h -> { c with ContainingHeight = h }
+            | _, Some _ when c.ContainingHeight = style.Height -> c
+            | _, h -> { c with ContainingHeight = h }
 
         match node.kind with
         | CommentNode _ ->
@@ -2118,7 +2685,7 @@ let rec private layoutNodeInContext canonical projection
                 textPaint = MeasuredText (lines, availWidth)
             }
             // Cache stores with recomputed=false (for future cache hits)
-            let entry = cacheEntry box computedMap parentComputed stylesheet availWidth blockifyAsFlexGridItem ctx
+            let entry = cacheEntry box computedMap parentComputed stylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
             (box, storeCacheEntry node.id entry cache)
 
         | ElementNode (tag, attrs, _, _) ->
@@ -2131,7 +2698,19 @@ let rec private layoutNodeInContext canonical projection
                     children = []; recomputed = true
                     textPaint = NoText
                 }
-                (box, cache)
+                // This subtree no longer participates in layout. Do not leave its
+                // last visible boxes in the cache as current CSSOM/geometry results.
+                let remaining =
+                    match cached with
+                    | None -> cache
+                    | Some _ ->
+                        let rec evict acc (descendant: DomNode) =
+                            let acc = List.fold evict (Map.remove descendant.id acc) descendant.children
+                            match descendant.shadowRoot with
+                            | Some shadow -> evict acc shadow
+                            | None -> acc
+                        evict cache node
+                (box, remaining)
             else
 
             // For <select> without a `value` attribute, derive the displayed
@@ -2223,12 +2802,13 @@ let rec private layoutNodeInContext canonical projection
                 | _ -> None
             let ownWidth =
                 let raw =
-                    match style.Width with
-                    | Some w ->
+                    match assignedWidthReference, style.Width with
+                    | Some _, _ -> availWidth - padding.Left - padding.Right - borderH
+                    | None, Some w ->
                         match style.BoxModel.BoxSizing with
                         | ContentBox -> w
                         | BorderBox -> w - padding.Left - padding.Right - borderH
-                    | None ->
+                    | None, None ->
                         match style.Position with
                         | Absolute | Fixed -> 100000.0  // Shrink-to-fit
                         // A <button>'s auto width is fit-content whatever its display (HTML
@@ -2241,7 +2821,7 @@ let rec private layoutNodeInContext canonical projection
                 // width, which must not flow negative available space to children.
                 let clamped =
                     match style.BoxModel.MaxWidth with
-                    | Some _ when shrinkChildLimit.IsSome -> raw
+                    | Some _ when assignedWidthReference.IsSome || shrinkChildLimit.IsSome -> raw
                     | Some maxW ->
                         let maxContent =
                             match style.BoxModel.BoxSizing with
@@ -2315,11 +2895,27 @@ let rec private layoutNodeInContext canonical projection
                         { childCtx with ContainingHeight = Some (ownWidth * rh / rw) }
                     | _ -> childCtx
 
+            let childCtx =
+                if style.Position = Static || style.Display = Contents then childCtx
+                else
+                    let width =
+                        if ownWidth < 50000.0 then Some (ownWidth + padding.Left + padding.Right)
+                        else None
+                    let height =
+                        match assignedContentHeight, style.Height, childCtx.ContainingHeight with
+                        | ValueSome h, _, _ -> Some (h + padding.Top + padding.Bottom)
+                        | _, Some h, _ when style.BoxModel.BoxSizing = BorderBox -> Some (max 0.0 (h - borderV))
+                        | _, _, Some h -> Some (h + padding.Top + padding.Bottom)
+                        | _ -> None
+                    { childCtx with PositionedContainingSize = ValueSome (width, height) }
+
             // Layout children incrementally (each child may hit its own cache)
             let mutable cache = cache
             let childBoxes = ResizeArray<MLayoutBox>()
             let nodeChildren =
-                MutableDom.effectiveChildren node
+                // Canvas fallback remains in the DOM but has no layout or hit-test boxes.
+                if tag = "canvas" && node.namespaceKind = Dom.HTML then []
+                else MutableDom.effectiveChildren node
             let totalChildren = nodeChildren.Length
 
             // Shadow DOM CSS isolation: if this node has a shadow root,
@@ -2327,29 +2923,7 @@ let rec private layoutNodeInContext canonical projection
             let stylesheet, indexed, styleCache, projection =
                 match node.shadowRoot with
                 | Some sr ->
-                    let shadowSheet =
-                        match sr.shadowStyles with
-                        | Some cached -> cached :?> StyleSheet
-                        | None ->
-                            // Extract <style> content from shadow root children
-                            let cssTexts =
-                                sr.children |> List.choose (fun child ->
-                                    match child.kind with
-                                    | MutableDom.ElementNode ("style", _, _, _) ->
-                                        // Get text content from style element's children
-                                        let text =
-                                            child.children |> List.choose (fun tc ->
-                                                match tc.kind with
-                                                | MutableDom.TextNode t -> Some t
-                                                | _ -> None)
-                                            |> String.concat ""
-                                        if text.Length > 0 then Some text else None
-                                    | _ -> None)
-                            let sheet =
-                                cssTexts
-                                |> List.collect (fun css -> CssParser.parse css)
-                            sr.shadowStyles <- Some (box sheet)
-                            sheet
+                    let shadowSheet = inlineShadowStyles sr
                     let shadowIndexStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
                     let shadowIndexed = Cascade.indexStylesheet shadowSheet
                     if stats.traceProfile then
@@ -2405,9 +2979,33 @@ let rec private layoutNodeInContext canonical projection
             for i = cascadeChildren.Length - 1 downto 0 do
                 followingSuffixes.[i] <- cascadeChildren.[i] :: followingSuffixes.[i + 1]
 
-            // Reflow a direct child at a new width with its original selector context.
+            // Reflow a direct child at an assigned size with its original selector context.
             let relayoutChildAt =
-                System.Collections.Generic.Dictionary<int, float -> LayoutCache -> MLayoutBox * LayoutCache>()
+                System.Collections.Generic.Dictionary<int, LayoutChildAtSize>()
+            let itemRelayout (callStats: LayoutStats) (callStyleCache: Cascade.StyleCache option) (nodeId: NodeId) : LayoutChildAtSize voption =
+                match relayoutChildAt.TryGetValue nodeId with
+                | true, direct -> ValueSome direct
+                | _ ->
+                    match Map.tryFind nodeId contentsChildRelayout with
+                    | Some throughContents -> ValueSome (throughContents callStats callStyleCache)
+                    | None -> ValueNone
+            let relayoutItemAtHeight (item: MLayoutBox) (widthReference: float option) (availableHeight: float) : MLayoutBox =
+                let bm = item.style.BoxModel
+                let lower = flexBorderBox false item (bm.MinHeight |> Option.defaultValue 0.0)
+                let upper = bm.MaxHeight |> Option.map (flexBorderBox false item) |> Option.defaultValue Double.MaxValue
+                let height = max lower (min upper availableHeight)
+                if height = item.height then item
+                else
+                    match itemRelayout stats styleCache item.nodeId with
+                    | ValueSome relayout ->
+                        let width =
+                            match widthReference with
+                            | Some _ -> item.width
+                            | None -> item.width + bm.Margin.Left + bm.Margin.Right
+                        let relaid, writes = relayout widthReference width (ValueSome height) cache
+                        cache <- writes
+                        relaid
+                    | ValueNone -> { item with height = height }
 
             let rec isTableInternalChildOrWrapper (child: MLayoutBox) =
                 match child.style.Display with
@@ -2429,7 +3027,7 @@ let rec private layoutNodeInContext canonical projection
                     (significantChildren |> List.forall isTableInternalChildOrWrapper)
             let canonicalChild = canonical && node.shadowRoot.IsNone
             let childAncestors = elem :: ancestors
-            let childAncestorSibCtxs = siblingCtx :: ancestorSibCtxs
+            let childAncestorSibCtxs = (siblingCtx, precedingSiblings, followingSiblings) :: ancestorSibCtxs
             let measuredRowItem (b: MLayoutBox) =
                 b.style.Position <> Absolute && b.style.Position <> Fixed && b.style.Display <> DisplayNone &&
                 b.style.Display <> Contents && b.tag <> "comment" && not (isWhitespaceOnly b) &&
@@ -2455,13 +3053,13 @@ let rec private layoutNodeInContext canonical projection
                 else
 
                 let precedingHere = prevSiblings
-                let layoutChild callStats callStyleCache width c =
-                    layoutIncrementalWithBidi canonicalChild projection child width computedMap stylesheet childCtx c callStats childSiblingCtx indexed callStyleCache childAncestors precedingHere followingSuffixes.[idx + 1] childAncestorSibCtxs blockifyChildrenAsItems childBidiOverrideContext
+                let layoutChild callStats callStyleCache widthReference width height c =
+                    layoutIncrementalWithBidi canonicalChild projection child widthReference width height computedMap stylesheet childCtx c callStats childSiblingCtx indexed callStyleCache childAncestors precedingHere followingSuffixes.[idx + 1] childAncestorSibCtxs blockifyChildrenAsItems childBidiOverrideContext
                 let layoutAt = layoutChild stats styleCache
                 let childBox, newCache =
                     if isFlexRow then
                         measureFlexChild stats.selectors canonicalChild childBidiOverrideContext childCtx computedMap stylesheet child.id measuredRowItem layoutAt cache
-                    else layoutAt childAvailWidth cache
+                    else layoutAt None childAvailWidth ValueNone cache
                 cache <- newCache
                 childBoxes.Add(childBox)
                 relayoutChildAt.[childBox.nodeId] <- layoutAt
@@ -2487,7 +3085,7 @@ let rec private layoutNodeInContext canonical projection
                             let b = childBoxes.[i]
                             match relayoutChildAt.TryGetValue b.nodeId with
                             | true, relayout ->
-                                let relaid, newCache = relayout limit cache
+                                let relaid, newCache = relayout None limit ValueNone cache
                                 cache <- newCache
                                 childBoxes.[i] <- relaid
                             | _ -> ()
@@ -2497,30 +3095,32 @@ let rec private layoutNodeInContext canonical projection
 
             // Generate ::before and ::after pseudo-elements if they have content
             let pseudoStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
+            let matchesSubject subject =
+                Cascade.matches elem (Some node.interactiveState) siblingCtx (matchContext ()) subject
             let computePseudoStyle pseudoElem =
                 match indexed with
                 | Some indexedStylesheet ->
-                    Cascade.computePseudoElementStyleIndexed ctx indexedStylesheet elem computedMap pseudoElem
+                    Cascade.computePseudoElementStyleIndexedResolved ctx indexedStylesheet elem computedMap pseudoElem matchesSubject
                 | None ->
-                    Cascade.computePseudoElementStyle ctx stylesheet elem computedMap pseudoElem
+                    Cascade.computePseudoElementStyleResolved ctx stylesheet computedMap pseudoElem matchesSubject
 
             let beforeBox =
                 match computePseudoStyle CssParser.Before with
-                | Some pseudoStyle ->
+                | Some (pseudoStyle, pseudoComputed) ->
                     match pseudoStyle.Content with
                     | Some content ->
                         let text = contentValueToString content attrs
-                        createPseudoElementBox pseudoStyle text childAvailWidth (-node.id - 1000)
+                        createPseudoElementBox pseudoStyle pseudoComputed text childAvailWidth (-node.id - 1000)
                     | None -> None
                 | None -> None
 
             let afterBox =
                 match computePseudoStyle CssParser.After with
-                | Some pseudoStyle ->
+                | Some (pseudoStyle, pseudoComputed) ->
                     match pseudoStyle.Content with
                     | Some content ->
                         let text = contentValueToString content attrs
-                        createPseudoElementBox pseudoStyle text childAvailWidth (-node.id - 2000)
+                        createPseudoElementBox pseudoStyle pseudoComputed text childAvailWidth (-node.id - 2000)
                     | None -> None
                 | None -> None
             if stats.traceProfile then
@@ -2588,7 +3188,7 @@ let rec private layoutNodeInContext canonical projection
                     children = allChildBoxes; recomputed = true
                     textPaint = NoText
                 }
-                let entry = cacheEntry box computedMap parentComputed stylesheet availWidth blockifyAsFlexGridItem ctx
+                let entry = cacheEntry box computedMap parentComputed stylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
                 (box, storeCacheEntry node.id entry cache)
             else
 
@@ -2674,15 +3274,22 @@ let rec private layoutNodeInContext canonical projection
                                     else
                                         // Lay out again at that width, so the item's own blocks fill it.
                                         // (0.01px over: at exactly the measured width rounding can wrap the text.)
-                                        let (fitted, c2) = relayout (outer + 0.01) cache
+                                        let (fitted, c2) = relayout None (outer + 0.01) ValueNone cache
                                         cache <- c2
                                         fitted
                                 | _ -> item)
+                    let contentBoxHeight h =
+                        match style.BoxModel.BoxSizing with
+                        | BorderBox -> max 0.0 (h - inset.Top - inset.Bottom)
+                        | ContentBox -> h
+
                     // Use actual container size for distributing flex items
                     // Block-level flex containers use their resolved width (ownWidth), not shrink-to-fit
                     let containerMainSize =
-                        if isRow && style.Display = InlineFlex && style.Width.IsNone && ownWidth < 50000.0 then
-                            // An auto-width inline-flex is shrink-to-fit: min(available, max-content).
+                        if isRow && style.Width.IsNone && assignedWidthReference.IsNone && ownWidth < 50000.0
+                           && (style.Display = InlineFlex || style.WidthKeyword = Some Style.FitContent) then
+                            // An inline-flex with auto width or a fit-content flex row takes
+                            // min(available, max-content) before distributing its items.
                             // Its items were measured at their intrinsic size, so the max-content
                             // main size is theirs plus gaps. Laid out across the whole line it took
                             // its max-width (Wikipedia's icon buttons: 448px, the icon centred in it).
@@ -2690,8 +3297,9 @@ let rec private layoutNodeInContext canonical projection
                             // max-content contribution; it does not use a common flex fraction.
                             let outer (c: MLayoutBox) =
                                 let m = c.style.BoxModel.Margin
-                                let basis = intrinsicFlexBasis true c c.width
-                                let contribution = flexContribution (c.style.FlexGrow |> Option.defaultValue 0.0) (c.style.FlexShrink |> Option.defaultValue 1.0) basis c.width
+                                let natural = flexNaturalMainSize true c c.width
+                                let basis = intrinsicFlexBasis true c natural
+                                let contribution = flexContribution (c.style.FlexGrow |> Option.defaultValue 0.0) (c.style.FlexShrink |> Option.defaultValue 1.0) basis natural
                                 let bounded = match c.style.BoxModel.MaxWidth with Some w -> min contribution (flexBorderBox true c w) | None -> contribution
                                 let size = match c.style.BoxModel.MinWidth with Some w -> max bounded (flexBorderBox true c w) | None -> bounded
                                 size + m.Left + m.Right
@@ -2717,13 +3325,11 @@ let rec private layoutNodeInContext canonical projection
                             // every flex-column container without an explicit height
                             // to the viewport, making nested floats huge.
                             match style.Height with
-                            | Some h -> h
+                            | Some h -> contentBoxHeight h
                             | None -> 100000.0  // shrink-to-fit
 
-                    // Resolve flex-basis. Explicit px wins; a percentage resolves against
-                    // the real container main size (resolved here, where it is known — not at
-                    // cascade time). In shrink-to-fit (indefinite) containers a % basis has no
-                    // definite size to resolve against, so it falls back to the content size.
+                    // Resolve percentage-dependent bases against the actual inner main size,
+                    // never the intrinsic-measure placeholder.
                     // flex-basis: auto uses the item's width. A percentage width was measured as auto (the
                     // measuring pass has no containing width); against a definite row it is that
                     // fraction of the container (react.dev's w-full header row).
@@ -2736,34 +3342,76 @@ let rec private layoutNodeInContext canonical projection
                             | _ -> None
                     let mainEdges = flexMainEdges isRow
                     let outerMainSize = flexBorderBox isRow
+                    let naturalFlexMainSize item natural = flexNaturalMainSize isRow item natural
                     let resolveFlexBasis (item: MLayoutBox) (naturalSize: float) =
                         match item.style.FlexBasis with
-                        | Some b -> outerMainSize item b
+                        | Some (FlexBasis.Pixels px) -> outerMainSize item px
+                        | Some (FlexBasis.Percentage p) when containerMainSize < 50000.0 ->
+                            outerMainSize item (p / 100.0 * containerMainSize)
+                        | Some (FlexBasis.Calculation expr) when containerMainSize < 50000.0 ->
+                            match Units.evalCalcTypedWithPercentageBase (Some containerMainSize) Units.Context.defaults expr with
+                            | Some (px, Units.CalcLengthPercentageValue) -> outerMainSize item (max 0.0 px)
+                            | _ -> naturalSize
+                        | Some _ -> naturalSize
                         | None ->
-                            match item.style.FlexBasisPercent with
-                            | Some p when containerMainSize < 50000.0 -> outerMainSize item (p / 100.0 * containerMainSize)
-                            | _ -> percentWidthBasis item |> Option.defaultValue naturalSize
+                            match percentWidthBasis item with
+                            | Some preferred -> preferred
+                            | None -> naturalFlexMainSize item naturalSize
+
+                    let rowWidthReference =
+                        if isRow && containerMainSize < 50000.0 then Some containerMainSize else None
+
+                    // Cyclic width limits left unresolved by intrinsic measurement
+                    // take their percentage base from the definite flex container.
+                    let resolveRowWidthLimit (item: MLayoutBox) property measured =
+                        match measured, rowWidthReference with
+                        | None, Some reference ->
+                            match Map.tryFind property item.computed with
+                            | Some (Length (pct, "%")) -> Some (pct / 100.0 * reference)
+                            | Some (Calc _ as value) ->
+                                let itemCtx =
+                                    { childCtx with
+                                        FontSize = item.style.FontSize
+                                        LineHeight = item.style.FontSize * (item.style.LineHeight |> Option.defaultValue 1.15)
+                                        QueryContainerWidth = queryContainerWidth ()
+                                        QueryContainerHeight = queryContainerHeight () }
+                                Units.resolveWithPercentageBase rowWidthReference itemCtx value
+                            | _ -> None
+                        | _ -> measured
 
                     let mainMargin (c: MLayoutBox) =
                         let m = c.style.BoxModel.Margin
                         if isRow then m.Left + m.Right else m.Top + m.Bottom
                     let mainLimits (c: MLayoutBox) =
                         let bm = c.style.BoxModel
-                        let mx = (if isRow then bm.MaxWidth else bm.MaxHeight) |> Option.map (outerMainSize c) |> Option.defaultValue System.Double.MaxValue
+                        let maxSize = if isRow then resolveRowWidthLimit c "max-width" bm.MaxWidth else bm.MaxHeight
+                        let mx = maxSize |> Option.map (outerMainSize c) |> Option.defaultValue System.Double.MaxValue
                         let mn =
-                            match (if isRow then bm.MinWidth else bm.MinHeight) with
+                            match (if isRow then resolveRowWidthLimit c "min-width" bm.MinWidth else bm.MinHeight) with
                             | Some v -> outerMainSize c v
                             | None ->
                                 let nonScrollable o = o = Visible || o = Clip
                                 if (c.style.OverflowX |> Option.forall nonScrollable) && (c.style.OverflowY |> Option.forall nonScrollable) then
-                                    // §4.5 caps the content minimum by the preferred size,
-                                    // not by the flex basis. A zero-basis item still needs
-                                    // room for an unbreakable label.
-                                    let content = if isRow then minContentInlineSize c else minContentBlockSize c
+                                    // Flexbox §4.5 combines content and transferred
+                                    // suggestions differently for replaced items.
+                                    let content = if isRow then minContentInlineSize childCtx c else minContentBlockSize c
+                                    let contentMinimum =
+                                        match c.style.AspectRatio with
+                                        | Some (rw, rh) ->
+                                            let minCross, maxCross = flexRatioCrossLimits isRow c
+                                            let project = flexRatioMainSize isRow c rw rh
+                                            let clamped = min content (maxCross |> Option.map project |> Option.defaultValue content)
+                                            let clamped = max clamped (minCross |> Option.map project |> Option.defaultValue clamped)
+                                            match flexTransferredMainSize isRow c rw rh with
+                                            | Some transferred ->
+                                                if isReplacedTag c.tag then min clamped transferred else max clamped transferred
+                                            | None -> clamped
+                                        | None -> content
                                     let preferred =
                                         if isRow then percentWidthBasis c |> Option.orElseWith (fun () -> c.style.Width |> Option.map (outerMainSize c))
                                         else c.style.Height |> Option.map (outerMainSize c)
-                                    min mx (max (mainEdges c) (min content (preferred |> Option.defaultValue content)))
+                                    // A preferred size caps the minimum; the flex basis does not.
+                                    min mx (max (mainEdges c) (min contentMinimum (preferred |> Option.defaultValue contentMinimum)))
                                 else mainEdges c
                         mn, mx
                     let hypotheticalMainSize (item: MLayoutBox) =
@@ -2799,7 +3447,8 @@ let rec private layoutNodeInContext canonical projection
                             splitIntoLines items [] 0.0
 
                     let lines = wrapChildren childList
-                    let lines = if flexWrap = WrapReverse then List.rev lines else lines
+                    let reverseCross = flexWrap = WrapReverse
+                    let lines = if reverseCross then List.rev lines else lines
 
                     let flexItemBaseline (box: MLayoutBox) =
                         let rec firstTextOffset accY (b: MLayoutBox) =
@@ -2942,26 +3591,21 @@ let rec private layoutNodeInContext canonical projection
                         if isRow then
                             laidOutLines |> List.map (fun (items, crossSize) ->
                                 let newItems = items |> List.map (fun (box, mainSize) ->
-                                    match relayoutChildAt.TryGetValue box.nodeId with
-                                    | true, relayout ->
-                                        // Re-layout at the assigned main size, plus a 1px cushion: the
-                                        // intrinsic measuring pass (at 100000px) can under-measure a
-                                        // child's content width by a sub-pixel, so re-laying out at
-                                        // exactly that width makes a nested flex-wrap child spuriously
-                                        // wrap. The cushion only affects available width, not the box.
-                                        //
-                                        // The main size is the item's border box; the item takes its own
-                                        // margins out of the width it is given, so it is given them back
-                                        // (Wikipedia's user links: li { margin: 0 4px } wrapped "Create
-                                        // account" in 8px less than it measured). It is laid out with the
-                                        // sibling context it had, so sibling selectors still match.
-                                        let m = box.style.BoxModel.Margin
+                                    match itemRelayout stats styleCache box.nodeId with
+                                    | ValueSome relayout ->
+                                        // A final flex width is already a border-box size. Keep
+                                        // the parent's percentage reference separate so descendants
+                                        // lay out at that size rather than at a percentage of it.
                                         let relayoutWidth =
-                                            (if box.style.FlexWrap = Some Wrap then mainSize + 1.0 else mainSize) + m.Left + m.Right
-                                        let newBox, nc = relayout relayoutWidth cache
+                                            match rowWidthReference with
+                                            | Some _ -> mainSize
+                                            | None ->
+                                                let m = box.style.BoxModel.Margin
+                                                mainSize + m.Left + m.Right
+                                        let newBox, nc = relayout rowWidthReference relayoutWidth ValueNone cache
                                         cache <- nc
                                         (newBox, mainSize)
-                                    | _ -> (box, mainSize))
+                                    | ValueNone -> (box, mainSize))
                                 // Include cross-axis margins (isRow here), matching layoutLine —
                                 // otherwise an item's margin (e.g. an h2's margin-bottom) is dropped
                                 // from the container height after re-layout.
@@ -2979,7 +3623,8 @@ let rec private layoutNodeInContext canonical projection
                     // its widest line once its centred items were fit-content.
                     let laidOutLines =
                         match laidOutLines with
-                        | [ (items, _) ] when not isRow && childAvailWidth < 50000.0 -> [ (items, childAvailWidth) ]
+                        | [ (items, _) ] when flexWrap = NoWrap && not isRow && childAvailWidth < 50000.0 ->
+                            [ (items, childAvailWidth) ]
                         | _ -> laidOutLines
 
                     let lineCrossSizes = laidOutLines |> List.map snd
@@ -2989,24 +3634,23 @@ let rec private layoutNodeInContext canonical projection
                     // A row's cross size is at least its min-height (CSS Flexbox 9.4 step 15 clamps a
                     // single line to the container's min / max cross size): Wikipedia's tabs are inline-flex,
                     // align-items: center, min-height: 32px, and their text sat at the top.
-                    let contentBoxHeight (h: float) =
-                        match style.BoxModel.BoxSizing with
-                        | BorderBox -> h - inset.Top - inset.Bottom
-                        | ContentBox -> h
                     let containerCrossSize =
                         if isRow then
                             match style.Height with
-                            | Some h -> h
+                            | Some h -> contentBoxHeight h
                             | None ->
                                 let atLeast = style.BoxModel.MinHeight |> Option.map contentBoxHeight |> Option.defaultValue 0.0
                                 max atLeast totalCrossSize
-                        else style.Width |> Option.defaultValue totalCrossSize
+                        elif childAvailWidth < 50000.0 then childAvailWidth
+                        else totalCrossSize
                     let crossFreeSpace = containerCrossSize - totalCrossSize
 
                     let (crossStartOffset, crossLineSpacing) =
                         match alignContent with
-                        | AlignContentFlexStart -> (0.0, crossGap)
-                        | AlignContentFlexEnd -> (crossFreeSpace, crossGap)
+                        // Lines are in physical order above. Reversal also swaps
+                        // which edge is flex-start, even when there is only one line.
+                        | AlignContentFlexStart -> ((if reverseCross then crossFreeSpace else 0.0), crossGap)
+                        | AlignContentFlexEnd -> ((if reverseCross then 0.0 else crossFreeSpace), crossGap)
                         | AlignContentCenter -> (crossFreeSpace / 2.0, crossGap)
                         | AlignContentSpaceBetween ->
                             if lines.Length > 1 then (0.0, crossGap + crossFreeSpace / float (lines.Length - 1))
@@ -3113,8 +3757,9 @@ let rec private layoutNodeInContext canonical projection
                             let childCrossMargin =
                                 if isRow then childMargin.Top + childMargin.Bottom else childMargin.Left + childMargin.Right
                             let childOuterCross = childCrossSize + childCrossMargin
+                            let align = childBox.style.AlignSelf |> Option.defaultValue alignItems
                             let crossOffset =
-                                match childBox.style.AlignSelf |> Option.defaultValue alignItems with
+                                match align with
                                 | AlignFlexStart -> 0.0
                                 | AlignFlexEnd -> lineCrossSize - childOuterCross
                                 | AlignCenter -> (lineCrossSize - childOuterCross) / 2.0
@@ -3144,20 +3789,24 @@ let rec private layoutNodeInContext canonical projection
 
                             let finalBox =
                                 if isRow then
-                                    let stretchedHeight =
-                                        match childBox.style.AlignSelf |> Option.defaultValue alignItems with
-                                        | AlignStretch when childBox.style.Height.IsNone -> lineCrossSize - childCrossMargin
-                                        | _ -> childBox.height
                                     let resized =
                                         match childBox.textPaint with
                                         | MeasuredText _ -> withTextWidth childBox mainSize
                                         | _ -> childBox
-                                    { resized with x = mainPos + xOffset; y = crossPos + crossOffset + crossMarginStart + yOffset
-                                                   width = mainSize
-                                                   height = if stretchedHeight = childBox.height then resized.height else stretchedHeight }
+                                    let stretched =
+                                        match align with
+                                        | AlignStretch when childBox.style.Height.IsNone && childBox.style.HeightKeyword.IsNone ->
+                                            // The used cross size is definite for laying out descendants
+                                            // (Flexbox §9.4); resizing only the outer box misses free space
+                                            // in a nested column, as well as percentage heights.
+                                            let assigned = if resized.width = mainSize then resized else { resized with width = mainSize }
+                                            relayoutItemAtHeight assigned rowWidthReference (lineCrossSize - childCrossMargin)
+                                        | _ -> resized
+                                    { stretched with x = mainPos + xOffset; y = crossPos + crossOffset + crossMarginStart + yOffset
+                                                     width = mainSize }
                                 else
                                     let stretchedWidth =
-                                        match childBox.style.AlignSelf |> Option.defaultValue alignItems with
+                                        match align with
                                         | AlignStretch when childBox.style.Width.IsNone -> lineCrossSize - childCrossMargin
                                         | _ -> childBox.width
                                     let resized =
@@ -3190,10 +3839,10 @@ let rec private layoutNodeInContext canonical projection
                                 let maxBottom =
                                     if items.IsEmpty then inset.Top
                                     else items |> List.map (fun b -> b.y + b.height) |> List.max
-                                (totalCrossSize + inset.Left + inset.Right, maxBottom + inset.Bottom)
+                                (containerCrossSize + inset.Left + inset.Right, maxBottom + inset.Bottom)
                         else
                             let w = if isRow then containerMainSize + inset.Left + inset.Right
-                                    else totalCrossSize + inset.Left + inset.Right
+                                    else containerCrossSize + inset.Left + inset.Right
                             let h = if isRow then totalCrossSize + inset.Top + inset.Bottom
                                     else containerMainSize + inset.Top + inset.Bottom
                             (w, h)
@@ -3204,33 +3853,22 @@ let rec private layoutNodeInContext canonical projection
                     (cWidth, cHeight, positionedItems |> List.ofSeq)
 
                 | Grid | InlineGrid ->
-                    // CSS Grid layout — filter whitespace text nodes (like flex)
-                    // Comments are not boxes, so not grid items (as for flex).
-                    let childList = allChildBoxes |> List.filter (fun c -> not (isWhitespaceOnly c) && c.tag <> "comment")
-                    // Subgrid inherits parent gap if own gap not set
+                    let childList = ResizeArray<MLayoutBox>()
+                    let mutable outOfFlow = []
+                    for child in allChildBoxes do
+                        if child.style.Display <> DisplayNone && child.tag <> "comment" && not (isWhitespaceOnly child) then
+                            if child.style.Position = Absolute || child.style.Position = Fixed then
+                                outOfFlow <- child :: outOfFlow
+                            else
+                                childList.Add(child)
                     let useSubgridColumns = style.SubgridColumns && parentGridColumns.IsSome
                     let useSubgridRows = style.SubgridRows && parentGridRows.IsSome
-                    let gap =
-                        // Subgrid inherits parent gap (CSS spec: subgrid shares parent's gaps)
-                        if useSubgridColumns || useSubgridRows then parentGridGap
-                        else style.Gap |> Option.defaultValue 0.0
-
-                    // Resolve negative grid line numbers: -1 = last line, -2 = second-to-last, etc.
-                    // For N columns, grid lines are 1..N+1, so -1 = N+1, -2 = N, etc.
-                    let resolveGridLine (line: int) (numTracks: int) : int =
-                        if line < 0 then numTracks + 1 + line + 1  // -1 → numTracks+1, -2 → numTracks, etc.
-                        else line
-
-                    // Compute effective span from a GridPlacement (handles both Span and End-Start)
-                    let effectiveSpan (gp: Style.GridPlacement) (startLine: int) (numTracks: int) : int =
-                        match gp.Span with
-                        | Some s -> s
-                        | None ->
-                            match gp.End with
-                            | Some e ->
-                                let resolvedEnd = resolveGridLine e numTracks
-                                max 1 (resolvedEnd - startLine)
-                            | None -> 1
+                    let colGap =
+                        if useSubgridColumns then style.ColumnGap |> Option.orElse style.Gap |> Option.defaultValue parentGridColumnGap
+                        else style.ColumnGap |> Option.orElse style.Gap |> Option.defaultValue 0.0
+                    let rowGap =
+                        if useSubgridRows then style.RowGap |> Option.orElse style.Gap |> Option.defaultValue parentGridRowGap
+                        else style.RowGap |> Option.orElse style.Gap |> Option.defaultValue 0.0
 
                     // Parse track sizes
                     let rawColTracks = style.GridTemplateColumns |> Option.defaultValue []
@@ -3262,14 +3900,18 @@ let rec private layoutNodeInContext canonical projection
                             | other -> result.Add(other)
                         result |> Seq.toList
 
-                    let colTracks = expandAutoRepeat rawColTracks childAvailWidth gap
+                    let colTracks = expandAutoRepeat rawColTracks childAvailWidth colGap
 
-                    // Default to auto-placement if no explicit tracks
-                    let numCols =
-                        if useSubgridColumns then parentGridColumns.Value.Length
-                        elif colTracks.IsEmpty then 1
-                        else colTracks.Length
-                    let numRows = if rowTracks.IsEmpty then childList.Length else rowTracks.Length
+                    let areaCols, areaRows = gridAreaExtent style
+                    let subgridCols = if useSubgridColumns then parentGridColumns.Value.Length else 0
+                    let subgridRows = if useSubgridRows then parentGridRows.Value.Length else 0
+                    let explicitCols = if useSubgridColumns then subgridCols else max colTracks.Length areaCols
+                    let explicitRows = if useSubgridRows then subgridRows else max rowTracks.Length areaRows
+                    let placements =
+                        Array.init childList.Count (fun idx -> gridItemPlacement style childList.[idx].style explicitCols explicitRows)
+                    let firstCol, endCol, firstRow, endRow, gridPositions =
+                        placeGridItems style.GridAutoFlow explicitCols explicitRows subgridCols subgridRows placements
+                    let rowTracks = if useSubgridRows then [||] else gridTracks firstRow endRow style.GridAutoRows rowTracks
 
                     // Calculate column widths
                     let rec resolveTrackSize (track: Style.GridTrackSize) (available: float) (frTotal: float) (frUnit: float) : float =
@@ -3286,39 +3928,53 @@ let rec private layoutNodeInContext canonical projection
                             max minV maxV
                         | Style.GridAutoFill _ | Style.GridAutoFit _ -> 0.0  // already expanded
 
+                    let rec trackFr = function
+                        | Style.GridFr f -> f
+                        | Style.GridMinMax (_, maxTrack) -> trackFr maxTrack
+                        | _ -> 0.0
+                    let autoMaximum = function
+                        | Style.GridAuto | Style.GridMinMax (_, Style.GridAuto) -> true
+                        | _ -> false
+                    let distributeGridFr (tracks: Style.GridTrackSize[]) (sizes: float[]) space =
+                        let mutable inflexibleTotal = 0.0
+                        let mutable active = []
+                        for i in 0 .. tracks.Length - 1 do
+                            let fr = trackFr tracks.[i]
+                            if fr > 0.0 then active <- (i, fr) :: active
+                            else inflexibleTotal <- inflexibleTotal + sizes.[i]
+                        let mutable remaining = space - inflexibleTotal
+                        while not active.IsEmpty do
+                            let frSum = active |> List.sumBy snd
+                            let fraction = max 0.0 remaining / max 1.0 frSum
+                            let mutable frozen = false
+                            for i, fr in active do
+                                if sizes.[i] > fr * fraction then
+                                    remaining <- remaining - sizes.[i]
+                                    frozen <- true
+                            if frozen then
+                                active <- active |> List.filter (fun (i, fr) -> sizes.[i] <= fr * fraction)
+                            else
+                                for i, fr in active do sizes.[i] <- fr * fraction
+                                active <- []
+
                     let columnWidths =
                         if useSubgridColumns then
                             // Subgrid: use parent's column widths directly
                             parentGridColumns.Value
                         else
-                            // Calculate total fr units in columns
-                            // For minmax(min, 1fr): treat as fr for distribution, clamp to min afterward
-                            let rec trackFr = function Style.GridFr f -> f | Style.GridMinMax(_, maxT) -> trackFr maxT | _ -> 0.0
-                            let colGapsTotal' = gap * float (max 0 (numCols - 1))
-                            if colTracks.IsEmpty then
-                                [| childAvailWidth |]
+                            let tracks = gridTracks firstCol endCol style.GridAutoColumns colTracks
+                            if tracks.Length = 0 && childAvailWidth < 50000.0 then [| childAvailWidth |]
                             else
+                                let colGapsTotal' = colGap * float (max 0 (tracks.Length - 1))
                                 // Start tracks at their fixed or intrinsic minimums, grow
                                 // inflexible tracks toward their limits, then distribute fr.
-                                let tracks = Array.ofList colTracks
                                 // A grid item's automatic minimum contributes only to tracks
                                 // with an intrinsic minimum. A definite min-width (including
                                 // zero) and scrollable overflow override that minimum.
-                                let columnItems =
-                                    Array.init tracks.Length (fun col ->
-                                        childList
-                                        |> List.mapi (fun i c ->
-                                            let start =
-                                                match c.style.GridColumn with
-                                                | Some gc -> gc.Start |> Option.map (fun n -> resolveGridLine n numCols) |> Option.defaultValue (i % numCols + 1)
-                                                | None -> i % numCols + 1
-                                            let span =
-                                                match c.style.GridColumn with
-                                                | Some gc -> effectiveSpan gc start numCols
-                                                | None -> 1
-                                            (start, span, c))
-                                        |> List.choose (fun (start, span, c) ->
-                                            if start = col + 1 && span = 1 then Some c else None))
+                                let columnItems = Array.init tracks.Length (fun _ -> ResizeArray<MLayoutBox>())
+                                for i in 0 .. childList.Count - 1 do
+                                    let start, span, _, _ = gridPositions.[i]
+                                    if span = 1 then columnItems.[start].Add(childList.[i])
                                 let outerMinimum (c: MLayoutBox) =
                                     let bm = c.style.BoxModel
                                     let edges = bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width
@@ -3328,10 +3984,26 @@ let rec private layoutNodeInContext canonical projection
                                         | None ->
                                             let visible =
                                                 c.style.OverflowX |> Option.forall (fun o -> o = Visible)
-                                            if visible then minContentInlineSize c else 0.0
+                                            if visible then minContentInlineSize childCtx c else 0.0
                                     minimum + bm.Margin.Left + bm.Margin.Right
+                                let outerMinContent (c: MLayoutBox) =
+                                    let bm = c.style.BoxModel
+                                    let definite property resolved =
+                                        match Map.tryFind property c.computed with
+                                        | Some (Length (_, "%")) -> None
+                                        | Some (Calc _ as value) when (Units.resolveWithPercentageBase None childCtx value).IsNone -> None
+                                        | _ -> resolved |> Option.map (flexBorderBox true c)
+                                    // A preferred width contributes its used size, not the
+                                    // item's automatic minimum (which can be its longest word).
+                                    let preferred =
+                                        match definite "width" c.style.Width with
+                                        | Some w -> w
+                                        | None -> minContentInlineSize childCtx c
+                                    let bounded = min preferred (definite "max-width" bm.MaxWidth |> Option.defaultValue preferred)
+                                    let minimum = definite "min-width" bm.MinWidth |> Option.defaultValue 0.0
+                                    max bounded minimum + bm.Margin.Left + bm.Margin.Right
                                 let contentMinimum i =
-                                    columnItems.[i] |> List.fold (fun n c -> max n (outerMinimum c)) 0.0
+                                    columnItems.[i] |> Seq.fold (fun n c -> max n (outerMinimum c)) 0.0
                                 let rec maxContent (c: MLayoutBox) =
                                     let bm = c.style.BoxModel
                                     let edges = bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width
@@ -3346,18 +4018,17 @@ let rec private layoutNodeInContext canonical projection
                                         let content =
                                             if hasOnlyInlineChildren children then children |> List.sumBy maxContent
                                             else children |> List.fold (fun n child -> max n (maxContent child)) 0.0
-                                        content + edges
+                                        max content (gridFixedTrackFloor true childCtx c) + edges
                                 let contentMaximum i =
-                                    columnItems.[i] |> List.fold (fun n c ->
+                                    columnItems.[i] |> Seq.fold (fun n c ->
                                         let m = c.style.BoxModel.Margin
                                         max n (maxContent c + m.Left + m.Right)) 0.0
-                                let intrinsicMinimum = function
-                                    | Style.GridAuto | Style.GridFr _ | Style.GridMinContent -> true
-                                    | Style.GridMinMax (Style.GridAuto, _) | Style.GridMinMax (Style.GridMinContent, _) -> true
-                                    | _ -> false
-                                let autoMaximum = function
-                                    | Style.GridAuto | Style.GridMinMax (_, Style.GridAuto) -> true
-                                    | _ -> false
+                                let trackMinimum i = function
+                                    | Style.GridAuto | Style.GridFr _ | Style.GridMinMax (Style.GridAuto, _) ->
+                                        contentMinimum i
+                                    | Style.GridMinContent | Style.GridMinMax (Style.GridMinContent, _) ->
+                                        columnItems.[i] |> Seq.fold (fun n c -> max n (outerMinContent c)) 0.0
+                                    | _ -> 0.0
                                 let fixedOf (t: Style.GridTrackSize) =
                                     match t with
                                     | Style.GridAuto | Style.GridFr _ -> 0.0
@@ -3374,7 +4045,7 @@ let rec private layoutNodeInContext canonical projection
                                         | Style.GridAuto -> baseOf t
                                         | _ -> max (fixedOf minT) (fixedOf maxT)
                                     | _ -> baseOf t
-                                let sizes = tracks |> Array.mapi (fun i t -> max (baseOf t) (if intrinsicMinimum t then contentMinimum i else 0.0))
+                                let sizes = tracks |> Array.mapi (fun i t -> max (baseOf t) (trackMinimum i t))
                                 let isFlex i = trackFr tracks.[i] > 0.0
                                 let space = childAvailWidth - colGapsTotal'
                                 // If there is just one growable track and it stretches, its final
@@ -3383,7 +4054,7 @@ let rec private layoutNodeInContext canonical projection
                                 let autoTracks = [ for i in 0 .. tracks.Length - 1 do if autoMaximum tracks.[i] then yield i ]
                                 let loneStretch =
                                     autoTracks.Length = 1 && childAvailWidth < 50000.0 &&
-                                    (tracks |> Array.forall (function Style.GridPx _ | Style.GridPercent _ | Style.GridAuto -> true | _ -> false))
+                                    (tracks |> Array.forall (function Style.GridPx _ | Style.GridPercent _ | Style.GridMinContent | Style.GridAuto -> true | _ -> false))
                                 let mutable free = space - Array.sum sizes
                                 let limits =
                                     if free <= 0.01 || loneStretch then [||]
@@ -3398,23 +4069,7 @@ let rec private layoutNodeInContext canonical projection
                                             let add = min share (limits.[i] - sizes.[i])
                                             sizes.[i] <- sizes.[i] + add
                                             free <- free - add
-                                // The fr tracks share what the others leave.
-                                let flex = [ for i in 0 .. tracks.Length - 1 do if isFlex i then yield i ]
-                                if not flex.IsEmpty then
-                                    let inflexibleTotal = [ for i in 0 .. tracks.Length - 1 do if not (isFlex i) then yield sizes.[i] ] |> List.sum
-                                    let mutable active = flex
-                                    let mutable frozen = 0.0
-                                    let mutable unit = 0.0
-                                    let mutable settled = false
-                                    while not settled do
-                                        let frSum = active |> List.sumBy (fun i -> trackFr tracks.[i])
-                                        unit <- if frSum > 0.0 then max 0.0 (space - inflexibleTotal - frozen) / frSum else 0.0
-                                        let tooSmall = active |> List.filter (fun i -> sizes.[i] > trackFr tracks.[i] * unit)
-                                        if tooSmall.IsEmpty then settled <- true
-                                        else
-                                            frozen <- frozen + (tooSmall |> List.sumBy (fun i -> sizes.[i]))
-                                            active <- active |> List.filter (fun i -> not (List.contains i tooSmall))
-                                    for i in active do sizes.[i] <- trackFr tracks.[i] * unit
+                                distributeGridFr tracks sizes space
                                 // Auto maximums stretch equally with any remaining space, but
                                 // only after flexible tracks have taken their share.
                                 let remaining = max 0.0 (space - Array.sum sizes)
@@ -3423,8 +4078,8 @@ let rec private layoutNodeInContext canonical projection
                                     for i in autoTracks do sizes.[i] <- sizes.[i] + share
                                 sizes
 
-                    let colGapsTotal = gap * float (max 0 (numCols - 1))
-
+                    let colOffsets = gridTrackOffsets columnWidths
+                    let colGapsTotal = colGap * float (max 0 (columnWidths.Length - 1))
 
                     // Re-layout subgrid children: now that we know this grid's column widths,
                     // any child that is display:grid + SubgridColumns/SubgridRows needs to be
@@ -3432,341 +4087,227 @@ let rec private layoutNodeInContext canonical projection
                     // Re-layouts below need the item's DOM node; a ::before / ::after box has none and
                     // keeps the layout it has (a lookup by nodeId threw on MDN and GitHub).
                     let isDomChild (b: MLayoutBox) = nodeChildren |> List.exists (fun c -> c.id = b.nodeId)
-                    let childList =
-                        childList |> List.mapi (fun idx childBox ->
-                            if (childBox.style.Display = Grid || childBox.style.Display = InlineGrid) && childBox.style.SubgridColumns
-                               && isDomChild childBox then
+                    let hasColumnSubgrid (b: MLayoutBox) =
+                        (b.style.Display = Grid || b.style.Display = InlineGrid) && b.style.SubgridColumns
+                    for idx in 0 .. childList.Count - 1 do
+                        let childBox = childList.[idx]
+                        if hasColumnSubgrid childBox then
+                            match nodeChildren |> List.tryFind (fun c -> c.id = childBox.nodeId) with
+                            | None -> ()
+                            | Some childNode ->
                                 let prevParentCols = parentGridColumns
                                 let prevParentRows = parentGridRows
-                                let prevParentGap = parentGridGap
-                                parentGridGap <- gap
-
-                                // Inject parent column tracks if child uses subgrid columns
-                                let spanWidth =
-                                    if childBox.style.SubgridColumns then
-                                        let colStart =
-                                            match childBox.style.GridColumn with
-                                            | Some gc -> gc.Start |> Option.defaultValue (idx % numCols + 1)
-                                            | None -> idx % numCols + 1
-                                        let colIdx = colStart - 1
-                                        let colSpan =
-                                            match childBox.style.GridColumn with
-                                            | Some gc -> effectiveSpan gc colStart numCols
-                                            | None -> 1
-                                        let endCol = min (colIdx + colSpan) columnWidths.Length
-                                        let slicedTracks = columnWidths.[colIdx .. endCol - 1]
-                                        parentGridColumns <- Some slicedTracks
-                                        markSelectiveImageUnsafe ("subgrid-columns " + string childBox.nodeId)
-                                        (slicedTracks |> Array.sum) + gap * float (max 0 (slicedTracks.Length - 1))
-                                    else
-                                        childBox.width
-
-                                // Row subgrid injection happens in the second pass after rowHeights are known
-
-                                // Find DOM child by nodeId (idx doesn't map after whitespace filtering)
-                                let childNode =
-                                    nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
-                                let childAncestors = elem :: ancestors
+                                let prevParentGap = parentGridColumnGap
+                                parentGridColumnGap <- colGap
+                                let colIdx, colSpan, _, _ = gridPositions.[idx]
+                                parentGridColumns <- Some columnWidths.[colIdx .. colIdx + colSpan - 1]
+                                markSelectiveImageUnsafe ("subgrid-columns " + string childBox.nodeId)
+                                let spanWidth = gridTrackSpan colOffsets colGap colIdx colSpan
                                 let (reLayouted, newCache') =
-                                    layoutIncrementalWithBidi false projection childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] (siblingCtx :: ancestorSibCtxs) true childBidiOverrideContext
+                                    layoutIncrementalWithBidi false projection childNode None spanWidth ValueNone computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] childAncestorSibCtxs true childBidiOverrideContext
                                 cache <- newCache'
                                 parentGridColumns <- prevParentCols
                                 parentGridRows <- prevParentRows
-                                parentGridGap <- prevParentGap
-                                reLayouted
-                            else
-                                childBox)
+                                parentGridColumnGap <- prevParentGap
+                                childList.[idx] <- reLayouted
 
-                    // Calculate row heights — pre-initialize from grid-template-rows if present
-                    // For subgrid rows, inherit parent row heights
-                    let rowHeights = ResizeArray<float>()
-                    if useSubgridRows then
-                        for h in parentGridRows.Value do rowHeights.Add(h)
-                    elif not rowTracks.IsEmpty then
-                        // Pre-initialize rows from track definitions (fixed/percent sizes)
-                        // Fr tracks start at 0.0, will be resolved after content pass
-                        for track in rowTracks do
-                            match track with
-                            | Style.GridPx px -> rowHeights.Add(px)
-                            | Style.GridPercent pct ->
-                                let availH = style.Height |> Option.defaultValue 600.0
-                                rowHeights.Add(availH * pct / 100.0)
-                            | _ -> rowHeights.Add(0.0)  // auto/fr/min-content start at 0
+                    let verticalTrackEdges = inset.Top + inset.Bottom
+                    let gridContentHeight h =
+                        if style.BoxModel.BoxSizing = BorderBox then max 0.0 (h - verticalTrackEdges)
+                        else h
+                    let definiteRowHeight = style.Height |> Option.map gridContentHeight
+                    let rec hasIntrinsicRowMinimum = function
+                        | Style.GridMinMax (minTrack, _) -> hasIntrinsicRowMinimum minTrack
+                        | Style.GridPx _ -> false
+                        | Style.GridPercent _ -> definiteRowHeight.IsNone
+                        | _ -> true
+                    let rec rowMinimum = function
+                        | Style.GridMinMax (minTrack, _) -> rowMinimum minTrack
+                        | Style.GridPx px -> px
+                        | Style.GridPercent pct -> (Option.defaultValue 0.0 definiteRowHeight) * pct / 100.0
+                        | _ -> 0.0
+                    let rowHeights =
+                        if useSubgridRows then parentGridRows.Value
+                        else Array.map rowMinimum rowTracks
 
-                    // Place items into grid cells
-                    let mutable currentRow = 0
-                    let mutable currentCol = 0
                     let positionedItems = ResizeArray<MLayoutBox>()
-                    let gridPositions = ResizeArray<int * int * int * int>()  // (gridCol, colSpan, gridRow, rowSpan)
+                    let gridJustify = style.JustifyItems |> Option.defaultValue AlignStretch
+                    let relativeGridOffset (item: MLayoutBox) start finish basis leading trailing =
+                        if item.style.Position <> Relative then 0.0
+                        else
+                            match absoluteLength item start basis leading with
+                            | Some offset -> offset
+                            | None -> -(absoluteLength item finish basis trailing |> Option.defaultValue 0.0)
+                    for idx in 0 .. childList.Count - 1 do
+                        let childBox = childList.[idx]
+                        let colIdx, colSpan, rowIdx, rowSpan = gridPositions.[idx]
+                        let xPos = inset.Left + colOffsets.[colIdx] + colGap * float colIdx
+                        let spanWidth = gridTrackSpan colOffsets colGap colIdx colSpan
 
-                    for (idx, childBox) in childList |> List.indexed do
-                        // Resolve grid-area name to placement if parent has grid-template-areas
-                        let (areaCol, areaColSpan, areaRow, areaRowSpan) =
-                            match childBox.style.GridArea, style.GridTemplateAreas with
-                            | Some areaName, Some areas ->
-                                match Map.tryFind areaName areas with
-                                | Some (rs, cs, re, ce) -> (Some cs, ce - cs, Some rs, re - rs)
-                                | None -> (None, 1, None, 1)
-                            | _ -> (None, 1, None, 1)
-
-                        // Determine grid position
-                        // grid-column by line names: a name X is the line X-start (start) / X-end
-                        // (end), or a line named X (CSS Grid 8.3.1).
-                        let namedColumn =
-                            match childBox.style.GridColumnStartName with
-                            | Some startName when not style.GridColumnLineNames.IsEmpty ->
-                                let line (name: string) (suffix: string) =
-                                    match Map.tryFind (name + suffix) style.GridColumnLineNames with
-                                    | Some l -> Some l
-                                    | None -> Map.tryFind name style.GridColumnLineNames
-                                let startLine = line startName "-start"
-                                let endLine =
-                                    match childBox.style.GridColumnEndName with
-                                    | Some endName -> line endName "-end"
-                                    | None -> None
-                                match startLine, endLine with
-                                | Some a, Some b when b > a -> Some (a, b - a)
-                                | Some a, _ -> Some (a, 1)
-                                | _ -> None
-                            | _ -> None
-                        let (gridCol, colSpan) =
-                            match areaCol, namedColumn with
-                            | Some c, _ -> (c, areaColSpan)
-                            | None, Some (c, span) -> (c, span)
-                            | None, None ->
-                            match childBox.style.GridColumn with
-                            | Some gc ->
-                                let col = gc.Start |> Option.defaultValue (currentCol + 1)
-                                let span = effectiveSpan gc col numCols
-                                (col, span)
-                            | None -> (currentCol + 1, 1)
-
-                        // An item with a definite column and an auto row goes on the next row when
-                        // the cursor has passed that column (CSS Grid 8.5, sparse placement): MDN's
-                        // .homepage > * { grid-column: content } stacked every section in one cell.
-                        let definiteColumn =
-                            areaCol.IsSome || namedColumn.IsSome
-                            || (childBox.style.GridColumn |> Option.bind (fun gc -> gc.Start)).IsSome
-                        if definiteColumn && areaRow.IsNone && childBox.style.GridRow.IsNone && gridCol - 1 < currentCol then
-                            currentRow <- currentRow + 1
-                        let (gridRow, rowSpan) =
-                            match areaRow with
-                            | Some r -> (r, areaRowSpan)
-                            | None ->
-                            match childBox.style.GridRow with
-                            | Some gr ->
-                                let row = gr.Start |> Option.defaultValue (currentRow + 1)
-                                let span = effectiveSpan gr row numRows
-                                (row, span)
-                            | None ->
-                                // Auto-placement using cursor
-                                (currentRow + 1, 1)
-
-                        gridPositions.Add((gridCol, colSpan, gridRow, rowSpan))
-
-                        // Calculate position
-                        let colIdx = max 0 (gridCol - 1)
-                        let rowIdx = max 0 (gridRow - 1)
-
-                        // Calculate x position (sum of column widths + gaps before this column)
-                        let xPos = inset.Left +
-                                   (columnWidths |> Array.take (min colIdx columnWidths.Length) |> Array.sum) +
-                                   gap * float colIdx
-
-                        // Calculate width (spanning columns)
-                        let spanWidth =
-                            let endCol = min (colIdx + colSpan) columnWidths.Length
-                            (columnWidths |> Array.skip colIdx |> Array.take (endCol - colIdx) |> Array.sum) +
-                            gap * float (max 0 (colSpan - 1))
-
-                        // Inline-axis (column) alignment: justify-items / justify-self.
-                        // Default stretch fills the cell width; any other value keeps the
-                        // item's own (definite/content) width and offsets it in the cell.
-                        let gridJustify = style.JustifyItems |> Option.defaultValue AlignStretch
+                        // Stretch only the automatic inline size. Percentages and calculations
+                        // resolve against the grid area, and fit-content can depend on its width.
                         let itemJustify = childBox.style.JustifySelf |> Option.defaultValue gridJustify
-
-                        // Re-layout child to the cell width only when stretching (the default)
-                        // and the width actually changed. Non-stretch items keep their size.
+                        let relativeWidth =
+                            match Map.tryFind "width" childBox.computed with
+                            | Some (Length (_, "%") | Calc _) -> true
+                            | _ -> false
+                        let itemStyle = childBox.style
+                        let autoWidth = itemStyle.Width.IsNone && itemStyle.WidthKeyword.IsNone && not relativeWidth
+                        let stretch = itemJustify = AlignStretch && autoWidth
+                        let fit =
+                            itemStyle.WidthKeyword = Some Style.FitContent
+                            || (autoWidth && not stretch && childBox.tag <> "text" && not (isReplacedTag childBox.tag))
+                        // The initial pass already measured max-content when its width was
+                        // indefinite. An indefinite grid area needs no constrained pass either.
+                        let measuredIntrinsic = childAvailWidth >= 50000.0
+                        let resolveFit = fit && (not measuredIntrinsic || spanWidth < 50000.0)
                         let childBox =
-                            if itemJustify = AlignStretch && abs (spanWidth - childBox.width) > 1.0 then
-                                match relayoutChildAt.TryGetValue childBox.nodeId with
-                                | true, direct ->
-                                    let relaid, c = direct spanWidth cache
-                                    cache <- c
+                            if (resolveFit || ((relativeWidth || stretch) && abs (spanWidth - childAvailWidth) > 0.01))
+                               && not (hasColumnSubgrid childBox) then
+                                let layoutItem (selectors: LayoutSelectors option) (at: LayoutChildAtSize) =
+                                    let relaid, writes =
+                                        if resolveFit then
+                                            let measured =
+                                                if measuredIntrinsic then childBox
+                                                else
+                                                    let box, _ =
+                                                        measureFlexChild selectors canonicalChild childBidiOverrideContext childCtx computedMap stylesheet childBox.nodeId (fun _ -> true) at cache
+                                                    box
+                                            let m = measured.style.BoxModel.Margin
+                                            let room = max 0.0 (spanWidth - m.Left - m.Right)
+                                            let target =
+                                                if measured.width <= room then measured.width
+                                                else max room (min measured.width (minContentInlineSize childCtx measured))
+                                            if target = childBox.width && spanWidth = childAvailWidth then childBox, cache
+                                            else at (Some spanWidth) target ValueNone cache
+                                        else at None spanWidth ValueNone cache
+                                    cache <- writes
                                     relaid
+                                match relayoutChildAt.TryGetValue childBox.nodeId with
+                                | true, direct -> layoutItem stats.selectors direct
                                 | _ ->
-                                    // The wrapper provides its selector and inherited style context;
-                                    // work and style interning belong to the pass using the callback.
+                                    // Contents wrappers supply their own cascade context.
                                     match Map.tryFind childBox.nodeId contentsChildRelayout with
-                                    | Some relayout ->
-                                        let relaid, c = relayout stats styleCache spanWidth cache
-                                        cache <- c
-                                        relaid
+                                    | Some relayout -> layoutItem None (relayout stats styleCache)
                                     | None -> childBox
                             else childBox
+                        let margin = childBox.style.BoxModel.Margin
+                        let availableBorderWidth = max 0.0 (spanWidth - margin.Left - margin.Right)
                         let childBox =
                             match childBox.textPaint with
                             | MeasuredText _ ->
-                                let targetWidth = if itemJustify = AlignStretch then spanWidth else min childBox.width spanWidth
+                                let targetWidth = if stretch then availableBorderWidth else min childBox.width availableBorderWidth
                                 withTextWidth childBox targetWidth
                             | _ -> childBox
-
-                        // Ensure we have enough row heights
-                        while rowHeights.Count <= rowIdx do
-                            rowHeights.Add(0.0)
 
                         // Update row height based on content (skip for subgrid rows — inherited). An item
                         // that spans rows is sized against all of them after the loop.
                         // A grid item's margins are part of what its row holds (they do not collapse
                         // with the grid): MDN's body section starts with an h2 whose top margin
                         // collapses through the item, and the article lost the space above that heading.
-                        if not useSubgridRows && rowSpan <= 1 then
+                        if not useSubgridRows && rowSpan <= 1 && hasIntrinsicRowMinimum rowTracks.[rowIdx] then
                             let m = childBox.style.BoxModel.Margin
                             rowHeights.[rowIdx] <- max rowHeights.[rowIdx] (childBox.height + m.Top + m.Bottom)
 
-                        // Calculate y position (sum of row heights + gaps before this row)
-                        let yPos = inset.Top +
-                                   (rowHeights |> Seq.take rowIdx |> Seq.sum) +
-                                   gap * float rowIdx
-
-                        let (itemWidth, xOffset) =
+                        let itemWidth =
+                            if stretch then
+                                let bm = childBox.style.BoxModel
+                                let edges =
+                                    if bm.BoxSizing = ContentBox then
+                                        bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width
+                                    else 0.0
+                                let lower = bm.MinWidth |> Option.map (fun w -> w + edges) |> Option.defaultValue edges
+                                let upper = bm.MaxWidth |> Option.map (fun w -> w + edges) |> Option.defaultValue Double.MaxValue
+                                max lower (min upper availableBorderWidth)
+                            elif autoWidth && not fit then min childBox.width availableBorderWidth
+                            else childBox.width
+                        let xOffset =
                             match itemJustify with
-                            | AlignStretch -> (spanWidth, 0.0)
-                            | _ ->
-                                let w = min childBox.width spanWidth
-                                let off =
-                                    match itemJustify with
-                                    | AlignCenter -> max 0.0 ((spanWidth - w) / 2.0)
-                                    | AlignFlexEnd -> max 0.0 (spanWidth - w)
-                                    | _ -> 0.0  // start / baseline / flex-start
-                                (w, off)
-
-                        let positioned = { childBox with x = xPos + xOffset; y = yPos; width = itemWidth }
-                        positionedItems.Add(positioned)
-
-                        // Update auto-placement cursor. An item with a definite row and column is placed
-                        // before the auto-placed ones and does not move the cursor (CSS Grid 8.5 step 1): BBC's lead
-                        // story has its image at grid-row: 1, columns 9-24, and its headline at columns
-                        // 1-8 with an auto row; the cursor passed the image and sent the headline to row 2.
-                        let definiteRow =
-                            areaRow.IsSome || (childBox.style.GridRow |> Option.bind (fun gr -> gr.Start)).IsSome
-                        // (Only an item fixed in both axes: one with a definite row and an auto column
-                        // takes its column from the cursor, which then has to move on.)
-                        if not (definiteRow && definiteColumn) then
-                            currentCol <- (colIdx + colSpan) % numCols
-                            if currentCol = 0 then currentRow <- currentRow + 1
+                            | AlignCenter -> max 0.0 ((availableBorderWidth - itemWidth) / 2.0)
+                            | AlignFlexEnd -> max 0.0 (availableBorderWidth - itemWidth)
+                            | _ -> 0.0
+                        let relX = relativeGridOffset childBox "left" "right" spanWidth childBox.style.Left childBox.style.Right
+                        positionedItems.Add({ childBox with x = xPos + margin.Left + xOffset + relX; width = itemWidth })
 
                     // An item spanning several rows adds only what those rows lack together, to the last
                     // of them. It set the height of its first row: MDN's contents column spans the header
                     // and body rows, and the header row became as tall as the contents list.
                     if not useSubgridRows then
                         for (idx, item) in positionedItems |> Seq.indexed do
-                            let (_, _, gridRow, rowSpan) = gridPositions.[idx]
+                            let (_, _, first, rowSpan) = gridPositions.[idx]
                             if rowSpan > 1 then
-                                let first = max 0 (gridRow - 1)
                                 let last = first + rowSpan - 1
-                                while rowHeights.Count <= last do rowHeights.Add(0.0)
-                                let mutable spanned = gap * float (rowSpan - 1)
+                                let mutable spanned = rowGap * float (rowSpan - 1)
                                 for r in first .. last do spanned <- spanned + rowHeights.[r]
                                 let m = item.style.BoxModel.Margin
                                 let outer = item.height + m.Top + m.Bottom
                                 if outer > spanned then
-                                    rowHeights.[last] <- rowHeights.[last] + (outer - spanned)
+                                    let mutable grow = last
+                                    while grow >= first && not (hasIntrinsicRowMinimum rowTracks.[grow]) do
+                                        grow <- grow - 1
+                                    if grow >= first then rowHeights.[grow] <- rowHeights.[grow] + (outer - spanned)
 
-                    // Resolve fr-based row tracks: distribute remaining height among fr rows
-                    do
-                        let hasFrRows = not rowTracks.IsEmpty && not useSubgridRows && rowTracks |> List.exists (function Style.GridFr _ -> true | _ -> false)
-                        if hasFrRows then
-                            let h = style.Height |> Option.defaultValue 0.0
-                            let minH = style.BoxModel.MinHeight |> Option.defaultValue 0.0
-                            let availH = max h minH
-                            if availH > 0.0 then
-                                let rowGapsTotal = gap * float (max 0 (rowHeights.Count - 1))
-                                let mutable fixedTotal = 0.0
-                                rowTracks |> List.iteri (fun i t ->
-                                    match t with
-                                    | Style.GridFr _ -> ()
-                                    | _ -> if i < rowHeights.Count then fixedTotal <- fixedTotal + rowHeights.[i])
-                                let frTotal = rowTracks |> List.sumBy (function Style.GridFr f -> f | _ -> 0.0)
-                                let frSpace = max 0.0 (availH - fixedTotal - rowGapsTotal - inset.Top - inset.Bottom)
-                                let frUnit = frSpace / frTotal
-                                rowTracks |> List.iteri (fun i t ->
-                                    match t with
-                                    | Style.GridFr f ->
-                                        if i < rowHeights.Count then
-                                            rowHeights.[i] <- max rowHeights.[i] (f * frUnit)
-                                    | _ -> ())
-
-                    // When the container is taller than its content — because it has a
-                    // definite height or an aspect-ratio-derived height — distribute the
-                    // extra space across the rows (align-content's default is stretch).
-                    // Without this, items stay packed at the top (e.g. a 35×39 logo in a
-                    // 60×60 aspect-ratio badge would sit at the top instead of centred).
-                    do
-                        let alignContent = style.AlignContent |> Option.defaultValue AlignContentStretch
-                        if (alignContent = AlignContentStretch) && rowHeights.Count > 0 && not useSubgridRows then
-                            let contentBoxW = (columnWidths |> Array.sum) + colGapsTotal
-                            let targetContentH =
-                                match style.Height with
-                                | Some h -> Some (h - inset.Top - inset.Bottom)
-                                | None ->
-                                    match style.AspectRatio with
-                                    | Some (rw, rh) when rw > 0.0 -> Some (contentBoxW * rh / rw)
-                                    | _ -> None
-                            match targetContentH with
-                            | Some target when target > 0.0 ->
-                                let rowGapsTotal = gap * float (max 0 (rowHeights.Count - 1))
-                                let curSum = (rowHeights |> Seq.sum) + rowGapsTotal
-                                if target > curSum + 0.5 then
-                                    let extra = (target - curSum) / float rowHeights.Count
-                                    for i in 0 .. rowHeights.Count - 1 do
-                                        rowHeights.[i] <- rowHeights.[i] + extra
-                            | _ -> ()
+                    if not useSubgridRows then
+                        let gaps = rowGap * float (max 0 (rowHeights.Length - 1))
+                        let targetContentH =
+                            match definiteRowHeight, style.AspectRatio with
+                            | Some height, _ -> height
+                            | None, Some (rw, rh) when rw > 0.0 ->
+                                (colOffsets.[columnWidths.Length] + colGapsTotal) * rh / rw
+                            | _ -> 0.0
+                        let minH = style.BoxModel.MinHeight |> Option.map gridContentHeight |> Option.defaultValue 0.0
+                        let space = max targetContentH minH - gaps
+                        if space > 0.0 then
+                            distributeGridFr rowTracks rowHeights space
+                            if (style.AlignContent |> Option.defaultValue AlignContentStretch) = AlignContentStretch then
+                                let extra = space - Array.sum rowHeights
+                                if extra > 0.0 then
+                                    // Only tracks with an auto maximum stretch. Fixed
+                                    // tracks keep their dimensions even with unused space.
+                                    let mutable count = 0
+                                    for track in rowTracks do
+                                        if autoMaximum track then count <- count + 1
+                                    if count > 0 then
+                                        let share = extra / float count
+                                        for i in 0 .. rowTracks.Length - 1 do
+                                            if autoMaximum rowTracks.[i] then rowHeights.[i] <- rowHeights.[i] + share
 
                     // Re-layout subgrid row children: now that rowHeights are known,
                     // any child with SubgridRows gets parent row heights injected
                     let positionedItems =
-                        let hasRowSubgrid = childList |> List.exists (fun c -> (c.style.Display = Grid || c.style.Display = InlineGrid) && c.style.SubgridRows)
+                        let hasRowSubgrid = childList |> Seq.exists (fun c -> (c.style.Display = Grid || c.style.Display = InlineGrid) && c.style.SubgridRows)
                         if hasRowSubgrid then
                             let result = ResizeArray<MLayoutBox>()
                             for (idx, item) in positionedItems |> Seq.indexed do
                                 let childBox = childList.[idx]
-                                if (childBox.style.Display = Grid || childBox.style.Display = InlineGrid) && childBox.style.SubgridRows && rowHeights.Count > 0 && isDomChild childBox then
-                                    let (_, _, rowStart, rowSpan) = gridPositions.[idx]
-                                    let rowIdx = rowStart - 1
-                                    let endRow = min (rowIdx + rowSpan) rowHeights.Count
-                                    let slicedRows = rowHeights |> Seq.skip rowIdx |> Seq.take (endRow - rowIdx) |> Seq.toArray
+                                if (childBox.style.Display = Grid || childBox.style.Display = InlineGrid) && childBox.style.SubgridRows && isDomChild childBox then
+                                    let (_, _, rowIdx, rowSpan) = gridPositions.[idx]
+                                    let slicedRows = rowHeights.[rowIdx .. rowIdx + rowSpan - 1]
                                     let prevParentRows = parentGridRows
-                                    let prevParentGap = parentGridGap
+                                    let prevParentGap = parentGridRowGap
                                     parentGridRows <- Some slicedRows
                                     markSelectiveImageUnsafe ("subgrid-rows " + string childBox.nodeId)
-                                    parentGridGap <- gap
+                                    parentGridRowGap <- rowGap
                                     let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                     let (reLayouted, newCache') =
-                                        layoutIncrementalWithBidi false projection childNode item.width computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs true childBidiOverrideContext
+                                        layoutIncrementalWithBidi false projection childNode None item.width ValueNone computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs true childBidiOverrideContext
                                     cache <- newCache'
                                     parentGridRows <- prevParentRows
-                                    parentGridGap <- prevParentGap
+                                    parentGridRowGap <- prevParentGap
                                     result.Add({ reLayouted with x = item.x })
                                 else
                                     result.Add(item)
                             result
                         else positionedItems
 
-                    // Recalculate y positions now that we know all row heights
+                    let rowOffsets = gridTrackOffsets rowHeights
                     let finalItems = ResizeArray<MLayoutBox>()
+                    let gridAlign = style.AlignItems |> Option.defaultValue AlignStretch
                     for (idx, item) in positionedItems |> Seq.indexed do
-                        let (_, _, gridRow, rowSpan) = gridPositions.[idx]
-                        let rowIdx = max 0 (gridRow - 1)
-                        let yPos = inset.Top +
-                                   (rowHeights |> Seq.take rowIdx |> Seq.sum) +
-                                   gap * float rowIdx
-
-                        // Apply vertical-align within the cell
-                        let cellHeight =
-                            let endRow = min (rowIdx + rowSpan) rowHeights.Count
-                            (rowHeights |> Seq.skip rowIdx |> Seq.take (endRow - rowIdx) |> Seq.sum) +
-                            gap * float (max 0 (rowSpan - 1))
+                        let (colIdx, colSpan, rowIdx, rowSpan) = gridPositions.[idx]
+                        let yPos = inset.Top + rowOffsets.[rowIdx] + rowGap * float rowIdx
+                        let cellHeight = gridTrackSpan rowOffsets rowGap rowIdx rowSpan
+                        let relY = relativeGridOffset item "top" "bottom" cellHeight item.style.Top item.style.Bottom
                         let verticalOffset =
                             match childList.[idx].style.VerticalAlign with
                             | Some va when va = Style.VerticalAlign.Middle -> (cellHeight - item.height) / 2.0
@@ -3778,13 +4319,16 @@ let rec private layoutNodeInContext canonical projection
                         // keeps its own height (e.g. an aspect-ratio thumbnail stays 4:3
                         // instead of being stretched to a tall content row) and is aligned
                         // within the cell.
-                        let gridAlign = style.AlignItems |> Option.defaultValue AlignStretch
                         let itemAlign = childList.[idx].style.AlignSelf |> Option.defaultValue gridAlign
                         // The item's margin box sits in the cell.
                         let m = item.style.BoxModel.Margin
                         match itemAlign with
-                        | AlignStretch ->
-                            finalItems.Add({ item with y = yPos + m.Top + verticalOffset; height = cellHeight - m.Top - m.Bottom })
+                        | AlignStretch when item.style.Height.IsNone && item.style.HeightKeyword.IsNone ->
+                            let height = cellHeight - m.Top - m.Bottom
+                            let resized =
+                                if hasColumnSubgrid item || item.style.SubgridRows then { item with height = height }
+                                else relayoutItemAtHeight item (Some (gridTrackSpan colOffsets colGap colIdx colSpan)) height
+                            finalItems.Add({ resized with x = item.x; y = yPos + m.Top + verticalOffset + relY })
                         | _ ->
                             let outerHeight = item.height + m.Top + m.Bottom
                             let alignOff =
@@ -3792,10 +4336,14 @@ let rec private layoutNodeInContext canonical projection
                                 | AlignFlexEnd -> max 0.0 (cellHeight - outerHeight)
                                 | AlignCenter -> max 0.0 ((cellHeight - outerHeight) / 2.0)
                                 | _ -> 0.0  // start / baseline: top of the cell
-                            finalItems.Add({ item with y = yPos + m.Top + alignOff })
+                            finalItems.Add({ item with y = yPos + m.Top + alignOff + relY })
 
-                    let totalWidth = (columnWidths |> Array.sum) + colGapsTotal + inset.Left + inset.Right
-                    let totalHeight = (rowHeights |> Seq.sum) + gap * float (max 0 (rowHeights.Count - 1)) + inset.Top + inset.Bottom
+                    // Out-of-flow children don't occupy cells or contribute to track sizing.
+                    for child in List.rev outOfFlow do
+                        finalItems.Add({ child with x = inset.Left; y = inset.Top })
+
+                    let totalWidth = colOffsets.[columnWidths.Length] + colGapsTotal + inset.Left + inset.Right
+                    let totalHeight = rowOffsets.[rowHeights.Length] + rowGap * float (max 0 (rowHeights.Length - 1)) + inset.Top + inset.Bottom
 
                     (totalWidth, totalHeight, finalItems |> List.ofSeq)
 
@@ -4770,7 +5318,7 @@ let rec private layoutNodeInContext canonical projection
                                     match nodeChildren |> List.tryFind (fun c -> c.id = child.nodeId) with
                                     | Some childNode ->
                                         let (reChild, newCache') =
-                                            layoutIncrementalWithBidi false projection childNode colWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs false childBidiOverrideContext
+                                            layoutIncrementalWithBidi false projection childNode None colWidth ValueNone computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs false childBidiOverrideContext
                                         cache <- newCache'
                                         reChild
                                     | None -> withTextWidth child colWidth)
@@ -4822,20 +5370,16 @@ let rec private layoutNodeInContext canonical projection
                         (contentWidth, contentHeight, positionedItems |> List.ofSeq)
 
                     else
-                        // Separate floats from other content
-                        let floatChildren = childList |> List.filter (fun c -> c.style.Float <> FloatNone)
-                        let nonFloatChildren = childList |> List.filter (fun c -> c.style.Float = FloatNone)
+                        // Inline ancestors do not contain floats; a float exposed by
+                        // flattening must wrap the surrounding inline content here.
+                        let onlyInline = not childList.IsEmpty && hasOnlyInlineChildren childList
+                        let flattened = onlyInline && style.Display <> Inline
+                        let exposed = if flattened then flattenInlineContent childList else childList
+                        let floatChildren = exposed |> List.filter (fun c -> c.style.Float <> FloatNone)
+                        let nonFloatChildren = if floatChildren.IsEmpty then exposed else exposed |> List.filter (fun c -> c.style.Float = FloatNone)
 
-                        // Check if we have only inline content (after removing floats and whitespace-only text)
-                        let significantNonFloat = nonFloatChildren |> List.filter (fun c -> not (isWhitespaceOnly c))
-                        let hasInlineContent = significantNonFloat |> List.forall isInlineLevel && not significantNonFloat.IsEmpty
-
-                        if hasOnlyInlineChildren childList && not childList.IsEmpty then
-                            // Pure inline formatting context (no floats)
-                            // Flatten inline tree so words from nested elements flow together
-                            let flatChildren =
-                                if style.Display <> Inline then flattenInlineContent childList
-                                else childList
+                        if onlyInline && floatChildren.IsEmpty then
+                            let flatChildren = exposed
                             // text-align only applies at block container level, not within inline elements
                             let textAlign =
                                 if style.Display = Inline then TextLayout.Left
@@ -4858,10 +5402,11 @@ let rec private layoutNodeInContext canonical projection
                                         let flatRun = currentInlineRun |> List.ofSeq
                                         let inlinePad = { BoxModel.Sides.Top = 0.0; Bottom = 0.0; Left = inset.Left; Right = inset.Right }
                                         let textAlignLast = TextLayout.parseTextAlignLastDir style.TextAlignLast (style.Direction = Some "rtl")
-                                        let (_, rh, rChildren) = layoutInlineFormattingContextWithLast flatRun childAvailWidth inlinePad textAlign textAlignLast
+                                        let (rw, rh, rChildren) = layoutInlineFormattingContextWithLast flatRun childAvailWidth inlinePad textAlign textAlignLast
                                         for rc in rChildren do
                                             positionedItems.Add({ rc with y = rc.y + y })
                                         y <- y + rh
+                                        maxWidth <- max maxWidth rw
                                         currentInlineRun.Clear()
                                 for child in flatChildren do
                                     if isWhitespaceOnly child then
@@ -4879,45 +5424,56 @@ let rec private layoutNodeInContext canonical projection
                                         let positioned = { child with x = inset.Left; y = y }
                                         positionedItems.Add(positioned)
                                         y <- y + child.height + childMargin.Bottom
-                                        maxWidth <- max maxWidth child.width
+                                        maxWidth <- max maxWidth (inset.Left + childMargin.Left + child.width + childMargin.Right + inset.Right)
                                 flushInlineRun ()
-                                let cWidth = childAvailWidth + inset.Left + inset.Right
+                                let cWidth = max (inset.Left + inset.Right) maxWidth
                                 let cHeight = y + inset.Bottom
                                 (cWidth, cHeight, positionedItems |> List.ofSeq)
-                        elif hasInlineContent && not floatChildren.IsEmpty then
+                        elif not floatChildren.IsEmpty && (nonFloatChildren |> List.forall (fun c -> isWhitespaceOnly c || isInlineLevel c)) then
                             // Mixed: floats + inline content - inline content wraps around floats
                             let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
                             let positionedItems = ResizeArray<MLayoutBox>()
                             let floatExclusions = ResizeArray<FloatExclusion>()
-                            let mutable y = inset.Top
+                            let flatNonFloat = if flattened then nonFloatChildren else flattenInlineContent nonFloatChildren
+                            let inlineWidth =
+                                if childAvailWidth < 50000.0 then childAvailWidth
+                                else
+                                    let textWidth =
+                                        buildLineBoxesWithFloats flatNonFloat childAvailWidth 0.0 [] TextLayout.Left
+                                        |> List.fold (fun w line -> max w line.LineBox.Width) 0.0
+                                    textWidth + (floatChildren |> List.sumBy (fun c ->
+                                        c.width + c.style.BoxModel.Margin.Left + c.style.BoxModel.Margin.Right))
+                            let mutable leftWidth = 0.0
+                            let mutable rightWidth = 0.0
 
                             // First pass: position floats and collect exclusion zones
                             for floatChild in floatChildren do
                                 let floatMargin = floatChild.style.BoxModel.Margin
-                                let floatY = y + floatMargin.Top
-                                let (floatX, floatSide) =
-                                    match floatChild.style.Float with
-                                    | FloatLeft -> (inset.Left, FloatLeft)
-                                    | FloatRight -> (childAvailWidth - floatChild.width + inset.Left, FloatRight)
-                                    | FloatNone -> (inset.Left, FloatLeft)  // shouldn't happen
+                                let floatY = inset.Top + floatMargin.Top
+                                let outerWidth = floatChild.width + floatMargin.Left + floatMargin.Right
+                                let floatX =
+                                    if floatChild.style.Float = FloatRight then
+                                        rightWidth <- rightWidth + outerWidth
+                                        inset.Left + inlineWidth - rightWidth + floatMargin.Left
+                                    else
+                                        let x = inset.Left + leftWidth + floatMargin.Left
+                                        leftWidth <- leftWidth + outerWidth
+                                        x
 
                                 let positioned = { floatChild with x = floatX; y = floatY }
                                 positionedItems.Add(positioned)
 
                                 // Create exclusion zone
                                 floatExclusions.Add({
-                                    Side = floatSide
+                                    Side = floatChild.style.Float
                                     Top = floatY
                                     Bottom = floatY + floatChild.height
-                                    Width = floatChild.width + floatMargin.Left + floatMargin.Right
+                                    Width = outerWidth
                                 })
 
                             // Calculate minimum available width (worst case with all floats active)
                             let floatExclusionList = floatExclusions |> List.ofSeq
-                            let (minAvailWidth, leftOffset) = availableWidthWithFloats floatExclusionList childAvailWidth
-
-                            // Flatten inline content so words from nested elements flow together
-                            let flatNonFloat = flattenInlineContent nonFloatChildren
+                            let (minAvailWidth, _) = availableWidthWithFloats floatExclusionList inlineWidth
 
                             // Re-layout text nodes with float-adjusted width so they wrap properly
                             let relaidOutChildren =
@@ -4932,7 +5488,7 @@ let rec private layoutNodeInContext canonical projection
                             let (_, contentHeight, inlineItems) =
                                 let textAlignLast = TextLayout.parseTextAlignLastDir style.TextAlignLast (style.Direction = Some "rtl")
                                 layoutInlineFormattingContextWithFloatsAndLast
-                                    relaidOutChildren childAvailWidth inset textAlign textAlignLast
+                                    relaidOutChildren inlineWidth inset textAlign textAlignLast
                                     floatExclusionList
 
                             for item in inlineItems do
@@ -4940,9 +5496,8 @@ let rec private layoutNodeInContext canonical projection
 
                             // Container height must encompass floats
                             let floatMaxY = floatExclusions |> Seq.map (fun f -> f.Bottom) |> Seq.fold max 0.0
-                            let finalHeight = max contentHeight floatMaxY
-                            let cWidth = childAvailWidth + inset.Left + inset.Right
-                            (cWidth, finalHeight, positionedItems |> List.ofSeq)
+                            let cWidth = inlineWidth + inset.Left + inset.Right
+                            (cWidth, max contentHeight (floatMaxY + inset.Bottom), positionedItems |> List.ofSeq)
                         else
                         // Block layout (vertical stacking) with float support and margin collapse
                         let mutable y = inset.Top
@@ -5334,8 +5889,8 @@ let rec private layoutNodeInContext canonical projection
                                 // out onto the root lost it (the viewport places the root at 0), so
                                 // body > first-child margin-top vanished.
                                 let isRootElement = ancestors.IsEmpty && siblingCtx.IsNone
-                                let parentCollapsesTop = not isRootElement && canCollapseTopMargin padding border style
-                                let parentCollapsesBottom = not isRootElement && canCollapseBottomMargin padding border style
+                                let parentCollapsesTop =
+                                    not (isRootElement || blockifyAsFlexGridItem) && canCollapseTopMargin padding border style
                                 let childSelfCollapses = canSelfCollapseEmptyBlockMargins childBox
                                 let childTopMargin =
                                     if childSelfCollapses then collapseMargins childMargin.Top childMargin.Bottom
@@ -5486,7 +6041,7 @@ let rec private layoutNodeInContext canonical projection
                         // transfer both positive and negative margins out; leaving a negative
                         // bottom margin inside the height makes following siblings overlap too far.
                         let parentCollapsesBottom =
-                            not (ancestors.IsEmpty && siblingCtx.IsNone) && canCollapseBottomMargin padding border style
+                            not (blockifyAsFlexGridItem || (ancestors.IsEmpty && siblingCtx.IsNone)) && canCollapseBottomMargin padding border style
                         let adjustedY =
                             if parentCollapsesBottom then
                                 y - prevMarginBottom  // Last child's margin collapses with parent
@@ -5506,20 +6061,56 @@ let rec private layoutNodeInContext canonical projection
 
             let contentWidth = contentWidth + scrollbarGutterReserve
 
-            // SVG geometry accepts CSS lengths: width="1em" is not one pixel.
             let parseAttrFloat (name: string) : float option =
                 attrs.TryFind name |> Option.bind (fun s ->
-                    if tag = "svg" then
-                        let basis = if name = "height" then ctx.ContainingHeight else Some availWidth
-                        Units.resolveWithPercentageBase basis { ctx with FontSize = style.FontSize } (CssParser.parseValue s)
-                    else
-                        let s = s.TrimEnd('p', 'x', 'e', 'm', '%')
-                        try Some (float s) with _ -> None)
+                    let s = s.TrimEnd('p', 'x', 'e', 'm', '%')
+                    try Some (float s) with _ -> None)
+
+            let horizontalEdges = padding.Left + padding.Right + borderH
+            let verticalEdges = padding.Top + padding.Bottom + borderV
+            let declaredRatioWidth h rw rh =
+                if style.BoxModel.BoxSizing = ContentBox then h * rw / rh + horizontalEdges
+                else max horizontalEdges (h * rw / rh)
+            let contentHeightFromCss h =
+                if style.BoxModel.BoxSizing = ContentBox then h else max 0.0 (h - verticalEdges)
+            let svgNaturalWidth, svgNaturalHeight =
+                if tag = "svg" && (style.Width.IsNone || style.Height.IsNone) then
+                    let dimension name =
+                        attrs.TryFind name
+                        |> Option.bind (fun value -> Units.resolveWithPercentageBase None childCtx (CssParser.parseValue value))
+                    dimension "width", dimension "height"
+                else None, None
+            let svgNaturalRatio () =
+                match svgNaturalWidth, svgNaturalHeight with
+                | Some w, Some h when w > 0.0 && h > 0.0 -> Some (w, h)
+                | _ ->
+                    match attrs.TryFind "viewBox" |> Option.bind Browser.Svg.parseViewBox with
+                    | Some vb when vb.Width > 0.0 && vb.Height > 0.0 -> Some (vb.Width, vb.Height)
+                    | _ -> None
+            let videoWidth, videoHeight =
+                if tag = "video" then parseAttrFloat "width", parseAttrFloat "height"
+                else None, None
+            let videoAutoWidth = assignedWidthReference.IsNone && style.Width.IsNone && videoWidth.IsNone
+            let videoAutoHeight = assignedHeight.IsNone && style.Height.IsNone && videoHeight.IsNone
+            let videoSize =
+                if tag <> "video" || not (videoAutoWidth || videoAutoHeight) then None
+                else
+                    match ResourceStore.videoSize node.id with
+                    | Some _ as size -> size
+                    | None ->
+                        match attrs.TryFind "poster" with
+                        | Some url when url <> "" ->
+                            let size = ResourceStore.imageSizeForLayout url node
+                            if size.IsNone && ResourceStore.needsIntrinsicDirtyRetry node then
+                                imagesAwaitingSize <- (node, url) :: imagesAwaitingSize
+                            size
+                        | _ -> None
 
             // Calculate final width based on box-sizing
             // SVG, iframe, and input elements get intrinsic size from width/height attributes
             let rawWidth =
-                if tag = "input" then
+                if assignedWidthReference.IsSome then availWidth
+                elif tag = "input" then
                     let inputType = attrs.TryFind "type" |> Option.defaultValue "text" |> fun t -> t.ToLowerInvariant()
                     match style.Width with
                     | Some w ->
@@ -5577,18 +6168,31 @@ let rec private layoutNodeInContext canonical projection
                     | None ->
                         173.0 + padding.Left + padding.Right + borderH
                 elif tag = "svg" then
-                    // CSS width first, then HTML attribute, then 300x150 default.
-                    // SVG is a replaced element — its intrinsic size shouldn't
-                    // come from content (children like <symbol>/<defs> would
-                    // otherwise inflate the box to hundreds of pixels for an
-                    // invisible icon-defs container).
+                    // SVG dimensions are presentation hints, but still supply intrinsic
+                    // dimensions when the winning CSS requests auto sizing.
                     match style.Width with
                     | Some w ->
-                        match style.BoxModel.BoxSizing with
-                        | ContentBox -> w + padding.Left + padding.Right + borderH
-                        | BorderBox -> w
+                        if style.BoxModel.BoxSizing = ContentBox then w + horizontalEdges else w
                     | None ->
-                        parseAttrFloat "width" |> Option.defaultValue 300.0
+                        match style.Height, style.AspectRatio with
+                        | Some h, Some (rw, rh) -> declaredRatioWidth h rw rh
+                        | cssHeight, _ ->
+                            let givenHeight = cssHeight |> Option.map contentHeightFromCss |> Option.orElse svgNaturalHeight
+                            let contentWidth =
+                                match givenHeight with
+                                | Some h ->
+                                    match svgNaturalRatio () with
+                                    | Some (rw, rh) -> h * rw / rh
+                                    | None -> svgNaturalWidth |> Option.defaultValue 300.0
+                                | None ->
+                                    match svgNaturalWidth with
+                                    | Some w -> w
+                                    // A viewBox supplies a ratio, not a natural size.
+                                    // Fit the definite containing width, as for an
+                                    // outer SVG in a fixed-width icon wrapper.
+                                    | None when ownWidth < 50000.0 && (svgNaturalRatio ()).IsSome -> ownWidth
+                                    | None -> 300.0
+                            contentWidth + horizontalEdges
                 elif tag = "iframe" then
                     // HTML5 spec default for iframe: 300x150
                     // Check CSS width first, then attribute, then default
@@ -5602,12 +6206,13 @@ let rec private layoutNodeInContext canonical projection
                         attrWidth + padding.Left + padding.Right + borderH
                 elif tag = "img" then
                     // HTML5 spec: replaced element with intrinsic size from attributes
-                    match style.Width with
-                    | Some w ->
+                    match style.Width, style.Height, style.AspectRatio with
+                    | Some w, _, _ ->
                         match style.BoxModel.BoxSizing with
                         | ContentBox -> w + padding.Left + padding.Right + borderH
                         | BorderBox -> w
-                    | None ->
+                    | None, Some h, Some (rw, rh) -> declaredRatioWidth h rw rh
+                    | None, _, _ ->
                         // Check for percentage width (e.g., width="100%")
                         match attrs.TryFind "width" with
                         | Some s when s.TrimEnd().EndsWith("%") ->
@@ -5644,12 +6249,7 @@ let rec private layoutNodeInContext canonical projection
                                                 else (int (System.Math.Round(float nw / density)), int (System.Math.Round(float nh / density))))
                                         | _ -> None
                                     let givenHeight =
-                                        match style.Height with
-                                        | Some h ->
-                                            match style.BoxModel.BoxSizing with
-                                            | ContentBox -> Some h
-                                            | BorderBox -> Some (h - padding.Top - padding.Bottom - borderV)
-                                        | None -> parseAttrFloat "height"
+                                        style.Height |> Option.map contentHeightFromCss |> Option.orElseWith (fun () -> parseAttrFloat "height")
                                     match natural, givenHeight with
                                     | Some (nw, nh), Some h when nw > 0 && nh > 0 -> h * float nw / float nh
                                     | Some (nw, _), None when nw > 0 -> float nw
@@ -5664,14 +6264,32 @@ let rec private layoutNodeInContext canonical projection
                     | None ->
                         let (mw, _) = Browser.MathLayout.measure node style
                         mw + padding.Left + padding.Right + borderH
-                elif tag = "canvas" || tag = "video" then
+                elif tag = "video" then
+                    match style.Width, videoWidth with
+                    | Some w, _ -> if style.BoxModel.BoxSizing = ContentBox then w + horizontalEdges else w
+                    | None, Some w -> w + horizontalEdges
+                    | _ ->
+                        let givenHeight =
+                            match assignedHeight with ValueSome h -> Some (max 0.0 (h - verticalEdges)) | ValueNone -> None
+                        let givenHeight = givenHeight |> Option.orElseWith (fun () -> style.Height |> Option.map contentHeightFromCss)
+                        let givenHeight = givenHeight |> Option.orElse videoHeight
+                        match style.Height, style.AspectRatio with
+                        | Some h, Some (rw, rh) -> declaredRatioWidth h rw rh
+                        | _ ->
+                            let naturalWidth =
+                                match videoSize, givenHeight with
+                                | Some (w, h), Some usedHeight when h > 0 -> usedHeight * float w / float h
+                                | Some (w, _), _ -> float w
+                                | _ -> 300.0
+                            naturalWidth + horizontalEdges
+                elif tag = "canvas" then
                     match style.Width with
                     | Some w ->
                         match style.BoxModel.BoxSizing with
                         | ContentBox -> w + padding.Left + padding.Right + borderH
                         | BorderBox -> w
                     | None ->
-                        let attrWidth = parseAttrFloat "width" |> Option.defaultValue 300.0
+                        let attrWidth = float (CanvasBacking.parseDimension 300L (Map.tryFind "width" attrs))
                         attrWidth + padding.Left + padding.Right + borderH
                 else
                     match style.Width with
@@ -5745,7 +6363,8 @@ let rec private layoutNodeInContext canonical projection
             // Calculate final height based on box-sizing and aspect-ratio
             // SVG, iframe, and input elements get intrinsic size from width/height attributes
             let rawHeight =
-                if tag = "input" then
+                if assignedHeight.IsSome then assignedHeight.Value
+                elif tag = "input" then
                     let inputType = attrs.TryFind "type" |> Option.defaultValue "text" |> fun t -> t.ToLowerInvariant()
                     match style.Height with
                     | Some h ->
@@ -5793,30 +6412,21 @@ let rec private layoutNodeInContext canonical projection
                             let selectHeight = style.FontSize * 1.5 + 4.0
                             selectHeight + padding.Top + padding.Bottom + borderV
                 elif tag = "svg" then
-                    // CSS height first, then derive from the intrinsic aspect ratio
-                    // applied to the used width (so a square-viewBox SVG sized by
-                    // width alone stays square instead of stretching to the 150
-                    // default). Ratio: width+height attrs if both present, else the
-                    // viewBox dimensions. (see SVG sizing note above — don't measure children).
                     match style.Height with
                     | Some h ->
-                        match style.BoxModel.BoxSizing with
-                        | ContentBox -> h + padding.Top + padding.Bottom + borderV
-                        | BorderBox -> h
+                        if style.BoxModel.BoxSizing = ContentBox then h + verticalEdges else h
                     | None ->
-                        let contentW = width - padding.Left - padding.Right - borderH
-                        let ratio =
-                            match parseAttrFloat "width", parseAttrFloat "height" with
-                            | Some aw, Some ah when aw > 0.0 && ah > 0.0 -> Some (aw, ah)
-                            | _ ->
-                                match attrs.TryFind "viewBox" |> Option.bind Browser.Svg.parseViewBox with
-                                | Some vb when vb.Width > 0.0 && vb.Height > 0.0 -> Some (vb.Width, vb.Height)
-                                | _ -> None
-                        let contentH =
-                            match ratio with
-                            | Some (rw, rh) -> contentW * rh / rw
-                            | None -> parseAttrFloat "height" |> Option.defaultValue 150.0
-                        contentH + padding.Top + padding.Bottom + borderV
+                        let contentWidth = max 0.0 (width - horizontalEdges)
+                        match style.AspectRatio with
+                        | Some (rw, rh) ->
+                            if style.BoxModel.BoxSizing = ContentBox then contentWidth * rh / rw + verticalEdges
+                            else max verticalEdges (width * rh / rw)
+                        | None ->
+                            let contentHeight =
+                                match svgNaturalRatio () with
+                                | Some (rw, rh) -> contentWidth * rh / rw
+                                | None -> svgNaturalHeight |> Option.defaultValue 150.0
+                            contentHeight + verticalEdges
                 elif tag = "iframe" then
                     // HTML5 spec default for iframe: 300x150
                     // Check CSS height first, then attribute, then default
@@ -5881,14 +6491,27 @@ let rec private layoutNodeInContext canonical projection
                     | None ->
                         let (_, mh) = Browser.MathLayout.measure node style
                         mh + padding.Top + padding.Bottom + borderV
-                elif tag = "canvas" || tag = "video" then
+                elif tag = "video" then
+                    match style.Height, videoHeight, style.AspectRatio with
+                    | Some h, _, _ -> if style.BoxModel.BoxSizing = ContentBox then h + verticalEdges else h
+                    | None, Some h, _ -> h + verticalEdges
+                    | None, None, Some (rw, rh) ->
+                        if style.BoxModel.BoxSizing = ContentBox then max 0.0 (width - horizontalEdges) * rh / rw + verticalEdges
+                        else max verticalEdges (width * rh / rw)
+                    | _ ->
+                        let contentHeight =
+                            match videoSize with
+                            | Some (w, h) when w > 0 -> max 0.0 (width - horizontalEdges) * float h / float w
+                            | _ -> 150.0
+                        contentHeight + verticalEdges
+                elif tag = "canvas" then
                     match style.Height with
                     | Some h ->
                         match style.BoxModel.BoxSizing with
                         | ContentBox -> h + padding.Top + padding.Bottom + borderV
                         | BorderBox -> h
                     | None ->
-                        let attrHeight = parseAttrFloat "height" |> Option.defaultValue 150.0
+                        let attrHeight = float (CanvasBacking.parseDimension 150L (Map.tryFind "height" attrs))
                         attrHeight + padding.Top + padding.Bottom + borderV
                 elif tag = "ruby" then
                     // Ruby needs extra height for annotation (furigana)
@@ -5899,16 +6522,11 @@ let rec private layoutNodeInContext canonical projection
                 else
                     match style.Height with
                     | Some h ->
-                        let specH =
-                            match style.BoxModel.BoxSizing with
-                            | ContentBox -> h + padding.Top + padding.Bottom + borderV
-                            | BorderBox -> h
-                        // With overflow:visible (default), content overflows the box.
-                        // Use max(specifiedHeight, contentHeight) so overflow propagates
-                        // to ancestors (important for scrolling on html/body with height:100%).
-                        let overflowY = style.OverflowY |> Option.defaultValue Visible
-                        if overflowY = Visible then max specH contentHeight
-                        else specH
+                        // Visible overflow contributes to scrollable extents, not the box's
+                        // used height or the placement of normal-flow siblings.
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> h + verticalEdges
+                        | BorderBox -> h
                     | None ->
                         match style.HeightKeyword with
                         // Approximate intrinsic block sizes from the measured content height.
@@ -5927,10 +6545,14 @@ let rec private layoutNodeInContext canonical projection
 
             // Apply min/max height constraints
             let height =
-                let minH = style.BoxModel.MinHeight |> Option.defaultValue 0.0
-                let maxH = style.BoxModel.MaxHeight |> Option.defaultValue System.Double.MaxValue
-                // max(minH, min(maxH, h)) — min-height wins when min > max (CSS 2.1 §10.4)
-                rawHeight |> min maxH |> max minH
+                match assignedHeight with
+                | ValueSome h -> h
+                | ValueNone ->
+                    let minH = style.BoxModel.MinHeight |> Option.defaultValue 0.0
+                    let maxH = style.BoxModel.MaxHeight |> Option.defaultValue System.Double.MaxValue
+                    // max(minH, min(maxH, h)) — min-height wins when min > max (CSS 2.1 §10.4)
+                    // A border-box size smaller than its edges floors the content box at zero.
+                    max verticalEdges (rawHeight |> min maxH |> max minH)
 
             // Restore container stack after laying out children
             if isContainer then
@@ -5939,8 +6561,8 @@ let rec private layoutNodeInContext canonical projection
             // Carry any margin transferred out by parent/child collapse on the outer box, so the
             // parent positions this block by the collapsed margin (no-op when unchanged).
             let outerStyle =
-                if outerMarginTop = style.BoxModel.Margin.Top && outerMarginBottom = style.BoxModel.Margin.Bottom then style
-                else { style with BoxModel = { style.BoxModel with Margin = { style.BoxModel.Margin with Top = outerMarginTop; Bottom = outerMarginBottom } } }
+                if outerMarginTop = style.BoxModel.Margin.Top && outerMarginBottom = style.BoxModel.Margin.Bottom then cascadedStyle
+                else { cascadedStyle with BoxModel = { style.BoxModel with Margin = { style.BoxModel.Margin with Top = outerMarginTop; Bottom = outerMarginBottom } } }
             let box = {
                 nodeId = node.id; tag = tag; text = None; attrs = attrs
                 computed = computedMap
@@ -5949,7 +6571,7 @@ let rec private layoutNodeInContext canonical projection
                 textPaint = NoText
             }
             // Cache stores with recomputed=false (for future cache hits)
-            let entry = cacheEntry box computedMap parentComputed stylesheet availWidth blockifyAsFlexGridItem ctx
+            let entry = cacheEntry box computedMap parentComputed stylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
             (box, storeCacheEntry node.id entry cache)
 
 /// Selectors make an element's style depend on other nodes than itself and its ancestors. For each
@@ -6043,7 +6665,9 @@ and private markSelectorDependentsOfChanges (stats: LayoutStats) (siblings: Casc
 /// Lay out `node`, marking a changed subtree for the calls below it.
 and private layoutIncrementalWithBidi canonical projection
     (node: DomNode)
+    (assignedWidthReference: float option)
     (availWidth: float)
+    (assignedHeight: float voption)
     (parentComputed: Map<string, Value>)
     (stylesheet: StyleSheet)
     (ctx: Units.Context)
@@ -6055,7 +6679,7 @@ and private layoutIncrementalWithBidi canonical projection
     (ancestors: Dom.Element list)
     (precedingSiblings: Dom.Element list)
     (followingSiblings: Dom.Element list)
-    (ancestorSibCtxs: Cascade.SiblingContext option list)
+    (ancestorSibCtxs: Cascade.AncestorSiblings list)
     (blockifyAsFlexGridItem: bool)
     (bidiOverrideContext: (bool * string option) option) : MLayoutBox * LayoutCache =
     let outer = styleInvalidated
@@ -6064,7 +6688,7 @@ and private layoutIncrementalWithBidi canonical projection
         styleInvalidated <- true
     let result =
         layoutNodeInContext canonical projection
-            node availWidth parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
+            node assignedWidthReference availWidth assignedHeight parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
             ancestors precedingSiblings followingSiblings ancestorSibCtxs blockifyAsFlexGridItem bidiOverrideContext
     styleInvalidated <- outer
     result
@@ -6168,14 +6792,14 @@ let layoutIncremental
     (ancestors: Dom.Element list)
     (precedingSiblings: Dom.Element list)
     (followingSiblings: Dom.Element list)
-    (ancestorSibCtxs: Cascade.SiblingContext option list) : MLayoutBox * LayoutCache =
+    (ancestorSibCtxs: Cascade.AncestorSiblings list) : MLayoutBox * LayoutCache =
     if siblingCtx.IsNone && ancestors.IsEmpty && precedingSiblings.IsEmpty && followingSiblings.IsEmpty && ancestorSibCtxs.IsEmpty then
         docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
     prepareLayoutChanges node stylesheet cache stats
     styleInvalidated <- false
     layoutPass <- layoutPass + 1
     layoutIncrementalWithBidi false (selectorProjection stylesheet)
-        node availWidth parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
+        node None availWidth ValueNone parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
         ancestors precedingSiblings followingSiblings ancestorSibCtxs false None
 
 let private rootMatchContextForMetrics =
@@ -6234,7 +6858,8 @@ let layoutRoot
             ViewportHeight = viewportHeight
             RootFontSize = rootFontSize
             RootLineHeight = rootLineHeight
-            ContainingHeight = Some viewportHeight }
+            ContainingHeight = Some viewportHeight
+            PositionedContainingSize = ValueSome (Some viewportWidth, Some viewportHeight) }
     let (layoutBox, newCache) = layoutIncremental root viewportWidth Map.empty stylesheet rootCtx cache stats None None None [] [] [] []
 
     // Second pass: position absolute/fixed elements
@@ -6313,12 +6938,13 @@ let layoutViewportPass pass
             ViewportHeight = viewportHeight
             RootFontSize = rootFontSize
             RootLineHeight = rootLineHeight
-            ContainingHeight = Some viewportHeight }
+            ContainingHeight = Some viewportHeight
+            PositionedContainingSize = ValueSome (Some availableWidth, Some viewportHeight) }
     if pass <> ScrollbarCommit then prepareLayoutChanges root stylesheet layoutCache stats
     styleInvalidated <- false
     layoutPass <- layoutPass + 1
     let (layoutBox, newLayoutCache) =
-        layoutIncrementalWithBidi true (selectorProjection stylesheet) root availableWidth Map.empty stylesheet rootCtx layoutCache stats None
+        layoutIncrementalWithBidi true (selectorProjection stylesheet) root None availableWidth ValueNone Map.empty stylesheet rootCtx layoutCache stats None
             (Some indexed) (Some styleCache) [] [] [] [] false None
     let flowMs = phase()
 

@@ -69,7 +69,8 @@ module StartLog =
 let private queryNames =
     dict [ 1, "resolve-url"; 2, "fetch-resource"; 7, "poll-image"; 9, "load-font-face"; 10, "media-create"
            11, "media-load"; 12, "media-play"; 13, "media-pause"; 14, "media-attach"; 15, "script-ready"; 16, "media-events"
-           17, "location"; 18, "match-media"; 19, "font-match"; 20, "font-face-bytes"; 21, "font-catalog" ]
+           17, "location"; 18, "match-media"; 19, "font-match"; 20, "font-face-bytes"; 21, "font-catalog"
+           24, "media-state"; 25, "media-loop"; 26, "media-unload" ]
 let private nativeNames =
     dict [ 2, "read-resource"; 3, "fetch"; 4, "poll"; 5, "socket-connect"; 6, "socket-send"; 7, "socket-close"
            8, "rtc"; 9, "media"; 10, "socket-reset"; 11, "reset-world" ]
@@ -219,14 +220,11 @@ module Child =
         | 1, 8 -> "worker.vm.frame.resources"
         | 1, 10 -> "worker.vm.frame.resources"
         | 10, 2 -> "worker.vm.frame.layout-reuse"
-        | 3, 10 -> "worker.vm.frame.settle-round"
         | 8, 2 -> "worker.vm.frame.style-layout"
-        | 3, 8 -> "worker.vm.frame.settle-round"
-        | 3, 9 -> "worker.vm.frame.settle-check"
+        | 3, 9 -> "worker.vm.frame.readiness"
         | _, 11 -> "worker.vm.frame.settle-selective-image-layout"
         | _, 12 -> "worker.vm.frame.settle-full-resource-layout"
         | (11 | 12), 1 -> "worker.vm.frame.resources"
-        | (11 | 12), 8 -> "worker.vm.frame.settle-round"
         | 9, 4 -> "worker.vm.frame.serialize"
         | 4, JitBodyReturned -> "worker.vm.frame.commit"
         | 6, JitBodyReturned -> "worker.vm.input.microtasks"
