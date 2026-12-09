@@ -3003,6 +3003,11 @@ let runAll () =
         "var a = Symbol('a'); var b = Symbol.for('b'); var b2 = Symbol.for('b'); var u = Symbol(undefined); var n = Symbol(null); var obj = {}; obj[a] = 7; obj[Symbol.iterator] = 9; typeof a + ':' + a.toString() + ':' + a.description + ':' + Symbol.keyFor(b) + ':' + (b === b2) + ':' + (Symbol.keyFor(a) === undefined) + ':' + u.toString() + ':' + n.description + ':' + obj[a] + ':' + obj[Symbol.iterator] + ':' + Object.getOwnPropertySymbols(obj).length + ':' + Symbol.prototype[Symbol.toStringTag]"
         "symbol:Symbol(a):a:b:true:true:Symbol():null:7:9:2:Symbol"
 
+    // Lit's finalize() stores `this[finalized] = true` on the class and tests hasOwnProperty.
+    testStrictBaselineV4 "strict v4 computed-key store on a function is an own property"
+        "var k = 'fin'; var F = function () {}; F[k] = 1; class C {} C[k] = 2; class D extends C {} D[k] = 3; var A = () => 0; A['a' + 'b'] = 4; [F.hasOwnProperty(k), Object.prototype.hasOwnProperty.call(C, 'fin'), D.hasOwnProperty('fin'), C.fin, A.hasOwnProperty('ab'), ('fin' in D), Object.getOwnPropertyDescriptor(F, 'fin').value, F.propertyIsEnumerable('fin')].join(':')"
+        "true:true:true:2:true:true:1:true"
+
     testStrictBaselineV4 "strict v4 URI globals stay jit-owned"
         "var e = String.fromCharCode(233); var encoded = encodeURIComponent('a b/?' + e); var decoded = decodeURIComponent('a%20b%2F%3F%C3%A9'); var uri = encodeURI('https://x.test/a b?x=1&y=' + e + '#z'); var duri = decodeURI('https://x.test/a%20b?x=1%26y=2#z'); encoded + '|' + decoded.slice(0, 5) + ':' + decoded.charCodeAt(5) + '|' + uri + '|' + duri + '|' + encodeURIComponent()"
         "a%20b%2F%3F%C3%A9|a b/?:233|https://x.test/a%20b?x=1&y=%C3%A9#z|https://x.test/a b?x=1%26y=2#z|undefined"
