@@ -1784,6 +1784,47 @@ let layoutInlineFormattingContextWithLast
     : float * float * MLayoutBox list =
     layoutInlineFormattingContextWithFloatsAndLast children availWidth padding textAlign textAlignLast []
 
+/// An inline run whose flattening exposed block-level boxes (block-in-inline, CSS 2.1 §9.2.1.1):
+/// the inline content around each block makes line boxes of its own and the block sits between
+/// them. Laid out as inline items, each block (full width, often empty) filled a line of its own:
+/// reddit's 13 empty partials made 273px of blank page.
+let layoutInlineRunWithBlocks
+    (flat: MLayoutBox list)
+    (availWidth: float)
+    (padding: BoxModel.Sides<float>)
+    (textAlign: TextLayout.TextAlign)
+    (textAlignLast: TextLayout.TextAlign option)
+    : float * float * MLayoutBox list =
+    let isBlockInRun (c: MLayoutBox) =
+        c.tag <> "text" && not (isInlineLevel c)
+        && c.style.Position <> Absolute && c.style.Position <> Fixed && c.style.Display <> DisplayNone
+    if not (List.exists isBlockInRun flat) then
+        layoutInlineFormattingContextWithLast flat availWidth padding textAlign textAlignLast
+    else
+        let items = ResizeArray<MLayoutBox>()
+        let run = ResizeArray<MLayoutBox>()
+        let mutable y = padding.Top
+        let mutable maxWidth = 0.0
+        let linePadding = { padding with Top = 0.0; Bottom = 0.0 }
+        let flush () =
+            if run.Count > 0 then
+                let (w, h, placed) = layoutInlineFormattingContextWithLast (List.ofSeq run) availWidth linePadding textAlign textAlignLast
+                for item in placed do items.Add({ item with y = item.y + y })
+                y <- y + h
+                maxWidth <- max maxWidth w
+                run.Clear()
+        for c in flat do
+            if isBlockInRun c then
+                flush ()
+                let m = c.style.BoxModel.Margin
+                y <- y + m.Top
+                items.Add({ c with x = padding.Left + m.Left; y = y })
+                y <- y + c.height + m.Bottom
+                maxWidth <- max maxWidth (padding.Left + m.Left + c.width + m.Right + padding.Right)
+            else run.Add c
+        flush ()
+        (maxWidth, y + padding.Bottom, List.ofSeq items)
+
 let private absolutePercentage (child: MLayoutBox) property basis =
     match Map.tryFind property child.computed with
     | Some (Length (pct, "%")) -> Some (basis * pct / 100.0)
@@ -5358,7 +5399,7 @@ let rec private layoutNodeInContext canonical projection
                                 let flatRun = flattenInlineContent (currentInlineRun |> List.ofSeq)
                                 let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
                                 let textAlignLast = TextLayout.parseTextAlignLastDir style.TextAlignLast (style.Direction = Some "rtl")
-                                let (_, rh, rChildren) = layoutInlineFormattingContextWithLast flatRun childAvailWidth { BoxModel.Sides.Top = 0.0; Bottom = 0.0; Left = inset.Left; Right = inset.Right } textAlign textAlignLast
+                                let (_, rh, rChildren) = layoutInlineRunWithBlocks flatRun childAvailWidth { BoxModel.Sides.Top = 0.0; Bottom = 0.0; Left = inset.Left; Right = inset.Right } textAlign textAlignLast
                                 for rc in rChildren do
                                     positionedItems.Add({ rc with y = rc.y + y })
                                 y <- y + rh
@@ -5846,7 +5887,7 @@ let rec private layoutNodeInContext canonical projection
                             let prevY = y
                             let (anonWidth, anonHeight, anonItems) =
                                 let textAlignLast = TextLayout.parseTextAlignLastDir style.TextAlignLast (style.Direction = Some "rtl")
-                                layoutInlineFormattingContextWithLast flatChildren childAvailWidth zeroPad textAlign textAlignLast
+                                layoutInlineRunWithBlocks flatChildren childAvailWidth zeroPad textAlign textAlignLast
                             // Position inline items at current Y
                             for item in anonItems do
                                 let positioned = { item with x = item.x + inset.Left; y = item.y + y }
