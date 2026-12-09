@@ -1635,6 +1635,31 @@ let buildLineBoxes (children: MLayoutBox list) (availWidth: float) (textAlign: T
     let linesWithPos = buildLineBoxesWithFloats children availWidth 0.0 [] textAlign
     linesWithPos |> List.map (fun lwp -> lwp.LineBox)
 
+/// Content that makes no line box of its own (CSS 2 §9.4.2): collapsible white space and
+/// non-replaced inline elements with no horizontal margin, border or padding holding only such
+/// content. A run of nothing else is zero-height: `<span></span>` before a block was a whole
+/// empty line (reddit's fixed header sat 18px low).
+let rec private isPhantomInline (box: MLayoutBox) : bool =
+    if box.tag = "text" then
+        isWhitespaceOnly box
+        // flattenInlineContent's spacer for an inline's margin, border and padding
+        && not (box.text = Some "" && box.width <> 0.0)
+        && (match box.style.WhiteSpace with
+            | None | Some "normal" | Some "nowrap" -> true
+            | Some _ -> false)
+    else
+        let bm = box.style.BoxModel
+        box.style.Display = Inline
+        && box.tag <> "br" && box.tag <> "pseudo" && box.tag <> "wbr"
+        && not (isReplacedTag box.tag)
+        && box.style.Position <> Absolute && box.style.Position <> Fixed
+        && box.style.Float = FloatNone
+        && box.text.IsNone
+        && bm.Margin.Left = 0.0 && bm.Margin.Right = 0.0
+        && bm.Padding.Left = 0.0 && bm.Padding.Right = 0.0
+        && bm.Border.Left.Width = 0.0 && bm.Border.Right.Width = 0.0
+        && List.forall isPhantomInline box.children
+
 let layoutInlineFormattingContextWithFloatsAndLast
     (children: MLayoutBox list)
     (availWidth: float)
@@ -1718,7 +1743,9 @@ let layoutInlineFormattingContextWithFloatsAndLast
         maxWidth <- max maxWidth (line.Width + leftOffset)
 
     let contentWidth = maxWidth + padding.Left + padding.Right
-    let contentHeight = maxY + padding.Bottom
+    let contentHeight =
+        if not children.IsEmpty && List.forall isPhantomInline children then padding.Top + padding.Bottom
+        else maxY + padding.Bottom
     (contentWidth, contentHeight, positionedItems |> List.ofSeq)
 
 /// Layout inline formatting context with float exclusions, returning positioned children and dimensions
@@ -2810,6 +2837,13 @@ let rec private layoutNodeInContext canonical projection
                         | BorderBox -> w - padding.Left - padding.Right - borderH
                     | None, None ->
                         match style.Position with
+                        // left and right both set: the width is what the containing block leaves
+                        // (CSS 2 §10.3.7), and a fixed box's containing block is the viewport, known
+                        // now. Laying it out shrink-to-fit and widening it afterwards left its
+                        // block children at their max-content width (reddit's header).
+                        | Fixed when style.Left.IsSome && style.Right.IsSome ->
+                            max 0.0 (ctx.ViewportWidth - style.Left.Value - style.Right.Value
+                                     - margin.Left - margin.Right - padding.Left - padding.Right - borderH)
                         | Absolute | Fixed -> 100000.0  // Shrink-to-fit
                         // A <button>'s auto width is fit-content whatever its display (HTML
                         // rendering, "the button element"): a display:flex button lays out its
@@ -4153,7 +4187,11 @@ let rec private layoutNodeInContext canonical projection
                             | _ -> false
                         let itemStyle = childBox.style
                         let autoWidth = itemStyle.Width.IsNone && itemStyle.WidthKeyword.IsNone && not relativeWidth
-                        let stretch = itemJustify = AlignStretch && autoWidth
+                        // Auto margins take the free space before alignment (CSS Grid §11.2): an
+                        // item with one does not stretch, and its margins place it.
+                        let autoMarginLeft = itemStyle.BoxModel.MarginLeftAuto
+                        let autoMarginRight = itemStyle.BoxModel.MarginRightAuto
+                        let stretch = itemJustify = AlignStretch && autoWidth && not (autoMarginLeft || autoMarginRight)
                         let fit =
                             itemStyle.WidthKeyword = Some Style.FitContent
                             || (autoWidth && not stretch && childBox.tag <> "text" && not (isReplacedTag childBox.tag))
@@ -4222,6 +4260,10 @@ let rec private layoutNodeInContext canonical projection
                             elif autoWidth && not fit then min childBox.width availableBorderWidth
                             else childBox.width
                         let xOffset =
+                            if autoMarginLeft && autoMarginRight then max 0.0 ((availableBorderWidth - itemWidth) / 2.0)
+                            elif autoMarginLeft then max 0.0 (availableBorderWidth - itemWidth)
+                            elif autoMarginRight then 0.0
+                            else
                             match itemJustify with
                             | AlignCenter -> max 0.0 ((availableBorderWidth - itemWidth) / 2.0)
                             | AlignFlexEnd -> max 0.0 (availableBorderWidth - itemWidth)

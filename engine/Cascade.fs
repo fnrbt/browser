@@ -5991,7 +5991,11 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     let marginRightAuto = isAutoMargin mr
     let marginTopAuto = isAutoMargin mt
     let marginBottomAuto = isAutoMargin mb
-    let margin = sideLengths "margin" mt mr mb ml
+    // An auto side is 0 here (layout resolves it through the *Auto flags), not "unset": the
+    // fallback to the margin shorthand would bring back an overridden value (body{margin:0 auto}
+    // keeping the UA's 8px).
+    let zeroIfAuto v = if isAutoMargin v then Some (Length (0.0, "px")) else v
+    let margin = sideLengths "margin" (zeroIfAuto mt) (zeroIfAuto mr) (zeroIfAuto mb) (zeroIfAuto ml)
 
     // Parse per-side borders
     let parseBorderStyle value =
