@@ -2777,6 +2777,20 @@ let private testDeclarativeShadowRoot () =
             })()"""
         value = "true|in|1|20|block|true|0|true|true|0", value)
 
+let private testModuleTopLevelAwait () =
+    test "Module script: top-level await of a pending promise resumes the module, also inside try" (fun () ->
+        // A pending top-level await used to end the module; inside try it killed the worker.
+        let html = """<html><body><script type="module">
+            window.tla = 'start';
+            try { await new Promise(function (r) { queueMicrotask(function () { r('later'); }); }); window.tla += '|try'; }
+            catch (e) { window.tla += '|caught ' + e; }
+            for await (const x of [Promise.resolve(1), 2]) window.tla += '|' + x;
+            window.tla += '|end';
+            </script></body></html>"""
+        OnVm.openPage 400 300 "https://example.test/" html
+        let value = pageEvalString "String(window.tla)"
+        value = "start|try|1|2|end", value)
+
 let private testModernDomSyncTextBufferChainsOnly () =
     test "DOM queries and navigation preserve long Unicode inputs" (fun () ->
         let html = "<html><body><div id='root'></div></body></html>"
@@ -10413,6 +10427,7 @@ let runAll () =
     testTimerAndMicrotaskGlobalSurfaceOnly()
     testDomInternalSlotsAreHiddenOnly()
     testDeclarativeShadowRoot()
+    testModuleTopLevelAwait()
 
     printfn ""
     printfn "--- Keyboard Shortcuts ---"
