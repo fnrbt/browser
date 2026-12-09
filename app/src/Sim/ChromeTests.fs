@@ -2756,6 +2756,27 @@ let private testCustomElementDisableUpgradeTemplateSurfaceOnly () =
             })()"""
         value.StartsWith("true|true|"), value)
 
+let private testDeclarativeShadowRoot () =
+    test "Declarative shadow DOM: <template shadowrootmode> becomes the host's shadow root" (fun () ->
+        // Lit SSR and other server-rendered web components: the template is the host's shadow
+        // tree (its :host style applies), and the host's attachShadow takes the root over.
+        let html = """<html><body>
+            <x-a id="a"><template shadowrootmode="open"><style>:host{display:block;height:20px}</style><b>in</b></template><i>light</i></x-a>
+            <x-c id="c"><template shadowrootmode="closed"><b>closed</b></template></x-c>
+            <div id="t"><template><b>inert</b></template></div></body></html>"""
+        OnVm.openPage 400 300 "https://example.test/" html
+        let value =
+            pageEvalString """(function() {
+                var a = document.getElementById('a'), c = document.getElementById('c');
+                var parts = [!!a.shadowRoot, a.shadowRoot && a.shadowRoot.querySelector('b').textContent, a.children.length,
+                    a.getBoundingClientRect().height, getComputedStyle(a).display, c.shadowRoot === null, c.children.length,
+                    document.querySelector('#t template') !== null];
+                var again = a.attachShadow({mode: 'open'});
+                parts.push(again === a.shadowRoot, again.childNodes.length);
+                return parts.join('|');
+            })()"""
+        value = "true|in|1|20|block|true|0|true|true|0", value)
+
 let private testModernDomSyncTextBufferChainsOnly () =
     test "DOM queries and navigation preserve long Unicode inputs" (fun () ->
         let html = "<html><body><div id='root'></div></body></html>"
@@ -10391,6 +10412,7 @@ let runAll () =
     testSchedulerStyleTimerCallbackBudgetOnly()
     testTimerAndMicrotaskGlobalSurfaceOnly()
     testDomInternalSlotsAreHiddenOnly()
+    testDeclarativeShadowRoot()
 
     printfn ""
     printfn "--- Keyboard Shortcuts ---"

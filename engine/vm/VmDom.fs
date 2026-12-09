@@ -560,12 +560,34 @@ let createOperations (ctx: Context) : JsValue =
                              | None -> false))
     add "attachShadow" 2 (fun args ->
         let host = element ctx args 0
-        if host.shadowRoot.IsSome then JsInterop.typeError<unit> "Shadow root already attached"
         let mode = str args 1
         if mode <> "open" && mode <> "closed" then JsInterop.typeError<unit> "Invalid shadow root mode"
-        let shadow = MutableDom.createShadowRoot ctx.Factory host mode
-        ctx.InvalidateLayout host
-        jsNode shadow)
+        match host.shadowRoot with
+        | Some existing when MutableDom.isDeclarativeShadowRoot existing
+                             && MutableDom.getAttribute existing "mode" = Some mode ->
+            MutableDom.takeOverDeclarativeShadowRoot existing
+            ctx.InvalidateLayout host
+            jsNode existing
+        | Some _ -> JsInterop.typeError "Shadow root already attached"
+        | None ->
+            let shadow = MutableDom.createShadowRoot ctx.Factory host mode
+            ctx.InvalidateLayout host
+            jsNode shadow)
+    // A shadow root the parser made (declarative shadow DOM) is not in the JS layer's slot yet.
+    add "shadowRootOf" 1 (fun args ->
+        match (element ctx args 0).shadowRoot with
+        | Some root -> jsNode root
+        | None -> JsInterop.nullValue ())
+    add "shadowRootMode" 1 (fun args ->
+        JsInterop.ofString (MutableDom.getAttribute (node ctx args 0) "mode" |> Option.defaultValue "open"))
+    add "takeOverDeclarativeShadow" 1 (fun args ->
+        let host = element ctx args 0
+        match host.shadowRoot with
+        | Some existing when MutableDom.isDeclarativeShadowRoot existing ->
+            MutableDom.takeOverDeclarativeShadowRoot existing
+            ctx.InvalidateLayout host
+        | _ -> ()
+        doneValue ())
     add "templateContent" 1 (fun args ->
         let template = element ctx args 0
         match template.kind with

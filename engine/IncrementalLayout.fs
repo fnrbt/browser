@@ -1747,8 +1747,13 @@ let layoutInlineFormattingContextWithFloatsAndLast
         maxWidth <- max maxWidth (line.Width + leftOffset)
 
     let contentWidth = maxWidth + padding.Left + padding.Right
+    // Out-of-flow boxes take no room in a line: a run of collapsible spaces, empty inlines and
+    // a position:fixed / absolute box makes no line (reddit's alert outlets between its blocks
+    // each made a 21px line).
     let contentHeight =
-        if not children.IsEmpty && List.forall isPhantomInline children then padding.Top + padding.Bottom
+        let noLine (c: MLayoutBox) =
+            isPhantomInline c || c.style.Position = Absolute || c.style.Position = Fixed
+        if not children.IsEmpty && List.forall noLine children then padding.Top + padding.Bottom
         else maxY + padding.Bottom
     (contentWidth, contentHeight, positionedItems |> List.ofSeq)
 

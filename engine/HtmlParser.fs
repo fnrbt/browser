@@ -1151,6 +1151,26 @@ let private generateImpliedEndTagsThorough (b: Builder) =
         if not (isNull c) && c.Ns = HTML && Set.contains (ln c.Name) thorough then popStack b
         else cont <- false
 
+/// A <template shadowrootmode="open|closed"> just closed in an element with no shadow root
+/// becomes that element's shadow root (declarative shadow DOM). Only the live (mutable) parse
+/// does it: a static parse keeps the template.
+let private attachDeclarativeShadow (template: TbNode) =
+    if not (isNull template) then
+        match template.Backing, template.Context with
+        | Some node, Some ctx ->
+            let mode =
+                template.Attrs |> List.tryPick (fun (k, v) ->
+                    if k = "shadowrootmode" then Some (v.ToLowerInvariant()) else None)
+            match mode, node.parent with
+            | Some ("open" | "closed" as mode), Some host ->
+                match host.kind with
+                | Browser.MutableDom.ElementNode (tag, _, _, _)
+                    when host.shadowRoot.IsNone && not (tag.StartsWith "#") ->
+                    Browser.MutableDom.attachDeclarativeShadowRoot ctx.Factory host node mode |> ignore
+                | _ -> ()
+            | _ -> ()
+        | _ -> ()
+
 let private popUntilHtml (b: Builder) (name: string) =
     // pop until (and including) an HTML element with this name
     let mutable cont = true
@@ -1557,10 +1577,14 @@ and private mInHead (b: Builder) (tok: Token) =
     | TCloseTag "template" ->
         if stackHas b "template" then
             generateImpliedEndTagsThorough b
+            let mutable template: TbNode = null
+            for i in 0 .. b.Stack.Count - 1 do
+                if isHtml b.Stack.[i] "template" then template <- b.Stack.[i]
             popUntilHtml b "template"
             clearFormattingToMarker b
             if b.TemplateModes.Count > 0 then b.TemplateModes.RemoveAt(b.TemplateModes.Count - 1)
             resetInsertionMode b
+            attachDeclarativeShadow template
     | TCloseTag _ -> ()
     | _ -> popStack b; b.Mode <- AfterHead; reprocess b tok
 

@@ -878,6 +878,44 @@ let rec getElementById (node: DomNode) (id: string) : DomNode option =
     | _ ->
         node.children |> List.tryPick (fun child -> getElementById child id)
 
+/// A declarative shadow root (HTML §13.2.6.4.1, a <template shadowrootmode> closed in its
+/// host): the template's content becomes the host's shadow tree. Its "declarative" mark lets
+/// the host's own attachShadow later take the root over (emptied) instead of throwing.
+let attachDeclarativeShadowRoot (f: NodeFactory) (host: DomNode) (template: DomNode) (mode: string) =
+    let root = createShadowRoot f host mode
+    root.kind <-
+        match root.kind with
+        | ElementNode (tag, attrs, a, b) -> ElementNode (tag, Map.add "declarative" "" attrs, a, b)
+        | other -> other
+    match template.templateContent with
+    | Some content ->
+        let mutable child = content.firstChild
+        while child.IsSome do
+            let current = child.Value
+            child <- current.nextSibling
+            removeChild content current
+            appendChild root current
+    | None -> ()
+    match template.parent with
+    | Some parent -> removeChild parent template
+    | None -> ()
+    root
+
+/// Whether a shadow root was made by the parser and not yet taken over by attachShadow.
+let isDeclarativeShadowRoot (root: DomNode) =
+    match root.kind with
+    | ElementNode ("#shadow-root", attrs, _, _) -> Map.containsKey "declarative" attrs
+    | _ -> false
+
+/// attachShadow on a host with a declarative root of the same mode: the root, emptied.
+let takeOverDeclarativeShadowRoot (root: DomNode) =
+    root.kind <-
+        match root.kind with
+        | ElementNode (tag, attrs, a, b) -> ElementNode (tag, Map.remove "declarative" attrs, a, b)
+        | other -> other
+    while root.firstChild.IsSome do
+        removeChild root root.firstChild.Value
+
 /// Get attribute value
 let getAttribute (node: DomNode) (key: string) : string option =
     match node.kind with
