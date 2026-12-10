@@ -558,11 +558,66 @@ let resetHttpClient () =
 // Cookie jar integration
 // =============================================================================
 
-/// Mutable cookie jar reference — set by BrowserApp during init.
-/// When set, outgoing requests get Cookie: headers, and Set-Cookie responses are stored.
+/// The cookie jar: outgoing requests get Cookie: headers and Set-Cookie responses are stored.
+/// The headed browser installs its persistent jar (BrowserApp); without one (--browse, the
+/// test modes) the session starts from an empty jar kept in memory.
 let private cookieJarGate = obj()
-let mutable private cookieJar : Storage.WebStorage.CookieJar option = None
+let mutable private cookieJar : Storage.WebStorage.CookieJar option = Some Storage.WebStorage.emptyCookieJar
 let setCookieJar jar = lock cookieJarGate (fun () -> cookieJar <- Some jar)
+
+/// The default path of a cookie (RFC 6265 §5.1.4): the request path up to its last "/".
+let private defaultCookiePath (uri: Uri) =
+    let path = uri.AbsolutePath
+    if not (path.StartsWith "/") then "/"
+    else
+        match path.LastIndexOf '/' with
+        | 0 -> "/"
+        | i -> path.Substring(0, i)
+
+/// A cookie the response or script for `uri` may set (RFC 6265 §5.3): its Domain attribute
+/// domain-matches the host, and a Secure cookie comes from a secure origin.
+let private cookieAcceptable (uri: Uri) (cookie: Storage.WebStorage.Cookie) =
+    let host = uri.Host.ToLowerInvariant()
+    let domain = cookie.Domain.ToLowerInvariant()
+    (host = domain || host.EndsWith("." + domain))
+    && (not cookie.Secure || uri.Scheme = "https")
+
+/// Store a cookie; one whose expiry has passed removes it (and any other expired one).
+let private storeCookie (jar: Storage.WebStorage.CookieJar) (cookie: Storage.WebStorage.Cookie) =
+    Storage.WebStorage.expireStale (Storage.WebStorage.setCookie jar cookie) DateTime.UtcNow
+
+let private isHttpUri (uri: Uri) = uri.Scheme = "http" || uri.Scheme = "https"
+
+/// document.cookie's getter (HTML §3.1.5, RFC 6265 §5.4 for a "non-HTTP" API): the unexpired,
+/// not HttpOnly cookies of the document's URL. A document whose URL is not HTTP(S) has none.
+let documentCookies (url: string) : string =
+    match Uri.TryCreate(url, UriKind.Absolute) with
+    | true, uri when isHttpUri uri ->
+        match lock cookieJarGate (fun () -> cookieJar) with
+        | Some jar ->
+            let live = Storage.WebStorage.expireStale jar DateTime.UtcNow
+            Storage.WebStorage.getCookies live url (uri.Scheme = "https") false
+            |> Storage.WebStorage.formatCookieHeader
+        | None -> ""
+    | _ -> ""
+
+/// document.cookie's setter: the string is a Set-Cookie value for the document's URL; a script
+/// cannot set (or replace) an HttpOnly cookie.
+let setDocumentCookie (url: string) (text: string) =
+    match Uri.TryCreate(url, UriKind.Absolute) with
+    | true, uri when isHttpUri uri ->
+        match Storage.WebStorage.parseSetCookie text uri.Host (defaultCookiePath uri) with
+        | Some cookie when not cookie.HttpOnly && cookieAcceptable uri cookie ->
+            lock cookieJarGate (fun () ->
+                match cookieJar with
+                | Some jar ->
+                    let existingHttpOnly =
+                        Storage.WebStorage.getCookies jar url true true
+                        |> List.exists (fun c -> c.HttpOnly && c.Name = cookie.Name && c.Path = cookie.Path)
+                    if not existingHttpOnly then cookieJar <- Some (storeCookie jar cookie)
+                | None -> ())
+        | _ -> ()
+    | _ -> ()
 
 /// Add Cookie header to a request from the jar
 let private addCookieHeader (request: HttpRequestMessage) (url: string) =
@@ -575,7 +630,7 @@ let private addCookieHeader (request: HttpRequestMessage) (url: string) =
     | None -> ()
     | Some jar ->
         let secure = url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-        let cookies = Storage.WebStorage.getCookies jar url secure true
+        let cookies = Storage.WebStorage.getCookies (Storage.WebStorage.expireStale jar DateTime.UtcNow) url secure true
         if not cookies.IsEmpty then
             let header = Storage.WebStorage.formatCookieHeader cookies
             request.Headers.TryAddWithoutValidation("Cookie", header) |> ignore
@@ -587,7 +642,7 @@ let private processSetCookieHeaders (response: HttpResponseMessage) (url: string
     | None -> ()
     | Some uri ->
         let domain = uri.Host
-        let path = uri.AbsolutePath
+        let path = defaultCookiePath uri
         // Each response applies to the latest immutable jar; concurrent sibling fetches
         // must not overwrite each other's Set-Cookie updates.
         lock cookieJarGate (fun () ->
@@ -600,10 +655,10 @@ let private processSetCookieHeaders (response: HttpResponseMessage) (url: string
                     if header.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) then
                         for value in header.Value do
                             match Storage.WebStorage.parseSetCookie value domain path with
-                            | Some cookie ->
-                                updatedJar <- Storage.WebStorage.setCookie updatedJar cookie
+                            | Some cookie when cookieAcceptable uri cookie ->
+                                updatedJar <- storeCookie updatedJar cookie
                                 found <- true
-                            | None -> ()
+                            | _ -> ()
                 if found then cookieJar <- Some updatedJar)
 
 // =============================================================================
@@ -1554,8 +1609,26 @@ let private resolveAbstractRequestUrl (baseUrl: string option) (url: string) : s
         | _ ->
             url
 /// Resolve a typed HTTP request through the same browser header and cache policy as abstract requests.
-/// BROWSER_TRACE_NETWORK=1: every page request (fetch, XHR) on stderr with its status.
-let private traceRequests = Environment.GetEnvironmentVariable "BROWSER_TRACE_NETWORK" = "1"
+/// BROWSER_TRACE_NETWORK=1: every page request (fetch, XHR) on stderr with its status; 2 adds, for
+/// a status of 400 or more, the request's headers (before cookies) and body and the response body.
+let private traceLevel =
+    match Environment.GetEnvironmentVariable "BROWSER_TRACE_NETWORK" with
+    | "1" -> 1
+    | "2" -> 2
+    | _ -> 0
+let private traceRequests = traceLevel > 0
+
+let private traceFailure (headers: (string * string) list) (body: RequestBody option) (segments: ArraySegment<byte> list) =
+    let clip (text: string) = if text.Length > 3000 then text.Substring(0, 3000) + "..." else text
+    for (name, value) in headers do eprintfn "[net]   > %s: %s" name (clip value)
+    match body with
+    | Some (TextRequestBody text) -> eprintfn "[net]   > body: %s" (clip text)
+    | Some (SegmentedRequestBody parts) ->
+        let bytes = parts |> Seq.collect (fun part -> part :> seq<byte>) |> Seq.toArray
+        eprintfn "[net]   > body: %s" (clip (Encoding.UTF8.GetString bytes))
+    | None -> ()
+    let response = segments |> Seq.collect (fun part -> part :> seq<byte>) |> Seq.toArray
+    eprintfn "[net]   < body: %s" (clip (Encoding.UTF8.GetString response))
 
 let fetchByteSegmentsWithRequest (baseUrl: string option) (request: HttpRequest) (cancellationToken: CancellationToken) : int * ArraySegment<byte> list * string option =
     cancellationToken.ThrowIfCancellationRequested()
@@ -1563,8 +1636,9 @@ let fetchByteSegmentsWithRequest (baseUrl: string option) (request: HttpRequest)
     let url = resolveAbstractRequestUrl baseUrl request.Url
     let httpMethod = if String.IsNullOrWhiteSpace request.Method then "GET" else request.Method
     let headers = augmentBrowserFetchHeaders baseUrl url httpMethod request.Headers
-    let (status, _, _) as result = fetchByteSegmentsWithRequestBody url httpMethod headers request.Body cancellationToken
+    let (status, segments, _) as result = fetchByteSegmentsWithRequestBody url httpMethod headers request.Body cancellationToken
     if traceRequests then eprintfn "[net] %d %s %s" status httpMethod url
+    if traceLevel > 1 && status >= 400 then traceFailure headers request.Body segments
     result
 
 let private fetchByteSegmentsWithAbstractMessageCore (baseUrl: string option) (message: string) : int * ArraySegment<byte> list * string option =

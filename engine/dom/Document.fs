@@ -16,6 +16,14 @@ let private firstElementChild (node: DomNode) =
 
 let get_documentElement (self: DomNode) = firstElementChild self
 
+/// document.cookie (HTML §3.1.5): the cookies of the document's URL, through the host's jar.
+/// A document without a browsing context (made by DOMImplementation or DOMParser) has none.
+let get_cookie (ctx: VmDom.Context) (self: DomNode) =
+    if obj.ReferenceEquals(self, ctx.Document) then ctx.Cookie () else ""
+
+let set_cookie (ctx: VmDom.Context) (self: DomNode) (value: string) =
+    if obj.ReferenceEquals(self, ctx.Document) then ctx.SetCookie value
+
 let get_doctype (self: DomNode) =
     self.children |> List.tryFind (fun child -> nodeKind child = 10)
 

@@ -25,6 +25,9 @@ type Context = {
     ElementCreated: DomNode -> unit
     Layout: DomNode -> float * float * float * float
     ElementMetrics: DomNode -> VmDocument.ElementMetrics option
+    /// document.cookie: the host's cookie jar for the document's URL.
+    Cookie: unit -> string
+    SetCookie: string -> unit
     SetElementScroll: DomNode -> float option -> float option -> unit
     DocumentScrollSize: unit -> float * float
     ViewportScroll: unit -> float * float

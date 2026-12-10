@@ -787,6 +787,14 @@ module private DocumentJs =
           ElementCreated = VmDocument.elementCreated doc
           Layout = fun node -> prepareLayout doc; VmDocument.layoutNode doc node
           ElementMetrics = fun node -> prepareLayout doc; VmDocument.elementMetrics doc node
+          Cookie = fun () ->
+              DocumentRuntime.query (fun w -> w.Byte Browser.VmWire.CookieQuery; w.Byte 0; Browser.VmWire.writeString w doc.Url) (fun r ->
+                  match r.Byte () with
+                  | 1 -> Browser.VmWire.readString r
+                  | _ -> "")
+          SetCookie = fun text ->
+              DocumentRuntime.query (fun w -> w.Byte Browser.VmWire.CookieQuery; w.Byte 1; Browser.VmWire.writeString w doc.Url; Browser.VmWire.writeString w text) (fun r ->
+                  r.Byte () |> ignore)
           SetElementScroll = fun node left top -> prepareLayout doc; VmDocument.setElementScroll doc node left top
           DocumentScrollSize = fun () -> prepareLayout doc; VmDocument.documentScrollSize doc
           ViewportScroll = fun () -> doc.ScrollX, doc.ScrollY

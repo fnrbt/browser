@@ -162,7 +162,7 @@ let parseSetCookie (header: string) (requestDomain: string) (requestPath: string
                 | "path" -> path <- attrValue
                 | "expires" ->
                     match System.DateTime.TryParse(attrValue) with
-                    | true, dt -> expires <- Some dt
+                    | true, dt -> expires <- Some (dt.ToUniversalTime())
                     | _ -> ()
                 | "max-age" ->
                     match System.Int32.TryParse(attrValue) with

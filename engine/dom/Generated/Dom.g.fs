@@ -546,6 +546,9 @@ let installDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "onfullscreenerror"
         (fun this -> ignore (Binding.receiver "Document" Browser.DomImpl.Document.is this); Events.getHandler this "fullscreenerror")
         (Some (fun this value -> ignore (Binding.receiver "Document" Browser.DomImpl.Document.is this); Events.setHandler this "fullscreenerror" value))
+    Binding.attribute realm target "cookie"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.Document.get_cookie ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
+        (Some (fun this value -> Browser.DomImpl.Document.set_cookie ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toUSVString value)))
     Binding.attribute realm target "body"
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.Document.get_body (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
         (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Document.set_body ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toNullableNode "HTMLElement" Browser.DomImpl.HTMLElement.is value))))

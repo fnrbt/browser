@@ -664,6 +664,13 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             if offset <> bytes.Length then failwith "Trailing canvas raster request bytes"
             owner.RasterCanvases operations
             success()
+        | Wire.CookieQuery ->
+            match reader.Byte() with
+            | 0 -> text (Browser.NetworkService.documentCookies (Wire.readString reader))
+            | _ ->
+                let url = Wire.readString reader
+                Browser.NetworkService.setDocumentCookie url (Wire.readString reader)
+                success ()
         | Wire.RandomBytesQuery ->
             let count = Wire.readInt reader
             if count <= 0 || count > Wire.MaxRandomBytes then failwith "Invalid entropy request length"

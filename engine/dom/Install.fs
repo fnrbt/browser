@@ -41,7 +41,7 @@ let private shadowedDocumentMembers =
     [ "createElement"; "createElementNS"; "createTextNode"; "createComment"; "createDocumentFragment"
       "getElementById"; "getElementsByTagName"; "getElementsByClassName"; "querySelector"; "querySelectorAll"
       "importNode"; "contains"; "documentElement"; "head"; "body"; "nodeType"; "nodeName"
-      "ownerDocument"; "parentNode"; "parentElement" ]
+      "ownerDocument"; "parentNode"; "parentElement"; "cookie" ]
 
 /// CSS.escape (CSSOM §8.1 "serialize an identifier").
 let private cssEscape (ident: string) =

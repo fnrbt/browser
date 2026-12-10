@@ -18,6 +18,11 @@ let RandomBytesQuery = 204
 [<Literal>]
 let MaxRandomBytes = 65536
 
+/// document.cookie: the host keeps the cookie jar. Request: the tag, 0 (read) or 1 (write), the
+/// document's URL and, for a write, the cookie string. Answer: text (1) for a read, 9 for a write.
+[<Literal>]
+let CookieQuery = 205
+
 /// A bounded cursor over a reusable chunk. The sink consumes the first count bytes synchronously;
 /// it must not retain the chunk because the next write reuses it.
 type Writer =

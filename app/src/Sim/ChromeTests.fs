@@ -2921,6 +2921,31 @@ window.gridAutoMin = ['a','b','c','d'].map(r).join(' ');
         let value = pageEvalString "String(window.gridAutoMin)"
         value = "a=75/200 b=350/50 c=0/150 d=350/50", value)
 
+let private testDocumentCookie () =
+    test "document.cookie: reads and writes the host's jar (path, max-age / expires, domain, no browsing context)" (fun () ->
+        // It was a stub ("" and ignored writes): reddit's GraphQL POSTs carried no csrf_token
+        // (read from the cookie) and got 400. Expected values: Chrome's.
+        let html = """<html><body><script>
+const out = [];
+document.cookie = 'ckA=1';
+document.cookie = 'ckB=2; path=/';
+document.cookie = 'ckC=3; path=/nowhere';
+out.push(document.cookie);
+document.cookie = 'ckA=; max-age=0';
+document.cookie = 'ckB=22; expires=Thu, 01 Jan 2099 00:00:00 GMT';
+out.push(document.cookie);
+document.cookie = 'ckB=; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+document.cookie = 'ckD=4; domain=other.example';
+out.push(JSON.stringify(document.cookie));
+const d = document.implementation.createHTMLDocument('x'); d.cookie = 'ckZ=1';
+out.push(JSON.stringify(d.cookie), JSON.stringify(document.cookie));
+window.ckResult = out.join(' | ');
+</script></body></html>
+"""
+        OnVm.openPage 400 300 "https://cookie.example.test/" html
+        let value = pageEvalString "String(window.ckResult)"
+        value = "ckA=1; ckB=2 | ckB=22 | \"\" | \"\" | \"\"", value)
+
 let private testMessagePortIsEventTarget () =
     test "MessagePort: an EventTarget; queued until start() / onmessage, delivered as tasks" (fun () ->
         // reCAPTCHA listens on a port with addEventListener; ours had only onmessage. Expected: Chrome's.
@@ -10670,6 +10695,7 @@ let runAll () =
     testGridAutomaticMinimumUsesSpecifiedSize()
     testCssomViewGeometryAndScrolling()
     testMessagePortIsEventTarget()
+    testDocumentCookie()
     testDefinedPseudoClass()
     testTrustedTypesEmptyValues()
     testTextareaFrameIsCss()
