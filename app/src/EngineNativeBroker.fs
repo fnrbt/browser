@@ -222,7 +222,7 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             let id =
                                 match op with
                                 | 1 -> media.Create()
-                                | 2 -> if media.Append(W.readInt r, readSegments r) then 1 else 0
+                                | 2 -> media.Append(W.readInt r, readSegments r)
                                 | 3 -> if media.End(W.readInt r) then 1 else 0
                                 | _ -> failwith "Invalid media operation"
                             response (fun w -> W.writeInt w id)

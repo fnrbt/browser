@@ -1972,16 +1972,24 @@ let private mediaMseAppendFromPrimitive (mseId: int) (chainId: int) : int =
     try
         try
             match Browser.SharedMemory.immutableBufferChainSegments chainId with
-            | Some segments when
-                (match nativeServices with
-                 | Some services -> services.MediaAppend mseId segments
-                 | None -> mediaSession.Append(mseId, segments)) ->
-                let bytesWritten = segments |> List.sumBy (fun segment -> int64 segment.Count)
-                mediaBridgeAppends <- mediaBridgeAppends + 1
-                mediaBridgeAppendBytes <- mediaBridgeAppendBytes + bytesWritten
-                mediaBridgeLastMseId <- mseId
-                traceMedia (sprintf "mse-append mse=%d chain=%d bytes=%d" mseId chainId bytesWritten)
-                1
+            | Some segments ->
+                let result =
+                    match nativeServices with
+                    | Some services -> services.MediaAppend mseId segments
+                    | None -> mediaSession.Append(mseId, segments)
+                if result > 0 then
+                    if mseId > 0 then
+                        let bytesWritten = segments |> List.sumBy (fun segment -> int64 segment.Count)
+                        mediaBridgeAppends <- mediaBridgeAppends + 1
+                        mediaBridgeAppendBytes <- mediaBridgeAppendBytes + bytesWritten
+                        mediaBridgeLastMseId <- mseId
+                        traceMedia (sprintf "mse-append mse=%d chain=%d bytes=%d res=%d" mseId chainId bytesWritten result)
+                    else
+                        traceMedia (sprintf "mse-append-audio mse=%d chain=%d res=%d" (-mseId) chainId result)
+                    result
+                else
+                    traceMedia (sprintf "mse-append miss mse=%d chain=%d" mseId chainId)
+                    0
             | _ ->
                 traceMedia (sprintf "mse-append miss mse=%d chain=%d" mseId chainId)
                 0

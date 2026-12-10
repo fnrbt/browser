@@ -189,7 +189,7 @@ type Session(invoke: byte[] -> byte[]) =
         RtcCreateDataChannel = fun id label -> rtcInt 9 (fun w -> writeInt w id; writeString w label)
         RtcSendDataChannel = fun id dc data -> rtcUnit 10 (fun w -> writeInt w id; writeInt w dc; writeString w data)
         MediaCreate = fun () -> media 1 ignore
-        MediaAppend = fun id segments -> media 2 (fun w -> writeInt w id; writeSegments w segments) <> 0
+        MediaAppend = fun id segments -> media 2 (fun w -> writeInt w id; writeSegments w segments)
         MediaEnd = fun id -> media 3 (fun w -> writeInt w id) <> 0
         Poll = poll
         TakeSocketEvent = fun () -> lock gate (fun () -> if socketEvents.Count = 0 then None else Some(socketEvents.Dequeue()))

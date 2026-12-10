@@ -943,7 +943,9 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
                         tab.VmRedirectsRemaining <- tab.VmRedirectsRemaining - 1
                         navigateVmRef state tab 4 url
                 | _ -> ()
-            if tab.VmGeneration = generation then tab.ContentDirty <- true
+            if tab.VmGeneration = generation then
+                tab.ContentDirty <- true
+                tab.VmWakeAt <- 0L
             state.WakeDriver()
     let onFailure (ex: exn) =
         if tab.VmGeneration = generation then
@@ -3368,6 +3370,35 @@ let run (argv: string array) longWasmTest coldWasm =
             deferInitialNavigate <- false
             runPendingNavigate()
         afterReady (fun () -> captureScreenshot viewportOnly))
+    controlServer.AdvanceVideoClockHandler <- Some (fun arg ->
+        let utf8 (s: string) = Text.Encoding.UTF8.GetBytes s
+        match arg with
+        | "on" ->
+            Video.setVirtualClock true
+            System.Threading.Tasks.Task.FromResult(utf8 "ok")
+        | "off" ->
+            Video.setVirtualClock false
+            System.Threading.Tasks.Task.FromResult(utf8 "ok")
+        | text ->
+            match Int64.TryParse(text, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture) with
+            | true, deltaUs when deltaUs > 0L ->
+                let advanced = Video.advanceVirtualClock deltaUs
+                if not advanced then System.Threading.Tasks.Task.FromResult(utf8 "0")
+                else
+                    let doneTcs = System.Threading.Tasks.TaskCompletionSource<byte[]>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
+                    state.DriverCompletions.Enqueue(fun () ->
+                        let pumpTask = pumpVmAsync state
+                        pumpTask.ContinueWith(Action<System.Threading.Tasks.Task>(fun finished ->
+                            state.DriverCompletions.Enqueue(fun () ->
+                                if finished.IsFaulted then
+                                    doneTcs.TrySetException(finished.Exception.GetBaseException()) |> ignore
+                                else
+                                    window.RequestRedraw()
+                                    window.SetTimeout(0, fun () -> doneTcs.TrySetResult(utf8 "1") |> ignore) |> ignore)
+                            state.WakeDriver()), System.Threading.Tasks.TaskScheduler.Default) |> ignore)
+                    state.WakeDriver()
+                    doneTcs.Task
+            | _ -> invalidArg "clock" "Expected on, off, or positive microseconds")
     controlServer.NavigateHandler <- Some (fun nextUrl ->
         pendingNavigate <- None
         deferInitialNavigate <- false

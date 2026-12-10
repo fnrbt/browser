@@ -42,7 +42,7 @@ type Services = {
     RtcCreateDataChannel: int -> string -> int
     RtcSendDataChannel: int -> int -> string -> unit
     MediaCreate: unit -> int
-    MediaAppend: int -> ArraySegment<byte> list -> bool
+    MediaAppend: int -> ArraySegment<byte> list -> int
     MediaEnd: int -> bool
     Poll: unit -> unit
     TakeSocketEvent: unit -> (int * App.DocumentSocketServices.Event) option

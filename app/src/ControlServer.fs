@@ -63,6 +63,7 @@ type CommandId =
     | SetVideoCapture = 19
     | StepVideoCapture = 20
     | AckVideoCapture = 21
+    | AdvanceVideoClock = 22
 
 type private PendingCommand = {
     CmdId: int
@@ -224,6 +225,7 @@ type ControlServer() =
     member val SetVideoCaptureHandler: (bool -> unit) option = None with get, set
     member val StepVideoCaptureHandler: (int64 -> Task<byte[]>) option = None with get, set
     member val AckVideoCaptureHandler: (int64 -> unit) option = None with get, set
+    member val AdvanceVideoClockHandler: (string -> Task<byte[]>) option = None with get, set
 
     /// Callback to click content at viewport coordinates (x, y).
     /// Returns true if a target was hit/handled.
@@ -552,6 +554,12 @@ type ControlServer() =
                             handler index
                             this.WriteResponse cmd.CmdId 0 Array.empty
                         | None -> invalidOp "Video capture requires a headed Wayland window"
+
+                | CommandId.AdvanceVideoClock ->
+                    let arg = Text.Encoding.UTF8.GetString(cmd.Payload)
+                    match this.AdvanceVideoClockHandler with
+                    | Some handler -> this.Defer(cmd.CmdId, handler arg, id)
+                    | None -> invalidOp "Video clock requires a headed Wayland window"
 
                 | _ ->
                     this.WriteResponse cmd.CmdId 1

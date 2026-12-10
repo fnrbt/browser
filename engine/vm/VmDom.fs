@@ -53,34 +53,162 @@ let private jsOptional (node: DomNode option) =
 
 let private htmlNamespace = "http://www.w3.org/1999/xhtml"
 
-let private directMediaSupport (mediaType: string) =
-    let parameters = mediaType.Split([| ';' |])
-    let mediaType = parameters.[0].Trim().ToLowerInvariant()
-    if mediaType <> "video/webm" then ""
+let private parseNonNegInt64 (text: string) =
+    if text.Length = 0 then -1L
     else
-        let mutable codecs = None
-        for i = 1 to parameters.Length - 1 do
-            let parameter = parameters.[i]
-            let equal = parameter.IndexOf('=')
-            if equal >= 0 && parameter.Substring(0, equal).Trim().ToLowerInvariant() = "codecs" then
-                let value = parameter.Substring(equal + 1).Trim()
-                let value =
-                    if value.Length >= 2 && value.[0] = '"' && value.[value.Length - 1] = '"' then
-                        value.Substring(1, value.Length - 2)
-                    else value
-                codecs <- Some (value.Trim().ToLowerInvariant())
-        match codecs with
-        | None -> "maybe"
-        | Some "vp9" -> "probably"
-        | Some value ->
-            // The direct decoder accepts VP9 profile 0 (8-bit 4:2:0).
-            let parts = value.Split([| '.' |])
-            if (parts.Length = 4 || parts.Length = 9) && parts.[0] = "vp09" && parts.[1] = "00" && parts.[3] = "08"
-               && (match parts.[2] with
-                   | "10" | "11" | "20" | "21" | "30" | "31" | "40" | "41"
-                   | "50" | "51" | "52" | "60" | "61" | "62" -> true
-                   | _ -> false) then "probably"
-            else ""
+        let mutable value = 0L
+        let mutable ok = true
+        let mutable i = 0
+        while i < text.Length && ok do
+            let c = text.[i]
+            if c >= '0' && c <= '9' && value <= 9000000000000L then
+                value <- value * 10L + int64 (int c - int '0')
+            else
+                ok <- false
+            i <- i + 1
+        if ok then value else -1L
+
+let private isHexDigit (c: char) =
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+
+let private isValidVp9Codec (value: string) =
+    if value = "vp9" then true
+    else
+        let parts = value.Split([| '.' |])
+        let validLevel =
+            parts.Length >= 4 &&
+            (match parts.[2] with
+             | "10" | "11" | "20" | "21" | "30" | "31" | "40" | "41"
+             | "50" | "51" | "52" | "60" | "61" | "62" -> true
+             | _ -> false)
+        if (parts.Length = 4 || parts.Length = 9) && parts.[0] = "vp09" && parts.[1] = "00" && parts.[3] = "08" && validLevel then true
+        elif parts.Length = 9 && parts.[0] = "vp09" && parts.[1] = "02" && parts.[3] = "10" && validLevel then
+            match parts.[8] with
+            | "00" | "01" | "08" | "09" | "10" -> true
+            | _ -> false
+        else false
+
+let private isValidAvcCodec (value: string) =
+    if value = "avc1" || value = "avc3" then true
+    elif (value.StartsWith("avc1.", System.StringComparison.Ordinal) || value.StartsWith("avc3.", System.StringComparison.Ordinal))
+         && value.Length = 11 then
+        let mutable hexOk = true
+        for i = 5 to 10 do
+            if not (isHexDigit value.[i]) then hexOk <- false
+        if not hexOk then false
+        else
+            match value.Substring(5, 2) with
+            | "42" | "4d" | "58" | "64" | "6e" | "7a" | "f4" | "2c" -> true
+            | _ -> false
+    else false
+
+let private isValidAv1Codec (value: string) =
+    let parts = value.Split([| '.' |])
+    if parts.Length >= 4 && parts.[0] = "av01" && parts.[1] = "0" && (parts.[3] = "08" || parts.[3] = "10") then
+        let lvl = parts.[2]
+        lvl.Length = 3
+        && (lvl.[0] = '0' || lvl.[0] = '1')
+        && (lvl.[1] >= '0' && lvl.[1] <= '9')
+        && (lvl.[2] = 'm' || lvl.[2] = 'h')
+    else false
+
+let private parseMediaParameters (mediaType: string) =
+    let parameters = mediaType.Split([| ';' |])
+    let baseType = parameters.[0].Trim().ToLowerInvariant()
+    let mutable codecs = None
+    let mutable paramsOk = true
+    for i = 1 to parameters.Length - 1 do
+        let parameter = parameters.[i]
+        let equal = parameter.IndexOf('=')
+        if equal >= 0 then
+            let key = parameter.Substring(0, equal).Trim().ToLowerInvariant()
+            let rawVal = parameter.Substring(equal + 1).Trim()
+            let unquoted =
+                if rawVal.Length >= 2 && rawVal.[0] = '"' && rawVal.[rawVal.Length - 1] = '"' then
+                    rawVal.Substring(1, rawVal.Length - 2)
+                else rawVal
+            let value = unquoted.Trim().ToLowerInvariant()
+            if key = "codecs" then codecs <- Some value
+            elif key = "width" then
+                let w = parseNonNegInt64 value
+                if w <= 0L || w > 4096L then paramsOk <- false
+            elif key = "height" then
+                let h = parseNonNegInt64 value
+                if h <= 0L || h > 4096L then paramsOk <- false
+            elif key = "bitrate" then
+                let b = parseNonNegInt64 value
+                if b <= 0L || b > 16000000L then paramsOk <- false
+    baseType, codecs, paramsOk
+
+let private classifyCodec (codec: string) =
+    if isValidVp9Codec codec then 1 // VP9
+    elif codec = "vp8" then 2 // VP8
+    elif isValidAvcCodec codec then 3 // AVC
+    elif isValidAv1Codec codec then 4 // AV1
+    elif codec = "mp4a.40.2" || codec = "mp4a.40.5" || codec = "mp4a.40.29" || codec = "mp4a.40.34" then 10 // AAC
+    elif codec = "opus" then 11 // Opus
+    elif codec = "vorbis" then 12 // Vorbis
+    elif codec = "mp3" then 13 // MP3
+    else 0
+
+let private codecsAllowed (codecsText: string) (allowMask: int) (requireVideo: bool) =
+    let items = codecsText.Split([| ',' |])
+    let mutable ok = false
+    let mutable hasVideo = false
+    for i = 0 to items.Length - 1 do
+        let token = items.[i].Trim()
+        if token.Length > 0 then
+            let kind = classifyCodec token
+            if kind > 0 && ((1 <<< kind) &&& allowMask) <> 0 then
+                ok <- true
+                if kind < 10 then hasVideo <- true
+            else
+                ok <- false
+                i |> ignore
+    if not ok then false
+    else
+        // Re-check every non-empty token is valid so an invalid token after a valid one fails.
+        let mutable allValid = true
+        for i = 0 to items.Length - 1 do
+            let token = items.[i].Trim()
+            if token.Length > 0 then
+                let kind = classifyCodec token
+                if kind = 0 || ((1 <<< kind) &&& allowMask) = 0 then allValid <- false
+        allValid && (not requireVideo || hasVideo)
+
+let private directMediaSupport (mediaType: string) =
+    let baseType, codecs, paramsOk = parseMediaParameters mediaType
+    if not paramsOk then ""
+    else
+        let webmMask = (1 <<< 1) ||| (1 <<< 2) ||| (1 <<< 4) ||| (1 <<< 11) ||| (1 <<< 12)
+        let mp4Mask = (1 <<< 3) ||| (1 <<< 4) ||| (1 <<< 1) ||| (1 <<< 10) ||| (1 <<< 11) ||| (1 <<< 13)
+        let hlsMask = (1 <<< 3) ||| (1 <<< 4) ||| (1 <<< 10) ||| (1 <<< 11) ||| (1 <<< 13)
+        let maskOpt =
+            match baseType with
+            | "video/webm" -> Some webmMask
+            | "video/mp4" -> Some mp4Mask
+            | "application/vnd.apple.mpegurl" | "application/x-mpegurl" -> Some hlsMask
+            | _ -> None
+        match maskOpt, codecs with
+        | None, _ -> ""
+        | Some _, None -> "maybe"
+        | Some _, Some "" -> ""
+        | Some mask, Some c -> if codecsAllowed c mask true then "probably" else ""
+
+let private mseMediaSupport (mediaType: string) =
+    let baseType, codecs, paramsOk = parseMediaParameters mediaType
+    if not paramsOk then false
+    else
+        match baseType, codecs with
+        | "video/mp4", Some c when c.Length > 0 ->
+            codecsAllowed c ((1 <<< 3) ||| (1 <<< 4) ||| (1 <<< 1) ||| (1 <<< 10) ||| (1 <<< 11) ||| (1 <<< 13)) false
+        | "video/webm", Some c when c.Length > 0 ->
+            codecsAllowed c ((1 <<< 1) ||| (1 <<< 2) ||| (1 <<< 4) ||| (1 <<< 11) ||| (1 <<< 12)) false
+        | "audio/mp4", Some c when c.Length > 0 ->
+            codecsAllowed c ((1 <<< 10) ||| (1 <<< 11) ||| (1 <<< 13)) false
+        | "audio/webm", Some c when c.Length > 0 ->
+            codecsAllowed c ((1 <<< 11) ||| (1 <<< 12)) false
+        | _ -> false
 
 let private canTryMediaUrl (url: string) =
     if url.StartsWith("data:", System.StringComparison.OrdinalIgnoreCase) then
@@ -93,10 +221,16 @@ let private canTryMediaUrl (url: string) =
         if query >= 0 then pathEnd <- min pathEnd query
         if fragment >= 0 then pathEnd <- min pathEnd fragment
         let path = if pathEnd = url.Length then url else url.Substring(0, pathEnd)
-        if path.EndsWith(".webm", System.StringComparison.OrdinalIgnoreCase) then true else
-        let mutable i = path.Length - 1
-        while i >= 0 && path.[i] <> '/' && path.[i] <> '.' do i <- i - 1
-        i < 0 || path.[i] = '/'
+        if path.EndsWith(".webm", System.StringComparison.OrdinalIgnoreCase)
+           || path.EndsWith(".mp4", System.StringComparison.OrdinalIgnoreCase)
+           || path.EndsWith(".m4v", System.StringComparison.OrdinalIgnoreCase)
+           || path.EndsWith(".mov", System.StringComparison.OrdinalIgnoreCase)
+           || path.EndsWith(".m3u8", System.StringComparison.OrdinalIgnoreCase)
+           || path.EndsWith(".ts", System.StringComparison.OrdinalIgnoreCase) then true
+        else
+            let mutable i = path.Length - 1
+            while i >= 0 && path.[i] <> '/' && path.[i] <> '.' do i <- i - 1
+            i < 0 || path.[i] = '/'
 
 let private selectMediaSource (ctx: Context) (media: DomNode) =
     let canPlay = match media.kind with ElementNode ("video", _, _, _) -> true | _ -> false
@@ -649,6 +783,7 @@ let createOperations (ctx: Context) : JsValue =
         JsInterop.ofString ((element ctx args 0).imageSource |> Option.defaultValue ""))
     add "scriptReadyState" 1 (fun args -> JsInterop.ofString (ctx.ScriptReadyState (element ctx args 0)))
     add "mediaCanPlayType" 1 (fun args -> JsInterop.ofString (directMediaSupport (str args 0)))
+    add "mediaMseTypeSupported" 1 (fun args -> JsInterop.ofBoolean (mseMediaSupport (str args 0)))
     add "mediaSelectSource" 1 (fun args ->
         match selectMediaSource ctx (element ctx args 0) with
         | Some (url, supported) ->

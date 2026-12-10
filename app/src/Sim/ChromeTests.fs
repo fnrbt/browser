@@ -3787,8 +3787,7 @@ let private testMediaElementBootstrapSurfaceOnly () =
         root.appendChild(container);
         player.appendChild(root);
         var value = out.join('|');
-        // MP4 playback and MSE remain unsupported.
-        var expected = 'true|true|function|true||false|true|true|true|true||player-test|player-test|function';
+        var expected = 'true|true|function|true|probably|true|true|true|true|true||player-test|player-test|function';
         __browserTestReport(1214, value === expected, 'expected ' + expected + ', got ' + value);
         </script></body></html>"""
         OnVm.openPage 400 300 "https://www.youtube.com/embed/test" html
@@ -3804,9 +3803,9 @@ let private testMediaElementStateAndEventsOnly () =
         var v = document.getElementById('v');
         var events = [];
         ['loadstart','loadedmetadata','loadeddata','canplay','play','playing','pause','error'].forEach(function(t) { v.addEventListener(t, function(ev) { events.push(ev.type); }); });
-        // MP4 is unsupported: the source raises MEDIA_ERR_SRC_NOT_SUPPORTED and play() rejects.
+        // GIF is unsupported: the source raises MEDIA_ERR_SRC_NOT_SUPPORTED and play() rejects.
         v.addEventListener('error', function() { setTimeout(report, 0); });
-        v.src = 'https://cdn.example.test/video.mp4';
+        v.src = 'https://cdn.example.test/video.gif';
         v.load();
         var p = v.play();
         if (p && typeof p.then === 'function') p.then(function(){ events.push('play-promise'); }, function(e) { events.push('play-rejected:' + (e && e.name)); });
@@ -3816,7 +3815,7 @@ let private testMediaElementStateAndEventsOnly () =
         if (reported) return;
         reported = true;
         var err = v.error;
-        var value = String(String(v.src).indexOf('video.mp4') >= 0) + '|' +
+        var value = String(String(v.src).indexOf('video.gif') >= 0) + '|' +
             String(typeof v.currentTime === 'number') + '|' +
             String(typeof v.duration === 'number') + '|' +
             String(v.paused) + '|' +
@@ -3826,7 +3825,7 @@ let private testMediaElementStateAndEventsOnly () =
             String(err && err.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) + '|' +
             String(err && err.MEDIA_ERR_DECODE) + '|' +
             v.canPlayType('video/mp4') + '|' + events.join(',');
-        var expected = 'true|true|true|true|true|true|true|true|3||play-rejected:NotSupportedError,loadstart,error';
+        var expected = 'true|true|true|true|true|true|true|true|3|maybe|play-rejected:NotSupportedError,loadstart,error';
         __browserTestReport(1215, value === expected, 'expected ' + expected + ', got ' + value);
         }
         setTimeout(function() { if (!v.error) report(); }, 1000);
@@ -3913,7 +3912,7 @@ let private testMediaElementAutoplayBridgeSurfaceOnly () =
     )
 
 let private testMediaSourceYoutubeCapabilityMatrixOnly () =
-    test "MediaSource YouTube capability matrix reports no supported type" (fun () ->
+    test "MediaSource and direct video capability matrix reports supported codecs accurately" (fun () ->
         resetBrowserTestReports()
         let html = """<html><body><video id="v"></video><script>
         (function() {
@@ -3927,42 +3926,42 @@ let private testMediaSourceYoutubeCapabilityMatrixOnly () =
             function expectBool(name, actual, expected) {
               if (!!actual !== expected) failures.push(name + '=' + actual + ' expected ' + expected);
             }
-            // Direct WebM/VP9 and MSE are separate capabilities.
             step = 'canPlayType matrix';
-            expectText('can-avc', v.canPlayType('video/mp4; codecs="avc1.42001E"'), '');
-            expectText('can-youtube-avc-high', v.canPlayType('video/mp4; codecs="avc1.640028"'), '');
+            expectText('can-avc', v.canPlayType('video/mp4; codecs="avc1.42001E"'), 'probably');
+            expectText('can-youtube-avc-high', v.canPlayType('video/mp4; codecs="avc1.640028"'), 'probably');
             expectText('can-aac', v.canPlayType('audio/mp4; codecs="mp4a.40.2"'), '');
             expectText('can-aac-he', v.canPlayType('audio/mp4; codecs="mp4a.40.5"'), '');
-            expectText('can-hls', v.canPlayType('application/x-mpegURL'), '');
+            expectText('can-hls', v.canPlayType('application/x-mpegURL'), 'maybe');
+            expectText('can-hls-apple', v.canPlayType('application/vnd.apple.mpegurl; codecs="avc1.42E01E,mp4a.40.2"'), 'probably');
             expectText('can-empty', v.canPlayType(''), '');
             expectText('can-bogus', v.canPlayType('video/mp4; codecs="bogus"'), '');
-            expectText('can-av1', v.canPlayType('video/mp4; codecs="av01.0.08M.08"'), '');
+            expectText('can-av1', v.canPlayType('video/mp4; codecs="av01.0.08M.08"'), 'probably');
             expectText('can-vp9-bad-profile', v.canPlayType('video/webm; codecs="vp09.02.51.10.01.09.99.99.00"'), '');
-            expectText('can-mp4', v.canPlayType('video/mp4'), '');
+            expectText('can-mp4', v.canPlayType('video/mp4'), 'maybe');
             expectText('can-webm', v.canPlayType('video/webm'), 'maybe');
             expectText('can-vp9', v.canPlayType('video/webm; codecs="vp09.00.10.08"'), 'probably');
             expectText('can-gif', v.canPlayType('video/gif'), '');
             step = 'mse matrix';
-            expectBool('mse-avc', MediaSource.isTypeSupported('video/mp4; codecs="avc1.42001E"'), false);
-            expectBool('mse-aac', MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"'), false);
-            expectBool('mse-vp9', MediaSource.isTypeSupported('video/webm; codecs="vp9"'), false);
-            expectBool('mse-vp09-baseline', MediaSource.isTypeSupported('video/webm; codecs="vp09.00.51.08.01.01.01.01.00"'), false);
-            expectBool('mse-youtube-vp09', MediaSource.isTypeSupported('video/webm; codecs="vp09.00.51.08"'), false);
-            expectBool('mse-vp09-profile2', MediaSource.isTypeSupported('video/webm; codecs="vp09.02.51.10.01.09.16.09.00"'), false);
+            expectBool('mse-avc', MediaSource.isTypeSupported('video/mp4; codecs="avc1.42001E"'), true);
+            expectBool('mse-aac', MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"'), true);
+            expectBool('mse-vp9', MediaSource.isTypeSupported('video/webm; codecs="vp9"'), true);
+            expectBool('mse-vp09-baseline', MediaSource.isTypeSupported('video/webm; codecs="vp09.00.51.08.01.01.01.01.00"'), true);
+            expectBool('mse-youtube-vp09', MediaSource.isTypeSupported('video/webm; codecs="vp09.00.51.08"'), true);
+            expectBool('mse-vp09-profile2', MediaSource.isTypeSupported('video/webm; codecs="vp09.02.51.10.01.09.16.09.00"'), true);
             expectBool('mse-vp09-invalid', MediaSource.isTypeSupported('video/webm; codecs="vp09.02.51.10.01.09.99.99.00"'), false);
-            expectBool('mse-vp9-params-valid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=3840; height=2160; bitrate=2000000'), false);
+            expectBool('mse-vp9-params-valid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=3840; height=2160; bitrate=2000000'), true);
             expectBool('mse-vp9-bitrate-invalid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=3840; height=2160; bitrate=20000000'), false);
             expectBool('mse-vp9-width-invalid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=16384; height=2160; bitrate=2000000'), false);
-            expectBool('mse-av1-valid', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.08M.08"'), false);
+            expectBool('mse-av1-valid', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.08M.08"'), true);
             var rejectedName = '';
-            try { (new MediaSource()).addSourceBuffer('video/mp4; codecs="av01.0.08M.08"'); }
+            try { (new MediaSource()).addSourceBuffer('video/gif'); }
             catch (e) { rejectedName = e && e.name; }
-            expectText('mse-av1-addSourceBuffer', rejectedName, 'NotSupportedError');
+            expectText('mse-gif-addSourceBuffer', rejectedName, 'NotSupportedError');
             var emptyName = '';
             try { (new MediaSource()).addSourceBuffer(''); }
             catch (e) { emptyName = e && e.name; }
             expectText('mse-empty-addSourceBuffer', emptyName, 'TypeError');
-            expectBool('mse-youtube-av1', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.05M.08"'), false);
+            expectBool('mse-youtube-av1', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.05M.08"'), true);
             expectBool('mse-av1-invalid', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.99M.99"'), false);
             expectBool('mse-hls', MediaSource.isTypeSupported('application/x-mpegURL'), false);
             expectBool('mse-gif', MediaSource.isTypeSupported('video/gif'), false);
@@ -4000,10 +3999,10 @@ let private testMediaSourceYoutubeCapabilityMatrixOnly () =
               navigator.mediaCapabilities.decodingInfo(avcAacConfig),
               navigator.mediaCapabilities.decodingInfo(badConfig)
             ]).then(function(infos) {
-              expectBool('mc-vp9-supported', infos[0].supported, false);
-              expectBool('mc-vp9-smooth', infos[0].smooth, false);
-              expectBool('mc-avc-aac-supported', infos[1].supported, false);
-              expectBool('mc-avc-aac-efficient', infos[1].powerEfficient, false);
+              expectBool('mc-vp9-supported', infos[0].supported, true);
+              expectBool('mc-vp9-smooth', infos[0].smooth, true);
+              expectBool('mc-avc-aac-supported', infos[1].supported, true);
+              expectBool('mc-avc-aac-efficient', infos[1].powerEfficient, true);
               expectBool('mc-bad-supported', infos[2].supported, false);
               expectBool('mc-bad-smooth', infos[2].smooth, false);
               var ok = failures.length === 0 && surface === expectedSurface;
@@ -4056,7 +4055,7 @@ let private testMediaCapabilitiesTimerMicrotaskOnly () =
               setTimeout(function() {
                 log.push('next-timer');
                 var actual = log.join('|');
-                var expected = 'timer|wrapper|after-call|wrapped:false|then:false:false:false|next-timer';
+                var expected = 'timer|wrapper|after-call|wrapped:true|then:true:true:true|next-timer';
                 __browserTestReport(1270, actual === expected, 'expected ' + expected + ', got ' + actual);
               }, 0);
             }, 0);
@@ -4131,7 +4130,7 @@ let private testMediaSourceSourceBufferOnly () =
         step = 'check';
         var value = String(supported) + '|' + typeof SourceBuffer + '|' + ms.readyState + '|' +
             String(ms.sourceBuffers.length) + '|' + String(ms.activeSourceBuffers.length) + '|' + log.join(',');
-        var expected = 'false|function|closed|0|0|NotSupportedError,NotSupportedError,NotSupportedError,NotSupportedError';
+        var expected = 'true|function|closed|3|3|added,added,added,NotSupportedError';
         __browserTestReport(1216, value === expected, 'expected ' + expected + ', got ' + value);
         } catch (e) { __browserTestReport(1216, false, 'step:' + step + ':MediaSource=' + typeof MediaSource + ':ms=' + typeof ms + ':error:' + (e && e.name) + ':' + (e && e.message)); }
         </script></body></html>"""
@@ -4880,6 +4879,143 @@ let private testMediaElementInvalidWebmOnly () =
         waitForTestReport 1318 500
     )
 
+let private h264StdMp4B64 =
+    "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"
+
+let private h264FragInitB64 =
+    "AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAAAtRtb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAB13RyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAQAAAAEAAAAAAAXNtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAADIAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAEebWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAA3nN0YmwAAACSc3RzZAAAAAAAAAABAAAAgmF2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAQABAAEgAAABIAAAAAAAAAAEVTGF2YzYyLjExLjEwMCBsaWJ4MjY0AAAAAAAAAAAAAAAY//8AAAAsYXZjQwFCwB7/4QAUZ0LAHtxCaEAAAAMAQAAADIPFi+ABAAVozgIyyAAAABBzdHRzAAAAAAAAAAAAAAAQc3RzYwAAAAAAAAAAAAAAFHN0c3oAAAAAAAAAAAAAAAAAAAAQc3RjbwAAAAAAAAAAAAAAKG12ZXgAAAAgdHJleAAAAAAAAAABAAAAAQAAAAAAAAAAAAAAAAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjIuMy4xMDA="
+
+let private h264FragMediaB64 =
+    "AAAAaG1vb2YAAAAQbWZoZAAAAAAAAAABAAAAUHRyYWYAAAAcdGZoZAACADgAAAABAAACAAAAAngBAQAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAAAYdHJ1bgAAAAUAAAABAAAAcAIAAAAAAAKAbWRhdAAAAlAGBf//TNxF6b3m2Ui3lizYINkj7u94MjY0IC0gY29yZSAxNjUgLSBILjI2NC9NUEVHLTQgQVZDIGNvZGVjIC0gQ29weWxlZnQgMjAwMy0yMDI1IC0gaHR0cDovL3d3dy52aWRlb2xhbi5vcmcveDI2NC5odG1sIC0gb3B0aW9uczogY2FiYWM9MCByZWY9MSBkZWJsb2NrPTE6MDowIGFuYWx5c2U9MHgxOjB4MTExIG1lPWhleCBzdWJtZT03IHBzeT0xIHBzeV9yZD0xLjAwOjAuMDAgbWl4ZWRfcmVmPTAgbWVfcmFuZ2U9MTYgY2hyb21hX21lPTEgdHJlbGxpcz0xIDh4OGRjdD0wIGNxbT0wIGRlYWR6b25lPTIxLDExIGZhc3RfcHNraXA9MSBjaHJvbWFfcXBfb2Zmc2V0PS0yIHRocmVhZHM9MiBsb29rYWhlYWRfdGhyZWFkcz0xIHNsaWNlZF90aHJlYWRzPTAgbnI9MCBkZWNpbWF0ZT0xIGludGVybGFjZWQ9MCBibHVyYXlfY29tcGF0PTAgY29uc3RyYWluZWRfaW50cmE9MCBiZnJhbWVzPTAgd2VpZ2h0cD0wIGtleWludD0xIGtleWludF9taW49MSBzY2VuZWN1dD00MCBpbnRyYV9yZWZyZXNoPTAgcmM9Y3JmIG1idHJlZT0wIGNyZj0xOC4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAAAIGWIhAS8RigADKLHAAE6GOAANg0nJyddddddddddddeAAAAAaG1vb2YAAAAQbWZoZAAAAAAAAAABAAAAUHRyYWYAAAAcdGZoZAACADgAAAABAAACAAAAADMBAQAAAAAAFHRmZHQBAAAAAAAAAAAAAgAAAAAYdHJ1bgAAAAUAAAABAAAAcAIAAAAAAAA7bWRhdAAAAC9liIIBLxmKAAJokQgAC62hwABk5iSZPJn+RZFkWuuuuuuuuK4gknECZECZ9LS0uAAAAGhtb29mAAAAEG1maGQAAAAAAAAAAwAAAFB0cmFmAAAAHHRmaGQAAgA4AAAAAQAAAgAAAAAnAQEAAAAAABR0ZmR0AQAAAAAAAAAAAAQAAAAAGHRydW4AAAAFAAAAAQAAAHACAAAAAAAAL21kYXQAAAAjZYiEBL///wRRQABQ58cAAbBo4AAjQycnJ1111111111114AAAABpbWZyYQAAAFF0ZnJhAQAAAAAAAAEAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAvABAQEAAAAAAAACAAAAAAAAAAXYAQEBAAAAAAAABAAAAAAAAAAGewEBAQAAABBtZnJvAAAAAAAAAGk="
+
+let private waitPaintedVideoColor () =
+    let mutable painted = 0
+    for _ in 1 .. 6 do
+        if painted < 1000 then
+            let fb = OnVm.contentFramebuffer ()
+            let r = countColor fb 0 0 180 180 (Color.rgba 255uy 0uy 0uy 255uy) 35
+            let g = countColor fb 0 0 180 180 (Color.rgba 0uy 255uy 0uy 255uy) 35
+            let b = countColor fb 0 0 180 180 (Color.rgba 0uy 0uy 255uy 255uy) 35
+            painted <- max painted (max r (max g b))
+            if painted < 1000 then System.Threading.Thread.Sleep(25)
+    painted
+
+let private testMediaElementDirectH264Mp4Only () =
+    test "HTMLMediaElement plays direct H.264 MP4 and paints decoded frame" (fun () ->
+        resetBrowserTestReports()
+        let html = ("""<!doctype html><style>body{margin:0;background:white;}video{width:128px;height:128px;display:block;}</style>
+            <video id="v" muted playsinline src="__MP4_URL__"></video>
+            <script>
+            var v = document.getElementById('v');
+            v.play().then(function() {
+              var ok = !v.paused && v.readyState >= 2 && v.videoWidth === 64 && v.videoHeight === 64 && v.error === null;
+              __browserTestReport(1321, ok, 'size=' + v.videoWidth + 'x' + v.videoHeight + ' ready=' + v.readyState + ' paused=' + v.paused);
+            }, function(err) {
+              __browserTestReport(1321, false, 'rejected=' + (err && err.name) + ':' + (err && err.message));
+            });
+            </script>""").Replace("__MP4_URL__", "data:video/mp4;base64," + h264StdMp4B64)
+        OnVm.openPage 200 180 "https://example.test/direct-h264" html
+        let reportPassed, reportText = waitForTestReport 1321 600
+        let painted = waitPaintedVideoColor ()
+        reportPassed && painted >= 1000, sprintf "%s painted=%d" reportText painted
+    )
+
+let private testMediaElementNativeHlsOnly () =
+    test "HTMLMediaElement plays native HLS master+variant playlist and paints frame" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let initBytes = System.Convert.FromBase64String h264FragInitB64
+        let mediaBytes = System.Convert.FromBase64String h264FragMediaB64
+        let fullCmaf = Array.append initBytes mediaBytes
+        let masterText = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=64x64\n/v64.m3u8\n"
+        let variantText =
+            sprintf "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"/cmaf.mp4\",BYTERANGE=\"%d@0\"\n#EXTINF:0.12,\n#EXT-X-BYTERANGE:%d@%d\n/cmaf.mp4\n#EXT-X-ENDLIST\n"
+                initBytes.Length mediaBytes.Length initBytes.Length
+        server.AddHandler("/master.m3u8", fun ctx ->
+            let body = System.Text.Encoding.UTF8.GetBytes masterText
+            ctx.Response.StatusCode <- 200
+            ctx.Response.ContentType <- "application/vnd.apple.mpegurl"
+            ctx.Response.ContentLength64 <- int64 body.Length
+            ctx.Response.OutputStream.Write(body, 0, body.Length)
+            ctx.Response.Close())
+        server.AddHandler("/v64.m3u8", fun ctx ->
+            let body = System.Text.Encoding.UTF8.GetBytes variantText
+            ctx.Response.StatusCode <- 200
+            ctx.Response.ContentType <- "application/vnd.apple.mpegurl"
+            ctx.Response.ContentLength64 <- int64 body.Length
+            ctx.Response.OutputStream.Write(body, 0, body.Length)
+            ctx.Response.Close())
+        server.AddHandler("/cmaf.mp4", fun ctx ->
+            ctx.Response.StatusCode <- 200
+            ctx.Response.ContentType <- "video/mp4"
+            ctx.Response.ContentLength64 <- int64 fullCmaf.Length
+            ctx.Response.OutputStream.Write(fullCmaf, 0, fullCmaf.Length)
+            ctx.Response.Close())
+        server.Start()
+        let html = ("""<!doctype html><style>body{margin:0;background:white;}video{width:128px;height:128px;display:block;}</style>
+            <video id="v" muted playsinline src="__HLS_URL__"></video>
+            <script>
+            var v = document.getElementById('v');
+            v.play().then(function() {
+              var ok = !v.paused && v.readyState >= 2 && v.videoWidth === 64 && v.videoHeight === 64 && v.error === null;
+              __browserTestReport(1322, ok, 'size=' + v.videoWidth + 'x' + v.videoHeight + ' ready=' + v.readyState + ' paused=' + v.paused);
+            }, function(err) {
+              __browserTestReport(1322, false, 'rejected=' + (err && err.name) + ':' + (err && err.message));
+            });
+            </script>""").Replace("__HLS_URL__", server.BaseUrl + "/master.m3u8")
+        OnVm.openPage 200 180 "https://example.test/native-hls" html
+        let reportPassed, reportText = waitForTestReport 1322 600
+        let painted = waitPaintedVideoColor ()
+        reportPassed && painted >= 1000, sprintf "%s painted=%d" reportText painted
+    )
+
+let private testMediaSourceStreamingH264Only () =
+    test "MediaSource streaming H.264 fMP4 decodes frames and updates TimeRanges" (fun () ->
+        resetBrowserTestReports()
+        let toJsBytes (b64: string) =
+            System.Convert.FromBase64String b64 |> Array.map string |> String.concat ","
+        let html = ("""<!doctype html><style>body{margin:0;background:white;}video{width:128px;height:128px;display:block;}</style>
+            <video id="v" muted playsinline></video>
+            <script>
+            var v = document.getElementById('v');
+            var initBytes = new Uint8Array([__INIT__]);
+            var mediaBytes = new Uint8Array([__MEDIA__]);
+            var ms = new MediaSource();
+            ms.addEventListener('sourceopen', function() {
+              var vsb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+              var asb = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+              var step = 0;
+              vsb.addEventListener('updateend', function() {
+                if (step === 0) {
+                  step = 1;
+                  vsb.appendBuffer(mediaBytes);
+                } else if (step === 1) {
+                  step = 2;
+                  var sbOk = vsb.buffered.length === 1 && vsb.buffered.end(0) > 0 &&
+                             v.buffered.length === 1 && v.buffered.end(0) > 0;
+                  ms.endOfStream();
+                  v.play().then(function() {
+                    var ok = sbOk && asb !== null && !v.paused && v.readyState >= 2 &&
+                             v.videoWidth === 64 && v.videoHeight === 64 && v.error === null;
+                    __browserTestReport(1323, ok, 'sbOk=' + sbOk + ' bufEnd=' + (vsb.buffered.length ? vsb.buffered.end(0) : -1) +
+                      ' size=' + v.videoWidth + 'x' + v.videoHeight + ' ready=' + v.readyState);
+                  }, function(err) {
+                    __browserTestReport(1323, false, 'play-rejected=' + (err && err.name) + ':' + (err && err.message));
+                  });
+                }
+              });
+              vsb.appendBuffer(initBytes);
+            });
+            v.src = URL.createObjectURL(ms);
+            </script>""")
+                       .Replace("__INIT__", toJsBytes h264FragInitB64)
+                       .Replace("__MEDIA__", toJsBytes h264FragMediaB64)
+        OnVm.openPage 200 180 "https://example.test/mse-streaming-h264" html
+        let reportPassed, reportText = waitForTestReport 1323 600
+        let painted = waitPaintedVideoColor ()
+        reportPassed && painted >= 1000, sprintf "%s painted=%d" reportText painted
+    )
+
 let private testMediaElementDirectSrcErrorOnly () =
     test "HTMLMediaElement direct src reports an unsupported source" (fun () ->
         resetBrowserTestReports()
@@ -5493,13 +5629,13 @@ let private testMediaSourceYoutubeLikeBridgeLifecycleOnly () =
                     var ok =
                       oldMs.readyState === 'closed' &&
                       newMs.readyState === 'ended' &&
-                      newMs.sourceBuffers.length === 0 &&
-                      newMs.activeSourceBuffers.length === 0 &&
+                      newMs.sourceBuffers.length === 1 &&
+                      newMs.activeSourceBuffers.length === 1 &&
                       v.src.indexOf('blob:') === 0 &&
                       has('old-close:closed') &&
                       has('old-rejected:NotSupportedError') &&
                       has('new-open:open') &&
-                      count('audio-rejected:NotSupportedError') === 1 &&
+                      count('audio-added') === 1 &&
                       count('video-rejected:NotSupportedError') === 1 &&
                       has('new-ended:ended') &&
                       has('play1') &&
@@ -10700,6 +10836,9 @@ let runAll () =
     testTrustedTypesEmptyValues()
     testTextareaFrameIsCss()
     testKeywordCaseNormalized()
+    testMediaElementDirectH264Mp4Only()
+    testMediaElementNativeHlsOnly()
+    testMediaSourceStreamingH264Only()
 
     printfn ""
     printfn "--- Keyboard Shortcuts ---"
@@ -11101,6 +11240,9 @@ let runCallbackSurfaceOnly (name: string) =
     | "media-direct-src-error" -> testMediaElementDirectSrcErrorOnly()
     | "media-responsive-webm" -> testMediaElementResponsiveWebmOnly()
     | "media-invalid-webm" -> testMediaElementInvalidWebmOnly()
+    | "media-direct-h264" -> testMediaElementDirectH264Mp4Only()
+    | "media-native-hls" -> testMediaElementNativeHlsOnly()
+    | "mse-streaming-h264" -> testMediaSourceStreamingH264Only()
     | "mse-play-before-attach" -> testMediaSourcePlayBeforeAttachDecodeOnly()
     | "mse-multi-video-isolation" -> testMediaSourceMultipleVideoIsolationOnly()
     | "mse-lifecycle-detach" -> testMediaSourceLifecycleDetachOnly()
@@ -11127,6 +11269,9 @@ let runCallbackSurfaceOnly (name: string) =
         testMediaSourceMultipleVideoIsolationOnly()
         testMediaSourceLifecycleDetachOnly()
         testMediaSourceYoutubeLikeBridgeLifecycleOnly()
+        testMediaElementDirectH264Mp4Only()
+        testMediaElementNativeHlsOnly()
+        testMediaSourceStreamingH264Only()
     | "bigint-compat" -> testBigIntCompatibilitySurfaceOnly()
     | "optional-call-receiver" -> testOptionalMethodCallReceiverOnly()
     | "sloppy-this" -> testSloppyPlainCallThisBindingOnly()

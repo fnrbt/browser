@@ -30,12 +30,14 @@ type private MediaResource =
     { mutable DecoderSession: int
       mutable Notifications: MediaNotifications option
       mutable Download: MediaDownload option
+      mutable IsMse: bool
       mutable WantsPlay: bool
       mutable Loop: bool
       mutable Playing: bool
       mutable NetworkState: int
       mutable FrameHandle: int
       mutable FrameSerial: int64 voption
+      mutable LastTimeUpdate: float
       Events: Queue<string * int * int * int * string> }
 
 let mutable private nextMediaId = 0
@@ -51,26 +53,28 @@ let private enqueue resource name ready error message =
 
 let private unsupportedMedia = "MEDIA_ELEMENT_ERROR: Format error"
 
-let private isDirectWebmCandidate (url: string) =
+let private isDirectMediaCandidate (url: string) =
     url.StartsWith("data:video/webm,", StringComparison.OrdinalIgnoreCase)
     || url.StartsWith("data:video/webm;", StringComparison.OrdinalIgnoreCase)
+    || url.StartsWith("data:video/mp4,", StringComparison.OrdinalIgnoreCase)
+    || url.StartsWith("data:video/mp4;", StringComparison.OrdinalIgnoreCase)
     || (Browser.UrlService.isHttpUrl url
         && (match Uri.TryCreate(url, UriKind.Absolute) with
             | true, uri ->
                 match IO.Path.GetExtension(uri.AbsolutePath).ToLowerInvariant() with
-                | ".mp4" | ".m4v" | ".mov" | ".gif" | ".m3u8" | ".ogg" | ".ogv" | ".mpd" -> false
+                | ".gif" | ".ogg" | ".ogv" | ".mpd" -> false
                 | _ -> true
             | _ -> false))
 
-let private decoderInput (segments: ArraySegment<byte> list) =
+let private flattenSegments (segments: ArraySegment<byte> list) =
     let count = segments |> List.sumBy (fun segment -> int64 segment.Count)
-    if count < 4L || count > int64 Platform.VideoDecode.maxDirectSourceBytes then
+    if count <= 0L || count > int64 Platform.VideoDecode.maxDirectSourceBytes then
         None
     else
         let count = int count
         let bytes =
             match segments with
-            | [segment] when segment.Offset = 0 -> segment.Array
+            | [segment] when segment.Offset = 0 && segment.Array.Length = count -> segment.Array
             | _ ->
                 let bytes = Array.zeroCreate<byte> count
                 let mutable offset = 0
@@ -79,7 +83,246 @@ let private decoderInput (segments: ArraySegment<byte> list) =
                         Array.Copy(segment.Array, segment.Offset, bytes, offset, segment.Count)
                         offset <- offset + segment.Count
                 bytes
-        if bytes.[0] = 0x1Auy && bytes.[1] = 0x45uy && bytes.[2] = 0xDFuy && bytes.[3] = 0xA3uy then
+        Some (bytes, count)
+
+let private decoderInput (segments: ArraySegment<byte> list) =
+    match flattenSegments segments with
+    | Some (bytes, count) when count >= 4 -> Some (bytes, count)
+    | _ -> None
+
+let private fetchUrlBytes (inputs: App.EngineVmInputs.ReplayInputs option) (url: string) (token: Threading.CancellationToken) =
+    let segments =
+        match inputs with
+        | Some replay ->
+            let response = replay.ReadResource url
+            if response.Status < 200 || response.Status >= 300 then
+                failwithf "HTTP %d" response.Status
+            [ ArraySegment<byte>(response.Bytes) ]
+        | None ->
+            let segments, _ =
+                Browser.HttpFetch.fetchByteSegmentsBounded
+                    url (int64 Platform.VideoDecode.maxDirectSourceBytes) token
+            segments
+    token.ThrowIfCancellationRequested()
+    flattenSegments segments
+
+let private fetchRangeBytes (inputs: App.EngineVmInputs.ReplayInputs option) (url: string) (startByte: int64) (length: int64) (token: Threading.CancellationToken) =
+    if startByte < 0L || length <= 0L then None
+    else
+        let endByte = startByte + length - 1L
+        match inputs with
+        | Some replay ->
+            let response = replay.ReadResource url
+            if response.Status < 200 || response.Status >= 300 then None
+            else
+                let avail = max 0L (int64 response.Bytes.Length - startByte)
+                let take = int (min avail length)
+                if take <= 0 then None
+                else
+                    let slice = Array.zeroCreate<byte> take
+                    Array.Copy(response.Bytes, int startByte, slice, 0, take)
+                    Some (slice, take)
+        | None ->
+            let request : Browser.HttpFetch.HttpRequest = {
+                Url = url
+                Method = "GET"
+                Headers = [ "Range", $"bytes={startByte}-{endByte}" ]
+                Body = None
+            }
+            let status, segments, _ = Browser.HttpFetch.fetchByteSegmentsWithRequest None request token
+            token.ThrowIfCancellationRequested()
+            if status <> 200 && status <> 206 then None
+            else
+                match flattenSegments segments with
+                | Some (bytes, count) when status = 200 && int64 count > startByte + length ->
+                    let take = int length
+                    let slice = Array.zeroCreate<byte> take
+                    Array.Copy(bytes, int startByte, slice, 0, take)
+                    Some (slice, take)
+                | other -> other
+
+let private isM3u8Playlist (url: string) (bytes: byte[]) (count: int) =
+    let pathIsM3u8 =
+        match Uri.TryCreate(url, UriKind.Absolute) with
+        | true, uri -> uri.AbsolutePath.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)
+        | _ -> false
+    let prefixLen = min count 64
+    let prefix =
+        if prefixLen <= 0 then ""
+        else Text.Encoding.UTF8.GetString(bytes, 0, prefixLen).TrimStart([| '\uFEFF'; ' '; '\t'; '\r'; '\n' |])
+    pathIsM3u8 || prefix.StartsWith("#EXTM3U", StringComparison.Ordinal)
+
+let private resolveHlsUrl (baseUrl: string) (rel: string) =
+    let trimmed = rel.Trim()
+    match Uri.TryCreate(baseUrl, UriKind.Absolute) with
+    | true, baseUri ->
+        match Uri.TryCreate(baseUri, trimmed) with
+        | true, resolved -> resolved.AbsoluteUri
+        | _ -> trimmed
+    | _ -> trimmed
+
+let private parseHlsAttr (line: string) (key: string) =
+    let needle = key + "="
+    let mutable pos = 0
+    let mutable result = None
+    while pos < line.Length && result.IsNone do
+        let idx = line.IndexOf(needle, pos, StringComparison.OrdinalIgnoreCase)
+        if idx < 0 then pos <- line.Length
+        elif idx > 0 && (Char.IsLetterOrDigit line.[idx - 1] || line.[idx - 1] = '-') then
+            pos <- idx + needle.Length
+        else
+            let start = idx + needle.Length
+            if start < line.Length && line.[start] = '"' then
+                let closeIdx = line.IndexOf('"', start + 1)
+                if closeIdx > start then
+                    result <- Some (line.Substring(start + 1, closeIdx - start - 1))
+                pos <- line.Length
+            else
+                let commaIdx = line.IndexOf(',', start)
+                let endPos = if commaIdx >= 0 then commaIdx else line.Length
+                result <- Some (line.Substring(start, endPos - start).Trim())
+                pos <- line.Length
+    result
+
+let private parseByteRangeSpec (spec: string) (defaultOffset: int64) =
+    let s = spec.Trim()
+    let atIdx = s.IndexOf('@')
+    if atIdx >= 0 then
+        match Int64.TryParse(s.AsSpan(0, atIdx)), Int64.TryParse(s.AsSpan(atIdx + 1)) with
+        | (true, len), (true, off) when len > 0L && off >= 0L -> Some (off, len)
+        | _ -> None
+    else
+        match Int64.TryParse(s) with
+        | true, len when len > 0L -> Some (defaultOffset, len)
+        | _ -> None
+
+let private parseHlsMedia (inputs: App.EngineVmInputs.ReplayInputs option) (playlistUrl: string) (playlistText: string) (token: Threading.CancellationToken) =
+    let lines = playlistText.Replace("\r\n", "\n").Split('\n')
+    let isMaster = lines |> Array.exists (fun l -> l.StartsWith("#EXT-X-STREAM-INF:", StringComparison.Ordinal))
+    let mediaUrl, mediaText =
+        if not isMaster then playlistUrl, playlistText
+        else
+            let variants = ResizeArray<int * int * string>()
+            let mutable i = 0
+            while i < lines.Length do
+                let line = lines.[i].Trim()
+                if line.StartsWith("#EXT-X-STREAM-INF:", StringComparison.Ordinal) then
+                    let bw =
+                        match parseHlsAttr line "BANDWIDTH" with
+                        | Some s -> match Int32.TryParse(s) with true, v -> v | _ -> 0
+                        | _ -> 0
+                    let h =
+                        match parseHlsAttr line "RESOLUTION" with
+                        | Some s ->
+                            let x = s.IndexOf('x')
+                            if x >= 0 then match Int32.TryParse(s.AsSpan(x + 1)) with true, v -> v | _ -> 0
+                            else 0
+                        | _ -> 0
+                    let mutable j = i + 1
+                    while j < lines.Length && (String.IsNullOrWhiteSpace lines.[j] || lines.[j].TrimStart().StartsWith("#", StringComparison.Ordinal)) do
+                        j <- j + 1
+                    if j < lines.Length then
+                        variants.Add(h, bw, resolveHlsUrl playlistUrl lines.[j])
+                    i <- j + 1
+                else
+                    i <- i + 1
+            if variants.Count = 0 then failwith "Empty HLS master playlist"
+            let chosen =
+                let hdCapped = variants |> Seq.filter (fun (h, _, _) -> h > 0 && h <= 720) |> Seq.toArray
+                if hdCapped.Length > 0 then
+                    let mid = hdCapped |> Array.filter (fun (h, _, _) -> h >= 360)
+                    let pool = if mid.Length > 0 then mid else hdCapped
+                    pool |> Array.sortByDescending (fun (h, bw, _) -> bw, h) |> Array.head
+                else
+                    variants
+                    |> Seq.sortBy (fun (h, bw, _) -> (if h > 0 then h else Int32.MaxValue), bw)
+                    |> Seq.head
+            let _, _, variantUrl = chosen
+            match fetchUrlBytes inputs variantUrl token with
+            | Some (vBytes, vCount) -> variantUrl, Text.Encoding.UTF8.GetString(vBytes, 0, vCount)
+            | None -> failwith "HLS variant playlist unavailable"
+
+    let mLines = mediaText.Replace("\r\n", "\n").Split('\n')
+    let mutable mapSpec : (string * (int64 * int64) option) option = None
+    let segments = ResizeArray<string * (int64 * int64) option>()
+    let mutable nextByteRange : (int64 * int64) option = None
+    let mutable lastByteEnd = 0L
+    let mutable pendingSeg = false
+    for rawLine in mLines do
+        let line = rawLine.Trim()
+        if line.StartsWith("#EXT-X-MAP:", StringComparison.Ordinal) then
+            match parseHlsAttr line "URI" with
+            | Some mapUri ->
+                let resolved = resolveHlsUrl mediaUrl mapUri
+                let rangeOpt =
+                    match parseHlsAttr line "BYTERANGE" with
+                    | Some br -> parseByteRangeSpec br 0L
+                    | None -> None
+                mapSpec <- Some (resolved, rangeOpt)
+            | None -> ()
+        elif line.StartsWith("#EXT-X-BYTERANGE:", StringComparison.Ordinal) then
+            let spec = line.Substring("#EXT-X-BYTERANGE:".Length)
+            match parseByteRangeSpec spec lastByteEnd with
+            | Some (off, len) ->
+                nextByteRange <- Some (off, len)
+                lastByteEnd <- off + len
+            | None -> ()
+        elif line.StartsWith("#EXTINF:", StringComparison.Ordinal) then
+            pendingSeg <- true
+        elif line.Length > 0 && not (line.StartsWith("#", StringComparison.Ordinal)) && pendingSeg then
+            segments.Add(resolveHlsUrl mediaUrl line, nextByteRange)
+            nextByteRange <- None
+            pendingSeg <- false
+
+    let singleFileUrl =
+        match mapSpec with
+        | Some (mu, _) when segments.Count > 0 && (segments |> Seq.forall (fun (su, _) -> su = mu)) -> Some mu
+        | _ -> None
+    let singleShot =
+        match singleFileUrl with
+        | Some mu ->
+            try fetchUrlBytes inputs mu token
+            with _ -> None
+        | None -> None
+    match singleShot with
+    | Some (bytes, count) when count >= 8 -> Some (bytes, count)
+    | _ ->
+        use ms = new IO.MemoryStream()
+        let cap = int64 Platform.VideoDecode.maxDirectSourceBytes
+        let appendSlice (slice: byte[]) count =
+            if count > 0 && ms.Length + int64 count <= cap then
+                ms.Write(slice, 0, count)
+                true
+            else false
+        let fetchSpec (u, rangeOpt) =
+            match rangeOpt with
+            | Some (off, len) -> fetchRangeBytes inputs u off len token
+            | None -> fetchUrlBytes inputs u token
+        match mapSpec with
+        | Some msSpec ->
+            match fetchSpec msSpec with
+            | Some (bytes, count) -> appendSlice bytes count |> ignore
+            | None -> ()
+        | None -> ()
+        let mutable i = 0
+        let mutable full = false
+        while i < segments.Count && not full do
+            token.ThrowIfCancellationRequested()
+            match fetchSpec segments.[i] with
+            | Some (bytes, count) ->
+                if not (appendSlice bytes count) then full <- true
+            | None -> full <- true
+            i <- i + 1
+        if ms.Length >= 4L then Some (ms.ToArray(), int ms.Length) else None
+
+let private fetchDirectMediaBytes (inputs: App.EngineVmInputs.ReplayInputs option) (url: string) (token: Threading.CancellationToken) =
+    match fetchUrlBytes inputs url token with
+    | None -> None
+    | Some (bytes, count) ->
+        if count >= 4 && isM3u8Playlist url bytes count then
+            let text = Text.Encoding.UTF8.GetString(bytes, 0, count)
+            parseHlsMedia inputs url text token
+        elif count >= 4 then
             Some (bytes, count)
         else None
 
@@ -177,9 +420,9 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
         let id = Threading.Interlocked.Increment(&nextMediaId)
         if id <= 0 then failwith "VM media resource space exhausted"
         media.[id] <-
-            { DecoderSession = 0; Notifications = None; Download = None; WantsPlay = false
+            { DecoderSession = 0; Notifications = None; Download = None; IsMse = false; WantsPlay = false
               Loop = false; Playing = false; NetworkState = 0; FrameHandle = 0
-              FrameSerial = ValueNone; Events = Queue() }
+              FrameSerial = ValueNone; LastTimeUpdate = -1.0; Events = Queue() }
         id
     member private _.ClearMediaFrame(resource: MediaResource) =
         if resource.FrameHandle <> 0 then
@@ -196,16 +439,18 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
                                   Threading.Tasks.TaskScheduler.Default) |> ignore
         | None -> ()
         if resource.DecoderSession <> 0 then
-            if resource.Notifications.IsSome then Platform.VideoDecode.closeSession resource.DecoderSession
-            else mediaServices.ReleaseDecoder resource.DecoderSession
+            if resource.IsMse then mediaServices.ReleaseDecoder resource.DecoderSession
+            else Platform.VideoDecode.closeSession resource.DecoderSession
         this.ClearMediaFrame resource
         resource.Notifications <- None
         resource.Download <- None
         resource.DecoderSession <- 0
+        resource.IsMse <- false
         resource.Events.Clear()
         resource.WantsPlay <- false
         resource.Playing <- false
         resource.NetworkState <- 0
+        resource.LastTimeUpdate <- -1.0
     member internal this.LoadMedia(id: int, url: string, loop: bool) =
         let resource = this.GetMedia id
         this.ResetMedia resource
@@ -213,27 +458,14 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
         if not (url.StartsWith("blob:", StringComparison.OrdinalIgnoreCase)) then
             resource.NetworkState <- 2
             enqueue resource "loadstart" 0 0 ""
-            if Platform.VideoDecode.decoderAvailable && isDirectWebmCandidate url then
+            if Platform.VideoDecode.decoderAvailable && isDirectMediaCandidate url then
                 let notifications = MediaNotifications(id, mediaWakeGate, readyMedia, this.NotifyReady)
                 let cancellation = Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
                 let token = cancellation.Token
                 let pending =
                     Threading.Tasks.Task.Run<(byte[] * int) option>(fun () ->
                         try
-                            let segments =
-                                match inputs with
-                                | Some replay ->
-                                    let response = replay.ReadResource url
-                                    if response.Status < 200 || response.Status >= 300 then
-                                        failwithf "HTTP %d" response.Status
-                                    [ ArraySegment<byte>(response.Bytes) ]
-                                | None ->
-                                    let segments, _ =
-                                        Browser.HttpFetch.fetchByteSegmentsBounded
-                                            url (int64 Platform.VideoDecode.maxDirectSourceBytes) token
-                                    segments
-                            token.ThrowIfCancellationRequested()
-                            decoderInput segments
+                            fetchDirectMediaBytes inputs url token
                         with _ -> None)
                 resource.Notifications <- Some notifications
                 resource.Download <- Some (cancellation, pending)
@@ -246,8 +478,11 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     member internal this.AttachMedia(id: int, mseId: int) =
         let resource = this.GetMedia id
         this.ResetMedia resource
-        resource.DecoderSession <- mediaServices.Attach(mseId, id)
+        let notifications = MediaNotifications(id, mediaWakeGate, readyMedia, this.NotifyReady)
+        resource.Notifications <- Some notifications
+        resource.IsMse <- true
         resource.NetworkState <- 2
+        resource.DecoderSession <- mediaServices.Attach(mseId, id, notifications.Signal)
     member internal this.UnloadMedia(id: int) =
         this.ResetMedia(this.GetMedia id)
     member internal this.PollMedia(id: int) =
@@ -306,12 +541,19 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
                         resource.NetworkState <- 1
                         if first then
                             enqueue resource "loadedmetadata" 1 0 ""
+                            enqueue resource "durationchange" 1 0 ""
                             enqueue resource "loadeddata" ready 0 ""
                             enqueue resource "canplay" ready 0 ""
+                            enqueue resource "canplaythrough" ready 0 ""
                         match state with
-                        | Platform.VideoDecode.Playing when not resource.Playing ->
-                            resource.Playing <- true
-                            enqueue resource "playing" ready 0 ""
+                        | Platform.VideoDecode.Playing ->
+                            if not resource.Playing then
+                                resource.Playing <- true
+                                resource.LastTimeUpdate <- currentTime
+                                enqueue resource "playing" ready 0 ""
+                            elif abs (currentTime - resource.LastTimeUpdate) >= 0.25 then
+                                resource.LastTimeUpdate <- currentTime
+                                enqueue resource "timeupdate" ready 0 ""
                         | Platform.VideoDecode.Paused when resource.Playing ->
                             resource.Playing <- false
                             enqueue resource "pause" ready 0 ""
@@ -337,12 +579,11 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     member internal this.SetMediaLoop(id: int, loop: bool) =
         let resource = this.GetMedia id
         resource.Loop <- loop
-        if resource.Notifications.IsSome && resource.DecoderSession <> 0 then
+        if resource.DecoderSession <> 0 then
             Platform.VideoDecode.setLoop resource.DecoderSession loop
     member internal this.PollMediaEvent(id: int) =
         let resource = this.GetMedia id
-        // MSE continues to report unsupported independently of the direct decoder.
-        if resource.Notifications.IsNone && resource.DecoderSession <> 0 && resource.NetworkState <> 3 then
+        if not resource.IsMse && resource.Notifications.IsNone && resource.DecoderSession <> 0 && resource.NetworkState <> 3 then
             match Platform.VideoDecode.getSessionState resource.DecoderSession with
             | Some (Platform.VideoDecode.ErrorState, _) ->
                 resource.NetworkState <- 3

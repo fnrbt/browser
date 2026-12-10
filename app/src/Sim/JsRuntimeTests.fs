@@ -3289,6 +3289,10 @@ let runAll () =
         "var Kb=RegExp('^(?:([^:/?#.]+):)?(?://(?:([^\\\\/?#]*)@)?([^\\\\/?#]*?)(?::([0-9]+))?(?=[\\\\/?#]|$))?([^?#]+)?(?:\\\\?([^#]*))?(?:#([\\\\s\\\\S]*))?$'); var q=''; for(var i=0;i<1200;i++) q+='x'; var u='https://rr1---sn-bvvbaxivnuxqjvm-a5nl.googlevideo.com/videoplayback?x='+q; var m=u.match(Kb); String(!!m)+':' +(m&&m[3])+':' +(m&&m[5])+':' +(m&&m[6].length)"
         "true:rr1---sn-bvvbaxivnuxqjvm-a5nl.googlevideo.com:/videoplayback:1202"
 
+    testStrictBaselineV4 "strict v4 regex positive lookahead keeps captures for backreferences"
+        "var b=/^(?=(a+))\\1$/.exec('aaa'); var u=/^(?=((?:[a-zA-Z0-9+\\-.]+:)?))\\1(?=((?:\\/\\/[^\\/?#]*)?))\\2(?=((?:(?:[^?#\\/]*\\/)*[^;?#\\/]*)?))\\3((?:;[^?#]*)?)(\\?[^#]*)?(#[^]*)?$/.exec('https://v.redd.it/x/HLSPlaylist.m3u8?a=1'); [b?b[0]+':'+b[1]:'null', u?u[1]+'|'+u[2]+'|'+u[3]+'|'+u[5]:'null'].join(' ; ')"
+        "aaa:aaa ; https:|//v.redd.it|/x/HLSPlaylist.m3u8|?a=1"
+
     testStrictBaselineV4 "strict v4 signed right shift preserves negative smi results"
         "var U=3; var a=3-6; [a >> 4, a >>> 4, U-6>>4<3, Number('-3') >> 4].join('|')"
         "-1|268435455|true|-1"
