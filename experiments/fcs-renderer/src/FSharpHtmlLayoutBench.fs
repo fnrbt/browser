@@ -514,12 +514,10 @@ let rec private scoreCssValue value =
         61L + int64 values.Length * 67L
     | CssParser.Calc _ ->
         71L
-    | CssParser.Var (name, fallback) ->
-        73L
-        + scoreString name * 79L
-        + match fallback with
-          | Some value -> scoreCssValue value * 83L
-          | None -> 0L
+    | CssParser.Unresolved tokens | CssParser.PendingShorthand (_, tokens) ->
+        73L + int64 tokens.Length * 79L
+    | CssParser.WithUrlBase (_, value) ->
+        89L + scoreCssValue value
 
 let private scoreCssValueCase value =
     match value with
@@ -530,7 +528,7 @@ let private scoreCssValueCase value =
     | CssParser.Gradient _ -> 33L
     | CssParser.Gradients _ -> 41L
     | CssParser.Calc _ -> 49L
-    | CssParser.Var _ -> 57L
+    | CssParser.Unresolved _ | CssParser.PendingShorthand _ -> 57L
 
 let private scoreCssValueForward value =
     scoreCssValue value

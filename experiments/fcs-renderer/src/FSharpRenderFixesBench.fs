@@ -242,7 +242,7 @@ let fontSizeCanonicalBench (iterations: int) =
     let values =
         [ Browser.CssParser.Length (1.8, "em"); Browser.CssParser.Length (150.0, "%"); Browser.CssParser.Keyword "larger"
           Browser.CssParser.Keyword "smaller"; Browser.CssParser.Length (2.0, "rem"); Browser.CssParser.Keyword "0.75em"
-          Browser.CssParser.Length (13.0, "px"); Browser.CssParser.Var ("--size", None) ]
+          Browser.CssParser.Length (13.0, "px"); Browser.CssParser.Unresolved [ Browser.CssParser.CvFunction ("var", [ Browser.CssParser.CvIdent "--size" ]) ] ]
     let mutable total = 0L
     for i in 1 .. iterations do
         let mutable ctx = { Browser.Units.Context.defaults with FontSize = 10.0 + float (i % 7) }

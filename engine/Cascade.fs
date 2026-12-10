@@ -1872,7 +1872,7 @@ let private elementDeclarations elem =
     | Dom.Element (tag, Dom.SVG, attrs, _) ->
         List.fold (fun decls (name, value) ->
             if Set.contains name svgPresentationProperties || (tag = "svg" && (name = "width" || name = "height")) then
-                { Property = name; Value = parseValue value; Specificity = Specificity.zero
+                { Property = name; Value = CssParser.parseDeclarationValue name value; Specificity = Specificity.zero
                   Order = -1; LayerOrder = 0; Origin = Author; Important = false } :: decls
             else decls) inlineDecls attrs
     | _ -> inlineDecls
@@ -3198,8 +3198,7 @@ let matchRulesIndexed (indexed: IndexedStylesheet) elem interactiveState sibling
 /// Expand CSS shorthand properties
 let private retainUrlBase baseUrl value =
     match value with
-    | Var _ -> WithUrlBase (baseUrl, value)
-    | Keyword text when text.Contains("var(") -> WithUrlBase (baseUrl, value)
+    | Unresolved _ | PendingShorthand _ -> WithUrlBase (baseUrl, value)
     | _ -> value
 
 let private atUrlBase baseUrl (decl: MatchedDecl) =
@@ -3533,7 +3532,7 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             keywordDecls s
         | Keyword s when s.Contains("url(") ->
             keywordDecls s
-        | Var _ ->
+        | Unresolved _ ->
             // A var() background can resolve to a color OR an image; we can't tell until
             // substitution. Apply it to both longhands and reset the rest — each consumer
             // ignores an incompatible resolved value (a gradient is not a valid color, etc.).
@@ -3808,15 +3807,9 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             let mutable width = None
             let mutable style = None
             let mutable color = None
-            // A var() can't be classified as width/style/color until it's substituted,
-            // so classify the concrete parts first, then fill the still-empty slots with
-            // the var()s by elimination. Each var stays a Keyword so the central resolver
-            // (resolveVar) substitutes it later — no var handling is done here.
-            let varParts = ResizeArray<string>()
             for part in parts do
-                if part.Contains("var(") then varParts.Add(part)
-                elif (let p = part.ToLowerInvariant()
-                      p.StartsWith("calc(") || p.StartsWith("min(") || p.StartsWith("max(") || p.StartsWith("clamp(")) then
+                let p = part.ToLowerInvariant()
+                if p.StartsWith("calc(") || p.StartsWith("min(") || p.StartsWith("max(") || p.StartsWith("clamp(") then
                     // A math function is a length: GitHub's frame border is max(1px, .0625rem) solid ...
                     width <- Some (CssParser.parseValue part)
                 else
@@ -3832,12 +3825,6 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                                 match part with
                                 | "solid" | "dashed" | "dotted" | "double" | "none" | "hidden" | "groove" | "ridge" | "inset" | "outset" -> style <- Some (Keyword part)
                                 | _ -> ()
-            // Fill empty slots, preferring color (the most common var in a border).
-            for v in varParts do
-                if color.IsNone then color <- Some (Keyword v)
-                elif width.IsNone then width <- Some (Keyword v)
-                elif style.IsNone then style <- Some (Keyword v)
-
             (width, style, color)
 
         let (width, style, color) =
@@ -4131,19 +4118,6 @@ let private leafShorthandLonghands (prop: string) : string list option =
                            "animation-play-state"; "animation-timeline"; "animation-range"]
     | _ -> None
 
-/// A shorthand whose value holds var() is expanded after substitution, per element (CSS Variables
-/// 3.2): each of its longhands holds this marker, the shorthand's name and its text, until
-/// resolvePendingShorthands. Split by position first, GitHub's border: var(--w) solid var(--c) put
-/// var(--w) in the border colour and drew a dark frame where the page has a light grey one.
-let pendingShorthandMarker = "\u0002pending-shorthand:"
-
-let rec private valueSourceText (v: Value) : string option =
-    match v with
-    | Keyword s -> Some s
-    | Var (name, None) -> Some ("var(" + name + ")")
-    | Var (name, Some fallback) -> valueSourceText fallback |> Option.map (fun fb -> "var(" + name + ", " + fb + ")")
-    | _ -> None
-
 /// The longhands a shorthand with var() is held for until substitution (background and animation
 /// keep their own handling).
 let private varShorthandLonghands (prop: string) : string list option =
@@ -4172,14 +4146,21 @@ let private varShorthandLonghands (prop: string) : string list option =
     | "font" | "list-style" -> leafShorthandLonghands prop
     | _ -> None
 
+/// The longhands of each shorthand, found by expanding it with `initial` (None: not a shorthand).
+let private shorthandLonghandsCache = System.Collections.Generic.Dictionary<string, string list option>()
+
+/// A shorthand whose value holds var() is expanded after substitution, per element (CSS Variables
+/// 1 §3.2): each of its longhands holds the shorthand and its tokens until resolvePendingShorthands.
+/// Split by position first, GitHub's border: var(--w) solid var(--c) put var(--w) in the border
+/// colour and drew a dark frame where the page has a light grey one.
 let rec expandShorthandWithReset (decl: MatchedDecl) : MatchedDecl list =
     match decl.Value with
     | WithUrlBase (baseUrl, value) ->
         expandShorthandWithReset { decl with Value = value } |> List.map (atUrlBase baseUrl)
-    | _ ->
-    match varShorthandLonghands decl.Property, valueSourceText decl.Value with
-    | Some longhands, Some text when text.Contains("var(") ->
-        longhands |> List.map (fun lh -> { decl with Property = lh; Value = Keyword (pendingShorthandMarker + decl.Property + "\u0003" + text) })
+    | Unresolved tokens ->
+        match shorthandLonghands decl with
+        | Some longhands -> longhands |> List.map (fun lh -> { decl with Property = lh; Value = PendingShorthand (decl.Property, tokens) })
+        | None -> [decl]
     | _ ->
     let expanded = expandShorthand decl
     match leafShorthandLonghands decl.Property with
@@ -4199,6 +4180,22 @@ let rec expandShorthandWithReset (decl: MatchedDecl) : MatchedDecl list =
             |> List.map (fun lh -> { decl with Property = lh; Value = Keyword "initial" })
         expanded @ resets
     | _ -> expanded
+
+and private shorthandLonghands (decl: MatchedDecl) : string list option =
+    match varShorthandLonghands decl.Property with
+    | Some longhands -> Some longhands
+    | None ->
+        match shorthandLonghandsCache.TryGetValue decl.Property with
+        | true, known -> known
+        | _ ->
+            let properties =
+                expandShorthandWithReset { decl with Value = Keyword "initial" }
+                |> List.collect expandShorthand
+                |> List.map (fun d -> d.Property)
+                |> List.distinct
+            let known = if properties = [decl.Property] || properties.IsEmpty then None else Some properties
+            shorthandLonghandsCache.[decl.Property] <- known
+            known
 
 /// CSS Grid §7.3: each string is a row, and whitespace need not separate a
 /// named cell from a null cell (one or more consecutive dots).
@@ -4249,7 +4246,7 @@ let rec private isValidGridTemplateAreas value =
         | [] -> false
     match value with
     | WithUrlBase (_, inner) -> isValidGridTemplateAreas inner
-    | Var _ | Keyword ("none" | "inherit" | "initial" | "unset" | "revert" | "revert-layer") -> true
+    | Unresolved _ | Keyword ("none" | "inherit" | "initial" | "unset" | "revert" | "revert-layer") -> true
     | Keyword text ->
         let tokens = CssParser.tokenize text
         (parseGridTemplateAreas tokens).IsSome || hasVar tokens
@@ -4257,83 +4254,20 @@ let rec private isValidGridTemplateAreas value =
 
 // The second pass expands intermediate shorthands (e.g. border -> border-width -> sides).
 // Pending var() longhands are markers here, not substituted values.
-/// Properties whose values hold author-named identifiers (<custom-ident>, family names, strings)
-/// that keep their case; every other property's keywords are ASCII case-insensitive.
-let private caseSensitiveValueProperties =
-    set [ "font-family"; "font"; "font-feature-settings"; "font-variation-settings"; "font-palette"
-          "font-variant-alternates"; "animation"; "animation-name"; "animation-timeline"
-          "counter-reset"; "counter-increment"; "counter-set"; "list-style"; "list-style-type"
-          "content"; "quotes"; "grid"; "grid-area"; "grid-row"; "grid-column"; "grid-row-start"
-          "grid-row-end"; "grid-column-start"; "grid-column-end"; "grid-template"
-          "grid-template-areas"; "grid-template-rows"; "grid-template-columns"; "container"
-          "container-name"; "view-transition-name"; "view-transition-class"; "anchor-name"
-          "position-anchor"; "position-try"; "position-try-fallbacks"; "scroll-timeline"
-          "scroll-timeline-name"; "view-timeline"; "view-timeline-name"; "timeline-scope"; "page" ]
-
-/// `text` with its ASCII letters lowercased outside strings, url(...) and --dashed names;
-/// `text` itself when there is nothing to lower.
-let private lowerKeywordText (text: string) =
-    if not (text |> Seq.exists (fun c -> c >= 'A' && c <= 'Z')) then text
-    else
-        let sb = System.Text.StringBuilder(text.Length)
-        let isNameChar (c: char) = System.Char.IsLetterOrDigit c || c = '-' || c = '_' || int c >= 0x80
-        let mutable i = 0
-        while i < text.Length do
-            let c = text.[i]
-            if c = '"' || c = '\'' then
-                // A string: copied as it is, escapes included.
-                sb.Append c |> ignore
-                i <- i + 1
-                while i < text.Length && text.[i] <> c do
-                    if text.[i] = '\\' && i + 1 < text.Length then
-                        sb.Append(text.[i]).Append(text.[i + 1]) |> ignore
-                        i <- i + 2
-                    else
-                        sb.Append text.[i] |> ignore
-                        i <- i + 1
-                if i < text.Length then
-                    sb.Append text.[i] |> ignore
-                    i <- i + 1
-            elif (i = 0 || not (isNameChar text.[i - 1])) && i + 4 <= text.Length
-                 && (text.[i] = 'u' || text.[i] = 'U') && (text.[i + 1] = 'r' || text.[i + 1] = 'R')
-                 && (text.[i + 2] = 'l' || text.[i + 2] = 'L') && text.[i + 3] = '(' then
-                // url( ... ): the function name lowers, the address does not.
-                sb.Append "url(" |> ignore
-                i <- i + 4
-                while i < text.Length && text.[i] <> ')' do
-                    sb.Append text.[i] |> ignore
-                    i <- i + 1
-            elif c = '-' && i + 1 < text.Length && text.[i + 1] = '-' && (i = 0 || not (isNameChar text.[i - 1])) then
-                // A dashed ident (a custom property name) is case-sensitive.
-                while i < text.Length && isNameChar text.[i] do
-                    sb.Append text.[i] |> ignore
-                    i <- i + 1
-            else
-                sb.Append(if c >= 'A' && c <= 'Z' then char (int c + 32) else c) |> ignore
-                i <- i + 1
-        sb.ToString()
-
-/// A declared value with its keywords, units and function names in lowercase (CSS keywords are
-/// ASCII case-insensitive), so the cascade and valueToStyle compare them exactly. Custom
-/// properties and properties with author-named identifiers keep their case.
-let normalizeKeywordCase (property: string) (value: Value) : Value =
-    if property.StartsWith("--", System.StringComparison.Ordinal) || caseSensitiveValueProperties.Contains property then value
-    else
-        match value with
-        | Keyword text ->
-            let lowered = lowerKeywordText text
-            if obj.ReferenceEquals(lowered, text) then value else Keyword lowered
-        | Length (n, unit) when unit |> Seq.exists (fun c -> c >= 'A' && c <= 'Z') -> Length (n, unit.ToLowerInvariant())
-        | other -> other
-
 let private expandDeclarations decls =
     decls
     |> List.collect expandShorthandWithReset
     |> List.collect expandShorthand
     |> List.filter (fun d -> d.Property <> "grid-template-areas" || isValidGridTemplateAreas d.Value)
+    // A longhand of a shorthand that names things (font, list-style, animation, grid) was not
+    // normalized with it: its keywords are, through the tokenizer, for the longhand. (Goes when
+    // shorthands expand on the component tree.)
     |> List.map (fun d ->
-        let value = normalizeKeywordCase d.Property d.Value
-        if obj.ReferenceEquals(value, d.Value) then d else { d with Value = value })
+        match d.Value with
+        | Keyword text when CssParser.identifiersAreKeywords d.Property && CssParser.lowerAscii text <> text ->
+            let value = CssParser.parseDeclarationValue d.Property text
+            { d with Value = value }
+        | _ -> d)
 
 
 let private compareInt left right =
@@ -5264,27 +5198,9 @@ let rec valueToString (v: Value) : string =
     // A custom property from a style attribute is stored parsed: `--c: var(--d)` is Var, and it
     // substitutes as the reference it is, so the chain goes on (it was "unset": GitHub's frame
     // border, var(--product-border-color) set inline to var(--brand-color-border-subtle), lost its colour).
-    | Var (name, None) -> "var(" + name + ")"
-    | Var (name, Some fallback) -> "var(" + name + ", " + valueToString fallback + ")"
+    | Unresolved tokens | PendingShorthand (_, tokens) -> (CssParser.serializeComponentValues tokens).Trim()
     | WithUrlBase (_, value) -> valueToString value
     | _ -> ""
-
-/// What a var() with no value and no fallback substitutes: the value that holds it is invalid at
-/// computed-value time (CSS Variables 3.1), so an outer var() takes its fallback. It was "unset",
-/// which left "unset #f9f9fb": the csstools light-dark() polyfill (MDN) switches by referencing a
-/// property set to initial, and its backgrounds came out as no colour at all.
-let private invalidVarMarker = "\u0001invalid-var\u0001"
-
-/// Resolve a var() reference after the scanner has found its token boundaries.
-let private resolveVarInString (computed: Map<string, Value>) (s: string) argument endIndex =
-    let inner = s.Substring(argument, endIndex - argument - 1)
-    let name, fallback =
-        match inner.IndexOf(',') with
-        | -1 -> inner.Trim(), None
-        | comma -> inner.Substring(0, comma).Trim(), Some (inner.Substring(comma + 1).Trim())
-    match Map.tryFind name computed with
-    | Some value -> valueToString value
-    | None -> fallback |> Option.defaultValue invalidVarMarker
 
 /// Inspect a `color-scheme` keyword value and decide whether dark applies.
 /// "dark" alone or "only dark" → dark. "dark light"/"light dark"/"normal"/
@@ -5296,109 +5212,86 @@ let private isColorSchemeDark (cs: string) : bool =
         |> Array.filter (fun t -> t <> "only")
     tokens.Length > 0 && tokens |> Array.forall (fun t -> t = "dark")
 
-/// CSS Color 5 `light-dark(lightVal, darkVal)`. Picks the dark branch when
-/// the cascaded color-scheme is dark-only, otherwise picks the light branch.
-/// Walks substring `s` looking for `light-dark(` and replaces each occurrence
-/// with the chosen comma-separated argument (respecting paren depth).
-let private substituteLightDark (isDark: bool) (s: string) : string =
-    let mutable result = s
-    let mutable searchStart = 0
-    let mutable changed = true
-    while changed do
-        changed <- false
-        // Case-insensitive: search a lower-cased copy (same length, so the indices carry over).
-        let idx = result.ToLowerInvariant().IndexOf("light-dark(", searchStart)
-        if idx >= 0 then
-            // Find matching close paren
-            let mutable depth = 1
-            let mutable i = idx + 11
-            let mutable commaAt = -1
-            while i < result.Length && depth > 0 do
-                let c = result.[i]
-                if c = '(' then depth <- depth + 1
-                elif c = ')' then depth <- depth - 1
-                elif c = ',' && depth = 1 && commaAt < 0 then commaAt <- i
-                if depth > 0 then i <- i + 1
-            if depth = 0 && commaAt > idx then
-                let lightVal = result.Substring(idx + 11, commaAt - idx - 11).Trim()
-                let darkVal = result.Substring(commaAt + 1, i - commaAt - 1).Trim()
-                let chosen = if isDark then darkVal else lightVal
-                result <- result.Substring(0, idx) + chosen + result.Substring(i + 1)
-                changed <- true
-                searchStart <- idx + chosen.Length
-            else
-                searchStart <- idx + 11
-    result
+/// Whether light-dark() takes its dark branch: the element's color-scheme is dark only.
+let private isDarkScheme (computed: Map<string, Value>) =
+    match Map.tryFind "color-scheme" computed with
+    | Some (Keyword cs) -> isColorSchemeDark cs
+    | _ -> false
 
-let private substituteReferences (transform: string -> string) (computed: Map<string, Value>) (s: string) =
-    let mutable result = transform s
-    let mutable changed = true
-    let mutable iterations = 0
-    while changed && iterations < 10 do
-        changed <- false
-        iterations <- iterations + 1
-        match CssScan.tryVarFunction result with
-        | Some (start, argument, endIndex) ->
-            let replacement = resolveVarInString computed result argument endIndex |> transform
-            let next = result.Substring(0, start) + replacement + result.Substring(endIndex)
-            changed <- next <> result
-            result <- next
-        | None -> ()
-    result
+/// The tokens a custom property substitutes: its declared token stream.
+let private customPropertyTokens (value: Value) : ComponentValue list =
+    match value with
+    | Unresolved tokens -> tokens
+    | other -> CssParser.tokenize (valueToString other) |> CssParser.parseComponentValues
 
-let private substituteVars (computed: Map<string, Value>) (s: string) =
-    let isDark =
-        match Map.tryFind "color-scheme" computed with
-        | Some (Keyword cs) -> isColorSchemeDark cs
-        | _ -> false
-    substituteReferences (substituteLightDark isDark) computed s
+/// The arguments before a function's first top-level comma, and those after it (None: no comma).
+let private splitAtComma (args: ComponentValue list) =
+    match List.tryFindIndex (fun cv -> cv = CvComma) args with
+    | Some i -> List.take i args, Some (List.skip (i + 1) args)
+    | None -> args, None
 
+/// Substitute var() and light-dark() in a token tree (CSS Variables 1 §3, CSS Color 5 §10).
+/// None when the value is invalid at computed-value time: a var() of a missing, guaranteed-
+/// invalid or cyclic custom property with no fallback, so an outer var() takes its fallback.
+/// `lightDark` None leaves light-dark() in place (a custom property's own value).
+let rec private substituteTokens (computed: Map<string, Value>) (seen: Set<string>) (lightDark: bool option) (cvs: ComponentValue list) : ComponentValue list option =
+    let out = ResizeArray<ComponentValue>()
+    let mutable valid = true
+    for cv in cvs do
+        if valid then
+            let put (tokens: ComponentValue list option) =
+                match tokens with
+                | Some tokens -> out.AddRange tokens
+                | None -> valid <- false
+            match cv with
+            | CvFunction ("var", args) ->
+                let nameTokens, fallback = splitAtComma args
+                let fromFallback () = fallback |> Option.bind (substituteTokens computed seen lightDark)
+                let name = nameTokens |> List.tryPick (fun t -> match t with CvIdent n -> Some n | _ -> None)
+                match name with
+                | Some name when not (Set.contains name seen) ->
+                    match Map.tryFind name computed with
+                    // `initial` is the guaranteed-invalid value of a custom property.
+                    | None | Some (Keyword "initial") -> put (fromFallback ())
+                    | Some value ->
+                        match substituteTokens computed (Set.add name seen) lightDark (customPropertyTokens value) with
+                        | Some tokens -> put (Some tokens)
+                        | None -> put (fromFallback ())
+                | _ -> put (fromFallback ())
+            | CvFunction ("light-dark", args) when lightDark.IsSome ->
+                let light, dark = splitAtComma args
+                let chosen = if lightDark.Value then dark |> Option.defaultValue [] else light
+                put (substituteTokens computed seen lightDark chosen)
+            | CvFunction (name, args) ->
+                put (substituteTokens computed seen lightDark args |> Option.map (fun args -> [CvFunction (name, args)]))
+            | CvBlock (opener, inner) ->
+                put (substituteTokens computed seen lightDark inner |> Option.map (fun inner -> [CvBlock (opener, inner)]))
+            | other -> out.Add other
+    if valid then Some (List.ofSeq out) else None
 
-/// Resolve var() references in a CSS Value. The internal option result lets cyclic
-/// custom properties become invalid so an outer var() can still use its fallback.
-let rec private tryResolveVar (computed: Map<string, Value>) (seen: Set<string>) (v: Value) : Value option =
+/// A value with its var() / light-dark() substituted, its url()s resolved against the sheet that
+/// declared it, its keywords normalized by `normalize`, and parsed. None when invalid at
+/// computed-value time.
+let rec private tryResolveValue (normalize: ComponentValue list -> ComponentValue list) (baseUrl: string option) (computed: Map<string, Value>) (v: Value) : Value option =
     match v with
-    | WithUrlBase (baseUrl, value) ->
-        tryResolveVar computed seen value
-        |> Option.map (function
-            | Keyword text -> Keyword (CssScan.rewriteUrls (WhatwgUrl.resolveOrKeep baseUrl) text)
-            | other -> other)
-    | Var(name, fallback) ->
-        let fallbackValue () =
-            fallback |> Option.bind (tryResolveVar computed seen)
-        if Set.contains name seen then
-            fallbackValue ()
-        else
-            match Map.tryFind name computed with
-            // Custom properties are stored as a verbatim Keyword token-stream; parse it in the
-            // context of the using property at substitution time (CSS Variables §3), so a
-            // `--g: linear-gradient(…)` used via var() becomes a real gradient, `--n: 12px` a
-            // length, etc. Nested var()/light-dark() inside resolve recursively.
-            | Some (Keyword s) ->
-                match tryResolveVar computed (Set.add name seen) (CssParser.parseValue s) with
-                | Some resolved -> Some resolved
-                | None -> fallbackValue ()
-            | Some resolved ->
-                match tryResolveVar computed (Set.add name seen) resolved with
-                | Some resolved -> Some resolved
-                | None -> fallbackValue ()
-            | None -> fallbackValue ()
-    | Keyword s when s.Contains("var(") || s.Contains("light-dark(") ->
-        // String contains var() or light-dark() - substitute and re-parse.
-        // substituteVars handles both; we still need to enter this branch even
-        // when only light-dark() is present (e.g. --background:light-dark(...)
-        // has no var() but must resolve to the scheme-appropriate branch).
-        let substituted = substituteVars computed s
-        if substituted.Contains(invalidVarMarker) then
-            None
-        elif substituted = s then
-            Some (Keyword s)
-        else
-            tryResolveVar computed seen (CssParser.parseValue substituted)
+    | WithUrlBase (baseUrl, value) -> tryResolveValue normalize (Some baseUrl) computed value
+    | Unresolved tokens ->
+        substituteTokens computed Set.empty (Some (isDarkScheme computed)) tokens
+        |> Option.map (fun tokens ->
+            let tokens =
+                match baseUrl with
+                | Some baseUrl -> CssParser.rebaseUrls (WhatwgUrl.resolveOrKeep baseUrl) tokens
+                | None -> tokens
+            CssParser.parseValueFromComponents (normalize tokens))
     | other -> Some other
 
+/// A value with var() substituted (keywords as the custom property wrote them).
 let resolveVar (computed: Map<string, Value>) (v: Value) : Value =
-    tryResolveVar computed Set.empty v |> Option.defaultValue (Keyword "unset")
+    tryResolveValue id None computed v |> Option.defaultValue (Keyword "unset")
+
+/// A property's value with var() substituted and its keywords normalized for the property.
+let resolveVarFor (property: string) (computed: Map<string, Value>) (v: Value) : Value =
+    tryResolveValue (CssParser.normalizeComponents property) None computed v |> Option.defaultValue (Keyword "unset")
 
 /// Properties whose computed value is a length, so a unitless 0 serializes as 0px.
 let private isZeroLengthProperty (name: string) =
@@ -5413,14 +5306,16 @@ let private isZeroLengthProperty (name: string) =
 let computedValueText (computed: Map<string, Value>) (name: string) =
     match Map.tryFind name computed with
     | Some value when name.StartsWith("--") ->
-        let resolved = valueToString value |> substituteReferences id computed
-        if resolved.Contains(invalidVarMarker) || (CssScan.tryVarFunction resolved).IsSome then "" else resolved
-    | Some (WithUrlBase _ as value) -> resolveVar computed value |> normalizeKeywordCase name |> valueToString
+        // A custom property's value with its var()s substituted (light-dark() stays).
+        let tokens = customPropertyTokens value
+        if not (CssParser.hasSubstitution tokens) then valueToString value
+        else
+            match substituteTokens computed (Set.singleton name) None tokens with
+            | Some tokens -> (CssParser.serializeComponentValues tokens).Trim()
+            | None -> ""
+    | Some ((WithUrlBase _ | Unresolved _) as value) -> resolveVarFor name computed value |> valueToString
     | Some value ->
-        // A longhand set from a shorthand with var() (`background: var(--bg)`) keeps the
-        // reference; its computed value is the substituted one.
         let text = valueToString value
-        let text = if text.Contains("var(") then resolveVar computed value |> normalizeKeywordCase name |> valueToString else text
         // CSSOM serializes the transparent color as rgba(0, 0, 0, 0).
         if text = "transparent" && name.EndsWith("color") then "rgba(0, 0, 0, 0)"
         // A computed length is absolute: `border: 0` gives 0px, not the unitless 0.
@@ -5936,10 +5831,8 @@ let private animationValue (get: string -> Value option) : Style.Animation list 
 let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Style =
     let get (key: string) : Value option =
         match Map.tryFind key computed with
-        | Some v ->
-            let resolved = resolveVar computed v
-            // A var() substitution brings the custom property's text in the author's case.
-            Some (if obj.ReferenceEquals(resolved, v) then v else normalizeKeywordCase key resolved)
+        | Some ((WithUrlBase _ | Unresolved _) as v) -> Some (resolveVarFor key computed v)
+        | Some v -> Some v
         | None -> None
 
     let ctx =
@@ -7749,7 +7642,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
     }
 
-/// The longhands of a shorthand that held var() (see pendingShorthandMarker): substitute the
+/// The longhands of a shorthand that held var() (PendingShorthand): substitute the
 /// element's custom properties into the shorthand's text and expand it. A value that is invalid
 /// after substitution makes the longhand unset (inherited, or its initial value).
 let resolvePendingShorthands (parentComputed: Map<string, Value>) (computed: Map<string, Value>) : Map<string, Value> =
@@ -7758,45 +7651,38 @@ let resolvePendingShorthands (parentComputed: Map<string, Value>) (computed: Map
     let computedPaint prop style =
         let substitute v =
             let value =
-                match tryResolveVar style Set.empty v with
+                match tryResolveValue (CssParser.normalizeComponents prop) None style v with
                 | None | Some (Keyword "inherit") | Some (Keyword "unset") ->
                     Map.tryFind prop parentComputed |> Option.defaultValue initialValues.[prop]
                 | Some (Keyword "initial") -> initialValues.[prop]
                 | Some resolved -> resolved
             Map.add prop value style
         match Map.tryFind prop style with
-        | Some (WithUrlBase _ as v) -> substitute v
-        | Some (Var _ as v) -> substitute v
-        | Some (Keyword s as v) when s.Contains("var(") || s.Contains("light-dark(") -> substitute v
+        | Some ((WithUrlBase _ | Unresolved _) as v) -> substitute v
         | _ -> style
     let computed = computed |> computedPaint "fill" |> computedPaint "stroke"
-    let pendingText = function
-        | Keyword s when s.StartsWith(pendingShorthandMarker) -> Some (s, "")
-        | WithUrlBase (baseUrl, Keyword s) when s.StartsWith(pendingShorthandMarker) -> Some (s, baseUrl)
+    let pendingShorthand = function
+        | PendingShorthand (shorthand, tokens) -> Some (shorthand, tokens, None)
+        | WithUrlBase (baseUrl, PendingShorthand (shorthand, tokens)) -> Some (shorthand, tokens, Some baseUrl)
         | _ -> None
-    let pending = computed |> Map.filter (fun _ v -> (pendingText v).IsSome)
+    let pending = computed |> Map.filter (fun _ v -> (pendingShorthand v).IsSome)
     if pending.IsEmpty then computed
     else
-        let expansions = System.Collections.Generic.Dictionary<string * string, MatchedDecl list>()
+        let expansions = System.Collections.Generic.Dictionary<string, MatchedDecl list>()
         let mutable result = computed
         for KeyValue(prop, value) in pending do
-            let text, baseUrl = (pendingText value).Value
-            let text = text.Substring(pendingShorthandMarker.Length)
-            let key = (text, baseUrl)
-            let sep = text.IndexOf('\u0003')
-            let shorthand, source = text.Substring(0, sep), text.Substring(sep + 1)
+            let shorthand, tokens, baseUrl = (pendingShorthand value).Value
+            // A per-element cache: one expansion per shorthand declaration.
+            let key = shorthand + "\u0000" + (baseUrl |> Option.defaultValue "") + "\u0000" + CssParser.serializeComponentValues tokens
             let longhands =
                 match expansions.TryGetValue key with
                 | true, ds -> ds
                 | _ ->
-                    let substituted = substituteVars computed source
-                    let substituted =
-                        if baseUrl = "" then substituted
-                        else CssScan.rewriteUrls (WhatwgUrl.resolveOrKeep baseUrl) substituted
                     let ds =
-                        if substituted.Contains(invalidVarMarker) then []
-                        else
-                            let decl = { Property = shorthand; Value = CssParser.parseValue substituted; Specificity = (0, 0, 0, 0)
+                        match tryResolveValue (CssParser.normalizeComponents shorthand) baseUrl computed (Unresolved tokens) with
+                        | None -> []
+                        | Some value ->
+                            let decl = { Property = shorthand; Value = value; Specificity = (0, 0, 0, 0)
                                          Order = 0; Important = false; LayerOrder = -1; Origin = Author }
                             expandShorthandWithReset decl |> List.collect expandShorthand
                     expansions.[key] <- ds

@@ -330,17 +330,17 @@ let private computedB : Map<string, Value> =
 let private computedC : Map<string, Value> =
     Map.ofList [
         "display", Keyword "inline-block"
-        "width", Var("--card-width", Some(Length(240.0, "px")))
+        "width", parseValue "var(--card-width, 240px)"
         "height", Keyword "120px"
         "font-size", Keyword "20px"
         "font-family", Keyword "system-ui"
         "font-weight", Keyword "normal"
         "line-height", Length(150.0, "%")
         "color-scheme", Keyword "dark"
-        "color", Keyword "light-dark(#111111, #eeeeee)"
+        "color", parseValue "light-dark(#111111, #eeeeee)"
         "background-color", Keyword "transparent"
         "background-image", Keyword "url(/assets/card.png)"
-        "padding-left", Var("--space", Some(Length(12.0, "px")))
+        "padding-left", parseValue "var(--space, 12px)"
         "padding-right", Length(3.0, "ch")
         "margin-left", Length(5.0, "vw")
         "margin-right", Length(4.0, "vh")

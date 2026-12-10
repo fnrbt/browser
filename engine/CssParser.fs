@@ -63,6 +63,23 @@ type CalcExpr =
     | CalcVariadic of CalcVariadicFunction * CalcExpr list
     | CalcRound of CalcRoundStrategy * CalcExpr * CalcExpr option
 
+/// A component value of a declaration (CSS Syntax §5.4); see "CSS Syntax-3 component-value tree".
+/// Function names and dimension units are ASCII-lowercased by parseComponentValues (they are
+/// case-insensitive); identifiers keep their case until normalizeComponents.
+type ComponentValue =
+    | CvIdent of string
+    | CvNumber of value: float * raw: string
+    | CvDimension of value: float * raw: string * unit: string
+    | CvPercentage of value: float * raw: string
+    | CvString of string
+    | CvHash of string
+    | CvUrl of source: string * address: string option   // url(...) as written; None when bad
+    | CvComma
+    | CvDelim of string                      // a single preserved delimiter (-, +, *, /, >, ~, =, .)
+    | CvWhitespace
+    | CvFunction of string * ComponentValue list   // name + argument component values (incl commas/ws)
+    | CvBlock of string * ComponentValue list      // "(" | "[" | "{" + contents
+
 type Value =
     | Keyword of string
     | Length of float * string
@@ -71,7 +88,12 @@ type Value =
     | Gradient of GradientValue
     | Gradients of GradientValue list       // Multi-layer background (first layer paints on top)
     | Calc of CalcExpr
-    | Var of name: string * fallback: Value option
+    /// A declared value holding var() or light-dark(): parsed for the property only after
+    /// substitution, at computed-value time (CSS Variables 1 §3).
+    | Unresolved of ComponentValue list
+    /// A longhand of a shorthand whose value held var(): the shorthand and its tokens, expanded
+    /// after substitution (CSS Variables 1 §3.2).
+    | PendingShorthand of shorthand: string * ComponentValue list
     | WithUrlBase of baseUrl: string * value: Value
 
 type NthPattern =
@@ -1245,24 +1267,19 @@ let private skipWS (state: ParserState<Token>) =
 // round-trips it losslessly. This is the canonical value model; the typed `Value`
 // parser still consumes the (now-faithful) serialization.
 
-type ComponentValue =
-    | CvIdent of string
-    | CvNumber of value: float * raw: string
-    | CvDimension of value: float * raw: string * unit: string
-    | CvPercentage of value: float * raw: string
-    | CvString of string
-    | CvHash of string
-    | CvComma
-    | CvDelim of string                      // a single preserved delimiter (-, +, *, /, >, ~, =, .)
-    | CvWhitespace
-    | CvFunction of string * ComponentValue list   // name + argument component values (incl commas/ws)
-    | CvBlock of string * ComponentValue list      // "(" | "[" | "{" + contents
 
 /// Format a CSS number without a trailing ".0" (5.0 → "5", 0.5 → "0.5", -5.0 → "-5").
 let private fmtCssNumber (n: float) : string =
     if System.Double.IsNaN n || System.Double.IsInfinity n then "0"
     elif n = floor n && abs n < 1e15 then sprintf "%d" (int64 n)
     else n.ToString("0.################", System.Globalization.CultureInfo.InvariantCulture)
+
+/// `s` with ASCII letters lowercased (CSS's case-insensitive matching); `s` when it has none.
+let lowerAscii (s: string) =
+    let mutable upper = false
+    for c in s do
+        if c >= 'A' && c <= 'Z' then upper <- true
+    if upper then s.ToLowerInvariant() else s
 
 /// Parse a declaration value's token list into a component-value tree
 /// (CSS Syntax §5.4.7 "consume a list of component values").
@@ -1284,8 +1301,7 @@ let parseComponentValues (tokens: Token list) : ComponentValue list =
                 | TWhitespace -> out.Add CvWhitespace; i <- i + 1
                 | TComma -> out.Add CvComma; i <- i + 1
                 | TString s -> out.Add (CvString s); i <- i + 1
-                | TUrl (source, Some _) -> out.Add (CvIdent source); i <- i + 1
-                | TUrl (_, None) -> out.Add (CvIdent "url()"); i <- i + 1
+                | TUrl (source, address) -> out.Add (CvUrl (source, address)); i <- i + 1
                 | THash (s, _) -> out.Add (CvHash s); i <- i + 1
                 | TLParen -> let (inner, ni) = consume (i + 1) (Some TRParen) in out.Add (CvBlock ("(", inner)); i <- ni
                 | TLBracket -> let (inner, ni) = consume (i + 1) (Some TRBracket) in out.Add (CvBlock ("[", inner)); i <- ni
@@ -1295,7 +1311,7 @@ let parseComponentValues (tokens: Token list) : ComponentValue list =
                     // A number immediately followed (no whitespace token) by an ident is a
                     // <dimension>; by '%' is a <percentage>; otherwise a bare <number>.
                     if i + 1 < n && (match arr.[i + 1] with TIdent _ -> true | _ -> false) then
-                        let unit = match arr.[i + 1] with TIdent u -> u | _ -> ""
+                        let unit = match arr.[i + 1] with TIdent u -> lowerAscii u | _ -> ""
                         out.Add (CvDimension (num, raw, unit)); i <- i + 2
                     elif i + 1 < n && arr.[i + 1] = TPercent then
                         out.Add (CvPercentage (num, raw)); i <- i + 2
@@ -1305,7 +1321,7 @@ let parseComponentValues (tokens: Token list) : ComponentValue list =
                     // An ident immediately followed by '(' is a function.
                     if i + 1 < n && arr.[i + 1] = TLParen then
                         let (args, ni) = consume (i + 2) (Some TRParen)
-                        out.Add (CvFunction (name, args)); i <- ni
+                        out.Add (CvFunction (lowerAscii name, args)); i <- ni
                     else
                         out.Add (CvIdent name); i <- i + 1
                 | TPercent -> out.Add (CvDelim "%"); i <- i + 1   // stray % (no preceding number)
@@ -1337,12 +1353,67 @@ let rec serializeComponentValues (cvs: ComponentValue list) : string =
         | CvPercentage (_, raw) -> sb.Append raw |> ignore; sb.Append '%' |> ignore
         | CvString s -> sb.Append '"' |> ignore; sb.Append s |> ignore; sb.Append '"' |> ignore
         | CvHash s -> sb.Append '#' |> ignore; sb.Append s |> ignore
+        | CvUrl (source, Some _) -> sb.Append source |> ignore
+        | CvUrl (_, None) -> sb.Append "url()" |> ignore
         | CvComma -> sb.Append ',' |> ignore
         | CvDelim d -> sb.Append d |> ignore
         | CvWhitespace -> sb.Append ' ' |> ignore
         | CvFunction (name, args) -> sb.Append name |> ignore; sb.Append '(' |> ignore; sb.Append (serializeComponentValues args) |> ignore; sb.Append ')' |> ignore
         | CvBlock (op, inner) -> sb.Append op |> ignore; sb.Append (serializeComponentValues inner) |> ignore; sb.Append (closeOf op) |> ignore
     sb.ToString()
+
+/// Whether the tree holds an arbitrary substitution function, var() or light-dark(): such a
+/// value is parsed only after substitution (CSS Variables 1 §3).
+let rec hasSubstitution (cvs: ComponentValue list) =
+    cvs |> List.exists (fun cv ->
+        match cv with
+        | CvFunction (("var" | "light-dark"), _) -> true
+        | CvFunction (_, args) -> hasSubstitution args
+        | CvBlock (_, inner) -> hasSubstitution inner
+        | _ -> false)
+
+/// Properties whose values hold author-named identifiers (<custom-ident>, family names) that
+/// keep their case; every other property's identifiers are ASCII case-insensitive keywords.
+let private caseSensitiveValueProperties =
+    set [ "font-family"; "font"; "font-feature-settings"; "font-variation-settings"; "font-palette"
+          "font-variant-alternates"; "animation"; "animation-name"; "animation-timeline"
+          "counter-reset"; "counter-increment"; "counter-set"; "list-style"; "list-style-type"
+          "content"; "quotes"; "grid"; "grid-area"; "grid-row"; "grid-column"; "grid-row-start"
+          "grid-row-end"; "grid-column-start"; "grid-column-end"; "grid-template"
+          "grid-template-areas"; "grid-template-rows"; "grid-template-columns"; "container"
+          "container-name"; "view-transition-name"; "view-transition-class"; "anchor-name"
+          "position-anchor"; "position-try"; "position-try-fallbacks"; "scroll-timeline"
+          "scroll-timeline-name"; "view-timeline"; "view-timeline-name"; "timeline-scope"; "page" ]
+
+/// A property's value with its keywords in lowercase (CSS keywords are ASCII case-insensitive),
+/// so everything after the parser compares them exactly. Dashed idents (custom property names)
+/// and the identifiers of properties that name things keep their case.
+/// Whether a property's identifiers are all keywords (ASCII case-insensitive).
+let identifiersAreKeywords (property: string) =
+    not (property.StartsWith("--", System.StringComparison.Ordinal) || caseSensitiveValueProperties.Contains property)
+
+let rec normalizeComponents (property: string) (cvs: ComponentValue list) : ComponentValue list =
+    if not (identifiersAreKeywords property) then cvs
+    else
+        cvs |> List.map (fun cv ->
+            match cv with
+            | CvIdent name when not (name.StartsWith("--", System.StringComparison.Ordinal)) -> CvIdent (lowerAscii name)
+            | CvFunction (name, args) -> CvFunction (name, normalizeComponents property args)
+            | CvBlock (opener, inner) -> CvBlock (opener, normalizeComponents property inner)
+            | other -> other)
+
+/// The tree with its url()s resolved against `baseUrl` (fragment-only and data: URLs stay), as
+/// CssScan.rewriteUrls does for text.
+let rec rebaseUrls (rewrite: string -> string) (cvs: ComponentValue list) : ComponentValue list =
+    cvs |> List.map (fun cv ->
+        match cv with
+        | CvUrl (_, Some address) when address <> "" && not (address.StartsWith("#")) && not (address.StartsWith("data:", System.StringComparison.OrdinalIgnoreCase)) ->
+            let resolved = rewrite address
+            let escaped = resolved.Replace("\\", "\\\\").Replace("\"", "\\\"")
+            CvUrl ("url(\"" + escaped + "\")", Some resolved)
+        | CvFunction (name, args) -> CvFunction (name, rebaseUrls rewrite args)
+        | CvBlock (opener, inner) -> CvBlock (opener, rebaseUrls rewrite inner)
+        | other -> other)
 
 /// Round a float channel value to the nearest 8-bit value, clamped to [0,255].
 /// CSS Color 4 serializes channels by rounding to nearest (not truncating).
@@ -2944,29 +3015,6 @@ module CssScan =
             | Some buffer -> buffer.Append(css.Substring(copied)).ToString()
             | None -> css
 
-    /// Locate a genuine var() function and its closing parenthesis, skipping strings,
-    /// comments and URL tokens (which may themselves contain escaped parentheses).
-    let tryVarFunction (s: string) =
-        if s.IndexOf("var(", System.StringComparison.OrdinalIgnoreCase) < 0 then None
-        else
-            let state = { Input = s; Pos = 0 }
-            let mutable found = None
-            while found.IsNone && state.Pos < s.Length do
-                let start = state.Pos
-                match nextToken state with
-                | TIdent name when name.Equals("var", System.StringComparison.OrdinalIgnoreCase) && state.Pos < s.Length && s.[state.Pos] = '(' ->
-                    let argument = state.Pos + 1
-                    state.Pos <- argument
-                    let mutable depth = 1
-                    while depth > 0 && state.Pos < s.Length do
-                        match nextToken state with
-                        | TLParen -> depth <- depth + 1
-                        | TRParen -> depth <- depth - 1
-                        | _ -> ()
-                    if depth = 0 then found <- Some (start, argument, state.Pos)
-                | _ -> ()
-            found
-
     /// True when every "(" has its ")". The component-value parser closes open functions at end
     /// of input, so a value whose last ")" belongs to an inner function reads as closed.
     let parensBalanced (s: string) : bool =
@@ -3040,43 +3088,56 @@ let parseGradientLayer (p: string) : GradientValue option =
     elif pl.StartsWith("conic-gradient(") then parseConicGradient p false
     else None
 
-/// True when the whole value is a single complete var(...), as opposed to a var()
-/// embedded inside a larger value (calc()/a gradient/rgb(var(...))/a value list).
-let private isWholeVar (s: string) : bool =
-    let s = s.Trim()
-    if not (s.ToLowerInvariant().StartsWith("var(")) then false
-    else
-        let mutable depth = 0
-        let mutable i = 3            // the '(' of var(
-        let mutable closeIdx = -1
-        while i < s.Length && closeIdx < 0 do
-            (if s.[i] = '(' then depth <- depth + 1
-             elif s.[i] = ')' then
-                depth <- depth - 1
-                if depth = 0 then closeIdx <- i)
-            i <- i + 1
-        closeIdx = s.Length - 1
+let private trimComponentWhitespace (values: ComponentValue list) =
+    let mutable resultRev = []
+    let mutable pendingWhitespace = 0
+    let mutable seenValue = false
+    let mutable rest = values
+    let mutable scanning = true
+    while scanning do
+        match rest with
+        | [] ->
+            scanning <- false
+        | value :: tail ->
+            rest <- tail
+            match value with
+            | CvWhitespace ->
+                if seenValue then
+                    pendingWhitespace <- pendingWhitespace + 1
+            | _ ->
+                if seenValue then
+                    let mutable i = 0
+                    while i < pendingWhitespace do
+                        resultRev <- CvWhitespace :: resultRev
+                        i <- i + 1
+                pendingWhitespace <- 0
+                seenValue <- true
+                resultRev <- value :: resultRev
+    let mutable trimmed = []
+    let mutable reverseRest = resultRev
+    let mutable reversing = true
+    while reversing do
+        match reverseRest with
+        | [] ->
+            reversing <- false
+        | value :: tail ->
+            reverseRest <- tail
+            trimmed <- value :: trimmed
+    trimmed
+
 
 let rec parseValue (s: string) : Value =
     let s = s.Trim()
     let sLower = s.ToLowerInvariant()
-    // var() handling, in ONE place. Structured parsers (calc/gradient/rgb/...) can't
-    // see a var() buried inside them and would mis-parse, so we resolve var() centrally:
-    //   * a whole value that is exactly one var(...) -> Var (resolver handles it, with fallback)
-    //   * a var() embedded in a larger value        -> defer to Keyword; resolveVar
-    //     substitutes the var()s and re-parses the now-concrete value.
-    // Downstream branches below therefore never need their own var() checks.
-    let containsVar = s.IndexOf("var(", System.StringComparison.OrdinalIgnoreCase) >= 0
+    // A value with var() / light-dark() is held as its tokens (Unresolved) until substitution;
+    // the branches below never see one.
+    let substitution =
+        if s.IndexOf('(') < 0 then None
+        else
+            let tokens = tokenize s |> parseComponentValues
+            if hasSubstitution tokens then Some (Unresolved (trimComponentWhitespace tokens)) else None
     if s.Length = 0 then Keyword ""
-    elif containsVar && isWholeVar s then
-        let inner = s.Substring(4, s.Length - 5).Trim()
-        match inner.IndexOf(',') with
-        | -1 -> Var(inner.Trim(), None)
-        | commaIdx ->
-            let name = inner.Substring(0, commaIdx).Trim()
-            let fallback = inner.Substring(commaIdx + 1).Trim()
-            Var(name, Some (parseValue fallback))
-    elif containsVar then Keyword s
+    elif substitution.IsSome then substitution.Value
     elif isMathFunctionValue sLower && s.EndsWith(")") then
         match parseMathFunctionValue s sLower with
         | Some expr -> Calc expr
@@ -3131,43 +3192,6 @@ let rec parseValue (s: string) : Value =
             match Map.tryFind sLower namedColors with
             | Some (r, g, b, a) -> Color (r, g, b, a)
             | None -> Keyword s
-
-let private trimComponentWhitespace (values: ComponentValue list) =
-    let mutable resultRev = []
-    let mutable pendingWhitespace = 0
-    let mutable seenValue = false
-    let mutable rest = values
-    let mutable scanning = true
-    while scanning do
-        match rest with
-        | [] ->
-            scanning <- false
-        | value :: tail ->
-            rest <- tail
-            match value with
-            | CvWhitespace ->
-                if seenValue then
-                    pendingWhitespace <- pendingWhitespace + 1
-            | _ ->
-                if seenValue then
-                    let mutable i = 0
-                    while i < pendingWhitespace do
-                        resultRev <- CvWhitespace :: resultRev
-                        i <- i + 1
-                pendingWhitespace <- 0
-                seenValue <- true
-                resultRev <- value :: resultRev
-    let mutable trimmed = []
-    let mutable reverseRest = resultRev
-    let mutable reversing = true
-    while reversing do
-        match reverseRest with
-        | [] ->
-            reversing <- false
-        | value :: tail ->
-            reverseRest <- tail
-            trimmed <- value :: trimmed
-    trimmed
 
 let private splitComponentValuesOnCommas (values: ComponentValue list) =
     let parts = ResizeArray<ComponentValue list>()
@@ -3696,9 +3720,16 @@ let private tryParseValueComponents (values: ComponentValue list) : Value option
             None
 
 let parseValueFromComponents (values: ComponentValue list) : Value =
+    if hasSubstitution values then Unresolved (trimComponentWhitespace values)
+    else
     match tryParseValueComponents values with
     | Some value -> value
     | None -> parseValue ((serializeComponentValues values).Trim())
+
+/// A property's value from its text (a presentation attribute, a CSSOM string): tokenized,
+/// its keywords normalized for the property, then parsed as a stylesheet's would be.
+let parseDeclarationValue (property: string) (text: string) : Value =
+    tokenize text |> parseComponentValues |> normalizeComponents property |> parseValueFromComponents
 
 /// Parse an attribute selector: [attr], [attr=value], [attr^=value], etc.
 let rec private parseAttributeSelector state : (string * AttributeOp * (string * bool) option) =
@@ -4252,6 +4283,7 @@ and private parseDeclaration state =
             else { Property = prop; Value = Keyword valueStr; Important = important }
         else
             let property = prop.ToLowerInvariant()
+            let componentValues = normalizeComponents property componentValues
             let value =
                 if property = "grid-template-areas" then
                     let mutable first = 0
@@ -4267,12 +4299,9 @@ and private parseDeclaration state =
                 else parseValueFromComponents componentValues
             if property = "scrollbar-width" then
                 match value with
-                | Keyword kw ->
-                    match kw.ToLowerInvariant() with
-                    | ("auto" | "thin" | "none" | "inherit" | "initial" | "unset" | "revert" | "revert-layer") as width ->
-                        { Property = property; Value = Keyword width; Important = important }
-                    | _ -> { Property = ""; Value = value; Important = false }
-                | Var _ -> { Property = property; Value = value; Important = important }
+                | Keyword ("auto" | "thin" | "none" | "inherit" | "initial" | "unset" | "revert" | "revert-layer") ->
+                    { Property = property; Value = value; Important = important }
+                | Unresolved _ -> { Property = property; Value = value; Important = important }
                 | _ -> { Property = ""; Value = value; Important = false }
             else { Property = property; Value = value; Important = important }
     | _ ->
@@ -5344,11 +5373,11 @@ let parseWithUrlBase (baseUrl: string) (css: string) =
             if decl.Property.StartsWith("--") then decl.Value
             else
                 match decl.Value with
-                | Var _ -> WithUrlBase (baseUrl, decl.Value)
+                // Its url()s resolve after substitution, against this sheet.
+                | Unresolved _ -> WithUrlBase (baseUrl, decl.Value)
                 | Keyword text when text.IndexOf('(') >= 0 ->
                     let resolved = CssScan.rewriteUrls (WhatwgUrl.resolveOrKeep baseUrl) text
-                    let value = if resolved = text then decl.Value else Keyword resolved
-                    if (CssScan.tryVarFunction text).IsSome then WithUrlBase (baseUrl, value) else value
+                    if resolved = text then decl.Value else Keyword resolved
                 | _ -> decl.Value
         if obj.ReferenceEquals(value, decl.Value) then decl else { decl with Value = value }
     let rec bindItem = function
