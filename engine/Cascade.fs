@@ -217,7 +217,27 @@ let stylesheetUsesHas (stylesheet: StyleSheet) : bool =
 /// Necessary conditions on the *unchanged* target of a sibling relation. Never
 /// test the current class/state of its source: a removed class can stop a match.
 /// A > B ~ C additionally requires A on the shared parent of B and C.
-type SiblingDependency = { Parent: Selector; Target: Selector; Adjacent: bool; ReadsChildren: bool }
+type SiblingDependency = {
+    Parent: Selector
+    Source: Selector
+    SourceTag: string option
+    Target: Selector
+    Adjacent: bool
+    ReadsChildren: bool
+}
+
+let rec private siblingSourceTag (sel: Selector) : string option =
+    match sel with
+    | Element tag -> Some (tag.ToLowerInvariant())
+    | WithAttribute (s, _, _, _)
+    | WithPseudoClass (s, _)
+    | WithPseudoElement (s, _) -> siblingSourceTag s
+    | Compound (a, b) ->
+        match siblingSourceTag b with
+        | Some _ as t -> t
+        | None -> siblingSourceTag a
+    | Combined (_, _, right) -> siblingSourceTag right
+    | _ -> None
 
 let rec private readsEmpty = function
     | WithPseudoClass (_, CssParser.Empty) -> true
@@ -255,7 +275,7 @@ let private structuralDependencies (stylesheet: StyleSheet) =
                 | Combined (left, combinator, right) ->
                     if combinator = AdjacentSibling || combinator = GeneralSibling then
                         let parent = match left with Combined (p, Child, _) -> localSubject p | _ -> Universal
-                        found.Add { Parent = parent; Target = localSubject right; Adjacent = combinator = AdjacentSibling; ReadsChildren = readsEmpty left }
+                        found.Add { Parent = parent; Source = localSubject left; SourceTag = siblingSourceTag left; Target = localSubject right; Adjacent = combinator = AdjacentSibling; ReadsChildren = readsEmpty left }
                     collect left
                     collect right
                 | Compound (left, right) -> collect left; collect right
@@ -295,50 +315,182 @@ let stylesheetUsesSiblingSelectors stylesheet = not (stylesheetSiblingDependenci
 
 let siblingReadsChildren stylesheet = stylesheetSiblingDependencies stylesheet |> List.exists (fun d -> d.ReadsChildren)
 
-/// An element a :has() is attached to (its anchor): its key selector, and, for an anchor that only
-/// a child combinator places (`.grid > *:has(...)`), the key its parent must have.
-type HasAnchor = { Key: SelectorKey; ParentKey: SelectorKey option }
+/// Key matching a :has() anchor element (or its direct parent for `parent > *:has(...)`).
+type HasAnchorKey =
+    | AnchorId of string
+    | AnchorClass of string
+    | AnchorTag of string
+    | AnchorAttr of string
+    | AnchorUniversal
 
-let private specificKey (selector: CssParser.Selector) : SelectorKey option =
+/// An element a :has() is attached to (its anchor): its key selector, for an anchor that only
+/// a child combinator places (`.grid > *:has(...)`), the key its parent must have, and an
+/// optional list of lower-cased element tags that can flip the :has().
+type HasAnchor = {
+    Key: HasAnchorKey
+    ParentKey: HasAnchorKey option
+    /// When Some key, the anchor sits behind a descendant combinator whose left side
+    /// requires this key on some ancestor (e.g. `.trend-comments ul:has(...)`).
+    AncestorKey: HasAnchorKey option
+    /// The anchor's own selector (before `:has(...)`) so incremental invalidation can
+    /// check local compound requirements (e.g. `[rpl][avatar]`, `[rpl]:is(.full-snoo-*)`).
+    AnchorSelector: CssParser.Selector
+    /// When Some tags, the :has() can only flip if an element with one of these
+    /// lower-cased tag names is mutated, inserted, or removed.
+    InnerTags: string list option
+    /// True when any top-level relative selector inside :has() uses + or ~, so a later
+    /// sibling mutation can flip this anchor.
+    SiblingRelative: bool
+}
+
+let private anchorKeyRank = function
+    | AnchorId _ -> 4
+    | AnchorClass _ -> 3
+    | AnchorTag _ -> 2
+    | AnchorAttr _ -> 1
+    | AnchorUniversal -> 0
+
+let rec private specificAnchorKey (selector: CssParser.Selector) : HasAnchorKey option =
     // Invalidation needs one mandatory key, not one alternative from a union.
-    match getKeySelector selector with
-    | CssParser.Id id -> Some (IdKey id)
-    | CssParser.Class cls -> Some (ClassKey cls)
-    | CssParser.Element tag -> Some (TagKey tag)
+    let pick (a: HasAnchorKey option) (b: HasAnchorKey option) =
+        match a, b with
+        | Some ka, Some kb -> Some (if anchorKeyRank ka >= anchorKeyRank kb then ka else kb)
+        | Some ka, None -> Some ka
+        | None, Some kb -> Some kb
+        | None, None -> None
+    match selector with
+    | CssParser.Id id -> Some (AnchorId id)
+    | CssParser.Class cls -> Some (AnchorClass cls)
+    | CssParser.Element tag -> Some (AnchorTag (tag.ToLowerInvariant()))
+    | CssParser.Attribute (name, _, _) -> Some (AnchorAttr (name.ToLowerInvariant()))
+    | CssParser.WithAttribute (inner, name, _, _) ->
+        pick (specificAnchorKey inner) (Some (AnchorAttr (name.ToLowerInvariant())))
+    | CssParser.WithPseudoClass (inner, _)
+    | CssParser.WithPseudoElement (inner, _) -> specificAnchorKey inner
+    | CssParser.Compound (left, right) -> pick (specificAnchorKey right) (specificAnchorKey left)
+    | CssParser.Combined (_, _, right) -> specificAnchorKey right
     | _ -> None
+
+let rec private dependsOnlyOnSelf (sel: CssParser.Selector) : bool =
+    match sel with
+    | CssParser.Element _ | CssParser.Id _ | CssParser.Class _ | CssParser.Universal
+    | CssParser.Attribute _ -> true
+    | CssParser.WithAttribute (s, _, _, _)
+    | CssParser.WithPseudoElement (s, _) -> dependsOnlyOnSelf s
+    | CssParser.Compound (a, b) -> dependsOnlyOnSelf a && dependsOnlyOnSelf b
+    | CssParser.WithPseudoClass (s, p) ->
+        dependsOnlyOnSelf s &&
+        (match p with
+         | CssParser.Hover | CssParser.Active | CssParser.Focus | CssParser.FocusVisible
+         | CssParser.Checked | CssParser.Disabled | CssParser.Enabled
+         | CssParser.ReadOnly | CssParser.ReadWrite | CssParser.Required | CssParser.Optional
+         | CssParser.PlaceholderShown | CssParser.Link | CssParser.Visited | CssParser.AnyLink
+         | CssParser.Target | CssParser.Modal | CssParser.Defined | CssParser.Indeterminate
+         | CssParser.Root | CssParser.Scope | CssParser.Lang _ -> true
+         | CssParser.Not xs | CssParser.Is xs | CssParser.Where xs ->
+             List.forall dependsOnlyOnSelf xs
+         | _ -> false)
+    | _ -> false
+
+let rec private mandatoryTag (sel: CssParser.Selector) : string option =
+    match sel with
+    | CssParser.Element tag -> Some (tag.ToLowerInvariant())
+    | CssParser.WithAttribute (s, _, _, _)
+    | CssParser.WithPseudoClass (s, _)
+    | CssParser.WithPseudoElement (s, _) -> mandatoryTag s
+    | CssParser.Compound (a, b) ->
+        match mandatoryTag b with
+        | Some _ as t -> t
+        | None -> mandatoryTag a
+    | _ -> None
+
+let rec private selectorTags (sel: CssParser.Selector) : string list option =
+    match sel with
+    | CssParser.Combined (left, combinator, right) ->
+        if combinator = CssParser.AdjacentSibling then None
+        else
+            match selectorTags left, selectorTags right with
+            | Some lt, Some rt -> Some (lt @ rt)
+            | _ -> None
+    | _ ->
+        if dependsOnlyOnSelf sel then
+            match mandatoryTag sel with
+            | Some tag -> Some [tag]
+            | None -> None
+        else None
+
+let private hasInnerTags (rels: (CssParser.Combinator option * CssParser.Selector) list) : string list option =
+    let rec loop acc items =
+        match items with
+        | [] -> Some (List.distinct acc)
+        | (comb, sel) :: rest ->
+            if comb = Some CssParser.AdjacentSibling then None
+            else
+                match selectorTags sel with
+                | Some tags -> loop (acc @ tags) rest
+                | None -> None
+    loop [] rels
+
+let private nestedHasInnerTags (inners: CssParser.Selector list) : string list option =
+    let rec loop acc items =
+        match items with
+        | [] -> Some (List.distinct acc)
+        | inner :: rest ->
+            if not (selectorUsesHas inner) then loop acc rest
+            else
+                match inner with
+                | CssParser.WithPseudoClass (baseSel, CssParser.Has rels) when not (selectorUsesHas baseSel) ->
+                    match hasInnerTags rels with
+                    | Some tags -> loop (acc @ tags) rest
+                    | None -> None
+                | _ -> None
+    loop [] inners
 
 /// The anchors of the :has() in a selector, or None when one can be any element.
 /// `parentKey`: the key of the compound a `>` puts before this one, if any.
-let rec private hasAnchorsOf (parentKey: SelectorKey option) (selector: CssParser.Selector) : HasAnchor list option =
+let rec private hasAnchorsOf (parentKey: HasAnchorKey option) (ancestorKey: HasAnchorKey option) (selector: CssParser.Selector) : HasAnchor list option =
     let both (a: HasAnchor list option) (b: HasAnchor list option) =
         match a, b with
         | Some x, Some y -> Some (x @ y)
         | _ -> None
+    let hasSiblingCombinator (rels: (CssParser.Combinator option * CssParser.Selector) list) =
+        rels |> List.exists (fun (c, _) ->
+            c = Some CssParser.AdjacentSibling || c = Some CssParser.GeneralSibling)
     // The element `anchor` describes holds a :has(): its own key, or the parent's for `*`.
-    let anchorFor (anchor: CssParser.Selector) =
-        match specificKey anchor, parentKey with
-        | Some key, _ -> Some [ { Key = key; ParentKey = None } ]
-        | None, Some parent -> Some [ { Key = UniversalKey; ParentKey = Some parent } ]
+    let anchorFor (anchor: CssParser.Selector) (innerTags: string list option) (siblingRelative: bool) =
+        match specificAnchorKey anchor, parentKey with
+        | Some key, _ ->
+            Some [ { Key = key; ParentKey = parentKey; AncestorKey = ancestorKey; AnchorSelector = anchor; InnerTags = innerTags; SiblingRelative = siblingRelative } ]
+        | None, Some parent ->
+            Some [ { Key = AnchorUniversal; ParentKey = Some parent; AncestorKey = ancestorKey; AnchorSelector = anchor; InnerTags = innerTags; SiblingRelative = siblingRelative } ]
         | None, None -> None
     match selector with
-    | CssParser.WithPseudoClass (anchor, CssParser.Has _) ->
-        both (anchorFor anchor) (hasAnchorsOf parentKey anchor)
+    | CssParser.WithPseudoClass (anchor, CssParser.Has rels) ->
+        both (anchorFor anchor (hasInnerTags rels) (hasSiblingCombinator rels)) (hasAnchorsOf parentKey ancestorKey anchor)
     | CssParser.WithPseudoClass (anchor, CssParser.Is inners)
     | CssParser.WithPseudoClass (anchor, CssParser.Where inners)
     | CssParser.WithPseudoClass (anchor, CssParser.Not inners) ->
-        let rest = hasAnchorsOf parentKey anchor
+        let rest = hasAnchorsOf parentKey ancestorKey anchor
         if not (inners |> List.exists selectorUsesHas) then rest
         // :not(:has(..)) and the like apply to this same element: it is the anchor. A :has() behind
         // a combinator inside the list could be anywhere.
         elif inners |> List.exists (fun inner -> match inner with CssParser.Combined _ -> selectorUsesHas inner | _ -> false) then None
-        else both (anchorFor anchor) rest
+        else
+            let siblingRelative =
+                inners |> List.exists (fun inner ->
+                    selectorUsesHas inner &&
+                    match inner with
+                    | CssParser.WithPseudoClass (_, CssParser.Has rels) -> hasSiblingCombinator rels
+                    | _ -> true)
+            both (anchorFor anchor (nestedHasInnerTags inners) siblingRelative) rest
     | CssParser.WithPseudoClass (inner, _)
     | CssParser.WithPseudoElement (inner, _)
-    | CssParser.WithAttribute (inner, _, _, _) -> hasAnchorsOf parentKey inner
-    | CssParser.Compound (left, right) -> both (hasAnchorsOf parentKey left) (hasAnchorsOf parentKey right)
+    | CssParser.WithAttribute (inner, _, _, _) -> hasAnchorsOf parentKey ancestorKey inner
+    | CssParser.Compound (left, right) -> both (hasAnchorsOf parentKey ancestorKey left) (hasAnchorsOf parentKey ancestorKey right)
     | CssParser.Combined (left, combinator, right) ->
-        let rightParent = if combinator = CssParser.Child then specificKey left else None
-        both (hasAnchorsOf None left) (hasAnchorsOf rightParent right)
+        let rightParent = if combinator = CssParser.Child then specificAnchorKey left else None
+        let rightAncestor = if combinator = CssParser.Descendant then specificAnchorKey left else None
+        both (hasAnchorsOf None None left) (hasAnchorsOf rightParent rightAncestor right)
     | _ -> Some []
 
 let private hasAnchorsCache =
@@ -348,7 +500,7 @@ let private hasAnchorsCache =
 let stylesheetHasAnchors (stylesheet: StyleSheet) : HasAnchor list option =
     let rec itemAnchors item =
         match item with
-        | CssParser.NormalRule rule -> rule.Selectors |> List.map (hasAnchorsOf None)
+        | CssParser.NormalRule rule -> rule.Selectors |> List.map (hasAnchorsOf None None)
         | CssParser.MediaRule rule -> rule.Items |> List.collect itemAnchors
         | CssParser.SupportsRule rule -> rule.Items |> List.collect itemAnchors
         | CssParser.LayerRule rule -> rule.Items |> List.collect itemAnchors
@@ -1323,6 +1475,40 @@ let matchesSimpleSelectorCtx (elem: Element) (interactiveState: MutableDom.Inter
 /// Back-compat shim: match a simple selector without structural context.
 let matchesSimpleSelector (elem: Element) (interactiveState: MutableDom.InteractiveState option) (simpleSelector: CssParser.SimpleSelector) : bool =
     matchesSimpleSelectorCtx elem interactiveState None None simpleSelector
+
+/// Conservative local-only check of an anchor selector against an element.
+/// Verifies tag, id, class, attribute, compound, and :is()/:where() clauses on the
+/// element itself, returning true for dynamic, contextual, or negated pseudos.
+let rec mayMatchAnchorElement (elem: Element) (selector: Selector) : bool =
+    match selector with
+    | Universal -> true
+    | Element tag -> matchesSimple elem tag
+    | Class cls ->
+        match htmlAttr "class" elem with
+        | Some classAttr -> hasClassToken classAttr cls
+        | None -> false
+    | Id id ->
+        match htmlAttr "id" elem with
+        | Some elemId -> elemId = id
+        | None -> false
+    | Attribute (attrName, op, value) ->
+        matchesAttribute elem attrName op value
+    | Compound (left, right) ->
+        mayMatchAnchorElement elem left && mayMatchAnchorElement elem right
+    | WithAttribute (baseSelector, attrName, op, value) ->
+        mayMatchAnchorElement elem baseSelector && matchesAttribute elem attrName op value
+    | WithPseudoElement (baseSelector, _) ->
+        mayMatchAnchorElement elem baseSelector
+    | WithPseudoClass (baseSelector, pseudo) ->
+        if not (mayMatchAnchorElement elem baseSelector) then false
+        else
+            match pseudo with
+            | CssParser.Is selectors
+            | CssParser.Where selectors ->
+                selectors |> List.exists (mayMatchAnchorElement elem)
+            | _ -> true
+    | Combined (_, _, right) ->
+        mayMatchAnchorElement elem right
 
 /// Check if selector matches element (with optional interactive state, sibling context, and match context for combinators)
 let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (selector: Selector) : bool =

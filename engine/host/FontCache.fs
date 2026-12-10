@@ -147,7 +147,10 @@ let private matches = Dictionary<string, Browser.Fonts.SystemMatch>()
 /// What fc-match prints for a spec: the file it picks, then its families ("" when it fails).
 let private fcMatchOutput (spec: string) : string =
     try
-        let psi = System.Diagnostics.ProcessStartInfo("fc-match", sprintf "--format=%%{file}\\n%%{family} \"%s\"" spec)
+        let psi = System.Diagnostics.ProcessStartInfo("fc-match")
+        psi.ArgumentList.Add("--format=%{file}\\n%{family}")
+        psi.ArgumentList.Add("--")
+        psi.ArgumentList.Add(spec)
         psi.RedirectStandardOutput <- true
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true

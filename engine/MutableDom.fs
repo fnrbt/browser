@@ -59,6 +59,8 @@ type MutationHooks = {
     mutable activeInlineSheets: int
     /// Selector inputs that can change without an attribute or child-list mutation.
     mutable selectorStateVersion: int
+    /// Lower-cased element tags inserted or removed since the last finished viewport layout.
+    splicedTags: System.Collections.Generic.HashSet<string>
 }
 
 and [<Browser.SharedJsObject>] DomNode = {
@@ -186,15 +188,13 @@ let rec private bubbleUp (node: DomNode) =
         match node.parent with
         | Some p ->
             match p.shadowRoot with
-            | Some root when not (obj.ReferenceEquals(root, node)) -> markSlotsDirty root
+            | Some root when not (obj.ReferenceEquals(root, node)) -> markSlotsSubtreeDirty root
             | _ -> ()
             bubbleUp p
         | None -> ()
 
-and private markSlotsDirty (root: DomNode) =
+and private markSlotsSubtreeDirty (root: DomNode) =
     for slot in slotsOf root do
-        slot.beforeSplice <- None
-        slot.dirty <- true
         bubbleUp slot
 
 /// Mark a node dirty and propagate subtreeDirty to ancestors
@@ -202,11 +202,11 @@ let markDirty (node: DomNode) =
     node.beforeSplice <- None
     node.dirty <- true
     node.subtreeDirty <- true
-    match node.shadowRoot with Some root -> markSlotsDirty root | None -> ()
+    match node.shadowRoot with Some root -> markSlotsSubtreeDirty root | None -> ()
     match node.parent with
     | Some p ->
         match p.shadowRoot with
-        | Some root when not (obj.ReferenceEquals(root, node)) -> markSlotsDirty root
+        | Some root when not (obj.ReferenceEquals(root, node)) -> markSlotsSubtreeDirty root
         | _ -> ()
         bubbleUp p
     | None -> ()
@@ -214,7 +214,7 @@ let markDirty (node: DomNode) =
 let private markSplice (node: DomNode) =
     if not node.dirty then node.beforeSplice <- Some node.children
     node.dirty <- true
-    match node.shadowRoot with Some root -> markSlotsDirty root | None -> ()
+    match node.shadowRoot with Some root -> markSlotsSubtreeDirty root | None -> ()
     bubbleUp node
 
 /// Clear dirty flags after layout (only visits dirty subtrees)
@@ -242,7 +242,8 @@ type NodeFactory = {
 let createFactory () =
     { nextId = 1; ownerDocument = None; created = None
       hooks = { record = None; attributeChanged = None; childrenChanged = None; valueChanged = None
-                stylesheetChanged = None; activeInlineSheets = 0; selectorStateVersion = 0 } }
+                stylesheetChanged = None; activeInlineSheets = 0; selectorStateVersion = 0
+                splicedTags = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal) } }
 
 let private allocId (f: NodeFactory) =
     let id = f.nextId
@@ -814,10 +815,18 @@ let private isAncestor (ancestor: DomNode) (node: DomNode) =
         current <- n.parent
     found
 
+let rec private recordSubtreeTags (tags: System.Collections.Generic.HashSet<string>) (node: DomNode) =
+    match node.kind with
+    | ElementNode (tag, _, _, _) when nodeKind node = 1 ->
+        tags.Add(tag.ToLowerInvariant()) |> ignore
+        for c in node.children do recordSubtreeTags tags c
+    | _ -> ()
+
 let removeChild (parent: DomNode) (child: DomNode) =
     if not (isChildOf parent child) then
         invalidArg "child" "Node is not a child of this parent"
     let prev, next = child.previousSibling, child.nextSibling
+    recordSubtreeTags parent.hooks.splicedTags child
     markSplice parent
     link prev next
     child.previousSibling <- None
@@ -851,6 +860,7 @@ let insertBeforeOption (parent: DomNode) (child: DomNode) (reference: DomNode op
             | Some oldParent -> removeChild oldParent node
             | None -> ()
         if not toInsert.IsEmpty then
+            for node in toInsert do recordSubtreeTags parent.hooks.splicedTags node
             let previousSibling =
                 match reference with Some next -> next.previousSibling | None -> parent.lastChild
             let nextSibling = reference
@@ -888,6 +898,7 @@ let replaceChild (parent: DomNode) (newChild: DomNode) (oldChild: DomNode) =
 let clearChildren (node: DomNode) =
     let removed = node.children
     if not removed.IsEmpty then
+        for child in removed do recordSubtreeTags node.hooks.splicedTags child
         markSplice node
         for child in removed do
             child.parent <- None

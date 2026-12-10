@@ -505,6 +505,7 @@ type FlexMeasurement = {
     Parent: Map<string, Value>
     Sheet: StyleSheet
     FontGeneration: int
+    UnsafeReason: string option
 }
 
 type LayoutSelectors = {
@@ -2381,20 +2382,23 @@ let private measureFlexChild (selectors: LayoutSelectors option) (canonical: boo
                              (isMeasurement: MLayoutBox -> bool) (layout: LayoutChildAtSize) (published: LayoutCache) =
     let canMemo =
         canonical && bidi.IsNone && containerStack.IsEmpty && parentGridColumns.IsNone &&
-        parentGridRows.IsNone && animStyleOverrides.IsEmpty && not selectiveImageUnsafe
+        parentGridRows.IsNone && animStyleOverrides.IsEmpty
     let cached =
         match selectors with
         | Some memo when canMemo ->
             match memo.FlexMeasurements.TryGetValue id with
             | true, m when m.FontGeneration = Fonts.generation () && m.Context = ctx &&
                            obj.ReferenceEquals(m.Sheet, sheet) &&
-                           (obj.ReferenceEquals(m.Parent, parent) || m.Parent = parent) -> Some m.Box
+                           (obj.ReferenceEquals(m.Parent, parent) || m.Parent = parent) -> Some m
             | _ -> None
         | _ -> None
     match cached with
-    | Some box when isMeasurement box -> box, published
+    | Some m when isMeasurement m.Box ->
+        m.UnsafeReason |> Option.iter markSelectiveImageUnsafe
+        m.Box, published
     | _ ->
         let waiting = imagesAwaitingSize
+        let unsafeBefore = selectiveImageUnsafe
         // A display:contents grid item also publishes its relayout callback.
         // Keep that side table transactional alongside the persistent box map.
         let callbacks = contentsChildRelayout
@@ -2406,9 +2410,12 @@ let private measureFlexChild (selectors: LayoutSelectors option) (canonical: boo
                 box, writes
             else
                 match selectors with
-                | Some memo when canMemo && not selectiveImageUnsafe && obj.ReferenceEquals(waiting, imagesAwaitingSize) ->
+                | Some memo when canMemo && obj.ReferenceEquals(waiting, imagesAwaitingSize) ->
+                    let unsafeReason =
+                        if not unsafeBefore && selectiveImageUnsafe then Some selectiveImageUnsafeReason
+                        else None
                     memo.FlexMeasurements.[id] <- { Box = box; Context = ctx; Parent = parent; Sheet = sheet
-                                                    FontGeneration = Fonts.generation () }
+                                                    FontGeneration = Fonts.generation (); UnsafeReason = unsafeReason }
                 | _ -> ()
                 box, published
         finally
@@ -2420,7 +2427,7 @@ type private SelectorProjection = Shallow | SiblingChildren | Deep
 /// enters the shadow tree: the nodes assigned to a slot of that tree are styled by the host's
 /// tree (CSS Scoping §3.2), not by the shadow root's sheets.
 let private hostTreeStyles =
-    System.Collections.Generic.Dictionary<int, StyleSheet * Cascade.IndexedStylesheet option * Cascade.StyleCache option * SelectorProjection>()
+    System.Collections.Generic.Dictionary<int, StyleSheet * Cascade.IndexedStylesheet option * Cascade.StyleCache option * SelectorProjection * bool>()
 
 /// Per shadow root, its host's cascade element: the object in its shadow tree's ancestor
 /// lists, which :host matches (Cascade.MatchContext.ShadowHost).
@@ -3137,10 +3144,11 @@ let rec private layoutNodeInContext canonical projection
 
             // Shadow DOM CSS isolation: if this node has a shadow root,
             // swap to shadow-scoped stylesheet for children
-            let stylesheet, indexed, styleCache, projection =
+            let ownStylesheet = stylesheet
+            let stylesheet, indexed, styleCache, projection, childCanonical =
                 match node.shadowRoot with
                 | Some sr ->
-                    hostTreeStyles.[sr.id] <- (stylesheet, indexed, styleCache, projection)
+                    hostTreeStyles.[sr.id] <- (stylesheet, indexed, styleCache, projection, canonical)
                     shadowHostElements.[sr.id] <- elem
                     let shadowIndexStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
                     let shadow = shadowSheetOf sr
@@ -3151,15 +3159,15 @@ let rec private layoutNodeInContext canonical projection
                         match styleCache with
                         | Some _ -> styleCache
                         | None -> Some (Cascade.createStyleCacheWithTrace stats.styleWork)
-                    (shadow.Sheet, Some shadow.Indexed, shadowCache, shadow.Projection)
+                    (shadow.Sheet, Some shadow.Indexed, shadowCache, shadow.Projection, canonical)
                 | None when MutableDom.slotShowsAssigned node ->
                     match MutableDom.shadowRootOf node with
                     | Some root ->
                         match hostTreeStyles.TryGetValue root.id with
                         | true, outer -> outer
-                        | _ -> (stylesheet, indexed, styleCache, projection)
-                    | None -> (stylesheet, indexed, styleCache, projection)
-                | None -> (stylesheet, indexed, styleCache, projection)
+                        | _ -> (stylesheet, indexed, styleCache, projection, canonical)
+                    | None -> (stylesheet, indexed, styleCache, projection, canonical)
+                | None -> (stylesheet, indexed, styleCache, projection, canonical)
 
             // Precompute tag names and type counts for nth-of-type selectors
             let getTagName (n: MutableDom.DomNode) =
@@ -3255,7 +3263,7 @@ let rec private layoutNodeInContext canonical projection
                             not (isWhitespaceOnly grandchild))
                     not significantChildren.IsEmpty &&
                     (significantChildren |> List.forall isTableInternalChildOrWrapper)
-            let canonicalChild = canonical && node.shadowRoot.IsNone
+            let canonicalChild = childCanonical
             let childAncestors = elem :: ancestors
             let childAncestorSibCtxs = (siblingCtx, precedingSiblings, followingSiblings) :: ancestorSibCtxs
             let measuredRowItem (b: MLayoutBox) =
@@ -3418,7 +3426,7 @@ let rec private layoutNodeInContext canonical projection
                     children = allChildBoxes; recomputed = true
                     textPaint = NoText
                 }
-                let entry = cacheEntry box computedMap parentComputed stylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
+                let entry = cacheEntry box computedMap parentComputed ownStylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
                 (box, storeCacheEntry node.id entry cache)
             else
 
@@ -6839,8 +6847,11 @@ let rec private layoutNodeInContext canonical projection
                 textPaint = NoText
             }
             // Cache stores with recomputed=false (for future cache hits)
-            let entry = cacheEntry box computedMap parentComputed stylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
+            let entry = cacheEntry box computedMap parentComputed ownStylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
             (box, storeCacheEntry node.id entry cache)
+
+and private hasDirtyInShadow (n: DomNode) =
+    n.dirty || (n.subtreeDirty && (n.children |> List.exists hasDirtyInShadow))
 
 /// Selectors make an element's style depend on other nodes than itself and its ancestors. For each
 /// changed node N, mark dirty (so they and their subtrees are restyled) the elements whose matching
@@ -6852,82 +6863,164 @@ let rec private layoutNodeInContext canonical projection
 /// Selectors read the DOM, not styles, so marking once, from the changed nodes, is enough.
 and private markSelectorDependentsOfChanges (stats: LayoutStats) (siblings: Cascade.SiblingDependency list) (hasAnchors: Cascade.HasAnchor list option option) (root: DomNode) =
     let anchors = hasAnchors |> Option.defaultValue (Some [])
-    let keyFits (key: Cascade.SelectorKey) (n: DomNode) =
+    let keyFits (key: Cascade.HasAnchorKey) (n: DomNode) =
         match n.kind with
         | ElementNode (tag, attrs, _, _) ->
             match key with
-            | Cascade.TagKey t -> System.String.Equals(t, tag, System.StringComparison.OrdinalIgnoreCase)
-            | Cascade.IdKey id -> attrs.TryFind "id" = Some id
-            | Cascade.ClassKey cls ->
+            | Cascade.AnchorTag t -> System.String.Equals(t, tag, System.StringComparison.OrdinalIgnoreCase)
+            | Cascade.AnchorId id -> attrs.TryFind "id" = Some id
+            | Cascade.AnchorClass cls ->
                 match attrs.TryFind "class" with
                 | Some classes -> classes.Split([| ' '; '\t'; '\r'; '\n'; '\u000C' |], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains cls
                 | None -> false
-            | Cascade.UniversalKey -> true
-        | _ -> false
-    let fitsAnchor (n: DomNode) =
-        match n.kind, anchors with
-        | ElementNode _, None -> true
-        | ElementNode _, Some list ->
-            list |> List.exists (fun (a: Cascade.HasAnchor) ->
-                keyFits a.Key n
-                && (match a.ParentKey with
-                    | None -> true
-                    | Some parentKey -> n.parent |> Option.exists (keyFits parentKey)))
+            | Cascade.AnchorAttr attr ->
+                attrs |> Map.exists (fun k _ -> System.String.Equals(k, attr, System.StringComparison.OrdinalIgnoreCase))
+            | Cascade.AnchorUniversal -> true
         | _ -> false
     // Snapshot the changes before marking dependents. For each affected parent
     // the union for +/~ is a suffix; for sibling-relative :has it is a prefix.
     let path = System.Collections.Generic.HashSet<int>()
     let parents = System.Collections.Generic.Dictionary<int, DomNode>()
+    let changedTags = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+    if hasAnchors.IsSome then
+        for t in root.hooks.splicedTags do changedTags.Add t |> ignore
+    let addTag (n: DomNode) =
+        match n.kind with
+        | ElementNode (tag, _, _, _) when MutableDom.nodeKind n = 1 ->
+            changedTags.Add(tag.ToLowerInvariant()) |> ignore
+        | _ -> ()
     let rec collect (n: DomNode) =
         if n.dirty then
-            if not siblings.IsEmpty then
+            if n.beforeSplice.IsNone && not siblings.IsEmpty && not (obj.ReferenceEquals(n, root)) then
                 match n.parent with Some p -> parents.[p.id] <- p | None -> ()
             if hasAnchors.IsSome then
+                addTag n
                 if n.beforeSplice.IsSome then parents.[n.id] <- n
                 let mutable current = Some n
                 while current.IsSome do
                     let c = current.Value
                     if path.Add c.id then
-                        match c.parent with Some p -> parents.[p.id] <- p | None -> ()
-                        current <- c.parent
+                        if not (obj.ReferenceEquals(c, root)) then
+                            match c.parent with Some p -> parents.[p.id] <- p | None -> ()
+                            current <- c.parent
+                        else current <- None
                     else current <- None
         if n.subtreeDirty || n.dirty then
             for c in n.children do collect c
     collect root
+    let ancestorFitsOrDirty (key: Cascade.HasAnchorKey) (n: DomNode) =
+        let mutable cur = if obj.ReferenceEquals(n, root) then None else n.parent
+        let mutable found = false
+        while cur.IsSome && not found do
+            let anc = cur.Value
+            if keyFits key anc || (anc.dirty && anc.beforeSplice.IsNone) then
+                found <- true
+            if obj.ReferenceEquals(anc, root) then cur <- None
+            else cur <- anc.parent
+        found
+    let fitsAnchor (siblingOnly: bool) (n: DomNode) =
+        match n.kind, anchors with
+        | ElementNode _, None -> true
+        | ElementNode _, Some list ->
+            let mutable elemOpt : Dom.Element option = None
+            let getElem () =
+                match elemOpt with
+                | Some e -> e
+                | None ->
+                    let e = toCascadeElement false n
+                    elemOpt <- Some e
+                    e
+            list |> List.exists (fun (a: Cascade.HasAnchor) ->
+                (not siblingOnly || a.SiblingRelative)
+                && keyFits a.Key n
+                && (match a.InnerTags with
+                    | None -> true
+                    | Some tags -> tags |> List.exists changedTags.Contains)
+                && (match a.ParentKey with
+                    | None -> true
+                    | Some parentKey ->
+                        not (obj.ReferenceEquals(n, root)) &&
+                        (n.parent |> Option.exists (fun p ->
+                            keyFits parentKey p || (p.dirty && p.beforeSplice.IsNone))))
+                && (match a.AncestorKey with
+                    | None -> true
+                    | Some ancKey -> ancestorFitsOrDirty ancKey n)
+                && Cascade.mayMatchAnchorElement (getElem ()) a.AnchorSelector)
+        | _ -> false
     let markDependent n reason =
         MutableDom.markDirty n
         match stats.traceDependent with Some trace -> trace n reason | None -> ()
-    let markAnchor n =
-        if (not n.dirty || n.beforeSplice.IsSome) && fitsAnchor n then markDependent n ":has"
-    if path.Contains root.id then markAnchor root
+    let markAnchor (siblingOnly: bool) n =
+        if (not n.dirty || n.beforeSplice.IsSome) && fitsAnchor siblingOnly n then markDependent n ":has"
+    if path.Contains root.id then markAnchor false root
+    let sourceTagMatches (sourceTag: string option) (n: DomNode) =
+        match sourceTag, n.kind with
+        | None, _ -> true
+        | Some t, ElementNode (tag, _, _, _) -> System.String.Equals(t, tag, System.StringComparison.OrdinalIgnoreCase)
+        | _ -> false
     for KeyValue(_, p) in parents do
         let applicable =
-            if siblings.IsEmpty then [] else
+            if siblings.IsEmpty then [||] else
             let parent = toCascadeElement false p
-            siblings |> List.filter (fun dep -> Cascade.matches parent None None None dep.Parent)
+            siblings |> List.filter (fun dep -> Cascade.matches parent None None None dep.Parent) |> Array.ofList
+        let oldIds =
+            match p.beforeSplice with
+            | Some old ->
+                let ids = System.Collections.Generic.HashSet<int>()
+                for o in old do
+                    match o.kind with
+                    | ElementNode _ when MutableDom.nodeKind o = 1 -> ids.Add o.id |> ignore
+                    | _ -> ()
+                Some ids
+            | None -> None
         let mutable last = -1
         // A removal can leave no dirty child at the old sibling boundary.
         let spliced = p.beforeSplice.IsSome
         if hasAnchors.IsSome then
-            if path.Contains p.id then markAnchor p
+            if path.Contains p.id then markAnchor false p
             for c in p.children do
                 if path.Contains c.id then last <- c.id
-        let mutable after = false
-        let mutable adjacent = false
+        let generalActive = Array.create applicable.Length false
+        let adjacentActive = Array.create applicable.Length false
         for c in p.children do
             if last = c.id then last <- -1
-            if hasAnchors.IsSome && (spliced || last >= 0 || path.Contains c.id) then markAnchor c
-            if after && (not c.dirty || c.beforeSplice.IsSome) && not applicable.IsEmpty then
-                let elem = toCascadeElement false c
-                if applicable |> List.exists (fun dep ->
-                    (not dep.Adjacent || adjacent) && Cascade.matches elem None None None dep.Target) then
-                    markDependent c "sibling"
-            // Newly affected elements can in turn be the source of a chained
-            // sibling relation. Text and comments do not consume adjacency.
+            if hasAnchors.IsSome && (spliced || last >= 0 || path.Contains c.id) then
+                markAnchor (not (path.Contains c.id)) c
             match c.kind with
-            | ElementNode _ ->
-                adjacent <- c.dirty
-                if adjacent then after <- true
+            | ElementNode _ when MutableDom.nodeKind c = 1 ->
+                let mutable elemOpt : Dom.Element option = None
+                let getElem () =
+                    match elemOpt with
+                    | Some e -> e
+                    | None ->
+                        let e = toCascadeElement false c
+                        elemOpt <- Some e
+                        e
+                if (not c.dirty || c.beforeSplice.IsSome) && applicable.Length > 0 then
+                    let elem = getElem ()
+                    let mutable triggered = false
+                    let mutable i = 0
+                    while i < applicable.Length && not triggered do
+                        let dep = applicable.[i]
+                        if (if dep.Adjacent then adjacentActive.[i] else generalActive.[i]) &&
+                           Cascade.matches elem None None None dep.Target then
+                            triggered <- true
+                        i <- i + 1
+                    if triggered then markDependent c "sibling"
+                for i = 0 to adjacentActive.Length - 1 do adjacentActive.[i] <- false
+                // Newly affected elements can in turn be the source of a chained
+                // sibling relation. A pure child splice (beforeSplice.IsSome) whose
+                // :empty/:focus-within/:has state did not flip cannot affect siblings.
+                if c.dirty && c.beforeSplice.IsNone && applicable.Length > 0 then
+                    let isBrandNew = match oldIds with Some ids -> not (ids.Contains c.id) | None -> false
+                    for i = 0 to applicable.Length - 1 do
+                        let dep = applicable.[i]
+                        let triggers =
+                            if isBrandNew then Cascade.mayMatchAnchorElement (getElem ()) dep.Source
+                            else sourceTagMatches dep.SourceTag c
+                        if triggers then
+                            if dep.Adjacent then adjacentActive.[i] <- true
+                            else generalActive.[i] <- true
             | _ -> ()
 
 /// Lay out `node`, marking a changed subtree for the calls below it.
@@ -6952,7 +7045,7 @@ and private layoutIncrementalWithBidi canonical projection
     (bidiOverrideContext: (bool * string option) option) : MLayoutBox * LayoutCache =
     let outer = styleInvalidated
     if (node.dirty && (node.beforeSplice.IsNone || not canonical)) ||
-       (node.shadowRoot |> Option.exists (fun sr -> sr.dirty || sr.subtreeDirty)) then
+       (node.shadowRoot |> Option.exists (fun sr -> sr.shadowStyles.IsNone || hasDirtyInShadow sr)) then
         styleInvalidated <- true
     let result =
         layoutNodeInContext canonical projection
@@ -6986,6 +7079,10 @@ let private prepareSplices root stylesheet (siblings: Cascade.SiblingDependency 
             let count = match n.kind with ElementNode _ -> total | _ -> rawCount
             visit n { Cascade.Index = index; Cascade.TotalSiblings = count; Cascade.TypeIndex = ti; Cascade.TypeCount = counts.[t]; Cascade.TagName = t }
             match n.kind with ElementNode _ -> ei <- ei + 1 | _ -> ())
+    let isElementChild (n: DomNode) =
+        match n.kind with
+        | ElementNode _ -> MutableDom.nodeKind n = 1
+        | _ -> false
     let rec walk (n: DomNode) =
         match n.beforeSplice with
         | Some old ->
@@ -6993,30 +7090,71 @@ let private prepareSplices root stylesheet (siblings: Cascade.SiblingDependency 
             if (old |> List.exists significant) <> (current |> List.exists significant) ||
                (match n.kind with ElementNode("picture",_,_,_) -> true | _ -> false) then
                 MutableDom.markDirty n
-            let mutable prefix = old
-            let mutable samePrefix = true
-            let positional = Cascade.positionalSelectors stylesheet
-            let afterSplice (c: DomNode) =
-                if samePrefix then
-                    match prefix with
-                    | h::tail when h.id = c.id -> prefix <- tail
-                    | _ -> samePrefix <- false
-                not samePrefix
-            if not positional.IsEmpty then
-                let previous = System.Collections.Generic.Dictionary<int, Cascade.SiblingContext>()
-                positions old (fun c pos -> previous.[c.id] <- pos)
-                positions current (fun c pos ->
-                    if not siblings.IsEmpty && afterSplice c then MutableDom.markDirty c
-                    elif not c.dirty || c.beforeSplice.IsSome then
-                      match previous.TryGetValue c.id with
-                      | true, prior when prior <> pos ->
-                        let elem = toCascadeElement false c
-                        if positional |> List.exists (fun s ->
-                            Cascade.matches elem None (Some prior) None s <> Cascade.matches elem None (Some pos) None s) then
-                            MutableDom.markDirty c
-                      | _ -> ())
-            elif not siblings.IsEmpty then
-                for c in current do if afterSplice c then MutableDom.markDirty c
+            let oldElems = old |> List.filter isElementChild |> Array.ofList
+            let currentElems = current |> List.filter isElementChild |> Array.ofList
+            let mutable elemsSame = oldElems.Length = currentElems.Length
+            let mutable k = 0
+            while elemsSame && k < oldElems.Length do
+                if oldElems.[k].id <> currentElems.[k].id then elemsSame <- false
+                k <- k + 1
+            if not elemsSame then
+                let applicable =
+                    if siblings.IsEmpty then [||]
+                    else
+                        let parentElem = toCascadeElement false n
+                        siblings |> List.filter (fun dep -> Cascade.matches parentElem None None None dep.Parent) |> Array.ofList
+                if applicable.Length > 0 then
+                    let oldIdSet = System.Collections.Generic.HashSet<int>()
+                    for o in oldElems do oldIdSet.Add o.id |> ignore
+                    let mutable oldIdx = 0
+                    let mutable removedBefore = false
+                    let mutable justChangedAdjacent = false
+                    let generalActive = Array.create applicable.Length false
+                    for c in currentElems do
+                        if not (oldIdSet.Contains c.id) then
+                            justChangedAdjacent <- true
+                            let elem = toCascadeElement false c
+                            for i = 0 to applicable.Length - 1 do
+                                if not applicable.[i].Adjacent && not generalActive.[i] &&
+                                   Cascade.mayMatchAnchorElement elem applicable.[i].Source then
+                                    generalActive.[i] <- true
+                        else
+                            while oldIdx < oldElems.Length && oldElems.[oldIdx].id <> c.id do
+                                removedBefore <- true
+                                justChangedAdjacent <- true
+                                oldIdx <- oldIdx + 1
+                            if oldIdx < oldElems.Length && oldElems.[oldIdx].id = c.id then
+                                oldIdx <- oldIdx + 1
+                            else
+                                removedBefore <- true
+                                justChangedAdjacent <- true
+                            if not c.dirty || c.beforeSplice.IsSome then
+                                let elem = toCascadeElement false c
+                                let mutable triggered = false
+                                let mutable i = 0
+                                while i < applicable.Length && not triggered do
+                                    let dep = applicable.[i]
+                                    let active = if dep.Adjacent then justChangedAdjacent else (removedBefore || generalActive.[i])
+                                    if active && Cascade.matches elem None None None dep.Target then
+                                        triggered <- true
+                                    i <- i + 1
+                                if triggered then MutableDom.markDirty c
+                            justChangedAdjacent <- false
+                let positional = Cascade.positionalSelectors stylesheet
+                if not positional.IsEmpty then
+                    let oldElemList = List.ofArray oldElems
+                    let currentElemList = List.ofArray currentElems
+                    let previous = System.Collections.Generic.Dictionary<int, Cascade.SiblingContext>()
+                    positions oldElemList (fun c pos -> previous.[c.id] <- pos)
+                    positions currentElemList (fun c pos ->
+                        if not c.dirty || c.beforeSplice.IsSome then
+                            match previous.TryGetValue c.id with
+                            | true, prior when prior <> pos ->
+                                let elem = toCascadeElement false c
+                                if positional |> List.exists (fun s ->
+                                    Cascade.matches elem None (Some prior) None s <> Cascade.matches elem None (Some pos) None s) then
+                                    MutableDom.markDirty c
+                            | _ -> ())
             // Moving focus into or out of a subtree may flip :focus-within on
             // its ancestors, even when an affected ancestor's computed map is unchanged.
             if (old |> List.exists (fun c -> not (c.parent |> Option.exists (fun p -> p.id = n.id)) && focused c)) ||
@@ -7137,6 +7275,7 @@ let layoutRoot
     let finalBox = { finalBox with height = max finalBox.height viewportHeight }
     animStyleOverrides <- Map.empty
     MutableDom.clearFlags root
+    root.hooks.splicedTags.Clear()
 
     (finalBox, newCache)
 
@@ -7144,9 +7283,10 @@ let layoutRoot
 /// but keep their flags until both widths have consumed them.
 type ViewportPass = Standalone | ScrollbarProbe | ScrollbarCommit
 
-let finishViewportLayout root =
+let finishViewportLayout (root: DomNode) =
     animStyleOverrides <- Map.empty
     MutableDom.clearFlags root
+    root.hooks.splicedTags.Clear()
 
 /// Optimized layout with indexed stylesheet and style caching
 /// Returns the indexed stylesheet and style cache for reuse in subsequent layouts

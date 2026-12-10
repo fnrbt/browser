@@ -2858,6 +2858,7 @@ let run (argv: string array) longWasmTest coldWasm =
         // Start control FIFOs before expensive compile/layout work.
         controlServer.Start()
 
+        let mutable exitCode = 0
         if controlMode then
             eprintfn "[browse-control] active at %s / %s" controlServer.InPath (controlServer.InPath + "-resp")
             pendingNavigate <- Some url
@@ -2879,6 +2880,7 @@ let run (argv: string array) longWasmTest coldWasm =
                 if tab.ContentDirty then updateContent state width height
                 Threading.Thread.Sleep(10)
         else
+          try
             let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
             let sw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
             let logStage stage =
@@ -3033,14 +3035,18 @@ let run (argv: string array) longWasmTest coldWasm =
                     renderFrame (sprintf "click-%.0f-%.0f" cx cy) |> ignore
                 else
                     eprintfn "[browse] No link at click position"
+          with ex ->
+            eprintfn "[browse] ERROR: %s" ex.Message
+            exitCode <- 1
 
         (controlServer :> System.IDisposable).Dispose()
         for KeyValue(_, tab) in state.Tabs do
             let session = vmSession tab
             closeVmTab tab
             session |> Option.iter (fun worker ->
-                worker.Completion.WaitAsync(TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult() |> ignore)
-        0
+                try worker.Completion.WaitAsync(TimeSpan.FromSeconds 5.0).GetAwaiter().GetResult() |> ignore
+                with _ -> ())
+        exitCode
 
     // Smoke-test image decoding (Rbt.Image): --decode-test image.png
     elif argv.Length > 1 && argv.[0] = "--decode-test" then

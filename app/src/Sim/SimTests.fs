@@ -5508,6 +5508,206 @@ let private testIncrementalLayoutMatchesFullLayout () =
         sprintf "mismatches=%A with :has()=%A first=%d leafComputed=%d leafHits=%d; with :has() first=%d leafComputed=%d leafHits=%d; lobste.rs forms first=%d leafComputed=%d" failures hasFailures first leafComputed leafHits hasFirst hasLeafComputed hasLeafHits lobFirst lobLeafComputed
     )
 
+let private testHasAttributeAnchorAndInnerTagFiltering () =
+    test "incremental layout: :has() attribute anchors, inner-tag filtering, and #doctype sibling safety" (fun () ->
+        let html =
+            """<!DOCTYPE html><html><head><style>
+                * ~ * { outline-width: 1px; }
+                body { margin: 0; border-top: 2px solid red; }
+                body:has(x-header:not(.fixed)) { border-top: 10px solid green; }
+                .post:not(:defined):not(:has(x-bar)) { margin-bottom: 2px; }
+                [rpl][avatar]:has(.big) { color: blue; }
+                [rpl]:is(.full-snoo-xs,.full-snoo-md):has(.snoo) { color: orange; }
+                .trend-comments ul:has(.trend-inline) { color: green; }
+                suspense-placeholder:empty ~ * { border-top: 7px solid purple; color: purple; }
+                .hide-next ~ * { color: gray; }
+                [rpl] ~ * { outline-color: blue; }
+                .big { font-size: 24px; }
+            </style></head><body>
+                <x-header id="hdr" class="fixed">header</x-header>
+                <div id="av-box"><div id="av" rpl="" avatar=""><span id="badge">ok</span></div></div>
+                <a id="skip" rpl="" class="full-snoo-md">skip</a>
+                <div id="grid" rpl="" class="grid-container">
+                    <div class="post" id="post"><ul id="carousel"><div id="wrap"><span id="leaf">initial</span></div></ul></div>
+                    <div id="other">""" + String.replicate 30 "<p>unrelated paragraph</p>" + """</div>
+                    <suspense-placeholder id="sp"><span id="sp-inner">loading</span></suspense-placeholder>
+                    <div id="after-sp">tail</div>
+                </div>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let docNode = Browser.MutableDom.createDocument factory
+        let doctype = Browser.MutableDom.createDocumentType factory "html" "" ""
+        let root = Browser.MutableDom.fromDomNode factory dom
+        Browser.MutableDom.appendChild docNode doctype
+        Browser.MutableDom.appendChild docNode root
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
+        let ctx = Browser.Units.Context.defaults
+        let rec find (id: string) (n: Browser.MutableDom.DomNode) : Browser.MutableDom.DomNode option =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+            | _ -> n.children |> List.tryPick (find id)
+        let byId id = (find id root).Value
+        let dump (box: Browser.IncrementalLayout.MLayoutBox) =
+            let sb = System.Text.StringBuilder()
+            let rec go (b: Browser.IncrementalLayout.MLayoutBox) =
+                sb.AppendFormat("{0}|{1}|{2:F2},{3:F2},{4:F2},{5:F2}|{6}|{7}|{8}\n",
+                    b.tag, b.text, b.x, b.y, b.width, b.height, b.style.FontSize, b.style.Color, b.style.BoxModel.Border.Top.Width) |> ignore
+                for c in b.children do go c
+            go box
+            sb.ToString()
+        let layout cache =
+            let stats = Browser.IncrementalLayout.createStats()
+            let (box, next, _, _) = Browser.IncrementalLayout.layoutRootOptimized root 800.0 600.0 sheet ctx cache stats
+            box, next, stats
+        let (_, firstCache, firstStats) = layout Map.empty
+        let mutable cache = firstCache
+        let failures = ResizeArray<string>()
+        let checkStep name change =
+            change ()
+            let (incremental, next, stats) = layout cache
+            cache <- next
+            let (full, _, _) = layout Map.empty
+            if dump incremental <> dump full then failures.Add name
+            stats
+        // Editing an unrelated <span> must NOT trigger body:has(x-header:not(.fixed)), .post:not(:has(x-bar)), or #doctype * ~ *
+        let leafStats = checkStep "leaf span" (fun () ->
+            Browser.MutableDom.setText (byId "leaf").children.Head "changed text")
+        let leafReused = leafStats.cacheHits > 0 && leafStats.layoutsComputed < firstStats.layoutsComputed / 4
+        // Mutating class + appending a comment child in the same pass must NOT defeat InnerTags filtering
+        let comboStats = checkStep "mutate class + add comment" (fun () ->
+            let wrap = byId "wrap"
+            Browser.MutableDom.addClass wrap "loaded"
+            Browser.MutableDom.appendChild wrap (Browser.MutableDom.createComment factory "done"))
+        let comboReused = comboStats.cacheHits > 0 && comboStats.layoutsComputed < firstStats.layoutsComputed / 4
+        // Editing [rpl][avatar]'s descendant updates the [rpl][avatar] anchor, reusing unrelated siblings
+        let avStats = checkStep "avatar inner" (fun () ->
+            Browser.MutableDom.addClass (byId "badge") "big")
+        let avReused = avStats.cacheHits > 0 && avStats.layoutsComputed < firstStats.layoutsComputed / 4
+        // Appending a <script> inside non-empty <head> must NOT trigger ~ * into <body>
+        let headStats = checkStep "head append script" (fun () ->
+            let head = root.children |> List.find (fun n -> match n.kind with Browser.MutableDom.ElementNode ("head", _, _, _) -> true | _ -> false)
+            let s = Browser.MutableDom.createElement factory "script" []
+            Browser.MutableDom.appendChild s (Browser.MutableDom.createText factory "/* noop */")
+            Browser.MutableDom.appendChild head s)
+        let headReused = headStats.cacheHits > 0 && headStats.layoutsComputed < firstStats.layoutsComputed / 4
+        // Inserting a non-matching <alert-controller> before #sp must reuse #other (all 30 <p>s)
+        let insertStats = checkStep "insert alert-controller" (fun () ->
+            let sp = byId "sp"
+            let ac = Browser.MutableDom.createElement factory "alert-controller" [("id", "ac")]
+            Browser.MutableDom.appendChild ac (Browser.MutableDom.createText factory "toast")
+            Browser.MutableDom.insertBefore (sp.parent.Value) ac sp)
+        let insertReused = insertStats.cacheHits > 0 && insertStats.layoutsComputed < firstStats.layoutsComputed / 4
+        // Emptying <suspense-placeholder id="sp"> flips :empty ~ * onto #after-sp
+        ignore (checkStep "sp becomes empty" (fun () ->
+            let inner = byId "sp-inner"
+            Browser.MutableDom.removeChild (inner.parent.Value) inner))
+        // Inserting a matching .hide-next before #after-sp updates #after-sp via .hide-next ~ *
+        ignore (checkStep "insert hide-next" (fun () ->
+            let afterSp = byId "after-sp"
+            let hide = Browser.MutableDom.createElement factory "div" [("class", "hide-next")]
+            Browser.MutableDom.appendChild hide (Browser.MutableDom.createText factory "x")
+            Browser.MutableDom.insertBefore (afterSp.parent.Value) hide afterSp))
+        // Removing .fixed on x-header flips body:has(x-header:not(.fixed))
+        ignore (checkStep "x-header class" (fun () ->
+            Browser.MutableDom.removeClass (byId "hdr") "fixed"))
+        // Removing x-header from body flips body:has(x-header:not(.fixed)) back
+        ignore (checkStep "remove x-header" (fun () ->
+            let hdr = byId "hdr"
+            Browser.MutableDom.removeChild (hdr.parent.Value) hdr))
+        // Inserting a new x-header flips body:has(x-header:not(.fixed)) on again
+        ignore (checkStep "insert x-header" (fun () ->
+            let body = (find "grid" root).Value.parent.Value
+            let hdr = Browser.MutableDom.createElement factory "x-header" []
+            Browser.MutableDom.appendChild hdr (Browser.MutableDom.createText factory "new")
+            Browser.MutableDom.appendChild body hdr))
+        failures.Count = 0 && leafReused && comboReused && avReused && headReused && insertReused && doctype.dirty,
+        sprintf "failures=%A first=%d leafComputed=%d leafHits=%d comboComputed=%d comboHits=%d avComputed=%d avHits=%d headComputed=%d headHits=%d insertComputed=%d insertHits=%d doctypeDirty=%b"
+            (List.ofSeq failures) firstStats.layoutsComputed leafStats.layoutsComputed leafStats.cacheHits comboStats.layoutsComputed comboStats.cacheHits avStats.layoutsComputed avStats.cacheHits headStats.layoutsComputed headStats.cacheHits insertStats.layoutsComputed insertStats.cacheHits doctype.dirty
+    )
+
+let private testShadowSlotIncrementalLayoutAndCanonical () =
+    test "incremental layout: slotted light DOM preserves canonical cascade reuse and reuses unchanged siblings" (fun () ->
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                .row { display: flex; }
+                .card { padding: 4px; }
+            </style></head><body>
+                <div style="display: contents"><span>c</span></div>
+                <x-app id="app">
+                    <div class="row"><div id="card1"><p>one</p></div></div>""" +
+                    String.replicate 25 """<div class="card"><p>same</p></div>""" + """
+                </x-app>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
+        let ctx = Browser.Units.Context.defaults
+        let rec find (id: string) (n: Browser.MutableDom.DomNode) : Browser.MutableDom.DomNode option =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+            | _ -> n.children |> List.tryPick (find id)
+        let app = (find "app" root).Value
+        let sr = Browser.MutableDom.createShadowRoot factory app "open"
+        let styleEl = Browser.MutableDom.createElement factory "style" []
+        let styleText = Browser.MutableDom.createText factory ":host { display: block; } .shell { padding: 8px; } .fx { display: flex; }"
+        Browser.MutableDom.appendChild styleEl styleText
+        let shell = Browser.MutableDom.createElement factory "div" [("class", "shell")]
+        let slotEl = Browser.MutableDom.createElement factory "slot" []
+        let mutable flexParent = shell
+        for _ in 1 .. 6 do
+            let fx = Browser.MutableDom.createElement factory "div" [("class", "fx")]
+            Browser.MutableDom.appendChild flexParent fx
+            flexParent <- fx
+        Browser.MutableDom.appendChild flexParent slotEl
+        Browser.MutableDom.appendChild sr styleEl
+        Browser.MutableDom.appendChild sr shell
+        Browser.MutableDom.attachShadowRoot app sr
+        let dump (box: Browser.IncrementalLayout.MLayoutBox) =
+            let sb = System.Text.StringBuilder()
+            let rec go (b: Browser.IncrementalLayout.MLayoutBox) =
+                sb.AppendFormat("{0}|{1}|{2:F2},{3:F2},{4:F2},{5:F2}|{6}\n",
+                    b.tag, b.text, b.x, b.y, b.width, b.height, b.style.BoxModel.Padding.Top) |> ignore
+                for c in b.children do go c
+            go box
+            sb.ToString()
+        let layout cache =
+            let stats = Browser.IncrementalLayout.createStats()
+            stats.selectors <- Some (Browser.IncrementalLayout.layoutSelectors ())
+            let (box, next, _, _) = Browser.IncrementalLayout.layoutRootOptimized root 800.0 600.0 sheet ctx cache stats
+            box, next, stats
+        let (_, firstCache, firstStats) = layout Map.empty
+        let mutable cache = firstCache
+        let failures = ResizeArray<string>()
+        let checkStep name change =
+            change ()
+            let (incremental, next, stats) = layout cache
+            cache <- next
+            let (full, _, _) = layout Map.empty
+            if dump incremental <> dump full then failures.Add name
+            stats
+        // Light-DOM change inside slotted .row: unchanged slotted .card siblings must be reused
+        let card1 = (find "card1" root).Value
+        let pText = card1.children.Head.children.Head
+        let lightStats = checkStep "slotted light text" (fun () ->
+            Browser.MutableDom.setText pText "updated text")
+        let lightReused = lightStats.cacheHits > 40 && lightStats.layoutsComputed < firstStats.layoutsComputed / 3
+        // Appending a comment to the shadow host must reuse shadow host & slot subtrees
+        let commentStats = checkStep "host append comment" (fun () ->
+            Browser.MutableDom.appendChild app (Browser.MutableDom.createComment factory "marker"))
+        // Shadow-DOM node mutation must invalidate and match full layout
+        ignore (checkStep "shadow shell class/style" (fun () ->
+            Browser.MutableDom.setAttribute shell "style" "padding: 20px"))
+        // Shadow <style> mutation must invalidate shadow sheet and match full layout
+        ignore (checkStep "shadow style edit" (fun () ->
+            Browser.MutableDom.setText styleText ":host { display: block; } .shell { padding: 32px; }"))
+        failures.Count = 0 && firstStats.matchReuses > 0 && firstStats.layoutsComputed < 2000 && lightReused && commentStats.cacheHits > 40,
+        sprintf "failures=%A matchReuses=%d first=%d lightComputed=%d lightHits=%d commentComputed=%d commentHits=%d"
+            (List.ofSeq failures) firstStats.matchReuses firstStats.layoutsComputed lightStats.layoutsComputed lightStats.cacheHits commentStats.layoutsComputed commentStats.cacheHits
+    )
+
 let private testAutoTableCellCountsLeadingSpaceOfText () =
     test "auto table cell fits text that starts with a space, nothing clipped" (fun () ->
         // Hacker News: <td class="title" style="overflow:hidden"> lost the ")" after the site name.
@@ -9605,6 +9805,8 @@ let runAll () =
     testBackgroundShorthandPositionOnly()
     testNestedFlexRowsAreNotExponential()
     testIncrementalLayoutMatchesFullLayout()
+    testHasAttributeAnchorAndInnerTagFiltering()
+    testShadowSlotIncrementalLayoutAndCanonical()
     testMissingFamilySkippedAheadOfWebFont()
     testPaintUsesInlineAlignmentPositions()
     testPaintMultilinePseudoText()
