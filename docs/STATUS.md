@@ -457,6 +457,20 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 
 ## Queue (known bugs and next work, roughly by priority)
 
+000. Reddit parity leftovers (2026-12-10):
+   - A property read of null / undefined throws ONE pre-built TypeError per kind (context slots
+     TypeErrorNullValue / TypeErrorUndefinedValue): two throws give the same object (`e1 === e2`),
+     the message lacks Chrome's `(reading 'x')`, and its `stack` shows the frames of the last
+     throw that captured them. A read inside an async function captures none, so reddit's four
+     `Uncaught (in promise) TypeError: Cannot read properties of undefined` have no usable stack.
+     Fix: allocate the error at the throw (key + frames) in the BaselineV4 / Compile.fs throwers and
+     LowerToLowIR `coercibleReadWrapper`; wait for jit-perf (BaselineV4 rewrite) to land first.
+   - structuredClone is the identity (ThinDomRuntime), and so is MessagePort.postMessage's data.
+   - Not EventTargets yet: performance, screen, screen.orientation, visualViewport, document.fonts,
+     navigator.connection, navigator.mediaDevices, speechSynthesis, TextTrackList; no BroadcastChannel / Worker.
+   - An unhandled rejection that a timer task queued before the notification handles is still
+     reported (Chrome runs that timer first and reports nothing).
+
 00. Site faults found in the checks before ring-removal step B1 (2026-12-06, headed at 1024x768;
    the same on the VM and on .NET, so not VM gaps; after B1):
    - developer.mozilla.org/en-US/docs/Web/HTML: three module scripts throw a SyntaxError with an
