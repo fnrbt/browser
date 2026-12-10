@@ -112,14 +112,6 @@ type AttributeOp =
     | AttrDashMatch     // [attr|=value] - exact or prefix with hyphen (lang attribute)
     | AttrIncludes      // [attr~=value] - one item in a whitespace-separated list
 
-type PseudoElement =
-    | Before
-    | After
-    | Backdrop                         // ::backdrop - the box under an element in the top layer
-    | WebKitScrollbar                  // ::-webkit-scrollbar - the scroll container's control
-    | Placeholder                      // ::placeholder - an input's or textarea's placeholder text
-    | UnknownPseudoElement of string   // unrecognized pseudo-element; generates no box (never matches)
-
 type Combinator =
     | Descendant       // space - matches descendants
     | Child            // > - matches direct children
@@ -190,6 +182,15 @@ and Selector =
     | WithAttribute of Selector * attrName: string * op: AttributeOp * value: (string * bool) option
     | Compound of Selector * Selector                 // e.g., ".btn.primary" = Compound(Class "btn", Class "primary")
     | Combined of Selector * Combinator * Selector    // e.g., "div > p" = Combined(Element "div", Child, Element "p")
+
+and PseudoElement =
+    | Before
+    | After
+    | Backdrop                         // ::backdrop - the box under an element in the top layer
+    | WebKitScrollbar                  // ::-webkit-scrollbar - the scroll container's control
+    | Placeholder                      // ::placeholder - an input's or textarea's placeholder text
+    | Slotted of Selector              // ::slotted(<compound>) - an element assigned to the slot (CSS Scoping 1 §3.2.2)
+    | UnknownPseudoElement of string   // unrecognized pseudo-element; generates no box (never matches)
 
 type Declaration = {
     Property: string
@@ -3088,7 +3089,7 @@ let parseGradientLayer (p: string) : GradientValue option =
     elif pl.StartsWith("conic-gradient(") then parseConicGradient p false
     else None
 
-let private trimComponentWhitespace (values: ComponentValue list) =
+let trimComponentWhitespace (values: ComponentValue list) =
     let mutable resultRev = []
     let mutable pendingWhitespace = 0
     let mutable seenValue = false
@@ -4199,7 +4200,13 @@ and private parseSimpleSelector state =
             match cssPeekToken state with
             | TIdent name ->
                 cssAdvanceToken state |> ignore
-                selector <- WithPseudoElement (selector, parsePseudoElement name)
+                if lowerAscii name = "slotted" && (match cssPeekToken state with TLParen -> true | _ -> false) then
+                    cssAdvanceToken state |> ignore
+                    match parseSelectorArgumentList state with
+                    | [ argument ] -> selector <- WithPseudoElement (selector, Slotted argument)
+                    | _ -> selector <- WithPseudoElement (selector, UnknownPseudoElement "slotted")
+                else
+                    selector <- WithPseudoElement (selector, parsePseudoElement name)
             | _ -> failwith "Expected pseudo-element name after '::'"
         | TColon ->
             cssAdvanceToken state |> ignore
@@ -5048,6 +5055,7 @@ let rec selectorProfileLabel sel =
     | WithPseudoElement (inner, Backdrop) -> selectorProfileLabel inner + "::backdrop"
     | WithPseudoElement (inner, WebKitScrollbar) -> selectorProfileLabel inner + "::-webkit-scrollbar"
     | WithPseudoElement (inner, Placeholder) -> selectorProfileLabel inner + "::placeholder"
+    | WithPseudoElement (inner, Slotted argument) -> selectorProfileLabel inner + "::slotted(" + selectorProfileLabel argument + ")"
     | WithPseudoElement (inner, UnknownPseudoElement s) -> selectorProfileLabel inner + "::" + s
     | _ -> serializeSelector sel
 

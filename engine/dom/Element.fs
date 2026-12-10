@@ -261,3 +261,177 @@ let insertAdjacentHTML (ctx: VmDom.Context) (self: DomNode) (position: string) (
 
 /// assignedSlot (DOM §4.2.9, Slottable): the slot it is assigned to, unless in a closed tree.
 let get_assignedSlot (self: DomNode) = Events.slotOf self
+
+// ---- CSSOM View (§7: Extensions to the Element interface) ----------------------------------------
+
+/// The document element of the element's document.
+let rootElementOf (self: DomNode) =
+    match self.ownerDocument with
+    | Some document -> document.children |> List.tryFind (fun child -> nodeKind child = 1)
+    | None -> None
+
+let isRootElement (self: DomNode) =
+    match rootElementOf self with Some root -> obj.ReferenceEquals(root, self) | None -> false
+
+/// The HTML body element: the document element's first body child (HTML §3.1.4).
+let isBodyElement (self: DomNode) =
+    match rootElementOf self with
+    | Some root ->
+        (root.children |> List.tryFind (fun child -> localNameOf child = "body" && isHtmlElement child))
+        |> Option.exists (fun body -> obj.ReferenceEquals(body, self))
+    | None -> false
+
+/// The parent in the flat tree: the slot a host's child is assigned to, a shadow root's host.
+let flatTreeParent (node: DomNode) : DomNode option =
+    match MutableDom.assignedSlot node with
+    | Some slot -> Some slot
+    | None ->
+        match node.parent with
+        | Some parent when isShadowRoot parent -> parent.parent
+        | Some parent when nodeKind parent = 1 -> Some parent
+        | _ -> None
+
+/// The metrics of a box that is not an inline box (inline boxes have no client area).
+let blockMetrics (ctx: VmDom.Context) (self: DomNode) =
+    match ctx.ElementMetrics self with
+    | Some m when not m.Inline -> Some m
+    | _ -> None
+
+let private round (value: float) = int (System.Math.Round value)
+
+let private windowScrollTo (x: float) (y: float) =
+    Binding.callMethod (world ()).Realm.Global "scrollTo" [ JsInterop.ofNumber x; JsInterop.ofNumber y ] |> ignore
+
+let get_clientTop (ctx: VmDom.Context) (self: DomNode) =
+    match blockMetrics ctx self with Some m when not (isRootElement self) -> round m.BorderTop | _ -> 0
+
+let get_clientLeft (ctx: VmDom.Context) (self: DomNode) =
+    match blockMetrics ctx self with Some m when not (isRootElement self) -> round m.BorderLeft | _ -> 0
+
+/// The padding box less its scrollbar; the root element's is the viewport's.
+let get_clientWidth (ctx: VmDom.Context) (self: DomNode) =
+    if isRootElement self then ctx.ViewportWidth ()
+    else
+        match blockMetrics ctx self with
+        | Some m -> round (max 0.0 (m.Width - m.BorderLeft - m.BorderRight - m.ScrollbarY))
+        | None -> 0
+
+let get_clientHeight (ctx: VmDom.Context) (self: DomNode) =
+    if isRootElement self then ctx.ViewportHeight ()
+    else
+        match blockMetrics ctx self with
+        | Some m -> round (max 0.0 (m.Height - m.BorderTop - m.BorderBottom - m.ScrollbarX))
+        | None -> 0
+
+let get_scrollWidth (ctx: VmDom.Context) (self: DomNode) =
+    if isRootElement self then round (fst (ctx.DocumentScrollSize ()))
+    else match blockMetrics ctx self with Some m -> round m.ScrollWidth | None -> 0
+
+let get_scrollHeight (ctx: VmDom.Context) (self: DomNode) =
+    if isRootElement self then round (snd (ctx.DocumentScrollSize ()))
+    else match blockMetrics ctx self with Some m -> round m.ScrollHeight | None -> 0
+
+/// The root element scrolls the viewport; the body (in no-quirks mode) and a box that is
+/// not a scroll container do not scroll.
+let get_scrollTop (ctx: VmDom.Context) (self: DomNode) =
+    if isRootElement self then snd (ctx.ViewportScroll ())
+    else match blockMetrics ctx self with Some m -> m.ScrollTop | None -> 0.0
+
+let get_scrollLeft (ctx: VmDom.Context) (self: DomNode) =
+    if isRootElement self then fst (ctx.ViewportScroll ())
+    else match blockMetrics ctx self with Some m -> m.ScrollLeft | None -> 0.0
+
+let private scrollElementTo (ctx: VmDom.Context) (self: DomNode) (left: float option) (top: float option) =
+    if isRootElement self then
+        let x, y = ctx.ViewportScroll ()
+        windowScrollTo (defaultArg left x) (defaultArg top y)
+    elif not (isBodyElement self) then ctx.SetElementScroll self left top
+
+let set_scrollTop (ctx: VmDom.Context) (self: DomNode) (value: float) = scrollElementTo ctx self None (Some value)
+let set_scrollLeft (ctx: VmDom.Context) (self: DomNode) (value: float) = scrollElementTo ctx self (Some value) None
+
+/// The (left, top) of scroll() / scrollTo() / scrollBy(): a ScrollToOptions dictionary or two
+/// numbers. A member the dictionary leaves out is None.
+let private scrollTarget (args: JsValue) =
+    let first = Binding.arg args 0
+    let kind = JsInterop.valueKind first
+    if JsInterop.arrayLength args >= 2 && not (kind = 6 || kind = 7 || kind = 8) then
+        Some (JsInterop.toNumber first), Some (JsInterop.toNumber (Binding.arg args 1))
+    elif kind = 6 || kind = 7 || kind = 8 then
+        let field name =
+            let value = JsInterop.get first name
+            if Binding.isUndefined value then None else Some (JsInterop.toNumber value)
+        field "left", field "top"
+    else None, None
+
+let private finite (value: float option) =
+    value |> Option.map (fun v -> if System.Double.IsNaN v || System.Double.IsInfinity v then 0.0 else v)
+
+let scroll (ctx: VmDom.Context) (self: DomNode) (args: JsValue) =
+    let left, top = scrollTarget args
+    scrollElementTo ctx self (finite left) (finite top)
+    JsInterop.undefined ()
+
+let scrollTo (ctx: VmDom.Context) (self: DomNode) (args: JsValue) = scroll ctx self args
+
+let scrollBy (ctx: VmDom.Context) (self: DomNode) (args: JsValue) =
+    let left, top = scrollTarget args
+    let add current delta = delta |> finite |> Option.map (fun d -> current + d)
+    scrollElementTo ctx self (add (get_scrollLeft ctx self) left) (add (get_scrollTop ctx self) top)
+    JsInterop.undefined ()
+
+/// scrollIntoView (§7.1): each scroll container the element is in, innermost first, and then
+/// the viewport, scrolled so the element's border box is aligned in it (block: start / center /
+/// end / nearest, inline likewise; true is start, false end).
+let scrollIntoView (ctx: VmDom.Context) (self: DomNode) (arg: JsValue) =
+    let kind = JsInterop.valueKind arg
+    let block, inlineAlign =
+        if kind = 6 || kind = 7 || kind = 8 then
+            let field name fallback =
+                let value = JsInterop.get arg name
+                if Binding.isUndefined value then fallback else JsInterop.toString value
+            field "block" "start", field "inline" "nearest"
+        elif Binding.isUndefined arg then "start", "nearest"
+        elif JsInterop.toBoolean arg then "start", "nearest"
+        else "end", "nearest"
+    // The scroll offset that aligns [start, start + size) in the view [viewStart, viewStart + viewSize).
+    let align mode start size viewStart viewSize current =
+        let toStart = current + (start - viewStart)
+        let toEnd = current + (start + size - (viewStart + viewSize))
+        match mode with
+        | "end" -> toEnd
+        | "center" -> current + (start + size / 2.0 - (viewStart + viewSize / 2.0))
+        | "nearest" ->
+            if start < viewStart && start + size > viewStart + viewSize then current
+            elif start < viewStart then (if size <= viewSize then toStart else toEnd)
+            elif start + size > viewStart + viewSize then (if size <= viewSize then toEnd else toStart)
+            else current
+        | _ -> toStart
+    let rec containers (node: DomNode) =
+        match flatTreeParent node with
+        | Some parent ->
+            match blockMetrics ctx parent with
+            | Some m when m.ScrollContainer && not (isRootElement parent) && not (isBodyElement parent) ->
+                parent :: containers parent
+            | _ -> containers parent
+        | None -> []
+    if (ctx.ElementMetrics self).IsSome then
+        for container in containers self do
+            match ctx.ElementMetrics self, blockMetrics ctx container with
+            | Some m, Some c ->
+                let viewX = c.X + c.BorderLeft
+                let viewY = c.Y + c.BorderTop
+                let viewW = c.Width - c.BorderLeft - c.BorderRight - c.ScrollbarY
+                let viewH = c.Height - c.BorderTop - c.BorderBottom - c.ScrollbarX
+                let left = align inlineAlign m.X m.Width viewX viewW c.ScrollLeft
+                let top = align block m.Y m.Height viewY viewH c.ScrollTop
+                ctx.SetElementScroll container (Some left) (Some top)
+            | _ -> ()
+        match ctx.ElementMetrics self with
+        | Some m ->
+            let x, y = ctx.ViewportScroll ()
+            let left = align inlineAlign m.X m.Width 0.0 (float (ctx.ViewportWidth ())) x
+            let top = align block m.Y m.Height 0.0 (float (ctx.ViewportHeight ())) y
+            if left <> x || top <> y then windowScrollTo (max 0.0 left) (max 0.0 top)
+        | None -> ()
+    JsInterop.undefined ()

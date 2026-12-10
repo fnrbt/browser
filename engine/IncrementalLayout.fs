@@ -2442,7 +2442,22 @@ let private selectorProjection sheet =
 /// A shadow root's style sheet (its <style> children), indexed. Components repeat the same
 /// style text in every instance (reddit: hundreds of Lit hosts), so the parsed and indexed sheet
 /// is shared by text; the index does not depend on the viewport (media rules are matched later).
-type private ShadowSheet = { Sheet: StyleSheet; Indexed: Cascade.IndexedStylesheet; Projection: SelectorProjection }
+type private ShadowSheet =
+    { Sheet: StyleSheet; Indexed: Cascade.IndexedStylesheet; Projection: SelectorProjection
+      /// The ::slotted() selectors of the sheet's rules: (selector before ::slotted, its
+      /// argument, the selector's specificity, the rule's declarations), in rule order.
+      Slotted: (CssParser.Selector * CssParser.Selector * Cascade.Specificity * CssParser.Declaration list) list }
+
+let private slottedRulesOf (sheet: StyleSheet) =
+    sheet |> List.collect (fun item ->
+        match item with
+        | CssParser.NormalRule rule ->
+            rule.Selectors |> List.choose (fun sel ->
+                match sel with
+                | CssParser.WithPseudoElement (prefix, CssParser.Slotted argument) ->
+                    Some (prefix, argument, Cascade.specificity sel, rule.Declarations)
+                | _ -> None)
+        | _ -> [])
 
 let private shadowSheetsByText = System.Collections.Generic.Dictionary<string, ShadowSheet>()
 
@@ -2484,7 +2499,8 @@ let private shadowSheetOf (root: DomNode) : ShadowSheet =
                         | None -> rules)
                 let ua = userAgentRules ()
                 let sheet = ua @ authored
-                let made = { Sheet = sheet; Indexed = Cascade.indexStylesheetWithOrigins sheet ua.Length 0; Projection = selectorProjection sheet }
+                let made = { Sheet = sheet; Indexed = Cascade.indexStylesheetWithOrigins sheet ua.Length 0; Projection = selectorProjection sheet
+                             Slotted = slottedRulesOf authored }
                 if shadowSheetsByText.Count > 4096 then shadowSheetsByText.Clear()
                 shadowSheetsByText.[key] <- made
                 made
@@ -2660,12 +2676,42 @@ let rec private layoutNodeInContext canonical projection
         if stats.traceProfile then
             stats.styleTicks <- stats.styleTicks + elapsedTicks styleStart
 
+        // Declarations of a shadow tree's rules that reach this element from outside its own tree
+        // (:host, ::slotted()) override the UA defaults; the element's own tree (its author rules
+        // and style attribute) wins over them unless the declaration is !important (CSS Scoping 1
+        // §3.3: the inner context loses for normal declarations).
+        let mergeShadowRules rules (style, computedMap) =
+            let matched =
+                rules
+                |> List.collect (fun (spec, decls: CssParser.Declaration list) -> decls |> List.map (fun d -> spec, d))
+                |> List.mapi (fun i (spec, d: CssParser.Declaration) ->
+                    { Cascade.Property = d.Property; Cascade.Value = d.Value
+                      Cascade.Specificity = spec; Cascade.Order = i
+                      Cascade.Important = d.Important; Cascade.LayerOrder = -1; Cascade.Origin = Cascade.Author })
+            if matched.IsEmpty then (style, computedMap)
+            else
+                let cascaded = Cascade.cascade matched
+                let outerDeclared =
+                    match indexed with
+                    | Some idx ->
+                        Cascade.authorDeclaredIndexed ctxWithContaining idx elem (Some node.interactiveState) siblingCtx (matchContext ()) containerStack
+                    | None -> Map.empty
+                let important = matched |> List.filter (fun d -> d.Important) |> List.map (fun d -> d.Property) |> Set.ofList
+                let merged =
+                    Map.fold (fun acc k v ->
+                        match Map.tryFind k outerDeclared with
+                        | Some _ when not (Set.contains k important) -> acc
+                        | _ -> Map.add k v acc) computedMap cascaded
+                let computed =
+                    Cascade.computeStyle merged parentComputed (Dom.Node.tagName elem) (Some elem)
+                    |> Cascade.resolvePendingShorthands parentComputed |> Cascade.canonicalizeFontSize ctx |> Cascade.canonicalizeLineHeight ctx
+                (Cascade.valueToStyle ctx computed, computed)
+
         // Apply :host styles from shadow stylesheet if this element has a shadow root
         let (style, computedMap) =
             match node.shadowRoot with
             | Some sr ->
                 let shadowSheet = inlineShadowStyles sr
-                // Extract :host rules and apply their declarations
                 let rec isHostSelector (sel: CssParser.Selector) =
                     match sel with
                     | CssParser.WithPseudoClass (_, (CssParser.Host | CssParser.HostFn _ | CssParser.HostContext _)) -> true
@@ -2686,37 +2732,37 @@ let rec private layoutNodeInContext canonical projection
                                 | [] -> None
                                 | specs -> Some (List.fold Cascade.Specificity.max Cascade.Specificity.zero specs, rule.Declarations)
                         | _ -> None)
-                if hostRules.IsEmpty then (style, computedMap)
-                else
-                    // Run :host declarations through cascade (expands shorthands)
-                    let hostMatched =
-                        hostRules
-                        |> List.collect (fun (spec, decls) -> decls |> List.map (fun d -> spec, d))
-                        |> List.mapi (fun i (spec, d) ->
-                            { Cascade.Property = d.Property; Cascade.Value = d.Value
-                              Cascade.Specificity = spec; Cascade.Order = i
-                              Cascade.Important = d.Important; Cascade.LayerOrder = -1; Cascade.Origin = Cascade.Author })
-                    let hostCascaded = Cascade.cascade hostMatched
-                    // :host values override the UA defaults; the host's own tree (its author rules
-                    // and style attribute) wins over them unless the :host declaration is !important.
-                    let outerDeclared =
-                        match indexed with
-                        | Some idx ->
-                            Cascade.authorDeclaredIndexed ctxWithContaining idx elem (Some node.interactiveState) siblingCtx (matchContext ()) containerStack
-                        | None -> Map.empty
-                    let hostImportant =
-                        hostMatched |> List.filter (fun d -> d.Important) |> List.map (fun d -> d.Property) |> Set.ofList
-                    let mergedCascaded =
-                        Map.fold (fun acc k v ->
-                            match Map.tryFind k outerDeclared with
-                            | Some _ when not (Set.contains k hostImportant) -> acc
-                            | _ -> Map.add k v acc) computedMap hostCascaded
-                    let hostComputed =
-                        Cascade.computeStyle mergedCascaded parentComputed (Dom.Node.tagName elem) (Some elem)
-                        |> Cascade.resolvePendingShorthands parentComputed |> Cascade.canonicalizeFontSize ctx |> Cascade.canonicalizeLineHeight ctx
-                    let hostStyle = Cascade.valueToStyle ctx hostComputed
-                    (hostStyle, hostComputed)
+                mergeShadowRules hostRules (style, computedMap)
             | None -> (style, computedMap)
+
+        // ::slotted() rules of every shadow tree the element is slotted into, along its flattened
+        // slot chain (a slot assigned to a slot of another host), innermost tree first: an outer
+        // tree's rules then win over an inner one's. A slot is never matched itself: flattening
+        // replaces it by what is assigned to it.
+        let (style, computedMap) =
+            match node.kind, node.parent with
+            | ElementNode ("slot", _, _, _), _ when node.namespaceKind = Dom.HTML -> (style, computedMap)
+            | ElementNode _, Some parent when parent.shadowRoot.IsSome ->
+                let rec chain (current: DomNode) acc =
+                    match MutableDom.assignedSlot current with
+                    | Some slot -> chain slot (slot :: acc)
+                    | None -> acc
+                chain node []
+                |> List.fold (fun state slot ->
+                    match MutableDom.shadowRootOf slot with
+                    | Some root ->
+                        let slotted = (shadowSheetOf root).Slotted
+                        if slotted.IsEmpty then state
+                        else
+                            let slotElem = toCascadeElement false slot
+                            let rules =
+                                slotted |> List.choose (fun (prefix, argument, spec, decls) ->
+                                    if Cascade.matches elem (Some node.interactiveState) siblingCtx (matchContext ()) argument
+                                       && Cascade.matches slotElem None None None prefix then Some (spec, decls)
+                                    else None)
+                            mergeShadowRules rules state
+                    | None -> state) (style, computedMap)
+            | _ -> (style, computedMap)
 
         let style =
             match node.kind with
@@ -4159,6 +4205,12 @@ let rec private layoutNodeInContext canonical projection
                                 for i in 0 .. childList.Count - 1 do
                                     let start, span, _, _ = gridPositions.[i]
                                     if span = 1 then columnItems.[start].Add(childList.[i])
+                                // A width that does not depend on the grid area (no percentage), border box.
+                                let definite (c: MLayoutBox) property resolved =
+                                    match Map.tryFind property c.computed with
+                                    | Some (Length (_, "%")) -> None
+                                    | Some (Calc _ as value) when (Units.resolveWithPercentageBase None childCtx value).IsNone -> None
+                                    | _ -> resolved |> Option.map (flexBorderBox true c)
                                 let outerMinimum (c: MLayoutBox) =
                                     let bm = c.style.BoxModel
                                     let edges = bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width
@@ -4168,15 +4220,23 @@ let rec private layoutNodeInContext canonical projection
                                         | None ->
                                             let visible =
                                                 c.style.OverflowX |> Option.forall (fun o -> o = Visible)
-                                            if visible then minContentInlineSize childCtx c else 0.0
+                                            if not visible then 0.0
+                                            else
+                                                // The content-based minimum (CSS Grid 2 §6.6): the smaller of the
+                                                // specified size suggestion (a definite width) and the content
+                                                // size suggestion (min-content, clamped by a definite max-width).
+                                                let content = minContentInlineSize childCtx c
+                                                let content =
+                                                    match definite c "max-width" bm.MaxWidth with
+                                                    | Some maxWidth -> min content maxWidth
+                                                    | None -> content
+                                                match definite c "width" c.style.Width with
+                                                | Some width -> min width content
+                                                | None -> content
                                     minimum + bm.Margin.Left + bm.Margin.Right
                                 let outerMinContent (c: MLayoutBox) =
                                     let bm = c.style.BoxModel
-                                    let definite property resolved =
-                                        match Map.tryFind property c.computed with
-                                        | Some (Length (_, "%")) -> None
-                                        | Some (Calc _ as value) when (Units.resolveWithPercentageBase None childCtx value).IsNone -> None
-                                        | _ -> resolved |> Option.map (flexBorderBox true c)
+                                    let definite = definite c
                                     // A preferred width contributes its used size, not the
                                     // item's automatic minimum (which can be its longest word).
                                     let preferred =

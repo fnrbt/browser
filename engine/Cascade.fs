@@ -1827,6 +1827,9 @@ and specificity (selector: Selector) : Specificity =
     | WithPseudoClass (baseSelector, pc) ->
         // Pseudo-class specificity depends on the type
         Specificity.add (specificity baseSelector) (pseudoClassSpecificity pc)
+    | WithPseudoElement (baseSelector, Slotted argument) ->
+        // ::slotted() counts as a pseudo-element plus its argument (CSS Scoping 1 §3.2.2).
+        Specificity.add (specificity baseSelector) (Specificity.add (specificity argument) (0, 0, 0, 1))
     | WithPseudoElement (baseSelector, _) ->
         // Pseudo-element has same specificity as an element
         Specificity.add (specificity baseSelector) (0, 0, 0, 1)
@@ -6076,6 +6079,41 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some (Color (r, g, b, 0uy)) -> DrawOp.Color.rgba r g b 0uy
         | _ -> resolvedColor |> Option.bind parseColor |> Option.defaultValue DrawOp.Color.black
 
+    // The layers of a <shadow> list (box-shadow, text-shadow), read from the value's component
+    // tree: per comma-separated layer, `inset`, its lengths in px and its color (currentcolor
+    // when omitted). None when a layer is not a shadow (the whole value is then invalid).
+    let shadowLayers (text: string) : (bool * float list * DrawOp.Color) list option =
+        let layer (cvs: ComponentValue list) =
+            let mutable inset = false
+            let mutable valid = true
+            let lengths = ResizeArray<float>()
+            let colorParts = ResizeArray<ComponentValue>()
+            for cv in cvs do
+                match cv with
+                | CvWhitespace -> ()
+                | CvIdent "inset" -> inset <- true
+                | _ ->
+                    match CssParser.componentLength cv with
+                    | Some (Length (_, "%")) -> valid <- false
+                    | Some length ->
+                        match Units.resolve selfCtx length with
+                        | Some px -> lengths.Add px
+                        | None -> valid <- false
+                    | None -> colorParts.Add cv
+            let color =
+                if colorParts.Count = 0 then Some textColor
+                else
+                    match CssParser.parseValueFromComponents (List.ofSeq colorParts) with
+                    | Color (r, g, b, a) -> Some (DrawOp.Color.rgba r g b a)
+                    | CurrentColor -> Some textColor
+                    | _ -> None
+            match color with
+            | Some color when valid && lengths.Count >= 2 -> Some (inset, List.ofSeq lengths, color)
+            | _ -> None
+        let layers = CssParser.functionArguments (CssParser.componentsOfText text) |> List.map layer
+        if List.isEmpty layers || layers |> List.exists Option.isNone then None
+        else Some (layers |> List.choose id)
+
     // Used border-width is 0 when border-style is none/hidden (CSS Backgrounds 3 §4.2);
     // otherwise it defaults to the initial value 'medium' (3px) when unspecified.
     let mkBorder widthKey styleKey colorKey : BoxModel.Border =
@@ -6887,21 +6925,26 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             |> Option.map fst
         ClipRect =
             match get "clip" with
-            | Some (Keyword s) when s.StartsWith("rect(") && s.EndsWith(")") ->
-                let args = s.Substring(5, s.Length - 6)
-                let edges =
-                    if args.Contains(",") then args.Split(',')
-                    else args.Split([|' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
-                let edge (token: string) =
-                    match token.Trim() with
-                    | "auto" -> Some None
-                    | value ->
-                        match parseLengthFromString value with
+            | Some (Keyword text) ->
+                // rect(<top>, <right>, <bottom>, <left>), the commas optional (CSS 2 §11.1.2);
+                // an edge is a length or auto.
+                let edge (cvs: ComponentValue list) =
+                    match cvs with
+                    | [ CvIdent "auto" ] -> Some None
+                    | [ cv ] ->
+                        match CssParser.componentLength cv with
                         | Some (Length (_, "%")) | None -> None
-                        | Some len -> Units.resolve selfCtx len |> Option.map Some
-                if edges.Length <> 4 then None else
-                match edge edges.[0], edge edges.[1], edge edges.[2], edge edges.[3] with
-                | Some t, Some r, Some b, Some l -> Some { Top=t; Right=r; Bottom=b; Left=l }
+                        | Some length -> Units.resolve selfCtx length |> Option.map Some
+                    | _ -> None
+                let edges (args: ComponentValue list) =
+                    match CssParser.functionArguments args with
+                    | [ single ] -> single |> List.filter (fun cv -> match cv with CvWhitespace -> false | _ -> true) |> List.map (fun cv -> [ cv ])
+                    | groups -> groups
+                match CssParser.trimComponentWhitespace (CssParser.componentsOfText text) with
+                | [ CvFunction ("rect", args) ] ->
+                    match edges args |> List.map edge with
+                    | [ Some t; Some r; Some b; Some l ] -> Some { Top = t; Right = r; Bottom = b; Left = l }
+                    | _ -> None
                 | _ -> None
             | _ -> None
 
@@ -6924,150 +6967,34 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BoxShadow =
             match get "box-shadow" with
             | Some (Keyword "none") -> None
-            | Some (Keyword shadowStr) ->
-                // Shadows are comma-separated; each may put its color or inset before the lengths.
-                let isLengthToken (t: string) =
-                    t.Length > 0 && (System.Char.IsDigit t.[0] || t.[0] = '.' || t.[0] = '-' || t.[0] = '+')
-                let parseBoxShadow (s: string) : Style.BoxShadow option =
-                    let tokens = splitTopLevelWhitespace s
-                    let inset = tokens |> List.exists (fun part -> part = "inset")
-                    let parts = tokens |> List.filter (fun part -> part <> "inset") |> List.toArray
-                    let firstLength = parts |> Array.tryFindIndex isLengthToken
-                    match firstLength with
-                    | Some start when start + 1 < parts.Length && isLengthToken parts.[start + 1] ->
-                        try
-                            let mutable idx = start
-                            let offsetX = parseLengthFromString parts.[idx] |> Option.bind parseLength |> Option.defaultValue 0.0
-                            let offsetY = parseLengthFromString parts.[idx + 1] |> Option.bind parseLength |> Option.defaultValue 0.0
-                            idx <- idx + 2
-
-                            let blur = if idx < parts.Length && isLengthToken parts.[idx] then
-                                        let b = parseLengthFromString parts.[idx] |> Option.bind parseLength |> Option.defaultValue 0.0
-                                        idx <- idx + 1
-                                        b
-                                       else 0.0
-
-                            let spread = if idx < parts.Length && isLengthToken parts.[idx] then
-                                          let sp = parseLengthFromString parts.[idx] |> Option.bind parseLength |> Option.defaultValue 0.0
-                                          idx <- idx + 1
-                                          sp
-                                         else 0.0
-
-                            // Remaining parts are the color (default: currentColor). Use the full
-                            // color parser (named / hsl / hwb / oklab / oklch / lab / lch / etc.).
-                            let colorStr = (Array.append parts.[0..start-1] parts.[idx..] |> String.concat " ").Trim()
-                            let color =
-                                if colorStr = "" || colorStr = "currentcolor" then textColor
-                                else
-                                    match CssParser.parseColorValue colorStr with
-                                    | Some (r, g, b, a) -> DrawOp.Color.rgba r g b a
-                                    | None -> textColor
-
-                            Some {
-                                OffsetX = offsetX
-                                OffsetY = offsetY
-                                BlurRadius = blur
-                                SpreadRadius = spread
-                                Color = color
-                                Inset = inset
-                            }
-                        with
-                        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
-                        | _ -> None
-                    | _ -> None
-
-                // Split by comma, respecting parentheses (for rgba/rgb functions)
-                let splitShadows (s: string) =
-                    let mutable depth = 0
-                    let mutable current = System.Text.StringBuilder()
-                    let result = ResizeArray<string>()
-                    for c in s do
-                        if c = '(' then depth <- depth + 1
-                        elif c = ')' then depth <- depth - 1
-                        if c = ',' && depth = 0 then
-                            result.Add(current.ToString().Trim())
-                            current.Clear() |> ignore
-                        else
-                            current.Append(c) |> ignore
-                    if current.Length > 0 then result.Add(current.ToString().Trim())
-                    result |> List.ofSeq
-
-                let shadows = splitShadows shadowStr |> List.choose parseBoxShadow
-                if shadows.IsEmpty then None else Some shadows
+            | Some (Keyword shadowText) ->
+                // <shadow> = <color>? && [<length>{2} <length [0,inf]>? <length>?] && inset?
+                match shadowLayers shadowText with
+                | Some layers when layers |> List.forall (fun (_, lengths, _) -> lengths.Length <= 4) ->
+                    layers
+                    |> List.map (fun (inset, lengths, color) ->
+                        let blur = if lengths.Length > 2 then max 0.0 lengths.[2] else 0.0
+                        let spread = if lengths.Length > 3 then lengths.[3] else 0.0
+                        ({ OffsetX = lengths.[0]; OffsetY = lengths.[1]; BlurRadius = blur; SpreadRadius = spread
+                           Color = color; Inset = inset } : Style.BoxShadow))
+                    |> Some
+                | _ -> None
             | _ -> None
 
         TextShadow =
             match get "text-shadow" with
             | Some (Keyword "none") -> None
-            | Some (Keyword shadowStr) ->
-                let parseTextShadow (s: string) : Style.TextShadow option =
-                    let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
-                    if parts.Length >= 3 then
-                        try
-                            let offsetX = parseLengthFromString parts.[0] |> Option.bind parseLength |> Option.defaultValue 0.0
-                            let offsetY = parseLengthFromString parts.[1] |> Option.bind parseLength |> Option.defaultValue 0.0
-
-                            let mutable idx = 2
-                            let blur = if not (parts.[idx].StartsWith("#") || parts.[idx].StartsWith("rgb")) then
-                                        let b = parseLengthFromString parts.[idx] |> Option.bind parseLength |> Option.defaultValue 0.0
-                                        idx <- idx + 1
-                                        b
-                                       else 0.0
-
-                            let colorStr = parts.[idx..] |> String.concat " "
-                            let color =
-                                if colorStr.StartsWith("rgba(") then
-                                    let inner = colorStr.Substring(5, colorStr.Length - 6)
-                                    let rgba = inner.Split(',') |> Array.map (fun s -> s.Trim())
-                                    if rgba.Length = 4 then
-                                        let r = System.Byte.Parse(rgba.[0])
-                                        let g = System.Byte.Parse(rgba.[1])
-                                        let b = System.Byte.Parse(rgba.[2])
-                                        let a = byte (System.Double.Parse(rgba.[3]) * 255.0)
-                                        DrawOp.Color.rgba r g b a
-                                    else DrawOp.Color.black
-                                elif colorStr.StartsWith("rgb(") then
-                                    let inner = colorStr.Substring(4, colorStr.Length - 5)
-                                    let rgb = inner.Split(',') |> Array.map (fun s -> s.Trim())
-                                    if rgb.Length = 3 then
-                                        let r = System.Byte.Parse(rgb.[0])
-                                        let g = System.Byte.Parse(rgb.[1])
-                                        let b = System.Byte.Parse(rgb.[2])
-                                        DrawOp.Color.rgb r g b
-                                    else DrawOp.Color.black
-                                elif colorStr.StartsWith("#") then
-                                    parseHexColor colorStr |> Option.defaultValue DrawOp.Color.black
-                                else DrawOp.Color.black
-
-                            Some {
-                                OffsetX = offsetX
-                                OffsetY = offsetY
-                                BlurRadius = blur
-                                Color = color
-                            }
-                        with
-                        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
-                        | _ -> None
-                    else None
-
-                // Split by comma, respecting parentheses (for rgba/rgb functions)
-                let splitShadows (s: string) =
-                    let mutable depth = 0
-                    let mutable current = System.Text.StringBuilder()
-                    let result = ResizeArray<string>()
-                    for c in s do
-                        if c = '(' then depth <- depth + 1
-                        elif c = ')' then depth <- depth - 1
-                        if c = ',' && depth = 0 then
-                            result.Add(current.ToString().Trim())
-                            current.Clear() |> ignore
-                        else
-                            current.Append(c) |> ignore
-                    if current.Length > 0 then result.Add(current.ToString().Trim())
-                    result |> List.ofSeq
-
-                let shadows = splitShadows shadowStr |> List.choose parseTextShadow
-                if shadows.IsEmpty then None else Some shadows
+            | Some (Keyword shadowText) ->
+                // <shadow-t> = <color>? && [<length>{2} <length [0,inf]>?]; no inset.
+                match shadowLayers shadowText with
+                | Some layers when layers |> List.forall (fun (inset, lengths, _) -> not inset && lengths.Length <= 3) ->
+                    layers
+                    |> List.map (fun (_, lengths, color) ->
+                        ({ OffsetX = lengths.[0]; OffsetY = lengths.[1]
+                           BlurRadius = (if lengths.Length > 2 then max 0.0 lengths.[2] else 0.0)
+                           Color = color } : Style.TextShadow))
+                    |> Some
+                | _ -> None
             | _ -> None
 
         Opacity =
@@ -7295,38 +7222,54 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         Transition =
             match get "transition" with
             | Some (Keyword "none") -> None
-            | Some (Keyword transStr) ->
-                // Parse comma-separated transitions: "opacity 0.3s, transform 0.5s ease"
-                let parseDuration (s: string) =
-                    let s = s.Trim()
-                    if s.EndsWith("ms") then
-                        match System.Double.TryParse(s.Substring(0, s.Length - 2)) with
-                        | (true, d) -> d | _ -> 300.0
-                    elif s.EndsWith("s") then
-                        match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
-                        | (true, d) -> d * 1000.0 | _ -> 300.0
+            | Some (Keyword transitionText) ->
+                // <single-transition># (CSS Transitions 1 §2.5), read from the component tree:
+                // in each layer the first time is the duration, the second the delay; one
+                // easing function; one property name (all when omitted).
+                let time (cv: ComponentValue) =
+                    match cv with
+                    | CvDimension (v, _, "s") -> Some (v * 1000.0)
+                    | CvDimension (v, _, "ms") -> Some v
+                    | _ -> None
+                let easing (cv: ComponentValue) =
+                    match cv with
+                    | CvIdent "linear" -> Some Style.Linear
+                    | CvIdent "ease" -> Some Style.Ease
+                    | CvIdent "ease-in" -> Some Style.EaseIn
+                    | CvIdent "ease-out" -> Some Style.EaseOut
+                    | CvIdent "ease-in-out" -> Some Style.EaseInOut
+                    | CvFunction ("cubic-bezier", args) ->
+                        match CssParser.functionArguments args |> List.map (fun arg -> match arg with [ n ] -> CssParser.componentNumber n | _ -> None) with
+                        | [ Some x1; Some y1; Some x2; Some y2 ] -> Some (Style.CubicBezier(x1, y1, x2, y2))
+                        | _ -> None
+                    // Step and piecewise-linear easings are not drawn as such: linear.
+                    | CvIdent ("step-start" | "step-end") | CvFunction (("steps" | "linear"), _) -> Some Style.Linear
+                    | _ -> None
+                let single (cvs: ComponentValue list) : Style.Transition option =
+                    let times = ResizeArray<float>()
+                    let mutable timing = None
+                    let mutable property = None
+                    let mutable valid = true
+                    for cv in cvs do
+                        match cv with
+                        | CvWhitespace -> ()
+                        | _ ->
+                            match time cv with
+                            | Some t -> times.Add t
+                            | None ->
+                                match easing cv, cv with
+                                | Some e, _ when timing.IsNone -> timing <- Some e
+                                | None, CvIdent name when property.IsNone -> property <- Some name
+                                | _ -> valid <- false
+                    if not valid || times.Count > 2 then None
                     else
-                        match System.Double.TryParse(s) with
-                        | (true, d) -> d * 1000.0 | _ -> 300.0
-                let parseTiming (s: string) =
-                    match s.Trim() with
-                    | "linear" -> Style.Linear | "ease" -> Style.Ease
-                    | "ease-in" -> Style.EaseIn | "ease-out" -> Style.EaseOut
-                    | "ease-in-out" -> Style.EaseInOut | _ -> Style.Ease
-                let parseOneTransition (s: string) =
-                    let parts = s.Trim().Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
-                    if parts.Length = 0 then None
-                    else
-                        let property = parts.[0]
-                        let duration = if parts.Length > 1 then parseDuration parts.[1] else 300.0
-                        let timing = if parts.Length > 2 then parseTiming parts.[2] else Style.Ease
-                        let delay = if parts.Length > 3 then parseDuration parts.[3] else 0.0
-                        Some { Property = property; Duration = duration; Timing = timing; Delay = delay }
-                let transitions =
-                    transStr.Split(',')
-                    |> Array.choose parseOneTransition
-                    |> Array.toList
-                if transitions.IsEmpty then None else Some transitions
+                        Some { Property = property |> Option.defaultValue "all"
+                               Duration = (if times.Count > 0 then max 0.0 times.[0] else 0.0)
+                               Timing = timing |> Option.defaultValue Style.Ease
+                               Delay = (if times.Count > 1 then times.[1] else 0.0) }
+                let layers = CssParser.functionArguments (CssParser.componentsOfText transitionText) |> List.map single
+                if List.isEmpty layers || layers |> List.exists Option.isNone then None
+                else Some (layers |> List.choose id)
             | _ -> None
 
         // Table Properties

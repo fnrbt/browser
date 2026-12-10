@@ -955,6 +955,39 @@ let installDocumentType (realm: Binding.Realm) (ctx: VmDom.Context) =
 let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "Element" (Some "Node") 0 (None)
     ctx |> ignore
+    Binding.operation1 realm target "scrollIntoView" 0 (fun this argc a0 ->
+        argc |> ignore
+        Browser.DomImpl.Element.scrollIntoView ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) a0)
+    Binding.operation realm target "scroll" 0 (fun this args ->
+        Browser.DomImpl.Element.scroll ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) args)
+    Binding.operation realm target "scrollTo" 0 (fun this args ->
+        Browser.DomImpl.Element.scrollTo ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) args)
+    Binding.operation realm target "scrollBy" 0 (fun this args ->
+        Browser.DomImpl.Element.scrollBy ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) args)
+    Binding.attribute realm target "scrollTop"
+        (fun this -> JsInterop.ofNumber (Browser.DomImpl.Element.get_scrollTop ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        (Some (fun this value -> Browser.DomImpl.Element.set_scrollTop ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (JsInterop.toNumber value)))
+    Binding.attribute realm target "scrollLeft"
+        (fun this -> JsInterop.ofNumber (Browser.DomImpl.Element.get_scrollLeft ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        (Some (fun this value -> Browser.DomImpl.Element.set_scrollLeft ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (JsInterop.toNumber value)))
+    Binding.attribute realm target "scrollWidth"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_scrollWidth ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        None
+    Binding.attribute realm target "scrollHeight"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_scrollHeight ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        None
+    Binding.attribute realm target "clientTop"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_clientTop ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        None
+    Binding.attribute realm target "clientLeft"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_clientLeft ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        None
+    Binding.attribute realm target "clientWidth"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_clientWidth ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        None
+    Binding.attribute realm target "clientHeight"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_clientHeight ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        None
     Binding.attribute realm target "namespaceURI"
         (fun this -> Binding.ofStringOption (Browser.DomImpl.Element.get_namespaceURI (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
         None

@@ -3881,6 +3881,36 @@ let private testTransitionCommaSeparated () =
         passed, sprintf "count=%d t0=%s t1=%s" count t0prop t1prop
     )
 
+let private testShadowClipTransitionFromTree () =
+    test "box-shadow / text-shadow / clip / transition read from the component tree" (fun () ->
+        let styleOf (decl: string) =
+            let html = sprintf "<html><head><style>#t { color: rgb(0, 0, 255); %s }</style></head><body><div id=\"t\">Hi</div></body></html>" decl
+            Browser.Cascade.valueToStyle Browser.Units.Context.defaults (computeStyleForId html "t")
+        let blue = Browser.DrawOp.Color.rgba 0uy 0uy 255uy 255uy
+        let red = Browser.DrawOp.Color.rgba 255uy 0uy 0uy 255uy
+        let textShadow =
+            match (styleOf "text-shadow: red 1px 2px, 3px 4px 5px;").TextShadow with
+            | Some [ a; b ] -> a.Color = red && a.OffsetY = 2.0 && b.Color = blue && b.BlurRadius = 5.0
+            | _ -> false
+        let boxShadow =
+            match (styleOf "box-shadow: inset 0 0 0 1px hsl(0 100% 50%), 2px 2px;").BoxShadow with
+            | Some [ a; b ] -> a.Inset && a.SpreadRadius = 1.0 && a.Color = red && not b.Inset && b.Color = blue
+            | _ -> false
+        let badShadow = (styleOf "box-shadow: 1px;").BoxShadow.IsNone
+        let clip =
+            match (styleOf "position: absolute; clip: rect(1px 2px 3px auto);").ClipRect with
+            | Some r -> r.Top = Some 1.0 && r.Right = Some 2.0 && r.Bottom = Some 3.0 && r.Left = None
+            | None -> false
+        let transition =
+            match (styleOf "transition: transform 200ms cubic-bezier(0.2, 0, 0, 1) 50ms, opacity 1s;").Transition with
+            | Some [ a; b ] ->
+                a.Property = "transform" && a.Duration = 200.0 && a.Delay = 50.0
+                && a.Timing = Browser.Style.CubicBezier(0.2, 0.0, 0.0, 1.0) && b.Property = "opacity" && b.Duration = 1000.0
+            | _ -> false
+        let passed = textShadow && boxShadow && badShadow && clip && transition
+        passed, sprintf "text=%b box=%b bad=%b clip=%b transition=%b" textShadow boxShadow badShadow clip transition
+    )
+
 let private testStyleCacheIncludesUnitContext () =
     test "Style cache separates percentage unit contexts" (fun () ->
         let computed =
@@ -9745,6 +9775,7 @@ let runAll () =
     testMixBlendModeParsed()
     testTransformMatrix()
     testTransformAndFilterFunctionTree()
+    testShadowClipTransitionFromTree()
 
     printfn ""
     printfn "--- Subgrid ---"

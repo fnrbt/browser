@@ -1543,6 +1543,93 @@ let layoutNode (doc: Document) (node: DomNode) : float * float * float * float =
         | true, entry -> let b = entry.Bounds in b.x, b.y, b.width, b.height
         | _ -> 0.0, 0.0, 0.0, 0.0
 
+/// An element's principal box for CSSOM View (§6.4, §7): its border box in client coordinates,
+/// border widths, the scrollbars it shows, the size of its padding box with its scrollable
+/// overflow, and its scroll offset.
+type ElementMetrics =
+    { X: float; Y: float; Width: float; Height: float
+      BorderLeft: float; BorderTop: float; BorderRight: float; BorderBottom: float
+      ScrollbarX: float; ScrollbarY: float
+      ScrollWidth: float; ScrollHeight: float
+      ScrollLeft: float; ScrollTop: float
+      ScrollContainer: bool
+      Position: Style.Position
+      Inline: bool }
+
+/// The metrics of an element's box; None when it has none (not connected, display: none).
+let elementMetrics (doc: Document) (node: DomNode) : ElementMetrics option =
+    if not (connected doc node) then None
+    else
+        let root = ensureLayout "geometry" doc
+        match fragmentsFor doc (clientBoxes doc root) node, Map.tryFind node.id doc.Cache with
+        | (true, entry), Some cached ->
+            let box = cached.box
+            let b = entry.Bounds
+            let bm = box.style.BoxModel
+            let clips overflow = match overflow with Some Style.Visible | Some Style.Clip | None -> false | _ -> true
+            let scrollContainer = clips box.style.OverflowX || clips box.style.OverflowY
+            let contentWidth, contentHeight = IncrementalLayout.scrollContentSize box
+            let bar overflow overflows =
+                match overflow with
+                | Some Style.Scroll -> box.style.ScrollbarWidth
+                | Some Style.Auto when overflows -> box.style.ScrollbarWidth
+                | _ -> 0.0
+            let scrollbarY = bar box.style.OverflowY (contentHeight > box.height)
+            let scrollbarX = bar box.style.OverflowX (contentWidth > box.width)
+            let clientWidth = max 0.0 (box.width - bm.Border.Left.Width - bm.Border.Right.Width - scrollbarY)
+            let clientHeight = max 0.0 (box.height - bm.Border.Top.Width - bm.Border.Bottom.Width - scrollbarX)
+            // The overflow is measured from the border-box origin; the padding box adds its
+            // end padding after the content (CSS Overflow 3 §2.2).
+            let scrollWidth =
+                if contentWidth > box.width then max clientWidth (contentWidth - bm.Border.Left.Width + bm.Padding.Right)
+                else clientWidth
+            let scrollHeight =
+                if contentHeight > box.height then max clientHeight (contentHeight - bm.Border.Top.Width + bm.Padding.Bottom)
+                else clientHeight
+            let sx, sy = Map.tryFind node.id doc.InnerScroll |> Option.defaultValue (0.0, 0.0)
+            let inlineBox =
+                box.style.Display = Style.Inline
+                && not (match node.kind with ElementNode (("img" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "select" | "textarea" | "button"), _, _, _) -> true | _ -> false)
+            Some { X = b.x; Y = b.y; Width = b.width; Height = b.height
+                   BorderLeft = bm.Border.Left.Width; BorderTop = bm.Border.Top.Width
+                   BorderRight = bm.Border.Right.Width; BorderBottom = bm.Border.Bottom.Width
+                   ScrollbarX = scrollbarX; ScrollbarY = scrollbarY
+                   ScrollWidth = scrollWidth; ScrollHeight = scrollHeight
+                   ScrollLeft = sx; ScrollTop = sy
+                   ScrollContainer = scrollContainer && box.tag <> "html" && box.tag <> "body"
+                   Position = box.style.Position
+                   Inline = inlineBox }
+        | (true, entry), None ->
+            let b = entry.Bounds
+            Some { X = b.x; Y = b.y; Width = b.width; Height = b.height
+                   BorderLeft = 0.0; BorderTop = 0.0; BorderRight = 0.0; BorderBottom = 0.0
+                   ScrollbarX = 0.0; ScrollbarY = 0.0; ScrollWidth = 0.0; ScrollHeight = 0.0
+                   ScrollLeft = 0.0; ScrollTop = 0.0; ScrollContainer = false; Position = Style.Static; Inline = true }
+        | _ -> None
+
+/// Scroll a scroll container (CSSOM View §7: the scrollTop / scrollLeft setters, scroll()):
+/// the offsets clamped to its scrollable overflow. A coordinate left None keeps its value.
+let setElementScroll (doc: Document) (node: DomNode) (left: float option) (top: float option) =
+    match elementMetrics doc node with
+    | Some m when m.ScrollContainer ->
+        let clientWidth = m.Width - m.BorderLeft - m.BorderRight - m.ScrollbarY
+        let clientHeight = m.Height - m.BorderTop - m.BorderBottom - m.ScrollbarX
+        let clamp value limit =
+            if System.Double.IsNaN value then 0.0 else max 0.0 (min (max 0.0 limit) value)
+        let nx = left |> Option.map (fun v -> clamp v (m.ScrollWidth - clientWidth)) |> Option.defaultValue m.ScrollLeft
+        let ny = top |> Option.map (fun v -> clamp v (m.ScrollHeight - clientHeight)) |> Option.defaultValue m.ScrollTop
+        if nx <> m.ScrollLeft || ny <> m.ScrollTop then
+            doc.InnerScroll <- Map.add node.id (nx, ny) doc.InnerScroll
+            // Repaint after the script's turn (the client-box index follows InnerScroll).
+            doc.InvalidationVersion <- doc.InvalidationVersion + 1
+    | _ -> ()
+
+/// The document's scrollable size (the root's box with its overflow).
+let documentScrollSize (doc: Document) : float * float =
+    let root = ensureLayout "geometry" doc
+    let w, h = IncrementalLayout.scrollContentSize root
+    max w doc.ViewWidth, max h doc.ViewHeight
+
 /// Resolve styles along the target's ancestry without constructing boxes. Selector
 /// projections are shared within this read, not retained across DOM mutations.
 /// Styles computed by reads after a layout for nodes the layout has no box for (display:none

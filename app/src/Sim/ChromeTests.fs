@@ -2880,6 +2880,77 @@ window.hostPrec = ['a','b','c','d','e','f'].map(s).join(' ');
         let value = pageEvalString "String(window.hostPrec)"
         value = "a=block/hidden/rgb(9, 9, 9) b=contents/hidden/rgb(9, 9, 9) c=contents/visible/rgb(9, 9, 9) d=inline/hidden/rgb(9, 9, 9) e=inline/visible/rgb(4, 5, 6) f=inline/visible/rgb(4, 5, 6)", value)
 
+let private testSlottedRules () =
+    test "::slotted() rules style assigned elements, along nested slots, outer trees and own rules winning" (fun () ->
+        // Reddit's gallery carousel: its <ul> reaches faceplate-carousel's ::slotted(:not([slot]))
+        // (display: grid) through gallery-carousel's slot; unsupported, the slides stacked.
+        let html = """<html><body>
+<x-b><p id="a"></p><p id="b" class="k"></p><p id="c" slot="n"></p><p id="d" style="color:rgb(3,3,3)"></p></x-b>
+<x-a><p id="e"></p><span id="f"></span></x-a>
+<script>
+customElements.define('x-b', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = '<style>::slotted(*){color:rgb(1,1,1);display:grid} ::slotted(.k){color:rgb(2,2,2)} slot[name=n]::slotted(*){outline-style:dotted}</style><slot></slot><slot name="n"></slot>'; } });
+customElements.define('x-a', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = '<style>::slotted(p){display:flex}</style><x-b><slot id="inner"></slot></x-b>'; } });
+const s = id => { const c = getComputedStyle(document.getElementById(id)); return id + '=' + c.display + '/' + c.color + '/' + c.outlineStyle; };
+const inner = document.querySelector('x-a').shadowRoot.getElementById('inner');
+window.slottedResult = ['a','b','c','d','e','f'].map(s).join(' ') + ' slot=' + getComputedStyle(inner).display;
+</script></body></html>
+"""
+        OnVm.openPage 400 300 "https://example.test/" html
+        let value = pageEvalString "String(window.slottedResult)"
+        value = "a=grid/rgb(1, 1, 1)/none b=grid/rgb(2, 2, 2)/none c=grid/rgb(1, 1, 1)/dotted d=grid/rgb(3, 3, 3)/none e=flex/rgb(1, 1, 1)/none f=grid/rgb(1, 1, 1)/none slot=contents", value)
+
+let private testGridAutomaticMinimumUsesSpecifiedSize () =
+    test "grid: an item's automatic minimum is capped by its definite width and max-width" (fun () ->
+        // Reddit's #subgrid-container (width: 1120px) in a 1fr column: its content (a gallery's
+        // row of slides) set the column's minimum and pushed the feed off screen.
+        let html = """<html><body style="margin:0">
+<div style="display:grid;grid-template-columns:1fr 50px;width:400px">
+  <div id="a" style="width:200px;margin:0 auto"><div style="width:1000px;height:10px"></div></div>
+  <div id="b">b</div>
+</div>
+<div style="display:grid;grid-template-columns:1fr 50px;width:400px">
+  <div id="c" style="max-width:150px"><div style="width:1000px;height:10px"></div></div>
+  <div id="d">d</div>
+</div>
+<script>
+const r = id => { const b = document.getElementById(id).getBoundingClientRect(); return id + '=' + Math.round(b.x) + '/' + Math.round(b.width); };
+window.gridAutoMin = ['a','b','c','d'].map(r).join(' ');
+</script></body></html>
+"""
+        OnVm.openPage 600 300 "https://example.test/" html
+        let value = pageEvalString "String(window.gridAutoMin)"
+        value = "a=75/200 b=350/50 c=0/150 d=350/50", value)
+
+let private testCssomViewGeometryAndScrolling () =
+    test "CSSOM View: offsetParent / offset* / client* / scroll* and scrolling a scroll container" (fun () ->
+        // Reddit's carousel computed translateX(NaNpx) from the missing scrollWidth; offsetLeft was
+        // page-relative and scrollTop an expando. Expected values are Chrome's.
+        let html = """<html><body style="margin:8px">
+<div id="outer" style="position:relative;left:10px;top:5px;border:3px solid;padding:4px;width:200px;height:100px;overflow:auto">
+  <div id="inner" style="margin-left:7px;width:500px;height:300px">x</div><div id="deep" style="height:20px">d</div>
+</div>
+<div id="plain" style="margin:2px"><span id="sp">s</span></div>
+<script>
+const o = document.getElementById('outer'), i = document.getElementById('inner'), d = document.getElementById('deep');
+const p = document.getElementById('plain'), sp = document.getElementById('sp');
+const v = x => x === null ? 'null' : x === undefined ? 'undef' : (x.id !== undefined ? (x.id || x.tagName) : Math.round(x));
+const out = [v(i.offsetParent), v(i.offsetLeft), v(i.offsetTop), v(o.offsetParent), v(o.offsetLeft), v(o.offsetTop), v(o.offsetWidth),
+  v(o.clientWidth), v(o.clientHeight), v(o.clientLeft), v(o.scrollWidth), v(o.scrollHeight),
+  v(p.offsetParent), v(sp.offsetParent), v(document.body.offsetParent), v(document.documentElement.scrollTop)];
+o.scrollTop = 50; out.push(o.scrollTop);
+o.scrollTop = 99999; out.push(o.scrollTop);
+o.scrollTo({left: 5}); out.push(o.scrollLeft + ',' + o.scrollTop);
+o.scrollBy(1, -10); out.push(o.scrollLeft + ',' + o.scrollTop);
+o.scrollTop = 0; d.scrollIntoView(); out.push(o.scrollTop);
+o.scrollTop = 0; d.scrollIntoView({block: 'nearest'}); out.push(o.scrollTop);
+out.push(v(i.offsetTop), Math.round(i.getBoundingClientRect().y), typeof JSON.parse(JSON.stringify(i.getBoundingClientRect())).height);
+window.cssomView = out.join(' ');
+</script></body></html>
+"""
+        OnVm.openPage 600 400 "https://example.test/" html
+        let value = pageEvalString "String(window.cssomView)"
+        value = "outer 11 4 BODY 18 13 214 193 93 3 515 328 BODY BODY null 0 50 235 5,235 6,225 235 231 4 -211 number", value)
+
 let private testDefinedPseudoClass () =
     test ":defined matches plain and upgraded custom elements, not ones awaiting a definition" (fun () ->
         // Unsupported, :not(:defined) matched everything: reddit's `nd:hidden` hid its sort bar.
@@ -10573,6 +10644,9 @@ let runAll () =
     testElementFromPoint()
     testRange()
     testHostRulesLoseToOuterRules()
+    testSlottedRules()
+    testGridAutomaticMinimumUsesSpecifiedSize()
+    testCssomViewGeometryAndScrolling()
     testDefinedPseudoClass()
     testTrustedTypesEmptyValues()
     testTextareaFrameIsCss()

@@ -24,6 +24,10 @@ type Context = {
     InvalidateLayout: DomNode -> unit
     ElementCreated: DomNode -> unit
     Layout: DomNode -> float * float * float * float
+    ElementMetrics: DomNode -> VmDocument.ElementMetrics option
+    SetElementScroll: DomNode -> float option -> float option -> unit
+    DocumentScrollSize: unit -> float * float
+    ViewportScroll: unit -> float * float
     ElementFromPoint: float -> float -> DomNode option
     IntersectionBoxes: Set<int> -> (float * float) * Map<int, VmDocument.ClientBox list>
     ComputedStyle: DomNode -> string -> string
@@ -249,6 +253,12 @@ let private jsRect (r: DamageTracker.Rect) =
     JsInterop.set result "top" (JsInterop.ofNumber (min r.y (r.y + r.height)))
     JsInterop.set result "right" (JsInterop.ofNumber (max r.x (r.x + r.width)))
     JsInterop.set result "bottom" (JsInterop.ofNumber (max r.y (r.y + r.height)))
+    // DOMRectReadOnly.toJSON (Geometry 1 §2.1): its attributes as a plain object.
+    JsInterop.set result "toJSON" (JsInterop.export "toJSON" 0 (fun this _ ->
+        let copy = JsInterop.newObject ()
+        for name in [ "x"; "y"; "width"; "height"; "top"; "right"; "bottom"; "left" ] do
+            JsInterop.set copy name (JsInterop.get this name)
+        copy))
     result
 
 type private IntersectionTarget = {

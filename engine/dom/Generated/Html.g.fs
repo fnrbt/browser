@@ -813,6 +813,21 @@ let installDragEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
 let installHTMLElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "HTMLElement" (Some "Element") 0 (None)
     ctx |> ignore
+    Binding.attribute realm target "offsetParent"
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLElement.get_offsetParent ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
+        None
+    Binding.attribute realm target "offsetTop"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLElement.get_offsetTop ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
+        None
+    Binding.attribute realm target "offsetLeft"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLElement.get_offsetLeft ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
+        None
+    Binding.attribute realm target "offsetWidth"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLElement.get_offsetWidth ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
+        None
+    Binding.attribute realm target "offsetHeight"
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLElement.get_offsetHeight ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
+        None
     Binding.operation0 realm target "click" 0 (fun this argc ->
         argc |> ignore
         Browser.DomImpl.HTMLElement.click (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)

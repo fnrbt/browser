@@ -561,6 +561,22 @@ let slotAssignedNodes (slot: DomNode) : DomNode list =
         | None -> []
     | None -> []
 
+/// The slot a shadow host's child is assigned to (DOM §4.2.2.3): the first slot of the
+/// child's slot name in the host's shadow tree.
+let assignedSlot (node: DomNode) : DomNode option =
+    match node.parent with
+    | Some host ->
+        match host.shadowRoot with
+        | Some root when not (obj.ReferenceEquals(root, node)) ->
+            match node.kind with
+            | ElementNode _ | TextNode _ ->
+                let name = slotNameOf node
+                slotsOf root |> List.tryFind (fun s ->
+                    (match s.kind with ElementNode (_, attrs, _, _) -> defaultArg (Map.tryFind "name" attrs) "" | _ -> "") = name)
+            | _ -> None
+        | _ -> None
+    | None -> None
+
 /// Is this slot showing assigned nodes (rather than its own children as fallback)?
 let slotShowsAssigned (node: DomNode) =
     isSlotElement node && not (slotAssignedNodes node).IsEmpty
