@@ -4673,6 +4673,29 @@ let private testMixBlendModeParsed () =
         passed, sprintf "mixBlendMode=%A" style.MixBlendMode
     )
 
+let private testTransformAndFilterFunctionTree () =
+    test "transform / filter: function nodes, one-argument forms, defaults, invalid lists" (fun () ->
+        let styleOf (decl: string) =
+            let html = sprintf "<html><head><style>#t { %s }</style></head><body><div id=\"t\">Hi</div></body></html>" decl
+            Browser.Cascade.valueToStyle Browser.Units.Context.defaults (computeStyleForId html "t")
+        let transform decl = sprintf "%A" (styleOf decl).Transform
+        let filter decl = sprintf "%A" (styleOf decl).Filter
+        let cases =
+            [ transform "transform: translate(10px)", sprintf "%A" (Some [ Browser.Style.Translate(10.0, 0.0) ])
+              transform "transform: TRANSLATE(-50%, 4px)",
+                  sprintf "%A" (Some [ Browser.Style.TranslatePercent(-50.0, 0.0); Browser.Style.Translate(0.0, 4.0) ])
+              transform "transform: translate3d(-50%, 0, 0)", sprintf "%A" (Some [ Browser.Style.TranslatePercent(-50.0, 0.0) ])
+              transform "transform: rotate(0.25turn) skewY(10deg) scale(50%)",
+                  sprintf "%A" (Some [ Browser.Style.Rotate 90.0; Browser.Style.Skew(0.0, 10.0); Browser.Style.Scale(0.5, 0.5) ])
+              transform "transform: rotate(45)", sprintf "%A" (None: Browser.Style.TransformFunction list option)
+              transform "transform: translate(1px) bogus(2px)", sprintf "%A" (None: Browser.Style.TransformFunction list option)
+              filter "filter: grayscale() blur(2px) hue-rotate(90deg)",
+                  sprintf "%A" (Some [ Browser.Style.Grayscale 1.0; Browser.Style.Blur 2.0; Browser.Style.HueRotate 90.0 ])
+              filter "filter: drop-shadow(0 0 2px black) opacity(50%)", sprintf "%A" (Some [ Browser.Style.Opacity 0.5 ]) ]
+        let bad = cases |> List.filter (fun (actual, expected) -> actual <> expected)
+        bad.IsEmpty, sprintf "%A" bad
+    )
+
 let private testTransformMatrix () =
     test "transform: matrix() parsed" (fun () ->
         let html = """<html><head><style>
@@ -9721,6 +9744,7 @@ let runAll () =
     testBackdropFilterParsed()
     testMixBlendModeParsed()
     testTransformMatrix()
+    testTransformAndFilterFunctionTree()
 
     printfn ""
     printfn "--- Subgrid ---"

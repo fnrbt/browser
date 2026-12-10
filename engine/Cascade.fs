@@ -1019,14 +1019,6 @@ let private htmlAttr (key: string) (elem: Element) : string option =
     | _ ->
         Dom.Node.attr key elem
 
-/// Name characters of a transform function: ASCII letters, and 3 for the 3d variants.
-let private isTransformNameChar (c: char) =
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '3'
-
-/// Name characters of a filter function.
-let private isFilterNameChar (c: char) =
-    (c >= 'a' && c <= 'z') || c = '-'
-
 let private matchesLanguageRange (language: string) (range: string) : bool =
     let lang = language.Trim().ToLowerInvariant()
     let range = range.Trim().ToLowerInvariant()
@@ -7097,124 +7089,103 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         Transform =
             match get "transform" with
             | Some (Keyword "none") -> None
-            | Some (Keyword transformStr) ->
-                // Simple transform parsing - handles: translate(), rotate(), scale(), skew()
-                let parseAxisTranslation horizontal text =
-                    match parseLengthFromString text with
-                    | Some (Length (percent, "%")) ->
-                        Some (if horizontal then Style.TranslatePercent(percent, 0.0) else Style.TranslatePercent(0.0, percent))
-                    | Some length ->
-                        Units.resolve ctx length
-                        |> Option.map (fun px -> if horizontal then Style.Translate(px, 0.0) else Style.Translate(0.0, px))
-                    | None -> None
-                let parseTransformFunc (s: string) : Style.TransformFunction option =
-                    let s = s.Trim()
-                    if s.StartsWith("translate(") && s.EndsWith(")") then
-                        let args = s.Substring(10, s.Length - 11).Split(',')
-                        if args.Length >= 2 then
-                            let a0 = args.[0].Trim()
-                            let a1 = args.[1].Trim()
-                            // Check for percentage values — resolve at layout time against own box
-                            let isPct (s: string) = s.EndsWith("%")
-                            let parsePct (s: string) =
-                                match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
-                                | (true, v) -> Some v
-                                | _ -> None
-                            if isPct a0 || isPct a1 then
-                                let xPct = if isPct a0 then parsePct a0 |> Option.defaultValue 0.0 else 0.0
-                                let yPct = if isPct a1 then parsePct a1 |> Option.defaultValue 0.0 else 0.0
-                                Some (Style.TranslatePercent(xPct, yPct))
-                            else
-                                let parseLen (s: string) =
-                                    match parseLengthFromString s with
-                                    | Some v -> Units.resolve ctx v
-                                    | None -> None
-                                match parseLen a0, parseLen a1 with
-                                | Some x, Some y -> Some (Style.Translate(x, y))
-                                | _ -> None
-                        else None
-                    elif s.StartsWith("rotate(") && s.EndsWith(")") then
-                        let arg = s.Substring(7, s.Length - 8).Trim()
-                        match CssParser.parseAngleDegrees arg with
-                        | Some deg -> Some (Style.Rotate deg)
+            | Some (Keyword transformText) ->
+                // A <transform-list> (CSS Transforms 1 §13, 2 §12): each function node of the
+                // value's component tree. An unknown function or a bad argument makes the whole
+                // value invalid.
+                let px (cv: ComponentValue) = CssParser.componentLength cv |> Option.bind (Units.resolve ctx)
+                // A translation; a percentage is of the element's own box, resolved at layout.
+                let translation (x: ComponentValue option) (y: ComponentValue option) : Style.TransformFunction list option =
+                    let axis (cv: ComponentValue option) =
+                        match cv with
+                        | None -> Some (0.0, 0.0, false)
+                        | Some cv ->
+                            match CssParser.componentLength cv with
+                            | Some (Length (percent, "%")) -> Some (percent, 0.0, true)
+                            | Some length -> Units.resolve ctx length |> Option.map (fun v -> (0.0, v, false))
+                            | None -> None
+                    match axis x, axis y with
+                    | Some (xp, xv, xIsPercent), Some (yp, yv, yIsPercent) ->
+                        if xIsPercent || yIsPercent then
+                            if xv = 0.0 && yv = 0.0 then Some [ Style.TranslatePercent(xp, yp) ]
+                            else Some [ Style.TranslatePercent(xp, yp); Style.Translate(xv, yv) ]
+                        else Some [ Style.Translate(xv, yv) ]
+                    | _ -> None
+                let single f v = f v |> Option.map (fun t -> [ t ])
+                let numbers (args: ComponentValue list list) =
+                    let values = args |> List.choose (fun arg -> match arg with [ cv ] -> CssParser.componentNumber cv | _ -> None)
+                    if values.Length = args.Length then Some (List.toArray values) else None
+                let transformFunction (name: string) (args: ComponentValue list list) : Style.TransformFunction list option =
+                    match name, args with
+                    | "translate", [ [ x ] ] | "translatex", [ [ x ] ] -> translation (Some x) None
+                    | "translate", [ [ x ]; [ y ] ] -> translation (Some x) (Some y)
+                    | "translatey", [ [ y ] ] -> translation None (Some y)
+                    | "translatez", [ [ z ] ] -> px z |> Option.map (fun z -> [ Style.Translate3d(0.0, 0.0, z) ])
+                    | "translate3d", [ [ x ]; [ y ]; [ z ] ] ->
+                        match px z with
                         | None -> None
-                    elif s.StartsWith("scale(") && s.EndsWith(")") then
-                        let args = s.Substring(6, s.Length - 7).Split(',')
-                        if args.Length >= 2 then
-                            match System.Double.TryParse(args.[0].Trim()), System.Double.TryParse(args.[1].Trim()) with
-                            | (true, x), (true, y) -> Some (Style.Scale(x, y))
-                            | _ -> None
-                        elif args.Length = 1 then
-                            match System.Double.TryParse(args.[0].Trim()) with
-                            | (true, s) -> Some (Style.Scale(s, s))
-                            | _ -> None
-                        else None
-                    elif s.StartsWith("skew(") && s.EndsWith(")") then
-                        let args = s.Substring(5, s.Length - 6).Split(',')
-                        if args.Length >= 2 then
-                            match CssParser.parseAngleDegrees args.[0], CssParser.parseAngleDegrees args.[1] with
-                            | Some x, Some y -> Some (Style.Skew(x, y))
-                            | _ -> None
-                        else None
-                    elif s.StartsWith("translate3d(") && s.EndsWith(")") then
-                        let args = s.Substring(12, s.Length - 13).Split(',')
-                        if args.Length >= 3 then
-                            let p a = match parseLengthFromString a with Some v -> Units.resolve ctx v | None -> None
-                            match p args.[0], p args.[1], p args.[2] with
-                            | Some x, Some y, Some z -> Some (Style.Translate3d(x, y, z))
-                            | _ -> None
-                        else None
-                    elif s.StartsWith("translatex(") && s.EndsWith(")") then
-                        parseAxisTranslation true (s.Substring(11, s.Length - 12))
-                    elif s.StartsWith("translatey(") && s.EndsWith(")") then
-                        parseAxisTranslation false (s.Substring(11, s.Length - 12))
-                    elif s.StartsWith("scale3d(") && s.EndsWith(")") then
-                        let args = s.Substring(8, s.Length - 9).Split(',')
-                        if args.Length >= 3 then
-                            match System.Double.TryParse(args.[0].Trim()), System.Double.TryParse(args.[1].Trim()), System.Double.TryParse(args.[2].Trim()) with
-                            | (true, x), (true, y), (true, z) -> Some (Style.Scale3d(x, y, z))
-                            | _ -> None
-                        else None
-                    elif s.StartsWith("scalex(") && s.EndsWith(")") then
-                        match System.Double.TryParse(s.Substring(7, s.Length - 8).Trim()) with
-                        | (true, x) -> Some (Style.Scale(x, 1.0))
+                        | Some z ->
+                            match translation (Some x) (Some y) with
+                            | Some [ Style.Translate(x, y) ] -> Some [ Style.Translate3d(x, y, z) ]
+                            | Some fs when z = 0.0 -> Some fs
+                            | Some fs -> Some (fs @ [ Style.Translate3d(0.0, 0.0, z) ])
+                            | None -> None
+                    | ("rotate" | "rotatez"), [ [ a ] ] -> single (CssParser.componentAngleDegrees >> Option.map Style.Rotate) a
+                    // A rotation out of the plane has no 2D effect we draw; it is still a transform.
+                    | ("rotatex" | "rotatey"), [ [ a ] ] ->
+                        CssParser.componentAngleDegrees a |> Option.map (fun _ -> [ Style.Rotate 0.0 ])
+                    | "rotate3d", [ [ x ]; [ y ]; [ z ]; [ a ] ] ->
+                        match CssParser.componentNumber x, CssParser.componentNumber y, CssParser.componentNumber z,
+                              CssParser.componentAngleDegrees a with
+                        | Some x, Some y, Some z, Some deg ->
+                            if x = 0.0 && y = 0.0 && z <> 0.0 then Some [ Style.Rotate(if z > 0.0 then deg else -deg) ]
+                            else Some [ Style.Rotate 0.0 ]
                         | _ -> None
-                    elif s.StartsWith("scaley(") && s.EndsWith(")") then
-                        match System.Double.TryParse(s.Substring(7, s.Length - 8).Trim()) with
-                        | (true, y) -> Some (Style.Scale(1.0, y))
+                    | "scale", [ [ s ] ] ->
+                        CssParser.componentNumberOrFraction s |> Option.map (fun s -> [ Style.Scale(s, s) ])
+                    | "scale", [ [ x ]; [ y ] ] ->
+                        match CssParser.componentNumberOrFraction x, CssParser.componentNumberOrFraction y with
+                        | Some x, Some y -> Some [ Style.Scale(x, y) ]
                         | _ -> None
-                    elif s.StartsWith("perspective(") && s.EndsWith(")") then
-                        match parseLengthFromString (s.Substring(12, s.Length - 13)) |> Option.bind (Units.resolve ctx) with
-                        | Some d -> Some (Style.Perspective d)
+                    | "scalex", [ [ x ] ] -> CssParser.componentNumberOrFraction x |> Option.map (fun x -> [ Style.Scale(x, 1.0) ])
+                    | "scaley", [ [ y ] ] -> CssParser.componentNumberOrFraction y |> Option.map (fun y -> [ Style.Scale(1.0, y) ])
+                    | "scalez", [ [ z ] ] -> CssParser.componentNumberOrFraction z |> Option.map (fun z -> [ Style.Scale3d(1.0, 1.0, z) ])
+                    | "scale3d", [ [ x ]; [ y ]; [ z ] ] ->
+                        match CssParser.componentNumberOrFraction x, CssParser.componentNumberOrFraction y,
+                              CssParser.componentNumberOrFraction z with
+                        | Some x, Some y, Some z -> Some [ Style.Scale3d(x, y, z) ]
+                        | _ -> None
+                    | "skew", [ [ x ] ] | "skewx", [ [ x ] ] ->
+                        CssParser.componentAngleDegrees x |> Option.map (fun x -> [ Style.Skew(x, 0.0) ])
+                    | "skew", [ [ x ]; [ y ] ] ->
+                        match CssParser.componentAngleDegrees x, CssParser.componentAngleDegrees y with
+                        | Some x, Some y -> Some [ Style.Skew(x, y) ]
+                        | _ -> None
+                    | "skewy", [ [ y ] ] -> CssParser.componentAngleDegrees y |> Option.map (fun y -> [ Style.Skew(0.0, y) ])
+                    | "perspective", [ [ CvIdent "none" ] ] -> Some []
+                    | "perspective", [ [ d ] ] -> px d |> Option.map (fun d -> [ Style.Perspective d ])
+                    | "matrix", _ ->
+                        match numbers args with
+                        | Some m when m.Length = 6 -> Some [ Style.Matrix(m.[0], m.[1], m.[2], m.[3], m.[4], m.[5]) ]
+                        | _ -> None
+                    // Its 2D part: a b c d e f are m11 m12 m21 m22 m41 m42.
+                    | "matrix3d", _ ->
+                        match numbers args with
+                        | Some m when m.Length = 16 -> Some [ Style.Matrix(m.[0], m.[1], m.[4], m.[5], m.[12], m.[13]) ]
+                        | _ -> None
+                    | _ -> None
+                let rec functions (cvs: ComponentValue list) (acc: Style.TransformFunction list) =
+                    match cvs with
+                    | [] -> Some acc
+                    | CvWhitespace :: rest -> functions rest acc
+                    | CvFunction (name, args) :: rest ->
+                        match transformFunction name (CssParser.functionArguments args) with
+                        | Some fs -> functions rest (acc @ fs)
                         | None -> None
-                    elif s.StartsWith("rotatex(") && s.EndsWith(")") then
-                        // rotateX/Y map to no-op in 2D; rotateZ maps to rotate
-                        Some (Style.Rotate 0.0)  // No-op in 2D
-                    elif s.StartsWith("rotatey(") && s.EndsWith(")") then
-                        Some (Style.Rotate 0.0)  // No-op in 2D
-                    elif s.StartsWith("rotatez(") && s.EndsWith(")") then
-                        let arg = s.Substring(8, s.Length - 9).Trim()
-                        match CssParser.parseAngleDegrees arg with
-                        | Some deg -> Some (Style.Rotate deg)
-                        | None -> None
-                    elif s.StartsWith("matrix(") && s.EndsWith(")") then
-                        let args = s.Substring(7, s.Length - 8).Split(',')
-                        if args.Length >= 6 then
-                            match System.Double.TryParse(args.[0].Trim()), System.Double.TryParse(args.[1].Trim()),
-                                  System.Double.TryParse(args.[2].Trim()), System.Double.TryParse(args.[3].Trim()),
-                                  System.Double.TryParse(args.[4].Trim()), System.Double.TryParse(args.[5].Trim()) with
-                            | (true, a), (true, b), (true, c), (true, d), (true, e), (true, f) ->
-                                Some (Style.Matrix(a, b, c, d, e, f))
-                            | _ -> None
-                        else None
-                    else
-                        None
-
-                // Match transform functions including 3d variants, vendor prefixes
-                let funcs = CssScan.functionCalls isTransformNameChar transformStr
-                              |> List.choose parseTransformFunc
-
-                if List.isEmpty funcs then None else Some funcs
+                    | _ -> None
+                match functions (CssParser.componentsOfText transformText) [] with
+                | Some [] | None -> None
+                | Some fs -> Some fs
             | _ -> None
 
         TransformOrigin =
@@ -7261,52 +7232,51 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         Filter =
             match get "filter" with
             | Some (Keyword "none") -> None
-            | Some (Keyword filterStr) ->
-                // Parse filter functions: grayscale(), sepia(), blur(), brightness(), etc.
-                let parseFilterFunc (s: string) : Style.FilterFunction option =
-                    let s = s.Trim()
-                    let parsePercent (v: string) =
-                        let v = v.Trim()
-                        if v.EndsWith("%") then
-                            match System.Double.TryParse(v.Substring(0, v.Length - 1)) with
-                            | (true, n) -> Some (n / 100.0)
-                            | _ -> None
-                        else
-                            System.Double.TryParse(v) |> function (true, n) -> Some n | _ -> None
-                    let parsePx (v: string) =
-                        let v = v.Trim()
-                        if v.EndsWith("px") then
-                            match System.Double.TryParse(v.Substring(0, v.Length - 2)) with
-                            | (true, n) -> Some n
-                            | _ -> None
-                        else
-                            System.Double.TryParse(v) |> function (true, n) -> Some n | _ -> None
-                    if s.StartsWith("grayscale(") && s.EndsWith(")") then
-                        parsePercent (s.Substring(10, s.Length - 11)) |> Option.map Style.Grayscale
-                    elif s.StartsWith("sepia(") && s.EndsWith(")") then
-                        parsePercent (s.Substring(6, s.Length - 7)) |> Option.map Style.Sepia
-                    elif s.StartsWith("brightness(") && s.EndsWith(")") then
-                        parsePercent (s.Substring(11, s.Length - 12)) |> Option.map Style.Brightness
-                    elif s.StartsWith("contrast(") && s.EndsWith(")") then
-                        parsePercent (s.Substring(9, s.Length - 10)) |> Option.map Style.Contrast
-                    elif s.StartsWith("saturate(") && s.EndsWith(")") then
-                        parsePercent (s.Substring(9, s.Length - 10)) |> Option.map Style.Saturate
-                    elif s.StartsWith("invert(") && s.EndsWith(")") then
-                        parsePercent (s.Substring(7, s.Length - 8)) |> Option.map Style.Invert
-                    elif s.StartsWith("opacity(") && s.EndsWith(")") then
-                        parsePercent (s.Substring(8, s.Length - 9)) |> Option.map Style.Opacity
-                    elif s.StartsWith("blur(") && s.EndsWith(")") then
-                        parsePx (s.Substring(5, s.Length - 6)) |> Option.map Style.Blur
-                    elif s.StartsWith("hue-rotate(") && s.EndsWith(")") then
-                        let arg = s.Substring(11, s.Length - 12).Trim()
-                        match CssParser.parseAngleDegrees arg with
-                        | Some deg -> Some (Style.HueRotate deg)
+            | Some (Keyword filterText) ->
+                // A <filter-value-list> (Filter Effects 1 §5): each function node of the value's
+                // component tree; an omitted amount is the function's default.
+                let amount (args: ComponentValue list list) (defaultValue: float) =
+                    match args with
+                    | [] -> Some defaultValue
+                    | [ [ cv ] ] -> CssParser.componentNumberOrFraction cv
+                    | _ -> None
+                let filterFunction (name: string) (args: ComponentValue list list) : Style.FilterFunction list option =
+                    let one f defaultValue = amount args defaultValue |> Option.map (fun v -> [ f v ])
+                    match name with
+                    | "grayscale" -> one Style.Grayscale 1.0
+                    | "sepia" -> one Style.Sepia 1.0
+                    | "brightness" -> one Style.Brightness 1.0
+                    | "contrast" -> one Style.Contrast 1.0
+                    | "saturate" -> one Style.Saturate 1.0
+                    | "invert" -> one Style.Invert 1.0
+                    | "opacity" -> one Style.Opacity 1.0
+                    | "blur" ->
+                        match args with
+                        | [] -> Some [ Style.Blur 0.0 ]
+                        | [ [ cv ] ] ->
+                            CssParser.componentLength cv |> Option.bind (Units.resolve ctx) |> Option.map (fun v -> [ Style.Blur v ])
+                        | _ -> None
+                    | "hue-rotate" ->
+                        match args with
+                        | [] -> Some [ Style.HueRotate 0.0 ]
+                        | [ [ cv ] ] -> CssParser.componentAngleDegrees cv |> Option.map (fun v -> [ Style.HueRotate v ])
+                        | _ -> None
+                    // Valid, not drawn.
+                    | "drop-shadow" -> Some []
+                    | _ -> None
+                let rec functions (cvs: ComponentValue list) (acc: Style.FilterFunction list) =
+                    match cvs with
+                    | [] -> Some acc
+                    | CvWhitespace :: rest -> functions rest acc
+                    | CvUrl _ :: rest -> functions rest acc
+                    | CvFunction (name, args) :: rest ->
+                        match filterFunction name (CssParser.functionArguments args) with
+                        | Some fs -> functions rest (acc @ fs)
                         | None -> None
-                    else
-                        None
-                let funcs = CssScan.functionCalls isFilterNameChar filterStr
-                            |> List.choose parseFilterFunc
-                if List.isEmpty funcs then None else Some funcs
+                    | _ -> None
+                match functions (CssParser.componentsOfText filterText) [] with
+                | Some [] | None -> None
+                | Some fs -> Some fs
             | _ -> None
 
         BackdropFilter =

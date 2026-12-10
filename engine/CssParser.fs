@@ -3731,6 +3731,62 @@ let parseValueFromComponents (values: ComponentValue list) : Value =
 let parseDeclarationValue (property: string) (text: string) : Value =
     tokenize text |> parseComponentValues |> normalizeComponents property |> parseValueFromComponents
 
+/// The component values of a value's text.
+let componentsOfText (text: string) : ComponentValue list =
+    tokenize text |> parseComponentValues
+
+/// A function's arguments: its component values split at top-level commas, each trimmed of
+/// whitespace. No arguments (`f()`, `f( )`) is the empty list.
+let functionArguments (args: ComponentValue list) : ComponentValue list list =
+    if trimComponentWhitespace args |> List.isEmpty then []
+    else
+        let groups = ResizeArray<ComponentValue list>()
+        let current = ResizeArray<ComponentValue>()
+        for cv in args do
+            match cv with
+            | CvComma ->
+                groups.Add(trimComponentWhitespace (List.ofSeq current))
+                current.Clear()
+            | _ -> current.Add cv
+        groups.Add(trimComponentWhitespace (List.ofSeq current))
+        List.ofSeq groups
+
+/// An <angle> in degrees; a unitless zero is one (CSS Values 4 §7.1).
+let componentAngleDegrees (cv: ComponentValue) : float option =
+    match cv with
+    | CvDimension (v, _, "deg") -> Some v
+    | CvDimension (v, _, "grad") -> Some (v * 0.9)
+    | CvDimension (v, _, "rad") -> Some (v * 180.0 / System.Math.PI)
+    | CvDimension (v, _, "turn") -> Some (v * 360.0)
+    | CvNumber (v, _) when v = 0.0 -> Some 0.0
+    | _ -> None
+
+/// A <number>.
+let componentNumber (cv: ComponentValue) : float option =
+    match cv with
+    | CvNumber (v, _) -> Some v
+    | _ -> None
+
+/// A <number> or a <percentage> as its fraction (scale(), filter amounts).
+let componentNumberOrFraction (cv: ComponentValue) : float option =
+    match cv with
+    | CvNumber (v, _) -> Some v
+    | CvPercentage (v, _) -> Some (v / 100.0)
+    | _ -> None
+
+/// A <length-percentage>: Length (v, unit), a percentage Length (v, "%"), a unitless zero
+/// 0px, a math function its parsed value.
+let componentLength (cv: ComponentValue) : Value option =
+    match cv with
+    | CvDimension (v, _, unit) -> Some (Length (v, unit))
+    | CvPercentage (v, _) -> Some (Length (v, "%"))
+    | CvNumber (v, _) when v = 0.0 -> Some (Length (0.0, "px"))
+    | CvFunction _ ->
+        match parseValueFromComponents [ cv ] with
+        | (Calc _ | Length _) as value -> Some value
+        | _ -> None
+    | _ -> None
+
 /// Parse an attribute selector: [attr], [attr=value], [attr^=value], etc.
 let rec private parseAttributeSelector state : (string * AttributeOp * (string * bool) option) =
     // Parse the value, then an optional case-sensitivity flag (`i` = case-insensitive,
