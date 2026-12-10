@@ -466,6 +466,8 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
      Fix: allocate the error at the throw (key + frames) in the BaselineV4 / Compile.fs throwers and
      LowerToLowIR `coercibleReadWrapper`; wait for jit-perf (BaselineV4 rewrite) to land first.
    - structuredClone is the identity (ThinDomRuntime), and so is MessagePort.postMessage's data.
+   - RegExp lookbehind ((?<= / (?<!) is parsed as a non-capturing group of literal text: it never
+     matches, silently (js/Runtime/BuiltinRegistry.fs regex_compile).
    - Not EventTargets yet: performance, screen, screen.orientation, visualViewport, document.fonts,
      navigator.connection, navigator.mediaDevices, speechSynthesis, TextTrackList; no BroadcastChannel / Worker.
    - An unhandled rejection that a timer task queued before the notification handles is still
