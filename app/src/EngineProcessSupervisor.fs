@@ -62,7 +62,11 @@ let private forwardedPrefixes : byte[][] =
        Encoding.ASCII.GetBytes "[wasm-page] "
        Encoding.ASCII.GetBytes "[wasm-compile] "
        Encoding.ASCII.GetBytes "[engine-vm] consuming prepared "
-       Encoding.ASCII.GetBytes "[wasm-cold] " |]
+       Encoding.ASCII.GetBytes "[wasm-cold] "
+       Encoding.ASCII.GetBytes "[compile-baseline-v4] "
+       Encoding.ASCII.GetBytes "[tier-enter] "
+       Encoding.ASCII.GetBytes "[tier-up] "
+       Encoding.ASCII.GetBytes "[tier-skip] " |]
 
 [<Literal>]
 let private ForwardedLineLimit = 2048
@@ -489,6 +493,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 // every other run keeps the plain bounded byte drain.
                 stderrDrain <-
                     if Environment.GetEnvironmentVariable "WASM_TIER_TRACE" = "1"
+                       || Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
                        || not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable "WASM_PAGE_TRACE")) then
                         drainForwarded process.StandardError.BaseStream tail
                     else drain process.StandardError.BaseStream tail
