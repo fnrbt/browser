@@ -2921,6 +2921,28 @@ window.gridAutoMin = ['a','b','c','d'].map(r).join(' ');
         let value = pageEvalString "String(window.gridAutoMin)"
         value = "a=75/200 b=350/50 c=0/150 d=350/50", value)
 
+let private testMessagePortIsEventTarget () =
+    test "MessagePort: an EventTarget; queued until start() / onmessage, delivered as tasks" (fun () ->
+        // reCAPTCHA listens on a port with addEventListener; ours had only onmessage. Expected: Chrome's.
+        let html = """<html><body><script>
+const log = [], seq = [];
+const ch = new MessageChannel();
+ch.port1.onmessage = e => { log.push('m' + e.data); if (e.data < 50) ch.port2.postMessage(e.data + 1); else done(); };
+function done() { window.mcResult = 'chain=' + log.length + ' order=' + log.slice(0, 3).join(',') + ' ' + [typeof ch.port1.addEventListener, ch.port1 instanceof EventTarget, Object.prototype.toString.call(ch.port1)].join(' ') + ' ' + seq.join(','); }
+const c2 = new MessageChannel();
+c2.port2.addEventListener('message', e => seq.push('L' + e.data + (e.target === c2.port2) + (e.ports && e.ports.length) + e.origin + '|' + e.isTrusted));
+c2.port1.postMessage(1);
+setTimeout(() => { seq.push('T'); c2.port2.start(); Promise.resolve().then(() => seq.push('P')); }, 0);
+Promise.resolve().then(() => seq.push('p0'));
+c2.port1.postMessage(2);
+ch.port2.postMessage(0);
+</script></body></html>
+"""
+        OnVm.openPage 400 300 "https://example.test/" html
+        OnVm.pump 80
+        let value = pageEvalString "String(window.mcResult)"
+        value = "chain=51 order=m0,m1,m2 function true [object MessagePort] p0,T,P,L1true0|true,L2true0|true", value)
+
 let private testCssomViewGeometryAndScrolling () =
     test "CSSOM View: offsetParent / offset* / client* / scroll* and scrolling a scroll container" (fun () ->
         // Reddit's carousel computed translateX(NaNpx) from the missing scrollWidth; offsetLeft was
@@ -10647,6 +10669,7 @@ let runAll () =
     testSlottedRules()
     testGridAutomaticMinimumUsesSpecifiedSize()
     testCssomViewGeometryAndScrolling()
+    testMessagePortIsEventTarget()
     testDefinedPseudoClass()
     testTrustedTypesEmptyValues()
     testTextareaFrameIsCss()

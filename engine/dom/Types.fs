@@ -209,6 +209,28 @@ let newTargetState (owner: JsValue) (isSignal: bool) : TargetState =
       Aborted = false; Reason = JsInterop.undefined (); AbortAlgorithms = []
       Dependent = false; SourceSignals = []; DependentSignals = [] }
 
+/// A MessagePort (HTML §9.4.4): its event target (made when first needed), the port it is
+/// entangled with, its port message queue (the data of the messages not yet delivered) and
+/// whether that is enabled, whether a delivery task is queued, and whether it was closed.
+[<SharedJsObject>]
+type MessagePortState = {
+    mutable Target: TargetState option
+    mutable Peer: MessagePortState option
+    mutable Enabled: bool
+    mutable Closed: bool
+    mutable Pending: JsValue list
+    mutable Scheduled: bool
+}
+
+/// The event target of a MessagePort.
+let portTarget (port: MessagePortState) : TargetState =
+    match port.Target with
+    | Some t -> t
+    | None ->
+        let t = newTargetState (JsInterop.ofShared port) false
+        port.Target <- Some t
+        t
+
 /// An event target.
 type Target =
     | NodeTarget of DomNode

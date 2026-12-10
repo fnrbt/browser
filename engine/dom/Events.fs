@@ -59,6 +59,8 @@ let targetOf (value: JsValue) : Target option =
             | None ->
                 let w = world ()
                 if isWindow value then Some (ObjectTarget w.Window)
+                elif (JsInterop.tryShared<MessagePortState> value).IsSome then
+                    Some (ObjectTarget (portTarget (JsInterop.tryShared<MessagePortState> value).Value))
                 elif isObject value
                      && JsInterop.toBoolean
                             (Binding.callWith (JsInterop.get w.EventTargetPrototype "isPrototypeOf") w.EventTargetPrototype [ value ]) then
@@ -990,6 +992,12 @@ let dispatchEventCall (target: Target) (value: JsValue) : bool =
 // ---- AbortSignal (DOM §3.2) -------------------------------------------------------------------------
 
 /// A new AbortSignal.
+/// A new port of a MessageChannel (HTML §9.4.4), with MessagePort.prototype.
+let newMessagePort () : MessagePortState =
+    let port = { Target = None; Peer = None; Enabled = false; Closed = false; Pending = []; Scheduled = false }
+    Binding.setPrototype (world ()).Realm (JsInterop.ofShared port) (prototypeNamed "MessagePort")
+    port
+
 let newSignal () : TargetState =
     let state = newTargetState (JsInterop.nullValue ()) true
     Binding.setPrototype (world ()).Realm (JsInterop.ofShared state) (prototypeNamed "AbortSignal")

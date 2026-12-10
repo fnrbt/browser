@@ -108,6 +108,16 @@ let installDOMStringList (realm: Binding.Realm) (ctx: VmDom.Context) =
         Binding.requireArgumentCount "DOMStringList" "contains" 1 argc
         JsInterop.ofBoolean (Browser.DomImpl.DOMStringList.contains (Binding.receiverOf "DOMStringList" Browser.DomImpl.DOMStringList.receiver this) (Binding.toDOMString a0)))
 
+let installMessageChannel (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "MessageChannel" None 0 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.MessageChannel.construct ()))))
+    ctx |> ignore
+    Binding.attribute realm target "port1"
+        (fun this -> Browser.DomImpl.MessageChannel.get_port1 (Binding.receiverOf "MessageChannel" Browser.DomImpl.MessageChannel.receiver this))
+        None
+    Binding.attribute realm target "port2"
+        (fun this -> Browser.DomImpl.MessageChannel.get_port2 (Binding.receiverOf "MessageChannel" Browser.DomImpl.MessageChannel.receiver this))
+        None
+
 let installValidityState (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "ValidityState" None 0 (None)
     ctx |> ignore
@@ -288,6 +298,27 @@ let installMessageEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.attribute realm target "ports"
         (fun this -> Events.field "MessageEvent" this "ports")
         None
+
+let installMessagePort (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let target = Binding.defineInterface realm "MessagePort" (Some "EventTarget") 0 (None)
+    ctx |> ignore
+    Binding.operation realm target "postMessage" 1 (fun this args ->
+        Binding.requireArguments "MessagePort" "postMessage" 1 args
+        Browser.DomImpl.MessagePort.postMessage (Binding.receiverOf "MessagePort" Browser.DomImpl.MessagePort.receiver this) args)
+    Binding.operation0 realm target "start" 0 (fun this argc ->
+        argc |> ignore
+        Browser.DomImpl.MessagePort.start (Binding.receiverOf "MessagePort" Browser.DomImpl.MessagePort.receiver this)
+        JsInterop.undefined ())
+    Binding.operation0 realm target "close" 0 (fun this argc ->
+        argc |> ignore
+        Browser.DomImpl.MessagePort.close (Binding.receiverOf "MessagePort" Browser.DomImpl.MessagePort.receiver this)
+        JsInterop.undefined ())
+    Binding.attribute realm target "onmessage"
+        (fun this -> Browser.DomImpl.MessagePort.get_onmessage (Binding.receiverOf "MessagePort" Browser.DomImpl.MessagePort.receiver this))
+        (Some (fun this value -> Browser.DomImpl.MessagePort.set_onmessage (Binding.receiverOf "MessagePort" Browser.DomImpl.MessagePort.receiver this) value))
+    Binding.attribute realm target "onmessageerror"
+        (fun this -> ignore (Binding.receiverOf "MessagePort" Browser.DomImpl.MessagePort.receiver this); Events.getHandler this "messageerror")
+        (Some (fun this value -> ignore (Binding.receiverOf "MessagePort" Browser.DomImpl.MessagePort.receiver this); Events.setHandler this "messageerror" value))
 
 let installPageTransitionEvent (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "PageTransitionEvent" (Some "Event") 1 (Some (fun this args ->
@@ -1568,6 +1599,7 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installDataTransferItem realm ctx
     installDataTransferItemList realm ctx
     installDOMStringList realm ctx
+    installMessageChannel realm ctx
     installValidityState realm ctx
     installErrorEvent realm ctx
     installFormDataEvent realm ctx
@@ -1575,6 +1607,7 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     installHTMLFormControlsCollection realm ctx
     installHTMLOptionsCollection realm ctx
     installMessageEvent realm ctx
+    installMessagePort realm ctx
     installPageTransitionEvent realm ctx
     installPopStateEvent realm ctx
     installPromiseRejectionEvent realm ctx

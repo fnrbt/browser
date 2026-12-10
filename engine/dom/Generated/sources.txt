@@ -40,6 +40,7 @@ IDBCursor.fs
 IDBFactory.fs
 IDBKeyRange.fs
 IDBObjectStore.fs
+MessageChannel.fs
 MutationObserver.fs
 MutationRecord.fs
 NamedNodeMap.fs
@@ -60,6 +61,7 @@ IDBCursorWithValue.fs
 IDBDatabase.fs
 IDBRequest.fs
 IDBTransaction.fs
+MessagePort.fs
 Node.fs
 NodeRange.fs
 Window.fs

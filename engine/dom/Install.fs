@@ -32,7 +32,7 @@ let private owned =
       "NodeList"; "HTMLCollection"; "NamedNodeMap"; "DOMTokenList"; "Attr"; "URL"; "URLSearchParams"
       "AbortController"; "AbortSignal"; "SVGElement"; "FormData"; "ValidityState"
       "Blob"; "File"; "FileList"; "FileReader"; "HTMLOptionsCollection"; "TextDecoder"
-      "DataTransfer"; "DataTransferItemList"; "DataTransferItem" ] @ htmlElementInterfaces @ eventInterfaces
+      "DataTransfer"; "DataTransferItemList"; "DataTransferItem"; "MessageChannel"; "MessagePort" ] @ htmlElementInterfaces @ eventInterfaces
         @ [ "CanvasRenderingContext2D"; "TextMetrics"; "Path2D" ]
 
 /// Own properties the QuoteLang surface puts on the document node that would hide the

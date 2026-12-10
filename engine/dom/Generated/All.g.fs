@@ -27,6 +27,7 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     IndexedDB.installIDBFactory realm ctx
     IndexedDB.installIDBKeyRange realm ctx
     IndexedDB.installIDBObjectStore realm ctx
+    Html.installMessageChannel realm ctx
     Dom.installMutationObserver realm ctx
     Dom.installMutationRecord realm ctx
     Dom.installNamedNodeMap realm ctx
@@ -55,6 +56,7 @@ let install (realm: Binding.Realm) (ctx: VmDom.Context) =
     IndexedDB.installIDBTransaction realm ctx
     IndexedDB.installIDBVersionChangeEvent realm ctx
     Html.installMessageEvent realm ctx
+    Html.installMessagePort realm ctx
     Dom.installNode realm ctx
     Dom.installNodeRange realm ctx
     Html.installPageTransitionEvent realm ctx
