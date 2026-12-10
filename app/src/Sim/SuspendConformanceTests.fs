@@ -1303,8 +1303,7 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     c "polyfill-detection" "regexp-sticky-cursor" """var re = /\w+/y; re.lastIndex = 2; var m = re.exec('x abc'); var key = ['fl', 'ags'].join(''); log([m.index,re.lastIndex,re.flags,new RegExp('x','ysig')[key]].join(':')); re.lastIndex = 1; log(re.test('x abc')+':'+re.lastIndex); re.lastIndex = 2; log(re.test('x abc')+':'+re.lastIndex); log('x abc'.search(/\w/y)); log('x abc'.search(/abc/y)); var sep=/abc/gy; sep.lastIndex=1; log('x abc abc'.split(sep).join(':')+'|'+sep.lastIndex)""" "2:5:y:gisy,false:0,true:5,0,-1,x : :|1"
     // baseline: got 'undefined,true,s'
     x "polyfill-detection" "corejs-regexp-dotall" """var re = RegExp('.', 's'); log(re.dotAll); log(re.test('\n')); log(re.flags)""" "true,true,s"
-    // baseline: got 'PROBE error: Uncaught JavaScript exception in builtin-access len=336: 0xC3C0 detail=value=TypeError: Cannot read properties of null name=TypeError message=Cannot read properties of null missingGlobalName=undefined stack=TypeError...'
-    x "polyfill-detection" "corejs-regexp-ncg" """var re = RegExp('(?<a>b)', 'g'); log(re.exec('b').groups.a); log('b'.replace(re, '$<a>c'))""" "b,bc"
+    c "polyfill-detection" "corejs-regexp-ncg" """var re = RegExp('(?<a>b)', 'g'); log(re.exec('b').groups.a); log('b'.replace(re, '$<a>c'))""" "b,bc"
     // baseline: got 'true::'
     x "polyfill-detection" "corejs-regexp-flags-getter" """var ok = true; try { RegExp('.', 'd') } catch (e) { ok = false } var O = {}; var calls = ''; var pairs = { dotAll: 's', global: 'g', ignoreCase: 'i', multiline: 'm', sticky: 'y' }; if (ok) pairs.hasIndices = 'd'; for (var key in pairs) (function (key, chr) { Object.defineProperty(O, key, { get: function () { calls += chr; return true; } }) })(key, pairs[key]); var result = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(O); log(ok + ':' + result + ':' + calls)""" "true:dgimsy:dgimsy"
     // baseline: got 'false'
@@ -1747,8 +1746,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "observed: error: Uncaught JavaScript exception in builtin-access detail=value=TypeError: Cannot read properties of undefined name=TypeError m...")
         yield! [ "corejs-regexp-dotall" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'undefined,true,s', expected 'true,true,s'")
-        yield! [ "corejs-regexp-ncg" ]
-               |> List.map (fun name -> name, HlXfail "observed: error: Uncaught JavaScript exception in builtin-access detail=value=TypeError: Cannot read properties of null name=TypeError messag...")
         yield! [ "corejs-regexp-flags-getter" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'true::', expected 'true:dgimsy:dgimsy'")
         yield! [ "corejs-regexp-test-exec" ]

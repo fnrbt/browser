@@ -3254,6 +3254,17 @@ let runAll () =
         "'a1b2c3'.replace(/\\d/g,'#')+'|'+'The cat'.replace(/(\\w)(\\w*)/g,function(m,a,b){return a.toUpperCase()+b;})"
         "a#b#c#|The Cat"
 
+    // replace / split placed the match where its text first occurred at or after the search
+    // start (anchors, lookarounds) and an empty match at the start. Expected values: Chrome's.
+    testStrictBaselineV4 "strict v4 regex replace and split use the match's index"
+        "['a/b/'.replace(/\\/$/, ''), 'a/b/'.replace(/\\/$/g, ''), 'aba'.replace(/a$/, 'X'), 'abc'.replace(/(?=c)/, 'X'), 'a.a'.replace(/a$/, 'X'), 'abc'.replace(/$/, '!'), JSON.stringify('abc'.split(/(?=b)/)), JSON.stringify('aXbX'.split(/X$/)), JSON.stringify('abc'.split(/(?:)/)), JSON.stringify(''.split(/(?:)/)), JSON.stringify(''.split(/x/)), JSON.stringify('a,b,'.split(/,/))].join(' | ')"
+        "a/b | a/b | abX | abXc | a.X | abc! | [\"a\",\"bc\"] | [\"aXb\",\"\"] | [\"a\",\"b\",\"c\"] | [] | [\"\"] | [\"a\",\"b\",\"\"]"
+
+    // Named groups were parsed as a non-capturing group of literal text: the pattern never matched.
+    testStrictBaselineV4 "strict v4 regex named groups: groups, $<name>, callback groups, \\k<name>"
+        "var m = /(?<y>\\d{4})-(?<m>\\d\\d)/.exec('on 2026-12-10'); [m.index, m.groups.y, m[2], Object.getPrototypeOf(m.groups), '2026-12'.replace(/(?<y>\\d+)-(?<m>\\d+)/, '$<m>/$<y>'), 'a-b'.replace(/(?<l>\\w)-(?<r>\\w)/, function(){ var g = arguments[arguments.length-1]; return g.r + g.l; }), /(?<a>x)\\k<a>/.test('xx'), /(?<a>x)\\k<a>/.test('xy'), /(x)(?<n>y)?/.exec('x').groups.n, 'x'.match(/(?<q>x)/).groups.q, /(a)/.exec('a').groups].join(' | ')"
+        "3 | 2026 | 12 |  | 12/2026 | ba | true | false |  | x | "
+
     testStrictBaselineV4 "strict v4 regex split and match-global"
         "'a,b,,c'.split(/,/).join('|')+'|'+'a1b2'.match(/\\d/g).join('')"
         "a|b||c|12"
