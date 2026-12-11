@@ -1875,7 +1875,7 @@ let private scoreRootCascadeStyleCacheTryOnly
             (rootMatchContext root)
             []
     let cache = Cascade.createStyleCache ()
-    match cache.Cache.TryGetValue((computed, ctx)) with
+    match cache.Cache.TryGetValue(Cascade.internStyleKey ctx computed) with
     | true, (_, style) -> scoreStyleParts root.children.Length style + 17L
     | false, _ -> int64 root.children.Length * 1009L + 23L
 
@@ -1897,7 +1897,7 @@ let private scoreRootCascadeStyleCacheSetOnly
             []
     let style = Cascade.valueToStyle ctx computed
     let cache = Cascade.createStyleCache ()
-    cache.Cache.[(computed, ctx)] <- (computed, style)
+    cache.Cache.[Cascade.internStyleKey ctx computed] <- (computed, style)
     scoreStyleParts childCount style
 
 let private runHtmlLayoutRootStyleParts html viewportWidth viewportHeight =

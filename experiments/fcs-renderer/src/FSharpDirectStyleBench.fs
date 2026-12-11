@@ -101,15 +101,16 @@ let private scoreStyleCacheDefaultsSet () =
     let computed : Map<string, CssParser.Value> = Map.empty
     let ctx = rootUnitsContext 420.0 640.0
     let cache = Cascade.createStyleCache ()
-    cache.Cache.[(computed, ctx)] <- (computed, Style.Style.defaults)
+    cache.Cache.[Cascade.internStyleKey ctx computed] <- (computed, Style.Style.defaults)
     int64 cache.Cache.Count * 1009L + scoreFloatOption Style.Style.defaults.Width
 
 let private scoreStyleCacheDefaultsGetAfterSet () =
     let computed : Map<string, CssParser.Value> = Map.empty
     let ctx = rootUnitsContext 420.0 640.0
     let cache = Cascade.createStyleCache ()
-    cache.Cache.[(computed, ctx)] <- (computed, Style.Style.defaults)
-    match cache.Cache.TryGetValue((computed, ctx)) with
+    let key = Cascade.internStyleKey ctx computed
+    cache.Cache.[key] <- (computed, Style.Style.defaults)
+    match cache.Cache.TryGetValue(key) with
     | true, (_, style) -> int64 cache.Cache.Count * 1009L + scoreFloatOption style.Width + displayCode style.Display
     | false, _ -> -17L
 

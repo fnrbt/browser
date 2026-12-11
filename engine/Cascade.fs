@@ -1454,11 +1454,49 @@ type InputCache =
     | PlainInputs of StyleInputTable<ComputedStyleKey>
     | TracedInputs of StyleCacheWork * StyleInputTable<TracedStyleKey>
 
+let private internStyleHash (ctx: Units.Context) (computed: Map<string, Value>) : int =
+    let mutable h = System.HashCode.Combine(computed.Count, hash ctx)
+    let mix (prop: string) =
+        match Map.tryFind prop computed with
+        | Some v -> h <- System.HashCode.Combine(h, hash v)
+        | None -> ()
+    mix "display"
+    mix "position"
+    mix "color"
+    mix "font-size"
+    mix "font-weight"
+    mix "width"
+    mix "height"
+    mix "margin-top"
+    mix "padding-top"
+    mix "background-color"
+    mix "flex-direction"
+    mix "border-top-width"
+    h
+
+[<CustomEquality; NoComparison>]
+type InternStyleKey =
+    { Computed: Map<string, Value>
+      Context: Units.Context
+      Hash: int }
+    override this.GetHashCode() = this.Hash
+    override this.Equals(other: obj) =
+        match other with
+        | :? InternStyleKey as o ->
+            this.Hash = o.Hash
+            && this.Context = o.Context
+            && this.Computed.Count = o.Computed.Count
+            && (obj.ReferenceEquals(this.Computed, o.Computed) || this.Computed = o.Computed)
+        | _ -> false
+
+let internStyleKey (ctx: Units.Context) (computed: Map<string, Value>) : InternStyleKey =
+    { Computed = computed; Context = ctx; Hash = internStyleHash ctx computed }
+
 /// Identical computed styles are one object: the first Map seen with a given content is kept and
 /// handed back for every later equal one, with its Style. Boxes and the layout cache hold computed
 /// Maps for every element, and most of them are equal.
 type StyleCache = {
-    Cache: System.Collections.Generic.Dictionary<Map<string, Value> * Units.Context, Map<string, Value> * Style.Style>
+    Cache: System.Collections.Generic.Dictionary<InternStyleKey, Map<string, Value> * Style.Style>
     /// Computed style and Style by what they are computed from, so an element whose inputs were
     /// seen before skips inheritance and the lookup by its whole computed Map.
     ByInputs: InputCache
@@ -1468,7 +1506,7 @@ type StyleCache = {
 
 let createStyleCacheWithTrace trace : StyleCache =
     {
-        Cache = System.Collections.Generic.Dictionary<Map<string, Value> * Units.Context, Map<string, Value> * Style.Style>()
+        Cache = System.Collections.Generic.Dictionary<InternStyleKey, Map<string, Value> * Style.Style>()
         ByInputs =
             match trace with
             | None -> PlainInputs (System.Collections.Generic.Dictionary())
@@ -1481,7 +1519,7 @@ let createStyleCache () = createStyleCacheWithTrace None
 
 /// The shared computed Map equal to `computed`, and its Style (computed on a miss).
 let styleCacheIntern (cache: StyleCache) (ctx: Units.Context) (computed: Map<string, Value>) (compute: unit -> Style.Style) : Map<string, Value> * Style.Style =
-    let key = (computed, ctx)
+    let key = internStyleKey ctx computed
     match cache.Cache.TryGetValue(key) with
     | true, shared ->
         cache.Hits <- cache.Hits + 1

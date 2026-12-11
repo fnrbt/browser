@@ -397,6 +397,7 @@ type CacheEntry = {
     stylesheet: StyleSheet            // By identity: a replaced sheet invalidates everything
     pass: int                         // The layout pass that computed it
     layoutContext: Units.Context      // Includes the percentage reference for an assigned flex width
+    containers: Cascade.ContainerInfo list // Enclosing CSS query containers for @container queries
     fontGeneration: int               // Browser.Fonts.generation (): fonts that arrived since invalidate it
     alternates: CacheEntry list       // The same node at other widths
 }
@@ -423,6 +424,7 @@ let private cacheEntry box computedMap parentComputed parentInherited readsNonIn
       blockifiedAsItem = blockified; parentComputed = parentComputed; parentInherited = parentInherited
       readsNonInheritedParent = readsNonInherited; stylesheet = stylesheet
       pass = layoutPass; layoutContext = layoutContextKey assignedWidthReference ctx
+      containers = containerStack
       fontGeneration = Browser.Fonts.generation (); alternates = [] }
 
 /// True while laying out inside a changed node (or under a sibling of one, if selectors can see
@@ -457,7 +459,8 @@ let private storeCacheEntryCore (keepClean: bool) (recordDelta: bool) (nodeId: N
             |> List.filter (fun e ->
                 e.availableWidth <> entry.availableWidth || e.assignedHeight <> entry.assignedHeight
                 || e.blockifiedAsItem <> entry.blockifiedAsItem
-                || e.layoutContext <> entry.layoutContext)
+                || e.layoutContext <> entry.layoutContext
+                || e.containers <> entry.containers)
             |> List.truncate (maxCachedWidthsPerNode - 1)
         | Some previous when keepClean
                              && previous.fontGeneration = entry.fontGeneration
@@ -472,7 +475,8 @@ let private storeCacheEntryCore (keepClean: bool) (recordDelta: bool) (nodeId: N
             |> List.filter (fun e ->
                 e.availableWidth <> entry.availableWidth || e.assignedHeight <> entry.assignedHeight
                 || e.blockifiedAsItem <> entry.blockifiedAsItem
-                || e.layoutContext <> entry.layoutContext)
+                || e.layoutContext <> entry.layoutContext
+                || e.containers <> entry.containers)
             |> List.truncate (maxCachedWidthsPerNode - 1)
         | _ -> []
     Map.add nodeId { entry with alternates = alternates } cache
@@ -596,6 +600,7 @@ type FlexMeasurement = {
     Context: Units.Context
     Parent: Map<string, Value>
     Sheet: StyleSheet
+    Containers: Cascade.ContainerInfo list
     FontGeneration: int
     UnsafeReason: string option
 }
@@ -610,6 +615,7 @@ type FlexFinalEntry = {
     Context: Units.Context
     Parent: Map<string, Value>
     Sheet: StyleSheet
+    Containers: Cascade.ContainerInfo list
     FontGeneration: int
     UnsafeReason: string option
     CacheDelta: FlexCacheDelta
@@ -2149,7 +2155,15 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
 /// the nearest box ancestor (a grid or flex container) but were laid out by the contents element,
 /// with its style, ancestors and siblings; the container uses these to lay one out again at its
 /// cell size (MDN's main.layout__content is display: contents around its grid's header and body).
-type ContentsRelayout = Map<int, LayoutStats -> Cascade.StyleCache option -> float option -> float -> float voption -> LayoutCache -> MLayoutBox * LayoutCache>
+type ContentsRelayoutEntry = {
+    Canonical: bool
+    Bidi: (bool * string option) option
+    Context: Units.Context
+    Parent: Map<string, Value>
+    Sheet: StyleSheet
+    Relayout: LayoutStats -> Cascade.StyleCache option -> float option -> float -> float voption -> LayoutCache -> MLayoutBox * LayoutCache
+}
+type ContentsRelayout = Map<int, ContentsRelayoutEntry>
 let mutable private contentsChildRelayout : ContentsRelayout = Map.empty
 
 /// The callback context belongs to the cache of the pass that laid out the contents wrapper.
@@ -2490,7 +2504,7 @@ let private measureFlexChild (selectors: LayoutSelectors option) (_canonical: bo
                              (parent: Map<string, Value>) (sheet: StyleSheet) (id: NodeId)
                              (isMeasurement: MLayoutBox -> bool) (layout: LayoutChildAtSize) (published: LayoutCache) =
     let canMemo =
-        bidi.IsNone && containerStack.IsEmpty && parentGridColumns.IsNone &&
+        bidi.IsNone && parentGridColumns.IsNone &&
         parentGridRows.IsNone && animStyleOverrides.IsEmpty
     let cached =
         match selectors with
@@ -2498,6 +2512,7 @@ let private measureFlexChild (selectors: LayoutSelectors option) (_canonical: bo
             match memo.FlexMeasurements.TryGetValue id with
             | true, m when m.FontGeneration = Fonts.generation () && sameMeasureContext m.Context ctx &&
                            obj.ReferenceEquals(m.Sheet, sheet) &&
+                           m.Containers = containerStack &&
                            (obj.ReferenceEquals(m.Parent, parent) || m.Parent = parent) -> Some m
             | _ -> None
         | _ -> None
@@ -2535,6 +2550,7 @@ let private measureFlexChild (selectors: LayoutSelectors option) (_canonical: bo
                         if not unsafeBefore && selectiveImageUnsafe then Some selectiveImageUnsafeReason
                         else None
                     memo.FlexMeasurements.[id] <- { Box = box; Context = ctx; Parent = parent; Sheet = sheet
+                                                    Containers = containerStack
                                                     FontGeneration = Fonts.generation (); UnsafeReason = unsafeReason }
                 | _ -> ()
                 box, published
@@ -2708,10 +2724,11 @@ let rec private layoutNodeInContext canonical projection
         entry :: entry.alternates
         |> List.tryFind (fun e -> e.availableWidth = availWidth && e.assignedHeight = assignedHeight
                                   && e.blockifiedAsItem = blockifyAsFlexGridItem
-                                  && e.layoutContext = targetLayoutCtx)
+                                  && e.layoutContext = targetLayoutCtx
+                                  && e.containers = containerStack)
     let animated = Map.containsKey node.id animStyleOverrides
     // Inputs a subtree reads that live outside the key: see `thisPass`.
-    let moduleStateInUse = not containerStack.IsEmpty || parentGridColumns.IsSome || parentGridRows.IsSome
+    let moduleStateInUse = parentGridColumns.IsSome || parentGridRows.IsSome
     let keepCleanForStore = not node.dirty && not node.subtreeDirty && not styleInvalidated && not slottedSelfInvalidated && not animated && not moduleStateInUse
     let registrations =
         match indexed with
@@ -2759,6 +2776,7 @@ let rec private layoutNodeInContext canonical projection
                         && e.StyleInvalidated = styleInvalidated
                         && e.FontGeneration = fontGen
                         && obj.ReferenceEquals(e.Sheet, stylesheet)
+                        && e.Containers = containerStack
                         && (if flexMeasureDepth > 0 then sameMeasureContext e.Context ctx else e.Context = ctx)
                         && (obj.ReferenceEquals(e.Parent, parentComputed) || e.Parent = parentComputed))
                 | _ -> None
@@ -2804,6 +2822,7 @@ let rec private layoutNodeInContext canonical projection
                             cached.Value :: cached.Value.alternates
                             |> List.exists (fun e -> e.availableWidth = availWidth && e.assignedHeight = assignedHeight
                                                      && e.blockifiedAsItem = blockifyAsFlexGridItem
+                                                     && e.containers = containerStack
                                                      && e.layoutContext.ContainingWidth = assignedWidthReference)
                         if hasOtherCtx then "context" else "width/blockify"
                     | Some entry when entry.fontGeneration <> Browser.Fonts.generation () -> "font"
@@ -3473,7 +3492,7 @@ let rec private layoutNodeInContext canonical projection
                 | true, direct -> ValueSome direct
                 | _ ->
                     match Map.tryFind nodeId contentsChildRelayout with
-                    | Some throughContents -> ValueSome (throughContents callStats callStyleCache)
+                    | Some entry -> ValueSome (entry.Relayout callStats callStyleCache)
                     | None -> ValueNone
             let relayoutItemAtHeight (item: MLayoutBox) (widthReference: float option) (availableHeight: float) : MLayoutBox =
                 let bm = item.style.BoxModel
@@ -3562,7 +3581,15 @@ let rec private layoutNodeInContext canonical projection
                 childBoxes.Add(childBox)
                 relayoutChildAt.[childBox.nodeId] <- layoutAt
                 if style.Display = Contents then
-                    contentsChildRelayout <- Map.add childBox.nodeId layoutChild contentsChildRelayout
+                    contentsChildRelayout <-
+                        Map.add childBox.nodeId
+                            { Canonical = canonicalChild
+                              Bidi = childBidiOverrideContext
+                              Context = childCtx
+                              Parent = computedMap
+                              Sheet = stylesheet
+                              Relayout = layoutChild }
+                            contentsChildRelayout
                 // Track preceding siblings for sibling combinators (~ and +)
                 let childElem = cascadeChildren.[idx]
                 prevSiblings <- childElem :: prevSiblings
@@ -4683,31 +4710,31 @@ let rec private layoutNodeInContext canonical projection
                         let childBox =
                             if (resolveFit || ((relativeWidth || stretch) && abs (spanWidth - childAvailWidth) > 0.01))
                                && not (hasColumnSubgrid childBox) then
-                                let layoutItem (selectors: LayoutSelectors option) (at: LayoutChildAtSize) =
+                                let layoutItem (selectors: LayoutSelectors option) itemCanonical itemBidi itemCtx itemParent itemSheet (at: LayoutChildAtSize) =
                                     let relaid, writes =
                                         if resolveFit then
                                             let measured =
                                                 if measuredIntrinsic then childBox
                                                 else
                                                     let box, _ =
-                                                        measureFlexChild selectors canonicalChild childBidiOverrideContext childCtx computedMap stylesheet childBox.nodeId (fun _ -> true) at cache
+                                                        measureFlexChild selectors itemCanonical itemBidi itemCtx itemParent itemSheet childBox.nodeId (fun _ -> true) at cache
                                                     box
                                             let m = measured.style.BoxModel.Margin
                                             let room = max 0.0 (spanWidth - m.Left - m.Right)
                                             let target =
                                                 if measured.width <= room then measured.width
-                                                else max room (min measured.width (minContentInlineSize childCtx measured))
+                                                else max room (min measured.width (minContentInlineSize itemCtx measured))
                                             if target = childBox.width && spanWidth = childAvailWidth then childBox, cache
                                             else at (Some spanWidth) target ValueNone cache
                                         else at None spanWidth ValueNone cache
                                     cache <- writes
                                     relaid
                                 match relayoutChildAt.TryGetValue childBox.nodeId with
-                                | true, direct -> layoutItem stats.selectors direct
+                                | true, direct -> layoutItem stats.selectors canonicalChild childBidiOverrideContext childCtx computedMap stylesheet direct
                                 | _ ->
                                     // Contents wrappers supply their own cascade context.
                                     match Map.tryFind childBox.nodeId contentsChildRelayout with
-                                    | Some relayout -> layoutItem None (relayout stats styleCache)
+                                    | Some entry -> layoutItem stats.selectors entry.Canonical entry.Bidi entry.Context entry.Parent entry.Sheet (entry.Relayout stats styleCache)
                                     | None -> childBox
                             else childBox
                         let margin = childBox.style.BoxModel.Margin
@@ -7389,7 +7416,7 @@ and private layoutIncrementalWithBidi canonical projection
         styleInvalidated <- true
     try
         let canMemoFinal =
-            flexMeasureDepth > 0 && bidiOverrideContext.IsNone && containerStack.IsEmpty
+            flexMeasureDepth > 0 && bidiOverrideContext.IsNone
             && parentGridColumns.IsNone && parentGridRows.IsNone && animStyleOverrides.IsEmpty
             && not slottedSelfInvalidated
         let computedBefore = stats.layoutsComputed
@@ -7424,6 +7451,7 @@ and private layoutIncrementalWithBidi canonical projection
                 Context = ctx
                 Parent = parentComputed
                 Sheet = stylesheet
+                Containers = containerStack
                 FontGeneration = Fonts.generation ()
                 UnsafeReason = unsafeReason
                 CacheDelta = cacheDelta

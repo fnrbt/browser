@@ -6831,6 +6831,107 @@ let private testResolveCascadedCachedContextNormalizationAndButtonType () =
         pctOk && cacheOk, sprintf "bypasses=%d hits=%d convs=%d w500=%A w900=%A" work.PresentationalBypasses work.InputHits work.Conversions s500.Width s900.Width
     )
 
+let private testInternStyleKeyDistinguishesCustomPropsAndSharesIdentical () =
+    test "Cascade: InternStyleKey distinguishes differing trailing custom properties and shares identical maps" (fun () ->
+        let cache = Browser.Cascade.createStyleCache ()
+        let ctx = Browser.Units.Context.defaults
+        let makeMap tailVal =
+            [ yield "display", Browser.CssParser.Keyword "block"
+              yield "color", Browser.CssParser.Color (1uy, 2uy, 3uy, 255uy)
+              yield "width", Browser.CssParser.Length (100.0, "px")
+              for i in 1 .. 48 do
+                  yield sprintf "--tok-%d" i, Browser.CssParser.Length (float i, "px")
+              yield "--tok-49", Browser.CssParser.Length (tailVal, "px") ]
+            |> Map.ofList
+        let m1a = makeMap 1.0
+        let m1b = makeMap 1.0
+        let m2 = makeMap 2.0
+        let (s1a, _) = Browser.Cascade.styleCacheIntern cache ctx m1a (fun () -> Browser.Cascade.valueToStyle ctx m1a)
+        let (s1b, _) = Browser.Cascade.styleCacheIntern cache ctx m1b (fun () -> Browser.Cascade.valueToStyle ctx m1b)
+        let (s2, _) = Browser.Cascade.styleCacheIntern cache ctx m2 (fun () -> Browser.Cascade.valueToStyle ctx m2)
+        let (hits, misses, _) = Browser.Cascade.styleCacheStats cache
+        let passed =
+            obj.ReferenceEquals(s1a, s1b)
+            && not (obj.ReferenceEquals(s1a, s2))
+            && hits = 1 && misses = 2
+        passed, sprintf "sameRef=%b diffRef=%b hits=%d misses=%d" (obj.ReferenceEquals(s1a, s1b)) (not (obj.ReferenceEquals(s1a, s2))) hits misses
+    )
+
+let private testContainerTypePreservesDescendantLayoutCache () =
+    test "IncrementalLayout: container-type subtree keeps layout cache hits cleanly and invalidates when container resizes" (fun () ->
+        let childrenHtml =
+            [ for _ in 1 .. 10 -> """<div class="row" style="height: 10px;">Item</div>""" ]
+            |> String.concat ""
+        let html =
+            sprintf """<html><head><style>
+                body { margin: 0; }
+                .shell { container-type: inline-size; width: 600px; }
+                .card { width: 120px; }
+                @container (min-width: 500px) { .card { width: 240px; } }
+            </style></head><body><div class="shell"><div class="card">%s</div></div></body></html>""" childrenHtml
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
+        let rec findClass (cls: string) (n: Browser.MutableDom.DomNode) =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "class" = Some cls -> Some n
+            | _ -> n.children |> List.tryPick (findClass cls)
+        let rec findBoxId id (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.nodeId = id then Some b else b.children |> List.tryPick (findBoxId id)
+        let shell = (findClass "shell" root).Value
+        let card = (findClass "card" root).Value
+        let (box1, cache1, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let w1 = (findBoxId card.id box1).Value.width
+        let s2 = Browser.IncrementalLayout.createStats()
+        let (_, cache2, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults cache1 s2
+        Browser.MutableDom.setStyle shell "width" "400px"
+        let (box3, _, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults cache2 (Browser.IncrementalLayout.createStats())
+        let w3 = (findBoxId card.id box3).Value.width
+        let passed = abs (w1 - 240.0) < 0.1 && s2.cacheHits >= 1 && s2.layoutsComputed = 0 && abs (w3 - 120.0) < 0.1
+        passed, sprintf "w1=%.1f pass2Hits=%d pass2Computed=%d w3=%.1f" w1 s2.cacheHits s2.layoutsComputed w3
+    )
+
+let private testSlottedGridItemMemoizesFlexMeasurement () =
+    test "IncrementalLayout: slotted grid item inside nested flex rows reuses FlexMeasurements" (fun () ->
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                x-grid { display: grid; grid-template-columns: auto 1fr; }
+                .row { display: flex; flex-direction: row; }
+            </style></head><body>
+                <x-grid id="host">
+                    <div class="row"><div class="row"><div class="row"><div class="row"><div style="width: 40px; height: 20px;"></div></div></div></div></div>
+                    <div style="height: 20px;">Side</div>
+                </x-grid>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
+        let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+            | _ -> n.children |> List.tryPick (findId id)
+        let host = (findId "host" root).Value
+        let sr = Browser.MutableDom.createShadowRoot factory host "open"
+        let slotEl = Browser.MutableDom.createElement factory "slot" []
+        Browser.MutableDom.appendChild sr slotEl
+        Browser.MutableDom.attachShadowRoot host sr
+        let stats = Browser.IncrementalLayout.createStats()
+        let _ =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty stats
+        let passed = stats.layoutsComputed < 60
+        passed, sprintf "layoutsComputed=%d cacheHits=%d" stats.layoutsComputed stats.cacheHits
+    )
+
 let private testHostSlottedCombinatorAndSpinnerHide () =
     test "shadow DOM :host(:not([loading])) ::slotted() hides and shows slotted element by host attribute" (fun () ->
         let html =
@@ -11024,6 +11125,9 @@ let runAll () =
     testSubjectOnlySiblingSplicePreservesDescendantsAndAncestorRuleUpdates()
     testSubjectOnlyHasPreservesDescendantsAndAncestorHasUpdates()
     testResolveCascadedCachedContextNormalizationAndButtonType()
+    testInternStyleKeyDistinguishesCustomPropsAndSharesIdentical()
+    testContainerTypePreservesDescendantLayoutCache()
+    testSlottedGridItemMemoizesFlexMeasurement()
     testHostSlottedCombinatorAndSpinnerHide()
     testAspectRatioMaxHeightThroughDisplayContents()
     testMissingFamilySkippedAheadOfWebFont()
