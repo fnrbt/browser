@@ -3784,6 +3784,70 @@ let runAwaitBehaviourOnly () =
             """
             "__iife_res"
             "12:true|12:true|25"
+        // Array.prototype named & method IC fast path across small/large plain arrays, invalidation,
+        // own expando shadowing, and Object.setPrototypeOf.
+        testGlobalAfterRun "array prototype IC caches methods across small/large arrays and invalidates cleanly"
+            """
+            (function(){
+                var sum = 0;
+                for (var i = 0; i < 50; i++) {
+                    var a = [1, 2];
+                    a.push(i);
+                    var sl = a.slice(1);
+                    var mp = sl.map(function(x){ return x + 1; });
+                    sum += (typeof a.slice === 'function' ? mp[1] : 0);
+                }
+                var big = new Array(70000);
+                big.push(99);
+                var bigTail = big.slice(-1)[0];
+                Array.prototype.myTag = 't1';
+                var t1 = ([1]).myTag + ':' + big.myTag;
+                Array.prototype.myTag = 't2';
+                var t2 = ([1]).myTag + ':' + big.myTag;
+                delete Array.prototype.myTag;
+                var sh = [1, 2];
+                sh.push = function(){ return 999; };
+                var cp = [1, 2];
+                Object.setPrototypeOf(cp, { push: function(){ return 777; } });
+                globalThis.__arr_proto_ic = sum + '|' + bigTail + '|' + t1 + '|' + t2 + '|' + sh.push(3) + '|' + cp.push(3);
+            })();
+            """
+            "__arr_proto_ic"
+            "1275|99|t1:t1|t2:t2|999|777"
+        // Minor-GC dirty-IC-block tracker clears young proto values, receiver protos, and dynmap keys.
+        testGlobalAfterRun "minor GC dirty IC block tracker clears young proto values, receiver protos, and dynmap keys"
+            """
+            (function(){
+                function getTag(o) { return o.tag; }
+                function makeChild(sfx) {
+                    var p = { tag: 'val_' + sfx };
+                    return Object.create(p);
+                }
+                var c1 = makeChild('one');
+                var r1a = getTag(c1);
+                var r1b = getTag(c1);
+                __forceMinorGC();
+                var c2 = makeChild('two');
+                var r1c = getTag(c1);
+                var r2a = getTag(c2);
+                __forceMinorGC();
+                var r2b = getTag(c2);
+
+                var dynObj = {};
+                for (var j = 0; j < 20; j++) dynObj['dyn_' + j] = j * 10;
+                function readDyn(o, k) { return o[k]; }
+                var d1 = readDyn(dynObj, 'dyn_' + 5);
+                var d2 = readDyn(dynObj, 'dyn_' + 5);
+                __forceMinorGC();
+                var junk = [];
+                for (var t = 0; t < 200; t++) junk.push('junk_' + t);
+                var d3 = readDyn(dynObj, 'dyn_' + 5);
+                var d4 = readDyn(dynObj, 'dyn_' + 6);
+                globalThis.__gc_ic_tracker = [r1a, r1b, r1c, r2a, r2b, d1, d2, d3, d4].join('|');
+            })();
+            """
+            "__gc_ic_tracker"
+            "val_one|val_one|val_one|val_two|val_two|50|50|50|60"
     finally
         for (key, value) in saved do
             System.Environment.SetEnvironmentVariable(key, value)

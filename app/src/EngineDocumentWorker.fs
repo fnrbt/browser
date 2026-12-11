@@ -208,11 +208,15 @@ let run (pipeName: string) (sessionText: string) : int =
                         requireDocument() |> ignore
                         let head = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.MicrotaskQueueHead)
                         let tail = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.MicrotaskQueueTail)
+                        let profLines = App.EngineProfiling.reportLines ()
                         P.encode (fun w ->
                             P.writeStrings w
-                                [ sprintf "[browse-async] native=%s" (App.BrowserDomBridge.pendingWorkSummary())
-                                  sprintf "[browse-microtasks] head=0x%X tail=0x%X" head tail ])
-                    | Close -> (requireDocument()).Dispose(); [||]
+                                ([ sprintf "[browse-async] native=%s" (App.BrowserDomBridge.pendingWorkSummary())
+                                   sprintf "[browse-microtasks] head=0x%X tail=0x%X" head tail ] @ profLines))
+                    | Close ->
+                        App.EngineProfiling.flush()
+                        (requireDocument()).Dispose()
+                        [||]
                 App.EngineAttribution.Child.mark App.EngineAttribution.Child.RequestExecuted
                 let current = document
                 let commands = current |> Option.map (fun d -> d.TakeWindowCommands()) |> Option.defaultValue []
@@ -245,6 +249,7 @@ let run (pipeName: string) (sessionText: string) : int =
                 let text = if text.Length > 4096 then text.Substring(0, 4096) else text
                 connection.Send({ Kind = MessageKind.Failure; RequestId = message.RequestId; Payload = Encoding.UTF8.GetBytes(text) })
                 running <- false
+        App.EngineProfiling.flush()
         lifetime.Cancel()
         0
     with ex ->

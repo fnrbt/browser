@@ -2967,7 +2967,12 @@ let run (argv: string array) longWasmTest coldWasm =
                     sleepForSoonTimer()
             logStage "wait"
 
-            if asyncDebugEnabled then
+            let runtimeDiagRequested =
+                asyncDebugEnabled
+                || Environment.GetEnvironmentVariable("JS_BUILTIN_COUNTERS") = "1"
+                || (let v = Environment.GetEnvironmentVariable("JS_SHAPE_STATS") in not (String.IsNullOrEmpty v) && v <> "0")
+                || not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("JS_GC_PAUSE_LOG")))
+            if runtimeDiagRequested then
                 match (getActiveTab state).VmDocument with
                 | Some owner ->
                     let diagnostics = owner.Enqueue((fun session -> session.RuntimeDiagnosticsAsync()), ignore)
