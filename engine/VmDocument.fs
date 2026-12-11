@@ -196,6 +196,7 @@ type Document = {
     /// The keys of the web font faces registered (Cascade.WebFontLoad.Key).
     RegisteredFonts: HashSet<string>
     mutable StyleKeys: (int * string * bool * string option) list
+    mutable StyleEntries: (int * string * bool * string option * bool * CssParser.StyleSheet) list
     mutable FrameSources: string list
     LifecycleEvents: ResizeArray<LifecycleEvent>
     ResourceEvents: ResizeArray<LifecycleEvent>
@@ -715,26 +716,111 @@ let private refreshResourcesCore (doc: Document) =
             if List.length batch >= 2 && requestBytes < 16L * 1024L * 1024L - 4096L then
                 doc.Host.FetchSheets batch
         if candidates.Count >= 2 then prefetchBatch ()
-        let sheet =
-            keys |> List.collect (fun (id, source, isLink, media) ->
+        let oldSheet = doc.Sheet
+        let oldEntries = doc.StyleEntries
+        let hadCache = not doc.Cache.IsEmpty
+        let reusableEntries =
+            if baseChanged then None
+            else
+                let map = Dictionary<int * string * bool * string option, CssParser.StyleSheet>()
+                for id, source, isLink, media, hadPending, rules in oldEntries do
+                    if not hadPending then
+                        map.[(id, source, isLink, media)] <- rules
+                Some map
+        let newEntries =
+            keys |> List.map (fun ((id, source, isLink, media) as key) ->
+                let mutable entryPending = false
+                let fetchEntrySheet url =
+                    let res = fetchSheet url
+                    match res with
+                    | Error "loading" -> entryPending <- true
+                    | _ -> ()
+                    res
                 if isLink then
                     let url =
                         match resolvedLinks with
                         | Some resolved -> resolved.[id]
                         | None -> doc.Host.Resolve baseUrl source
                     if nextBatch < candidates.Count && candidates.[nextBatch] = url then prefetchBatch ()
-                    match fetchSheet url with
-                    | Ok (css, effective) -> parseSheetWith fetchSheet doc.Host effective [url] css |> wrap media
-                    | Error _ -> []
-                else parseSheetWith fetchSheet doc.Host baseUrl [] source |> wrap media)
-        doc.Sheet <- userAgentSheet @ sheet
+                    match reusableEntries with
+                    | Some map when map.ContainsKey key ->
+                        (id, source, isLink, media, false, map.[key])
+                    | _ ->
+                        let rules =
+                            match fetchEntrySheet url with
+                            | Ok (css, effective) -> parseSheetWith fetchEntrySheet doc.Host effective [url] css |> wrap media
+                            | Error _ -> []
+                        (id, source, isLink, media, entryPending, rules)
+                else
+                    match reusableEntries with
+                    | Some map when map.ContainsKey key ->
+                        (id, source, isLink, media, false, map.[key])
+                    | _ ->
+                        let rules = parseSheetWith fetchEntrySheet doc.Host baseUrl [] source |> wrap media
+                        (id, source, isLink, media, entryPending, rules))
+        let sheet = newEntries |> List.collect (fun (_, _, _, _, _, rules) -> rules)
+        let newSheet = userAgentSheet @ sheet
+        doc.Sheet <- newSheet
+        doc.StyleEntries <- newEntries
         doc.PointerStateDependencies <- Cascade.pointerStateDependencies doc.Sheet
         doc.PendingFonts <- false
         registerFonts doc doc.Sheet
         doc.PendingStyles <- pendingStyles
-        match doc.TraceLayout with Some trace -> trace ("evict stylesheet entries=" + string doc.Cache.Count) | None -> ()
-        clearLayoutCache doc
-        doc.Layout <- None
+        let fullClear () =
+            match doc.TraceLayout with Some trace -> trace ("evict stylesheet entries=" + string doc.Cache.Count) | None -> ()
+            clearLayoutCache doc
+            doc.Layout <- None
+        let rebindDocCaches () =
+            let prevPublished = doc.Cache
+            doc.Cache <- IncrementalLayout.rebindCacheSheet oldSheet newSheet prevPublished
+            match doc.ScrollbarProbe with
+            | Some state when obj.ReferenceEquals(state.Published, prevPublished) ->
+                let probeCache' = IncrementalLayout.rebindCacheSheet oldSheet newSheet state.ProbeCache
+                doc.ScrollbarProbe <- Some { state with Published = doc.Cache; ProbeCache = probeCache' }
+            | _ -> doc.ScrollbarProbe <- None
+        if hadCache && not doc.Cache.IsEmpty && not baseChanged then
+            let keyOf (id, source, isLink, media, _, _) = (id, source, isLink, media)
+            let newStable = HashSet<int * string * bool * string option>()
+            for id, source, isLink, media, hadPending, _ in newEntries do
+                if not hadPending then newStable.Add (id, source, isLink, media) |> ignore
+            let commonKeys = HashSet<int * string * bool * string option>()
+            for id, source, isLink, media, hadPending, _ in oldEntries do
+                let k = (id, source, isLink, media)
+                if not hadPending && newStable.Contains k then commonKeys.Add k |> ignore
+            let commonOld = oldEntries |> List.choose (fun e -> let k = keyOf e in if commonKeys.Contains k then Some k else None)
+            let commonNew = newEntries |> List.choose (fun e -> let k = keyOf e in if commonKeys.Contains k then Some k else None)
+            if commonOld = commonNew then
+                let deltaRules =
+                    [ for (_, _, _, _, _, rules) as e in oldEntries do
+                        if not (commonKeys.Contains (keyOf e)) then yield! rules
+                      for (_, _, _, _, _, rules) as e in newEntries do
+                        if not (commonKeys.Contains (keyOf e)) then yield! rules ]
+                if deltaRules.IsEmpty then
+                    rebindDocCaches ()
+                    match doc.TraceLayout with Some trace -> trace ("evict stylesheet-noop entries=" + string doc.Cache.Count) | None -> ()
+                    doc.Layout <- None
+                    doc.LastStyleRead <- None
+                    doc.InvalidationVersion <- doc.InvalidationVersion + 1
+                else
+                    match Cascade.analyzeDeltaRules deltaRules with
+                    | Some subjects ->
+                        let matched = ResizeArray<DomNode>()
+                        for KeyValue(_, node) in doc.Nodes do
+                            if matched.Count <= 500 && IncrementalLayout.nodeMatchesDeltaSubjects subjects node then
+                                matched.Add node
+                        if matched.Count <= 500 then
+                            for node in matched do MutableDom.markDirty node
+                            rebindDocCaches ()
+                            doc.Layout <- None
+                            doc.LastStyleRead <- None
+                            doc.InvalidationVersion <- doc.InvalidationVersion + 1
+                            match doc.TraceLayout with
+                            | Some trace -> trace ("evict stylesheet-incremental matched=" + string matched.Count + " entries=" + string doc.Cache.Count)
+                            | None -> ()
+                        else fullClear ()
+                    | None -> fullClear ()
+            else fullClear ()
+        else fullClear ()
         if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "stylesheet"
     // Layout and JS share authored resource keys; switch their base before either can read them.
     if baseChanged then
@@ -809,6 +895,60 @@ let updateUrl (doc: Document) absoluteUrl =
         refreshResources doc
 
 
+/// Attributes with HTML/SVG presentational, resource, control, slot, or metadata semantics
+/// whose mutation may affect layout/paint even without matching an authored CSS selector.
+let private presentationalLayoutAttrs =
+    HashSet<string>(
+        [ "style"; "class"; "id"; "hidden"; "dir"; "lang"; "xml:lang"; "slot"; "name"
+          "width"; "height"; "src"; "srcset"; "sizes"; "poster"; "controls"; "autoplay"
+          "muted"; "loop"; "preload"; "open"; "disabled"; "readonly"; "required"; "checked"
+          "selected"; "multiple"; "value"; "placeholder"; "type"; "size"; "rows"; "cols"
+          "colspan"; "rowspan"; "span"; "start"; "reversed"; "align"; "valign"; "bgcolor"
+          "color"; "border"; "cellpadding"; "cellspacing"; "frameborder"; "marginwidth"
+          "marginheight"; "hspace"; "vspace"; "nowrap"; "wrap"; "href"; "rel"; "media"
+          "content"; "http-equiv"; "srcdoc"; "contenteditable"; "inert"; "popover"
+          "tabindex"; "alt"; "label"; "summary"; "cite"; "for"; "min"; "max"; "step"
+          "list"; "autocomplete"; "inputmode"; "enterkeyhint"; "role"; "viewbox"
+          "preserveaspectratio"; "xmlns"; "xlink:href"; "d"; "x"; "y"; "x1"; "y1"
+          "x2"; "y2"; "cx"; "cy"; "r"; "rx"; "ry"; "fx"; "fy"; "dx"; "dy"; "points"
+          "transform"; "fill"; "fill-opacity"; "fill-rule"; "stroke"; "stroke-width"
+          "stroke-opacity"; "stroke-linecap"; "stroke-linejoin"; "stroke-dasharray"
+          "stroke-dashoffset"; "opacity"; "clip-path"; "clip-rule"; "mask"; "filter"
+          "stop-color"; "stop-opacity"; "offset"; "gradientunits"; "gradienttransform"
+          "patternunits"; "patterntransform"; "marker-start"; "marker-mid"
+          "marker-end"; "text-anchor"; "dominant-baseline"; "font-size"; "font-family"
+          "font-weight"; "font-style"; "letter-spacing"; "word-spacing"; "visibility"
+          "display"; "overflow"; "vector-effect"; "pathlength"; "decoding"; "loading"
+          "ismap"; "usemap"; "shape"; "coords"; "headers"; "scope"; "abbr"; "axis"
+          "char"; "charoff"; "rules"; "frame"; "compact"; "noshade"; "clear"; "face"
+          "alink"; "link"; "vlink"; "text"; "background"; "topmargin"; "leftmargin"
+          "rightmargin"; "bottommargin" ],
+        System.StringComparer.Ordinal)
+
+let private attrAffectsLayout (doc: Document) (node: DomNode) (key: string) : bool =
+    if node.namespaceKind <> Dom.HTML || doc.ResourcesDirty || doc.PendingStyles || doc.Cache.IsEmpty then
+        true
+    else
+        let lower = key.ToLowerInvariant()
+        if presentationalLayoutAttrs.Contains lower || node.hooks.hostContextAttrs.Contains lower then
+            true
+        else
+            let inTree =
+                match MutableDom.shadowRootOf node with
+                | Some sr ->
+                    match IncrementalLayout.shadowSheetFeatures sr with
+                    | Some sf -> sf.Attributes.Contains lower
+                    | None -> true
+                | None -> (Cascade.stylesheetSelectorFeatures doc.Sheet).Attributes.Contains lower
+            if inTree then true
+            else
+                match node.shadowRoot with
+                | Some sr ->
+                    match IncrementalLayout.shadowSheetFeatures sr with
+                    | Some sf -> sf.Attributes.Contains lower
+                    | None -> true
+                | None -> false
+
 /// Begin with an unadvanced parser: install the JS world before the first parser mutation.
 let create (host: Host) url html : Result<Document, string> =
     useUserAgentOrigin ()
@@ -844,7 +984,7 @@ let create (host: Host) url html : Result<Document, string> =
         SeenScripts = HashSet(); ScriptStates = Dictionary(); ScriptSources = Dictionary(); StyleSources = Dictionary()
         ImportMap = ImportMap.empty; ImportMapErrors = ResizeArray(); ResolvedModules = ResizeArray()
         IframeDescendants = Dictionary(); RegisteredFonts = HashSet()
-        StyleKeys = []; FrameSources = []; LifecycleEvents = ResizeArray(); ResourceEvents = ResizeArray()
+        StyleKeys = []; StyleEntries = []; FrameSources = []; LifecycleEvents = ResizeArray(); ResourceEvents = ResizeArray()
         ResumeParser = false; DomContentLoaded = false
         PendingImages = []; PendingImageIds = HashSet(); PendingMedia = []
         PendingAutoplay = []
@@ -855,6 +995,7 @@ let create (host: Host) url html : Result<Document, string> =
     factory.hooks.stylesheetChanged <- Some (fun node ->
         invalidateLayout doc node
         if Map.containsKey node.id doc.Nodes then doc.ResourcesDirty <- true)
+    factory.hooks.attrAffectsLayout <- Some (attrAffectsLayout doc)
     Ok doc
 
 let drainLifecycleEvents (doc: Document) =
@@ -894,6 +1035,8 @@ let dispose (doc: Document) =
     doc.Iframes <- Map.empty
     ResourceStore.clear doc.Resources
     doc.IframeDescendants.Clear()
+    doc.StyleKeys <- []
+    doc.StyleEntries <- []
     doc.StyleSources.Clear()
     doc.ScriptSources.Clear()
     doc.ImportMap <- ImportMap.empty
@@ -980,11 +1123,27 @@ let invalidateIntrinsicImageLayout (doc: Document) (ids: HashSet<int>) : bool =
         doc.Layout <- None
         if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "image"
         match doc.TraceLayout with Some trace -> trace ("evict image ids=" + string ids.Count) | None -> ()
-        for id in ids do doc.Cache <- Map.remove id doc.Cache
+        let published = doc.Cache
+        let mutable nextCache = published
+        for id in ids do nextCache <- Map.remove id nextCache
+        doc.Cache <- nextCache
+        match doc.ScrollbarProbe with
+        | Some state when obj.ReferenceEquals(state.Published, published) ->
+            let mutable nextProbe = state.ProbeCache
+            for id in ids do nextProbe <- Map.remove id nextProbe
+            doc.ScrollbarProbe <- Some { state with Published = nextCache; ProbeCache = nextProbe }
+        | _ -> doc.ScrollbarProbe <- None
         true
     else
         invalidateResourceLayout doc
         false
+
+let invalidateVideoLayout (doc: Document) (node: DomNode) =
+    MutableDom.markDirty node
+    invalidateLayout doc node
+    if doc.TraceLayout.IsSome && connected doc node then
+        doc.LastLayoutChange <- "video"
+        match doc.TraceLayout with Some trace -> trace ("evict video node=" + string node.id) | None -> ()
 
 let writeDocument (doc: Document) html =
     match doc.RunningScript, doc.Parser with
@@ -1318,17 +1477,18 @@ let private layoutForCore reason (doc: Document) width height =
                 | None -> ()
             doc.SelectiveImageUnsafe <-
                 doc.SelectiveImageUnsafe || IncrementalLayout.selectiveImageUnsafeThisLayout ()
+        let mutable attemptedNarrow = None
         let steadyNarrow =
             match pairedState with
             | Some state when doc.CaptureScrollbar.IsNone && width = doc.ViewWidth && height = doc.ViewHeight
                               && state.ScrollbarWidth > 0.0 && width > state.ScrollbarWidth
-                              && state.LastBottom > height * 1.5 ->
+                              && state.LastBottom > height * 1.15 ->
                 let (narrowBox, narrowCache, _, _), narrowContents =
                     runLayout None IncrementalLayout.ScrollbarProbe (width - state.ScrollbarWidth) doc.Cache doc.CacheContents
                 noteUnsafe ()
                 let narrowHtml, rootCanScroll, stable, narrowBottom = checkScrollbarState narrowBox
                 if rootCanScroll && not stable && narrowHtml.style.ScrollbarWidth = state.ScrollbarWidth
-                   && narrowBottom > height * 1.5 then
+                   && narrowBottom > height * 1.15 then
                     IncrementalLayout.finishViewportLayout doc.Root
                     doc.ScrollbarProbe <- Some {
                         Published = narrowCache
@@ -1339,6 +1499,7 @@ let private layoutForCore reason (doc: Document) width height =
                     }
                     Some (narrowBox, narrowCache, narrowContents)
                 else
+                    attemptedNarrow <- Some (narrowBox, narrowCache, narrowContents, state.ScrollbarWidth, narrowBottom)
                     None
             | _ -> None
         let box, cache, contents =
@@ -1349,34 +1510,48 @@ let private layoutForCore reason (doc: Document) width height =
                     match pairedState with
                     | Some state when state.ProbeCache.IsEmpty -> doc.Cache, doc.CacheContents, false
                     | _ -> probeCache, probeContents, paired
-                let probePass = if fallbackPaired then IncrementalLayout.ScrollbarProbe else IncrementalLayout.Standalone
+                let probePass =
+                    if attemptedNarrow.IsSome then IncrementalLayout.ScrollbarCommit
+                    elif fallbackPaired then IncrementalLayout.ScrollbarProbe
+                    else IncrementalLayout.Standalone
                 let (first, firstCache, _, _), firstContents = runLayout None probePass width fallbackProbeCache fallbackProbeContents
                 noteUnsafe ()
                 let html, rootCanScroll, stable, firstBottom = checkScrollbarState first
                 if rootCanScroll && not stable && html.style.ScrollbarWidth > 0.0 &&
                    width > html.style.ScrollbarWidth && firstBottom > height then
-                    let work = doc.CaptureScrollbar |> Option.map (fun _ -> Dictionary<int,int>())
-                    let (b, c, _, _), contents =
-                        if fallbackPaired then
-                            runLayout work IncrementalLayout.ScrollbarCommit (width - html.style.ScrollbarWidth) doc.Cache doc.CacheContents
-                        else
-                            runLayout work IncrementalLayout.Standalone (width - html.style.ScrollbarWidth) firstCache firstContents
-                    match doc.CaptureScrollbar, work with
-                    | Some capture, Some counts ->
-                        doc.CaptureScrollbar <- None
-                        capture first b counts
-                    | _ -> ()
-                    let _, _, _, narrowBottom = checkScrollbarState b
-                    doc.ScrollbarProbe <- Some {
-                        Published = c
-                        ProbeCache = firstCache
-                        ProbeContents = firstContents
-                        ScrollbarWidth = html.style.ScrollbarWidth
-                        LastBottom = narrowBottom
-                    }
-                    b, c, contents
+                    match doc.CaptureScrollbar, attemptedNarrow with
+                    | None, Some (nb, nc, ncontents, sw, nbottom) when sw = html.style.ScrollbarWidth ->
+                        doc.ScrollbarProbe <- Some {
+                            Published = nc
+                            ProbeCache = firstCache
+                            ProbeContents = firstContents
+                            ScrollbarWidth = sw
+                            LastBottom = nbottom
+                        }
+                        nb, nc, ncontents
+                    | _ ->
+                        let work = doc.CaptureScrollbar |> Option.map (fun _ -> Dictionary<int,int>())
+                        let (b, c, _, _), contents =
+                            if fallbackPaired && attemptedNarrow.IsNone then
+                                runLayout work IncrementalLayout.ScrollbarCommit (width - html.style.ScrollbarWidth) doc.Cache doc.CacheContents
+                            else
+                                runLayout work IncrementalLayout.Standalone (width - html.style.ScrollbarWidth) firstCache firstContents
+                        match doc.CaptureScrollbar, work with
+                        | Some capture, Some counts ->
+                            doc.CaptureScrollbar <- None
+                            capture first b counts
+                        | _ -> ()
+                        let _, _, _, narrowBottom = checkScrollbarState b
+                        doc.ScrollbarProbe <- Some {
+                            Published = c
+                            ProbeCache = firstCache
+                            ProbeContents = firstContents
+                            ScrollbarWidth = html.style.ScrollbarWidth
+                            LastBottom = narrowBottom
+                        }
+                        b, c, contents
                 else
-                    if fallbackPaired then IncrementalLayout.finishViewportLayout doc.Root
+                    if fallbackPaired && attemptedNarrow.IsNone then IncrementalLayout.finishViewportLayout doc.Root
                     first, firstCache, firstContents
         noteUnsafe ()
         doc.SelectiveImageUnsafe <-

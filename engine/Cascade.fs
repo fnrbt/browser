@@ -221,10 +221,68 @@ type SiblingDependency = {
     Parent: Selector
     Source: Selector
     SourceTag: string option
+    SourceAttrs: string list
+    SourceUsesDefined: bool
+    SourceUsesState: bool
     Target: Selector
     Adjacent: bool
     ReadsChildren: bool
 }
+
+let private analyzeSiblingSource (sel: Selector) : string list * bool * bool =
+    let attrs = ResizeArray<string>()
+    let mutable usesDefined = false
+    let mutable usesState = false
+    let addAttr (name: string) =
+        let lower = name.ToLowerInvariant()
+        if not (attrs.Contains lower) then attrs.Add lower
+    let rec walkPseudo = function
+        | CssParser.Defined -> usesDefined <- true
+        | CssParser.Lang _ -> addAttr "lang"; addAttr "xml:lang"
+        | CssParser.Link | CssParser.Visited | CssParser.AnyLink -> addAttr "href"
+        | CssParser.Disabled | CssParser.Enabled -> addAttr "disabled"
+        | CssParser.Required | CssParser.Optional -> addAttr "required"
+        | CssParser.ReadOnly | CssParser.ReadWrite ->
+            addAttr "readonly"; addAttr "disabled"; addAttr "contenteditable"
+        | CssParser.PlaceholderShown -> addAttr "placeholder"; addAttr "value"
+        | CssParser.Checked -> addAttr "checked"; usesState <- true
+        | CssParser.Target -> addAttr "id"
+        | CssParser.Is branches | CssParser.Where branches | CssParser.Not branches ->
+            for b in branches do walkCompound b
+        | CssParser.Has rels ->
+            usesState <- true
+            for _, inner in rels do walkHasInner inner
+        | CssParser.Hover | CssParser.Focus | CssParser.FocusWithin | CssParser.Active
+        | CssParser.FocusVisible | CssParser.Indeterminate | CssParser.Modal | CssParser.Empty
+        | CssParser.FirstChild | CssParser.LastChild | CssParser.OnlyChild
+        | CssParser.FirstOfType | CssParser.LastOfType | CssParser.OnlyOfType
+        | CssParser.NthChild _ | CssParser.NthLastChild _ | CssParser.NthOfType _ | CssParser.NthLastOfType _
+        | CssParser.Host | CssParser.HostFn _ | CssParser.HostContext _ -> usesState <- true
+        | CssParser.Root | CssParser.Scope | CssParser.UnknownPseudo _ -> ()
+    and walkHasInner s =
+        match s with
+        | Element _ | Universal -> ()
+        | Class _ -> addAttr "class"
+        | Id _ -> addAttr "id"
+        | Attribute (name, _, _) -> addAttr name
+        | WithAttribute (inner, name, _, _) -> walkHasInner inner; addAttr name
+        | WithPseudoClass (inner, p) -> walkHasInner inner; walkPseudo p
+        | WithPseudoElement (inner, Slotted arg) -> walkHasInner inner; walkHasInner arg
+        | WithPseudoElement (inner, _) -> walkHasInner inner
+        | Compound (a, b) | Combined (a, _, b) -> walkHasInner a; walkHasInner b
+    and walkCompound s =
+        match s with
+        | Element _ | Universal -> ()
+        | Class _ -> addAttr "class"
+        | Id _ -> addAttr "id"
+        | Attribute (name, _, _) -> addAttr name
+        | WithAttribute (inner, name, _, _) -> walkCompound inner; addAttr name
+        | WithPseudoClass (inner, p) -> walkCompound inner; walkPseudo p
+        | WithPseudoElement (inner, _) -> walkCompound inner
+        | Compound (a, b) -> walkCompound a; walkCompound b
+        | Combined (_, _, right) -> walkCompound right
+    walkCompound sel
+    (List.ofSeq attrs, usesDefined, usesState)
 
 let rec private siblingSourceTag (sel: Selector) : string option =
     match sel with
@@ -275,7 +333,8 @@ let private structuralDependencies (stylesheet: StyleSheet) =
                 | Combined (left, combinator, right) ->
                     if combinator = AdjacentSibling || combinator = GeneralSibling then
                         let parent = match left with Combined (p, Child, _) -> localSubject p | _ -> Universal
-                        found.Add { Parent = parent; Source = localSubject left; SourceTag = siblingSourceTag left; Target = localSubject right; Adjacent = combinator = AdjacentSibling; ReadsChildren = readsEmpty left }
+                        let sourceAttrs, sourceUsesDefined, sourceUsesState = analyzeSiblingSource left
+                        found.Add { Parent = parent; Source = localSubject left; SourceTag = siblingSourceTag left; SourceAttrs = sourceAttrs; SourceUsesDefined = sourceUsesDefined; SourceUsesState = sourceUsesState; Target = localSubject right; Adjacent = combinator = AdjacentSibling; ReadsChildren = readsEmpty left }
                     collect left
                     collect right
                 | Compound (left, right) -> collect left; collect right
@@ -517,6 +576,274 @@ let stylesheetHasAnchors (stylesheet: StyleSheet) : HasAnchor list option =
                 else Some (all |> List.collect Option.get |> List.distinct)
             hasAnchorsCache.[box stylesheet] <- anchors
             anchors)
+
+/// Precomputed attribute/pseudo features read by selectors and declarations in a stylesheet,
+/// partitioned into self-matching features vs ancestor-side features (used for subtree invalidation).
+type SelectorFeatures = {
+    UsesDefined: bool
+    UsesStyleAttr: bool
+    DescendantUsesDefined: bool
+    DescendantUsesStyleAttr: bool
+    DescendantStyleSelectors: CssParser.Selector list option
+    HostContextAttrs: System.Collections.Generic.HashSet<string>
+    HostContextUsesDefined: bool
+    HostContextUsesStyle: bool
+    Attributes: System.Collections.Generic.HashSet<string>
+    DescendantAttributes: System.Collections.Generic.HashSet<string>
+}
+
+let private selectorFeaturesCache =
+    System.Collections.Generic.Dictionary<obj, SelectorFeatures>(HashIdentity.Reference)
+
+let rec private localCompoundUsesStyle (sel: CssParser.Selector) : bool =
+    let rec usesAnyStyle (s: CssParser.Selector) =
+        match s with
+        | CssParser.Attribute (name, _, _) -> name.ToLowerInvariant() = "style"
+        | CssParser.WithAttribute (inner, name, _, _) ->
+            name.ToLowerInvariant() = "style" || usesAnyStyle inner
+        | CssParser.WithPseudoClass (inner, pseudo) ->
+            let pseudoUses =
+                match pseudo with
+                | CssParser.Not sels | CssParser.Is sels | CssParser.Where sels ->
+                    sels |> List.exists usesAnyStyle
+                | CssParser.Has items ->
+                    items |> List.exists (fun (_, item) -> usesAnyStyle item)
+                | CssParser.HostFn innerSel -> usesAnyStyle innerSel
+                | _ -> false
+            pseudoUses || usesAnyStyle inner
+        | CssParser.WithPseudoElement (inner, _) -> usesAnyStyle inner
+        | CssParser.Compound (a, b) -> usesAnyStyle a || usesAnyStyle b
+        | CssParser.Combined (l, _, r) -> usesAnyStyle l || usesAnyStyle r
+        | _ -> false
+    match sel with
+    | CssParser.Combined (_, _, right) -> localCompoundUsesStyle right
+    | other -> usesAnyStyle other
+
+let rec private stripStyleAttrConstraints (sel: CssParser.Selector) : CssParser.Selector =
+    match sel with
+    | CssParser.Attribute (name, _, _) when name.ToLowerInvariant() = "style" ->
+        CssParser.Universal
+    | CssParser.WithAttribute (inner, name, op, v) ->
+        let inner' = stripStyleAttrConstraints inner
+        if name.ToLowerInvariant() = "style" then inner'
+        else CssParser.WithAttribute (inner', name, op, v)
+    | CssParser.Compound (a, b) ->
+        CssParser.Compound (stripStyleAttrConstraints a, stripStyleAttrConstraints b)
+    | CssParser.WithPseudoElement (inner, pe) ->
+        CssParser.WithPseudoElement (stripStyleAttrConstraints inner, pe)
+    | CssParser.WithPseudoClass (inner, pseudo) ->
+        let inner' = stripStyleAttrConstraints inner
+        match pseudo with
+        | CssParser.Is sels ->
+            CssParser.WithPseudoClass (inner', CssParser.Is (sels |> List.map stripStyleAttrConstraints))
+        | CssParser.Where sels ->
+            CssParser.WithPseudoClass (inner', CssParser.Where (sels |> List.map stripStyleAttrConstraints))
+        | other -> CssParser.WithPseudoClass (inner', other)
+    | CssParser.Combined (l, c, r) ->
+        CssParser.Combined (stripStyleAttrConstraints l, c, stripStyleAttrConstraints r)
+    | other -> other
+
+let stylesheetSelectorFeatures (stylesheet: StyleSheet) : SelectorFeatures =
+    lock selectorFeaturesCache (fun () ->
+        match selectorFeaturesCache.TryGetValue (box stylesheet) with
+        | true, features -> features
+        | _ ->
+            let attributes = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+            let descAttributes = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+            let hostContextAttrs = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+            let mutable usesDefined = false
+            let mutable usesStyleAttr = false
+            let mutable descUsesDefined = false
+            let mutable descUsesStyleAttr = false
+            let mutable hostContextUsesDefined = false
+            let mutable hostContextUsesStyle = false
+            let addAttr (inAncestorSide: bool) (inHostContext: bool) (name: string) =
+                let lower = name.ToLowerInvariant()
+                attributes.Add lower |> ignore
+                if lower = "style" then usesStyleAttr <- true
+                if inAncestorSide then
+                    descAttributes.Add lower |> ignore
+                    if lower = "style" then descUsesStyleAttr <- true
+                if inHostContext then
+                    hostContextAttrs.Add lower |> ignore
+                    if lower = "style" then hostContextUsesStyle <- true
+            let rec collectDeclAttrs (v: CssParser.Value) =
+                let rec walkCvs (cvs: CssParser.ComponentValue list) =
+                    for cv in cvs do
+                        match cv with
+                        | CssParser.CvFunction (fn, args) ->
+                            if fn.Equals("attr", System.StringComparison.OrdinalIgnoreCase) then
+                                match args |> List.tryPick (function CssParser.CvIdent name -> Some name | _ -> None) with
+                                | Some name -> addAttr false false name
+                                | None -> ()
+                            walkCvs args
+                        | CssParser.CvBlock (_, inner) -> walkCvs inner
+                        | _ -> ()
+                match v with
+                | CssParser.Keyword s ->
+                    let mutable idx = s.IndexOf("attr(", System.StringComparison.OrdinalIgnoreCase)
+                    while idx >= 0 do
+                        let start = idx + 5
+                        let closeIdx = s.IndexOf(')', start)
+                        if closeIdx > start then
+                            let inner = s.Substring(start, closeIdx - start).Trim()
+                            let mutable endName = 0
+                            while endName < inner.Length && inner.[endName] <> ' ' && inner.[endName] <> '\t' && inner.[endName] <> '\r' && inner.[endName] <> '\n' && inner.[endName] <> ',' && inner.[endName] <> ')' do
+                                endName <- endName + 1
+                            let name = inner.Substring(0, endName)
+                            if name <> "" then addAttr false false name
+                        idx <- s.IndexOf("attr(", start, System.StringComparison.OrdinalIgnoreCase)
+                | CssParser.Unresolved cvs
+                | CssParser.PendingShorthand (_, cvs) -> walkCvs cvs
+                | CssParser.WithUrlBase (_, inner) -> collectDeclAttrs inner
+                | _ -> ()
+            let descStyleSelectors = ResizeArray<CssParser.Selector>()
+            let mutable descStyleTooMany = false
+            let addDescStyleSelector (candidate: CssParser.Selector) =
+                if not descStyleTooMany && localCompoundUsesStyle candidate then
+                    let stripped = stripStyleAttrConstraints (localSubject candidate)
+                    let mutable seen = false
+                    for i = 0 to descStyleSelectors.Count - 1 do
+                        if descStyleSelectors.[i] = stripped then seen <- true
+                    if not seen then
+                        if descStyleSelectors.Count >= 32 then descStyleTooMany <- true
+                        else descStyleSelectors.Add stripped
+            let rec walkSel (inAncestorSide: bool) (inHostContext: bool) (sel: CssParser.Selector) =
+                match sel with
+                | CssParser.Element _ | CssParser.Universal -> ()
+                | CssParser.Class _ -> addAttr inAncestorSide inHostContext "class"
+                | CssParser.Id _ -> addAttr inAncestorSide inHostContext "id"
+                | CssParser.Attribute (name, _, _) -> addAttr inAncestorSide inHostContext name
+                | CssParser.WithAttribute (inner, name, _, _) ->
+                    walkSel inAncestorSide inHostContext inner
+                    addAttr inAncestorSide inHostContext name
+                | CssParser.Compound (left, right) ->
+                    walkSel inAncestorSide inHostContext left
+                    walkSel inAncestorSide inHostContext right
+                | CssParser.Combined (left, (CssParser.Descendant | CssParser.Child), right) ->
+                    if not inHostContext then addDescStyleSelector left
+                    walkSel true inHostContext left
+                    walkSel inAncestorSide inHostContext right
+                | CssParser.Combined (left, (CssParser.AdjacentSibling | CssParser.GeneralSibling), right) ->
+                    if inAncestorSide && not inHostContext then addDescStyleSelector left
+                    walkSel inAncestorSide inHostContext left
+                    walkSel inAncestorSide inHostContext right
+                | CssParser.WithPseudoElement (inner, CssParser.Slotted arg) ->
+                    walkSel inAncestorSide inHostContext inner
+                    walkSel inAncestorSide inHostContext arg
+                | CssParser.WithPseudoElement (inner, _) ->
+                    walkSel inAncestorSide inHostContext inner
+                | CssParser.WithPseudoClass (inner, pseudo) ->
+                    walkSel inAncestorSide inHostContext inner
+                    match pseudo with
+                    | CssParser.Defined ->
+                        usesDefined <- true
+                        if inAncestorSide then descUsesDefined <- true
+                        if inHostContext then hostContextUsesDefined <- true
+                    | CssParser.Lang _ ->
+                        addAttr inAncestorSide inHostContext "lang"
+                        addAttr inAncestorSide inHostContext "xml:lang"
+                    | CssParser.Link | CssParser.Visited | CssParser.AnyLink ->
+                        addAttr inAncestorSide inHostContext "href"
+                    | CssParser.Disabled | CssParser.Enabled ->
+                        addAttr inAncestorSide inHostContext "disabled"
+                    | CssParser.Required | CssParser.Optional ->
+                        addAttr inAncestorSide inHostContext "required"
+                    | CssParser.ReadOnly | CssParser.ReadWrite ->
+                        addAttr inAncestorSide inHostContext "readonly"
+                        addAttr inAncestorSide inHostContext "disabled"
+                        addAttr inAncestorSide inHostContext "contenteditable"
+                    | CssParser.PlaceholderShown ->
+                        addAttr inAncestorSide inHostContext "placeholder"
+                        addAttr inAncestorSide inHostContext "value"
+                    | CssParser.Checked ->
+                        addAttr inAncestorSide inHostContext "checked"
+                    | CssParser.Target ->
+                        addAttr inAncestorSide inHostContext "id"
+                    | CssParser.HostFn s ->
+                        if not inHostContext then addDescStyleSelector s
+                        walkSel true inHostContext s
+                    | CssParser.HostContext s -> walkSel true true s
+                    | CssParser.Is xs | CssParser.Where xs | CssParser.Not xs ->
+                        for x in xs do walkSel inAncestorSide inHostContext x
+                    | CssParser.Has rels ->
+                        for _, s in rels do walkSel inAncestorSide inHostContext s
+                    | _ -> ()
+            let rec visit item =
+                match item with
+                | CssParser.NormalRule rule ->
+                    for sel in rule.Selectors do walkSel false false sel
+                    for decl in rule.Declarations do collectDeclAttrs decl.Value
+                | CssParser.MediaRule rule -> List.iter visit rule.Items
+                | CssParser.SupportsRule rule -> List.iter visit rule.Items
+                | CssParser.LayerRule rule -> List.iter visit rule.Items
+                | CssParser.ContainerRule rule -> List.iter visit rule.Items
+                | CssParser.ScopeRule rule -> List.iter visit rule.Items
+                | _ -> ()
+            List.iter visit stylesheet
+            let descStyleList =
+                if descStyleTooMany then None
+                else
+                    let mutable out = []
+                    for i = descStyleSelectors.Count - 1 downto 0 do
+                        out <- descStyleSelectors.[i] :: out
+                    Some out
+            let features = {
+                UsesDefined = usesDefined
+                UsesStyleAttr = usesStyleAttr
+                DescendantUsesDefined = descUsesDefined
+                DescendantUsesStyleAttr = descUsesStyleAttr
+                DescendantStyleSelectors = descStyleList
+                HostContextAttrs = hostContextAttrs
+                HostContextUsesDefined = hostContextUsesDefined
+                HostContextUsesStyle = hostContextUsesStyle
+                Attributes = attributes
+                DescendantAttributes = descAttributes
+            }
+            selectorFeaturesCache.[box stylesheet] <- features
+            features)
+
+let rec private selectorUsesRoot = function
+    | CssParser.WithPseudoClass (_, CssParser.Root) -> true
+    | CssParser.WithPseudoClass (s, (CssParser.Is xs | CssParser.Where xs | CssParser.Not xs)) ->
+        selectorUsesRoot s || List.exists selectorUsesRoot xs
+    | CssParser.WithPseudoClass (s, CssParser.Has rels) ->
+        selectorUsesRoot s || (rels |> List.exists (fun (_, inner) -> selectorUsesRoot inner))
+    | CssParser.WithPseudoClass (s, _)
+    | CssParser.WithPseudoElement (s, _)
+    | CssParser.WithAttribute (s, _, _, _) -> selectorUsesRoot s
+    | CssParser.Compound (a, b) | CssParser.Combined (a, _, b) -> selectorUsesRoot a || selectorUsesRoot b
+    | _ -> false
+
+/// Extract targeted element subjects for an incremental stylesheet diff, or None if a full
+/// cache clear is required (too many rules, document-wide/global at-rules, or unkeyed subjects).
+let analyzeDeltaRules (deltaRules: StyleSheet) : (HasAnchorKey * Selector) list option =
+    let subjects = ResizeArray<HasAnchorKey * Selector>()
+    let mutable ruleCount = 0
+    let mutable unsafe = false
+    let rec visit item =
+        if not unsafe then
+            match item with
+            | CssParser.NormalRule rule ->
+                ruleCount <- ruleCount + 1
+                if ruleCount > 500 then unsafe <- true
+                else
+                    for sel in rule.Selectors do
+                        if not unsafe then
+                            if selectorUsesRoot sel then unsafe <- true
+                            else
+                                match specificAnchorKey sel with
+                                | None
+                                | Some AnchorUniversal
+                                | Some (AnchorTag ("html" | "body" | "*")) -> unsafe <- true
+                                | Some key -> subjects.Add(key, localSubject sel)
+            | CssParser.MediaRule rule -> List.iter visit rule.Items
+            | CssParser.SupportsRule rule -> List.iter visit rule.Items
+            | CssParser.ContainerRule rule -> List.iter visit rule.Items
+            | _ -> unsafe <- true
+    List.iter visit deltaRules
+    if unsafe then None
+    else Some (subjects |> Seq.toList |> List.distinct)
 
 let private rawDescriptorValue (v: Value) =
     match v with

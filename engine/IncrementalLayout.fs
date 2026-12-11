@@ -468,6 +468,15 @@ let private storeCacheEntryCore (keepClean: bool) (recordDelta: bool) (nodeId: N
 let private storeCacheEntry (nodeId: NodeId) (entry: CacheEntry) (cache: LayoutCache) : LayoutCache =
     storeCacheEntryCore false true nodeId entry cache
 
+let rebindCacheSheet (oldSheet: StyleSheet) (newSheet: StyleSheet) (cache: LayoutCache) : LayoutCache =
+    let rec rebindEntry (e: CacheEntry) =
+        let sheet' = if obj.ReferenceEquals(e.stylesheet, oldSheet) then newSheet else e.stylesheet
+        if e.alternates.IsEmpty then
+            if obj.ReferenceEquals(sheet', e.stylesheet) then e else { e with stylesheet = sheet' }
+        else
+            { e with stylesheet = sheet'; alternates = List.map rebindEntry e.alternates }
+    cache |> Map.map (fun _ entry -> rebindEntry entry)
+
 let private replayFlexCacheDelta (delta: FlexCacheDelta) (cache: LayoutCache) : LayoutCache =
     let visited = System.Collections.Generic.HashSet<int>()
     let mutable c = cache
@@ -536,6 +545,34 @@ let rec private toCascadeElement includeDescendants (node: DomNode) : Dom.Node =
             else
                 []
         Dom.Element (tag, node.namespaceKind, Map.toList (MutableDom.selectorAttrs node attrs), children)
+
+let nodeMatchesDeltaSubjects (subjects: (Cascade.HasAnchorKey * CssParser.Selector) list) (node: DomNode) : bool =
+    match node.kind with
+    | ElementNode (tag, attrs, _, _) when MutableDom.nodeKind node = 1 ->
+        let keyFits (key: Cascade.HasAnchorKey) =
+            match key with
+            | Cascade.AnchorTag t -> System.String.Equals(t, tag, System.StringComparison.OrdinalIgnoreCase)
+            | Cascade.AnchorId id -> attrs.TryFind "id" = Some id
+            | Cascade.AnchorClass cls ->
+                match attrs.TryFind "class" with
+                | Some classes -> classes.Split([| ' '; '\t'; '\r'; '\n'; '\u000C' |], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains cls
+                | None -> false
+            | Cascade.AnchorAttr attr ->
+                attrs |> Map.exists (fun k _ -> System.String.Equals(k, attr, System.StringComparison.OrdinalIgnoreCase))
+            | Cascade.AnchorUniversal -> true
+        let mutable elemOpt : Dom.Node option = None
+        subjects |> List.exists (fun (key, sel) ->
+            if not (keyFits key) then false
+            else
+                let elem =
+                    match elemOpt with
+                    | Some e -> e
+                    | None ->
+                        let e = toCascadeElement false node
+                        elemOpt <- Some e
+                        e
+                Cascade.mayMatchAnchorElement elem sel)
+    | _ -> false
 
 let private sameMeasureContext (a: Units.Context) (b: Units.Context) =
     a = b || { a with PositionedContainingSize = ValueNone } = { b with PositionedContainingSize = ValueNone }
@@ -2529,7 +2566,8 @@ type private ShadowSheet =
     { Sheet: StyleSheet; Indexed: Cascade.IndexedStylesheet; Projection: SelectorProjection
       /// The ::slotted() selectors of the sheet's rules: (selector before ::slotted, its
       /// argument, the selector's specificity, the rule's declarations), in rule order.
-      Slotted: (CssParser.Selector * CssParser.Selector * Cascade.Specificity * CssParser.Declaration list) list }
+      Slotted: (CssParser.Selector * CssParser.Selector * Cascade.Specificity * CssParser.Declaration list) list
+      Features: Cascade.SelectorFeatures }
 
 let rec private trySplitSlotted = function
     | CssParser.WithPseudoElement (prefix, CssParser.Slotted argument) -> Some (prefix, argument)
@@ -2591,12 +2629,20 @@ let private shadowSheetOf (root: DomNode) : ShadowSheet =
                 let ua = userAgentRules ()
                 let sheet = ua @ authored
                 let made = { Sheet = sheet; Indexed = Cascade.indexStylesheetWithOrigins sheet ua.Length 0; Projection = selectorProjection sheet
-                             Slotted = slottedRulesOf authored }
+                             Slotted = slottedRulesOf authored; Features = Cascade.stylesheetSelectorFeatures sheet }
                 if shadowSheetsByText.Count > 4096 then shadowSheetsByText.Clear()
                 shadowSheetsByText.[key] <- made
                 made
+        if shared.Features.HostContextAttrs.Count > 0 then
+            for a in shared.Features.HostContextAttrs do root.hooks.hostContextAttrs.Add a |> ignore
+        if shared.Features.HostContextUsesDefined then root.hooks.hostContextUsesDefined <- true
+        if shared.Features.HostContextUsesStyle then root.hooks.hostContextUsesStyle <- true
         root.shadowStyles <- Some (box shared)
         shared
+
+let shadowSheetFeatures (sr: DomNode) : Cascade.SelectorFeatures option =
+    if sr.shadowStyles.IsSome then Some (shadowSheetOf sr).Features
+    else None
 
 let private inlineShadowStyles (root: DomNode) : StyleSheet = (shadowSheetOf root).Sheet
 
@@ -3474,7 +3520,6 @@ let rec private layoutNodeInContext canonical projection
                 relayoutChildAt.[childBox.nodeId] <- layoutAt
                 if style.Display = Contents then
                     contentsChildRelayout <- Map.add childBox.nodeId layoutChild contentsChildRelayout
-                    markSelectiveImageUnsafe ("contents " + string childBox.nodeId)
                 // Track preceding siblings for sibling combinators (~ and +)
                 let childElem = cascadeChildren.[idx]
                 prevSiblings <- childElem :: prevSiblings
@@ -7025,8 +7070,15 @@ let rec private layoutNodeInContext canonical projection
             let entry = cacheEntry box computedMap parentComputed ownStylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
             (box, storeCacheEntryCore keepCleanForStore true node.id entry cache)
 
-and private hasDirtyInShadow (n: DomNode) =
-    n.dirty || (n.subtreeDirty && (n.children |> List.exists hasDirtyInShadow))
+and private hasDirtySlotInShadow (n: DomNode) =
+    let isSlot (c: DomNode) =
+        c.namespaceKind = Dom.HTML && (match c.kind with ElementNode ("slot", _, _, _) -> true | _ -> false)
+    let ownDirty = n.dirty && isSlot n
+    let spliced =
+        match n.beforeSplice with
+        | Some old -> List.exists isSlot old || List.exists isSlot n.children
+        | None -> false
+    ownDirty || spliced || (n.subtreeDirty && (n.children |> List.exists hasDirtySlotInShadow))
 
 /// Selectors make an element's style depend on other nodes than itself and its ancestors. For each
 /// changed node N, mark dirty (so they and their subtrees are restyled) the elements whose matching
@@ -7036,8 +7088,20 @@ and private hasDirtyInShadow (n: DomNode) =
 ///   and the elements before one of those in its parent (:has(+ / ~ ...)), when their key fits an
 ///   anchor of a :has().
 /// Selectors read the DOM, not styles, so marking once, from the changed nodes, is enough.
-and private markSelectorDependentsOfChanges (stats: LayoutStats) (siblings: Cascade.SiblingDependency list) (hasAnchors: Cascade.HasAnchor list option option) (root: DomNode) =
+and private markSelectorDependentsOfChanges (stats: LayoutStats) (stylesheet: StyleSheet) (siblings: Cascade.SiblingDependency list) (hasAnchors: Cascade.HasAnchor list option option) (root: DomNode) =
     let anchors = hasAnchors |> Option.defaultValue (Some [])
+    let features = Cascade.stylesheetSelectorFeatures stylesheet
+    let dirtyMayAffectSelectors (n: DomNode) =
+        n.beforeSplice.IsSome
+        || (n.dirtyFlags &&& MutableDom.DirtyFull) <> 0
+        || ((n.dirtyFlags &&& MutableDom.DirtyDefined) <> 0 && features.UsesDefined)
+        || ((n.dirtyFlags &&& MutableDom.DirtyInlineStyle) <> 0 && features.UsesStyleAttr)
+        || ((n.dirtyFlags &&& MutableDom.DirtyAttr) <> 0 && (n.dirtyAttrs |> List.exists features.Attributes.Contains))
+    let dirtyMayAffectSiblingSource (n: DomNode) (dep: Cascade.SiblingDependency) =
+        (n.dirtyFlags &&& MutableDom.DirtyFull) <> 0
+        || ((n.dirtyFlags &&& MutableDom.DirtyDefined) <> 0 && dep.SourceUsesDefined)
+        || ((n.dirtyFlags &&& MutableDom.DirtyInlineStyle) <> 0 && (dep.SourceAttrs |> List.contains "style"))
+        || ((n.dirtyFlags &&& MutableDom.DirtyAttr) <> 0 && (n.dirtyAttrs |> List.exists (fun a -> dep.SourceAttrs |> List.contains a)))
     let keyFits (key: Cascade.HasAnchorKey) (n: DomNode) =
         match n.kind with
         | ElementNode (tag, attrs, _, _) ->
@@ -7065,7 +7129,7 @@ and private markSelectorDependentsOfChanges (stats: LayoutStats) (siblings: Casc
             changedTags.Add(tag.ToLowerInvariant()) |> ignore
         | _ -> ()
     let rec collect (n: DomNode) =
-        if n.dirty then
+        if n.dirty && dirtyMayAffectSelectors n then
             if n.beforeSplice.IsNone && not siblings.IsEmpty && not (obj.ReferenceEquals(n, root)) then
                 match n.parent with Some p -> parents.[p.id] <- p | None -> ()
             if hasAnchors.IsSome then
@@ -7083,12 +7147,12 @@ and private markSelectorDependentsOfChanges (stats: LayoutStats) (siblings: Casc
         if n.subtreeDirty || n.dirty then
             for c in n.children do collect c
     collect root
-    let ancestorFitsOrDirty (key: Cascade.HasAnchorKey) (n: DomNode) =
+    let ancestorFits (key: Cascade.HasAnchorKey) (n: DomNode) =
         let mutable cur = if obj.ReferenceEquals(n, root) then None else n.parent
         let mutable found = false
         while cur.IsSome && not found do
             let anc = cur.Value
-            if keyFits key anc || (anc.dirty && anc.beforeSplice.IsNone) then
+            if keyFits key anc then
                 found <- true
             if obj.ReferenceEquals(anc, root) then cur <- None
             else cur <- anc.parent
@@ -7115,11 +7179,10 @@ and private markSelectorDependentsOfChanges (stats: LayoutStats) (siblings: Casc
                     | None -> true
                     | Some parentKey ->
                         not (obj.ReferenceEquals(n, root)) &&
-                        (n.parent |> Option.exists (fun p ->
-                            keyFits parentKey p || (p.dirty && p.beforeSplice.IsNone))))
+                        (n.parent |> Option.exists (fun p -> keyFits parentKey p)))
                 && (match a.AncestorKey with
                     | None -> true
-                    | Some ancKey -> ancestorFitsOrDirty ancKey n)
+                    | Some ancKey -> ancestorFits ancKey n)
                 && Cascade.mayMatchAnchorElement (getElem ()) a.AnchorSelector)
         | _ -> false
     let markDependent n reason =
@@ -7192,7 +7255,7 @@ and private markSelectorDependentsOfChanges (stats: LayoutStats) (siblings: Casc
                         let dep = applicable.[i]
                         let triggers =
                             if isBrandNew then Cascade.mayMatchAnchorElement (getElem ()) dep.Source
-                            else sourceTagMatches dep.SourceTag c
+                            else sourceTagMatches dep.SourceTag c && dirtyMayAffectSiblingSource c dep
                         if triggers then
                             if dep.Adjacent then adjacentActive.[i] <- true
                             else generalActive.[i] <- true
@@ -7219,8 +7282,40 @@ and private layoutIncrementalWithBidi canonical projection
     (blockifyAsFlexGridItem: bool)
     (bidiOverrideContext: (bool * string option) option) : MLayoutBox * LayoutCache =
     let outer = styleInvalidated
-    if (node.dirty && (node.beforeSplice.IsNone || not canonical)) ||
-       (node.shadowRoot |> Option.exists (fun sr -> sr.shadowStyles.IsNone || hasDirtyInShadow sr)) then
+    let nodeInvalidatesSubtree =
+        if not node.dirty then false
+        elif not canonical then true
+        elif node.beforeSplice.IsSome then false
+        elif (node.dirtyFlags &&& (MutableDom.DirtyFull ||| MutableDom.DirtyShadowAttach)) <> 0 then true
+        else
+            let features = Cascade.stylesheetSelectorFeatures stylesheet
+            let styleAttrInvalidates () =
+                node.hooks.hostContextUsesStyle
+                || (features.DescendantUsesStyleAttr
+                    && (match features.DescendantStyleSelectors with
+                        | Some sels ->
+                            let cascadeElem = toCascadeElement false node
+                            sels |> List.exists (Cascade.mayMatchAnchorElement cascadeElem)
+                        | None -> true))
+            let lightInvalidates =
+                ((node.dirtyFlags &&& MutableDom.DirtyDefined) <> 0 && (features.DescendantUsesDefined || node.hooks.hostContextUsesDefined))
+                || ((node.dirtyFlags &&& MutableDom.DirtyInlineStyle) <> 0 && styleAttrInvalidates ())
+                || ((node.dirtyFlags &&& MutableDom.DirtyAttr) <> 0 && (node.dirtyAttrs |> List.exists (fun a -> features.DescendantAttributes.Contains a || node.hooks.hostContextAttrs.Contains a)))
+            if lightInvalidates then true
+            else
+                match node.shadowRoot with
+                | Some sr when sr.shadowStyles.IsSome ->
+                    let sf = (shadowSheetOf sr).Features
+                    ((node.dirtyFlags &&& MutableDom.DirtyDefined) <> 0 && sf.UsesDefined)
+                    || ((node.dirtyFlags &&& MutableDom.DirtyInlineStyle) <> 0 && sf.UsesStyleAttr)
+                    || ((node.dirtyFlags &&& MutableDom.DirtyAttr) <> 0 && (node.dirtyAttrs |> List.exists sf.Attributes.Contains))
+                | Some _ -> true
+                | None -> false
+    let shadowInvalidatesSubtree =
+        match node.shadowRoot with
+        | Some sr -> sr.shadowStyles.IsNone || hasDirtySlotInShadow sr
+        | None -> false
+    if nodeInvalidatesSubtree || shadowInvalidatesSubtree then
         styleInvalidated <- true
     try
         let canMemoFinal =
@@ -7300,8 +7395,17 @@ let private prepareSplices root stylesheet (siblings: Cascade.SiblingDependency 
         match n.kind with
         | ElementNode _ -> MutableDom.nodeKind n = 1
         | _ -> false
+    let rec sameNodeIdList (xs: DomNode list) (ys: DomNode list) =
+        match xs, ys with
+        | [], [] -> true
+        | x :: xr, y :: yr -> x.id = y.id && sameNodeIdList xr yr
+        | _ -> false
     let rec walk (n: DomNode) =
         match n.beforeSplice with
+        | Some old when n.dirtyFlags = MutableDom.DirtySplice && sameNodeIdList old n.children ->
+            n.beforeSplice <- None
+            n.dirty <- false
+            n.dirtyFlags <- 0
         | Some old ->
             let current = n.children
             if (old |> List.exists significant) <> (current |> List.exists significant) ||
@@ -7387,13 +7491,29 @@ let private prepareSplices root stylesheet (siblings: Cascade.SiblingDependency 
                 if c.subtreeDirty then walk c
     walk root
 
+let rec private prepareShadowChanges (n: DomNode) (stats: LayoutStats) =
+    if n.dirty || n.subtreeDirty then
+        match n.shadowRoot with
+        | Some sr when sr.shadowStyles.IsSome && (sr.dirty || sr.subtreeDirty) ->
+            let shadow = shadowSheetOf sr
+            let siblings = Cascade.stylesheetSiblingDependencies shadow.Sheet
+            let usesHas = Cascade.stylesheetUsesHas shadow.Sheet
+            prepareSplices sr shadow.Sheet siblings
+            if usesHas || not siblings.IsEmpty then
+                markSelectorDependentsOfChanges stats shadow.Sheet siblings (if usesHas then Some (Cascade.stylesheetHasAnchors shadow.Sheet) else None) sr
+            prepareShadowChanges sr stats
+        | _ -> ()
+        for c in n.children do
+            if c.dirty || c.subtreeDirty then prepareShadowChanges c stats
+
 let private prepareLayoutChanges (node: DomNode) stylesheet (cache: LayoutCache) stats =
     if not cache.IsEmpty && (node.dirty || node.subtreeDirty) then
         let siblings = Cascade.stylesheetSiblingDependencies stylesheet
         let usesHas = Cascade.stylesheetUsesHas stylesheet
         prepareSplices node stylesheet siblings
         if usesHas || not siblings.IsEmpty then
-            markSelectorDependentsOfChanges stats siblings (if usesHas then Some (Cascade.stylesheetHasAnchors stylesheet) else None) node
+            markSelectorDependentsOfChanges stats stylesheet siblings (if usesHas then Some (Cascade.stylesheetHasAnchors stylesheet) else None) node
+        prepareShadowChanges node stats
     let awaiting = imagesAwaitingSize
     imagesAwaitingSize <- []
     for (image, url) in awaiting do

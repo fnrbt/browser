@@ -4,6 +4,14 @@ module Browser.MutableDom
 /// Unique node identifier
 type NodeId = int
 
+/// Cause bits explaining why a node was marked dirty since the last layout.
+let [<Literal>] DirtyFull = 1
+let [<Literal>] DirtySplice = 2
+let [<Literal>] DirtyShadowAttach = 4
+let [<Literal>] DirtyDefined = 8
+let [<Literal>] DirtyInlineStyle = 16
+let [<Literal>] DirtyAttr = 32
+
 /// Event listener registration
 type EventListener = {
     EventType: string
@@ -61,6 +69,12 @@ type MutationHooks = {
     mutable selectorStateVersion: int
     /// Lower-cased element tags inserted or removed since the last finished viewport layout.
     splicedTags: System.Collections.Generic.HashSet<string>
+    /// Document-level predicate deciding whether an attribute write affects layout/style.
+    mutable attrAffectsLayout: (DomNode -> string -> bool) option
+    /// Attribute names, :defined, and style-attr reads introduced by :host-context() selectors in shadow trees.
+    hostContextAttrs: System.Collections.Generic.HashSet<string>
+    mutable hostContextUsesDefined: bool
+    mutable hostContextUsesStyle: bool
 }
 
 and [<Browser.SharedJsObject>] DomNode = {
@@ -82,6 +96,8 @@ and [<Browser.SharedJsObject>] DomNode = {
     mutable nextSibling: DomNode option
     mutable ownerDocument: DomNode option
     mutable dirty: bool
+    mutable dirtyFlags: int
+    mutable dirtyAttrs: string list
     mutable subtreeDirty: bool
     mutable interactiveState: InteractiveState
     /// Focused nodes reachable through effectiveChildren, excluding this node.
@@ -197,11 +213,11 @@ and private markSlotsSubtreeDirty (root: DomNode) =
     for slot in slotsOf root do
         bubbleUp slot
 
-/// Mark a node dirty and propagate subtreeDirty to ancestors
-let markDirty (node: DomNode) =
+let private markDirtyWith (flags: int) (node: DomNode) =
     node.beforeSplice <- None
     node.dirty <- true
     node.subtreeDirty <- true
+    node.dirtyFlags <- node.dirtyFlags ||| flags
     match node.shadowRoot with Some root -> markSlotsSubtreeDirty root | None -> ()
     match node.parent with
     | Some p ->
@@ -211,9 +227,35 @@ let markDirty (node: DomNode) =
         bubbleUp p
     | None -> ()
 
+/// Mark a node dirty and propagate subtreeDirty to ancestors
+let markDirty (node: DomNode) =
+    markDirtyWith DirtyFull node
+
+let markAttrDirty (node: DomNode) (attrName: string) =
+    let lower = attrName.ToLowerInvariant()
+    let isSlot =
+        match node.kind with
+        | ElementNode ("slot", _, _, _) -> true
+        | _ -> false
+    if lower = "style" then
+        markDirtyWith DirtyInlineStyle node
+    elif lower = "slot" || (lower = "name" && isSlot) || lower = "checked" || lower = "selected" then
+        markDirtyWith DirtyFull node
+    elif (node.dirtyFlags &&& DirtyFull) = 0 then
+        if List.exists (fun a -> a = lower) node.dirtyAttrs then
+            markDirtyWith DirtyAttr node
+        elif node.dirtyAttrs.Length >= 16 then
+            markDirtyWith DirtyFull node
+        else
+            node.dirtyAttrs <- lower :: node.dirtyAttrs
+            markDirtyWith DirtyAttr node
+    else
+        markDirtyWith DirtyFull node
+
 let private markSplice (node: DomNode) =
     if not node.dirty then node.beforeSplice <- Some node.children
     node.dirty <- true
+    node.dirtyFlags <- node.dirtyFlags ||| DirtySplice
     match node.shadowRoot with Some root -> markSlotsSubtreeDirty root | None -> ()
     bubbleUp node
 
@@ -221,6 +263,8 @@ let private markSplice (node: DomNode) =
 let rec clearFlags (node: DomNode) =
     node.beforeSplice <- None
     node.dirty <- false
+    node.dirtyFlags <- 0
+    node.dirtyAttrs <- []
     node.subtreeDirty <- false
     for child in node.children do
         if child.dirty || child.subtreeDirty then
@@ -243,7 +287,11 @@ let createFactory () =
     { nextId = 1; ownerDocument = None; created = None
       hooks = { record = None; attributeChanged = None; childrenChanged = None; valueChanged = None
                 stylesheetChanged = None; activeInlineSheets = 0; selectorStateVersion = 0
-                splicedTags = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal) } }
+                splicedTags = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+                attrAffectsLayout = None
+                hostContextAttrs = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+                hostContextUsesDefined = false
+                hostContextUsesStyle = false } }
 
 let private allocId (f: NodeFactory) =
     let id = f.nextId
@@ -299,6 +347,8 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       nextSibling = None
       ownerDocument = f.ownerDocument
       dirty = true
+      dirtyFlags = 0
+      dirtyAttrs = []
       subtreeDirty = true
       beforeSplice = None
       bindingState = None
@@ -343,6 +393,8 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           nextSibling = None
           ownerDocument = f.ownerDocument
           dirty = true
+          dirtyFlags = 0
+          dirtyAttrs = []
           subtreeDirty = true
           beforeSplice = None
           bindingState = None
@@ -440,6 +492,8 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       nextSibling = None
       ownerDocument = f.ownerDocument
       dirty = true
+      dirtyFlags = 0
+      dirtyAttrs = []
       subtreeDirty = true
       beforeSplice = None
       bindingState = None
@@ -487,7 +541,7 @@ let attachShadowRoot (host: DomNode) (root: DomNode) =
     host.hooks.selectorStateVersion <- host.hooks.selectorStateVersion + 1
     let delta = root.focusedDescendants - host.focusedDescendants
     if delta <> 0 then adjustFocusedDescendants host delta
-    markDirty host
+    markDirtyWith DirtyShadowAttach host
 
 let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
     let sr = { id = allocId f
@@ -501,6 +555,8 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                nextSibling = None
                ownerDocument = host.ownerDocument
                dirty = true
+               dirtyFlags = 0
+               dirtyAttrs = []
                subtreeDirty = true
                beforeSplice = None
                bindingState = None
@@ -696,7 +752,14 @@ let setAttribute (node: DomNode) (key: string) (value: string) =
         let previous = Map.tryFind key attrs
         // Keep the same-value setter effects of resource and control attributes.
         let inlineStyle = key.Equals("style", System.StringComparison.OrdinalIgnoreCase)
-        let unchanged = (inlineStyle || key.StartsWith("data-", System.StringComparison.Ordinal)) && previous = Some value
+        let idempotentAttr =
+            inlineStyle
+            || key.StartsWith("data-", System.StringComparison.Ordinal)
+            || key.StartsWith("aria-", System.StringComparison.Ordinal)
+            || (match key with
+                | "class" | "id" | "role" | "title" | "tabindex" | "part" | "exportparts" -> true
+                | _ -> false)
+        let unchanged = idempotentAttr && previous = Some value
         if not unchanged then
             let nextStyles =
                 if inlineStyle then parseStyleAttr value
@@ -710,8 +773,13 @@ let setAttribute (node: DomNode) (key: string) (value: string) =
         // An equal write still queues a mutation record and calls attribute
         // hooks, but leaves every style/geometry input unchanged.
         if not unchanged then
-            markDirty node
-            valueChanged node (Some key)
+            let affectsLayout =
+                match node.hooks.attrAffectsLayout with
+                | Some check -> check node key
+                | None -> true
+            if affectsLayout then
+                markAttrDirty node key
+                valueChanged node (Some key)
         if node.hooks.record.IsSome then
             notify node "attributes" (Some key) previous [] [] None None
         match node.hooks.attributeChanged with
@@ -732,8 +800,13 @@ let removeAttribute (node: DomNode) (key: string) =
             if key = "type" then resetInlineSheet node
             elif key = "media" && tag = "style" then clearShadowSheetCache node
             syncControlAttribute node key false
-            markDirty node
-            valueChanged node (Some key)
+            let affectsLayout =
+                match node.hooks.attrAffectsLayout with
+                | Some check -> check node key
+                | None -> true
+            if affectsLayout then
+                markAttrDirty node key
+                valueChanged node (Some key)
             if node.hooks.record.IsSome then
                 notify node "attributes" (Some key) (Some previous) [] [] None None
             match node.hooks.attributeChanged with
@@ -759,7 +832,7 @@ let setStyle (node: DomNode) (prop: string) (value: string) =
             let previous = Map.tryFind "style" attrs
             if previous <> Some styleText then
                 node.kind <- ElementNode (tag, Map.add "style" styleText attrs, mergedStyles, listeners)
-                markDirty node
+                markDirtyWith DirtyInlineStyle node
                 valueChanged node (Some "style")
             if node.hooks.record.IsSome then
                 notify node "attributes" (Some "style") previous [] [] None None
@@ -822,6 +895,16 @@ let rec private recordSubtreeTags (tags: System.Collections.Generic.HashSet<stri
         for c in node.children do recordSubtreeTags tags c
     | _ -> ()
 
+let private isShadowRootNode (node: DomNode) =
+    match node.kind with
+    | ElementNode ("#shadow-root", _, _, _) -> true
+    | _ -> false
+
+let private isStyleElementNode (node: DomNode) =
+    match node.kind with
+    | ElementNode ("style", _, _, _) -> true
+    | _ -> false
+
 let removeChild (parent: DomNode) (child: DomNode) =
     if not (isChildOf parent child) then
         invalidArg "child" "Node is not a child of this parent"
@@ -836,7 +919,8 @@ let removeChild (parent: DomNode) (child: DomNode) =
     parent.childCount <- parent.childCount - 1
     if nodeKind child = 1 then parent.elementChildCount <- parent.elementChildCount - 1
     parent.childSnapshot <- []
-    parent.shadowStyles <- None
+    if isShadowRootNode parent && isStyleElementNode child then
+        parent.shadowStyles <- None
     child.parent <- None
     if parent.shadowRoot.IsNone then
         let count = focusedCount child
@@ -866,7 +950,8 @@ let insertBeforeOption (parent: DomNode) (child: DomNode) (reference: DomNode op
             let nextSibling = reference
             markSplice parent
             parent.childSnapshot <- []
-            parent.shadowStyles <- None
+            if isShadowRootNode parent && List.exists isStyleElementNode toInsert then
+                parent.shadowStyles <- None
             let mutable previous = previousSibling
             for node in toInsert do
                 let current = Some node
@@ -909,7 +994,8 @@ let clearChildren (node: DomNode) =
         node.childCount <- 0
         node.elementChildCount <- 0
         node.childSnapshot <- []
-        node.shadowStyles <- None
+        if isShadowRootNode node && List.exists isStyleElementNode removed then
+            node.shadowStyles <- None
         if node.shadowRoot.IsNone && node.focusedDescendants <> 0 then
             adjustFocusedDescendants node -node.focusedDescendants
         notifyChildren node [] removed None None
@@ -1192,7 +1278,8 @@ let addToTopLayer (node: DomNode) =
 let setCustomElementState (node: DomNode) (state: int) =
     if node.ceState <> state then
         node.ceState <- state
-        controlChanged node
+        node.hooks.selectorStateVersion <- node.hooks.selectorStateVersion + 1
+        markDirtyWith DirtyDefined node
 
 /// Removes an element from the top layer (if it is there).
 let removeFromTopLayer (node: DomNode) =

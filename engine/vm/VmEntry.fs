@@ -762,7 +762,7 @@ module private DocumentJs =
 
     let private clearVideo (doc: VmDocument.Document) (node: MutableDom.DomNode) =
         doc.Resources.VideoFrames.Remove node.id |> ignore
-        if doc.Resources.VideoSizes.Remove node.id then VmDocument.invalidateResourceLayout doc
+        if doc.Resources.VideoSizes.Remove node.id then VmDocument.invalidateVideoLayout doc node
 
     let private inputEventDetails (related: MutableDom.DomNode option) eventType bubbles cancelable =
         let details = JsInterop.newObject ()
@@ -1053,7 +1053,7 @@ module private DocumentJs =
             | true, (w, h) when w = width && h = height -> ()
             | _ ->
                 doc.Resources.VideoSizes.[node.id] <- width, height
-                VmDocument.invalidateResourceLayout doc
+                VmDocument.invalidateVideoLayout doc node
             let progress = JsInterop.newArray 4
             JsInterop.setIndex progress 0 (JsInterop.ofInt width)
             JsInterop.setIndex progress 1 (JsInterop.ofInt height)

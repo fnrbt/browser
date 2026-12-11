@@ -5870,6 +5870,457 @@ let private testScrollbarSteadyStateSkipsWideProbe () =
             firstCount steadyCount steadyIsNarrow begins.Count (boxSummary box2 = boxSummary freshBox2) (boxSummary box3 = boxSummary freshBox3)
     )
 
+let private testHasDirtyAncestorDoesNotViralCascade () =
+    test "incremental layout: :has() with ParentKey does not virally invalidate unrelated subtrees when html is dirty" (fun () ->
+        let html =
+            """<html><head><title>Test</title></head><body>
+                <div id="unrelated"><div class="wrap"><div class="other"><span>x</span></div></div></div>
+                <div class="grid"><div id="cell"><span>old</span></div></div>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let css =
+            Browser.UserAgentCss.css + "\n" +
+            """body { margin: 0; }
+               .unrelated { width: 100px; }
+               .other > *:has(span) { width: 120px; }
+               .grid > *:has(b) { width: 150px; }"""
+        let sheet = Browser.CssParser.parse css
+        let ctx = Browser.Units.Context.defaults
+        let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+            | _ -> n.children |> List.tryPick (findId id)
+        let rec findBoxId (id: int) (box: Browser.IncrementalLayout.MLayoutBox) =
+            if box.nodeId = id then Some box
+            else box.children |> List.tryPick (findBoxId id)
+        let htmlNode =
+            match root.kind with
+            | Browser.MutableDom.ElementNode ("html", _, _, _) -> root
+            | _ -> root.children |> List.find (fun c -> match c.kind with Browser.MutableDom.ElementNode ("html", _, _, _) -> true | _ -> false)
+        let unrelated = (findId "unrelated" root).Value
+        let cell = (findId "cell" root).Value
+        let stats1 = Browser.IncrementalLayout.createStats()
+        let _, cache1, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx Map.empty stats1
+        let hasMarked = ResizeArray<int>()
+        let stats2 = Browser.IncrementalLayout.createStats()
+        stats2.traceDependent <- Some (fun n why -> if why = ":has" then hasMarked.Add n.id)
+        Browser.MutableDom.setAttribute htmlNode "style" "color: #123456"
+        Browser.MutableDom.appendChild cell (Browser.MutableDom.createElement factory "b" [])
+        let box2, _, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx cache1 stats2
+        let cellW = (findBoxId cell.id box2).Value.width
+        let headMarked = hasMarked |> Seq.exists (fun id -> id <> cell.parent.Value.id && id <> cell.id)
+        let passed = not headMarked && abs (cellW - 150.0) < 0.1
+        passed, sprintf "hasMarked=%A unrelatedId=%d cellW=%.1f" (List.ofSeq hasMarked) unrelated.id cellW
+    )
+
+let private testDefinedAndShadowAttachDoNotTriggerClassSiblingWave () =
+    test "incremental layout: :defined and attachShadowRoot do not trigger unrelated class sibling invalidation" (fun () ->
+        let html =
+            """<html><body>
+                <div id="row1"><x-item id="first"></x-item><div class="target">A</div><div class="target">B</div><div class="target">C</div></div>
+                <div id="row2"><x-defined id="defFirst"></x-defined><div id="defTarget" class="defTarget" style="width:100px">D</div></div>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let css =
+            Browser.UserAgentCss.css + "\n" +
+            """body { margin: 0; }
+               .peer ~ .target { width: 120px; }
+               x-defined:defined ~ .defTarget { width: 180px !important; }"""
+        let sheet = Browser.CssParser.parse css
+        let ctx = Browser.Units.Context.defaults
+        let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+            | _ -> n.children |> List.tryPick (findId id)
+        let rec findBoxId (id: int) (box: Browser.IncrementalLayout.MLayoutBox) =
+            if box.nodeId = id then Some box
+            else box.children |> List.tryPick (findBoxId id)
+        let first = (findId "first" root).Value
+        let defFirst = (findId "defFirst" root).Value
+        let defTarget = (findId "defTarget" root).Value
+        Browser.MutableDom.setCustomElementState first 2
+        Browser.MutableDom.setCustomElementState defFirst 2
+        let stats1 = Browser.IncrementalLayout.createStats()
+        let _, cache1, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx Map.empty stats1
+        let siblingMarked1 = ResizeArray<int>()
+        let stats2 = Browser.IncrementalLayout.createStats()
+        stats2.traceDependent <- Some (fun n why -> if why = "sibling" then siblingMarked1.Add n.id)
+        Browser.MutableDom.setCustomElementState first 3
+        let sr = Browser.MutableDom.createShadowRoot factory first "open"
+        Browser.MutableDom.appendChild sr (Browser.MutableDom.createText factory "hi")
+        let _, cache2, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx cache1 stats2
+        let siblingMarked2 = ResizeArray<int>()
+        let stats3 = Browser.IncrementalLayout.createStats()
+        stats3.traceDependent <- Some (fun n why -> if why = "sibling" then siblingMarked2.Add n.id)
+        Browser.MutableDom.setCustomElementState defFirst 3
+        let box3, _, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx cache2 stats3
+        let defW = (findBoxId defTarget.id box3).Value.width
+        let passed =
+            siblingMarked1.Count = 0
+            && siblingMarked2 |> Seq.contains defTarget.id
+            && abs (defW - 180.0) < 0.1
+        passed, sprintf "sib1=%A sib2=%A defW=%.1f" (List.ofSeq siblingMarked1) (List.ofSeq siblingMarked2) defW
+    )
+
+let private testUnreferencedAttributeSkipsRelayoutOnVmDocument () =
+    test "VmDocument: unreferenced attributes skip dirtying and relayout while referenced and attr() attributes invalidate" (fun () ->
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                [data-active="1"] { width: 200px !important; }
+                #tip::after { content: attr(data-tip); }
+            </style></head><body>
+                <div id="box" style="width:100px;height:20px">Hello</div>
+                <div id="tip" data-tip="A"></div>
+            </body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                | _ -> n.children |> List.tryPick (findId id)
+            let rec findBoxId (id: int) (box: Browser.IncrementalLayout.MLayoutBox) =
+                if box.nodeId = id then Some box
+                else box.children |> List.tryPick (findBoxId id)
+            let boxNode = (findId "box" doc.Root).Value
+            let tipNode = (findId "tip" doc.Root).Value
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            Browser.MutableDom.setAttribute boxNode "aria-label" "greeting"
+            Browser.MutableDom.setAttribute boxNode "serverrenderid" "abc123"
+            let skippedAria = doc.Layout.IsSome && not boxNode.dirty && Browser.MutableDom.getAttribute boxNode "aria-label" = Some "greeting"
+            Browser.MutableDom.setAttribute boxNode "data-active" "1"
+            let dirtiedCssAttr = doc.Layout.IsNone && boxNode.dirty
+            let box2 = Browser.VmDocument.layout doc 800.0 600.0
+            let boxW = (findBoxId boxNode.id box2).Value.width
+            Browser.MutableDom.setAttribute tipNode "data-tip" "UpdatedTip"
+            let dirtiedContentAttr = doc.Layout.IsNone && tipNode.dirty
+            let passed = skippedAria && dirtiedCssAttr && abs (boxW - 200.0) < 0.1 && dirtiedContentAttr
+            passed, sprintf "skippedAria=%b dirtiedCssAttr=%b boxW=%.1f dirtiedContentAttr=%b" skippedAria dirtiedCssAttr boxW dirtiedContentAttr
+    )
+
+let private testShadowMutationPreservesCleanSiblingsAndSlottedLightChildren () =
+    test "incremental layout: shadow-root mutations preserve clean shadow siblings and slotted light children" (fun () ->
+        let html =
+            """<html><body>
+                <x-card id="host">
+                    <div id="slotA" slot="a" style="height:20px">A</div>
+                    <div id="slotB" style="height:20px">B</div>
+                </x-card>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\nbody { margin: 0; }")
+        let ctx = Browser.Units.Context.defaults
+        let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+            | _ -> n.children |> List.tryPick (findId id)
+        let rec findBoxId (id: int) (box: Browser.IncrementalLayout.MLayoutBox) =
+            if box.nodeId = id then Some box
+            else box.children |> List.tryPick (findBoxId id)
+        let host = (findId "host" root).Value
+        let sr = Browser.MutableDom.createShadowRoot factory host "open"
+        let styleEl = Browser.MutableDom.createElement factory "style" []
+        Browser.MutableDom.appendChild styleEl (Browser.MutableDom.createText factory ":host { display: block; } .hit + .after { width: 120px; } .s { height: 20px; width: 40px; }")
+        let s1 = Browser.MutableDom.createElement factory "div" [("class", "s")]
+        let s2 = Browser.MutableDom.createElement factory "div" [("class", "s")]
+        let p1 = Browser.MutableDom.createElement factory "div" [("class", "hit")]
+        let p2 = Browser.MutableDom.createElement factory "div" [("class", "after")]
+        let slotAEl = Browser.MutableDom.createElement factory "slot" [("name", "a")]
+        let slotDefEl = Browser.MutableDom.createElement factory "slot" []
+        for c in [ styleEl; s1; s2; p1; p2; slotAEl; slotDefEl ] do
+            Browser.MutableDom.appendChild sr c
+        let stats1 = Browser.IncrementalLayout.createStats()
+        let _, cache1, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx Map.empty stats1
+        // Non-slot, non-style child mutation in shadow root reuses clean shadow & slotted siblings
+        Browser.MutableDom.setAttribute s1 "style" "height: 30px; width: 90px;"
+        let stats2 = Browser.IncrementalLayout.createStats()
+        let _, cache2, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx cache1 stats2
+        let cleanShadowAndSlottedReused = stats2.cacheHits >= 4 && stats2.layoutsComputed < stats1.layoutsComputed
+        // Sibling combinator inside shadow root still invalidates p2 when p1 loses .hit
+        Browser.MutableDom.setAttribute p1 "class" "miss"
+        let stats3 = Browser.IncrementalLayout.createStats()
+        let box3, cache3, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx cache2 stats3
+        let p2WidthAfter = (findBoxId p2.id box3).Value.width
+        // Adding a slot in shadow root still invalidates and re-slotted fallback/nodes properly
+        let extraSlot = Browser.MutableDom.createElement factory "slot" [("name", "extra")]
+        Browser.MutableDom.appendChild sr extraSlot
+        let stats4 = Browser.IncrementalLayout.createStats()
+        let _, _, _, _ = Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet ctx cache3 stats4
+        let passed = cleanShadowAndSlottedReused && p2WidthAfter > 200.0 && stats4.layoutsComputed > 0
+        passed, sprintf "hits2=%d comp2=%d comp1=%d p2W=%.1f comp4=%d" stats2.cacheHits stats2.layoutsComputed stats1.layoutsComputed p2WidthAfter stats4.layoutsComputed
+    )
+
+let private testSelectiveImageEvictionWithDisplayContentsAndSlottedImage () =
+    test "VmDocument: selective image eviction stays enabled with display:contents and covers slotted shadow paths" (fun () ->
+        let loadingHost : Browser.VmDocument.Host = {
+            dummyVmHost with
+                Fetch = fun _ -> Error "loading"
+        }
+        let html =
+            """<html><head><style>body { margin: 0; } .c { display: contents; }</style></head><body>
+                <div class="c"><div id="inner" style="width:100px;height:20px">Inner</div></div>
+                <div id="other" style="width:80px;height:20px">Other</div>
+                <x-host id="host"><img id="slottedImg" slot="media" src="https://example.invalid/pic.png"></x-host>
+            </body></html>"""
+        match Browser.VmDocument.create loadingHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                | _ -> n.children |> List.tryPick (findId id)
+            let host = (findId "host" doc.Root).Value
+            let other = (findId "other" doc.Root).Value
+            let img = (findId "slottedImg" doc.Root).Value
+            let sr = Browser.MutableDom.createShadowRoot doc.Factory host "open"
+            let slotEl = Browser.MutableDom.createElement doc.Factory "slot" [("name", "media")]
+            Browser.MutableDom.appendChild sr slotEl
+            Browser.ResourceStore.install doc.Resources
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let safeWithContents = not doc.SelectiveImageUnsafe
+            let ids = Browser.ResourceStore.intrinsicEvictionPaths doc.Resources "https://example.invalid/pic.png"
+            match ids with
+            | None -> false, "expected intrinsicEvictionPaths Some for pending slotted image"
+            | Some idSet ->
+                let coversFlatAncestors =
+                    idSet.Contains img.id && idSet.Contains slotEl.id && idSet.Contains sr.id && idSet.Contains host.id
+                let selective = Browser.VmDocument.invalidateIntrinsicImageLayout doc idSet
+                let keptOther = Map.containsKey other.id doc.Cache
+                let passed = safeWithContents && coversFlatAncestors && selective && keptOther
+                passed, sprintf "safeWithContents=%b coversFlat=%b selective=%b keptOther=%b" safeWithContents coversFlatAncestors selective keptOther
+    )
+
+let private testIncrementalStylesheetEviction () =
+    test "VmDocument: scoped dynamic style invalidates only matching elements while universal rules clear cache" (fun () ->
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                #u, #v, #w { width: 50px; height: 20px; }
+            </style></head><body>
+                <div id="t" class="target" style="height:20px">T</div>
+                <div id="u">U1</div>
+                <div id="v">U2</div>
+                <div id="w">U3</div>
+            </body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                | _ -> n.children |> List.tryPick (findId id)
+            let rec findTag (tag: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (t, _, _, _) when t = tag -> Some n
+                | _ -> n.children |> List.tryPick (findTag tag)
+            let rec findBoxId (id: int) (box: Browser.IncrementalLayout.MLayoutBox) =
+                if box.nodeId = id then Some box
+                else box.children |> List.tryPick (findBoxId id)
+            let head = (findTag "head" doc.Root).Value
+            let target = (findId "t" doc.Root).Value
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let traces = ResizeArray<string>()
+            doc.TraceLayout <- Some traces.Add
+            let st1 = Browser.MutableDom.createElement doc.Factory "style" []
+            Browser.MutableDom.appendChild st1 (Browser.MutableDom.createText doc.Factory ".target { width: 200px; }")
+            Browser.MutableDom.appendChild head st1
+            Browser.VmDocument.refreshResources doc
+            let box2 = Browser.VmDocument.layout doc 800.0 600.0
+            let incTrace = traces |> Seq.exists (fun s -> s.StartsWith("evict stylesheet-incremental"))
+            let reusedSibs = traces |> Seq.exists (fun s -> s.StartsWith("end ") && not (s.Contains("reused=0 ")))
+            let targetW = (findBoxId target.id box2).Value.width
+            traces.Clear()
+            let st2 = Browser.MutableDom.createElement doc.Factory "style" []
+            Browser.MutableDom.appendChild st2 (Browser.MutableDom.createText doc.Factory "* { box-sizing: border-box; }")
+            Browser.MutableDom.appendChild head st2
+            Browser.VmDocument.refreshResources doc
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let fullTrace = traces |> Seq.exists (fun s -> s.StartsWith("evict stylesheet entries="))
+            let passed = incTrace && reusedSibs && abs (targetW - 200.0) < 0.1 && fullTrace
+            passed, sprintf "inc=%b reused=%b targetW=%.1f full=%b traces=%A" incTrace reusedSibs targetW fullTrace (List.ofSeq traces)
+    )
+
+let private testHostContextDoesNotInvalidateBodySpliceOrUnrelatedAttrs () =
+    test "VmDocument: :host-context() shadow does not invalidate body splices or unrelated attributes" (fun () ->
+        let html =
+            """<html><head><style>body { margin: 0; }</style></head><body>
+                <div id="sib1" style="width:80px;height:20px">One</div>
+                <div id="sib2" style="width:80px;height:20px">Two</div>
+                <x-themed id="host"></x-themed>
+            </body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                | _ -> n.children |> List.tryPick (findId id)
+            let rec findTag (tag: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (t, _, _, _) when t = tag -> Some n
+                | _ -> n.children |> List.tryPick (findTag tag)
+            let rec findBoxId (id: int) (box: Browser.IncrementalLayout.MLayoutBox) =
+                if box.nodeId = id then Some box
+                else box.children |> List.tryPick (findBoxId id)
+            let body = (findTag "body" doc.Root).Value
+            let host = (findId "host" doc.Root).Value
+            let sr = Browser.MutableDom.createShadowRoot doc.Factory host "open"
+            let st = Browser.MutableDom.createElement doc.Factory "style" []
+            Browser.MutableDom.appendChild st (Browser.MutableDom.createText doc.Factory ":host { display: block; } .box { width: 100px; height: 20px; } :host-context(.theme-dark) .box { width: 200px; }")
+            let innerBox = Browser.MutableDom.createElement doc.Factory "div" [("id", "inner"); ("class", "box")]
+            Browser.MutableDom.appendChild sr st
+            Browser.MutableDom.appendChild sr innerBox
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            Browser.MutableDom.setAttribute body "aria-label" "page"
+            let attrSkipped = doc.Layout.IsSome && not body.dirty
+            let endReused = ResizeArray<int>()
+            doc.TraceLayout <- Some (fun s ->
+                if s.StartsWith("end ") then
+                    let idx = s.IndexOf("reused=")
+                    if idx >= 0 then
+                        let tail = s.Substring(idx + 7).Split(' ').[0]
+                        match System.Int32.TryParse tail with
+                        | true, n -> endReused.Add n
+                        | _ -> ())
+            let scr = Browser.MutableDom.createElement doc.Factory "script" []
+            Browser.MutableDom.appendChild body scr
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let spliceReused = endReused.Count > 0 && endReused |> Seq.exists (fun n -> n >= 4)
+            Browser.MutableDom.setAttribute body "class" "theme-dark"
+            let box3 = Browser.VmDocument.layout doc 800.0 600.0
+            let darkW = (findBoxId innerBox.id box3).Value.width
+            let passed = attrSkipped && spliceReused && abs (darkW - 200.0) < 0.1
+            passed, sprintf "attrSkipped=%b spliceReused=%b endReused=%A darkW=%.1f" attrSkipped spliceReused (List.ofSeq endReused) darkW
+    )
+
+let private testVideoSizeChangeInvalidatesOnlyVideoPath () =
+    test "VmDocument: invalidateVideoLayout keeps sibling layout cache and updates video dimensions" (fun () ->
+        let html =
+            """<html><head><style>body { margin: 0; }</style></head><body>
+                <div id="sib1" style="width:100px;height:20px">One</div>
+                <div id="sib2" style="width:100px;height:20px">Two</div>
+                <div><video id="vid"></video></div>
+            </body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                | _ -> n.children |> List.tryPick (findId id)
+            let rec findBoxId (id: int) (box: Browser.IncrementalLayout.MLayoutBox) =
+                if box.nodeId = id then Some box
+                else box.children |> List.tryPick (findBoxId id)
+            let vid = (findId "vid" doc.Root).Value
+            let previous = Browser.ResourceStore.installed ()
+            Browser.ResourceStore.install doc.Resources
+            try
+                ignore (Browser.VmDocument.layout doc 800.0 600.0)
+                let traces = ResizeArray<string>()
+                let endReused = ResizeArray<int>()
+                doc.TraceLayout <- Some (fun s ->
+                    traces.Add s
+                    if s.StartsWith("end ") then
+                        let idx = s.IndexOf("reused=")
+                        if idx >= 0 then
+                            let tail = s.Substring(idx + 7).Split(' ').[0]
+                            match System.Int32.TryParse tail with
+                            | true, n -> endReused.Add n
+                            | _ -> ())
+                doc.Resources.VideoSizes.[vid.id] <- 640, 360
+                Browser.VmDocument.invalidateVideoLayout doc vid
+                let cacheKept = doc.Cache.Count >= 4
+                let box2 = Browser.VmDocument.layout doc 800.0 600.0
+                let vidBox = (findBoxId vid.id box2).Value
+                let hasVideoTrace = traces |> Seq.exists (fun s -> s.StartsWith("evict video node="))
+                let reusedSibs = endReused |> Seq.exists (fun n -> n >= 2)
+                let sizeOk = abs (vidBox.width - 640.0) < 0.1 && abs (vidBox.height - 360.0) < 0.1
+                let passed = cacheKept && hasVideoTrace && reusedSibs && sizeOk
+                passed, sprintf "cacheKept=%b hasVideoTrace=%b reusedSibs=%b size=(%.1f,%.1f) reused=%A" cacheKept hasVideoTrace reusedSibs vidBox.width vidBox.height (List.ofSeq endReused)
+            finally
+                Browser.ResourceStore.install previous
+    )
+
+let private testDescendantStyleSelectorSkipsUnmatchedHtmlInlineStyle () =
+    test "VmDocument: descendant [style] selector does not invalidate unmatched html inline style mutation" (fun () ->
+        let html =
+            """<html style="outline-offset:0px"><head><style>
+                body { margin: 0; }
+                .tag { display: block; width: 50px; height: 20px; }
+                div[style] > .tag { width: 150px; }
+            </style></head><body>
+                <div id="sib1" style="width:100px;height:20px">One</div>
+                <div id="sib2" style="width:100px;height:20px">Two</div>
+                <div id="wrap"><span id="target" class="tag">Target</span></div>
+            </body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                | _ -> n.children |> List.tryPick (findId id)
+            let rec findTag (tag: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (t, _, _, _) when t = tag -> Some n
+                | _ -> n.children |> List.tryPick (findTag tag)
+            let rec findBoxId (id: int) (box: Browser.IncrementalLayout.MLayoutBox) =
+                if box.nodeId = id then Some box
+                else box.children |> List.tryPick (findBoxId id)
+            let htmlEl = (findTag "html" doc.Root).Value
+            let wrap = (findId "wrap" doc.Root).Value
+            let target = (findId "target" doc.Root).Value
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let endStats = ResizeArray<int * int>()
+            doc.TraceLayout <- Some (fun s ->
+                if s.StartsWith("end ") then
+                    let tryParseField (prefix: string) =
+                        let idx = s.IndexOf(prefix)
+                        if idx >= 0 then
+                            let tail = s.Substring(idx + prefix.Length).Split(' ').[0]
+                            match System.Int32.TryParse tail with
+                            | true, n -> Some n
+                            | _ -> None
+                        else None
+                    match tryParseField "boxes=", tryParseField "reused=" with
+                    | Some boxes, Some reused -> endStats.Add(boxes, reused)
+                    | _ -> ())
+            Browser.MutableDom.setStyle htmlEl "outline-offset" "0px"
+            let htmlDirtyStyle = htmlEl.dirty && ((htmlEl.dirtyFlags &&& Browser.MutableDom.DirtyInlineStyle) <> 0)
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let htmlReusedBody = endStats.Count > 0 && endStats |> Seq.exists (fun (boxes, reused) -> boxes <= 3 && reused >= 1)
+            Browser.MutableDom.setStyle wrap "outline-offset" "0px"
+            let box3 = Browser.VmDocument.layout doc 800.0 600.0
+            let targetW = (findBoxId target.id box3).Value.width
+            let passed = htmlDirtyStyle && htmlReusedBody && abs (targetW - 150.0) < 0.1
+            passed, sprintf "htmlDirtyStyle=%b htmlReusedBody=%b stats=%A targetW=%.1f" htmlDirtyStyle htmlReusedBody (List.ofSeq endStats) targetW
+    )
+
 let private testHostSlottedCombinatorAndSpinnerHide () =
     test "shadow DOM :host(:not([loading])) ::slotted() hides and shows slotted element by host attribute" (fun () ->
         let html =
@@ -10043,6 +10494,15 @@ let runAll () =
     testShadowSlotIncrementalLayoutAndCanonical()
     testComputedStyleLightShadowHostSkipsLayoutFlush()
     testScrollbarSteadyStateSkipsWideProbe()
+    testHasDirtyAncestorDoesNotViralCascade()
+    testDefinedAndShadowAttachDoNotTriggerClassSiblingWave()
+    testUnreferencedAttributeSkipsRelayoutOnVmDocument()
+    testShadowMutationPreservesCleanSiblingsAndSlottedLightChildren()
+    testSelectiveImageEvictionWithDisplayContentsAndSlottedImage()
+    testIncrementalStylesheetEviction()
+    testHostContextDoesNotInvalidateBodySpliceOrUnrelatedAttrs()
+    testVideoSizeChangeInvalidatesOnlyVideoPath()
+    testDescendantStyleSelectorSkipsUnmatchedHtmlInlineStyle()
     testHostSlottedCombinatorAndSpinnerHide()
     testAspectRatioMaxHeightThroughDisplayContents()
     testMissingFamilySkippedAheadOfWebFont()

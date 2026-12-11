@@ -280,13 +280,19 @@ let private noteIntrinsicSizeRead (url: string) (node: MutableDom.DomNode) =
                 let created = HashSet<int>()
                 store.IntrinsicPaths.[url] <- created
                 created
+        let seen = HashSet<int>()
         let mutable ancestor = Some node
         let mutable reachedRoot = false
         while ancestor.IsSome && not reachedRoot do
             let item = ancestor.Value
-            ids.Add item.id |> ignore
-            reachedRoot <- obj.ReferenceEquals(item, root)
-            ancestor <- item.parent
+            if not (seen.Add item.id) then ancestor <- None
+            else
+                ids.Add item.id |> ignore
+                reachedRoot <- obj.ReferenceEquals(item, root)
+                if not reachedRoot then
+                    match MutableDom.assignedSlot item with
+                    | Some slot -> ancestor <- Some slot
+                    | None -> ancestor <- item.parent
         if not reachedRoot then store.IntrinsicUnknown.Add url |> ignore
     | _ -> current.IntrinsicUnknown.Add url |> ignore
 
