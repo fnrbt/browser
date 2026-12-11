@@ -583,6 +583,7 @@ type SelectorFeatures = {
     UsesDefined: bool
     UsesStyleAttr: bool
     DescendantUsesDefined: bool
+    DescendantDefinedSelectors: CssParser.Selector list option
     DescendantUsesStyleAttr: bool
     DescendantStyleSelectors: CssParser.Selector list option
     HostContextAttrs: System.Collections.Generic.HashSet<string>
@@ -642,6 +643,29 @@ let rec private stripStyleAttrConstraints (sel: CssParser.Selector) : CssParser.
     | CssParser.Combined (l, c, r) ->
         CssParser.Combined (stripStyleAttrConstraints l, c, stripStyleAttrConstraints r)
     | other -> other
+
+let rec private localCompoundUsesDefined (sel: CssParser.Selector) : bool =
+    let rec usesAnyDefined (s: CssParser.Selector) =
+        match s with
+        | CssParser.WithAttribute (inner, _, _, _) -> usesAnyDefined inner
+        | CssParser.WithPseudoClass (inner, pseudo) ->
+            let pseudoUses =
+                match pseudo with
+                | CssParser.Defined -> true
+                | CssParser.Not sels | CssParser.Is sels | CssParser.Where sels ->
+                    sels |> List.exists usesAnyDefined
+                | CssParser.Has items ->
+                    items |> List.exists (fun (_, item) -> usesAnyDefined item)
+                | CssParser.HostFn innerSel -> usesAnyDefined innerSel
+                | _ -> false
+            pseudoUses || usesAnyDefined inner
+        | CssParser.WithPseudoElement (inner, _) -> usesAnyDefined inner
+        | CssParser.Compound (a, b) -> usesAnyDefined a || usesAnyDefined b
+        | CssParser.Combined (l, _, r) -> usesAnyDefined l || usesAnyDefined r
+        | _ -> false
+    match sel with
+    | CssParser.Combined (_, _, right) -> localCompoundUsesDefined right
+    | other -> usesAnyDefined other
 
 let stylesheetSelectorFeatures (stylesheet: StyleSheet) : SelectorFeatures =
     lock selectorFeaturesCache (fun () ->
@@ -706,8 +730,19 @@ let stylesheetSelectorFeatures (stylesheet: StyleSheet) : SelectorFeatures =
                     for i = 0 to descStyleSelectors.Count - 1 do
                         if descStyleSelectors.[i] = stripped then seen <- true
                     if not seen then
-                        if descStyleSelectors.Count >= 32 then descStyleTooMany <- true
+                        if descStyleSelectors.Count >= 128 then descStyleTooMany <- true
                         else descStyleSelectors.Add stripped
+            let descDefinedSelectors = ResizeArray<CssParser.Selector>()
+            let mutable descDefinedTooMany = false
+            let addDescDefinedSelector (candidate: CssParser.Selector) =
+                if not descDefinedTooMany && localCompoundUsesDefined candidate then
+                    let subj = localSubject candidate
+                    let mutable seen = false
+                    for i = 0 to descDefinedSelectors.Count - 1 do
+                        if descDefinedSelectors.[i] = subj then seen <- true
+                    if not seen then
+                        if descDefinedSelectors.Count >= 256 then descDefinedTooMany <- true
+                        else descDefinedSelectors.Add subj
             let rec walkSel (inAncestorSide: bool) (inHostContext: bool) (sel: CssParser.Selector) =
                 match sel with
                 | CssParser.Element _ | CssParser.Universal -> ()
@@ -721,11 +756,15 @@ let stylesheetSelectorFeatures (stylesheet: StyleSheet) : SelectorFeatures =
                     walkSel inAncestorSide inHostContext left
                     walkSel inAncestorSide inHostContext right
                 | CssParser.Combined (left, (CssParser.Descendant | CssParser.Child), right) ->
-                    if not inHostContext then addDescStyleSelector left
+                    if not inHostContext then
+                        addDescStyleSelector left
+                        addDescDefinedSelector left
                     walkSel true inHostContext left
                     walkSel inAncestorSide inHostContext right
                 | CssParser.Combined (left, (CssParser.AdjacentSibling | CssParser.GeneralSibling), right) ->
-                    if inAncestorSide && not inHostContext then addDescStyleSelector left
+                    if inAncestorSide && not inHostContext then
+                        addDescStyleSelector left
+                        addDescDefinedSelector left
                     walkSel inAncestorSide inHostContext left
                     walkSel inAncestorSide inHostContext right
                 | CssParser.WithPseudoElement (inner, CssParser.Slotted arg) ->
@@ -761,7 +800,9 @@ let stylesheetSelectorFeatures (stylesheet: StyleSheet) : SelectorFeatures =
                     | CssParser.Target ->
                         addAttr inAncestorSide inHostContext "id"
                     | CssParser.HostFn s ->
-                        if not inHostContext then addDescStyleSelector s
+                        if not inHostContext then
+                            addDescStyleSelector s
+                            addDescDefinedSelector s
                         walkSel true inHostContext s
                     | CssParser.HostContext s -> walkSel true true s
                     | CssParser.Is xs | CssParser.Where xs | CssParser.Not xs ->
@@ -788,10 +829,18 @@ let stylesheetSelectorFeatures (stylesheet: StyleSheet) : SelectorFeatures =
                     for i = descStyleSelectors.Count - 1 downto 0 do
                         out <- descStyleSelectors.[i] :: out
                     Some out
+            let descDefinedList =
+                if descDefinedTooMany then None
+                else
+                    let mutable out = []
+                    for i = descDefinedSelectors.Count - 1 downto 0 do
+                        out <- descDefinedSelectors.[i] :: out
+                    Some out
             let features = {
                 UsesDefined = usesDefined
                 UsesStyleAttr = usesStyleAttr
                 DescendantUsesDefined = descUsesDefined
+                DescendantDefinedSelectors = descDefinedList
                 DescendantUsesStyleAttr = descUsesStyleAttr
                 DescendantStyleSelectors = descStyleList
                 HostContextAttrs = hostContextAttrs

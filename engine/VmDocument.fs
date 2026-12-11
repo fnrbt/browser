@@ -809,7 +809,7 @@ let private refreshResourcesCore (doc: Document) =
                             if matched.Count <= 500 && IncrementalLayout.nodeMatchesDeltaSubjects subjects node then
                                 matched.Add node
                         if matched.Count <= 500 then
-                            for node in matched do MutableDom.markDirty node
+                            for node in matched do MutableDom.markDirtyWith MutableDom.DirtySelfOnly node
                             rebindDocCaches ()
                             doc.Layout <- None
                             doc.LastStyleRead <- None

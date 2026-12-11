@@ -307,7 +307,7 @@ module private DocumentRuntime =
             | _ -> failwith "Unexpected font catalog response")
 
     /// Match pending specs together; keep the mapping to document keys in the VM.
-    let deliverFontMatches fonts (requests: (string * string)[]) start count =
+    let deliverFontMatches fonts (requests: (string * string)[]) start count : bool =
         query (fun w ->
             w.Byte 19
             writeInt w count
@@ -315,12 +315,15 @@ module private DocumentRuntime =
             match r.Byte () with
             | 19 ->
                 if readInt r <> count then failwith "Invalid font match answer count"
+                let mutable changed = false
                 for i in start .. start + count - 1 do
                     let handle = readInt r
                     let n = readInt r
                     if n < 0 || n > 4096 || n > r.Remaining() / 4 then failwith "Invalid font family count"
                     let families = List.init n (fun _ -> readString r)
-                    Fonts.deliverMatch fonts (fst requests.[i]) (Fonts.makeSystemMatch (if handle = 0 then None else Some handle) families)
+                    if Fonts.deliverMatchChanged fonts (fst requests.[i]) (Fonts.makeSystemMatch (if handle = 0 then None else Some handle) families) then
+                        changed <- true
+                changed
             | 2 -> failwith (failure r)
             | _ -> failwith "Unexpected font match response")
 
@@ -375,9 +378,9 @@ module private DocumentRuntime =
             let mutable start = 0
             while start < requests.Length do
                 let count = min maxFontMatchBatch (requests.Length - start)
-                deliverFontMatches fonts requests start count
+                if deliverFontMatches fonts requests start count then
+                    delivered <- true
                 start <- start + count
-            delivered <- true
         for handle in Fonts.pendingFaces fonts do
             match fontFaceBytes handle with
             | Some bytes -> Fonts.deliverFace fonts handle bytes

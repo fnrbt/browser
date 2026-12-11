@@ -6321,6 +6321,226 @@ let private testDescendantStyleSelectorSkipsUnmatchedHtmlInlineStyle () =
             passed, sprintf "htmlDirtyStyle=%b htmlReusedBody=%b stats=%A targetW=%.1f" htmlDirtyStyle htmlReusedBody (List.ofSeq endStats) targetW
     )
 
+let private testIncrementalStylesheetDirtySelfOnlyPreservesCleanDescendants () =
+    test "VmDocument: incremental stylesheet uses DirtySelfOnly to preserve clean descendants until inherited style changes" (fun () ->
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+            </style></head><body>
+                <div id="wrap" class="wrap" style="width:300px">
+                    <div id="c1" style="width:100px;height:20px">One</div>
+                    <div id="c2" style="width:100px;height:20px">Two</div>
+                </div>
+            </body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                | _ -> n.children |> List.tryPick (findId id)
+            let rec findTag (tag: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (t, _, _, _) when t = tag -> Some n
+                | _ -> n.children |> List.tryPick (findTag tag)
+            let rec findBoxId (id: int) (box: Browser.IncrementalLayout.MLayoutBox) =
+                if box.nodeId = id then Some box
+                else box.children |> List.tryPick (findBoxId id)
+            let head = (findTag "head" doc.Root).Value
+            let c1 = (findId "c1" doc.Root).Value
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let traces = ResizeArray<string>()
+            doc.TraceLayout <- Some traces.Add
+            let st1 = Browser.MutableDom.createElement doc.Factory "style" []
+            Browser.MutableDom.appendChild st1 (Browser.MutableDom.createText doc.Factory ".wrap { padding-top: 4px; }")
+            Browser.MutableDom.appendChild head st1
+            Browser.VmDocument.refreshResources doc
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let incTrace = traces |> Seq.exists (fun s -> s.StartsWith("evict stylesheet-incremental"))
+            let noAncestorMiss = not (traces |> Seq.exists (fun s -> s.StartsWith("miss:ancestor")))
+            let reusedChildren =
+                traces
+                |> Seq.exists (fun s ->
+                    if not (s.StartsWith("end ")) then false
+                    else
+                        let idx = s.IndexOf("reused=")
+                        if idx < 0 then false
+                        else
+                            let tail = s.Substring(idx + 7).Split(' ').[0]
+                            match System.Int32.TryParse tail with
+                            | true, n -> n >= 2
+                            | _ -> false)
+            let st2 = Browser.MutableDom.createElement doc.Factory "style" []
+            Browser.MutableDom.appendChild st2 (Browser.MutableDom.createText doc.Factory ".wrap { font-size: 24px; }")
+            Browser.MutableDom.appendChild head st2
+            Browser.VmDocument.refreshResources doc
+            let box3 = Browser.VmDocument.layout doc 800.0 600.0
+            let fontSz = (findBoxId c1.id box3).Value.style.FontSize
+            let passed = incTrace && noAncestorMiss && reusedChildren && abs (fontSz - 24.0) < 0.1
+            passed, sprintf "inc=%b noAnc=%b reused=%b fontSz=%.1f traces=%A" incTrace noAncestorMiss reusedChildren fontSz (List.ofSeq traces)
+    )
+
+let private testShadowAttachWithoutSlottedPreservesCleanLightSubtree () =
+    test "VmDocument: attaching shadow root without ::slotted() preserves nested light-DOM cache and applies ::slotted() when present" (fun () ->
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                x-shell, x-slotted { display: block; }
+            </style></head><body>
+                <x-shell id="host">
+                    <div id="outer"><div id="inner" style="width:100px;height:20px">Keep</div></div>
+                </x-shell>
+                <x-slotted id="host2">
+                    <div id="outer2"><div id="inner2" style="width:90px;height:20px">Keep2</div></div>
+                </x-slotted>
+            </body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                | _ -> n.children |> List.tryPick (findId id)
+            let rec findBoxId (id: int) (box: Browser.IncrementalLayout.MLayoutBox) =
+                if box.nodeId = id then Some box
+                else box.children |> List.tryPick (findBoxId id)
+            let host = (findId "host" doc.Root).Value
+            let host2 = (findId "host2" doc.Root).Value
+            let outer2 = (findId "outer2" doc.Root).Value
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let traces = ResizeArray<string>()
+            doc.TraceLayout <- Some traces.Add
+            let sr = Browser.MutableDom.createShadowRoot doc.Factory host "open"
+            let st = Browser.MutableDom.createElement doc.Factory "style" []
+            Browser.MutableDom.appendChild st (Browser.MutableDom.createText doc.Factory ":host { display: block; } .shadow-hdr { height: 10px; }")
+            let hdr = Browser.MutableDom.createElement doc.Factory "div" [("class", "shadow-hdr")]
+            let slotEl = Browser.MutableDom.createElement doc.Factory "slot" []
+            Browser.MutableDom.appendChild sr st
+            Browser.MutableDom.appendChild sr hdr
+            Browser.MutableDom.appendChild sr slotEl
+            Browser.MutableDom.attachShadowRoot host sr
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let noAncestorMiss1 = not (traces |> Seq.exists (fun s -> s.StartsWith("miss:ancestor")))
+            let reusedInner1 =
+                traces
+                |> Seq.exists (fun s ->
+                    if not (s.StartsWith("end ")) then false
+                    else
+                        let idx = s.IndexOf("reused=")
+                        if idx < 0 then false
+                        else
+                            let tail = s.Substring(idx + 7).Split(' ').[0]
+                            match System.Int32.TryParse tail with
+                            | true, n -> n >= 2
+                            | _ -> false)
+            traces.Clear()
+            let sr2 = Browser.MutableDom.createShadowRoot doc.Factory host2 "open"
+            let st2 = Browser.MutableDom.createElement doc.Factory "style" []
+            Browser.MutableDom.appendChild st2 (Browser.MutableDom.createText doc.Factory ":host { display: block; } ::slotted(#outer2) { width: 220px; }")
+            let slotEl2 = Browser.MutableDom.createElement doc.Factory "slot" []
+            Browser.MutableDom.appendChild sr2 st2
+            Browser.MutableDom.appendChild sr2 slotEl2
+            Browser.MutableDom.attachShadowRoot host2 sr2
+            let box3 = Browser.VmDocument.layout doc 800.0 600.0
+            let outer2W = (findBoxId outer2.id box3).Value.width
+            let noAncestorMiss2 = not (traces |> Seq.exists (fun s -> s.StartsWith("miss:ancestor")))
+            let passed = noAncestorMiss1 && reusedInner1 && abs (outer2W - 220.0) < 0.1 && noAncestorMiss2
+            passed, sprintf "noAnc1=%b reused1=%b outer2W=%.1f noAnc2=%b traces=%A" noAncestorMiss1 reusedInner1 outer2W noAncestorMiss2 (List.ofSeq traces)
+    )
+
+let private testUnmatchedSystemFontDeliverySkipsGenerationBump () =
+    test "Fonts: unmatched system font delivery without alternate skips Generation bump and face fetch" (fun () ->
+        let store = Browser.Fonts.create ()
+        let g0 = store.Generation
+        let changedUnmatched =
+            Browser.Fonts.deliverMatchChanged store "-apple-system:400:normal" (Browser.Fonts.makeSystemMatch (Some 101) [ "DejaVu Sans" ])
+        let pendingAfterUnmatched = Browser.Fonts.pendingFaces store
+        let g1 = store.Generation
+        let changedMetric =
+            Browser.Fonts.deliverMatchChanged store "arial:400:normal" (Browser.Fonts.makeSystemMatch (Some 102) [ "Liberation Sans" ])
+        let pendingAfterMetric = Browser.Fonts.pendingFaces store
+        let g2 = store.Generation
+        let changedBlink =
+            Browser.Fonts.deliverMatchChanged store "helvetica:400:normal" (Browser.Fonts.makeSystemMatch (Some 103) [ "DejaVu Sans" ])
+        let pendingAfterBlink = Browser.Fonts.pendingFaces store
+        let g3 = store.Generation
+        let ok =
+            not changedUnmatched
+            && g1 = g0
+            && pendingAfterUnmatched.IsEmpty
+            && changedMetric
+            && g2 = g0 + 1
+            && pendingAfterMetric = [ 102 ]
+            && changedBlink
+            && g3 = g0 + 2
+            && pendingAfterBlink = [ 102 ]
+        ok, sprintf "unmatched=(%b,g=%d,p=%A) metric=(%b,g=%d,p=%A) blink=(%b,g=%d,p=%A)"
+            changedUnmatched g1 pendingAfterUnmatched changedMetric g2 pendingAfterMetric changedBlink g3 pendingAfterBlink
+    )
+
+let private testDescendantDefinedSelectorSkipsUnmatchedCustomElementAndManyAttrs () =
+    test "VmDocument: descendant :defined selector and 64-attr cap avoid subtree invalidation on unmatched custom elements" (fun () ->
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                .child { display: block; width: 140px; height: 20px; }
+                x-card:not(:defined) > .child { width: 50px; }
+            </style></head><body>
+                <x-shell id="shell" style="display:block"><div id="keep" style="width:80px;height:20px">Keep</div></x-shell>
+                <x-card id="card" style="display:block"><span id="child" class="child">C</span></x-card>
+            </body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                | _ -> n.children |> List.tryPick (findId id)
+            let rec findBoxId (id: int) (box: Browser.IncrementalLayout.MLayoutBox) =
+                if box.nodeId = id then Some box
+                else box.children |> List.tryPick (findBoxId id)
+            let shell = (findId "shell" doc.Root).Value
+            let card = (findId "card" doc.Root).Value
+            let child = (findId "child" doc.Root).Value
+            Browser.MutableDom.setCustomElementState shell 2
+            Browser.MutableDom.setCustomElementState card 2
+            let box1 = Browser.VmDocument.layout doc 800.0 600.0
+            let w0 = (findBoxId child.id box1).Value.width
+            let traces = ResizeArray<string>()
+            doc.TraceLayout <- Some traces.Add
+            for i in 1 .. 20 do
+                Browser.MutableDom.setAttribute shell (sprintf "data-t%d" i) "1"
+            Browser.MutableDom.setCustomElementState shell 3
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let noAncestorMiss = not (traces |> Seq.exists (fun s -> s.StartsWith("miss:ancestor")))
+            let keepReused =
+                traces
+                |> Seq.exists (fun s ->
+                    if not (s.StartsWith("end ")) then false
+                    else
+                        let idx = s.IndexOf("reused=")
+                        if idx < 0 then false
+                        else
+                            let tail = s.Substring(idx + 7).Split(' ').[0]
+                            match System.Int32.TryParse tail with
+                            | true, n -> n >= 2
+                            | _ -> false)
+            Browser.MutableDom.setCustomElementState card 3
+            let box3 = Browser.VmDocument.layout doc 800.0 600.0
+            let w1 = (findBoxId child.id box3).Value.width
+            let passed = abs (w0 - 50.0) < 0.1 && noAncestorMiss && keepReused && abs (w1 - 140.0) < 0.1
+            passed, sprintf "w0=%.1f noAnc=%b keepReused=%b w1=%.1f traces=%A" w0 noAncestorMiss keepReused w1 (List.ofSeq traces)
+    )
+
 let private testHostSlottedCombinatorAndSpinnerHide () =
     test "shadow DOM :host(:not([loading])) ::slotted() hides and shows slotted element by host attribute" (fun () ->
         let html =
@@ -10503,6 +10723,10 @@ let runAll () =
     testHostContextDoesNotInvalidateBodySpliceOrUnrelatedAttrs()
     testVideoSizeChangeInvalidatesOnlyVideoPath()
     testDescendantStyleSelectorSkipsUnmatchedHtmlInlineStyle()
+    testIncrementalStylesheetDirtySelfOnlyPreservesCleanDescendants()
+    testShadowAttachWithoutSlottedPreservesCleanLightSubtree()
+    testUnmatchedSystemFontDeliverySkipsGenerationBump()
+    testDescendantDefinedSelectorSkipsUnmatchedCustomElementAndManyAttrs()
     testHostSlottedCombinatorAndSpinnerHide()
     testAspectRatioMaxHeightThroughDisplayContents()
     testMissingFamilySkippedAheadOfWebFont()

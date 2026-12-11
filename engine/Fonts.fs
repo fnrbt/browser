@@ -972,10 +972,25 @@ let pendingMatches (store: Store) : (string * string) list =
 
 /// The host's answer to a system lookup. A face it names that the store does not have becomes
 /// pending: the host delivers its bytes next.
-let deliverMatch (store: Store) (key: string) (answer: SystemMatch) =
+let deliverMatchChanged (store: Store) (key: string) (answer: SystemMatch) : bool =
     store.Matches.[key] <- Matched answer
-    answer.Face |> Option.iter (fun handle -> faceState store handle |> ignore)
-    store.Generation <- store.Generation + 1
+    let colon = key.IndexOf(':')
+    let fam = if colon >= 0 then key.Substring(0, colon) else key
+    let isGeneric = List.contains fam genericFamilies
+    let matched = isGeneric || familyMatchesRequested fam answer.Families
+    let hasFace = matched && answer.Face.IsSome
+    if hasFace then
+        answer.Face |> Option.iter (fun handle -> faceState store handle |> ignore)
+    let mayChange =
+        hasFace
+        || (colon < 0 && matched)
+        || (not matched && (blinkAlternate fam).IsSome)
+    if mayChange then
+        store.Generation <- store.Generation + 1
+    mayChange
+
+let deliverMatch (store: Store) (key: string) (answer: SystemMatch) =
+    deliverMatchChanged store key answer |> ignore
 
 /// Faces whose bytes the host has yet to deliver.
 let pendingFaces (store: Store) : int list =

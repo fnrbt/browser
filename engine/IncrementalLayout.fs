@@ -425,6 +425,7 @@ let private cacheEntry box computedMap parentComputed stylesheet availWidth assi
 /// True while laying out inside a changed node (or under a sibling of one, if selectors can see
 /// siblings): selectors reach across nodes, so a clean descendant is not known to be unchanged.
 let mutable private styleInvalidated = false
+let mutable private slottedSelfInvalidated = false
 let mutable private flexMeasureDepth = 0
 
 type FlexCacheDelta =
@@ -2540,7 +2541,7 @@ type private SelectorProjection = Shallow | SiblingChildren | Deep
 /// enters the shadow tree: the nodes assigned to a slot of that tree are styled by the host's
 /// tree (CSS Scoping §3.2), not by the shadow root's sheets.
 let private hostTreeStyles =
-    System.Collections.Generic.Dictionary<int, StyleSheet * Cascade.IndexedStylesheet option * Cascade.StyleCache option * SelectorProjection * bool>()
+    System.Collections.Generic.Dictionary<int, StyleSheet * Cascade.IndexedStylesheet option * Cascade.StyleCache option * SelectorProjection * bool * bool * bool>()
 
 /// Per shadow root, its host's cascade element: the object in its shadow tree's ancestor
 /// lists, which :host matches (Cascade.MatchContext.ShadowHost).
@@ -2686,7 +2687,9 @@ let rec private layoutNodeInContext canonical projection
     (followingSiblings: Dom.Element list)
     (ancestorSibCtxs: Cascade.AncestorSiblings list)
     (blockifyAsFlexGridItem: bool)
-    (bidiOverrideContext: (bool * string option) option) : MLayoutBox * LayoutCache =
+    (bidiOverrideContext: (bool * string option) option)
+    (hostLightInvalidated: bool)
+    (hostSlottedInvalidated: bool) : MLayoutBox * LayoutCache =
 
     // --- Cache check ---
     let cached = Map.tryFind node.id cache
@@ -2698,10 +2701,10 @@ let rec private layoutNodeInContext canonical projection
     let animated = Map.containsKey node.id animStyleOverrides
     // Inputs a subtree reads that live outside the key: see `thisPass`.
     let moduleStateInUse = not containerStack.IsEmpty || parentGridColumns.IsSome || parentGridRows.IsSome
-    let keepCleanForStore = not node.dirty && not node.subtreeDirty && not styleInvalidated && not animated && not moduleStateInUse
+    let keepCleanForStore = not node.dirty && not node.subtreeDirty && not styleInvalidated && not slottedSelfInvalidated && not animated && not moduleStateInUse
     let sameContext (entry: CacheEntry) = entry.layoutContext = layoutContextKey assignedWidthReference ctx
     let unchanged =
-        if not node.dirty && not node.subtreeDirty && not animated && not styleInvalidated && not moduleStateInUse then
+        if not node.dirty && not node.subtreeDirty && not animated && not styleInvalidated && not slottedSelfInvalidated && not moduleStateInUse then
             match cached |> Option.bind forThisWidth with
             | Some entry when sameContext entry
                               && entry.fontGeneration = Browser.Fonts.generation ()
@@ -2722,7 +2725,7 @@ let rec private layoutNodeInContext canonical projection
                 | _ -> None
             | _ -> None
     let canMemoFinal =
-        bidiOverrideContext.IsNone && not moduleStateInUse && not animated
+        bidiOverrideContext.IsNone && not moduleStateInUse && not animated && not slottedSelfInvalidated
     let flexFinalHit =
         if unchanged.IsSome || thisPass.IsSome || not canMemoFinal then None
         else
@@ -2773,6 +2776,7 @@ let rec private layoutNodeInContext canonical projection
                 if cached.IsNone then "absent"
                 elif node.dirty then "dirty"
                 elif styleInvalidated then "ancestor"
+                elif slottedSelfInvalidated then "slotted"
                 elif node.subtreeDirty then "descendant"
                 elif animated then "animated"
                 elif moduleStateInUse then "container/subgrid"
@@ -3362,10 +3366,10 @@ let rec private layoutNodeInContext canonical projection
             // Shadow DOM CSS isolation: if this node has a shadow root,
             // swap to shadow-scoped stylesheet for children
             let ownStylesheet = stylesheet
-            let stylesheet, indexed, styleCache, projection, childCanonical =
+            let stylesheet, indexed, styleCache, projection, childCanonical, childStyleInvalidated, childSlottedInvalidated =
                 match node.shadowRoot with
                 | Some sr ->
-                    hostTreeStyles.[sr.id] <- (stylesheet, indexed, styleCache, projection, canonical)
+                    hostTreeStyles.[sr.id] <- (stylesheet, indexed, styleCache, projection, canonical, hostLightInvalidated, hostSlottedInvalidated)
                     shadowHostElements.[sr.id] <- elem
                     let shadowIndexStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
                     let shadow = shadowSheetOf sr
@@ -3376,15 +3380,16 @@ let rec private layoutNodeInContext canonical projection
                         match styleCache with
                         | Some _ -> styleCache
                         | None -> Some (Cascade.createStyleCacheWithTrace stats.styleWork)
-                    (shadow.Sheet, Some shadow.Indexed, shadowCache, shadow.Projection, canonical)
+                    (shadow.Sheet, Some shadow.Indexed, shadowCache, shadow.Projection, canonical, styleInvalidated, false)
                 | None when MutableDom.slotShowsAssigned node ->
                     match MutableDom.shadowRootOf node with
                     | Some root ->
                         match hostTreeStyles.TryGetValue root.id with
-                        | true, outer -> outer
-                        | _ -> (stylesheet, indexed, styleCache, projection, canonical)
-                    | None -> (stylesheet, indexed, styleCache, projection, canonical)
-                | None -> (stylesheet, indexed, styleCache, projection, canonical)
+                        | true, (outerSheet, outerIdx, outerSc, outerProj, outerCanon, hostLightInv, hostSlottedInv) ->
+                            (outerSheet, outerIdx, outerSc, outerProj, outerCanon, hostLightInv, hostSlottedInv || slottedSelfInvalidated)
+                        | _ -> (stylesheet, indexed, styleCache, projection, canonical, styleInvalidated, slottedSelfInvalidated)
+                    | None -> (stylesheet, indexed, styleCache, projection, canonical, styleInvalidated, slottedSelfInvalidated)
+                | None -> (stylesheet, indexed, styleCache, projection, canonical, styleInvalidated, false)
 
             // Precompute tag names and type counts for nth-of-type selectors
             let getTagName (n: MutableDom.DomNode) =
@@ -3508,8 +3513,20 @@ let rec private layoutNodeInContext canonical projection
                 else
 
                 let precedingHere = prevSiblings
+                let childSlottedForChild =
+                    match child.kind with
+                    | MutableDom.ElementNode _ -> childSlottedInvalidated
+                    | _ -> false
                 let layoutChild callStats callStyleCache widthReference width height c =
-                    layoutIncrementalWithBidi canonicalChild projection child widthReference width height computedMap stylesheet childCtx c callStats childSiblingCtx indexed callStyleCache childAncestors precedingHere followingSuffixes.[idx + 1] childAncestorSibCtxs blockifyChildrenAsItems childBidiOverrideContext
+                    let prevStyleInv = styleInvalidated
+                    let prevSlottedInv = slottedSelfInvalidated
+                    styleInvalidated <- childStyleInvalidated
+                    slottedSelfInvalidated <- childSlottedForChild
+                    try
+                        layoutIncrementalWithBidi canonicalChild projection child widthReference width height computedMap stylesheet childCtx c callStats childSiblingCtx indexed callStyleCache childAncestors precedingHere followingSuffixes.[idx + 1] childAncestorSibCtxs blockifyChildrenAsItems childBidiOverrideContext
+                    finally
+                        styleInvalidated <- prevStyleInv
+                        slottedSelfInvalidated <- prevSlottedInv
                 let layoutAt = layoutChild stats styleCache
                 let childBox, newCache =
                     if isFlexRow then
@@ -7282,13 +7299,22 @@ and private layoutIncrementalWithBidi canonical projection
     (blockifyAsFlexGridItem: bool)
     (bidiOverrideContext: (bool * string option) option) : MLayoutBox * LayoutCache =
     let outer = styleInvalidated
-    let nodeInvalidatesSubtree =
+    let hadShadowStyles = match node.shadowRoot with Some sr -> sr.shadowStyles.IsSome | None -> false
+    let lightNodeInvalidates =
         if not node.dirty then false
         elif not canonical then true
         elif node.beforeSplice.IsSome then false
-        elif (node.dirtyFlags &&& (MutableDom.DirtyFull ||| MutableDom.DirtyShadowAttach)) <> 0 then true
+        elif (node.dirtyFlags &&& MutableDom.DirtyFull) <> 0 then true
         else
             let features = Cascade.stylesheetSelectorFeatures stylesheet
+            let definedInvalidates () =
+                node.hooks.hostContextUsesDefined
+                || (features.DescendantUsesDefined
+                    && (match features.DescendantDefinedSelectors with
+                        | Some sels ->
+                            let cascadeElem = toCascadeElement false node
+                            sels |> List.exists (Cascade.mayMatchAnchorElement cascadeElem)
+                        | None -> true))
             let styleAttrInvalidates () =
                 node.hooks.hostContextUsesStyle
                 || (features.DescendantUsesStyleAttr
@@ -7297,30 +7323,38 @@ and private layoutIncrementalWithBidi canonical projection
                             let cascadeElem = toCascadeElement false node
                             sels |> List.exists (Cascade.mayMatchAnchorElement cascadeElem)
                         | None -> true))
-            let lightInvalidates =
-                ((node.dirtyFlags &&& MutableDom.DirtyDefined) <> 0 && (features.DescendantUsesDefined || node.hooks.hostContextUsesDefined))
-                || ((node.dirtyFlags &&& MutableDom.DirtyInlineStyle) <> 0 && styleAttrInvalidates ())
-                || ((node.dirtyFlags &&& MutableDom.DirtyAttr) <> 0 && (node.dirtyAttrs |> List.exists (fun a -> features.DescendantAttributes.Contains a || node.hooks.hostContextAttrs.Contains a)))
-            if lightInvalidates then true
-            else
-                match node.shadowRoot with
-                | Some sr when sr.shadowStyles.IsSome ->
-                    let sf = (shadowSheetOf sr).Features
-                    ((node.dirtyFlags &&& MutableDom.DirtyDefined) <> 0 && sf.UsesDefined)
-                    || ((node.dirtyFlags &&& MutableDom.DirtyInlineStyle) <> 0 && sf.UsesStyleAttr)
-                    || ((node.dirtyFlags &&& MutableDom.DirtyAttr) <> 0 && (node.dirtyAttrs |> List.exists sf.Attributes.Contains))
-                | Some _ -> true
-                | None -> false
-    let shadowInvalidatesSubtree =
+            ((node.dirtyFlags &&& MutableDom.DirtyDefined) <> 0 && definedInvalidates ())
+            || ((node.dirtyFlags &&& MutableDom.DirtyInlineStyle) <> 0 && styleAttrInvalidates ())
+            || ((node.dirtyFlags &&& MutableDom.DirtyAttr) <> 0 && (node.dirtyAttrs |> List.exists (fun a -> features.DescendantAttributes.Contains a || node.hooks.hostContextAttrs.Contains a)))
+    let shadowOnlyInvalidates =
         match node.shadowRoot with
-        | Some sr -> sr.shadowStyles.IsNone || hasDirtySlotInShadow sr
         | None -> false
-    if nodeInvalidatesSubtree || shadowInvalidatesSubtree then
+        | Some sr ->
+            if sr.shadowStyles.IsNone || hasDirtySlotInShadow sr then true
+            elif not node.dirty then false
+            elif not canonical then true
+            elif (node.dirtyFlags &&& MutableDom.DirtyShadowAttach) <> 0 then true
+            elif node.beforeSplice.IsSome then false
+            else
+                let sf = (shadowSheetOf sr).Features
+                ((node.dirtyFlags &&& MutableDom.DirtyDefined) <> 0 && sf.UsesDefined)
+                || ((node.dirtyFlags &&& MutableDom.DirtyInlineStyle) <> 0 && sf.UsesStyleAttr)
+                || ((node.dirtyFlags &&& MutableDom.DirtyAttr) <> 0 && (node.dirtyAttrs |> List.exists sf.Attributes.Contains))
+    let lightSubtreeInvalidated = outer || lightNodeInvalidates
+    let nextStyleInvalidated = lightSubtreeInvalidated || shadowOnlyInvalidates
+    let slottedMayChange =
+        match node.shadowRoot with
+        | Some sr when shadowOnlyInvalidates && not lightSubtreeInvalidated ->
+            if not hadShadowStyles && (node.dirtyFlags &&& MutableDom.DirtyShadowAttach) = 0 then true
+            else not (shadowSheetOf sr).Slotted.IsEmpty
+        | _ -> false
+    if nextStyleInvalidated then
         styleInvalidated <- true
     try
         let canMemoFinal =
             flexMeasureDepth > 0 && bidiOverrideContext.IsNone && containerStack.IsEmpty
             && parentGridColumns.IsNone && parentGridRows.IsNone && animStyleOverrides.IsEmpty
+            && not slottedSelfInvalidated
         let computedBefore = stats.layoutsComputed
         let waiting = imagesAwaitingSize
         let unsafeBefore = selectiveImageUnsafe
@@ -7328,7 +7362,7 @@ and private layoutIncrementalWithBidi canonical projection
         let (box, outCache) =
             layoutNodeInContext canonical projection
                 node assignedWidthReference availWidth assignedHeight parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
-                ancestors precedingSiblings followingSiblings ancestorSibCtxs blockifyAsFlexGridItem bidiOverrideContext
+                ancestors precedingSiblings followingSiblings ancestorSibCtxs blockifyAsFlexGridItem bidiOverrideContext lightSubtreeInvalidated slottedMayChange
         match stats.selectors with
         | Some memo when canMemoFinal && stats.layoutsComputed > computedBefore
                          && obj.ReferenceEquals(waiting, imagesAwaitingSize)
@@ -7540,6 +7574,7 @@ let layoutIncremental
         docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
     prepareLayoutChanges node stylesheet cache stats
     styleInvalidated <- false
+    slottedSelfInvalidated <- false
     layoutPass <- layoutPass + 1
     let installedSelectors =
         if stats.selectors.IsNone then
@@ -7712,6 +7747,7 @@ let layoutViewportPass pass
                 PositionedContainingSize = ValueSome (Some availableWidth, Some viewportHeight) }
         if pass <> ScrollbarCommit then prepareLayoutChanges root stylesheet layoutCache stats
         styleInvalidated <- false
+        slottedSelfInvalidated <- false
         layoutPass <- layoutPass + 1
         let (layoutBox, newLayoutCache) =
             layoutIncrementalWithBidi true (selectorProjection stylesheet) root None availableWidth ValueNone Map.empty stylesheet rootCtx layoutCache stats None

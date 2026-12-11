@@ -11,6 +11,7 @@ let [<Literal>] DirtyShadowAttach = 4
 let [<Literal>] DirtyDefined = 8
 let [<Literal>] DirtyInlineStyle = 16
 let [<Literal>] DirtyAttr = 32
+let [<Literal>] DirtySelfOnly = 64
 
 /// Event listener registration
 type EventListener = {
@@ -213,7 +214,7 @@ and private markSlotsSubtreeDirty (root: DomNode) =
     for slot in slotsOf root do
         bubbleUp slot
 
-let private markDirtyWith (flags: int) (node: DomNode) =
+let markDirtyWith (flags: int) (node: DomNode) =
     node.beforeSplice <- None
     node.dirty <- true
     node.subtreeDirty <- true
@@ -244,7 +245,7 @@ let markAttrDirty (node: DomNode) (attrName: string) =
     elif (node.dirtyFlags &&& DirtyFull) = 0 then
         if List.exists (fun a -> a = lower) node.dirtyAttrs then
             markDirtyWith DirtyAttr node
-        elif node.dirtyAttrs.Length >= 16 then
+        elif node.dirtyAttrs.Length >= 64 then
             markDirtyWith DirtyFull node
         else
             node.dirtyAttrs <- lower :: node.dirtyAttrs
