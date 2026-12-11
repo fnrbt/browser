@@ -3749,6 +3749,13 @@ let runAwaitBehaviourOnly () =
             "async function f(){ var sum = 0; for (var i = 0; i < 3; i++) { sum += await Promise.resolve(i); } return 'd=' + sum; } f().then(function(v){ globalThis.__osr_await_loop_notry = v; });"
             "__osr_await_loop_notry"
             "d=3"
+        // Deeply nested expressions crossing Parser.maxProductionDepth (64) must fall back cleanly to the heap trampoline.
+        let deepParens = String.replicate 120 "(" + "42" + String.replicate 120 ")"
+        let deepAdds = String.concat "+" (List.replicate 150 "1")
+        testGlobalAfterRun "deeply nested expressions parse cleanly past maxProductionDepth trampoline boundary"
+            (sprintf "globalThis.__deep_parse = (%s) + ':' + (%s);" deepParens deepAdds)
+            "__deep_parse"
+            "42:150"
     finally
         for (key, value) in saved do
             System.Environment.SetEnvironmentVariable(key, value)
