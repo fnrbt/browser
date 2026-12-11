@@ -21,6 +21,13 @@ let private collectReportLines () : string list =
                 c.ShapeAllocCompanionNew c.ShapeAllocCompanionOverflow c.ShapeAllocFunctionPrototype
                 c.ShapeAllocPropFlags c.ShapeAllocDefinePropertyFlags c.ShapeAllocPreventExtensions
                 (Js.Runtime.Builtins.gcMinorCount()) (Js.Runtime.Builtins.gcFullCount()))
+            lines.Add(sprintf "[ic-counters] ownShapeHit=%d ownDynHit=%d protoShapeHit=%d protoDynHit=%d accessorHit=%d missing=%d nonOrdinary=%d setNamedExisting=%d setComputed=%d compDynCall=%d compDynHit=%d compDynShapeHit=%d compDynFallback=%d propFlagsMisses=%d readOwnInsert=%d readOwnEvict=%d"
+                c.IcSlowOwnShapeHit c.IcSlowOwnDynHit c.IcSlowProtoShapeHit c.IcSlowProtoDynHit
+                c.IcSlowAccessorHit c.IcSlowMissing c.IcSlowNonOrdinary
+                c.ObjSetNamedExistingCalls c.ObjSetPropComputed
+                c.ComputedDynMapGetCall c.ComputedDynMapGetCacheHit
+                c.ComputedDynMapGetOwnShapeHit c.ComputedDynMapGetGenericFallback
+                c.ObjGetPropFlagsShapeMisses c.ICReadOwnDataInsert c.ICReadOwnDataEvict)
         with _ -> ()
     if not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("JS_SHAPE_STATS")))
        && Environment.GetEnvironmentVariable("JS_SHAPE_STATS") <> "0" then
