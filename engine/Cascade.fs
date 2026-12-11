@@ -227,6 +227,7 @@ type SiblingDependency = {
     Target: Selector
     Adjacent: bool
     ReadsChildren: bool
+    InvalidatesDescendants: bool
 }
 
 let private analyzeSiblingSource (sel: Selector) : string list * bool * bool =
@@ -319,7 +320,7 @@ let rec private localSubject selector =
     | simple -> simple
 
 let private siblingDependenciesCache =
-    System.Collections.Generic.Dictionary<obj, SiblingDependency list * Selector list>(HashIdentity.Reference)
+    System.Collections.Generic.Dictionary<obj, SiblingDependency list * (Selector * bool) list>(HashIdentity.Reference)
 
 let private structuralDependencies (stylesheet: StyleSheet) =
     lock siblingDependenciesCache (fun () ->
@@ -327,35 +328,41 @@ let private structuralDependencies (stylesheet: StyleSheet) =
         | true, deps -> deps
         | _ ->
             let found = ResizeArray<SiblingDependency>()
-            let positions = ResizeArray<Selector>()
-            let rec collect selector =
+            let positions = ResizeArray<Selector * bool>()
+            let rec collect (inAncestor: bool) selector =
                 match selector with
                 | Combined (left, combinator, right) ->
                     if combinator = AdjacentSibling || combinator = GeneralSibling then
                         let parent = match left with Combined (p, Child, _) -> localSubject p | _ -> Universal
                         let sourceAttrs, sourceUsesDefined, sourceUsesState = analyzeSiblingSource left
-                        found.Add { Parent = parent; Source = localSubject left; SourceTag = siblingSourceTag left; SourceAttrs = sourceAttrs; SourceUsesDefined = sourceUsesDefined; SourceUsesState = sourceUsesState; Target = localSubject right; Adjacent = combinator = AdjacentSibling; ReadsChildren = readsEmpty left }
-                    collect left
-                    collect right
-                | Compound (left, right) -> collect left; collect right
+                        found.Add { Parent = parent; Source = localSubject left; SourceTag = siblingSourceTag left; SourceAttrs = sourceAttrs; SourceUsesDefined = sourceUsesDefined; SourceUsesState = sourceUsesState; Target = localSubject right; Adjacent = combinator = AdjacentSibling; ReadsChildren = readsEmpty left; InvalidatesDescendants = inAncestor }
+                    let leftInAncestor =
+                        inAncestor
+                        || combinator = Child
+                        || combinator = Descendant
+                        || combinator = AdjacentSibling
+                        || combinator = GeneralSibling
+                    collect leftInAncestor left
+                    collect inAncestor right
+                | Compound (left, right) -> collect inAncestor left; collect inAncestor right
                 | WithPseudoClass (baseSel, Is branches)
                 | WithPseudoClass (baseSel, Where branches)
                 | WithPseudoClass (baseSel, Not branches) ->
-                    collect baseSel
-                    List.iter collect branches
+                    collect inAncestor baseSel
+                    List.iter (collect inAncestor) branches
                 | WithPseudoClass (baseSel, ((FirstChild | LastChild | OnlyChild | FirstOfType | LastOfType | OnlyOfType
                                              | NthChild _ | NthLastChild _ | NthOfType _ | NthLastOfType _) as p)) ->
-                    positions.Add(WithPseudoClass(localSubject baseSel, p))
-                    collect baseSel
+                    positions.Add(WithPseudoClass(localSubject baseSel, p), inAncestor)
+                    collect inAncestor baseSel
                 | WithPseudoClass (baseSel, Has rels) ->
-                    collect baseSel
-                    for _, sel in rels do collect sel
+                    collect inAncestor baseSel
+                    for _, sel in rels do collect true sel
                 | WithPseudoClass (baseSel, _) | WithPseudoElement (baseSel, _)
-                | WithAttribute (baseSel, _, _, _) -> collect baseSel
+                | WithAttribute (baseSel, _, _, _) -> collect inAncestor baseSel
                 | _ -> ()
             let rec visit item =
                 match item with
-                | NormalRule r -> List.iter collect r.Selectors
+                | NormalRule r -> List.iter (collect false) r.Selectors
                 | MediaRule r -> List.iter visit r.Items
                 | SupportsRule r -> List.iter visit r.Items
                 | LayerRule r -> List.iter visit r.Items
@@ -368,7 +375,8 @@ let private structuralDependencies (stylesheet: StyleSheet) =
             deps)
 
 let stylesheetSiblingDependencies stylesheet = fst (structuralDependencies stylesheet)
-let positionalSelectors stylesheet = snd (structuralDependencies stylesheet)
+let positionalSelectorsWithScope stylesheet = snd (structuralDependencies stylesheet)
+let positionalSelectors stylesheet = snd (structuralDependencies stylesheet) |> List.map fst
 
 let stylesheetUsesSiblingSelectors stylesheet = not (stylesheetSiblingDependencies stylesheet).IsEmpty
 
@@ -400,6 +408,9 @@ type HasAnchor = {
     /// True when any top-level relative selector inside :has() uses + or ~, so a later
     /// sibling mutation can flip this anchor.
     SiblingRelative: bool
+    /// True when this :has() appears left of a descendant/child combinator, so toggling
+    /// the anchor can affect descendants' styles rather than only the anchor itself.
+    InvalidatesDescendants: bool
 }
 
 let private anchorKeyRank = function
@@ -507,7 +518,7 @@ let private nestedHasInnerTags (inners: CssParser.Selector list) : string list o
 
 /// The anchors of the :has() in a selector, or None when one can be any element.
 /// `parentKey`: the key of the compound a `>` puts before this one, if any.
-let rec private hasAnchorsOf (parentKey: HasAnchorKey option) (ancestorKey: HasAnchorKey option) (selector: CssParser.Selector) : HasAnchor list option =
+let rec private hasAnchorsOf (inAncestor: bool) (parentKey: HasAnchorKey option) (ancestorKey: HasAnchorKey option) (selector: CssParser.Selector) : HasAnchor list option =
     let both (a: HasAnchor list option) (b: HasAnchor list option) =
         match a, b with
         | Some x, Some y -> Some (x @ y)
@@ -519,17 +530,17 @@ let rec private hasAnchorsOf (parentKey: HasAnchorKey option) (ancestorKey: HasA
     let anchorFor (anchor: CssParser.Selector) (innerTags: string list option) (siblingRelative: bool) =
         match specificAnchorKey anchor, parentKey with
         | Some key, _ ->
-            Some [ { Key = key; ParentKey = parentKey; AncestorKey = ancestorKey; AnchorSelector = anchor; InnerTags = innerTags; SiblingRelative = siblingRelative } ]
+            Some [ { Key = key; ParentKey = parentKey; AncestorKey = ancestorKey; AnchorSelector = anchor; InnerTags = innerTags; SiblingRelative = siblingRelative; InvalidatesDescendants = inAncestor } ]
         | None, Some parent ->
-            Some [ { Key = AnchorUniversal; ParentKey = Some parent; AncestorKey = ancestorKey; AnchorSelector = anchor; InnerTags = innerTags; SiblingRelative = siblingRelative } ]
+            Some [ { Key = AnchorUniversal; ParentKey = Some parent; AncestorKey = ancestorKey; AnchorSelector = anchor; InnerTags = innerTags; SiblingRelative = siblingRelative; InvalidatesDescendants = inAncestor } ]
         | None, None -> None
     match selector with
     | CssParser.WithPseudoClass (anchor, CssParser.Has rels) ->
-        both (anchorFor anchor (hasInnerTags rels) (hasSiblingCombinator rels)) (hasAnchorsOf parentKey ancestorKey anchor)
+        both (anchorFor anchor (hasInnerTags rels) (hasSiblingCombinator rels)) (hasAnchorsOf inAncestor parentKey ancestorKey anchor)
     | CssParser.WithPseudoClass (anchor, CssParser.Is inners)
     | CssParser.WithPseudoClass (anchor, CssParser.Where inners)
     | CssParser.WithPseudoClass (anchor, CssParser.Not inners) ->
-        let rest = hasAnchorsOf parentKey ancestorKey anchor
+        let rest = hasAnchorsOf inAncestor parentKey ancestorKey anchor
         if not (inners |> List.exists selectorUsesHas) then rest
         // :not(:has(..)) and the like apply to this same element: it is the anchor. A :has() behind
         // a combinator inside the list could be anywhere.
@@ -544,12 +555,12 @@ let rec private hasAnchorsOf (parentKey: HasAnchorKey option) (ancestorKey: HasA
             both (anchorFor anchor (nestedHasInnerTags inners) siblingRelative) rest
     | CssParser.WithPseudoClass (inner, _)
     | CssParser.WithPseudoElement (inner, _)
-    | CssParser.WithAttribute (inner, _, _, _) -> hasAnchorsOf parentKey ancestorKey inner
-    | CssParser.Compound (left, right) -> both (hasAnchorsOf parentKey ancestorKey left) (hasAnchorsOf parentKey ancestorKey right)
+    | CssParser.WithAttribute (inner, _, _, _) -> hasAnchorsOf inAncestor parentKey ancestorKey inner
+    | CssParser.Compound (left, right) -> both (hasAnchorsOf inAncestor parentKey ancestorKey left) (hasAnchorsOf inAncestor parentKey ancestorKey right)
     | CssParser.Combined (left, combinator, right) ->
         let rightParent = if combinator = CssParser.Child then specificAnchorKey left else None
         let rightAncestor = if combinator = CssParser.Descendant then specificAnchorKey left else None
-        both (hasAnchorsOf None None left) (hasAnchorsOf rightParent rightAncestor right)
+        both (hasAnchorsOf true None None left) (hasAnchorsOf inAncestor rightParent rightAncestor right)
     | _ -> Some []
 
 let private hasAnchorsCache =
@@ -559,7 +570,7 @@ let private hasAnchorsCache =
 let stylesheetHasAnchors (stylesheet: StyleSheet) : HasAnchor list option =
     let rec itemAnchors item =
         match item with
-        | CssParser.NormalRule rule -> rule.Selectors |> List.map (hasAnchorsOf None None)
+        | CssParser.NormalRule rule -> rule.Selectors |> List.map (hasAnchorsOf false None None)
         | CssParser.MediaRule rule -> rule.Items |> List.collect itemAnchors
         | CssParser.SupportsRule rule -> rule.Items |> List.collect itemAnchors
         | CssParser.LayerRule rule -> rule.Items |> List.collect itemAnchors
@@ -8654,25 +8665,61 @@ let computeElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedSty
     (style, computed)
 
 /// Compute style with indexed matching and style caching
-let private presentationalAttributeNames =
-    [ "align"; "bgcolor"; "border"; "cellpadding"; "cellspacing"; "height"; "type"; "valign"; "width" ]
+let private commonPresentationalAttributeNames =
+    [ "align"; "bgcolor"; "border"; "cellpadding"; "cellspacing"; "height"; "valign"; "width" ]
+
+let private valueReadsLayoutBoxContext (v: Value) : bool =
+    match v with
+    | Length (_, "%") -> true
+    | Length (_, ("cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax")) -> true
+    | Length _ | Color _ | CurrentColor -> false
+    | Keyword s ->
+        s.IndexOf('%') >= 0
+        || s.IndexOf("cq", System.StringComparison.OrdinalIgnoreCase) >= 0
+        || s.IndexOf("calc(", System.StringComparison.OrdinalIgnoreCase) >= 0
+        || s.IndexOf("var(", System.StringComparison.OrdinalIgnoreCase) >= 0
+    | Gradient _ | Gradients _ | Calc _ | Unresolved _ | PendingShorthand _ | WithUrlBase _ -> true
+
+let private parentLayerReadsLayoutBoxContext (parentLayer: Map<string, Value>) : bool =
+    if parentLayer.IsEmpty then false
+    else
+        let check prop =
+            match Map.tryFind prop parentLayer with
+            | Some v -> valueReadsLayoutBoxContext v
+            | None -> false
+        check "text-indent" || check "letter-spacing" || check "word-spacing"
+        || check "border-spacing" || check "line-height"
 
 let resolveCascadedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (cache: StyleCache) cascaded =
     let tagName = Dom.Node.tagName elem
-    let hasPresentational = presentationalAttributeNames |> List.exists (fun name -> (htmlAttr name elem).IsSome)
+    let hasPresentational =
+        (commonPresentationalAttributeNames |> List.exists (fun name -> (htmlAttr name elem).IsSome))
+        || ((tagName = "ol" || tagName = "li") && (htmlAttr "type" elem).IsSome)
     let mutable hasPending = false
+    let mutable readsBoxContext = false
     for KeyValue(_, v) in cascaded do
         if not hasPending && hasPendingShorthandValue v then hasPending <- true
+        if not readsBoxContext && valueReadsLayoutBoxContext v then readsBoxContext <- true
     let parentLayer =
         if parentComputed.IsEmpty then parentComputed
         else inheritedLayerOf indexed.CustomProperties parentComputed
     let needsFullParent = parentComputed.IsEmpty || readsNonInheritedParent cascaded
     let keyParent = if needsFullParent then parentComputed else parentLayer
+    let readsBoxContext = readsBoxContext || hasPresentational || needsFullParent || parentLayerReadsLayoutBoxContext parentLayer
+    let effectiveCtx =
+        if readsBoxContext then ctx
+        else
+            { ctx with
+                ContainingWidth = None
+                ContainingHeight = None
+                PositionedContainingSize = ValueNone
+                QueryContainerWidth = None
+                QueryContainerHeight = None }
     let computeShared () =
         let computed =
-            computeStyleWithRegistrations ctx indexed.CustomProperties cascaded parentComputed tagName (Some elem)
-            |> resolvePendingShorthandsFor cascaded parentComputed |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
-        let (shared, style) = internComputedStyle cache ctx computed
+            computeStyleWithRegistrations effectiveCtx indexed.CustomProperties cascaded parentComputed tagName (Some elem)
+            |> resolvePendingShorthandsFor cascaded parentComputed |> canonicalizeFontSize effectiveCtx |> canonicalizeLineHeight effectiveCtx
+        let (shared, style) = internComputedStyle cache effectiveCtx computed
         if not hasPresentational && not hasPending && not parentComputed.IsEmpty then
             recordDerivedInheritedLayer indexed.CustomProperties parentLayer (hasHtmlUaDefaults (Some elem)) tagName cascaded shared
         (shared, style)
@@ -8687,7 +8734,7 @@ let resolveCascadedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (ele
             let key =
                 { Parent = keyParent; Registrations = indexed.CustomProperties
                   Tag = uaDefaultsKey (hasHtmlUaDefaults (Some elem)) tagName
-                  Cascaded = cascaded; Context = ctx }
+                  Cascaded = cascaded; Context = effectiveCtx }
             match cache.ByInputs with
             | PlainInputs table ->
                 match table.TryGetValue key with

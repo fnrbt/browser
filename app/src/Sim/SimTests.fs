@@ -6629,6 +6629,208 @@ let private testStyleInputsCacheSharesAcrossDistinctNonInheritedParents () =
         passed, sprintf "inputHits=%d inputMisses=%d internMisses=%d" work.InputHits work.InputMisses work.InternMisses
     )
 
+let private testFlexUndecodedImageMemoizesAcrossNestedFlexRows () =
+    test "IncrementalLayout: undecoded img inside 6 nested flex rows does not trigger exponential re-layout" (fun () ->
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                .row { display: flex; flex-direction: row; }
+            </style></head><body>
+                <div class="row"><div class="row"><div class="row">
+                <div class="row"><div class="row"><div class="row">
+                    <img id="pic" src="https://example.invalid/pending-opt7-flex.png">
+                </div></div></div>
+                </div></div></div>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
+        let stats = Browser.IncrementalLayout.createStats()
+        let (box, _, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty stats
+        ignore box
+        let passed = stats.layoutsComputed < 80
+        passed, sprintf "layoutsComputed=%d cacheHits=%d" stats.layoutsComputed stats.cacheHits
+    )
+
+let private testAlternateLayoutContextPreservation () =
+    test "IncrementalLayout: distinct ContainingHeight layout contexts do not evict each other across passes" (fun () ->
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                #card { width: 200px; height: 40px; }
+            </style></head><body>
+                <div id="card"><div id="leaf" style="width: 100px; height: 20px;">Hi</div></div>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
+        let s1 = Browser.IncrementalLayout.createStats()
+        let (_, c1, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root 800.0 400.0 sheet Browser.Units.Context.defaults Map.empty s1
+        let s2 = Browser.IncrementalLayout.createStats()
+        let (_, c2, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults c1 s2
+        let s3 = Browser.IncrementalLayout.createStats()
+        let (_, _, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root 800.0 400.0 sheet Browser.Units.Context.defaults c2 s3
+        let passed = s3.cacheHits >= 1 && s3.layoutsComputed = 0
+        passed, sprintf "pass3.cacheHits=%d pass3.layoutsComputed=%d pass2.layoutsComputed=%d" s3.cacheHits s3.layoutsComputed s2.layoutsComputed
+    )
+
+let private testSubjectOnlySiblingSplicePreservesDescendantsAndAncestorRuleUpdates () =
+    test "IncrementalLayout: subject-only sibling rule uses DirtySelfOnly while ancestor sibling combinator marks full subtree" (fun () ->
+        let childrenHtml =
+            [ for _ in 1 .. 20 -> """<div class="child" style="height: 10px;">Item</div>""" ]
+            |> String.concat ""
+        let rec findClass (cls: string) (n: Browser.MutableDom.DomNode) =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "class" = Some cls -> Some n
+            | _ -> n.children |> List.tryPick (findClass cls)
+        let rec findBoxId id (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.nodeId = id then Some b else b.children |> List.tryPick (findBoxId id)
+
+        let htmlSelf =
+            sprintf """<html><head><style>
+                body { margin: 0; }
+                .feed { border-top: 0px solid rgb(0, 0, 0); }
+                .banner + .feed { border-top: 2px solid rgb(255, 0, 0); }
+            </style></head><body><div class="wrap"><div class="banner">B</div><div class="feed">%s</div></div></body></html>""" childrenHtml
+        let dom1 = Browser.HtmlParser.parse htmlSelf
+        let fac1 = Browser.MutableDom.createFactory()
+        let root1 = Browser.MutableDom.fromDomNode fac1 dom1
+        let sheet1 = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom1 |> String.concat "\n"))
+        let feed1 = (findClass "feed" root1).Value
+        let wrap1 = (findClass "wrap" root1).Value
+        let banner1 = (findClass "banner" root1).Value
+        let (_, cache1, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root1 800.0 600.0 sheet1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        Browser.MutableDom.removeChild wrap1 banner1
+        let sSelf = Browser.IncrementalLayout.createStats()
+        let (boxSelf, _, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root1 800.0 600.0 sheet1 Browser.Units.Context.defaults cache1 sSelf
+        let feedBox1 = (findBoxId feed1.id boxSelf).Value
+        let selfOk = abs feedBox1.style.BoxModel.Border.Top.Width < 0.01 && sSelf.cacheHits >= 1 && sSelf.layoutsComputed <= 6
+
+        let htmlAnc =
+            """<html><head><style>
+                body { margin: 0; }
+                .banner + .feed .item { color: rgb(0, 128, 0); }
+            </style></head><body><div class="wrap"><div class="banner">B</div><div class="feed"><div class="item">I</div></div></div></body></html>"""
+        let dom2 = Browser.HtmlParser.parse htmlAnc
+        let fac2 = Browser.MutableDom.createFactory()
+        let root2 = Browser.MutableDom.fromDomNode fac2 dom2
+        let sheet2 = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom2 |> String.concat "\n"))
+        let wrap2 = (findClass "wrap" root2).Value
+        let banner2 = (findClass "banner" root2).Value
+        let item2 = (findClass "item" root2).Value
+        let (boxAncBefore, cache2, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root2 800.0 600.0 sheet2 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let itemBefore = (findBoxId item2.id boxAncBefore).Value.style.Color
+        Browser.MutableDom.removeChild wrap2 banner2
+        let (boxAnc, _, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root2 800.0 600.0 sheet2 Browser.Units.Context.defaults cache2 (Browser.IncrementalLayout.createStats())
+        let itemColor = (findBoxId item2.id boxAnc).Value.style.Color
+        let ancOk = itemBefore.G = 128uy && itemColor.G = 0uy
+        selfOk && ancOk, sprintf "selfBorderTop=%.1f hits=%d computed=%d ancBefore=%A ancColor=%A" feedBox1.style.BoxModel.Border.Top.Width sSelf.cacheHits sSelf.layoutsComputed itemBefore itemColor
+    )
+
+let private testSubjectOnlyHasPreservesDescendantsAndAncestorHasUpdates () =
+    test "IncrementalLayout: subject-only :has(+ sel) uses DirtySelfOnly while ancestor :has(+ sel) updates descendants" (fun () ->
+        let innersHtml =
+            [ for _ in 1 .. 10 -> """<div class="inner" style="height: 10px;">Item</div>""" ]
+            |> String.concat ""
+        let rec findClass (cls: string) (n: Browser.MutableDom.DomNode) =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "class" = Some cls -> Some n
+            | _ -> n.children |> List.tryPick (findClass cls)
+        let rec findBoxId id (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.nodeId = id then Some b else b.children |> List.tryPick (findBoxId id)
+
+        let htmlSelf =
+            sprintf """<html><head><style>
+                body { margin: 0; }
+                .card { border-top: 0px solid rgb(0, 0, 0); }
+                .card:has(+ .badge) { border-top: 3px solid rgb(0, 0, 255); }
+            </style></head><body><div class="host"><div class="card">%s</div></div></body></html>""" innersHtml
+        let dom1 = Browser.HtmlParser.parse htmlSelf
+        let fac1 = Browser.MutableDom.createFactory()
+        let root1 = Browser.MutableDom.fromDomNode fac1 dom1
+        let sheet1 = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom1 |> String.concat "\n"))
+        let host1 = (findClass "host" root1).Value
+        let card1 = (findClass "card" root1).Value
+        let (_, cache1, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root1 800.0 600.0 sheet1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let badge1 = Browser.MutableDom.createElement fac1 "div" [("class", "badge")]
+        Browser.MutableDom.appendChild host1 badge1
+        let sSelf = Browser.IncrementalLayout.createStats()
+        let (boxSelf, _, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root1 800.0 600.0 sheet1 Browser.Units.Context.defaults cache1 sSelf
+        let cardBox = (findBoxId card1.id boxSelf).Value
+        let selfOk = abs (cardBox.style.BoxModel.Border.Top.Width - 3.0) < 0.01 && sSelf.cacheHits >= 1 && sSelf.layoutsComputed <= 7
+
+        let htmlAnc =
+            """<html><head><style>
+                body { margin: 0; }
+                .inner { color: rgb(0, 0, 0); }
+                .card:has(+ .badge) .inner { color: rgb(255, 0, 0); }
+            </style></head><body><div class="host"><div class="card"><div class="inner">I</div></div></div></body></html>"""
+        let dom2 = Browser.HtmlParser.parse htmlAnc
+        let fac2 = Browser.MutableDom.createFactory()
+        let root2 = Browser.MutableDom.fromDomNode fac2 dom2
+        let sheet2 = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom2 |> String.concat "\n"))
+        let host2 = (findClass "host" root2).Value
+        let inner2 = (findClass "inner" root2).Value
+        let (_, cache2, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root2 800.0 600.0 sheet2 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let badge2 = Browser.MutableDom.createElement fac2 "div" [("class", "badge")]
+        Browser.MutableDom.appendChild host2 badge2
+        let (boxAnc, _, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root2 800.0 600.0 sheet2 Browser.Units.Context.defaults cache2 (Browser.IncrementalLayout.createStats())
+        let innerColor = (findBoxId inner2.id boxAnc).Value.style.Color
+        let ancOk = innerColor.R = 255uy && innerColor.G = 0uy
+        selfOk && ancOk, sprintf "borderTop=%.1f hits=%d computed=%d innerColor=%A" cardBox.style.BoxModel.Border.Top.Width sSelf.cacheHits sSelf.layoutsComputed innerColor
+    )
+
+let private testResolveCascadedCachedContextNormalizationAndButtonType () =
+    test "Cascade: resolveCascadedCached ignores unused ContainingWidth and does not bypass button type=button" (fun () ->
+        let sheet = Browser.CssParser.parse "div { margin: 0; }"
+        let indexed = Browser.Cascade.indexStylesheetWithOrigins sheet 0 0
+        let work = Browser.Cascade.createStyleCacheWork ()
+        let cache = Browser.Cascade.createStyleCacheWithTrace (Some work)
+        let parentComputed = Map.ofList [("font-size", Browser.CssParser.Length (16.0, "px"))]
+        let ctx500 = { Browser.Units.Context.defaults with ContainingWidth = Some 500.0 }
+        let ctx900 = { Browser.Units.Context.defaults with ContainingWidth = Some 900.0 }
+        let btn1 = Browser.Dom.Element ("button", Browser.Dom.HTML, [("type", "button")], [])
+        let btn2 = Browser.Dom.Element ("button", Browser.Dom.HTML, [("type", "button")], [])
+        let div1 = Browser.Dom.Element ("div", Browser.Dom.HTML, [], [])
+        let div2 = Browser.Dom.Element ("div", Browser.Dom.HTML, [], [])
+        ignore (Browser.Cascade.resolveCascadedCached ctx500 indexed btn1 parentComputed cache Map.empty)
+        ignore (Browser.Cascade.resolveCascadedCached ctx900 indexed btn2 parentComputed cache Map.empty)
+        ignore (Browser.Cascade.resolveCascadedCached ctx500 indexed div1 parentComputed cache Map.empty)
+        ignore (Browser.Cascade.resolveCascadedCached ctx900 indexed div2 parentComputed cache Map.empty)
+        let pctCascaded = Map.ofList [("width", Browser.CssParser.Length (50.0, "%"))]
+        let (s500, _) = Browser.Cascade.resolveCascadedCached ctx500 indexed div1 parentComputed cache pctCascaded
+        let (s900, _) = Browser.Cascade.resolveCascadedCached ctx900 indexed div2 parentComputed cache pctCascaded
+        let pctOk = s500.Width = Some 250.0 && s900.Width = Some 450.0
+        let cacheOk = work.PresentationalBypasses = 0 && work.InputHits >= 2 && work.Conversions <= 4
+        pctOk && cacheOk, sprintf "bypasses=%d hits=%d convs=%d w500=%A w900=%A" work.PresentationalBypasses work.InputHits work.Conversions s500.Width s900.Width
+    )
+
 let private testHostSlottedCombinatorAndSpinnerHide () =
     test "shadow DOM :host(:not([loading])) ::slotted() hides and shows slotted element by host attribute" (fun () ->
         let html =
@@ -10817,6 +11019,11 @@ let runAll () =
     testDescendantDefinedSelectorSkipsUnmatchedCustomElementAndManyAttrs()
     testNonInheritedParentChangePreservesChildCacheAndInheritKeywordStillUpdates()
     testStyleInputsCacheSharesAcrossDistinctNonInheritedParents()
+    testFlexUndecodedImageMemoizesAcrossNestedFlexRows()
+    testAlternateLayoutContextPreservation()
+    testSubjectOnlySiblingSplicePreservesDescendantsAndAncestorRuleUpdates()
+    testSubjectOnlyHasPreservesDescendantsAndAncestorHasUpdates()
+    testResolveCascadedCachedContextNormalizationAndButtonType()
     testHostSlottedCombinatorAndSpinnerHide()
     testAspectRatioMaxHeightThroughDisplayContents()
     testMissingFamilySkippedAheadOfWebFont()

@@ -406,7 +406,7 @@ type LayoutCache = Map<NodeId, CacheEntry>
 /// A flex item is laid out at its intrinsic width and then at its final width, and so is every
 /// flex item inside it: with one entry per node each level evicts the other's result and a depth
 /// of n costs 2^n. An entry therefore keeps a few widths.
-let private maxCachedWidthsPerNode = 4
+let private maxCachedWidthsPerNode = 8
 
 let mutable private layoutPass = 0
 
@@ -442,7 +442,11 @@ let mutable private nextFlexDeltaGroupId = 0
 /// <img> elements laid out before their size was known. No DOM change announces the decode.
 let mutable private imagesAwaitingSize : (DomNode * string) list = []
 
-/// Add `entry`, keeping the entries for other widths that this pass computed.
+let private recordImageAwaitingSize (node: DomNode) (url: string) =
+    if not (imagesAwaitingSize |> List.exists (fun (n, u) -> n.id = node.id && u = url)) then
+        imagesAwaitingSize <- (node, url) :: imagesAwaitingSize
+
+/// Add `entry`, keeping the entries for other widths and contexts that this pass computed.
 let private storeCacheEntryCore (keepClean: bool) (recordDelta: bool) (nodeId: NodeId) (entry: CacheEntry) (cache: LayoutCache) : LayoutCache =
     if recordDelta && flexMeasureDepth > 0 then
         flexDeltaLog.Add(DeltaOne (nodeId, { entry with alternates = [] }, keepClean))
@@ -453,7 +457,7 @@ let private storeCacheEntryCore (keepClean: bool) (recordDelta: bool) (nodeId: N
             |> List.filter (fun e ->
                 e.availableWidth <> entry.availableWidth || e.assignedHeight <> entry.assignedHeight
                 || e.blockifiedAsItem <> entry.blockifiedAsItem
-                || e.layoutContext.ContainingWidth <> entry.layoutContext.ContainingWidth)
+                || e.layoutContext <> entry.layoutContext)
             |> List.truncate (maxCachedWidthsPerNode - 1)
         | Some previous when keepClean
                              && previous.fontGeneration = entry.fontGeneration
@@ -468,7 +472,7 @@ let private storeCacheEntryCore (keepClean: bool) (recordDelta: bool) (nodeId: N
             |> List.filter (fun e ->
                 e.availableWidth <> entry.availableWidth || e.assignedHeight <> entry.assignedHeight
                 || e.blockifiedAsItem <> entry.blockifiedAsItem
-                || e.layoutContext.ContainingWidth <> entry.layoutContext.ContainingWidth)
+                || e.layoutContext <> entry.layoutContext)
             |> List.truncate (maxCachedWidthsPerNode - 1)
         | _ -> []
     Map.add nodeId { entry with alternates = alternates } cache
@@ -2502,7 +2506,6 @@ let private measureFlexChild (selectors: LayoutSelectors option) (_canonical: bo
         m.UnsafeReason |> Option.iter markSelectiveImageUnsafe
         m.Box, published
     | _ ->
-        let waiting = imagesAwaitingSize
         let unsafeBefore = selectiveImageUnsafe
         // A display:contents grid item also publishes its relayout callback.
         // Keep that side table transactional alongside the persistent box map.
@@ -2527,7 +2530,7 @@ let private measureFlexChild (selectors: LayoutSelectors option) (_canonical: bo
                 box, writes
             else
                 match selectors with
-                | Some memo when canMemo && obj.ReferenceEquals(waiting, imagesAwaitingSize) ->
+                | Some memo when canMemo ->
                     let unsafeReason =
                         if not unsafeBefore && selectiveImageUnsafe then Some selectiveImageUnsafeReason
                         else None
@@ -2700,16 +2703,16 @@ let rec private layoutNodeInContext canonical projection
 
     // --- Cache check ---
     let cached = Map.tryFind node.id cache
+    let targetLayoutCtx = layoutContextKey assignedWidthReference ctx
     let forThisWidth (entry: CacheEntry) =
         entry :: entry.alternates
         |> List.tryFind (fun e -> e.availableWidth = availWidth && e.assignedHeight = assignedHeight
                                   && e.blockifiedAsItem = blockifyAsFlexGridItem
-                                  && e.layoutContext.ContainingWidth = assignedWidthReference)
+                                  && e.layoutContext = targetLayoutCtx)
     let animated = Map.containsKey node.id animStyleOverrides
     // Inputs a subtree reads that live outside the key: see `thisPass`.
     let moduleStateInUse = not containerStack.IsEmpty || parentGridColumns.IsSome || parentGridRows.IsSome
     let keepCleanForStore = not node.dirty && not node.subtreeDirty && not styleInvalidated && not slottedSelfInvalidated && not animated && not moduleStateInUse
-    let sameContext (entry: CacheEntry) = entry.layoutContext = layoutContextKey assignedWidthReference ctx
     let registrations =
         match indexed with
         | Some idx -> idx.CustomProperties
@@ -2725,8 +2728,7 @@ let rec private layoutNodeInContext canonical projection
     let unchanged =
         if not node.dirty && not node.subtreeDirty && not animated && not styleInvalidated && not slottedSelfInvalidated && not moduleStateInUse then
             match cached |> Option.bind forThisWidth with
-            | Some entry when sameContext entry
-                              && entry.fontGeneration = Browser.Fonts.generation ()
+            | Some entry when entry.fontGeneration = Browser.Fonts.generation ()
                               && obj.ReferenceEquals(entry.stylesheet, stylesheet)
                               && sameEntryParent entry -> Some entry
             | _ -> None
@@ -2737,10 +2739,7 @@ let rec private layoutNodeInContext canonical projection
         if unchanged.IsSome || animated || moduleStateInUse then None
         else
             match cached with
-            | Some current when current.pass = layoutPass ->
-                match forThisWidth current with
-                | Some entry when sameContext entry -> Some entry
-                | _ -> None
+            | Some current when current.pass = layoutPass -> forThisWidth current
             | _ -> None
     let canMemoFinal =
         bidiOverrideContext.IsNone && not moduleStateInUse && not animated && not slottedSelfInvalidated
@@ -2800,8 +2799,13 @@ let rec private layoutNodeInContext canonical projection
                 elif moduleStateInUse then "container/subgrid"
                 else
                     match forThisWidth cached.Value with
-                    | None -> "width/blockify"
-                    | Some entry when not (sameContext entry) -> "context"
+                    | None ->
+                        let hasOtherCtx =
+                            cached.Value :: cached.Value.alternates
+                            |> List.exists (fun e -> e.availableWidth = availWidth && e.assignedHeight = assignedHeight
+                                                     && e.blockifiedAsItem = blockifyAsFlexGridItem
+                                                     && e.layoutContext.ContainingWidth = assignedWidthReference)
+                        if hasOtherCtx then "context" else "width/blockify"
                     | Some entry when entry.fontGeneration <> Browser.Fonts.generation () -> "font"
                     | Some entry when not (obj.ReferenceEquals(entry.stylesheet, stylesheet)) -> "sheet"
                     | _ -> "inheritance"
@@ -6621,7 +6625,7 @@ let rec private layoutNodeInContext canonical projection
                         | Some url when url <> "" ->
                             let size = ResourceStore.imageSizeForLayout url node
                             if size.IsNone && ResourceStore.needsIntrinsicDirtyRetry node then
-                                imagesAwaitingSize <- (node, url) :: imagesAwaitingSize
+                                recordImageAwaitingSize node url
                             size
                         | _ -> None
 
@@ -6761,7 +6765,7 @@ let rec private layoutNodeInContext canonical projection
                                             let size = ResourceStore.imageSizeForLayout url node
                                             // Not arrived yet: lay the image out again when it does.
                                             if size.IsNone && ResourceStore.needsIntrinsicDirtyRetry node then
-                                                imagesAwaitingSize <- (node, url) :: imagesAwaitingSize
+                                                recordImageAwaitingSize node url
                                             size
                                             |> Option.map (fun (nw, nh) ->
                                                 if density = 1.0 then (nw, nh)
@@ -6993,7 +6997,7 @@ let rec private layoutNodeInContext canonical projection
                                     | Some (imgW, imgH) when imgW > 0 && imgH > 0 -> Some (float imgW, float imgH)
                                     | _ ->
                                         if ResourceStore.needsIntrinsicDirtyRetry node then
-                                            imagesAwaitingSize <- (node, url) :: imagesAwaitingSize
+                                            recordImageAwaitingSize node url
                                         None
                                 | _ -> None
                         let contentH =
@@ -7196,9 +7200,9 @@ and private markSelectorDependentsOfChanges (stats: LayoutStats) (stylesheet: St
             if obj.ReferenceEquals(anc, root) then cur <- None
             else cur <- anc.parent
         found
-    let fitsAnchor (siblingOnly: bool) (n: DomNode) =
+    let fitsAnchorScope (siblingOnly: bool) (n: DomNode) =
         match n.kind, anchors with
-        | ElementNode _, None -> true
+        | ElementNode _, None -> 2
         | ElementNode _, Some list ->
             let mutable elemOpt : Dom.Element option = None
             let getElem () =
@@ -7208,27 +7212,36 @@ and private markSelectorDependentsOfChanges (stats: LayoutStats) (stylesheet: St
                     let e = toCascadeElement false n
                     elemOpt <- Some e
                     e
-            list |> List.exists (fun (a: Cascade.HasAnchor) ->
-                (not siblingOnly || a.SiblingRelative)
-                && keyFits a.Key n
-                && (match a.InnerTags with
-                    | None -> true
-                    | Some tags -> tags |> List.exists changedTags.Contains)
-                && (match a.ParentKey with
-                    | None -> true
-                    | Some parentKey ->
-                        not (obj.ReferenceEquals(n, root)) &&
-                        (n.parent |> Option.exists (fun p -> keyFits parentKey p)))
-                && (match a.AncestorKey with
-                    | None -> true
-                    | Some ancKey -> ancestorFits ancKey n)
-                && Cascade.mayMatchAnchorElement (getElem ()) a.AnchorSelector)
-        | _ -> false
-    let markDependent n reason =
-        MutableDom.markDirty n
+            let mutable scope = 0
+            for a in list do
+                if scope < 2
+                   && (not siblingOnly || a.SiblingRelative)
+                   && keyFits a.Key n
+                   && (match a.InnerTags with
+                       | None -> true
+                       | Some tags -> tags |> List.exists changedTags.Contains)
+                   && (match a.ParentKey with
+                       | None -> true
+                       | Some parentKey ->
+                           not (obj.ReferenceEquals(n, root)) &&
+                           (n.parent |> Option.exists (fun p -> keyFits parentKey p)))
+                   && (match a.AncestorKey with
+                       | None -> true
+                       | Some ancKey -> ancestorFits ancKey n)
+                   && Cascade.mayMatchAnchorElement (getElem ()) a.AnchorSelector then
+                    scope <- if a.InvalidatesDescendants then 2 else max scope 1
+            scope
+        | _ -> 0
+    let markDependent n reason needsFull =
+        if needsFull then MutableDom.markDirty n
+        else MutableDom.markDirtyWith MutableDom.DirtySelfOnly n
         match stats.traceDependent with Some trace -> trace n reason | None -> ()
     let markAnchor (siblingOnly: bool) n =
-        if (not n.dirty || n.beforeSplice.IsSome) && fitsAnchor siblingOnly n then markDependent n ":has"
+        if not n.dirty || n.beforeSplice.IsSome then
+            match fitsAnchorScope siblingOnly n with
+            | 2 -> markDependent n ":has" true
+            | 1 -> markDependent n ":has" false
+            | _ -> ()
     if path.Contains root.id then markAnchor false root
     let sourceTagMatches (sourceTag: string option) (n: DomNode) =
         match sourceTag, n.kind with
@@ -7276,14 +7289,16 @@ and private markSelectorDependentsOfChanges (stats: LayoutStats) (stylesheet: St
                 if (not c.dirty || c.beforeSplice.IsSome) && applicable.Length > 0 then
                     let elem = getElem ()
                     let mutable triggered = false
+                    let mutable needsFull = false
                     let mutable i = 0
-                    while i < applicable.Length && not triggered do
+                    while i < applicable.Length && not needsFull do
                         let dep = applicable.[i]
                         if (if dep.Adjacent then adjacentActive.[i] else generalActive.[i]) &&
                            Cascade.matches elem None None None dep.Target then
                             triggered <- true
+                            if dep.InvalidatesDescendants then needsFull <- true
                         i <- i + 1
-                    if triggered then markDependent c "sibling"
+                    if triggered then markDependent c "sibling" needsFull
                 for i = 0 to adjacentActive.Length - 1 do adjacentActive.[i] <- false
                 // Newly affected elements can in turn be the source of a chained
                 // sibling relation. A pure child splice (beforeSplice.IsSome) whose
@@ -7378,7 +7393,6 @@ and private layoutIncrementalWithBidi canonical projection
             && parentGridColumns.IsNone && parentGridRows.IsNone && animStyleOverrides.IsEmpty
             && not slottedSelfInvalidated
         let computedBefore = stats.layoutsComputed
-        let waiting = imagesAwaitingSize
         let unsafeBefore = selectiveImageUnsafe
         let deltaStart = flexDeltaLog.Count
         let (box, outCache) =
@@ -7387,7 +7401,6 @@ and private layoutIncrementalWithBidi canonical projection
                 ancestors precedingSiblings followingSiblings ancestorSibCtxs blockifyAsFlexGridItem bidiOverrideContext lightSubtreeInvalidated slottedMayChange
         match stats.selectors with
         | Some memo when canMemoFinal && stats.layoutsComputed > computedBefore
-                         && obj.ReferenceEquals(waiting, imagesAwaitingSize)
                          && box.style.Display <> Contents
                          && box.style.Position <> Absolute && box.style.Position <> Fixed ->
             let unsafeReason =
@@ -7508,16 +7521,20 @@ let private prepareSplices root stylesheet (siblings: Cascade.SiblingDependency 
                             if not c.dirty || c.beforeSplice.IsSome then
                                 let elem = toCascadeElement false c
                                 let mutable triggered = false
+                                let mutable needsFull = false
                                 let mutable i = 0
-                                while i < applicable.Length && not triggered do
+                                while i < applicable.Length && not needsFull do
                                     let dep = applicable.[i]
                                     let active = if dep.Adjacent then justChangedAdjacent else (removedBefore || generalActive.[i])
                                     if active && Cascade.matches elem None None None dep.Target then
                                         triggered <- true
+                                        if dep.InvalidatesDescendants then needsFull <- true
                                     i <- i + 1
-                                if triggered then MutableDom.markDirty c
+                                if triggered then
+                                    if needsFull then MutableDom.markDirty c
+                                    else MutableDom.markDirtyWith MutableDom.DirtySelfOnly c
                             justChangedAdjacent <- false
-                let positional = Cascade.positionalSelectors stylesheet
+                let positional = Cascade.positionalSelectorsWithScope stylesheet
                 if not positional.IsEmpty then
                     let oldElemList = List.ofArray oldElems
                     let currentElemList = List.ofArray currentElems
@@ -7528,9 +7545,16 @@ let private prepareSplices root stylesheet (siblings: Cascade.SiblingDependency 
                             match previous.TryGetValue c.id with
                             | true, prior when prior <> pos ->
                                 let elem = toCascadeElement false c
-                                if positional |> List.exists (fun s ->
-                                    Cascade.matches elem None (Some prior) None s <> Cascade.matches elem None (Some pos) None s) then
-                                    MutableDom.markDirty c
+                                let mutable flipped = false
+                                let mutable needsFull = false
+                                for (s, inAncestor) in positional do
+                                    if not needsFull &&
+                                       Cascade.matches elem None (Some prior) None s <> Cascade.matches elem None (Some pos) None s then
+                                        flipped <- true
+                                        if inAncestor then needsFull <- true
+                                if flipped then
+                                    if needsFull then MutableDom.markDirty c
+                                    else MutableDom.markDirtyWith MutableDom.DirtySelfOnly c
                             | _ -> ())
             // Moving focus into or out of a subtree may flip :focus-within on
             // its ancestors, even when an affected ancestor's computed map is unchanged.
