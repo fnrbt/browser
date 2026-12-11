@@ -5764,6 +5764,112 @@ let private testShadowSlotIncrementalLayoutAndCanonical () =
             (List.ofSeq failures) firstStats.matchReuses firstStats.layoutsComputed lightStats.layoutsComputed lightStats.cacheHits commentStats.layoutsComputed commentStats.cacheHits
     )
 
+let private dummyVmHost : Browser.VmDocument.Host = {
+    Resolve = fun _ s -> s
+    Fetch = fun u -> Error ("offline: " + u)
+    FetchSheets = fun _ -> ()
+    FetchScript = fun _ -> Ok None
+    FontFace = fun _ -> Browser.VmDocument.FontFailed
+}
+
+let private testComputedStyleLightShadowHostSkipsLayoutFlush () =
+    test "VmDocument: computedStyle skips layout flush on light-DOM shadow host when rules are unaffected" (fun () ->
+        let html =
+            """<html><head><style>
+                @container (min-width: 100px) { .card { color: red; } }
+                body { margin: 0; }
+                #hdr { position: fixed; top: 0px; left: 0px; width: 200px; height: 40px; }
+            </style></head><body>
+                <x-hdr id="hdr">Title</x-hdr>
+                <x-shell id="shell"><div id="slotItem" class="s">Slotted</div></x-shell>
+            </body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                | _ -> n.children |> List.tryPick (findId id)
+            let hdr = (findId "hdr" doc.Root).Value
+            let shell = (findId "shell" doc.Root).Value
+            let slotItem = (findId "slotItem" doc.Root).Value
+            let attachShadow (hostEl: Browser.MutableDom.DomNode) (css: string) =
+                let sr = Browser.MutableDom.createShadowRoot doc.Factory hostEl "open"
+                let st = Browser.MutableDom.createElement doc.Factory "style" []
+                Browser.MutableDom.appendChild st (Browser.MutableDom.createText doc.Factory css)
+                Browser.MutableDom.appendChild sr st
+                Browser.MutableDom.appendChild sr (Browser.MutableDom.createElement doc.Factory "slot" [])
+                Browser.MutableDom.attachShadowRoot hostEl sr
+            attachShadow hdr ":host { display: block; }"
+            attachShadow shell ":host { display: block; } ::slotted(.s) { position: sticky; }"
+            let posHdr = Browser.VmDocument.computedStyle doc hdr "position"
+            let noFlushBefore = doc.Layout.IsNone
+            let posSlot = Browser.VmDocument.computedStyle doc slotItem "position"
+            let flushedWhenSlotted = doc.Layout.IsSome
+            let passed = posHdr = "fixed" && noFlushBefore && posSlot = "sticky" && flushedWhenSlotted
+            passed, sprintf "posHdr=%s noFlushBefore=%b posSlot=%s flushedWhenSlotted=%b" posHdr noFlushBefore posSlot flushedWhenSlotted
+    )
+
+let private testScrollbarSteadyStateSkipsWideProbe () =
+    test "VmDocument: steady-state tall page skips redundant wide probe pass and detects shrink" (fun () ->
+        let mkDoc html =
+            match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+            | Error err -> failwith err
+            | Ok doc ->
+                let mutable steps = 0
+                while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                    steps <- steps + 1
+                doc
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                #hdr { height: 24px; }
+                #spacer { height: 2000px; }
+            </style></head><body><div id="hdr">one</div><div id="spacer"></div></body></html>"""
+        let doc = mkDoc html
+        let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+            | _ -> n.children |> List.tryPick (findId id)
+        let hdr = (findId "hdr" doc.Root).Value
+        let spacer = (findId "spacer" doc.Root).Value
+        let begins = ResizeArray<string>()
+        doc.TraceLayout <- Some (fun msg -> if msg.StartsWith("begin ") then begins.Add msg)
+        let box1 = Browser.VmDocument.layout doc 800.0 600.0
+        let firstCount = begins.Count
+        begins.Clear()
+        Browser.MutableDom.setText hdr.children.Head "updated"
+        let box2 = Browser.VmDocument.layout doc 800.0 600.0
+        let steadyCount = begins.Count
+        let steadyIsNarrow = steadyCount = 1 && begins.[0].Contains("width=785")
+        let freshTall =
+            mkDoc """<html><head><style>body { margin: 0; } #hdr { height: 24px; } #spacer { height: 2000px; }</style></head><body><div id="hdr">updated</div><div id="spacer"></div></body></html>"""
+        let freshBox2 = Browser.VmDocument.layout freshTall 800.0 600.0
+        begins.Clear()
+        Browser.MutableDom.setAttribute spacer "style" "height:100px"
+        let box3 = Browser.VmDocument.layout doc 800.0 600.0
+        let freshShort =
+            mkDoc """<html><head><style>body { margin: 0; } #hdr { height: 24px; } #spacer { height: 2000px; }</style></head><body><div id="hdr">updated</div><div id="spacer" style="height:100px"></div></body></html>"""
+        let freshBox3 = Browser.VmDocument.layout freshShort 800.0 600.0
+        let boxSummary (rootBox: Browser.IncrementalLayout.MLayoutBox) =
+            let sb = System.Text.StringBuilder()
+            let rec go (b: Browser.IncrementalLayout.MLayoutBox) =
+                sb.AppendFormat("{0}|{1:F2},{2:F2},{3:F2},{4:F2}\n", b.tag, b.x, b.y, b.width, b.height) |> ignore
+                for c in b.children do go c
+            go rootBox
+            sb.ToString()
+        let passed =
+            firstCount = 2 && steadyIsNarrow && abs (box1.width - 785.0) < 0.01
+            && boxSummary box2 = boxSummary freshBox2
+            && boxSummary box3 = boxSummary freshBox3
+            && begins.Count >= 2
+        passed, sprintf "firstCount=%d steadyCount=%d steadyNarrow=%b shrinkBegins=%d matchTall=%b matchShort=%b"
+            firstCount steadyCount steadyIsNarrow begins.Count (boxSummary box2 = boxSummary freshBox2) (boxSummary box3 = boxSummary freshBox3)
+    )
+
 let private testHostSlottedCombinatorAndSpinnerHide () =
     test "shadow DOM :host(:not([loading])) ::slotted() hides and shows slotted element by host attribute" (fun () ->
         let html =
@@ -9935,6 +10041,8 @@ let runAll () =
     testIncrementalLayoutMatchesFullLayout()
     testHasAttributeAnchorAndInnerTagFiltering()
     testShadowSlotIncrementalLayoutAndCanonical()
+    testComputedStyleLightShadowHostSkipsLayoutFlush()
+    testScrollbarSteadyStateSkipsWideProbe()
     testHostSlottedCombinatorAndSpinnerHide()
     testAspectRatioMaxHeightThroughDisplayContents()
     testMissingFamilySkippedAheadOfWebFont()

@@ -92,7 +92,16 @@ type StyleReadEntry = private {
     Height: float
     Quirks: int
     SelectorVersion: int
+    HasContainerAncestor: bool
     Values: Map<string, CssParser.Value>
+}
+
+type ScrollbarProbeState = private {
+    Published: IncrementalLayout.LayoutCache
+    ProbeCache: IncrementalLayout.LayoutCache
+    ProbeContents: IncrementalLayout.ContentsRelayout
+    ScrollbarWidth: float
+    LastBottom: float
 }
 
 type Document = {
@@ -129,7 +138,7 @@ type Document = {
     mutable CacheContents: IncrementalLayout.ContentsRelayout
     /// Full-width probe preceding the last classic-scrollbar pass, paired with the
     /// published narrow cache. Never resurrect a probe after external cache eviction.
-    mutable ScrollbarProbe: (IncrementalLayout.LayoutCache * IncrementalLayout.LayoutCache * IncrementalLayout.ContentsRelayout) option
+    mutable ScrollbarProbe: ScrollbarProbeState option
     mutable LayoutPass: int
     mutable LastScale: float
     mutable Layout: IncrementalLayout.MLayoutBox option
@@ -214,8 +223,9 @@ let private evictNode (doc: Document) id =
     doc.CacheContents <- Map.remove id doc.CacheContents
     // Evict the same node at both widths, without discarding the probe's valid siblings.
     match doc.ScrollbarProbe with
-    | Some (owner, probe, contents) when obj.ReferenceEquals(owner, published) ->
-        doc.ScrollbarProbe <- Some (doc.Cache, Map.remove id probe, Map.remove id contents)
+    | Some state when obj.ReferenceEquals(state.Published, published) ->
+        doc.ScrollbarProbe <-
+            Some { state with Published = doc.Cache; ProbeCache = Map.remove id state.ProbeCache; ProbeContents = Map.remove id state.ProbeContents }
     | _ -> doc.ScrollbarProbe <- None
 
 let private attr name attrs = attrs |> List.tryPick (fun (k, v) -> if k = name then Some v else None)
@@ -1152,13 +1162,17 @@ let private layoutForCore reason (doc: Document) width height =
     // values even when their own available width has not changed.
     if width <> doc.ViewWidth || height <> doc.ViewHeight then
         clearLayoutCache doc
-    let probeCache, probeContents, paired =
+    let pairedState =
         match doc.ScrollbarProbe with
-        | Some (published, probe, contents) when obj.ReferenceEquals(doc.Cache, published) -> probe, contents, true
-        | _ when doc.Cache.IsEmpty ->
+        | Some state when obj.ReferenceEquals(doc.Cache, state.Published) -> Some state
+        | _ -> None
+    let probeCache, probeContents, paired =
+        match pairedState with
+        | Some state -> state.ProbeCache, state.ProbeContents, true
+        | None when doc.Cache.IsEmpty ->
             doc.SelectiveImageUnsafe <- false
             doc.Cache, Map.empty, false
-        | _ -> doc.Cache, doc.CacheContents, false
+        | None -> doc.Cache, doc.CacheContents, false
     doc.ScrollbarProbe <- None
     let ctx = { Units.Context.defaults with ViewportWidth = width; ViewportHeight = height; QuirksMode = doc.QuirksMode }
     let previousPass = IncrementalLayout.captureLayoutPass()
@@ -1276,53 +1290,94 @@ let private layoutForCore reason (doc: Document) width height =
                        " styleHits=" + string styles.Hits + " styleMisses=" + string styles.Misses + " cascadeReuses=" + string stats.matchReuses)
             | None -> ()
             result, contents
-        let probePass = if paired then IncrementalLayout.ScrollbarProbe else IncrementalLayout.Standalone
-        let (first, firstCache, _, _), firstContents = runLayout None probePass width probeCache probeContents
+        let checkScrollbarState (rootBox: IncrementalLayout.MLayoutBox) =
+            let html =
+                if rootBox.tag = "html" then rootBox
+                else rootBox.children |> List.tryFind (fun child -> child.tag = "html") |> Option.defaultValue rootBox
+            let rec bottom ay (box: IncrementalLayout.MLayoutBox) =
+                let y = ay + box.y
+                let own = y + box.height
+                let clipped =
+                    box.tag <> "html" && box.tag <> "body" &&
+                    (match box.style.OverflowY with
+                     | Some Style.Hidden | Some Style.Scroll | Some Style.Auto | Some Style.Clip -> true
+                     | _ -> false)
+                if clipped then own
+                else box.children |> List.fold (fun acc child ->
+                    if child.style.Position = Style.Fixed then acc else max acc (bottom y child)) own
+            let rootCanScroll =
+                match html.style.OverflowY with
+                | Some Style.Hidden | Some Style.Clip -> false
+                | _ -> true
+            let stable = match html.style.ScrollbarGutter with Some (Style.ScrollbarGutterStable _) -> true | _ -> false
+            html, rootCanScroll, stable, bottom 0.0 rootBox
         let noteUnsafe () =
             if not doc.SelectiveImageUnsafe && IncrementalLayout.selectiveImageUnsafeThisLayout () then
                 match doc.TraceLayout with
                 | Some trace -> trace ("selective-image-unsafe " + IncrementalLayout.selectiveImageUnsafeReasonThisLayout ())
                 | None -> ()
-        noteUnsafe ()
-        doc.SelectiveImageUnsafe <- doc.SelectiveImageUnsafe || IncrementalLayout.selectiveImageUnsafeThisLayout ()
-        let html =
-            if first.tag = "html" then first
-            else first.children |> List.tryFind (fun child -> child.tag = "html") |> Option.defaultValue first
-        let rec bottom ay (box: IncrementalLayout.MLayoutBox) =
-            let y = ay + box.y
-            let own = y + box.height
-            let clipped =
-                box.tag <> "html" && box.tag <> "body" &&
-                (match box.style.OverflowY with
-                 | Some Style.Hidden | Some Style.Scroll | Some Style.Auto | Some Style.Clip -> true
-                 | _ -> false)
-            if clipped then own
-            else box.children |> List.fold (fun acc child ->
-                if child.style.Position = Style.Fixed then acc else max acc (bottom y child)) own
-        let rootCanScroll =
-            match html.style.OverflowY with
-            | Some Style.Hidden | Some Style.Clip -> false
-            | _ -> true
-        let stable = match html.style.ScrollbarGutter with Some (Style.ScrollbarGutterStable _) -> true | _ -> false
+            doc.SelectiveImageUnsafe <-
+                doc.SelectiveImageUnsafe || IncrementalLayout.selectiveImageUnsafeThisLayout ()
+        let steadyNarrow =
+            match pairedState with
+            | Some state when doc.CaptureScrollbar.IsNone && width = doc.ViewWidth && height = doc.ViewHeight
+                              && state.ScrollbarWidth > 0.0 && width > state.ScrollbarWidth
+                              && state.LastBottom > height * 1.5 ->
+                let (narrowBox, narrowCache, _, _), narrowContents =
+                    runLayout None IncrementalLayout.ScrollbarProbe (width - state.ScrollbarWidth) doc.Cache doc.CacheContents
+                noteUnsafe ()
+                let narrowHtml, rootCanScroll, stable, narrowBottom = checkScrollbarState narrowBox
+                if rootCanScroll && not stable && narrowHtml.style.ScrollbarWidth = state.ScrollbarWidth
+                   && narrowBottom > height * 1.5 then
+                    IncrementalLayout.finishViewportLayout doc.Root
+                    doc.ScrollbarProbe <- Some {
+                        Published = narrowCache
+                        ProbeCache = Map.empty
+                        ProbeContents = Map.empty
+                        ScrollbarWidth = state.ScrollbarWidth
+                        LastBottom = narrowBottom
+                    }
+                    Some (narrowBox, narrowCache, narrowContents)
+                else
+                    None
+            | _ -> None
         let box, cache, contents =
-            if rootCanScroll && not stable && html.style.ScrollbarWidth > 0.0 &&
-               width > html.style.ScrollbarWidth && bottom 0.0 first > height then
-                let work = doc.CaptureScrollbar |> Option.map (fun _ -> Dictionary<int,int>())
-                let (b, c, _, _), contents =
-                    if paired then
-                        runLayout work IncrementalLayout.ScrollbarCommit (width - html.style.ScrollbarWidth) doc.Cache doc.CacheContents
-                    else
-                        runLayout work IncrementalLayout.Standalone (width - html.style.ScrollbarWidth) firstCache firstContents
-                match doc.CaptureScrollbar, work with
-                | Some capture, Some counts ->
-                    doc.CaptureScrollbar <- None
-                    capture first b counts
-                | _ -> ()
-                doc.ScrollbarProbe <- Some (c, firstCache, firstContents)
-                b, c, contents
-            else
-                if paired then IncrementalLayout.finishViewportLayout doc.Root
-                first, firstCache, firstContents
+            match steadyNarrow with
+            | Some res -> res
+            | None ->
+                let fallbackProbeCache, fallbackProbeContents, fallbackPaired =
+                    match pairedState with
+                    | Some state when state.ProbeCache.IsEmpty -> doc.Cache, doc.CacheContents, false
+                    | _ -> probeCache, probeContents, paired
+                let probePass = if fallbackPaired then IncrementalLayout.ScrollbarProbe else IncrementalLayout.Standalone
+                let (first, firstCache, _, _), firstContents = runLayout None probePass width fallbackProbeCache fallbackProbeContents
+                noteUnsafe ()
+                let html, rootCanScroll, stable, firstBottom = checkScrollbarState first
+                if rootCanScroll && not stable && html.style.ScrollbarWidth > 0.0 &&
+                   width > html.style.ScrollbarWidth && firstBottom > height then
+                    let work = doc.CaptureScrollbar |> Option.map (fun _ -> Dictionary<int,int>())
+                    let (b, c, _, _), contents =
+                        if fallbackPaired then
+                            runLayout work IncrementalLayout.ScrollbarCommit (width - html.style.ScrollbarWidth) doc.Cache doc.CacheContents
+                        else
+                            runLayout work IncrementalLayout.Standalone (width - html.style.ScrollbarWidth) firstCache firstContents
+                    match doc.CaptureScrollbar, work with
+                    | Some capture, Some counts ->
+                        doc.CaptureScrollbar <- None
+                        capture first b counts
+                    | _ -> ()
+                    let _, _, _, narrowBottom = checkScrollbarState b
+                    doc.ScrollbarProbe <- Some {
+                        Published = c
+                        ProbeCache = firstCache
+                        ProbeContents = firstContents
+                        ScrollbarWidth = html.style.ScrollbarWidth
+                        LastBottom = narrowBottom
+                    }
+                    b, c, contents
+                else
+                    if fallbackPaired then IncrementalLayout.finishViewportLayout doc.Root
+                    first, firstCache, firstContents
         noteUnsafe ()
         doc.SelectiveImageUnsafe <-
             doc.SelectiveImageUnsafe || IncrementalLayout.selectiveImageUnsafeThisLayout ()
@@ -1648,7 +1703,7 @@ let private readStylesFor (doc: Document) =
         readStyleMemo <- Some (box doc.Cache, state, box media, memo)
         memo
 
-let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) layoutCurrent (target: DomNode) =
+let private styleForReadChecked (doc: Document) (indexed: Cascade.IndexedStylesheet) layoutCurrent (target: DomNode) : Map<string, CssParser.Value> * bool =
     let memo = if layoutCurrent then Some (readStylesFor doc) else None
     let deep = Cascade.stylesheetUsesHas doc.Sheet || Cascade.siblingReadsChildren doc.Sheet
     let projections = Dictionary<int, Dom.Node>()
@@ -1692,9 +1747,9 @@ let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) la
         match node.parent with
         | Some parent when not (obj.ReferenceEquals(parent, doc.DocumentNode)) -> parent :: ancestors parent
         | _ -> []
-    let rec compute parentComputed (ctx: Units.Context) lineage ancestorPositions nodes =
+    let rec compute parentComputed (ctx: Units.Context) lineage ancestorPositions hasContainer nodes =
         match nodes with
-        | [] -> parentComputed
+        | [] -> parentComputed, hasContainer
         | node :: rest ->
             let elem = project node
             let sibling, preceding, following =
@@ -1716,8 +1771,9 @@ let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) la
                     match MutableDom.shadowRootOf node with
                     | Some root -> root.parent |> Option.map project
                     | None -> None }
+            let cachedBox = if layoutCurrent then Map.tryFind node.id doc.Cache else None
             let computed =
-                match (if layoutCurrent then Map.tryFind node.id doc.Cache else None) with
+                match cachedBox with
                 | Some entry -> entry.box.computed
                 | None ->
                     match memo with
@@ -1726,12 +1782,13 @@ let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) la
                         let computed = Cascade.computeElementStyleIndexed ctx indexed elem parentComputed (Some node.interactiveState) sibling (Some context) []
                         match memo with Some m -> m.[node.id] <- computed | None -> ()
                         computed
-            if rest.IsEmpty then computed else
+            if rest.IsEmpty then computed, hasContainer else
             let style = Cascade.valueToStyle ctx computed
             let lh = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
             let next = { ctx with FontSize = style.FontSize; LineHeight = lh }
             let next = if obj.ReferenceEquals(node, doc.Root) then { next with RootFontSize = style.FontSize; RootLineHeight = lh } else next
-            compute computed next (elem :: lineage) ((sibling, context.PrecedingSiblings, context.FollowingSiblings) :: ancestorPositions) rest
+            let nextContainer = hasContainer || (style.ContainerType.IsSome && style.ContainerType.Value <> "normal")
+            compute computed next (elem :: lineage) ((sibling, context.PrecedingSiblings, context.FollowingSiblings) :: ancestorPositions) nextContainer rest
     let ctx = { Units.Context.defaults with ViewportWidth = doc.ViewWidth; ViewportHeight = doc.ViewHeight; QuirksMode = doc.QuirksMode }
     let path = List.rev (target :: ancestors target)
     match doc.TraceLayout with
@@ -1741,9 +1798,10 @@ let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) la
             else path.Length
         trace ("style-read-path node=" + traceNode target + " cascades=" + string cascades)
     | None -> ()
-    match memo with
-    | Some m when m.ContainsKey target.id -> m.[target.id]
-    | _ -> compute Map.empty ctx [] [] path
+    compute Map.empty ctx [] [] false path
+
+let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) layoutCurrent (target: DomNode) =
+    fst (styleForReadChecked doc indexed layoutCurrent target)
 
 let private paddingSide = function
     | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" -> true
@@ -1820,27 +1878,67 @@ let computedStyle (doc: Document) (node: DomNode) (property: string) =
         let paintOrInherited =
             match name with
             | "color" | "background-color" | "opacity" | "visibility" | "direction"
-            | "font-family" | "font-weight" | "font-style" | "text-align" -> true
+            | "font-family" | "font-weight" | "font-style" | "text-align"
+            | "position" | "z-index" | "overflow" | "overflow-x" | "overflow-y"
+            | "pointer-events" | "cursor" | "box-sizing" | "float" | "clear"
+            | "white-space" | "text-transform" | "user-select"
+            | "flex-direction" | "flex-wrap" | "justify-content" | "align-items" | "align-self" -> true
             | _ -> name.StartsWith("--")
         if not (paintOrInherited || paddingSide name) then flush () else
         let indexed = index ()
-        let rec shadowContext (n: DomNode) =
-            n.shadowRoot.IsSome || (match n.parent with Some parent -> shadowContext parent | None -> false)
-        if not indexed.ContainerRules.IsEmpty || shadowContext node then flush () else
+        let isInheritedReadProp =
+            match name with
+            | "color" | "visibility" | "direction"
+            | "font-family" | "font-weight" | "font-style" | "text-align"
+            | "white-space" | "text-transform" | "cursor" | "pointer-events" | "user-select" -> true
+            | _ -> name.StartsWith("--")
+        let rec anyShadowHost (n: DomNode option) =
+            match n with
+            | None -> false
+            | Some cur -> cur.shadowRoot.IsSome || anyShadowHost cur.parent
+        let shadowSensitive =
+            if MutableDom.shadowRootOf node |> Option.isSome then true
+            else
+                let ownHost =
+                    match node.shadowRoot with
+                    | Some sr -> IncrementalLayout.shadowRootMayAffectProperty sr true name
+                    | None -> false
+                let rec slottedChain (cur: DomNode) =
+                    match cur.parent with
+                    | Some p when p.shadowRoot.IsSome ->
+                        if IncrementalLayout.shadowRootMayAffectProperty p.shadowRoot.Value false name then true
+                        else
+                            match MutableDom.assignedSlot cur with
+                            | Some slot -> slottedChain slot
+                            | None -> false
+                    | _ -> false
+                let rec ancestorHost (cur: DomNode option) =
+                    match cur with
+                    | None -> false
+                    | Some a ->
+                        let hit =
+                            match a.shadowRoot with
+                            | Some sr -> IncrementalLayout.shadowRootMayAffectProperty sr true name
+                            | None -> false
+                        hit || ancestorHost a.parent
+                ownHost || slottedChain node || (isInheritedReadProp && ancestorHost node.parent)
+        if shadowSensitive then flush () else
         let media = Cascade.getMediaEnvironment ()
         let state = doc.Factory.hooks.selectorStateVersion
-        let computed =
+        let computed, hasContainerAncestor =
             match doc.LastStyleRead with
             | Some entry when obj.ReferenceEquals(entry.Target, node) && obj.ReferenceEquals(entry.Index, indexed)
                               && entry.SelectorVersion = state && obj.ReferenceEquals(entry.Media, media)
                               && entry.Width = doc.ViewWidth && entry.Height = doc.ViewHeight && entry.Quirks = doc.QuirksMode ->
-                entry.Values
+                entry.Values, entry.HasContainerAncestor
             | _ ->
-                let values = styleForRead doc indexed false node
-                doc.LastStyleRead <- Some { Target = node; Index = indexed; Media = media
-                                            Width = doc.ViewWidth; Height = doc.ViewHeight; Quirks = doc.QuirksMode
-                                            SelectorVersion = state; Values = values }
-                values
+                let values, hasContainer = styleForReadChecked doc indexed false node
+                if not hasContainer && not (anyShadowHost (Some node)) then
+                    doc.LastStyleRead <- Some { Target = node; Index = indexed; Media = media
+                                                Width = doc.ViewWidth; Height = doc.ViewHeight; Quirks = doc.QuirksMode
+                                                SelectorVersion = state; HasContainerAncestor = false; Values = values }
+                values, hasContainer
+        if hasContainerAncestor && not indexed.ContainerRules.IsEmpty then flush () else
         let value = Map.tryFind name computed
         if paintOrInherited then Cascade.computedValueText computed name else
         match value |> Option.map (Cascade.resolveVar computed) with

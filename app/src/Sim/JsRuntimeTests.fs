@@ -340,6 +340,68 @@ let private testStrictBaselineV4DeferredBodies (name: string) (code: string) (ex
 let private testStrictBaselineV4DeferredBodiesWithCallbackGc (name: string) (code: string) (expected: string) =
     testStrictBaselineV4DeferredBodiesCore true name code expected
 
+let private testStrictBaselineV4DeferredModuleGraph () =
+    let name = "strict v4 deferred module bodies preserve exports, closures, and import.meta"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    let keys =
+        [| "JS_BASELINE_V4"
+           "JS_BASELINE_V4_FAIL_UNSUPPORTED"
+           "JS_BASELINE_V4_DEFER_BODIES"
+           "JS_BASELINE_V4_DEFER_BODY_THRESHOLD"
+           "JS_LAZY_THRESHOLD"
+           "JS_FAIL_ENVGET_WITHOUT_ENV" |]
+    let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
+    let prevBaseline = Js.Compile.Compile.useBaselineJIT
+    try
+        try
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", "0")
+            System.Environment.SetEnvironmentVariable("JS_LAZY_THRESHOLD", null)
+            System.Environment.SetEnvironmentVariable("JS_FAIL_ENVGET_WITHOUT_ENV", "1")
+            Js.Compile.Compile.useBaselineJIT <- true
+            Js.Program.resetEngineForTesting()
+            let depUrl = "https://mod.test/dep.js"
+            let entryUrl = "https://mod.test/entry.js"
+            let depSource =
+                "export let count = 1;\n" +
+                "export function bump(step) { count += step; return count; }\n" +
+                "export function makeCounter(base) { return function(delta) { return base + delta + bump(1) + import.meta.url.length; }; }\n" +
+                "export default function getSummary() { return 'dep:' + count; }\n"
+            let entrySource =
+                "import getSummary from './dep.js';\n" +
+                "import * as ns from './dep.js';\n" +
+                "const before = ns.count;\n" +
+                "const fn = ns.makeCounter(10);\n" +
+                "const total = fn(5);\n" +
+                "const after = ns.count;\n" +
+                "function entryUrlCheck() { return import.meta.url; }\n" +
+                "globalThis.__mod_defer_result = [before, after, total, getSummary(), entryUrlCheck()].join('|');\n"
+            let resolve _baseUrl spec =
+                if spec = "./dep.js" then depUrl else failwithf "unexpected specifier %s" spec
+            let fetch url =
+                if url = depUrl then depSource else failwithf "unexpected url %s" url
+            let graph = Js.Compile.ModuleLoader.resolveModulesFromUrl resolve entryUrl entryUrl entrySource fetch
+            Js.Program.runModuleGraphForEffects graph
+            let actual = Js.Program.globalPropertyToString "__mod_defer_result"
+            let expected = "1|2|40|dep:2|https://mod.test/entry.js"
+            if actual = expected then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected actual }]
+                printfn "FAIL: expected %s, got %s" expected actual
+        with ex ->
+            results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+            printfn "ERROR: %s" ex.Message
+    finally
+        for (key, value) in saved do
+            System.Environment.SetEnvironmentVariable(key, value)
+        Js.Compile.Compile.useBaselineJIT <- prevBaseline
+        Js.Program.resetEngineForTesting()
+
 let private testStrictBaselineV4BoundInvokerRefreshesAcrossReset () =
     testNativeString
         "strict v4 bound invoker funcidx refreshes across reset"
@@ -3474,6 +3536,8 @@ let runAll () =
         "globalThis.__strict_dynamic_import = 'unset'; import('placeholder').then(function() { globalThis.__strict_dynamic_import = 'unexpected'; }, function(error) { globalThis.__strict_dynamic_import = error instanceof TypeError ? 'rejected' : String(error); });"
         "__strict_dynamic_import"
         "rejected"
+
+    testStrictBaselineV4DeferredModuleGraph()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

@@ -2600,6 +2600,28 @@ let private shadowSheetOf (root: DomNode) : ShadowSheet =
 
 let private inlineShadowStyles (root: DomNode) : StyleSheet = (shadowSheetOf root).Sheet
 
+let shadowRootMayAffectProperty (sr: DomNode) (forHost: bool) (propName: string) : bool =
+    let sheet = shadowSheetOf sr
+    let declMatches (decls: CssParser.Declaration list) =
+        decls |> List.exists (fun d ->
+            let p = d.Property.ToLowerInvariant()
+            p = propName || p = "all"
+            || (propName.StartsWith("--") && p.StartsWith("--"))
+            || (propName.StartsWith("overflow-") && p = "overflow")
+            || (propName.StartsWith("flex-") && p = "flex"))
+    if forHost then
+        let rec isHostSelector (sel: CssParser.Selector) =
+            match sel with
+            | CssParser.WithPseudoClass (_, (CssParser.Host | CssParser.HostFn _ | CssParser.HostContext _)) -> true
+            | CssParser.WithPseudoClass (base', _) -> isHostSelector base'
+            | _ -> false
+        sheet.Sheet |> List.exists (function
+            | CssParser.NormalRule rule ->
+                (rule.Selectors |> List.exists isHostSelector) && declMatches rule.Declarations
+            | _ -> false)
+    else
+        sheet.Slotted |> List.exists (fun (_, _, _, decls) -> declMatches decls)
+
 let rec private layoutNodeInContext canonical projection
     (node: DomNode)
     (assignedWidthReference: float option)
