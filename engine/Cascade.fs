@@ -978,10 +978,19 @@ let private scrollbarRule (rule: CssParser.Rule) =
             rule.Declarations |> List.indexed |> List.filter (fun (_, decl) -> decl.Property = "display")
         if declarations.IsEmpty then None else Some (selectors, declarations)
 
+let private preparedRuleCache =
+    System.Collections.Generic.Dictionary<obj, MatchedDecl list * ((Selector * Selector) list * (int * Declaration) list) option>(HashIdentity.Reference)
+
 let private buildStylesheetIndex (prepareRule: CssParser.Rule -> MatchedDecl list) prepareBase (stylesheet: StyleSheet) (uaRuleCount: int) (userRuleCount: int) : IndexedStylesheet =
-    let mutable byId = Map.empty<string, IndexedRule list>
-    let mutable byClass = Map.empty<string, IndexedRule list>
-    let mutable byTag = Map.empty<string, IndexedRule list>
+    let byId = System.Collections.Generic.Dictionary<string, IndexedRule list>(System.StringComparer.Ordinal)
+    let byClass = System.Collections.Generic.Dictionary<string, IndexedRule list>(System.StringComparer.Ordinal)
+    let byTag = System.Collections.Generic.Dictionary<string, IndexedRule list>(System.StringComparer.Ordinal)
+    let addBucket (dict: System.Collections.Generic.Dictionary<string, IndexedRule list>) (k: string) (rule: IndexedRule) =
+        match dict.TryGetValue k with
+        | true, existing -> dict.[k] <- rule :: existing
+        | _ -> dict.[k] <- [rule]
+    let toRevMap (dict: System.Collections.Generic.Dictionary<string, IndexedRule list>) =
+        dict |> Seq.map (fun kv -> kv.Key, List.rev kv.Value) |> Map.ofSeq
     let mutable universal = []
     let mutable elementUniversal = []
     let unconditional = ResizeArray<MatchedDecl>()
@@ -997,9 +1006,23 @@ let private buildStylesheetIndex (prepareRule: CssParser.Rule -> MatchedDecl lis
         | CssParser.NormalRule rule ->
             let key = box rule
             if not (prepared.ContainsKey key) then
-                prepared.[key] <- prepareRule rule
-                match scrollbarRule rule with
-                | Some scrollbar -> scrollbarRules.[key] <- scrollbar
+                let decls, scrollbar =
+                    let hit =
+                        lock preparedRuleCache (fun () ->
+                            match preparedRuleCache.TryGetValue key with
+                            | true, v -> ValueSome v
+                            | _ -> ValueNone)
+                    match hit with
+                    | ValueSome v -> v
+                    | ValueNone ->
+                        let v = prepareRule rule, scrollbarRule rule
+                        lock preparedRuleCache (fun () ->
+                            if preparedRuleCache.Count > 65536 then preparedRuleCache.Clear()
+                            preparedRuleCache.[key] <- v)
+                        v
+                prepared.[key] <- decls
+                match scrollbar with
+                | Some s -> scrollbarRules.[key] <- s
                 | None -> ()
         | CssParser.MediaRule mr -> List.iter prepareItem mr.Items
         | CssParser.SupportsRule sr -> List.iter prepareItem sr.Items
@@ -1030,18 +1053,9 @@ let private buildStylesheetIndex (prepareRule: CssParser.Rule -> MatchedDecl lis
                 let keys = getSelectorKeys selector
                 for key in keys do
                     match key with
-                    | IdKey id ->
-                        byId <- byId |> Map.change id (function
-                            | Some rules -> Some (indexedRule :: rules)
-                            | None -> Some [indexedRule])
-                    | ClassKey cls ->
-                        byClass <- byClass |> Map.change cls (function
-                            | Some rules -> Some (indexedRule :: rules)
-                            | None -> Some [indexedRule])
-                    | TagKey tag ->
-                        byTag <- byTag |> Map.change tag (function
-                            | Some rules -> Some (indexedRule :: rules)
-                            | None -> Some [indexedRule])
+                    | IdKey id -> addBucket byId id indexedRule
+                    | ClassKey cls -> addBucket byClass cls indexedRule
+                    | TagKey tag -> addBucket byTag tag indexedRule
                     | UniversalKey ->
                         universal <- indexedRule :: universal
                         if not hoist then elementUniversal <- indexedRule :: elementUniversal
@@ -1071,9 +1085,9 @@ let private buildStylesheetIndex (prepareRule: CssParser.Rule -> MatchedDecl lis
             ruleIndex <- ruleIndex + 1
 
     {
-        ById = byId |> Map.map (fun _ rules -> List.rev rules)
-        ByClass = byClass |> Map.map (fun _ rules -> List.rev rules)
-        ByTag = byTag |> Map.map (fun _ rules -> List.rev rules)
+        ById = toRevMap byId
+        ByClass = toRevMap byClass
+        ByTag = toRevMap byTag
         Universal = List.rev universal
         ElementUniversal = List.rev elementUniversal
         ElementBase = if unconditional.Count = 0 then None else Some (prepareBase (List.ofSeq unconditional))

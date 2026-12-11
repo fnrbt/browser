@@ -399,6 +399,7 @@ type CacheEntry = {
     layoutContext: Units.Context      // Includes the percentage reference for an assigned flex width
     containers: Cascade.ContainerInfo list // Enclosing CSS query containers for @container queries
     fontGeneration: int               // Browser.Fonts.generation (): fonts that arrived since invalidate it
+    usesPositionedCB: bool            // True if node is absolute or a static ancestor of one
     alternates: CacheEntry list       // The same node at other widths
 }
 
@@ -419,19 +420,26 @@ let restoreLayoutPass pass = layoutPass <- pass
 let private layoutContextKey assignedWidthReference (ctx: Units.Context) : Units.Context =
     { ctx with ContainingWidth = assignedWidthReference }
 
-let private cacheEntry box computedMap parentComputed parentInherited readsNonInherited stylesheet availWidth assignedHeight blockified assignedWidthReference ctx =
+let private cacheEntry box computedMap parentComputed parentInherited readsNonInherited stylesheet availWidth assignedHeight blockified assignedWidthReference ctx usesPositionedCB =
     { box = box; computedMap = computedMap; availableWidth = availWidth; assignedHeight = assignedHeight
       blockifiedAsItem = blockified; parentComputed = parentComputed; parentInherited = parentInherited
       readsNonInheritedParent = readsNonInherited; stylesheet = stylesheet
       pass = layoutPass; layoutContext = layoutContextKey assignedWidthReference ctx
       containers = containerStack
-      fontGeneration = Browser.Fonts.generation (); alternates = [] }
+      fontGeneration = Browser.Fonts.generation (); usesPositionedCB = usesPositionedCB; alternates = [] }
 
 /// True while laying out inside a changed node (or under a sibling of one, if selectors can see
 /// siblings): selectors reach across nodes, so a clean descendant is not known to be unchanged.
 let mutable private styleInvalidated = false
 let mutable private slottedSelfInvalidated = false
 let mutable private flexMeasureDepth = 0
+let mutable private subtreeUsesPositionedCB = false
+
+let private sameMeasureContext (a: Units.Context) (b: Units.Context) =
+    a = b || { a with PositionedContainingSize = ValueNone } = { b with PositionedContainingSize = ValueNone }
+
+let private sameLayoutContext (usesPositionedCB: bool) (a: Units.Context) (b: Units.Context) =
+    if usesPositionedCB then a = b else sameMeasureContext a b
 
 type FlexCacheDelta =
     | DeltaEmpty
@@ -459,7 +467,8 @@ let private storeCacheEntryCore (keepClean: bool) (recordDelta: bool) (nodeId: N
             |> List.filter (fun e ->
                 e.availableWidth <> entry.availableWidth || e.assignedHeight <> entry.assignedHeight
                 || e.blockifiedAsItem <> entry.blockifiedAsItem
-                || e.layoutContext <> entry.layoutContext
+                || e.usesPositionedCB <> entry.usesPositionedCB
+                || not (sameLayoutContext (entry.usesPositionedCB || e.usesPositionedCB) e.layoutContext entry.layoutContext)
                 || e.containers <> entry.containers)
             |> List.truncate (maxCachedWidthsPerNode - 1)
         | Some previous when keepClean
@@ -475,7 +484,8 @@ let private storeCacheEntryCore (keepClean: bool) (recordDelta: bool) (nodeId: N
             |> List.filter (fun e ->
                 e.availableWidth <> entry.availableWidth || e.assignedHeight <> entry.assignedHeight
                 || e.blockifiedAsItem <> entry.blockifiedAsItem
-                || e.layoutContext <> entry.layoutContext
+                || e.usesPositionedCB <> entry.usesPositionedCB
+                || not (sameLayoutContext (entry.usesPositionedCB || e.usesPositionedCB) e.layoutContext entry.layoutContext)
                 || e.containers <> entry.containers)
             |> List.truncate (maxCachedWidthsPerNode - 1)
         | _ -> []
@@ -590,9 +600,6 @@ let nodeMatchesDeltaSubjects (subjects: (Cascade.HasAnchorKey * CssParser.Select
                 Cascade.mayMatchAnchorElement elem sel)
     | _ -> false
 
-let private sameMeasureContext (a: Units.Context) (b: Units.Context) =
-    a = b || { a with PositionedContainingSize = ValueNone } = { b with PositionedContainingSize = ValueNone }
-
 /// Intrinsic boxes never enter the document's published layout cache. The memo
 /// lives only for one synchronous layout, including its scrollbar negotiation.
 type FlexMeasurement = {
@@ -602,6 +609,7 @@ type FlexMeasurement = {
     Sheet: StyleSheet
     Containers: Cascade.ContainerInfo list
     FontGeneration: int
+    UsesPositionedCB: bool
     UnsafeReason: string option
 }
 
@@ -617,6 +625,7 @@ type FlexFinalEntry = {
     Sheet: StyleSheet
     Containers: Cascade.ContainerInfo list
     FontGeneration: int
+    UsesPositionedCB: bool
     UnsafeReason: string option
     CacheDelta: FlexCacheDelta
 }
@@ -658,6 +667,7 @@ type LayoutStats = {
     mutable traceEvaluation: (DomNode -> bool -> bool -> unit) option
     mutable traceMiss: (DomNode -> string -> unit) option
     mutable traceDependent: (DomNode -> string -> unit) option
+    mutable traceShadowSheet: (string -> unit) option
     traceProfile: bool
     mutable styleTicks: int64
     mutable pseudoTicks: int64
@@ -675,6 +685,7 @@ let createStats () =
         traceEvaluation = None
         traceMiss = None
         traceDependent = None
+        traceShadowSheet = None
         traceProfile = envFlag "BROWSER_TRACE_LAYOUT_PROFILE"
         styleTicks = 0L
         pseudoTicks = 0L
@@ -2518,9 +2529,12 @@ let private measureFlexChild (selectors: LayoutSelectors option) (_canonical: bo
         | _ -> None
     match cached with
     | Some m when isMeasurement m.Box ->
+        if m.UsesPositionedCB then subtreeUsesPositionedCB <- true
         m.UnsafeReason |> Option.iter markSelectiveImageUnsafe
         m.Box, published
     | _ ->
+        let savedPosCb = subtreeUsesPositionedCB
+        subtreeUsesPositionedCB <- false
         let unsafeBefore = selectiveImageUnsafe
         // A display:contents grid item also publishes its relayout callback.
         // Keep that side table transactional alongside the persistent box map.
@@ -2530,6 +2544,7 @@ let private measureFlexChild (selectors: LayoutSelectors option) (_canonical: bo
         flexMeasureDepth <- flexMeasureDepth + 1
         try
             let box, writes = layout None intrinsicFlexWidth ValueNone published
+            let itemUsesPosCB = subtreeUsesPositionedCB
             if not (isMeasurement box) then
                 publish <- true
                 let writes =
@@ -2551,11 +2566,12 @@ let private measureFlexChild (selectors: LayoutSelectors option) (_canonical: bo
                         else None
                     memo.FlexMeasurements.[id] <- { Box = box; Context = ctx; Parent = parent; Sheet = sheet
                                                     Containers = containerStack
-                                                    FontGeneration = Fonts.generation (); UnsafeReason = unsafeReason }
+                                                    FontGeneration = Fonts.generation (); UsesPositionedCB = itemUsesPosCB; UnsafeReason = unsafeReason }
                 | _ -> ()
                 box, published
         finally
             flexMeasureDepth <- flexMeasureDepth - 1
+            subtreeUsesPositionedCB <- savedPosCb || subtreeUsesPositionedCB
             if not publish then
                 contentsChildRelayout <- callbacks
                 if flexDeltaLog.Count > deltaStart then
@@ -2594,7 +2610,24 @@ type private ShadowSheet =
       /// The ::slotted() selectors of the sheet's rules: (selector before ::slotted, its
       /// argument, the selector's specificity, the rule's declarations), in rule order.
       Slotted: (CssParser.Selector * CssParser.Selector * Cascade.Specificity * CssParser.Declaration list) list
+      /// Pre-filtered :host / :host() / :host-context() rules from authored NormalRules.
+      HostRules: (CssParser.Selector list * CssParser.Declaration list) list
       Features: Cascade.SelectorFeatures }
+
+let rec private isHostSelector (sel: CssParser.Selector) =
+    match sel with
+    | CssParser.WithPseudoClass (_, (CssParser.Host | CssParser.HostFn _ | CssParser.HostContext _)) -> true
+    | CssParser.WithPseudoClass (base', _) -> isHostSelector base'
+    | _ -> false
+
+let private hostRulesOf (authored: StyleSheet) =
+    authored |> List.choose (fun item ->
+        match item with
+        | CssParser.NormalRule rule ->
+            let hostSels = rule.Selectors |> List.filter isHostSelector
+            if hostSels.IsEmpty then None
+            else Some (hostSels, rule.Declarations)
+        | _ -> None)
 
 let rec private trySplitSlotted = function
     | CssParser.WithPseudoElement (prefix, CssParser.Slotted argument) -> Some (prefix, argument)
@@ -2615,6 +2648,7 @@ let private slottedRulesOf (sheet: StyleSheet) =
                 | None -> None)
         | _ -> [])
 
+let private parsedStyleByText = System.Collections.Generic.Dictionary<string, StyleSheet>(System.StringComparer.Ordinal)
 let private shadowSheetsByText = System.Collections.Generic.Dictionary<string, ShadowSheet>()
 
 /// The user-agent rules, which apply in every tree (a shadow tree's sheet is its <style>
@@ -2628,7 +2662,7 @@ let private userAgentRules () =
         shadowUaRules <- Some rules
         rules
 
-let private shadowSheetOf (root: DomNode) : ShadowSheet =
+let private shadowSheetOfWithTrace (traceOpt: (string -> unit) option) (root: DomNode) : ShadowSheet =
     match root.shadowStyles with
     | Some cached -> cached :?> ShadowSheet
     | None ->
@@ -2647,16 +2681,42 @@ let private shadowSheetOf (root: DomNode) : ShadowSheet =
             match shadowSheetsByText.TryGetValue key with
             | true, found -> found
             | _ ->
+                let t0 = if traceOpt.IsSome then Stopwatch.GetTimestamp() else 0L
                 let authored =
                     parts |> List.collect (fun (text, media) ->
-                        let rules = CssParser.parse text
+                        let rules =
+                            match parsedStyleByText.TryGetValue text with
+                            | true, parsed -> parsed
+                            | _ ->
+                                let parsed = CssParser.parse text
+                                if parsedStyleByText.Count > 4096 then parsedStyleByText.Clear()
+                                parsedStyleByText.[text] <- parsed
+                                parsed
                         match media with
                         | Some media -> [ CssParser.MediaRule { Query = media; Items = rules } ]
                         | None -> rules)
+                let tParse = if traceOpt.IsSome then Stopwatch.GetTimestamp() else 0L
                 let ua = userAgentRules ()
                 let sheet = ua @ authored
-                let made = { Sheet = sheet; Indexed = Cascade.indexStylesheetWithOrigins sheet ua.Length 0; Projection = selectorProjection sheet
-                             Slotted = slottedRulesOf authored; Features = Cascade.stylesheetSelectorFeatures sheet }
+                let indexed = Cascade.indexStylesheetWithOrigins sheet ua.Length 0
+                let tIndex = if traceOpt.IsSome then Stopwatch.GetTimestamp() else 0L
+                let projection = selectorProjection sheet
+                let features = Cascade.stylesheetSelectorFeatures sheet
+                let made = { Sheet = sheet; Indexed = indexed; Projection = projection
+                             Slotted = slottedRulesOf authored; HostRules = hostRulesOf authored
+                             Features = features }
+                let tEnd = if traceOpt.IsSome then Stopwatch.GetTimestamp() else 0L
+                match traceOpt with
+                | Some trace ->
+                    let totalMs = float (tEnd - t0) * 1000.0 / float Stopwatch.Frequency
+                    if totalMs >= 5.0 then
+                        let totalChars = parts |> List.sumBy (fun (t, _) -> t.Length)
+                        let parseMs = float (tParse - t0) * 1000.0 / float Stopwatch.Frequency
+                        let indexMs = float (tIndex - tParse) * 1000.0 / float Stopwatch.Frequency
+                        let featuresMs = float (tEnd - tIndex) * 1000.0 / float Stopwatch.Frequency
+                        trace (sprintf "shadow-sheet root=#%d styles=%d chars=%d rules=%d parseMs=%.1f indexMs=%.1f featuresMs=%.1f"
+                            root.id parts.Length totalChars authored.Length parseMs indexMs featuresMs)
+                | None -> ()
                 if shadowSheetsByText.Count > 4096 then shadowSheetsByText.Clear()
                 shadowSheetsByText.[key] <- made
                 made
@@ -2667,11 +2727,12 @@ let private shadowSheetOf (root: DomNode) : ShadowSheet =
         root.shadowStyles <- Some (box shared)
         shared
 
+let private shadowSheetOf (root: DomNode) : ShadowSheet =
+    shadowSheetOfWithTrace None root
+
 let shadowSheetFeatures (sr: DomNode) : Cascade.SelectorFeatures option =
     if sr.shadowStyles.IsSome then Some (shadowSheetOf sr).Features
     else None
-
-let private inlineShadowStyles (root: DomNode) : StyleSheet = (shadowSheetOf root).Sheet
 
 let shadowRootMayAffectProperty (sr: DomNode) (forHost: bool) (propName: string) : bool =
     let sheet = shadowSheetOf sr
@@ -2683,15 +2744,7 @@ let shadowRootMayAffectProperty (sr: DomNode) (forHost: bool) (propName: string)
             || (propName.StartsWith("overflow-") && p = "overflow")
             || (propName.StartsWith("flex-") && p = "flex"))
     if forHost then
-        let rec isHostSelector (sel: CssParser.Selector) =
-            match sel with
-            | CssParser.WithPseudoClass (_, (CssParser.Host | CssParser.HostFn _ | CssParser.HostContext _)) -> true
-            | CssParser.WithPseudoClass (base', _) -> isHostSelector base'
-            | _ -> false
-        sheet.Sheet |> List.exists (function
-            | CssParser.NormalRule rule ->
-                (rule.Selectors |> List.exists isHostSelector) && declMatches rule.Declarations
-            | _ -> false)
+        sheet.HostRules |> List.exists (fun (_, decls) -> declMatches decls)
     else
         sheet.Slotted |> List.exists (fun (_, _, _, decls) -> declMatches decls)
 
@@ -2724,7 +2777,7 @@ let rec private layoutNodeInContext canonical projection
         entry :: entry.alternates
         |> List.tryFind (fun e -> e.availableWidth = availWidth && e.assignedHeight = assignedHeight
                                   && e.blockifiedAsItem = blockifyAsFlexGridItem
-                                  && e.layoutContext = targetLayoutCtx
+                                  && sameLayoutContext e.usesPositionedCB e.layoutContext targetLayoutCtx
                                   && e.containers = containerStack)
     let animated = Map.containsKey node.id animStyleOverrides
     // Inputs a subtree reads that live outside the key: see `thisPass`.
@@ -2777,7 +2830,7 @@ let rec private layoutNodeInContext canonical projection
                         && e.FontGeneration = fontGen
                         && obj.ReferenceEquals(e.Sheet, stylesheet)
                         && e.Containers = containerStack
-                        && (if flexMeasureDepth > 0 then sameMeasureContext e.Context ctx else e.Context = ctx)
+                        && (if flexMeasureDepth > 0 then sameMeasureContext e.Context ctx else sameLayoutContext e.UsesPositionedCB e.Context ctx)
                         && (obj.ReferenceEquals(e.Parent, parentComputed) || e.Parent = parentComputed))
                 | _ -> None
             | None -> None
@@ -2785,12 +2838,15 @@ let rec private layoutNodeInContext canonical projection
     | Some entry, _, _ ->
         // Cache hit! Skip entire subtree.
         stats.cacheHits <- stats.cacheHits + 1
+        if entry.usesPositionedCB then subtreeUsesPositionedCB <- true
         // Debug: printfn "  #%d: CACHE HIT" node.id
         ({ entry.box with recomputed = false }, cache)
     | None, Some entry, _ ->
         stats.cacheHits <- stats.cacheHits + 1
+        if entry.usesPositionedCB then subtreeUsesPositionedCB <- true
         (entry.box, cache)
     | None, None, Some entry ->
+        if entry.UsesPositionedCB then subtreeUsesPositionedCB <- true
         entry.UnsafeReason |> Option.iter markSelectiveImageUnsafe
         stats.cacheHits <- stats.cacheHits + 1
         let outCache =
@@ -2952,27 +3008,20 @@ let rec private layoutNodeInContext canonical projection
         let (style, computedMap) =
             match node.shadowRoot with
             | Some sr ->
-                let shadowSheet = inlineShadowStyles sr
-                let rec isHostSelector (sel: CssParser.Selector) =
-                    match sel with
-                    | CssParser.WithPseudoClass (_, (CssParser.Host | CssParser.HostFn _ | CssParser.HostContext _)) -> true
-                    | CssParser.WithPseudoClass (base', _) -> isHostSelector base'
-                    | _ -> false
+                let shadowSheet = shadowSheetOfWithTrace stats.traceShadowSheet sr
                 // The host's rules are matched with the host as :host (its arguments and any
                 // other pseudo-class of the compound count) and keep their specificity.
-                let hostCtx = matchContext () |> Option.map (fun c -> { c with Cascade.ShadowHost = Some elem })
                 let hostRules =
-                    shadowSheet |> List.choose (fun item ->
-                        match item with
-                        | CssParser.NormalRule rule ->
-                            rule.Selectors
-                            |> List.filter (fun sel ->
-                                isHostSelector sel && Cascade.matches elem (Some node.interactiveState) siblingCtx hostCtx sel)
+                    if shadowSheet.HostRules.IsEmpty then []
+                    else
+                        let hostCtx = matchContext () |> Option.map (fun c -> { c with Cascade.ShadowHost = Some elem })
+                        shadowSheet.HostRules |> List.choose (fun (hostSels, decls) ->
+                            hostSels
+                            |> List.filter (Cascade.matches elem (Some node.interactiveState) siblingCtx hostCtx)
                             |> List.map Cascade.specificity
                             |> function
                                 | [] -> None
-                                | specs -> Some (List.fold Cascade.Specificity.max Cascade.Specificity.zero specs, rule.Declarations)
-                        | _ -> None)
+                                | specs -> Some (List.fold Cascade.Specificity.max Cascade.Specificity.zero specs, decls))
                 mergeShadowRules hostRules (style, computedMap)
             | None -> (style, computedMap)
 
@@ -3086,6 +3135,8 @@ let rec private layoutNodeInContext canonical projection
             | ValueSome h ->
                 let cssHeight = if cascadedStyle.BoxModel.BoxSizing = ContentBox then assignedContentHeight.Value else h
                 { cascadedStyle with Height = Some cssHeight }
+        let ownUsesPositionedCB = cascadedStyle.Position = Absolute || style.Position = Absolute
+        let nodeStopsPositionedCB = style.Position <> Static && style.Display <> Contents
 
         // Context for laying out THIS element's children: their em/ex/ch units and their
         // own font-size:em resolve against this element's computed font-size, not the root.
@@ -3161,7 +3212,8 @@ let rec private layoutNodeInContext canonical projection
                 textPaint = MeasuredText (lines, availWidth)
             }
             // Cache stores with recomputed=false (for future cache hits)
-            let entry = cacheEntry box computedMap parentComputed curParentInherited false stylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
+            subtreeUsesPositionedCB <- false
+            let entry = cacheEntry box computedMap parentComputed curParentInherited false stylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx false
             (box, storeCacheEntryCore keepCleanForStore true node.id entry cache)
 
         | ElementNode (tag, attrs, _, _) ->
@@ -3417,7 +3469,7 @@ let rec private layoutNodeInContext canonical projection
                     hostTreeStyles.[sr.id] <- (stylesheet, indexed, styleCache, projection, canonical, hostLightInvalidated, hostSlottedInvalidated)
                     shadowHostElements.[sr.id] <- elem
                     let shadowIndexStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
-                    let shadow = shadowSheetOf sr
+                    let shadow = shadowSheetOfWithTrace stats.traceShadowSheet sr
                     if stats.traceProfile then
                         stats.shadowIndexTicks <- stats.shadowIndexTicks + elapsedTicks shadowIndexStart
                     // The pass's style cache is keyed by computed values, not by sheet: shared.
@@ -3712,7 +3764,8 @@ let rec private layoutNodeInContext canonical projection
                     children = allChildBoxes; recomputed = true
                     textPaint = NoText
                 }
-                let entry = cacheEntry box computedMap parentComputed curParentInherited nodeReadsNonInherited ownStylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
+                let entry = cacheEntry box computedMap parentComputed curParentInherited nodeReadsNonInherited ownStylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx (ownUsesPositionedCB || subtreeUsesPositionedCB)
+                subtreeUsesPositionedCB <- ownUsesPositionedCB || subtreeUsesPositionedCB
                 (box, storeCacheEntryCore keepCleanForStore true node.id entry cache)
             else
 
@@ -7137,7 +7190,9 @@ let rec private layoutNodeInContext canonical projection
                 textPaint = NoText
             }
             // Cache stores with recomputed=false (for future cache hits)
-            let entry = cacheEntry box computedMap parentComputed curParentInherited nodeReadsNonInherited ownStylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
+            let nodeUsesPosCB = ownUsesPositionedCB || (not nodeStopsPositionedCB && subtreeUsesPositionedCB)
+            subtreeUsesPositionedCB <- nodeUsesPosCB
+            let entry = cacheEntry box computedMap parentComputed curParentInherited nodeReadsNonInherited ownStylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx nodeUsesPosCB
             (box, storeCacheEntryCore keepCleanForStore true node.id entry cache)
 
 and private hasDirtySlotInShadow (n: DomNode) =
@@ -7414,6 +7469,8 @@ and private layoutIncrementalWithBidi canonical projection
         | _ -> false
     if nextStyleInvalidated then
         styleInvalidated <- true
+    let savedPosCb = subtreeUsesPositionedCB
+    subtreeUsesPositionedCB <- false
     try
         let canMemoFinal =
             flexMeasureDepth > 0 && bidiOverrideContext.IsNone
@@ -7426,10 +7483,10 @@ and private layoutIncrementalWithBidi canonical projection
             layoutNodeInContext canonical projection
                 node assignedWidthReference availWidth assignedHeight parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
                 ancestors precedingSiblings followingSiblings ancestorSibCtxs blockifyAsFlexGridItem bidiOverrideContext lightSubtreeInvalidated slottedMayChange
+        let nodeUsesPosCB = subtreeUsesPositionedCB
         match stats.selectors with
         | Some memo when canMemoFinal && stats.layoutsComputed > computedBefore
-                         && box.style.Display <> Contents
-                         && box.style.Position <> Absolute && box.style.Position <> Fixed ->
+                         && box.style.Display <> Contents ->
             let unsafeReason =
                 if not unsafeBefore && selectiveImageUnsafe then Some selectiveImageUnsafeReason
                 else None
@@ -7453,6 +7510,7 @@ and private layoutIncrementalWithBidi canonical projection
                 Sheet = stylesheet
                 Containers = containerStack
                 FontGeneration = Fonts.generation ()
+                UsesPositionedCB = nodeUsesPosCB
                 UnsafeReason = unsafeReason
                 CacheDelta = cacheDelta
             }
@@ -7462,6 +7520,7 @@ and private layoutIncrementalWithBidi canonical projection
         (box, outCache)
     finally
         styleInvalidated <- outer
+        subtreeUsesPositionedCB <- savedPosCb || subtreeUsesPositionedCB
 
 /// A child-list edit changes layout, but is not an attribute/state edit on the
 /// parent. Compare pre-batch and current sibling inputs before consulting caches.
@@ -7649,6 +7708,7 @@ let layoutIncremental
     prepareLayoutChanges node stylesheet cache stats
     styleInvalidated <- false
     slottedSelfInvalidated <- false
+    subtreeUsesPositionedCB <- false
     layoutPass <- layoutPass + 1
     let installedSelectors =
         if stats.selectors.IsNone then
@@ -7822,6 +7882,7 @@ let layoutViewportPass pass
         if pass <> ScrollbarCommit then prepareLayoutChanges root stylesheet layoutCache stats
         styleInvalidated <- false
         slottedSelfInvalidated <- false
+        subtreeUsesPositionedCB <- false
         layoutPass <- layoutPass + 1
         let (layoutBox, newLayoutCache) =
             layoutIncrementalWithBidi true (selectorProjection stylesheet) root None availableWidth ValueNone Map.empty stylesheet rootCtx layoutCache stats None

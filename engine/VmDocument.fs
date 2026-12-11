@@ -1385,6 +1385,7 @@ let private layoutForCore reason (doc: Document) width height =
             match doc.TraceLayout with
             | Some trace ->
                 stats.styleWork <- Some (Cascade.createStyleCacheWork ())
+                stats.traceShadowSheet <- Some trace
                 trace ("begin " + reason + " change=" + doc.LastLayoutChange + " width=" + string available +
                        " entries=" + string (Map.count cache) + " published=" + string doc.Cache.Count)
                 if reason <> "frame" then

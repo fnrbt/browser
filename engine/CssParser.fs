@@ -621,36 +621,51 @@ let private readIdent (state: LexerState) =
     // be illegal (`.h-\[5rem\]`, `.max-w-\(--w\)`, etc.). Tailwind v4 leans on
     // this heavily. We resolve escapes inline so the returned string is the
     // *unescaped* class name (matches HTML class attribute values).
-    let sb = System.Text.StringBuilder()
-    let mutable cont = true
-    while cont && not (atEnd state) do
-        let c = peek state
-        if c = '\\' && state.Pos + 1 < state.Input.Length then
-            let next = state.Input.[state.Pos + 1]
-            if isHexDigit next then
-                advance state |> ignore  // consume backslash
-                let hexStart = state.Pos
-                let mutable hexCount = 0
-                while not (atEnd state) && hexCount < 6 && isHexDigit (peek state) do
-                    advance state |> ignore
-                    hexCount <- hexCount + 1
-                let hexStr = state.Input.Substring(hexStart, state.Pos - hexStart)
-                match System.Int32.TryParse(hexStr, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) with
-                | true, codePoint when codePoint > 0 && codePoint <= 0x10FFFF ->
-                    sb.Append(System.Char.ConvertFromUtf32(codePoint)) |> ignore
-                | _ -> ()
-                if not (atEnd state) && (peek state = ' ' || peek state = '\t') then
-                    advance state |> ignore
+    let input = state.Input
+    let length = input.Length
+    let start = state.Pos
+    let mutable pos = start
+    while pos < length && isIdentChar input.[pos] do
+        pos <- pos + 1
+    if pos >= length || input.[pos] <> '\\' || pos + 1 >= length then
+        state.Pos <- pos
+        if start = 0 && pos = length then input
+        elif pos = start then ""
+        else input.Substring(start, pos - start)
+    else
+        let sb = System.Text.StringBuilder()
+        if pos > start then
+            sb.Append(input, start, pos - start) |> ignore
+        state.Pos <- pos
+        let mutable cont = true
+        while cont && not (atEnd state) do
+            let c = peek state
+            if c = '\\' && state.Pos + 1 < input.Length then
+                let next = input.[state.Pos + 1]
+                if isHexDigit next then
+                    advance state |> ignore  // consume backslash
+                    let hexStart = state.Pos
+                    let mutable hexCount = 0
+                    while not (atEnd state) && hexCount < 6 && isHexDigit (peek state) do
+                        advance state |> ignore
+                        hexCount <- hexCount + 1
+                    let hexStr = input.Substring(hexStart, state.Pos - hexStart)
+                    match System.Int32.TryParse(hexStr, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) with
+                    | true, codePoint when codePoint > 0 && codePoint <= 0x10FFFF ->
+                        sb.Append(System.Char.ConvertFromUtf32(codePoint)) |> ignore
+                    | _ -> ()
+                    if not (atEnd state) && (peek state = ' ' || peek state = '\t') then
+                        advance state |> ignore
+                else
+                    advance state |> ignore  // consume backslash
+                    sb.Append(next) |> ignore
+                    advance state |> ignore  // consume escaped char
+            elif isIdentChar c then
+                sb.Append(c) |> ignore
+                advance state |> ignore
             else
-                advance state |> ignore  // consume backslash
-                sb.Append(next) |> ignore
-                advance state |> ignore  // consume escaped char
-        elif isIdentChar c then
-            sb.Append(c) |> ignore
-            advance state |> ignore
-        else
-            cont <- false
-    sb.ToString()
+                cont <- false
+        sb.ToString()
 
 let private readNumber (state: LexerState) =
     let input = state.Input
@@ -703,27 +718,40 @@ let private readEscape (input: string) pos (sb: System.Text.StringBuilder) =
 let private readString (state: LexerState) quote =
     let input = state.Input
     let length = input.Length
-    let mutable pos = state.Pos + 1
-    let sb = System.Text.StringBuilder()
+    let start = state.Pos + 1
+    let mutable pos = start
     // CSS Syntax §4.3.5: a raw (unescaped) newline ends a *bad-string*; it is NOT part of the
     // string and must be left for the tokenizer (an escaped newline, handled below, is a line
     // continuation). Stopping here prevents an unterminated string from swallowing the rest of
     // the stylesheet.
-    while pos < length && input.[pos] <> quote && input.[pos] <> '\n' && input.[pos] <> '\r' && input.[pos] <> '\u000C' do
-        if input.[pos] = '\\' then
-            pos <- pos + 1
-            if pos + 1 < length && input.[pos] = '\r' && input.[pos + 1] = '\n' then pos <- pos + 2
-            elif pos < length && (input.[pos] = '\n' || input.[pos] = '\r' || input.[pos] = '\u000C') then pos <- pos + 1
-            elif pos < length then pos <- readEscape input pos sb
-        else
-            sb.Append(input.[pos]) |> ignore
-            pos <- pos + 1
-    // Consume the closing quote only if we actually stopped on it; a newline (bad-string) or
-    // EOF is left in place so the next token resumes correctly.
-    if pos < length && input.[pos] = quote then
+    while pos < length && input.[pos] <> quote && input.[pos] <> '\n' && input.[pos] <> '\r' && input.[pos] <> '\u000C' && input.[pos] <> '\\' do
         pos <- pos + 1
-    state.Pos <- pos
-    sb.ToString()
+    if pos >= length || input.[pos] <> '\\' then
+        let endPos = pos
+        if pos < length && input.[pos] = quote then
+            pos <- pos + 1
+        state.Pos <- pos
+        if endPos <= start then ""
+        else input.Substring(start, endPos - start)
+    else
+        let sb = System.Text.StringBuilder()
+        if pos > start then
+            sb.Append(input, start, pos - start) |> ignore
+        while pos < length && input.[pos] <> quote && input.[pos] <> '\n' && input.[pos] <> '\r' && input.[pos] <> '\u000C' do
+            if input.[pos] = '\\' then
+                pos <- pos + 1
+                if pos + 1 < length && input.[pos] = '\r' && input.[pos + 1] = '\n' then pos <- pos + 2
+                elif pos < length && (input.[pos] = '\n' || input.[pos] = '\r' || input.[pos] = '\u000C') then pos <- pos + 1
+                elif pos < length then pos <- readEscape input pos sb
+            else
+                sb.Append(input.[pos]) |> ignore
+                pos <- pos + 1
+        // Consume the closing quote only if we actually stopped on it; a newline (bad-string) or
+        // EOF is left in place so the next token resumes correctly.
+        if pos < length && input.[pos] = quote then
+            pos <- pos + 1
+        state.Pos <- pos
+        sb.ToString()
 
 let private readUrl (state: LexerState) start =
     // Enter at the opening parenthesis; retain the URL token's exact source for CSSOM.
@@ -938,7 +966,7 @@ let private tokenizeResizeArray (input: string) =
     tokens
 
 let private tokenizeArray (input: string) =
-    tokenizeResizeArray input |> Seq.toArray
+    (tokenizeResizeArray input).ToArray()
 
 let tokenize (input: string) =
     tokenizeResizeArray input |> List.ofSeq
@@ -4524,53 +4552,57 @@ and private parseRuleAllowNesting state : Rule * StyleSheetItem list =
     skipWS state
     expect state TRBrace
     let outer = { Rule.Selectors = selectors; Rule.Declarations = decls }
-    // Serialize the outer selectors to a string for `&` substitution.
-    let outerSelectorString =
-        selectors
-        |> List.map serializeSelector
-        |> String.concat ", "
-    let substituteAmp (s: string) =
-        // Replace standalone `&` with the outer selector. We don't handle the
-        // edge case of `&-suffix` (would need word-boundary parsing).
-        s.Replace("&", outerSelectorString)
-    let parseSubstituted (s: string) =
-        try
-            let tokens = tokenize s
-            let st = create tokens
-            let sels = parseSelectorList st
-            sels
-        with
-        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
-        | _ -> []
-    // Lift nested at-rules and nested selector rules to top-level items.
-    let liftedItems =
-        nested |> List.collect (fun item ->
-            match item with
-            | MediaRule mr ->
-                let wrapped =
-                    mr.Items |> List.map (fun inner ->
-                        match inner with
-                        | NormalRule r -> NormalRule { r with Selectors = selectors }
-                        | NestedSelectorRule (selStr, innerDecls) ->
-                            let subst = substituteAmp selStr
-                            NormalRule { Selectors = parseSubstituted subst; Declarations = innerDecls }
-                        | other -> other)
-                [MediaRule { mr with Items = wrapped }]
-            | SupportsRule sr ->
-                let wrapped =
-                    sr.Items |> List.map (fun inner ->
-                        match inner with
-                        | NormalRule r -> NormalRule { r with Selectors = selectors }
-                        | NestedSelectorRule (selStr, innerDecls) ->
-                            let subst = substituteAmp selStr
-                            NormalRule { Selectors = parseSubstituted subst; Declarations = innerDecls }
-                        | other -> other)
-                [SupportsRule { sr with Items = wrapped }]
-            | NestedSelectorRule (selStr, innerDecls) ->
-                let subst = substituteAmp selStr
-                [NormalRule { Selectors = parseSubstituted subst; Declarations = innerDecls }]
-            | other -> [other])
-    (outer, liftedItems)
+    if List.isEmpty nested then
+        (outer, [])
+    else
+        // Serialize the outer selectors to a string for `&` substitution.
+        let outerSelectorString =
+            lazy (
+                selectors
+                |> List.map serializeSelector
+                |> String.concat ", ")
+        let substituteAmp (s: string) =
+            // Replace standalone `&` with the outer selector. We don't handle the
+            // edge case of `&-suffix` (would need word-boundary parsing).
+            s.Replace("&", outerSelectorString.Value)
+        let parseSubstituted (s: string) =
+            try
+                let tokens = tokenize s
+                let st = create tokens
+                let sels = parseSelectorList st
+                sels
+            with
+            | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+            | _ -> []
+        // Lift nested at-rules and nested selector rules to top-level items.
+        let liftedItems =
+            nested |> List.collect (fun item ->
+                match item with
+                | MediaRule mr ->
+                    let wrapped =
+                        mr.Items |> List.map (fun inner ->
+                            match inner with
+                            | NormalRule r -> NormalRule { r with Selectors = selectors }
+                            | NestedSelectorRule (selStr, innerDecls) ->
+                                let subst = substituteAmp selStr
+                                NormalRule { Selectors = parseSubstituted subst; Declarations = innerDecls }
+                            | other -> other)
+                    [MediaRule { mr with Items = wrapped }]
+                | SupportsRule sr ->
+                    let wrapped =
+                        sr.Items |> List.map (fun inner ->
+                            match inner with
+                            | NormalRule r -> NormalRule { r with Selectors = selectors }
+                            | NestedSelectorRule (selStr, innerDecls) ->
+                                let subst = substituteAmp selStr
+                                NormalRule { Selectors = parseSubstituted subst; Declarations = innerDecls }
+                            | other -> other)
+                    [SupportsRule { sr with Items = wrapped }]
+                | NestedSelectorRule (selStr, innerDecls) ->
+                    let subst = substituteAmp selStr
+                    [NormalRule { Selectors = parseSubstituted subst; Declarations = innerDecls }]
+                | other -> [other])
+        (outer, liftedItems)
 
 /// Serialize a Selector back to a CSS string (round-tripping for `&` substitution).
 and private serializeSelector (sel: Selector) : string =

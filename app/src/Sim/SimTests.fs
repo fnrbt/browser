@@ -6898,6 +6898,143 @@ let private testContainerTypePreservesDescendantLayoutCache () =
         passed, sprintf "w1=%.1f pass2Hits=%d pass2Computed=%d w3=%.1f" w1 s2.cacheHits s2.layoutsComputed w3
     )
 
+let private testSharedBaseStyleAcrossDistinctShadowRoots () =
+    test "IncrementalLayout: shared base <style> across distinct shadow roots applies host and inner rules" (fun () ->
+        let html =
+            """<html><head><style>body { margin: 0; }</style></head><body>
+                <x-a id="ha"></x-a>
+                <x-b id="hb"></x-b>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
+        let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+            | _ -> n.children |> List.tryPick (findId id)
+        let baseCss = ":host { display: block; } .inner { width: 120px; height: 24px; }"
+        let attach (host: Browser.MutableDom.DomNode) (compCss: string) (innerId: string) =
+            let sr = Browser.MutableDom.createShadowRoot factory host "open"
+            let s1 = Browser.MutableDom.createElement factory "style" []
+            Browser.MutableDom.appendChild s1 (Browser.MutableDom.createText factory baseCss)
+            let s2 = Browser.MutableDom.createElement factory "style" []
+            Browser.MutableDom.appendChild s2 (Browser.MutableDom.createText factory compCss)
+            let inner = Browser.MutableDom.createElement factory "div" [("id", innerId); ("class", "inner")]
+            Browser.MutableDom.appendChild sr s1
+            Browser.MutableDom.appendChild sr s2
+            Browser.MutableDom.appendChild sr inner
+            Browser.MutableDom.attachShadowRoot host sr
+            inner
+        let innerA = attach (findId "ha" root).Value ":host { padding-top: 10px; } .inner { height: 30px; }" "ia"
+        let innerB = attach (findId "hb" root).Value ":host { padding-top: 20px; } .inner { width: 80px; }" "ib"
+        let stats = Browser.IncrementalLayout.createStats()
+        let (box, _, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty stats
+        let rec findBoxId id (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.nodeId = id then Some b else b.children |> List.tryPick (findBoxId id)
+        let boxA = findBoxId innerA.id box
+        let boxB = findBoxId innerB.id box
+        let ok =
+            match boxA, boxB with
+            | Some a, Some b ->
+                abs (a.width - 120.0) < 0.1 && abs (a.height - 30.0) < 0.1 && abs (a.y - 10.0) < 0.1 &&
+                abs (b.width - 80.0) < 0.1 && abs (b.height - 24.0) < 0.1 && abs (b.y - 20.0) < 0.1
+            | _ -> false
+        ok, sprintf "boxA=%A boxB=%A" (boxA |> Option.map (fun x -> x.width, x.height, x.y)) (boxB |> Option.map (fun x -> x.width, x.height, x.y))
+    )
+
+let private testAbsoluteChildInsideFlexItemLaidOutOncePerPass () =
+    test "IncrementalLayout: position:absolute subtree inside flex item memoizes via FlexFinalMemo" (fun () ->
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                .row { display: flex; flex-direction: row; }
+                .item { position: relative; width: 200px; height: 120px; }
+                .abs { position: absolute; left: 10px; top: 15px; width: 90px; height: 50px; }
+            </style></head><body>
+                <div class="row"><div class="row"><div class="item">
+                    <div id="abs" class="abs"><div><div><span><span><span>deep</span></span></span></div></div></div>
+                    <div style="width: 150px; height: 40px;">flow</div>
+                </div></div></div>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
+        let stats = Browser.IncrementalLayout.createStats()
+        let (box, _, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty stats
+        let rec findAbs (parentX: float) (parentY: float) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let ax = parentX + b.x
+            let ay = parentY + b.y
+            if b.attrs.TryFind "id" = Some "abs" then Some (b, ax, ay)
+            else b.children |> List.tryPick (findAbs ax ay)
+        let absRes = findAbs 0.0 0.0 box
+        let ok =
+            match absRes with
+            | Some (b, ax, ay) ->
+                abs (ax - 10.0) < 0.1 && abs (ay - 15.0) < 0.1 && abs (b.width - 90.0) < 0.1 && abs (b.height - 50.0) < 0.1
+                && stats.layoutsComputed < 30
+            | None -> false
+        ok, sprintf "layoutsComputed=%d cacheHits=%d abs=%A" stats.layoutsComputed stats.cacheHits (absRes |> Option.map (fun (b, x, y) -> b.width, b.height, x, y))
+    )
+
+let private testStaticDescendantHitsCacheWhenContainerPositionedSizeChanges () =
+    test "IncrementalLayout: static subtree hits cache when container height changes while absolute sibling updates" (fun () ->
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                .outer { position: relative; width: 300px; height: 200px; }
+                .static-wrap { width: 200px; }
+                .abs-half { position: absolute; right: 0; bottom: 0; width: 50px; height: 50%; }
+            </style></head><body>
+                <div id="outer" class="outer">
+                    <div id="wrap" class="static-wrap">
+                        <div id="deep1"><div><div><div id="deep2">Static text</div></div></div></div>
+                    </div>
+                    <div id="abs" class="abs-half"></div>
+                </div>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
+        let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+            | _ -> n.children |> List.tryPick (findId id)
+        let outer = (findId "outer" root).Value
+        let deep1 = (findId "deep1" root).Value
+        let stats1 = Browser.IncrementalLayout.createStats()
+        let (_, cache1, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty stats1
+        Browser.MutableDom.setAttribute outer "style" "height: 400px"
+        let stats2 = Browser.IncrementalLayout.createStats()
+        let (box2, _, _, _) =
+            Browser.IncrementalLayout.layoutViewportPass
+                Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults cache1 stats2
+        let rec findBoxId id (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.nodeId = id then Some b else b.children |> List.tryPick (findBoxId id)
+        let rec findBoxAttrId id (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (findBoxAttrId id)
+        let deep1Box = findBoxId deep1.id box2
+        let absBox = findBoxAttrId "abs" box2
+        let ok =
+            match deep1Box, absBox with
+            | Some db, Some ab ->
+                not db.recomputed && abs (ab.height - 200.0) < 0.1 && abs (ab.y - 200.0) < 0.1
+            | _ -> false
+        ok, sprintf "deep1Recomputed=%A absH=%A absY=%A layouts2=%d hits2=%d"
+            (deep1Box |> Option.map (fun b -> b.recomputed))
+            (absBox |> Option.map (fun b -> b.height))
+            (absBox |> Option.map (fun b -> b.y))
+            stats2.layoutsComputed stats2.cacheHits
+    )
+
 let private testSlottedGridItemMemoizesFlexMeasurement () =
     test "IncrementalLayout: slotted grid item inside nested flex rows reuses FlexMeasurements" (fun () ->
         let html =
@@ -11128,6 +11265,9 @@ let runAll () =
     testInternStyleKeyDistinguishesCustomPropsAndSharesIdentical()
     testContainerTypePreservesDescendantLayoutCache()
     testSlottedGridItemMemoizesFlexMeasurement()
+    testSharedBaseStyleAcrossDistinctShadowRoots()
+    testAbsoluteChildInsideFlexItemLaidOutOncePerPass()
+    testStaticDescendantHitsCacheWhenContainerPositionedSizeChanges()
     testHostSlottedCombinatorAndSpinnerHide()
     testAspectRatioMaxHeightThroughDisplayContents()
     testMissingFamilySkippedAheadOfWebFont()
