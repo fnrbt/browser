@@ -19,7 +19,7 @@ exception private ImportThrew
 [<Struct>]
 type private Invocation =
     | Direct of backing: struct (nativeint * int) voption
-    | Importing of refresh: (unit -> struct (nativeint * int) voption) * dispatch: (int -> int32[] -> int64)
+    | Importing of refresh: (unit -> struct (nativeint * int) voption) * dispatch: (int -> int64[] -> int64)
 
 /// One asynchronous compilation (WebAssembly.compile, instantiate and their
 /// streaming forms): the bytes are copied on the page's thread when it starts,
@@ -86,6 +86,22 @@ let private compileQueue = lazy (
     thread.Start()
     queue)
 
+let private resultKindCode = function
+    | ValueNone -> 0
+    | ValueSome WasmEngine.Ast.I32 -> 1
+    | ValueSome WasmEngine.Ast.F64 -> 2
+    | ValueSome WasmEngine.Ast.I64 -> 3
+    | ValueSome WasmEngine.Ast.F32 -> 4
+
+let private paramTypeCode (signature: WasmEngine.WasmIR.CallableSignature) (index: int) =
+    if uint index >= uint signature.Arity then -1
+    else
+        let bit = 1u <<< index
+        if (signature.I64ParameterMask &&& bit) <> 0u then 1
+        elif (signature.F32ParameterMask &&& bit) <> 0u then 2
+        elif (signature.F64ParameterMask &&& bit) <> 0u then 3
+        else 0
+
 /// Kept in the existing browser world checkpoint, never in JS or a process-wide handle table.
 type Realm(serial: int) =
     // Engines set no such counts. This realm keeps every module and instance
@@ -97,7 +113,7 @@ type Realm(serial: int) =
     let instances = ResizeArray<struct (ValidatedInstance * bool)>()
     // The native instance keeps this relay, never a JS value. An export binds it
     // only while Invoke is on the stack; nested entries restore the outer call.
-    let mutable dispatchImport : int -> int32[] -> int64 = fun _ _ -> invalidOp "No active Wasm import call"
+    let mutable dispatchImport : int -> int64[] -> int64 = fun _ _ -> invalidOp "No active Wasm import call"
     let import index args = dispatchImport index args
     let mutable lastResult = 0L
     let mutable disposed = false
@@ -264,21 +280,21 @@ type Realm(serial: int) =
             let compiled = modules.[id - 1]
             if not (isPending id (initialCost compiled)) || compiled.ExportedMemoryBytes.IsSome <> backing.IsSome then 0
             else
-                let hasImports = compiled.ImportCount <> 0
+                let hasCallback = compiled.ImportCount <> 0 || compiled.UsesExportedMemoryGrow
                 let instance =
                     try
                         Some(
                             match backing with
-                            | ValueSome(struct (words, length)) when hasImports -> compiled.Instantiate(words, length, import)
+                            | ValueSome(struct (words, length)) when hasCallback -> compiled.Instantiate(words, length, import)
                             | ValueSome(struct (words, length)) -> compiled.Instantiate(words, length)
-                            | ValueNone when hasImports -> compiled.Instantiate(import)
+                            | ValueNone when hasCallback -> compiled.Instantiate(import)
                             | ValueNone -> compiled.Instantiate())
                     with :? OutOfMemoryException -> None
                 // -3: the system refused the memory reservation (a RangeError in JS).
                 match instance with
                 | None -> -3
                 | Some instance ->
-                    instances.Add(struct (instance, hasImports))
+                    instances.Add(struct (instance, hasCallback))
                     if backing.IsNone then reservedAddressSpace <- reservedAddressSpace + compiled.OwnedMemoryBytes
                     commitReservation 0L
                     instances.Count
@@ -310,6 +326,19 @@ type Realm(serial: int) =
         if disposed || id <= 0 || id > modules.Count then -1
         else modules.[id - 1].ImportCount
 
+    member internal _.UsesExportedMemoryGrow(id: int) =
+        if disposed || id <= 0 || id > modules.Count then -1
+        elif modules.[id - 1].UsesExportedMemoryGrow then 1
+        else 0
+
+    member internal this.ExportSignature(id: int, index: int) =
+        let signature = (this.BorrowedInstance id).CallableSignature index
+        signature.Arity * 8 + resultKindCode signature.Result
+
+    member internal this.SelectedParamType(id: int, paramIndex: int) =
+        let signature = (this.BorrowedInstance id).CallableSignature selectedEntry
+        paramTypeCode signature paramIndex
+
     member internal _.ImportField(id: int, field: int) =
         if disposed || id <= 0 || id > modules.Count || field < 0 then -1
         else
@@ -317,21 +346,14 @@ type Realm(serial: int) =
             let index = selectedEntry
             if index >= compiled.ImportCount then -1
             else
-                let struct (namespaceName, name, arity, resultType) = compiled.ImportAt index
+                let struct (namespaceName, name, signature) = compiled.ImportAt index
                 match field with
                 | 0 -> namespaceName.Length
                 | 1 -> name.Length
-                | 2 ->
-                    let kind =
-                        match resultType with
-                        | ValueNone -> 0
-                        | ValueSome WasmEngine.Ast.I32 -> 1
-                        | ValueSome WasmEngine.Ast.F64 -> 2
-                        | _ -> invalidOp "Invalid Wasm import result type"
-                    arity * 4 + kind
+                | 2 -> signature.Arity * 8 + resultKindCode signature.Result
                 | n when n - 3 < namespaceName.Length -> int namespaceName.[n - 3]
                 | n when n - 3 - namespaceName.Length < name.Length -> int name.[n - 3 - namespaceName.Length]
-                | _ -> -1
+                | n -> paramTypeCode signature (n - 3 - namespaceName.Length - name.Length)
 
     member _.ExportCount(id: int) =
         if disposed || id <= 0 || id > modules.Count then -1
@@ -364,7 +386,7 @@ type Realm(serial: int) =
             let struct (instance, hasImports) = instances.[id - 1]
             let signature = instance.CallableSignature fn
             let mask = signature.F64ParameterMask ||| signature.I64ParameterMask
-            let wide = System.Numerics.BitOperations.PopCount(uint32 mask)
+            let wide = System.Numerics.BitOperations.PopCount(mask)
             if arguments.Length <> 3 + 2 * (signature.Arity + wide) then
                 invalidArg (nameof arguments) "Incorrect Wasm invocation packet length"
             let argv = if signature.Arity = 0 then Array.empty else Array.zeroCreate<int64> signature.Arity
@@ -373,7 +395,9 @@ type Realm(serial: int) =
             for i = 0 to argv.Length - 1 do
                 let low = word p
                 p <- p + 2
-                if mask &&& (1 <<< i) = 0 then argv.[i] <- int64 low
+                let bit = 1u <<< i
+                if (mask &&& bit) = 0u then
+                    argv.[i] <- if (signature.F32ParameterMask &&& bit) <> 0u then int64 (uint32 low) else int64 low
                 else
                     argv.[i] <- int64 (uint32 low) ||| (int64 (word p) <<< 32)
                     p <- p + 2
@@ -556,7 +580,7 @@ let private activationAddress (value: int64) =
     if not (isArray v) then invalidArg "activation" "Expected a Wasm import activation"
     let addr = nativeint (heapAbsolute v)
     let header = uint32 (Marshal.ReadInt32 addr)
-    if header >>> 16 <> 41u || ((header >>> 8) &&& 255u) <> 0x42u then
+    if header >>> 16 <> 137u || ((header >>> 8) &&& 255u) <> 0x42u then
         invalidArg "activation" "Invalid Wasm import activation"
     addr
 
@@ -578,17 +602,18 @@ let private invokeImported (realm: Realm) (entry: CompiledFuncWithHeap) id text 
                 if liveValue (hidden slots Slot.wasmMemoryOwner) <> owner then
                     invalidArg "buffer" "Unbranded Wasm memory buffer"
                 ValueSome(rawBacking (hidden slots Slot.arrayBufferData))
-        let dispatch index (args: int32[]) =
+        let dispatch index (args: int64[]) =
             let addr = activation ()
             let fn = liveValue (Marshal.ReadInt32(holderSlot addr 1))
-            if not (isFunction fn) || args.Length > 16 then invalidOp "Invalid Wasm import dispatch"
+            if not (isFunction fn) || args.Length > 32 then invalidOp "Invalid Wasm import dispatch"
             let set index value = Marshal.WriteInt32(holderSlot addr index, mkSmi value)
             set 3 index
             set 4 args.Length
             set 5 -2 // Only the dispatcher can publish a result or a pending JS exception.
             for i = 0 to args.Length - 1 do
-                set (9 + 2 * i) (args.[i] &&& 65535)
-                set (10 + 2 * i) (int (uint32 args.[i] >>> 16))
+                let bits = uint64 args.[i]
+                for j = 0 to 3 do
+                    set (9 + 4 * i + j) (int ((bits >>> (16 * j)) &&& 65535UL))
             // Re-enter on this thread, with the outer JS spill chain still
             // linked. A top-level runWithHeap would reset it and run microtasks.
             Ctx.writeCtx64 scratch (int64 fn)
@@ -722,7 +747,7 @@ and private commandCore entry (op: int64) (a: int64) (b: int64) : int64 =
             | 3 -> int64 (realm.ExportCount(smi a))
             | 4 -> int64 (realm.ExportField(smi a, smi b))
             | 5 ->
-                match boundedString (3 + 4 * 16) b with
+                match boundedString (3 + 4 * 32) b with
                 | Some text when text.Length >= 3 ->
                     let id = int text.[0]
                     if realm.HasImports id then int64 (invokeImported realm entry id text a)
@@ -737,13 +762,7 @@ and private commandCore entry (op: int64) (a: int64) (b: int64) : int64 =
             | 11 -> int64 ((realm.BorrowedInstance(smi a)).TableFunction(smi b) + 1)
             | 12 ->
                 let index = smi b
-                let signature = (realm.BorrowedInstance(smi a)).CallableSignature(if index < 0 then ~~~index else index)
-                if index < 0 then int64 signature.I64ParameterMask
-                else
-                    let result = if signature.Result = ValueSome WasmEngine.Ast.I64 then 3 elif signature.ReturnsI32 then 1 else 0
-                    // Bit 23 distinguishes wide signatures from every supported import.
-                    let wide = if signature.I64ParameterMask <> 0 then 1 <<< 23 else 0
-                    int64 (wide ||| (signature.F64ParameterMask <<< 7) ||| (signature.Arity <<< 2) ||| result)
+                if index < 0 then -1L else int64 (realm.ExportSignature(smi a, index))
             | 13 -> int64 (realm.ImportCount(smi a))
             | 14 -> int64 (realm.ImportField(smi a, smi b))
             | 15 -> realm.EndMemoryReservation(); 0L
@@ -751,6 +770,8 @@ and private commandCore entry (op: int64) (a: int64) (b: int64) : int64 =
             | 17 -> int64 (realm.PollCompile(smi a, smi b))
             | 18 -> int64 (realm.LastErrorField(smi a))
             | 19 -> int64 (realm.SelectEntry(smi a))
+            | 20 -> int64 (realm.SelectedParamType(smi a, smi b))
+            | 21 -> int64 (realm.UsesExportedMemoryGrow(smi a))
             | _ -> -1L
         | _ -> -1L
     with

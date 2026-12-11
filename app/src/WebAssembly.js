@@ -9,6 +9,9 @@
     var asUint = BigInt.asUintN;
     var NativeArrayBuffer = ArrayBuffer, bufferPrototype = ArrayBuffer.prototype;
     var NativeDataView = DataView;
+    var readFloat32 = NativeDataView.prototype.getFloat32;
+    var readFloat64 = NativeDataView.prototype.getFloat64;
+    var writeFloat32 = NativeDataView.prototype.setFloat32;
     var writeFloat64 = NativeDataView.prototype.setFloat64;
     // Shared only between fully coerced numbers: no user code runs between
     // writing the bits and reading the four lanes, even on a nested import.
@@ -105,8 +108,15 @@
         for (var i = 0; i < count; i++) {
             command(19, i, 0);
             var m = command(14,id,0), n = command(14,id,1);
-            var group = fieldString(14,id,3,m), name = fieldString(14,id,3+m,n), signature = command(14,id,2);
-            add(i, group, name, signature);
+            var group = fieldString(14,id,3,m), name = fieldString(14,id,3+m,n), meta = command(14,id,2);
+            var arity = meta >>> 3, resKind = meta & 7, pTypes = [], sigKey = resKind + ':';
+            var pBase = 3 + m + n;
+            for (var p = 0; p < arity; p++) {
+                var pt = command(14, id, pBase + p);
+                pTypes[p] = pt;
+                sigKey += pt;
+            }
+            add(i, group, name, sigKey, resKind, pTypes);
         }
     }
     Module.imports = function (module) {
@@ -138,29 +148,43 @@
         var state = memoryState(this);
         return state[state[2]];
     }, configurable: true, enumerable: true});
+    function growMemory(state, count, shouldThrow) {
+        // Only pass exact, positive-range Smis (or zero) through the native command.
+        var pages = count > 268435455 ? -1 : command(8, state[1], count | 0);
+        if (pages < 0) {
+            if (shouldThrow) throw new RangeErrorObject('Maximum WebAssembly memory size exceeded');
+            return -1;
+        }
+        var previousPages = -1;
+        try {
+            var current = state[2], old = state[current], next = makeBuffer(pages * 65536, state);
+            if (state[state[2]] !== old) {
+                if (shouldThrow) throw new RangeErrorObject('WebAssembly memory changed during growth');
+                return -1;
+            }
+            var pending = 7 - current;
+            state[pending] = next;
+            previousPages = command(9, old, next);
+            if (previousPages < 0) {
+                state[pending] = null;
+                if (shouldThrow) throw new RangeErrorObject('Could not grow WebAssembly memory');
+                return -1;
+            }
+        } catch (error) {
+            if (shouldThrow) throw error;
+            return -1;
+        } finally {
+            command(15, 0, 0);
+        }
+        return previousPages;
+    }
     define(memoryPrototype, 'grow', {value: function grow(delta) {
         var state = memoryState(this);
         // EnforceRange for Wasm page counts checks the number *before* truncation.
         // ToNumber can run user code, even another grow: read the buffer afterward.
         var count = +delta;
         if (!(count >= 0 && count <= 4294967295)) throw new TypeErrorObject('Invalid WebAssembly page count');
-        // Only pass exact, positive-range Smis (or zero) through the native command.
-        var pages = count > 268435455 ? -1 : command(8, state[1], count | 0);
-        if (pages < 0) throw new RangeErrorObject('Maximum WebAssembly memory size exceeded');
-        try {
-            var current = state[2], old = state[current], next = makeBuffer(pages * 65536, state);
-            if (state[state[2]] !== old) throw new RangeErrorObject('WebAssembly memory changed during growth');
-            var pending = 7 - current;
-            state[pending] = next;
-            var previousPages = command(9, old, next);
-            if (previousPages < 0) {
-                state[pending] = null;
-                throw new RangeErrorObject('Could not grow WebAssembly memory');
-            }
-        } finally {
-            command(15, 0, 0);
-        }
-        return previousPages;
+        return growMemory(state, count, true);
     }, writable: true, configurable: true, enumerable: true});
 
     // Fixed funcref tables come only from instances. No JS mutation API is installed.
@@ -188,8 +212,8 @@
     // Native writes only Smis to this fixed dense packet; references stay traced.
     // Copy the arguments before calling user code: a nested dispatch reuses the packet.
     function linkImports(id, imports, count, exposed) {
-        var functions = create(null), resultKinds = create(null), needsFloat = false;
-        importEntries(id, count, function (i, group, name, signature) {
+        var functions = create(null), resultKinds = create(null), paramTypes = create(null), needsFloat = false;
+        importEntries(id, count, function (i, group, name, sigKey, resKind, pTypes) {
             var namespace = imports[group];
             if (namespace === null || (typeof namespace !== 'object' && typeof namespace !== 'function'))
                 throw new TypeErrorObject('Expected a WebAssembly import namespace');
@@ -197,24 +221,59 @@
             if (typeof fn !== 'function') throw new LinkError('Expected a callable WebAssembly import');
             var known = apply(get, functionTypes, [fn]);
             if (known !== undefined) {
-                if (known !== signature) throw new LinkError('Incompatible WebAssembly function import');
+                if (known !== sigKey) throw new LinkError('Incompatible WebAssembly function import');
                 exposed[i] = fn;
             }
             functions[i] = fn;
-            resultKinds[i] = signature & 3;
-            if ((signature & 3) === 2) needsFloat = true;
+            resultKinds[i] = resKind;
+            paramTypes[i] = pTypes;
+            if (resKind === 2 || resKind === 4) needsFloat = true;
+            for (var p = 0; p < pTypes.length; p++) {
+                if (pTypes[p] >= 2) needsFloat = true;
+            }
         });
         var scratch = needsFloat ? floatView() : undefined;
         // Holder, dispatch, exception, import index, argc; four little-endian
-        // 16-bit result lanes; then two lanes per i32 argument (at most 16).
+        // 16-bit result lanes; then four lanes per argument (at most 32).
         var packet = [undefined,undefined,undefined,0,0,0,0,0,0,
+                      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
                       0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
                       0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
         packet[1] = function () {
             try {
-                var target = packet[3], argc = packet[4], args = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-                args.length = argc;
-                for (var i = 0; i < argc; i++) args[i] = packet[9+2*i] | (packet[10+2*i] << 16);
+                var target = packet[3], argc = packet[4];
+                if (target === -1) {
+                    var prev = growMemory(packet[0], ((packet[9] | (packet[10] << 16)) >>> 0), false);
+                    packet[5] = prev & 65535;
+                    packet[6] = prev >>> 16;
+                    packet[7] = 0;
+                    packet[8] = 0;
+                    return;
+                }
+                var args = [], pTypes = paramTypes[target];
+                for (var i = 0; i < argc; i++) {
+                    var b = 9 + 4 * i, pt = pTypes[i];
+                    if (pt === 1) {
+                        args[i] = $js_bigint_i64_from_lanes(packet[b], packet[b + 1], packet[b + 2], packet[b + 3]);
+                    } else if (pt === 2) {
+                        $js_dataview_set_uint16(scratch, 0, packet[b], true);
+                        $js_dataview_set_uint16(scratch, 2, packet[b + 1], true);
+                        args[i] = apply(readFloat32, scratch, [0, true]);
+                    } else if (pt === 3) {
+                        $js_dataview_set_uint16(scratch, 0, packet[b], true);
+                        $js_dataview_set_uint16(scratch, 2, packet[b + 1], true);
+                        $js_dataview_set_uint16(scratch, 4, packet[b + 2], true);
+                        $js_dataview_set_uint16(scratch, 6, packet[b + 3], true);
+                        args[i] = apply(readFloat64, scratch, [0, true]);
+                    } else {
+                        args[i] = packet[b] | (packet[b + 1] << 16);
+                    }
+                }
                 var result = apply(functions[target], undefined, args);
                 var kind = resultKinds[target];
                 if (kind === 2) {
@@ -223,7 +282,18 @@
                     var number = +result;
                     apply(writeFloat64, scratch, [0, number, true]);
                     for (var j = 0; j < 4; j++)
-                        packet[5+j] = $js_dataview_get_uint16(scratch, 2*j, true);
+                        packet[5 + j] = $js_dataview_get_uint16(scratch, 2 * j, true);
+                } else if (kind === 4) {
+                    var number32 = +result;
+                    apply(writeFloat32, scratch, [0, number32, true]);
+                    packet[5] = $js_dataview_get_uint16(scratch, 0, true);
+                    packet[6] = $js_dataview_get_uint16(scratch, 2, true);
+                    packet[7] = 0;
+                    packet[8] = 0;
+                } else if (kind === 3) {
+                    var bits = asUint(64, result);
+                    for (var j = 0; j < 4; j++)
+                        packet[5 + j] = $js_bigint_lane(bits, j);
                 } else {
                     var value = kind === 1 ? (+result % 4294967296) | 0 : 0;
                     packet[5] = value & 65535;
@@ -239,21 +309,28 @@
         return packet;
     }
 
-    function makeExport(handle, index, signature, state, packet) {
-        var arity = (signature >>> 2) & 31, f64Mask = (signature >>> 7) & 65535;
-        var i64Mask = signature & (1 << 23) ? command(12, handle, ~index) : 0;
-        var scratch = f64Mask ? floatView() : undefined;
+    function makeExport(handle, index, resKind, pTypes, state, packet) {
+        var arity = pTypes.length, needsFloat = resKind === 2 || resKind === 4;
+        for (var i = 0; i < arity; i++) {
+            if (pTypes[i] >= 2) needsFloat = true;
+        }
+        var scratch = needsFloat ? floatView() : undefined;
         return function () {
             var encoded = fromCharCode(handle, index & 65535, index >>> 16);
             for (var i = 0; i < arity; i++) {
-                if ((i64Mask & (1 << i)) !== 0) {
+                var pt = pTypes[i];
+                if (pt === 1) {
                     var bits = asUint(64, arguments[i]);
                     encoded += fromCharCode($js_bigint_lane(bits, 0), $js_bigint_lane(bits, 1),
                                             $js_bigint_lane(bits, 2), $js_bigint_lane(bits, 3));
                     continue;
                 }
                 var number = +arguments[i];
-                if ((f64Mask & (1 << i)) !== 0) {
+                if (pt === 2) {
+                    apply(writeFloat32, scratch, [0, number, true]);
+                    encoded += fromCharCode($js_dataview_get_uint16(scratch, 0, true),
+                                            $js_dataview_get_uint16(scratch, 2, true));
+                } else if (pt === 3) {
                     apply(writeFloat64, scratch, [0, number, true]);
                     encoded += fromCharCode($js_dataview_get_uint16(scratch, 0, true),
                                             $js_dataview_get_uint16(scratch, 2, true),
@@ -282,9 +359,21 @@
             // Engines report a Wasm stack overflow as a RangeError.
             if (low === -11) throw new RangeErrorObject('Maximum call stack size exceeded');
             if (low < 0) throw new RuntimeError('WebAssembly export failed');
-            if ((signature & 3) === 1) return (command(6, 1, 0) << 16) | low;
-            if ((signature & 3) === 3)
+            if (resKind === 1) return (command(6, 1, 0) << 16) | low;
+            if (resKind === 2) {
+                $js_dataview_set_uint16(scratch, 0, low, true);
+                $js_dataview_set_uint16(scratch, 2, command(6, 1, 0), true);
+                $js_dataview_set_uint16(scratch, 4, command(6, 2, 0), true);
+                $js_dataview_set_uint16(scratch, 6, command(6, 3, 0), true);
+                return apply(readFloat64, scratch, [0, true]);
+            }
+            if (resKind === 3)
                 return $js_bigint_i64_from_lanes(low, command(6, 1, 0), command(6, 2, 0), command(6, 3, 0));
+            if (resKind === 4) {
+                $js_dataview_set_uint16(scratch, 0, low, true);
+                $js_dataview_set_uint16(scratch, 2, command(6, 1, 0), true);
+                return apply(readFloat32, scratch, [0, true]);
+            }
         };
     }
     function Instance(module, imports) {
@@ -292,10 +381,12 @@
         var id = moduleHandle(module);
         if (imports !== undefined && (imports === null || (typeof imports !== 'object' && typeof imports !== 'function')))
             throw new TypeError('Expected an imports object');
-        var count = command(13,id,0), packet, functions = create(null);
+        var count = command(13,id,0), usesExportedGrow = command(21, id, 0) === 1, packet, functions = create(null);
         if (count > 0) {
             if (imports === undefined) throw new TypeErrorObject('Expected a WebAssembly imports object');
             packet = linkImports(id, imports, count, functions);
+        } else if (usesExportedGrow) {
+            packet = linkImports(id, undefined, 0, functions);
         }
         var size = command(7, id, 0), buffer, memory, state;
         if (size < -1) throw new RangeErrorObject('WebAssembly.Instance(): Out of memory: Cannot allocate Wasm memory for new instance');
@@ -324,10 +415,18 @@
         function resolveFunction(index) {
             var fn = functions[index];
             if (fn === undefined) {
-                var signature = command(12, handle, index);
-                if (signature < 0) throw new RuntimeError('Could not read WebAssembly function signature');
-                fn = makeExport(handle, index, signature, state, packet);
-                apply(set, functionTypes, [fn, signature]);
+                var meta = command(12, handle, index);
+                if (meta < 0) throw new RuntimeError('Could not read WebAssembly function signature');
+                var arity = meta >>> 3, resKind = meta & 7, pTypes = [], sigKey = resKind + ':';
+                command(19, index, 0);
+                for (var p = 0; p < arity; p++) {
+                    var pt = command(20, handle, p);
+                    if (pt < 0) throw new RuntimeError('Could not read WebAssembly parameter type');
+                    pTypes[p] = pt;
+                    sigKey += pt;
+                }
+                fn = makeExport(handle, index, resKind, pTypes, state, packet);
+                apply(set, functionTypes, [fn, sigKey]);
                 functions[index] = fn;
             }
             return fn;

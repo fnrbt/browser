@@ -704,12 +704,8 @@
         check('memory: one past the declared max returns -1',
             dg.grow(1) === -1 && dg.size() === 3 && dg.ld32(0) === 0x0badf00d);
 
-        // The same well-typed instruction sequence with an exported memory:
-        // keeping the grow result makes the function type-correct, so the
-        // module is structurally valid and WebAssembly.validate (isValidBinary)
-        // accepts it. Module construction applies the native admission rule and
-        // must fail specifically for exported memory.grow, not for malformed
-        // code or a dropped result.
+        // Exported memory.grow updates the instance's JS-backed buffer, detaches
+        // the previous ArrayBuffer, preserves prior bytes, and enforces max.
         var exportedGrowBytes = stateModule([tGet, tI], [0, 1],
             [cat(memSize), cat(lg(0), memGrow)],
             {memory: {min: 1, max: 4},
@@ -717,11 +713,18 @@
                  {name: 'size', index: 0}, {name: 'grow', index: 1}]});
         check('memory: exported-grow fixture is structurally valid',
             WebAssembly.validate(exportedGrowBytes) === true);
-        var exportedGrowError = refused(function () {
-            new WebAssembly.Module(exportedGrowBytes);
-        });
-        check('memory: exported grow is a CompileError at admission',
-            exportedGrowError instanceof WebAssembly.CompileError);
+        var exportedGrowMod = new WebAssembly.Module(exportedGrowBytes);
+        var exportedGrowInst = new WebAssembly.Instance(exportedGrowMod).exports;
+        var bufBeforeGrow = exportedGrowInst.m.buffer;
+        new Uint8Array(bufBeforeGrow)[42] = 0x7b;
+        check('memory: exported grow initial size', exportedGrowInst.size() === 1);
+        check('memory: exported grow returns prior count', exportedGrowInst.grow(1) === 1);
+        check('memory: exported grow updates size', exportedGrowInst.size() === 2);
+        check('memory: exported grow updates JS buffer length', exportedGrowInst.m.buffer.byteLength === 131072);
+        check('memory: exported grow detaches prior buffer', bufBeforeGrow.byteLength === 0);
+        check('memory: exported grow preserves written bytes', new Uint8Array(exportedGrowInst.m.buffer)[42] === 0x7b);
+        check('memory: exported grow past declared max returns -1', exportedGrowInst.grow(3) === -1);
+        check('memory: failed exported grow keeps size', exportedGrowInst.size() === 2);
 
         // ---- Zero-page memory: every access traps, the instance survives ----
         // The zero-length funcref table rides on this existing zero-page
@@ -1021,6 +1024,28 @@
             table: {min: 1}, elements: [], exports: [{name: 'f', index: 0}]});
         check('reachable wide indirect compiles',
             new WebAssembly.Module(tblReachableWide) instanceof WebAssembly.Module);
+
+        // Mixed all-MVP-type boundary check: f32/f64/i64/i32 import & export
+        // parameters and f32/f64 results across the JS boundary.
+        var boundaryBytes = new Uint8Array(cat(
+            [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+            section(1, [0x02, 0x60, 0x04, 0x7f, 0x7d, 0x7c, 0x7e, 0x01, 0x7d,
+                            0x60, 0x03, 0x7d, 0x7c, 0x7e, 0x01, 0x7c]),
+            section(2, cat([0x01], nameBytes('e'), nameBytes('mix'), [0x00, 0x00])),
+            section(3, [0x01, 0x01]),
+            section(7, cat([0x01], nameBytes('callMix'), [0x00, 0x01])),
+            section(10, [0x01, 0x0d, 0x00, 0x41, 0x07, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0x10, 0x00, 0xbb, 0x0b])));
+        var sawMixArgs = false;
+        var mixInst = new WebAssembly.Instance(new WebAssembly.Module(boundaryBytes), {
+            e: {
+                mix: function (a, b, d, j) {
+                    sawMixArgs = (a === 7 && b === 1.5 && d === 2.25 && j === 1234567890123n);
+                    return 3.25;
+                }
+            }
+        }).exports;
+        check('mixed MVP import/export call returns f64 from f32 import',
+            mixInst.callMix(1.5, 2.25, 1234567890123n) === 3.25 && sawMixArgs);
 
         report('WASM TIER PASS ' + tier);
     } catch (error) { failed(error); }
