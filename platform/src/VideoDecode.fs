@@ -301,12 +301,16 @@ let setExternalClock enabled =
 /// Sub-realtime stepped virtual wall clock for software composited recording.
 let setVirtualClock enabled =
     lock sessionsLock (fun () ->
+        for s in sessions.Values do
+            if s.State = Playing then
+                s.PositionUs <- max (positionUs s) s.FramePtsUs
+            elif s.Frame.IsSome then
+                s.PositionUs <- max s.PositionUs s.FramePtsUs
         virtualClockEnabled <- enabled
         virtualClockUs <- 0L
         let wallNow = nowUs()
         for s in sessions.Values do
             s.PlayStartWallUs <- if enabled then 0L else wallNow
-            s.NextDuePtsUs <- -1L
         Monitor.PulseAll(sessionsLock))
 
 let advanceVirtualClock (deltaUs: int64) : bool =
@@ -607,6 +611,7 @@ let private waitUntil (s: VideoSession) (source: DirectSource) ptsUs =
             if remaining <= 0L then due <- true
             else Monitor.Wait(sessionsLock) |> ignore
         else
+            s.NextDuePtsUs <- ptsUs
             let remaining = ptsUs - (s.PositionUs + nowUs() - s.PlayStartWallUs)
             if remaining <= 0L then due <- true
             else Monitor.Wait(sessionsLock, int ((remaining + 999L) / 1000L)) |> ignore
@@ -652,7 +657,7 @@ let private buildDecodeArgs (source: DirectSource) (decodeFps: int) (media: Vide
                        "-stats_mux_pre"; "pipe:2"; "-stats_mux_pre_fmt"; "{tb} {pts}" ] else []) @
     [ "-threads"; "1"; "-pix_fmt"; "bgra"; "-c:v"; "rawvideo"; "-f"; "rawvideo"; "pipe:1" ]
 
-let private readDecodeFrames (decodeFps: int) (s: VideoSession) (source: DirectSource) (media: VideoInfo) (deadline: CancellationTokenSource) (output: Stream) (errors: StreamReader) =
+let private readDecodeFrames (decodeFps: int) (s: VideoSession) (source: DirectSource) (media: VideoInfo) (ptsOffsetUs: int64) (isContinuation: bool) (deadline: CancellationTokenSource) (output: Stream) (errors: StreamReader) =
     let w, h = media.FrameWidth, media.FrameHeight
     let capture = source.UseSourceCadence
     let mutable next = 0
@@ -668,32 +673,38 @@ let private readDecodeFrames (decodeFps: int) (s: VideoSession) (source: DirectS
                 if capture then readSourcePts errors
                 else ValueSome (int64 next * usPerSecond / int64 decodeFps)
             match pts with
-            | ValueSome ptsUs ->
-                if ptsUs < lastPts || ptsUs >= int64 maxSeconds * usPerSecond then
+            | ValueSome rawPtsUs ->
+                if rawPtsUs < lastPts || rawPtsUs >= int64 maxSeconds * usPerSecond then
                     invalidOp "Invalid decoded video timestamp"
                 let pixels = GC.AllocateUninitializedArray<uint32>(w * h)
-                if readPixels output pixels then ValueSome (struct (ptsUs, pixels))
+                if readPixels output pixels then ValueSome (struct (rawPtsUs, pixels))
                 elif capture then invalidOp "Missing decoded video pixels"
                 else ValueNone
             | ValueNone -> ValueNone)
         more <- decoded.IsSome
         match decoded with
         | ValueNone -> ()
-        | ValueSome (struct (ptsUs, pixels)) ->
-            if next > 0 then lastInterval <- ptsUs - lastPts
-            lastPts <- ptsUs
+        | ValueSome (struct (rawPtsUs, pixels)) ->
+            if next > 0 then lastInterval <- rawPtsUs - lastPts
+            lastPts <- rawPtsUs
+            let ptsUs = ptsOffsetUs + rawPtsUs
             let published = lock sessionsLock (fun () ->
                 let first = s.Frame.IsNone
-                // Initial preload is free; a loop's first frame uses a grant.
-                if s.Removed || (not first && (next <> 0 || source.ExternallyClocked) && not (waitUntil s source ptsUs)) then false
+                // Initial preload is free; continuations and later frames follow the clock.
+                if s.Removed || (not first && (isContinuation || next <> 0 || source.ExternallyClocked) && not (waitUntil s source ptsUs)) then false
                 else
                     if next = 0 then
                         s.Width <- media.Width
                         s.Height <- media.Height
-                        s.DurationUs <- media.DurationUs
-                        s.PositionUs <- 0L
-                        s.PlayStartWallUs <- nowUs()
-                        s.State <- if source.WantsPlay then Playing else Paused
+                        if not isContinuation then
+                            s.DurationUs <-
+                                if source.Stream.IsSome then max s.DurationUs media.DurationUs
+                                else media.DurationUs
+                            s.PositionUs <- 0L
+                            s.PlayStartWallUs <- nowUs()
+                            s.State <- if source.WantsPlay then Playing else Paused
+                    if source.Stream.IsSome && ptsUs > s.DurationUs then
+                        s.DurationUs <- ptsUs
                     if source.ExternallyClocked then s.PositionUs <- ptsUs
                     source.StepPending <- false
                     s.Serial <- s.Serial + 1L
@@ -711,39 +722,18 @@ let private readDecodeFrames (decodeFps: int) (s: VideoSession) (source: DirectS
             else source.Closed.Token.ThrowIfCancellationRequested()
             next <- next + 1
     if next = 0 then invalidOp "Missing video frames"
-    if capture then
-        let struct (n, d) = media.Rate
-        let interval = if lastInterval > 0L then lastInterval elif n > 0 then usPerSecond * int64 d / int64 n else 1L
-        lastPts + interval
-    else int64 next * usPerSecond / int64 decodeFps
+    let passDurationUs =
+        if capture then
+            let struct (n, d) = media.Rate
+            let interval = if lastInterval > 0L then lastInterval elif n > 0 then usPerSecond * int64 d / int64 n else 1L
+            lastPts + interval
+        else int64 next * usPerSecond / int64 decodeFps
+    ptsOffsetUs + passDurationUs
 
 let private decodePass limit executable (s: VideoSession) (source: DirectSource) data count (media: VideoInfo) =
     let fps = lock sessionsLock decodeCadenceFps
     let args = buildDecodeArgs source fps media
-    withHelper limit executable args source.Closed.Token data count source.UseSourceCadence (readDecodeFrames fps s source media)
-
-let private decodeStreamPass limit executable (s: VideoSession) (source: DirectSource) (stream: StreamBuffer) (media: VideoInfo) =
-    let fps = lock sessionsLock decodeCadenceFps
-    let args = buildDecodeArgs source fps media
-    let feedInput (writer: StreamWriter) =
-        let mutable sent = 0
-        let mutable running = true
-        while running do
-            let nextChunk = lock sessionsLock (fun () ->
-                while not s.Removed && not source.Closed.IsCancellationRequested && sent >= stream.Chunks.Count && not s.StreamDone do
-                    Monitor.Wait(sessionsLock) |> ignore
-                if s.Removed || source.Closed.IsCancellationRequested then None
-                elif sent < stream.Chunks.Count then
-                    let chunk = stream.Chunks.[sent]
-                    sent <- sent + 1
-                    Some chunk
-                else None)
-            match nextChunk with
-            | Some chunk ->
-                writer.BaseStream.Write(chunk, 0, chunk.Length)
-                writer.BaseStream.Flush()
-            | None -> running <- false
-    withHelperProcess limit executable args source.Closed.Token source.UseSourceCadence feedInput (readDecodeFrames fps s source media)
+    withHelper limit executable args source.Closed.Token data count source.UseSourceCadence (readDecodeFrames fps s source media 0L false)
 
 let private concatChunks (chunks: byte[][]) =
     let total = chunks |> Array.sumBy Array.length
@@ -755,7 +745,7 @@ let private concatChunks (chunks: byte[][]) =
             off <- off + c.Length
     buf
 
-let private mp4Probeable (buf: byte[]) =
+let private mp4BoxFlags (buf: byte[]) =
     let mutable off = 0
     let mutable seenMoov = false
     let mutable seenMedia = false
@@ -778,7 +768,15 @@ let private mp4Probeable (buf: byte[]) =
             elif (b4 = byte 'm' && b5 = byte 'o' && b6 = byte 'o' && b7 = byte 'f')
                  || (b4 = byte 'm' && b5 = byte 'd' && b6 = byte 'a' && b7 = byte 't') then seenMedia <- true
             off <- off + boxLen
+    struct (seenMoov, seenMedia)
+
+let private mp4Probeable (buf: byte[]) =
+    let struct (seenMoov, seenMedia) = mp4BoxFlags buf
     seenMoov && seenMedia
+
+let private mp4ChunkHasMediaBox (buf: byte[]) =
+    let struct (_, seenMedia) = mp4BoxFlags buf
+    seenMedia
 
 let private webmHasCluster (buf: byte[]) =
     let mutable found = false
@@ -790,9 +788,58 @@ let private webmHasCluster (buf: byte[]) =
         i <- i + 1
     found
 
+let private mp4ChunkTagIs (chunk: byte[]) (tag: string) =
+    chunk.Length >= 8
+    && chunk.[4] = byte tag.[0] && chunk.[5] = byte tag.[1]
+    && chunk.[6] = byte tag.[2] && chunk.[7] = byte tag.[3]
+
+let private isStreamInitChunk container seenMedia (chunk: byte[]) =
+    match container with
+    | Mp4 -> mp4ChunkTagIs chunk "ftyp" || (seenMedia && mp4ChunkTagIs chunk "moov")
+    | WebM -> isWebM chunk chunk.Length
+    | MpegTs -> false
+
+let private chunkHasMedia container (chunk: byte[]) =
+    match container with
+    | Mp4 -> mp4ChunkHasMediaBox chunk
+    | WebM -> webmHasCluster chunk
+    | MpegTs -> chunk.Length > 0
+
+let private decodeStreamPass limit executable (s: VideoSession) (source: DirectSource) (stream: StreamBuffer) container (media: VideoInfo) startIdx ptsOffsetUs isContinuation =
+    let fps = lock sessionsLock decodeCadenceFps
+    let args = buildDecodeArgs source fps media
+    let mutable nextInitIdx : int option = None
+    let feedInput (writer: StreamWriter) =
+        let mutable sent = startIdx
+        let mutable seenMedia = false
+        let mutable running = true
+        while running do
+            let nextChunk = lock sessionsLock (fun () ->
+                while not s.Removed && not source.Closed.IsCancellationRequested && sent >= stream.Chunks.Count && not s.StreamDone do
+                    Monitor.Wait(sessionsLock) |> ignore
+                if s.Removed || source.Closed.IsCancellationRequested then None
+                elif sent < stream.Chunks.Count then
+                    let chunk = stream.Chunks.[sent]
+                    if sent > startIdx && isStreamInitChunk container seenMedia chunk then
+                        nextInitIdx <- Some sent
+                        None
+                    else
+                        if chunkHasMedia container chunk then seenMedia <- true
+                        sent <- sent + 1
+                        Some chunk
+                else None)
+            match nextChunk with
+            | Some chunk ->
+                writer.BaseStream.Write(chunk, 0, chunk.Length)
+                writer.BaseStream.Flush()
+            | None -> running <- false
+    let decodedEndUs =
+        withHelperProcess limit executable args source.Closed.Token source.UseSourceCadence feedInput (readDecodeFrames fps s source media ptsOffsetUs isContinuation)
+    struct (decodedEndUs, nextInitIdx)
+
 let private finishPlaybackLoop (s: VideoSession) (source: DirectSource) decodedUs =
     let ended = lock sessionsLock (fun () ->
-        let duration = if s.DurationUs > 0L then s.DurationUs else decodedUs
+        let duration = max s.DurationUs decodedUs
         s.DurationUs <- duration
         if not (waitUntil s source duration) then
             s.NextDuePtsUs <- -1L
@@ -836,41 +883,93 @@ let private runDirect limit prober decoder (s: VideoSession) (source: DirectSour
     finally
         lock sessionsLock (fun () -> liveWorkers <- liveWorkers - 1)
 
+let private tryPrepareStreamSegment (chunks: byte[][]) (segmentStartIdx: int) (doneFlag: bool) =
+    if segmentStartIdx >= chunks.Length then
+        if doneFlag then Choice1Of3 None else Choice2Of3 false
+    else
+        let firstBuf = chunks.[segmentStartIdx]
+        let detected =
+            match detectContainer firstBuf firstBuf.Length with
+            | Some c -> Some c
+            | None ->
+                let merged = concatChunks chunks.[segmentStartIdx..]
+                match detectContainer merged merged.Length with
+                | None when doneFlag || merged.Length >= 377 -> invalidOp "Unsupported stream container"
+                | c -> c
+        match detected with
+        | None -> Choice2Of3 false
+        | Some container ->
+            let mutable seenMedia = chunkHasMedia container firstBuf
+            let mutable endIdx = chunks.Length
+            let mutable i = segmentStartIdx + 1
+            while i < chunks.Length && endIdx = chunks.Length do
+                if isStreamInitChunk container seenMedia chunks.[i] then endIdx <- i
+                else
+                    if chunkHasMedia container chunks.[i] then seenMedia <- true
+                    i <- i + 1
+            let buf = concatChunks chunks.[segmentStartIdx .. endIdx - 1]
+            let hasMedia =
+                match container with
+                | Mp4 -> mp4Probeable buf
+                | WebM -> webmHasCluster buf
+                | MpegTs -> buf.Length >= 1880
+            if endIdx < chunks.Length && not hasMedia then Choice3Of3 endIdx
+            elif hasMedia then Choice1Of3 (Some (container, buf))
+            elif doneFlag then Choice1Of3 None
+            else Choice2Of3 false
+
 let private runStream limit prober decoder (s: VideoSession) (source: DirectSource) (stream: StreamBuffer) =
     try
         try
-            let mutable probeReady = None
-            while probeReady.IsNone && not s.Removed && not source.Closed.IsCancellationRequested do
-                let snapshot = lock sessionsLock (fun () ->
-                    while not s.Removed && not source.Closed.IsCancellationRequested && stream.TotalBytes = 0L && not s.StreamDone do
-                        Monitor.Wait(sessionsLock) |> ignore
-                    if s.Removed || source.Closed.IsCancellationRequested then None
-                    elif stream.TotalBytes = 0L && s.StreamDone then Some ([||], true)
-                    else Some (stream.Chunks.ToArray(), s.StreamDone))
-                match snapshot with
-                | None -> probeReady <- Some None
-                | Some (chunks, doneFlag) ->
-                    if chunks.Length = 0 && doneFlag then
-                        probeReady <- Some None
-                    else
-                        let buf = concatChunks chunks
-                        match detectContainer buf buf.Length with
-                        | Some Mp4 when doneFlag || mp4Probeable buf -> probeReady <- Some (Some (Mp4, buf))
-                        | Some WebM when doneFlag || webmHasCluster buf -> probeReady <- Some (Some (WebM, buf))
-                        | Some MpegTs when doneFlag || buf.Length >= 1880 -> probeReady <- Some (Some (MpegTs, buf))
-                        | None when doneFlag || buf.Length >= 377 -> invalidOp "Unsupported stream container"
-                        | _ ->
+            let mutable segmentStartIdx = 0
+            let mutable ptsOffsetUs = 0L
+            let mutable isContinuation = false
+            let mutable lastEndedUs = 0L
+            let mutable replay = true
+            while replay && not s.Removed && not source.Closed.IsCancellationRequested do
+                let mutable probeReady = None
+                while probeReady.IsNone && not s.Removed && not source.Closed.IsCancellationRequested do
+                    let snapshot = lock sessionsLock (fun () ->
+                        while not s.Removed && not source.Closed.IsCancellationRequested && segmentStartIdx >= stream.Chunks.Count && not s.StreamDone do
+                            Monitor.Wait(sessionsLock) |> ignore
+                        if s.Removed || source.Closed.IsCancellationRequested then None
+                        elif segmentStartIdx >= stream.Chunks.Count && s.StreamDone then Some ([||], true)
+                        else Some (stream.Chunks.ToArray(), s.StreamDone))
+                    match snapshot with
+                    | None -> probeReady <- Some None
+                    | Some (chunks, doneFlag) ->
+                        match tryPrepareStreamSegment chunks segmentStartIdx doneFlag with
+                        | Choice1Of3 ready -> probeReady <- Some ready
+                        | Choice3Of3 nextStart -> segmentStartIdx <- nextStart
+                        | Choice2Of3 _ ->
                             lock sessionsLock (fun () ->
                                 if not s.Removed && not source.Closed.IsCancellationRequested && stream.Chunks.Count = chunks.Length && s.StreamDone = doneFlag then
                                     Monitor.Wait(sessionsLock) |> ignore)
-            match probeReady with
-            | Some (Some (container, probeBuf)) ->
-                let media = probe limit prober source.Closed.Token container probeBuf probeBuf.Length source.UseSourceCadence
-                let mutable replay = true
-                while replay do
-                    let decodedUs = decodeStreamPass limit decoder s source stream media
-                    replay <- finishPlaybackLoop s source decodedUs
-            | _ -> ()
+                match probeReady with
+                | Some (Some (container, probeBuf)) ->
+                    let media = probe limit prober source.Closed.Token container probeBuf probeBuf.Length source.UseSourceCadence
+                    let struct (decodedUs, nextInitIdx) = decodeStreamPass limit decoder s source stream container media segmentStartIdx ptsOffsetUs isContinuation
+                    lastEndedUs <- decodedUs
+                    match nextInitIdx with
+                    | Some nextIdx ->
+                        segmentStartIdx <- nextIdx
+                        ptsOffsetUs <- decodedUs
+                        isContinuation <- true
+                    | None ->
+                        replay <- finishPlaybackLoop s source decodedUs
+                        if replay then
+                            segmentStartIdx <- 0
+                            ptsOffsetUs <- 0L
+                            isContinuation <- false
+                | _ ->
+                    if isContinuation then
+                        replay <- finishPlaybackLoop s source lastEndedUs
+                        if replay then
+                            segmentStartIdx <- 0
+                            ptsOffsetUs <- 0L
+                            isContinuation <- false
+                    else
+                        replay <- false
         with ex ->
             let failed = lock sessionsLock (fun () ->
                 if s.Removed then false

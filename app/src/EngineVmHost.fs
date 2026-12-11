@@ -483,6 +483,9 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
         resource.IsMse <- true
         resource.NetworkState <- 2
         resource.DecoderSession <- mediaServices.Attach(mseId, id, notifications.Signal)
+        if resource.DecoderSession <> 0 then
+            if resource.Loop then Platform.VideoDecode.setLoop resource.DecoderSession true
+            if resource.WantsPlay then Platform.VideoDecode.play resource.DecoderSession
     member internal this.UnloadMedia(id: int) =
         this.ResetMedia(this.GetMedia id)
     member internal this.PollMedia(id: int) =

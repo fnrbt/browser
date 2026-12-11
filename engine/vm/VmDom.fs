@@ -797,6 +797,7 @@ let createOperations (ctx: Context) : JsValue =
     add "mediaPlay" 1 (fun args -> ctx.MediaPlay (element ctx args 0); doneValue ())
     add "mediaPause" 1 (fun args -> ctx.MediaPause (element ctx args 0); doneValue ())
     add "mediaMseAttach" 2 (fun args -> ctx.MediaMseAttach (element ctx args 0) (JsInterop.toInt (arg args 1)); doneValue ())
+    add "mediaLoop" 2 (fun args -> ctx.MediaLoop (element ctx args 0) (JsInterop.toBoolean (arg args 1)); doneValue ())
     table
 
 /// Install hooks after the runtime surface has supplied initializeNode and record. Attribute

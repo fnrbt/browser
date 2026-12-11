@@ -5016,6 +5016,81 @@ let private testMediaSourceStreamingH264Only () =
         reportPassed && painted >= 1000, sprintf "%s painted=%d" reportText painted
     )
 
+let private h264AbrInit128x96B64 =
+    "AAAAHGZ0eXBpc281AAACAGlzbzVpc282bXA0MQAAAu1tb292AAAAbG12aGQAAAAAAAAAAAAAAAAAAAPoAAAAAAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAB8HRyYWsAAABcdGtoZAAAAAMAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAEAAAAAAgAAAAGAAAAAAAYxtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAADAAAAAAAFXEAAAAAAAtaGRscgAAAAAAAAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAE3bWluZgAAABR2bWhkAAAAAQAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAAA93N0YmwAAACrc3RzZAAAAAAAAAABAAAAm2F2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAgABgAEgAAABIAAAAAAAAAAEVTGF2YzYyLjExLjEwMCBsaWJ4MjY0AAAAAAAAAAAAAAAY//8AAAA1YXZjQwFkAAr/4QAYZ2QACqzZQg2wEQAAAwABAAADADAPEiWWAQAGaOvjyyLA/fj4AAAAABBwYXNwAAAAAQAAAAEAAAAQc3R0cwAAAAAAAAAAAAAAEHN0c2MAAAAAAAAAAAAAABRzdHN6AAAAAAAAAAAAAAAAAAAAEHN0Y28AAAAAAAAAAAAAAChtdmV4AAAAIHRyZXgAAAAAAAAAAQAAAAEAAAAAAAAAAAAAAAAAAABhdWR0YQAAAFltZXRhAAAAAAAAACFoZGxyAAAAAAAAAABtZGlyYXBwbAAAAAAAAAAAAAAAACxpbHN0AAAAJKl0b28AAAAcZGF0YQAAAAEAAAAATGF2ZjYyLjMuMTAw"
+
+let private h264AbrMedia128x96B64 =
+    "AAAAyG1vb2YAAAAQbWZoZAAAAAAAAAABAAAAsHRyYWYAAAAcdGZoZAACADgAAAABAAACAAAAAtoBAQAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAAB4dHJ1bgAACgUAAAAMAAAA0AIAAAAAAALaAAAEAAAAAA8AAAoAAAAADAAABAAAAAAMAAAAAAAAAAwAAAIAAAAAFQAACgAAAAAOAAAEAAAAAAwAAAAAAAAADAAAAgAAAAAVAAAIAAAAAA4AAAIAAAAADAAAAgAAAAN/bWRhdAAAAqAGBf//nNxF6b3m2Ui3lizYINkj7u94MjY0IC0gY29yZSAxNjUgLSBILjI2NC9NUEVHLTQgQVZDIGNvZGVjIC0gQ29weWxlZnQgMjAwMy0yMDI1IC0gaHR0cDovL3d3dy52aWRlb2xhbi5vcmcveDI2NC5odG1sIC0gb3B0aW9uczogY2FiYWM9MCByZWY9MSBkZWJsb2NrPTE6MDowIGFuYWx5c2U9MHgzOjB4MTExIG1lPWhleCBzdWJtZT03IHBzeT0xIHBzeV9yZD0xLjAwOjAuMDAgbWl4ZWRfcmVmPTEgbWVfcmFuZ2U9MTYgY2hyb21hX21lPTEgdHJlbGxpcz0xIDh4OGRjdD0wIGNxbT0wIGRlYWR6b25lPTIxLDExIGZhc3RfcHNraXA9MSBjaHJvbWFfcXBfb2Zmc2V0PS0yIHRocmVhZHM9MiBsb29rYWhlYWRfdGhyZWFkcz0xIHNsaWNlZF90aHJlYWRzPTAgbnI9MCBkZWNpbWF0ZT0xIGludGVybGFjZWQ9MCBibHVyYXlfY29tcGF0PTAgY29uc3RyYWluZWRfaW50cmE9MCBiZnJhbWVzPTMgYl9weXJhbWlkPTIgYl9hZGFwdD0xIGJfYmlhcz0wIGRpcmVjdD0xIHdlaWdodGI9MSBvcGVuX2dvcD0wIHdlaWdodHA9MiBrZXlpbnQ9MjUwIGtleWludF9taW49MjQgc2NlbmVjdXQ9NDAgaW50cmFfcmVmcmVzaD0wIHJjX2xvb2thaGVhZD00MCByYz1jcmYgbWJ0cmVlPTEgY3JmPTIzLjAgcWNvbXA9MC42MCBxcG1pbj0wIHFwbWF4PTY5IHFwc3RlcD00IGlwX3JhdGlvPTEuNDAgYXE9MToxLjAwAIAAAAAyZYiEADv//uOr+BTYUFR0TMUo/oW0Y0/PFJds8hM3PunvDt790q81EsZWjiAARQBE11EAAAALQZokbEN//qeEA6YAAAAIQZ5CeIX/AVMAAAAIAZ5hdEK/AckAAAAIAZ5jakK/AckAAAARQZpoSahBaJlMCGf//p4QDYkAAAAKQZ6GRREsL/8BUwAAAAgBnqV0Qr8ByQAAAAgBnqdqQr8ByQAAABFBmqtJqEFsmUwIV//+OEAyYAAAAApBnslFFSwr/wHJAAAACAGe6mpCvwHJ"
+
+let private testMediaSourceAbrSwitchAndDurationOnly () =
+    test "MediaSource ABR rendition switch decodes across init boundaries and preserves duration" (fun () ->
+        resetBrowserTestReports()
+        let toJsBytes (b64: string) =
+            System.Convert.FromBase64String b64 |> Array.map string |> String.concat ","
+        let html = ("""<!doctype html><style>body{margin:0;background:white;}video{width:128px;height:128px;display:block;}</style>
+            <video id="v" muted playsinline></video>
+            <script>
+            var v = document.getElementById('v');
+            var init1 = new Uint8Array([__INIT1__]);
+            var media1 = new Uint8Array([__MEDIA1__]);
+            var init2 = new Uint8Array([__INIT2__]);
+            var media2 = new Uint8Array([__MEDIA2__]);
+            var ms = new MediaSource();
+            ms.addEventListener('sourceopen', function() {
+              ms.duration = 2.0;
+              var vsb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+              var windowInf = vsb.appendWindowEnd === Infinity;
+              var chunks = [init1, media1, init2, media2];
+              var idx = 0;
+              vsb.addEventListener('updateend', function() {
+                idx++;
+                if (idx < chunks.length) {
+                  vsb.appendBuffer(chunks[idx]);
+                } else {
+                  ms.endOfStream();
+                  v.play().catch(function(err) {
+                    __browserTestReport(1324, false, 'play-rejected=' + (err && err.name) + ':' + (err && err.message));
+                  });
+                  var ticks = 0;
+                  var timer = setInterval(function() {
+                    ticks++;
+                    if (v.error) {
+                      clearInterval(timer);
+                      __browserTestReport(1324, false, 'video-error=' + v.error.code + ':' + v.error.message);
+                      return;
+                    }
+                    if (v.videoWidth === 128 && v.videoHeight === 96) {
+                      clearInterval(timer);
+                      var durOk = v.duration >= 2.0;
+                      __browserTestReport(1324, windowInf && durOk,
+                        'windowInf=' + windowInf + ' dur=' + v.duration + ' size=' + v.videoWidth + 'x' + v.videoHeight);
+                    } else if (ticks > 120) {
+                      clearInterval(timer);
+                      __browserTestReport(1324, false,
+                        'timeout size=' + v.videoWidth + 'x' + v.videoHeight + ' dur=' + v.duration + ' ended=' + v.ended);
+                    }
+                  }, 25);
+                }
+              });
+              vsb.appendBuffer(chunks[0]);
+            });
+            v.src = URL.createObjectURL(ms);
+            </script>""")
+                       .Replace("__INIT1__", toJsBytes h264FragInitB64)
+                       .Replace("__MEDIA1__", toJsBytes h264FragMediaB64)
+                       .Replace("__INIT2__", toJsBytes h264AbrInit128x96B64)
+                       .Replace("__MEDIA2__", toJsBytes h264AbrMedia128x96B64)
+        OnVm.openPage 200 180 "https://example.test/mse-abr-switch" html
+        let reportPassed, reportText = waitForTestReport 1324 800
+        let mutable bluePainted = 0
+        for _ in 1 .. 10 do
+            if bluePainted < 1000 then
+                let fb = OnVm.contentFramebuffer ()
+                bluePainted <- max bluePainted (countColor fb 0 0 180 180 (Color.rgba 0uy 0uy 255uy 255uy) 35)
+                if bluePainted < 1000 then System.Threading.Thread.Sleep(25)
+        reportPassed && bluePainted >= 1000, sprintf "%s bluePainted=%d" reportText bluePainted
+    )
+
 let private testMediaElementDirectSrcErrorOnly () =
     test "HTMLMediaElement direct src reports an unsupported source" (fun () ->
         resetBrowserTestReports()
@@ -10839,6 +10914,7 @@ let runAll () =
     testMediaElementDirectH264Mp4Only()
     testMediaElementNativeHlsOnly()
     testMediaSourceStreamingH264Only()
+    testMediaSourceAbrSwitchAndDurationOnly()
 
     printfn ""
     printfn "--- Keyboard Shortcuts ---"
@@ -11243,6 +11319,7 @@ let runCallbackSurfaceOnly (name: string) =
     | "media-direct-h264" -> testMediaElementDirectH264Mp4Only()
     | "media-native-hls" -> testMediaElementNativeHlsOnly()
     | "mse-streaming-h264" -> testMediaSourceStreamingH264Only()
+    | "mse-abr-switch" -> testMediaSourceAbrSwitchAndDurationOnly()
     | "mse-play-before-attach" -> testMediaSourcePlayBeforeAttachDecodeOnly()
     | "mse-multi-video-isolation" -> testMediaSourceMultipleVideoIsolationOnly()
     | "mse-lifecycle-detach" -> testMediaSourceLifecycleDetachOnly()
@@ -11272,6 +11349,7 @@ let runCallbackSurfaceOnly (name: string) =
         testMediaElementDirectH264Mp4Only()
         testMediaElementNativeHlsOnly()
         testMediaSourceStreamingH264Only()
+        testMediaSourceAbrSwitchAndDurationOnly()
     | "bigint-compat" -> testBigIntCompatibilitySurfaceOnly()
     | "optional-call-receiver" -> testOptionalMethodCallReceiverOnly()
     | "sloppy-this" -> testSloppyPlainCallThisBindingOnly()

@@ -4863,6 +4863,13 @@ let runVideoPlaybackTest () =
                     color pixel title document.ConsoleDiagnostics
         waitForColor (Rbt.Renderer.Types.Color.rgb 255uy 0uy 0uy)
         waitForColor (Rbt.Renderer.Types.Color.rgb 0uy 0uy 255uy)
+        // Switching to virtual clock mid-playback must snapshot elapsed wall position rather than stalling behind FramePtsUs.
+        Platform.VideoDecode.setVirtualClock true
+        try
+            if not (Platform.VideoDecode.advanceVirtualClock 550_000L) then
+                failwith "Enabling virtual clock mid-playback reset playback position behind already-decoded frames"
+        finally
+            Platform.VideoDecode.setVirtualClock false
         waitForColor (Rbt.Renderer.Types.Color.rgb 255uy 0uy 0uy)
         document.NavigateJavascriptAsync("javascript:v.removeChild(document.getElementById('s'));v.load();document.title=String(v.offsetHeight);void 0") |> awaitTask
         let background = Rbt.Renderer.Types.Color.rgb 17uy 34uy 51uy

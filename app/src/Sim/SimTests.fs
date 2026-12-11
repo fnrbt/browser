@@ -5708,6 +5708,76 @@ let private testShadowSlotIncrementalLayoutAndCanonical () =
             (List.ofSeq failures) firstStats.matchReuses firstStats.layoutsComputed lightStats.layoutsComputed lightStats.cacheHits commentStats.layoutsComputed commentStats.cacheHits
     )
 
+let private testHostSlottedCombinatorAndSpinnerHide () =
+    test "shadow DOM :host(:not([loading])) ::slotted() hides and shows slotted element by host attribute" (fun () ->
+        let html =
+            """<html><head><style>body { margin: 0; }</style></head><body>
+                <x-ui id="ui"><div id="spin" slot="spinner" style="width:40px;height:40px"></div></x-ui>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
+        let ctx = Browser.Units.Context.defaults
+        let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+            | _ -> n.children |> List.tryPick (findId id)
+        let ui = (findId "ui" root).Value
+        let spin = (findId "spin" root).Value
+        let sr = Browser.MutableDom.createShadowRoot factory ui "open"
+        let styleEl = Browser.MutableDom.createElement factory "style" []
+        let styleText = Browser.MutableDom.createText factory ":host { display: block; } :host(:not([loading])) ::slotted([slot=spinner]) { display: none !important; }"
+        Browser.MutableDom.appendChild styleEl styleText
+        let slotEl = Browser.MutableDom.createElement factory "slot" [("name", "spinner")]
+        Browser.MutableDom.appendChild sr styleEl
+        Browser.MutableDom.appendChild sr slotEl
+        Browser.MutableDom.attachShadowRoot ui sr
+        let rec findBoxId id (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.nodeId = id then Some b else b.children |> List.tryPick (findBoxId id)
+        let layoutOnce () =
+            let stats = Browser.IncrementalLayout.createStats()
+            let (box, _, _, _) = Browser.IncrementalLayout.layoutRootOptimized root 400.0 300.0 sheet ctx Map.empty stats
+            findBoxId spin.id box
+        let hiddenBox = layoutOnce ()
+        Browser.MutableDom.setAttribute ui "loading" ""
+        let shownBox = layoutOnce ()
+        let hiddenOk =
+            match hiddenBox with
+            | None -> true
+            | Some b -> b.style.Display = Browser.Style.DisplayNone
+        let shownOk =
+            match shownBox with
+            | Some b -> b.height = 40.0
+            | None -> false
+        hiddenOk && shownOk, sprintf "hiddenOk=%b shownOk=%b" hiddenOk shownOk
+    )
+
+let private testAspectRatioMaxHeightThroughDisplayContents () =
+    test "aspect-ratio max-height clamps percentage height children through display: contents" (fun () ->
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                .outer { width: 400px; aspect-ratio: 1 / 1; max-height: 200px; overflow: hidden; }
+                .loader { display: contents; }
+                .inner { width: 100%; height: 100%; }
+            </style></head><body>
+                <div class="outer"><div class="loader"><div id="target" class="inner"></div></div></div>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
+        let ctx = Browser.Units.Context.defaults
+        let stats = Browser.IncrementalLayout.createStats()
+        let (box, _, _, _) = Browser.IncrementalLayout.layoutRootOptimized root 800.0 600.0 sheet ctx Map.empty stats
+        let rec findId id (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (findId id)
+        let target = findId "target" box
+        let ok = match target with Some b -> abs (b.height - 200.0) < 0.1 | None -> false
+        ok, sprintf "target=%A" (target |> Option.map (fun b -> b.width, b.height))
+    )
+
 let private testAutoTableCellCountsLeadingSpaceOfText () =
     test "auto table cell fits text that starts with a space, nothing clipped" (fun () ->
         // Hacker News: <td class="title" style="overflow:hidden"> lost the ")" after the site name.
@@ -9807,6 +9877,8 @@ let runAll () =
     testIncrementalLayoutMatchesFullLayout()
     testHasAttributeAnchorAndInnerTagFiltering()
     testShadowSlotIncrementalLayoutAndCanonical()
+    testHostSlottedCombinatorAndSpinnerHide()
+    testAspectRatioMaxHeightThroughDisplayContents()
     testMissingFamilySkippedAheadOfWebFont()
     testPaintUsesInlineAlignmentPositions()
     testPaintMultilinePseudoText()

@@ -840,7 +840,9 @@ module private DocumentJs =
           MediaMseAttach = fun node resource ->
               clearVideo doc node
               mediaCommand doc node 14 (fun w -> VmWire.writeInt w resource)
-          MediaLoop = fun node loop -> mediaQuery node.mediaResource 25 (fun w -> VmWire.writeBool w loop)
+          MediaLoop = fun node loop ->
+              if node.mediaResource <> 0 then
+                  mediaQuery node.mediaResource 25 (fun w -> VmWire.writeBool w loop)
           IdbQuery = fun write read -> DocumentRuntime.query (fun w -> w.Byte IdbWire.QueryTag; write w) read }
 
     let initialize doc =

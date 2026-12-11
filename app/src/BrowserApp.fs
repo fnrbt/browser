@@ -3386,17 +3386,15 @@ let run (argv: string array) longWasmTest coldWasm =
                 if not advanced then System.Threading.Tasks.Task.FromResult(utf8 "0")
                 else
                     let doneTcs = System.Threading.Tasks.TaskCompletionSource<byte[]>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
-                    state.DriverCompletions.Enqueue(fun () ->
-                        let pumpTask = pumpVmAsync state
-                        pumpTask.ContinueWith(Action<System.Threading.Tasks.Task>(fun finished ->
-                            state.DriverCompletions.Enqueue(fun () ->
-                                if finished.IsFaulted then
-                                    doneTcs.TrySetException(finished.Exception.GetBaseException()) |> ignore
-                                else
-                                    window.RequestRedraw()
-                                    window.SetTimeout(0, fun () -> doneTcs.TrySetResult(utf8 "1") |> ignore) |> ignore)
-                            state.WakeDriver()), System.Threading.Tasks.TaskScheduler.Default) |> ignore)
-                    state.WakeDriver()
+                    let pumpTask = pumpVmAsync state
+                    pumpTask.ContinueWith(Action<System.Threading.Tasks.Task>(fun finished ->
+                        state.DriverCompletions.Enqueue(fun () ->
+                            if finished.IsFaulted then
+                                doneTcs.TrySetException(finished.Exception.GetBaseException()) |> ignore
+                            else
+                                window.RequestRedraw()
+                                window.SetTimeout(0, fun () -> doneTcs.TrySetResult(utf8 "1") |> ignore) |> ignore)
+                        state.WakeDriver()), System.Threading.Tasks.TaskScheduler.Default) |> ignore
                     doneTcs.Task
             | _ -> invalidArg "clock" "Expected on, off, or positive microseconds")
     controlServer.NavigateHandler <- Some (fun nextUrl ->

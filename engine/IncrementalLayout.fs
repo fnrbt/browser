@@ -2455,15 +2455,23 @@ type private ShadowSheet =
       /// argument, the selector's specificity, the rule's declarations), in rule order.
       Slotted: (CssParser.Selector * CssParser.Selector * Cascade.Specificity * CssParser.Declaration list) list }
 
+let rec private trySplitSlotted = function
+    | CssParser.WithPseudoElement (prefix, CssParser.Slotted argument) -> Some (prefix, argument)
+    | CssParser.Combined (left, comb, right) ->
+        match trySplitSlotted right with
+        | Some (rightPrefix, argument) -> Some (CssParser.Combined (left, comb, rightPrefix), argument)
+        | None -> None
+    | _ -> None
+
 let private slottedRulesOf (sheet: StyleSheet) =
     sheet |> List.collect (fun item ->
         match item with
         | CssParser.NormalRule rule ->
             rule.Selectors |> List.choose (fun sel ->
-                match sel with
-                | CssParser.WithPseudoElement (prefix, CssParser.Slotted argument) ->
+                match trySplitSlotted sel with
+                | Some (prefix, argument) ->
                     Some (prefix, argument, Cascade.specificity sel, rule.Declarations)
-                | _ -> None)
+                | None -> None)
         | _ -> [])
 
 let private shadowSheetsByText = System.Collections.Generic.Dictionary<string, ShadowSheet>()
@@ -2762,10 +2770,33 @@ let rec private layoutNodeInContext canonical projection
                         if slotted.IsEmpty then state
                         else
                             let slotElem = toCascadeElement false slot
+                            let hostOpt =
+                                match shadowHostElements.TryGetValue root.id with
+                                | true, hostElem -> Some hostElem
+                                | _ -> None
+                            let rec shadowAncestors (cur: DomNode option) =
+                                match cur with
+                                | None -> []
+                                | Some n when obj.ReferenceEquals(n, root) -> Option.toList hostOpt
+                                | Some n ->
+                                    match n.kind with
+                                    | ElementNode _ -> toCascadeElement false n :: shadowAncestors n.parent
+                                    | _ -> shadowAncestors n.parent
+                            let slotMatchCtx : Cascade.MatchContext = {
+                                Cascade.Ancestors = shadowAncestors slot.parent
+                                Cascade.AncestorSiblingCtxs = []
+                                Cascade.PrecedingSiblings = []
+                                Cascade.FollowingSiblings = []
+                                Cascade.SiblingCtx = None
+                                Cascade.ChildCount = 0
+                                Cascade.IsRoot = false
+                                Cascade.HasFocusedDescendant = false
+                                Cascade.ShadowHost = hostOpt
+                            }
                             let rules =
                                 slotted |> List.choose (fun (prefix, argument, spec, decls) ->
                                     if Cascade.matches elem (Some node.interactiveState) siblingCtx (matchContext ()) argument
-                                       && Cascade.matches slotElem None None None prefix then Some (spec, decls)
+                                       && Cascade.matches slotElem None None (Some slotMatchCtx) prefix then Some (spec, decls)
                                     else None)
                             mergeShadowRules rules state
                     | None -> state) (style, computedMap)
@@ -2851,12 +2882,14 @@ let rec private layoutNodeInContext canonical projection
                 && ctx.QuirksMode = 1
                 && (match node.kind with | ElementNode (tag, _, _, _) -> tag = "html" | _ -> false)
                 && style.Height.IsNone
-            match assignedContentHeight, style.Height with
-            | ValueSome h, _ -> { c with ContainingHeight = Some h }
-            | _, None when forceQuirksRootBodyHeightBasis ->
-                { c with ContainingHeight = Some ctx.ViewportHeight }
-            | _, Some _ when c.ContainingHeight = style.Height -> c
-            | _, h -> { c with ContainingHeight = h }
+            if style.Display = Contents then c
+            else
+                match assignedContentHeight, style.Height with
+                | ValueSome h, _ -> { c with ContainingHeight = Some h }
+                | _, None when forceQuirksRootBodyHeightBasis ->
+                    { c with ContainingHeight = Some ctx.ViewportHeight }
+                | _, Some _ when c.ContainingHeight = style.Height -> c
+                | _, h -> { c with ContainingHeight = h }
 
         match node.kind with
         | CommentNode _ ->
@@ -3116,7 +3149,14 @@ let rec private layoutNodeInContext canonical projection
                 else
                     match style.Height, style.AspectRatio with
                     | None, Some (rw, rh) when rw > 0.0 && rh > 0.0 ->
-                        { childCtx with ContainingHeight = Some (ownWidth * rh / rw) }
+                        let rawH = ownWidth * rh / rw
+                        let paddingV = padding.Top + padding.Bottom
+                        let contentBound v =
+                            if style.BoxModel.BoxSizing = BorderBox then max 0.0 (v - borderV - paddingV) else v
+                        let clampedH =
+                            let h1 = match style.BoxModel.MaxHeight with Some maxH -> min rawH (contentBound maxH) | None -> rawH
+                            match style.BoxModel.MinHeight with Some minH -> max h1 (contentBound minH) | None -> h1
+                        { childCtx with ContainingHeight = Some clampedH }
                     | _ -> childCtx
 
             let childCtx =

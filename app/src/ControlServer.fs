@@ -148,24 +148,29 @@ type ControlServer() =
 
     member private this.Defer<'T>(cmdId: int, task: Task<'T>, encode: 'T -> byte[]) =
         if isNull (box task) then invalidOp "Control handler returned a null task"
-        pendingAsync <- true
-        task.ContinueWith(
-            Action<Task<'T>>(fun finished ->
-                let completion =
-                    if finished.IsCanceled then
-                        { CmdId = cmdId; Status = 1; Payload = Text.Encoding.UTF8.GetBytes("Command canceled") }
-                    elif finished.IsFaulted then
-                        let error = finished.Exception.GetBaseException()
-                        { CmdId = cmdId; Status = 1; Payload = Text.Encoding.UTF8.GetBytes(error.Message) }
-                    else
-                        try { CmdId = cmdId; Status = 0; Payload = encode finished.Result }
-                        with ex ->
-                            { CmdId = cmdId; Status = 1; Payload = Text.Encoding.UTF8.GetBytes(ex.Message) }
-                completions.Enqueue(completion)
-                this.WakeUi()),
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default) |> ignore
+        if task.IsCompletedSuccessfully then
+            try this.WriteResponse cmdId 0 (encode task.Result)
+            with ex ->
+                this.WriteResponse cmdId 1 (Text.Encoding.UTF8.GetBytes(ex.Message))
+        else
+            pendingAsync <- true
+            task.ContinueWith(
+                Action<Task<'T>>(fun finished ->
+                    let completion =
+                        if finished.IsCanceled then
+                            { CmdId = cmdId; Status = 1; Payload = Text.Encoding.UTF8.GetBytes("Command canceled") }
+                        elif finished.IsFaulted then
+                            let error = finished.Exception.GetBaseException()
+                            { CmdId = cmdId; Status = 1; Payload = Text.Encoding.UTF8.GetBytes(error.Message) }
+                        else
+                            try { CmdId = cmdId; Status = 0; Payload = encode finished.Result }
+                            with ex ->
+                                { CmdId = cmdId; Status = 1; Payload = Text.Encoding.UTF8.GetBytes(ex.Message) }
+                    completions.Enqueue(completion)
+                    this.WakeUi()),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default) |> ignore
 
     member private this.DeferUnit(cmdId: int, task: Task) =
         if isNull task then invalidOp "Control handler returned a null task"
