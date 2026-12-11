@@ -74,18 +74,59 @@ let private toGradientStops (stops: (float * DrawOp.Color) list) : R.GradientSto
 // SVG path cache
 // ============================================================================
 
-let private pathCache = System.Collections.Generic.Dictionary<string, R.PathSeg list>()
+let private pathCache = System.Collections.Generic.Dictionary<string, R.PathSeg list * (float * float * float * float) option>()
 let private pathCacheMaxEntries = 1024
 
-let private parseSvgPath (data: string) : R.PathSeg list =
+let private computePathBounds (segs: R.PathSeg list) : (float * float * float * float) option =
+    if List.isEmpty segs then None
+    else
+        let mutable minX = System.Double.PositiveInfinity
+        let mutable minY = System.Double.PositiveInfinity
+        let mutable maxX = System.Double.NegativeInfinity
+        let mutable maxY = System.Double.NegativeInfinity
+        let inline addPt x y =
+            if x < minX then minX <- x
+            if y < minY then minY <- y
+            if x > maxX then maxX <- x
+            if y > maxY then maxY <- y
+        let hasArc = segs |> List.exists (function R.ArcTo _ -> true | _ -> false)
+        if hasArc then
+            for contour in Rbt.Renderer.Raster.flattenPath segs do
+                for (x, y) in contour do
+                    addPt x y
+        else
+            for seg in segs do
+                match seg with
+                | R.MoveTo p | R.LineTo p -> addPt (float p.X) (float p.Y)
+                | R.QuadTo (cp, pt) ->
+                    addPt (float cp.X) (float cp.Y)
+                    addPt (float pt.X) (float pt.Y)
+                | R.CubicTo (cp1, cp2, pt) ->
+                    addPt (float cp1.X) (float cp1.Y)
+                    addPt (float cp2.X) (float cp2.Y)
+                    addPt (float pt.X) (float pt.Y)
+                | R.ArcTo (_, _, _, _, _, pt) -> addPt (float pt.X) (float pt.Y)
+                | R.Close -> ()
+        if System.Double.IsFinite minX && System.Double.IsFinite minY
+           && System.Double.IsFinite maxX && System.Double.IsFinite maxY
+           && maxX > minX && maxY > minY then
+            Some (minX, minY, maxX, maxY)
+        else
+            None
+
+let private parseSvgPathWithBounds (data: string) : R.PathSeg list * (float * float * float * float) option =
     match pathCache.TryGetValue(data) with
-    | true, segs -> segs
+    | true, cached -> cached
     | _ ->
         if pathCache.Count >= pathCacheMaxEntries then
             pathCache.Clear()
         let segs = Rbt.Renderer.SvgPath.parse data
-        pathCache.[data] <- segs
-        segs
+        let entry = (segs, computePathBounds segs)
+        pathCache.[data] <- entry
+        entry
+
+let private parseSvgPath (data: string) : R.PathSeg list =
+    fst (parseSvgPathWithBounds data)
 
 // ============================================================================
 // Fill rule conversion
@@ -210,9 +251,12 @@ let private toFilter (f: DrawOp.Filter) : R.Filter =
 type private CommandScope =
     | SavedState of RenderState
     | TransformGroup of R.Matrix3x2 * ResizeArray<Rbt.Renderer.Cmd>
-    | ClipGroup of R.PathSeg list * RenderState * ResizeArray<Rbt.Renderer.Cmd>
-    | MaskGroup of Rbt.Renderer.Cmd list * RenderState * ResizeArray<Rbt.Renderer.Cmd>
+    | ClipGroup of path: R.PathSeg list * bounds: (float * float * float * float) option * isRect: bool * empty: bool * saved: RenderState * parent: ResizeArray<Rbt.Renderer.Cmd>
+    | MaskGroup of mask: Rbt.Renderer.Cmd list * bounds: (float * float * float * float) option * saved: RenderState * parent: ResizeArray<Rbt.Renderer.Cmd>
     | FilterGroup of R.Filter list * ResizeArray<Rbt.Renderer.Cmd>
+
+let private hasNonAxisAlignedTransform (remaining: CommandScope list) =
+    remaining |> List.exists (function TransformGroup (m, _) -> m.M12 <> 0.0 || m.M21 <> 0.0 | _ -> false)
 
 /// Translate a list of DrawOps into a Rbt.Renderer.Cmd list
 let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
@@ -260,19 +304,42 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
             | SavedState saved :: rest ->
                 state <- saved
                 scopes <- rest
-            | ClipGroup (path, saved, parent) :: rest ->
-                parent.Add(Rbt.Renderer.Cmd.Clip(path, R.NonZero, List.ofSeq cmds))
+            | ClipGroup (path, bounds, isRect, empty, saved, parent) :: rest ->
+                if not empty && cmds.Count > 0 then
+                    let clipCmd = Rbt.Renderer.Cmd.Clip(path, R.NonZero, List.ofSeq cmds)
+                    if isRect then
+                        parent.Add(clipCmd)
+                    else
+                        match bounds with
+                        | Some (minX, minY, maxX, maxY) when not (hasNonAxisAlignedTransform rest) ->
+                            let bx = floor minX - 1.0
+                            let by = floor minY - 1.0
+                            let bw = ceil maxX + 1.0 - bx
+                            let bh = ceil maxY + 1.0 - by
+                            parent.Add(Rbt.Renderer.Cmd.Clip(rectPath bx by bw bh, R.NonZero, [ clipCmd ]))
+                        | _ ->
+                            parent.Add(clipCmd)
                 cmds <- parent
                 state <- saved
                 scopes <- rest
-            | MaskGroup (mask, saved, parent) :: rest ->
+            | MaskGroup (mask, bounds, saved, parent) :: rest ->
                 if not mask.IsEmpty && cmds.Count > 0 then
-                    parent.Add(Rbt.Renderer.Cmd.Mask(mask, List.ofSeq cmds))
+                    let maskCmd = Rbt.Renderer.Cmd.Mask(mask, List.ofSeq cmds)
+                    match bounds with
+                    | Some (minX, minY, maxX, maxY) when not (hasNonAxisAlignedTransform rest) ->
+                        let bx = floor minX - 1.0
+                        let by = floor minY - 1.0
+                        let bw = ceil maxX + 1.0 - bx
+                        let bh = ceil maxY + 1.0 - by
+                        parent.Add(Rbt.Renderer.Cmd.Clip(rectPath bx by bw bh, R.NonZero, [ maskCmd ]))
+                    | _ ->
+                        parent.Add(maskCmd)
                 cmds <- parent
                 state <- saved
                 scopes <- rest
             | FilterGroup (filters, parent) :: rest ->
-                parent.Add(Rbt.Renderer.Cmd.Filtered(filters, List.ofSeq cmds))
+                if cmds.Count > 0 then
+                    parent.Add(Rbt.Renderer.Cmd.Filtered(filters, List.ofSeq cmds))
                 cmds <- parent
                 scopes <- rest
             | _ -> ()
@@ -318,20 +385,38 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
             state.Opacity <- opacity
 
         | SaveClip(x, y, w, h) ->
-            push (ClipGroup (rectPath x y w h, copyState state, cmds))
+            push (ClipGroup (rectPath x y w h, None, true, (w <= 0.0 || h <= 0.0), copyState state, cmds))
 
         | SaveClipPath pathData ->
-            push (ClipGroup (parseSvgPath pathData, copyState state, cmds))
+            let path, bounds = parseSvgPathWithBounds pathData
+            push (ClipGroup (path, bounds, false, bounds.IsNone, copyState state, cmds))
 
         | SaveClipPathUnion paths ->
             // Mask the content once. These fills contribute only coverage; neither
             // their winding nor the target's opacity crosses between siblings.
+            let mutable unionBounds : (float * float * float * float) option = None
             let mask = paths |> List.map (fun p ->
-                let fill = Rbt.Renderer.Cmd.FillPath(parseSvgPath p.PathData, R.Solid R.Color.white, toFillRule p.Rule)
+                let segs, bounds = parseSvgPathWithBounds p.PathData
                 let a,b,c,d,e,f = p.Matrix
+                match bounds with
+                | Some (minX, minY, maxX, maxY) ->
+                    let x0, y0 = a * minX + c * minY + e, b * minX + d * minY + f
+                    let x1, y1 = a * maxX + c * minY + e, b * maxX + d * minY + f
+                    let x2, y2 = a * maxX + c * maxY + e, b * maxX + d * maxY + f
+                    let x3, y3 = a * minX + c * maxY + e, b * minX + d * maxY + f
+                    let bminX = min (min x0 x1) (min x2 x3)
+                    let bminY = min (min y0 y1) (min y2 y3)
+                    let bmaxX = max (max x0 x1) (max x2 x3)
+                    let bmaxY = max (max y0 y1) (max y2 y3)
+                    unionBounds <-
+                        match unionBounds with
+                        | None -> Some (bminX, bminY, bmaxX, bmaxY)
+                        | Some (u0, v0, u1, v1) -> Some (min u0 bminX, min v0 bminY, max u1 bmaxX, max v1 bmaxY)
+                | None -> ()
+                let fill = Rbt.Renderer.Cmd.FillPath(segs, R.Solid R.Color.white, toFillRule p.Rule)
                 let m: R.Matrix3x2 = { M11 = a; M12 = b; M21 = c; M22 = d; DX = e; DY = f }
                 if m = R.Matrix3x2.identity then fill else Rbt.Renderer.Cmd.Group(m, 1., [fill]))
-            push (MaskGroup (mask, copyState state, cmds))
+            push (MaskGroup (mask, unionBounds, copyState state, cmds))
 
         | DrawOp.FillRect(x, y, w, h) ->
             let color = applyOpacity state.Opacity state.FillColor

@@ -81,20 +81,31 @@ let private ticksToMs ticks =
 
 /// One preparation per source string and its most recently used typography during a layout.
 /// Retain line positions only when neither breaking nor alignment reads the available width.
-type private PreparedSegments = {
+type PreparedSegments = {
     Style: Style.Style
     Fonts: Browser.Fonts.Store
     Generation: int
+    HasHardNewline: bool
     Segments: MeasuredSegment list
     mutable UnwrappedLeft: (float option * TextLayout.TextLine list) option
+    mutable NormalSingleLineLeft: (float option * float * TextLayout.TextLine list) option
+    mutable LastLayout: (float * TextAlign * TextAlign * WhiteSpace * float option * WordBreak * OverflowWrap * bool * TextLayout.TextLine list) option
 }
-let mutable private segmentMemo : System.Collections.Generic.Dictionary<string, PreparedSegments> option = None
+type TextPreparationCache = System.Collections.Generic.Dictionary<string, PreparedSegments>
 
-let withTextPreparation run =
+let createTextPreparationCache () : TextPreparationCache =
+    System.Collections.Generic.Dictionary<string, PreparedSegments>()
+
+let mutable private segmentMemo : TextPreparationCache option = None
+
+let withTextPreparationCache (cache: TextPreparationCache) run =
     let previous = segmentMemo
-    segmentMemo <- Some (System.Collections.Generic.Dictionary())
+    segmentMemo <- Some cache
     try run ()
     finally segmentMemo <- previous
+
+let withTextPreparation run =
+    withTextPreparationCache (createTextPreparationCache ()) run
 
 let private sameMeasurementStyle (a: Style.Style) (b: Style.Style) =
     obj.ReferenceEquals(a,b) ||
@@ -114,7 +125,11 @@ let private prepareSegments (style: Style.Style) text whiteSpace wordBreak =
 /// Text lines are prepared by layout, including standalone text and pseudo boxes.
 let private textLines (style: Style.Style) (text: string) (availWidth: float) : TextLayout.TextLine list =
     let whiteSpace = parseWhiteSpace style.WhiteSpace
-    let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
+    let isRtl = (style.Direction = Some "rtl")
+    let textAlign = parseTextAlignDir style.TextAlign isRtl
+    let textAlignLast =
+        parseTextAlignLastDir style.TextAlignLast isRtl
+        |> Option.defaultValue (if textAlign = Justify then Left else textAlign)
     let wordBreak = parseWordBreak style.WordBreak
     let overflowWrap = parseOverflowWrap style.OverflowWrap
     let layout segments =
@@ -128,21 +143,46 @@ let private textLines (style: Style.Style) (text: string) (availWidth: float) : 
             | true, e when obj.ReferenceEquals(e.Fonts, fonts) && e.Generation = fonts.Generation &&
                            sameMeasurementStyle e.Style style -> e
             | _ ->
+                if memo.Count >= 4096 then memo.Clear()
+                let hasNewline = text.IndexOf('\n') >= 0 || text.IndexOf('\r') >= 0
                 let e = { Style = style; Fonts = fonts; Generation = fonts.Generation
-                          Segments = prepareSegments style text whiteSpace wordBreak; UnwrappedLeft = None }
+                          HasHardNewline = hasNewline
+                          Segments = prepareSegments style text whiteSpace wordBreak
+                          UnwrappedLeft = None
+                          NormalSingleLineLeft = None
+                          LastLayout = None }
                 memo.[text] <- e
                 e
+        let computeAndCache () =
+            match entry.LastLayout with
+            | Some (w, ta, tal, ws, wsp, wb, ow, rtl, lines)
+                when w = availWidth && ta = textAlign && tal = textAlignLast && ws = whiteSpace
+                     && wsp = style.WordSpacing && wb = wordBreak && ow = overflowWrap && rtl = isRtl ->
+                lines
+            | _ ->
+                let lines = layout entry.Segments
+                entry.LastLayout <- Some (availWidth, textAlign, textAlignLast, whiteSpace, style.WordSpacing, wordBreak, overflowWrap, isRtl, lines)
+                if whiteSpace = Normal && textAlign = Left && textAlignLast = Left && not isRtl && not entry.HasHardNewline then
+                    match lines with
+                    | [] -> entry.NormalSingleLineLeft <- Some (style.WordSpacing, 0.0, lines)
+                    | [ single ] when single.Width <= availWidth + TextLayout.lineFitTolerance ->
+                        entry.NormalSingleLineLeft <- Some (style.WordSpacing, single.Width, lines)
+                    | _ -> ()
+                lines
         // Pre and nowrap break only on hard newlines. Both ordinary and final
         // lines must start at the left edge: even a single centered word moves on resize.
-        if (whiteSpace = Pre || whiteSpace = Nowrap) && textAlign = Left &&
-           (parseTextAlignLastDir style.TextAlignLast (style.Direction = Some "rtl") |> Option.defaultValue Left) = Left then
+        if (whiteSpace = Pre || whiteSpace = Nowrap) && textAlign = Left && textAlignLast = Left then
             match entry.UnwrappedLeft with
             | Some (spacing, lines) when spacing = style.WordSpacing -> lines
             | _ ->
                 let lines = layout entry.Segments
                 entry.UnwrappedLeft <- Some (style.WordSpacing, lines)
                 lines
-        else layout entry.Segments
+        elif whiteSpace = Normal && textAlign = Left && textAlignLast = Left && not isRtl && not entry.HasHardNewline then
+            match entry.NormalSingleLineLeft with
+            | Some (spacing, minWidth, lines) when spacing = style.WordSpacing && minWidth <= availWidth + TextLayout.lineFitTolerance -> lines
+            | _ -> computeAndCache ()
+        else computeAndCache ()
     | _ -> layout (prepareSegments style text whiteSpace wordBreak)
 
 let private textLineSize (lines: TextLayout.TextLine list) : float * float =
@@ -2059,95 +2099,127 @@ let private computeAbsolutePosition (parent: MLayoutBox) (child: MLayoutBox) (co
         else child.x, child.y
     Option.defaultValue (absX + staticX) x, Option.defaultValue (absY + staticY) y, newWidth, newHeight
 
+let private outOfFlowChildrenCache =
+    System.Collections.Generic.Dictionary<obj, bool>(HashIdentity.Reference)
+let private outOfFlowChildrenCacheLimit = 16384
+
+let rec private positionAbsCore (box: MLayoutBox) (containingBlock: ContainingBlock) (parentAbsX: float) (parentAbsY: float) (viewportWidth: float) (viewportHeight: float) : struct (MLayoutBox * bool) =
+    if box.children.IsEmpty then
+        struct (box, false)
+    else
+        match outOfFlowChildrenCache.TryGetValue((box.children :> obj)) with
+        | true, false -> struct (box, false)
+        | _ ->
+            // Compute this box's absolute position
+            let absX = parentAbsX + box.x
+            let absY = parentAbsY + box.y
+
+            // Check if this box creates a new containing block (is positioned)
+            let isPositioned =
+                match box.style.Position with
+                | Relative | Absolute | Fixed | Sticky -> true
+                | Static -> false
+
+            // A positioned ancestor establishes an absolute containing block at its
+            // padding edges. The layout box itself includes its borders.
+            let newContainingBlock =
+                if isPositioned then
+                    let b = box.style.BoxModel.Border
+                    { X = absX + b.Left.Width; Y = absY + b.Top.Width
+                      Width = max 0.0 (box.width - b.Left.Width - b.Right.Width)
+                      Height = max 0.0 (box.height - b.Top.Width - b.Bottom.Width) }
+                else
+                    containingBlock
+
+            let mutable anyChanged = false
+            let mutable anyOutOfFlow = false
+            let mutable processedRev : MLayoutBox list = []
+            for child in box.children do
+                let nextChild =
+                    match child.style.Position with
+                    | Absolute | Fixed ->
+                        anyOutOfFlow <- true
+                        anyChanged <- true
+                        let (desiredAbsX, desiredAbsY, newWidth, newHeight) =
+                            computeAbsolutePosition box child newContainingBlock absX absY viewportWidth viewportHeight
+                        // Convert to local coordinates (relative to this box)
+                        let localX = desiredAbsX - absX
+                        let localY = desiredAbsY - absY
+                        let w = newWidth |> Option.defaultValue child.width
+                        let h = newHeight |> Option.defaultValue child.height
+                        let resized =
+                            match child.textPaint with
+                            | MeasuredText _ -> withTextWidth child w
+                            | _ -> child
+                        // Its lines were laid out at the shrink-to-fit width; left + right widen the box
+                        // here without laying it out again. Inline content aligned center / right moves
+                        // by the share of the extra width that alignment gives it (every line was
+                        // aligned within the old width, so this is exact): TodoMVC's centered filters
+                        // (position:absolute; left:0; right:0) sat at the left over the item count.
+                        let resized =
+                            let extra = w - child.width
+                            let shift =
+                                match child.style.TextAlign with
+                                | Some ("center" | "-webkit-center") -> extra / 2.0
+                                | Some ("right" | "end" | "-webkit-right") -> extra
+                                | _ -> 0.0
+                            let inFlow c = c.style.Position <> Absolute && c.style.Position <> Fixed
+                            let flowChildren = resized.children |> List.filter inFlow
+                            if newWidth.IsSome && shift > 0.0 && not flowChildren.IsEmpty
+                               && flowChildren |> List.forall isInlineLevel then
+                                { resized with
+                                    children = resized.children |> List.map (fun c -> if inFlow c then { c with x = c.x + shift } else c) }
+                            else resized
+                        // A single flex row centers/end-aligns against its used cross size,
+                        // including a percentage height resolved only in this positioning pass.
+                        let resized =
+                            let extraHeight = h - child.height
+                            let s = child.style
+                            if extraHeight <> 0.0 && (s.Display = Flex || s.Display = InlineFlex)
+                               && s.FlexDirection <> Some Column && s.FlexDirection <> Some ColumnReverse
+                               && (s.FlexWrap |> Option.defaultValue NoWrap) = NoWrap then
+                                let align = s.AlignItems |> Option.defaultValue AlignStretch
+                                let children = resized.children |> List.map (fun item ->
+                                    if item.style.Position = Absolute || item.style.Position = Fixed then item
+                                    else
+                                        match item.style.AlignSelf |> Option.defaultValue align with
+                                        | AlignCenter -> { item with y = item.y + extraHeight / 2.0 }
+                                        | AlignFlexEnd -> { item with y = item.y + extraHeight }
+                                        | _ -> item)
+                                { resized with children = children }
+                            else resized
+                        let positioned = { resized with x = localX; y = localY; width = w
+                                                        height = if newHeight.IsSome then h else resized.height }
+                        // The positioned element's absolute position is now (desiredAbsX, desiredAbsY)
+                        // Its children see it as their parent at (desiredAbsX, desiredAbsY)
+                        // But since positioned.x/y are local, absX for children = absX + localX = desiredAbsX
+                        let struct (resChild, _) =
+                            positionAbsCore positioned newContainingBlock absX absY viewportWidth viewportHeight
+                        resChild
+                    | _ ->
+                        // Regular element - just recurse
+                        let struct (resChild, childHasOutOfFlow) =
+                            positionAbsCore child newContainingBlock absX absY viewportWidth viewportHeight
+                        if childHasOutOfFlow then anyOutOfFlow <- true
+                        if not (obj.ReferenceEquals(resChild, child)) then anyChanged <- true
+                        resChild
+                processedRev <- nextChild :: processedRev
+
+            if outOfFlowChildrenCache.Count >= outOfFlowChildrenCacheLimit then
+                outOfFlowChildrenCache.Clear()
+            outOfFlowChildrenCache.[(box.children :> obj)] <- anyOutOfFlow
+            if not anyChanged then
+                struct (box, anyOutOfFlow)
+            else
+                let result = { box with children = List.rev processedRev }
+                outOfFlowChildrenCache.[(result.children :> obj)] <- anyOutOfFlow
+                struct (result, anyOutOfFlow)
+
 /// Recursively position absolute/fixed elements in a layout tree.
 /// Tracks absolute coordinates through recursion since the layout tree uses local coordinates.
-let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingBlock) (parentAbsX: float) (parentAbsY: float) (viewportWidth: float) (viewportHeight: float) : MLayoutBox =
-    // Compute this box's absolute position
-    let absX = parentAbsX + box.x
-    let absY = parentAbsY + box.y
-
-    // Check if this box creates a new containing block (is positioned)
-    let isPositioned =
-        match box.style.Position with
-        | Relative | Absolute | Fixed | Sticky -> true
-        | Static -> false
-
-    // A positioned ancestor establishes an absolute containing block at its
-    // padding edges. The layout box itself includes its borders.
-    let newContainingBlock =
-        if isPositioned then
-            let b = box.style.BoxModel.Border
-            { X = absX + b.Left.Width; Y = absY + b.Top.Width
-              Width = max 0.0 (box.width - b.Left.Width - b.Right.Width)
-              Height = max 0.0 (box.height - b.Top.Width - b.Bottom.Width) }
-        else
-            containingBlock
-
-    // Process children
-    let processedChildren =
-        box.children
-        |> List.map (fun child ->
-            match child.style.Position with
-            | Absolute | Fixed ->
-                let (desiredAbsX, desiredAbsY, newWidth, newHeight) =
-                    computeAbsolutePosition box child newContainingBlock absX absY viewportWidth viewportHeight
-                // Convert to local coordinates (relative to this box)
-                let localX = desiredAbsX - absX
-                let localY = desiredAbsY - absY
-                let w = newWidth |> Option.defaultValue child.width
-                let h = newHeight |> Option.defaultValue child.height
-                let resized =
-                    match child.textPaint with
-                    | MeasuredText _ -> withTextWidth child w
-                    | _ -> child
-                // Its lines were laid out at the shrink-to-fit width; left + right widen the box
-                // here without laying it out again. Inline content aligned center / right moves
-                // by the share of the extra width that alignment gives it (every line was
-                // aligned within the old width, so this is exact): TodoMVC's centered filters
-                // (position:absolute; left:0; right:0) sat at the left over the item count.
-                let resized =
-                    let extra = w - child.width
-                    let shift =
-                        match child.style.TextAlign with
-                        | Some ("center" | "-webkit-center") -> extra / 2.0
-                        | Some ("right" | "end" | "-webkit-right") -> extra
-                        | _ -> 0.0
-                    let inFlow c = c.style.Position <> Absolute && c.style.Position <> Fixed
-                    let flowChildren = resized.children |> List.filter inFlow
-                    if newWidth.IsSome && shift > 0.0 && not flowChildren.IsEmpty
-                       && flowChildren |> List.forall isInlineLevel then
-                        { resized with
-                            children = resized.children |> List.map (fun c -> if inFlow c then { c with x = c.x + shift } else c) }
-                    else resized
-                // A single flex row centers/end-aligns against its used cross size,
-                // including a percentage height resolved only in this positioning pass.
-                let resized =
-                    let extraHeight = h - child.height
-                    let s = child.style
-                    if extraHeight <> 0.0 && (s.Display = Flex || s.Display = InlineFlex)
-                       && s.FlexDirection <> Some Column && s.FlexDirection <> Some ColumnReverse
-                       && (s.FlexWrap |> Option.defaultValue NoWrap) = NoWrap then
-                        let align = s.AlignItems |> Option.defaultValue AlignStretch
-                        let children = resized.children |> List.map (fun item ->
-                            if item.style.Position = Absolute || item.style.Position = Fixed then item
-                            else
-                                match item.style.AlignSelf |> Option.defaultValue align with
-                                | AlignCenter -> { item with y = item.y + extraHeight / 2.0 }
-                                | AlignFlexEnd -> { item with y = item.y + extraHeight }
-                                | _ -> item)
-                        { resized with children = children }
-                    else resized
-                let positioned = { resized with x = localX; y = localY; width = w
-                                                height = if newHeight.IsSome then h else resized.height }
-                // The positioned element's absolute position is now (desiredAbsX, desiredAbsY)
-                // Its children see it as their parent at (desiredAbsX, desiredAbsY)
-                // But since positioned.x/y are local, absX for children = absX + localX = desiredAbsX
-                positionAbsoluteElements positioned newContainingBlock absX absY viewportWidth viewportHeight
-            | _ ->
-                // Regular element - just recurse
-                positionAbsoluteElements child newContainingBlock absX absY viewportWidth viewportHeight)
-
-    { box with children = processedChildren }
+let positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingBlock) (parentAbsX: float) (parentAbsY: float) (viewportWidth: float) (viewportHeight: float) : MLayoutBox =
+    let struct (res, _) = positionAbsCore box containingBlock parentAbsX parentAbsY viewportWidth viewportHeight
+    res
 
 /// Main incremental layout: walks tree, uses cache, skips clean subtrees.
 ///
@@ -7810,7 +7882,9 @@ let finishViewportLayout (root: DomNode) =
 
 /// Optimized layout with indexed stylesheet and style caching
 /// Returns the indexed stylesheet and style cache for reuse in subsequent layouts
-let layoutViewportPass pass
+let layoutViewportPassWithStyleCache
+    (existingStyleCache: Cascade.StyleCache option)
+    pass
     (root: DomNode)
     (availableWidth: float)
     (viewportHeight: float)
@@ -7853,8 +7927,8 @@ let layoutViewportPass pass
                 Cascade.documentUserRuleCount
         docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
         let indexMs = phase()
-        let styleCache = Cascade.createStyleCacheWithTrace stats.styleWork
-        Cascade.resetInheritedBaseCache ()
+        let styleCache, reusedStyleCache = Cascade.prepareStyleCacheForPass existingStyleCache stats.styleWork
+        if not reusedStyleCache then Cascade.resetInheritedBaseCache ()
         let cacheCreateMs = phase()
 
         // Resolve root metrics so `rem` and `rlh` use the root element's computed values.
@@ -7922,6 +7996,9 @@ let layoutViewportPass pass
         flexMeasureDepth <- savedFlexDepth
         flexDeltaLog <- savedDeltaLog
         if installedSelectors then stats.selectors <- None
+
+let layoutViewportPass pass root availableWidth viewportHeight stylesheet ctx layoutCache stats =
+    layoutViewportPassWithStyleCache None pass root availableWidth viewportHeight stylesheet ctx layoutCache stats
 
 let layoutInViewport root availableWidth viewportHeight stylesheet ctx cache stats =
     layoutViewportPass Standalone root availableWidth viewportHeight stylesheet ctx cache stats

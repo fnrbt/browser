@@ -136,6 +136,9 @@ type Document = {
     mutable ReadyState: string
     mutable Cache: IncrementalLayout.LayoutCache
     mutable CacheContents: IncrementalLayout.ContentsRelayout
+    mutable StyleCache: Cascade.StyleCache option
+    mutable StyleCacheSheet: CssParser.StyleSheet option
+    TextPrepCache: IncrementalLayout.TextPreparationCache
     /// Full-width probe preceding the last classic-scrollbar pass, paired with the
     /// published narrow cache. Never resurrect a probe after external cache eviction.
     mutable ScrollbarProbe: ScrollbarProbeState option
@@ -215,6 +218,8 @@ type Document = {
 let private clearLayoutCache (doc: Document) =
     doc.Cache <- Map.empty
     doc.CacheContents <- Map.empty
+    doc.StyleCache <- None
+    doc.StyleCacheSheet <- None
     doc.ScrollbarProbe <- None
     doc.SelectiveImageUnsafe <- false
 
@@ -964,7 +969,9 @@ let create (host: Host) url html : Result<Document, string> =
         Refresh = None; Iframes = Map.empty; Resources = ResourceStore.create (); Fonts = Fonts.create ()
         WebFontFaces = Dictionary(); PendingWebFonts = HashSet(); PendingFonts = false; Operations = None
         CurrentScript = None; ReadyState = "loading"
-        Cache = Map.empty; CacheContents = Map.empty; LayoutPass = 0; LastScale = 0.0
+        Cache = Map.empty; CacheContents = Map.empty; StyleCache = None; StyleCacheSheet = None
+        TextPrepCache = IncrementalLayout.createTextPreparationCache ()
+        LayoutPass = 0; LastScale = 0.0
         ScrollbarProbe = None
         LastStyleRead = None
         Layout = None; InvalidationVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
@@ -1028,6 +1035,7 @@ let dispose (doc: Document) =
     doc.Operations <- None
     doc.Nodes <- Map.empty
     clearLayoutCache doc
+    doc.TextPrepCache.Clear()
     doc.LastStyleRead <- None
     doc.Layout <- None
     doc.ClientBoxes <- None
@@ -1418,13 +1426,20 @@ let private layoutForCore reason (doc: Document) width height =
                     { Widths = 0; Lookups = 0; Shapes = 0; Segments = 0; LineLayouts = 0; PreservedLineLayouts = 0 })
             doc.Fonts.TraceText <- textTrace
             let styleWork = stats.styleWork
+            let existingStyleCache =
+                match doc.StyleCache, doc.StyleCacheSheet with
+                | Some sc, Some sh when obj.ReferenceEquals(sh, doc.Sheet) -> Some sc
+                | _ -> None
             let result, contents =
                 try
                     ResourceStore.withLayoutOwner doc.Resources doc.Root (fun () ->
                         IncrementalLayout.withContentsRelayout contents (fun () ->
-                            IncrementalLayout.layoutViewportPass pass doc.Root available height doc.Sheet ctx cache stats))
+                            IncrementalLayout.layoutViewportPassWithStyleCache existingStyleCache pass doc.Root available height doc.Sheet ctx cache stats))
                 finally
                     doc.Fonts.TraceText <- previousTextTrace
+            let _, _, _, styles = result
+            doc.StyleCache <- Some styles
+            doc.StyleCacheSheet <- Some doc.Sheet
             match candidateReport with Some report -> report () | None -> ()
             match doc.TraceLayout, textTrace with
             | Some trace, Some t ->
@@ -1568,7 +1583,7 @@ let private layoutForCore reason (doc: Document) width height =
         IncrementalLayout.restoreLayoutPass previousPass
 
 let private layoutFor reason doc width height =
-    IncrementalLayout.withTextPreparation (fun () -> layoutForCore reason doc width height)
+    IncrementalLayout.withTextPreparationCache doc.TextPrepCache (fun () -> layoutForCore reason doc width height)
 
 /// Frame layout uses the resource snapshot already prepared by the caller.
 let layout doc width height = layoutFor "frame" doc width height

@@ -1429,27 +1429,35 @@ type ComputedStyleKey =
         | :? ComputedStyleKey as o -> this.SameScope(o) && this.Cascaded = o.Cascaded
         | _ -> false
     member this.HashWithCount(count: int) =
-        System.HashCode.Combine(
-            System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode this.Parent,
-            this.Tag,
-            count,
-            hash this.Context)
+        let mutable h =
+            System.HashCode.Combine(
+                System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode this.Parent,
+                this.Tag,
+                count,
+                hash this.Context)
+        let mutable n = 0
+        for KeyValue(k, v) in this.Cascaded do
+            if n < 6 then
+                h <- System.HashCode.Combine(h, hash k, hash v)
+                n <- n + 1
+        h
     override this.GetHashCode() = this.HashWithCount(this.Cascaded.Count)
 
 /// Only the traced dictionary uses this wrapper. Count the actual dictionary operations
 /// (including insertion), without replaying a lookup or retaining keys in a profiling table.
 [<CustomEquality; NoComparison>]
 type TracedStyleKey =
-    { Key: ComputedStyleKey; Work: StyleCacheWork }
+    { Key: ComputedStyleKey; WorkRef: StyleCacheWork ref }
     override this.GetHashCode() =
+        let w = this.WorkRef.Value
         let width = this.Key.Cascaded.Count
-        this.Work.KeyHashes <- this.Work.KeyHashes + 1
-        this.Work.HashMapEntries <- this.Work.HashMapEntries + width
+        w.KeyHashes <- w.KeyHashes + 1
+        w.HashMapEntries <- w.HashMapEntries + width
         this.Key.HashWithCount(width)
     override this.Equals(other: obj) =
         match other with
         | :? TracedStyleKey as o ->
-            let w = this.Work
+            let w = this.WorkRef.Value
             w.KeyEquals <- w.KeyEquals + 1
             if this.Key.SameScope(o.Key) then
                 w.MapEquals <- w.MapEquals + 1
@@ -1466,7 +1474,7 @@ type StyleInputTable<'key when 'key: equality> =
 
 type InputCache =
     | PlainInputs of StyleInputTable<ComputedStyleKey>
-    | TracedInputs of StyleCacheWork * StyleInputTable<TracedStyleKey>
+    | TracedInputs of StyleCacheWork ref * StyleInputTable<TracedStyleKey>
 
 let private internStyleHash (ctx: Units.Context) (computed: Map<string, Value>) : int =
     let mutable h = System.HashCode.Combine(computed.Count, hash ctx)
@@ -1482,10 +1490,22 @@ let private internStyleHash (ctx: Units.Context) (computed: Map<string, Value>) 
     mix "width"
     mix "height"
     mix "margin-top"
+    mix "margin-left"
     mix "padding-top"
+    mix "padding-left"
     mix "background-color"
     mix "flex-direction"
+    mix "gap"
+    mix "align-items"
+    mix "justify-content"
     mix "border-top-width"
+    mix "border-radius"
+    mix "overflow-x"
+    mix "overflow-y"
+    mix "opacity"
+    mix "line-height"
+    mix "text-align"
+    mix "grid-template-columns"
     h
 
 [<CustomEquality; NoComparison>]
@@ -1524,12 +1544,38 @@ let createStyleCacheWithTrace trace : StyleCache =
         ByInputs =
             match trace with
             | None -> PlainInputs (System.Collections.Generic.Dictionary())
-            | Some w -> TracedInputs (w, System.Collections.Generic.Dictionary())
+            | Some w -> TracedInputs (ref w, System.Collections.Generic.Dictionary())
         Hits = 0
         Misses = 0
     }
 
 let createStyleCache () = createStyleCacheWithTrace None
+
+let styleCacheCounts (cache: StyleCache) : int * int =
+    let inputCount =
+        match cache.ByInputs with
+        | PlainInputs table -> table.Count
+        | TracedInputs (_, table) -> table.Count
+    (cache.Cache.Count, inputCount)
+
+let prepareStyleCacheForPass (existing: StyleCache option) (trace: StyleCacheWork option) : StyleCache * bool =
+    match existing with
+    | Some sc ->
+        let internCount, inputCount = styleCacheCounts sc
+        if internCount < 4096 && inputCount < 8192 then
+            match sc.ByInputs, trace with
+            | PlainInputs _, None ->
+                sc.Hits <- 0
+                sc.Misses <- 0
+                (sc, true)
+            | TracedInputs (wRef, _), Some w ->
+                wRef.Value <- w
+                sc.Hits <- 0
+                sc.Misses <- 0
+                (sc, true)
+            | _ -> (createStyleCacheWithTrace trace, false)
+        else (createStyleCacheWithTrace trace, false)
+    | None -> (createStyleCacheWithTrace trace, false)
 
 /// The shared computed Map equal to `computed`, and its Style (computed on a miss).
 let styleCacheIntern (cache: StyleCache) (ctx: Units.Context) (computed: Map<string, Value>) (compute: unit -> Style.Style) : Map<string, Value> * Style.Style =
@@ -1538,7 +1584,8 @@ let styleCacheIntern (cache: StyleCache) (ctx: Units.Context) (computed: Map<str
     | true, shared ->
         cache.Hits <- cache.Hits + 1
         match cache.ByInputs with
-        | TracedInputs (w, _) ->
+        | TracedInputs (wRef, _) ->
+            let w = wRef.Value
             w.InternHits <- w.InternHits + 1
             w.HitComputedEntries <- w.HitComputedEntries + computed.Count
         | PlainInputs _ -> ()
@@ -1546,7 +1593,8 @@ let styleCacheIntern (cache: StyleCache) (ctx: Units.Context) (computed: Map<str
     | false, _ ->
         cache.Misses <- cache.Misses + 1
         match cache.ByInputs with
-        | TracedInputs (w, _) ->
+        | TracedInputs (wRef, _) ->
+            let w = wRef.Value
             w.InternMisses <- w.InternMisses + 1
             w.MissComputedEntries <- w.MissComputedEntries + computed.Count
         | PlainInputs _ -> ()
@@ -8404,7 +8452,9 @@ let computeElementStyleResolved (ctx: Units.Context) (stylesheet: StyleSheet) (e
 let private internComputedStyle cache ctx computed =
     styleCacheIntern cache ctx computed (fun () ->
         match cache.ByInputs with
-        | TracedInputs (w, _) -> w.Conversions <- w.Conversions + 1
+        | TracedInputs (wRef, _) ->
+            let w = wRef.Value
+            w.Conversions <- w.Conversions + 1
         | PlainInputs _ -> ()
         valueToStyle ctx computed)
 
@@ -8779,7 +8829,9 @@ let resolveCascadedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (ele
         // Presentational attributes are also an input; such elements are computed every time.
         if hasPresentational then
             match cache.ByInputs with
-            | TracedInputs (w, _) -> w.PresentationalBypasses <- w.PresentationalBypasses + 1
+            | TracedInputs (wRef, _) ->
+                let w = wRef.Value
+                w.PresentationalBypasses <- w.PresentationalBypasses + 1
             | PlainInputs _ -> ()
             computeShared ()
         else
@@ -8795,8 +8847,9 @@ let resolveCascadedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (ele
                     let result = computeShared ()
                     table.[key] <- result
                     result
-            | TracedInputs (w, table) ->
-                let traced = { Key = key; Work = w }
+            | TracedInputs (wRef, table) ->
+                let w = wRef.Value
+                let traced = { Key = key; WorkRef = wRef }
                 match table.TryGetValue traced with
                 | true, result ->
                     w.InputHits <- w.InputHits + 1
