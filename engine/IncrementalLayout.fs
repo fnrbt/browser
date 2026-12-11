@@ -425,12 +425,23 @@ let private cacheEntry box computedMap parentComputed stylesheet availWidth assi
 /// True while laying out inside a changed node (or under a sibling of one, if selectors can see
 /// siblings): selectors reach across nodes, so a clean descendant is not known to be unchanged.
 let mutable private styleInvalidated = false
+let mutable private flexMeasureDepth = 0
+
+type FlexCacheDelta =
+    | DeltaEmpty
+    | DeltaOne of NodeId * CacheEntry * keepClean: bool
+    | DeltaGroup of int * FlexCacheDelta[]
+
+let mutable private flexDeltaLog : ResizeArray<FlexCacheDelta> = ResizeArray()
+let mutable private nextFlexDeltaGroupId = 0
 
 /// <img> elements laid out before their size was known. No DOM change announces the decode.
 let mutable private imagesAwaitingSize : (DomNode * string) list = []
 
 /// Add `entry`, keeping the entries for other widths that this pass computed.
-let private storeCacheEntry (nodeId: NodeId) (entry: CacheEntry) (cache: LayoutCache) : LayoutCache =
+let private storeCacheEntryCore (keepClean: bool) (recordDelta: bool) (nodeId: NodeId) (entry: CacheEntry) (cache: LayoutCache) : LayoutCache =
+    if recordDelta && flexMeasureDepth > 0 then
+        flexDeltaLog.Add(DeltaOne (nodeId, { entry with alternates = [] }, keepClean))
     let alternates =
         match Map.tryFind nodeId cache with
         | Some previous when previous.pass = layoutPass ->
@@ -440,8 +451,37 @@ let private storeCacheEntry (nodeId: NodeId) (entry: CacheEntry) (cache: LayoutC
                 || e.blockifiedAsItem <> entry.blockifiedAsItem
                 || e.layoutContext.ContainingWidth <> entry.layoutContext.ContainingWidth)
             |> List.truncate (maxCachedWidthsPerNode - 1)
+        | Some previous when keepClean
+                             && previous.fontGeneration = entry.fontGeneration
+                             && obj.ReferenceEquals(previous.stylesheet, entry.stylesheet)
+                             && (obj.ReferenceEquals(previous.parentComputed, entry.parentComputed)
+                                 || previous.parentComputed = entry.parentComputed) ->
+            ({ previous with pass = layoutPass; alternates = [] } :: (previous.alternates |> List.map (fun a -> { a with pass = layoutPass })))
+            |> List.filter (fun e ->
+                e.availableWidth <> entry.availableWidth || e.assignedHeight <> entry.assignedHeight
+                || e.blockifiedAsItem <> entry.blockifiedAsItem
+                || e.layoutContext.ContainingWidth <> entry.layoutContext.ContainingWidth)
+            |> List.truncate (maxCachedWidthsPerNode - 1)
         | _ -> []
     Map.add nodeId { entry with alternates = alternates } cache
+
+let private storeCacheEntry (nodeId: NodeId) (entry: CacheEntry) (cache: LayoutCache) : LayoutCache =
+    storeCacheEntryCore false true nodeId entry cache
+
+let private replayFlexCacheDelta (delta: FlexCacheDelta) (cache: LayoutCache) : LayoutCache =
+    let visited = System.Collections.Generic.HashSet<int>()
+    let mutable c = cache
+    let rec go d =
+        match d with
+        | DeltaEmpty -> ()
+        | DeltaOne (id, entry, keepClean) ->
+            c <- storeCacheEntryCore keepClean false id { entry with pass = layoutPass; alternates = [] } c
+        | DeltaGroup (gid, items) ->
+            if visited.Add gid then
+                for i = 0 to items.Length - 1 do
+                    go items.[i]
+    go delta
+    c
 
 /// Inline formatting context types
 type InlineBox =
@@ -497,6 +537,9 @@ let rec private toCascadeElement includeDescendants (node: DomNode) : Dom.Node =
                 []
         Dom.Element (tag, node.namespaceKind, Map.toList (MutableDom.selectorAttrs node attrs), children)
 
+let private sameMeasureContext (a: Units.Context) (b: Units.Context) =
+    a = b || { a with PositionedContainingSize = ValueNone } = { b with PositionedContainingSize = ValueNone }
+
 /// Intrinsic boxes never enter the document's published layout cache. The memo
 /// lives only for one synchronous layout, including its scrollbar negotiation.
 type FlexMeasurement = {
@@ -508,17 +551,34 @@ type FlexMeasurement = {
     UnsafeReason: string option
 }
 
+type FlexFinalEntry = {
+    Box: MLayoutBox
+    AvailableWidth: float
+    AssignedWidthReference: float option
+    AssignedHeight: float voption
+    BlockifiedAsItem: bool
+    StyleInvalidated: bool
+    Context: Units.Context
+    Parent: Map<string, Value>
+    Sheet: StyleSheet
+    FontGeneration: int
+    UnsafeReason: string option
+    CacheDelta: FlexCacheDelta
+}
+
 type LayoutSelectors = {
     Deep: System.Collections.Generic.Dictionary<int, Dom.Node>
     Cascades: System.Collections.Generic.Dictionary<int, Map<string, Value>>
     FlexMeasurements: System.Collections.Generic.Dictionary<NodeId, FlexMeasurement>
+    FlexFinalMemo: System.Collections.Generic.Dictionary<NodeId, FlexFinalEntry list>
     // One synchronous document layout, with the same viewport (not containing-block width).
     mutable RootMetrics: (float * float) option
 }
 
 let layoutSelectors () =
     { Deep = System.Collections.Generic.Dictionary(); Cascades = System.Collections.Generic.Dictionary()
-      FlexMeasurements = System.Collections.Generic.Dictionary(); RootMetrics = None }
+      FlexMeasurements = System.Collections.Generic.Dictionary()
+      FlexFinalMemo = System.Collections.Generic.Dictionary(); RootMetrics = None }
 
 let rec private projectDeep memo (node: DomNode) =
     match memo.Deep.TryGetValue node.id with
@@ -2376,18 +2436,18 @@ let private intrinsicFlexWidth = 100000.0
 /// A column fit-content probe only asks for a width and never publishes.
 type private LayoutChildAtSize = float option -> float -> float voption -> LayoutCache -> MLayoutBox * LayoutCache
 
-let private measureFlexChild (selectors: LayoutSelectors option) (canonical: bool)
+let private measureFlexChild (selectors: LayoutSelectors option) (_canonical: bool)
                              (bidi: (bool * string option) option) (ctx: Units.Context)
                              (parent: Map<string, Value>) (sheet: StyleSheet) (id: NodeId)
                              (isMeasurement: MLayoutBox -> bool) (layout: LayoutChildAtSize) (published: LayoutCache) =
     let canMemo =
-        canonical && bidi.IsNone && containerStack.IsEmpty && parentGridColumns.IsNone &&
+        bidi.IsNone && containerStack.IsEmpty && parentGridColumns.IsNone &&
         parentGridRows.IsNone && animStyleOverrides.IsEmpty
     let cached =
         match selectors with
         | Some memo when canMemo ->
             match memo.FlexMeasurements.TryGetValue id with
-            | true, m when m.FontGeneration = Fonts.generation () && m.Context = ctx &&
+            | true, m when m.FontGeneration = Fonts.generation () && sameMeasureContext m.Context ctx &&
                            obj.ReferenceEquals(m.Sheet, sheet) &&
                            (obj.ReferenceEquals(m.Parent, parent) || m.Parent = parent) -> Some m
             | _ -> None
@@ -2403,10 +2463,22 @@ let private measureFlexChild (selectors: LayoutSelectors option) (canonical: boo
         // Keep that side table transactional alongside the persistent box map.
         let callbacks = contentsChildRelayout
         let mutable publish = false
+        let deltaStart = flexDeltaLog.Count
+        flexMeasureDepth <- flexMeasureDepth + 1
         try
             let box, writes = layout None intrinsicFlexWidth ValueNone published
             if not (isMeasurement box) then
                 publish <- true
+                let writes =
+                    if flexMeasureDepth = 1 && flexDeltaLog.Count > deltaStart then
+                        let mutable c = writes
+                        for i = deltaStart to flexDeltaLog.Count - 1 do
+                            match flexDeltaLog.[i] with
+                            | DeltaGroup _ as g -> c <- replayFlexCacheDelta g c
+                            | DeltaEmpty | DeltaOne _ -> ()
+                        flexDeltaLog.RemoveRange(deltaStart, flexDeltaLog.Count - deltaStart)
+                        c
+                    else writes
                 box, writes
             else
                 match selectors with
@@ -2419,7 +2491,11 @@ let private measureFlexChild (selectors: LayoutSelectors option) (canonical: boo
                 | _ -> ()
                 box, published
         finally
-            if not publish then contentsChildRelayout <- callbacks
+            flexMeasureDepth <- flexMeasureDepth - 1
+            if not publish then
+                contentsChildRelayout <- callbacks
+                if flexDeltaLog.Count > deltaStart then
+                    flexDeltaLog.RemoveRange(deltaStart, flexDeltaLog.Count - deltaStart)
 
 type private SelectorProjection = Shallow | SiblingChildren | Deep
 
@@ -2554,6 +2630,7 @@ let rec private layoutNodeInContext canonical projection
     let animated = Map.containsKey node.id animStyleOverrides
     // Inputs a subtree reads that live outside the key: see `thisPass`.
     let moduleStateInUse = not containerStack.IsEmpty || parentGridColumns.IsSome || parentGridRows.IsSome
+    let keepCleanForStore = not node.dirty && not node.subtreeDirty && not styleInvalidated && not animated && not moduleStateInUse
     let sameContext (entry: CacheEntry) = entry.layoutContext = layoutContextKey assignedWidthReference ctx
     let unchanged =
         if not node.dirty && not node.subtreeDirty && not animated && not styleInvalidated && not moduleStateInUse then
@@ -2576,16 +2653,48 @@ let rec private layoutNodeInContext canonical projection
                 | Some entry when sameContext entry -> Some entry
                 | _ -> None
             | _ -> None
-    match unchanged, thisPass with
-    | Some entry, _ ->
+    let canMemoFinal =
+        bidiOverrideContext.IsNone && not moduleStateInUse && not animated
+    let flexFinalHit =
+        if unchanged.IsSome || thisPass.IsSome || not canMemoFinal then None
+        else
+            match stats.selectors with
+            | Some memo ->
+                let fontGen = Browser.Fonts.generation ()
+                match memo.FlexFinalMemo.TryGetValue node.id with
+                | true, entries ->
+                    entries |> List.tryFind (fun e ->
+                        e.AvailableWidth = availWidth
+                        && e.AssignedWidthReference = assignedWidthReference
+                        && e.AssignedHeight = assignedHeight
+                        && e.BlockifiedAsItem = blockifyAsFlexGridItem
+                        && e.StyleInvalidated = styleInvalidated
+                        && e.FontGeneration = fontGen
+                        && obj.ReferenceEquals(e.Sheet, stylesheet)
+                        && (if flexMeasureDepth > 0 then sameMeasureContext e.Context ctx else e.Context = ctx)
+                        && (obj.ReferenceEquals(e.Parent, parentComputed) || e.Parent = parentComputed))
+                | _ -> None
+            | None -> None
+    match unchanged, thisPass, flexFinalHit with
+    | Some entry, _, _ ->
         // Cache hit! Skip entire subtree.
         stats.cacheHits <- stats.cacheHits + 1
         // Debug: printfn "  #%d: CACHE HIT" node.id
         ({ entry.box with recomputed = false }, cache)
-    | None, Some entry ->
+    | None, Some entry, _ ->
         stats.cacheHits <- stats.cacheHits + 1
         (entry.box, cache)
-    | None, None ->
+    | None, None, Some entry ->
+        entry.UnsafeReason |> Option.iter markSelectiveImageUnsafe
+        stats.cacheHits <- stats.cacheHits + 1
+        let outCache =
+            if flexMeasureDepth > 0 then
+                flexDeltaLog.Add(entry.CacheDelta)
+                cache
+            else
+                replayFlexCacheDelta entry.CacheDelta cache
+        (entry.Box, outCache)
+    | None, None, None ->
         stats.layoutsComputed <- stats.layoutsComputed + 1
         match stats.traceMiss with
         | None -> ()
@@ -2936,7 +3045,7 @@ let rec private layoutNodeInContext canonical projection
             }
             // Cache stores with recomputed=false (for future cache hits)
             let entry = cacheEntry box computedMap parentComputed stylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
-            (box, storeCacheEntry node.id entry cache)
+            (box, storeCacheEntryCore keepCleanForStore true node.id entry cache)
 
         | ElementNode (tag, attrs, _, _) ->
             // Skip invisible elements — display:none or known non-rendered tags
@@ -3467,7 +3576,7 @@ let rec private layoutNodeInContext canonical projection
                     textPaint = NoText
                 }
                 let entry = cacheEntry box computedMap parentComputed ownStylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
-                (box, storeCacheEntry node.id entry cache)
+                (box, storeCacheEntryCore keepCleanForStore true node.id entry cache)
             else
 
             // Margin-collapse transfer-out (CSS 2.1 §8.3.1): when a block collapses its top/
@@ -3869,21 +3978,25 @@ let rec private layoutNodeInContext canonical projection
                         if isRow then
                             laidOutLines |> List.map (fun (items, crossSize) ->
                                 let newItems = items |> List.map (fun (box, mainSize) ->
-                                    match itemRelayout stats styleCache box.nodeId with
-                                    | ValueSome relayout ->
-                                        // A final flex width is already a border-box size. Keep
-                                        // the parent's percentage reference separate so descendants
-                                        // lay out at that size rather than at a percentage of it.
-                                        let relayoutWidth =
-                                            match rowWidthReference with
-                                            | Some _ -> mainSize
-                                            | None ->
-                                                let m = box.style.BoxModel.Margin
-                                                mainSize + m.Left + m.Right
-                                        let newBox, nc = relayout rowWidthReference relayoutWidth ValueNone cache
-                                        cache <- nc
-                                        (newBox, mainSize)
-                                    | ValueNone -> (box, mainSize))
+                                    if containerMainSize >= 50000.0 && flexMeasureDepth > 0
+                                       && abs (box.width - mainSize) < 0.01 && box.style.AspectRatio.IsNone then
+                                        (box, mainSize)
+                                    else
+                                        match itemRelayout stats styleCache box.nodeId with
+                                        | ValueSome relayout ->
+                                            // A final flex width is already a border-box size. Keep
+                                            // the parent's percentage reference separate so descendants
+                                            // lay out at that size rather than at a percentage of it.
+                                            let relayoutWidth =
+                                                match rowWidthReference with
+                                                | Some _ -> mainSize
+                                                | None ->
+                                                    let m = box.style.BoxModel.Margin
+                                                    mainSize + m.Left + m.Right
+                                            let newBox, nc = relayout rowWidthReference relayoutWidth ValueNone cache
+                                            cache <- nc
+                                            (newBox, mainSize)
+                                        | ValueNone -> (box, mainSize))
                                 // Include cross-axis margins (isRow here), matching layoutLine —
                                 // otherwise an item's margin (e.g. an h2's margin-bottom) is dropped
                                 // from the container height after re-layout.
@@ -6888,7 +7001,7 @@ let rec private layoutNodeInContext canonical projection
             }
             // Cache stores with recomputed=false (for future cache hits)
             let entry = cacheEntry box computedMap parentComputed ownStylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
-            (box, storeCacheEntry node.id entry cache)
+            (box, storeCacheEntryCore keepCleanForStore true node.id entry cache)
 
 and private hasDirtyInShadow (n: DomNode) =
     n.dirty || (n.subtreeDirty && (n.children |> List.exists hasDirtyInShadow))
@@ -7087,12 +7200,54 @@ and private layoutIncrementalWithBidi canonical projection
     if (node.dirty && (node.beforeSplice.IsNone || not canonical)) ||
        (node.shadowRoot |> Option.exists (fun sr -> sr.shadowStyles.IsNone || hasDirtyInShadow sr)) then
         styleInvalidated <- true
-    let result =
-        layoutNodeInContext canonical projection
-            node assignedWidthReference availWidth assignedHeight parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
-            ancestors precedingSiblings followingSiblings ancestorSibCtxs blockifyAsFlexGridItem bidiOverrideContext
-    styleInvalidated <- outer
-    result
+    try
+        let canMemoFinal =
+            flexMeasureDepth > 0 && bidiOverrideContext.IsNone && containerStack.IsEmpty
+            && parentGridColumns.IsNone && parentGridRows.IsNone && animStyleOverrides.IsEmpty
+        let computedBefore = stats.layoutsComputed
+        let waiting = imagesAwaitingSize
+        let unsafeBefore = selectiveImageUnsafe
+        let deltaStart = flexDeltaLog.Count
+        let (box, outCache) =
+            layoutNodeInContext canonical projection
+                node assignedWidthReference availWidth assignedHeight parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
+                ancestors precedingSiblings followingSiblings ancestorSibCtxs blockifyAsFlexGridItem bidiOverrideContext
+        match stats.selectors with
+        | Some memo when canMemoFinal && stats.layoutsComputed > computedBefore
+                         && obj.ReferenceEquals(waiting, imagesAwaitingSize)
+                         && box.style.Display <> Contents
+                         && box.style.Position <> Absolute && box.style.Position <> Fixed ->
+            let unsafeReason =
+                if not unsafeBefore && selectiveImageUnsafe then Some selectiveImageUnsafeReason
+                else None
+            let deltaCount = flexDeltaLog.Count - deltaStart
+            let cacheDelta =
+                if deltaCount <= 0 then DeltaEmpty
+                elif deltaCount = 1 then flexDeltaLog.[deltaStart]
+                else
+                    nextFlexDeltaGroupId <- nextFlexDeltaGroupId + 1
+                    let arr = Array.init deltaCount (fun i -> flexDeltaLog.[deltaStart + i])
+                    DeltaGroup (nextFlexDeltaGroupId, arr)
+            let entry : FlexFinalEntry = {
+                Box = box
+                AvailableWidth = availWidth
+                AssignedWidthReference = assignedWidthReference
+                AssignedHeight = assignedHeight
+                BlockifiedAsItem = blockifyAsFlexGridItem
+                StyleInvalidated = styleInvalidated
+                Context = ctx
+                Parent = parentComputed
+                Sheet = stylesheet
+                FontGeneration = Fonts.generation ()
+                UnsafeReason = unsafeReason
+                CacheDelta = cacheDelta
+            }
+            let existing = match memo.FlexFinalMemo.TryGetValue node.id with true, l -> l | _ -> []
+            memo.FlexFinalMemo.[node.id] <- entry :: (List.truncate 3 existing)
+        | _ -> ()
+        (box, outCache)
+    finally
+        styleInvalidated <- outer
 
 /// A child-list edit changes layout, but is not an attribute/state edit on the
 /// parent. Compare pre-batch and current sibling inputs before consulting caches.
@@ -7244,9 +7399,23 @@ let layoutIncremental
     prepareLayoutChanges node stylesheet cache stats
     styleInvalidated <- false
     layoutPass <- layoutPass + 1
-    layoutIncrementalWithBidi false (selectorProjection stylesheet)
-        node None availWidth ValueNone parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
-        ancestors precedingSiblings followingSiblings ancestorSibCtxs false None
+    let installedSelectors =
+        if stats.selectors.IsNone then
+            stats.selectors <- Some (layoutSelectors ())
+            true
+        else false
+    let savedFlexDepth = flexMeasureDepth
+    let savedDeltaLog = flexDeltaLog
+    flexMeasureDepth <- 0
+    flexDeltaLog <- ResizeArray()
+    try
+        layoutIncrementalWithBidi false (selectorProjection stylesheet)
+            node None availWidth ValueNone parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
+            ancestors precedingSiblings followingSiblings ancestorSibCtxs false None
+    finally
+        flexMeasureDepth <- savedFlexDepth
+        flexDeltaLog <- savedDeltaLog
+        if installedSelectors then stats.selectors <- None
 
 let private rootMatchContextForMetrics =
     Some {
@@ -7353,79 +7522,93 @@ let layoutViewportPass pass
     selectiveImageUnsafe <- false
     selectiveImageUnsafeReason <- ""
 
-    // Index the stylesheet for faster matching (can be reused across frames). Origin-aware:
-    // The leading documentUaRuleCount rules are user-agent; the following
-    // documentUserRuleCount rules are user origin.
-    let indexed =
-        Cascade.indexStylesheetWithOriginsReused
-            stylesheet
-            Cascade.documentUaRuleCount
-            Cascade.documentUserRuleCount
-    docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
-    let indexMs = phase()
-    let styleCache = Cascade.createStyleCacheWithTrace stats.styleWork
-    Cascade.resetInheritedBaseCache ()
-    let cacheCreateMs = phase()
+    let installedSelectors =
+        if stats.selectors.IsNone then
+            stats.selectors <- Some (layoutSelectors ())
+            true
+        else false
+    let savedFlexDepth = flexMeasureDepth
+    let savedDeltaLog = flexDeltaLog
+    flexMeasureDepth <- 0
+    flexDeltaLog <- ResizeArray()
+    try
+        // Index the stylesheet for faster matching (can be reused across frames). Origin-aware:
+        // The leading documentUaRuleCount rules are user-agent; the following
+        // documentUserRuleCount rules are user origin.
+        let indexed =
+            Cascade.indexStylesheetWithOriginsReused
+                stylesheet
+                Cascade.documentUaRuleCount
+                Cascade.documentUserRuleCount
+        docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
+        let indexMs = phase()
+        let styleCache = Cascade.createStyleCacheWithTrace stats.styleWork
+        Cascade.resetInheritedBaseCache ()
+        let cacheCreateMs = phase()
 
-    // Resolve root metrics so `rem` and `rlh` use the root element's computed values.
-    // CSS media queries and responsive resources use the viewport including
-    // its scrollbar; only the initial containing block loses the gutter.
-    ImageSource.setViewport ctx.ViewportWidth viewportHeight
-    let rootFontSize, rootLineHeight =
-        match stats.selectors with
-        | Some memo ->
-            match memo.RootMetrics with
-            | Some metrics -> metrics
-            | None ->
-                let metrics = rootFontAndLineHeight ctx stylesheet (Some indexed) (Some memo) root
-                memo.RootMetrics <- Some metrics
-                metrics
-        | None -> rootFontAndLineHeight ctx stylesheet (Some indexed) None root
-    // First pass: normal flow layout with indexed matching and style caching
-    let rootCtx =
-        { ctx with
-            ViewportHeight = viewportHeight
-            RootFontSize = rootFontSize
-            RootLineHeight = rootLineHeight
-            ContainingHeight = Some viewportHeight
-            PositionedContainingSize = ValueSome (Some availableWidth, Some viewportHeight) }
-    if pass <> ScrollbarCommit then prepareLayoutChanges root stylesheet layoutCache stats
-    styleInvalidated <- false
-    layoutPass <- layoutPass + 1
-    let (layoutBox, newLayoutCache) =
-        layoutIncrementalWithBidi true (selectorProjection stylesheet) root None availableWidth ValueNone Map.empty stylesheet rootCtx layoutCache stats None
-            (Some indexed) (Some styleCache) [] [] [] [] false None
-    let flowMs = phase()
+        // Resolve root metrics so `rem` and `rlh` use the root element's computed values.
+        // CSS media queries and responsive resources use the viewport including
+        // its scrollbar; only the initial containing block loses the gutter.
+        ImageSource.setViewport ctx.ViewportWidth viewportHeight
+        let rootFontSize, rootLineHeight =
+            match stats.selectors with
+            | Some memo ->
+                match memo.RootMetrics with
+                | Some metrics -> metrics
+                | None ->
+                    let metrics = rootFontAndLineHeight ctx stylesheet (Some indexed) (Some memo) root
+                    memo.RootMetrics <- Some metrics
+                    metrics
+            | None -> rootFontAndLineHeight ctx stylesheet (Some indexed) None root
+        // First pass: normal flow layout with indexed matching and style caching
+        let rootCtx =
+            { ctx with
+                ViewportHeight = viewportHeight
+                RootFontSize = rootFontSize
+                RootLineHeight = rootLineHeight
+                ContainingHeight = Some viewportHeight
+                PositionedContainingSize = ValueSome (Some availableWidth, Some viewportHeight) }
+        if pass <> ScrollbarCommit then prepareLayoutChanges root stylesheet layoutCache stats
+        styleInvalidated <- false
+        layoutPass <- layoutPass + 1
+        let (layoutBox, newLayoutCache) =
+            layoutIncrementalWithBidi true (selectorProjection stylesheet) root None availableWidth ValueNone Map.empty stylesheet rootCtx layoutCache stats None
+                (Some indexed) (Some styleCache) [] [] [] [] false None
+        let flowMs = phase()
 
-    // Second pass: position absolute/fixed elements
-    let rootContainingBlock = ContainingBlock.viewport availableWidth viewportHeight
-    let finalBox = positionAbsoluteElements layoutBox rootContainingBlock 0.0 0.0 availableWidth viewportHeight
-    let finalBox = { finalBox with height = max finalBox.height viewportHeight }
-    let absMs = phase()
-    if pass <> ScrollbarProbe then finishViewportLayout root
+        // Second pass: position absolute/fixed elements
+        let rootContainingBlock = ContainingBlock.viewport availableWidth viewportHeight
+        let finalBox = positionAbsoluteElements layoutBox rootContainingBlock 0.0 0.0 availableWidth viewportHeight
+        let finalBox = { finalBox with height = max finalBox.height viewportHeight }
+        let absMs = phase()
+        if pass <> ScrollbarProbe then finishViewportLayout root
 
-    if traceProfile then
-        let hits, misses, count = Cascade.styleCacheStats styleCache
-        eprintfn
-            "[layout-profile] rootOptimized total=%dms index=%dms cacheCreate=%dms flow=%dms absolute=%dms nodes=%d cacheHits=%d styleMs=%d pseudoMs=%d shadowIndexMs=%d styleHits=%d styleMisses=%d styleCount=%d stylesheetRules=%d layoutCacheIn=%d layoutCacheOut=%d"
-            sw.ElapsedMilliseconds
-            indexMs
-            cacheCreateMs
-            flowMs
-            absMs
-            stats.layoutsComputed
-            stats.cacheHits
-            (ticksToMs stats.styleTicks)
-            (ticksToMs stats.pseudoTicks)
-            (ticksToMs stats.shadowIndexTicks)
-            hits
-            misses
-            count
-            stylesheet.Length
-            layoutCache.Count
-            newLayoutCache.Count
+        if traceProfile then
+            let hits, misses, count = Cascade.styleCacheStats styleCache
+            eprintfn
+                "[layout-profile] rootOptimized total=%dms index=%dms cacheCreate=%dms flow=%dms absolute=%dms nodes=%d cacheHits=%d styleMs=%d pseudoMs=%d shadowIndexMs=%d styleHits=%d styleMisses=%d styleCount=%d stylesheetRules=%d layoutCacheIn=%d layoutCacheOut=%d"
+                sw.ElapsedMilliseconds
+                indexMs
+                cacheCreateMs
+                flowMs
+                absMs
+                stats.layoutsComputed
+                stats.cacheHits
+                (ticksToMs stats.styleTicks)
+                (ticksToMs stats.pseudoTicks)
+                (ticksToMs stats.shadowIndexTicks)
+                hits
+                misses
+                count
+                stylesheet.Length
+                layoutCache.Count
+                newLayoutCache.Count
 
-    (finalBox, newLayoutCache, indexed, styleCache)
+        (finalBox, newLayoutCache, indexed, styleCache)
+    finally
+        flexMeasureDepth <- savedFlexDepth
+        flexDeltaLog <- savedDeltaLog
+        if installedSelectors then stats.selectors <- None
 
 let layoutInViewport root availableWidth viewportHeight stylesheet ctx cache stats =
     layoutViewportPass Standalone root availableWidth viewportHeight stylesheet ctx cache stats

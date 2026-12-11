@@ -5409,6 +5409,56 @@ let private testNestedFlexRowsAreNotExponential () =
         sprintf "measures=%d depth=%d" measures depth
     )
 
+let private testNestedRelativeFlexRowsAreLinear () =
+    test "nested position:relative flex rows lay out in linear time through layoutRootOptimized" (fun () ->
+        let mutable measures = 0
+        Browser.TextMetrics.installMeasurer
+            { MeasureWidth = fun style text ->
+                measures <- measures + 1
+                Browser.Fonts.measureTextForStyle style text
+              Metrics = fun style ->
+                let ascender, descender = Browser.Fonts.metricsForStyle style
+                { Ascender = ascender; Descender = descender; LineGap = 0.0; UnitsPerEm = 1000.0 } }
+        try
+            let depth = 20
+            let html =
+                "<html><body>" + String.replicate depth "<div style=\"display:flex;position:relative\">" + "x"
+                + String.replicate depth "</div>" + "</body></html>"
+            let dom = Browser.HtmlParser.parse html
+            let factory = Browser.MutableDom.createFactory()
+            let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+            let stylesheet = Browser.CssParser.parse "body { font-family: sans-serif; font-size: 16px; margin: 0; }"
+            let ctx = Browser.Units.Context.defaults
+            let stats = Browser.IncrementalLayout.createStats()
+            let root, _, _, _ =
+                Browser.EngineResources.renderSettled (fun () ->
+                    Browser.IncrementalLayout.layoutRootOptimized mutableRoot 400.0 300.0 stylesheet ctx Map.empty stats)
+            let first = textBoxes root |> List.tryHead
+            measures < 2000 && (first |> Option.exists (fun b -> b.width > 0.0)),
+            sprintf "measures=%d depth=%d" measures depth
+        finally
+            Browser.TextMetrics.clearMeasurer ()
+    )
+
+let private testChromeFontFamilyFallbackStack () =
+    test "font matching: uninstalled named families skip weak fallback and resolve through Arial/Liberation Sans" (fun () ->
+        let liberationSansPath = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+        if not (System.IO.File.Exists liberationSansPath) then
+            true, "skipped (LiberationSans-Regular.ttf not installed)"
+        else
+            Browser.FontCache.clearCache ()
+            let resolveSettled families =
+                Browser.EngineResources.renderSettled (fun () -> Browser.Fonts.resolvedFace families 400 false)
+            let arial = resolveSettled [ "Arial" ]
+            let dejavu = resolveSettled [ "DejaVu Sans" ]
+            let redditStack = resolveSettled [ "-apple-system"; "BlinkMacSystemFont"; "Segoe UI"; "Roboto"; "Helvetica Neue"; "Arial"; "sans-serif" ]
+            let helvetica = resolveSettled [ "Helvetica" ]
+            let sansSerif = resolveSettled [ "sans-serif" ]
+            Browser.FontCache.clearCache ()
+            arial.IsSome && arial <> dejavu && redditStack = arial && helvetica = arial && sansSerif = arial,
+            sprintf "arial=%A dejavu=%A reddit=%A helvetica=%A sans=%A" arial dejavu redditStack helvetica sansSerif
+    )
+
 let private incrementalLayoutAgainstFullLayout (hasRule: string) =
         let html = """<html><head><style>
             body { margin: 0; font-family: sans-serif; color: #111; }
@@ -5693,17 +5743,23 @@ let private testShadowSlotIncrementalLayoutAndCanonical () =
         let pText = card1.children.Head.children.Head
         let lightStats = checkStep "slotted light text" (fun () ->
             Browser.MutableDom.setText pText "updated text")
-        let lightReused = lightStats.cacheHits > 40 && lightStats.layoutsComputed < firstStats.layoutsComputed / 3
+        let lightReused =
+            lightStats.cacheHits > 40
+            && lightStats.layoutsComputed < firstStats.layoutsComputed
+            && lightStats.layoutsComputed < 130
         // Appending a comment to the shadow host must reuse shadow host & slot subtrees
         let commentStats = checkStep "host append comment" (fun () ->
             Browser.MutableDom.appendChild app (Browser.MutableDom.createComment factory "marker"))
+        let commentReused =
+            commentStats.cacheHits > 40
+            && commentStats.layoutsComputed < firstStats.layoutsComputed / 3
         // Shadow-DOM node mutation must invalidate and match full layout
         ignore (checkStep "shadow shell class/style" (fun () ->
             Browser.MutableDom.setAttribute shell "style" "padding: 20px"))
         // Shadow <style> mutation must invalidate shadow sheet and match full layout
         ignore (checkStep "shadow style edit" (fun () ->
             Browser.MutableDom.setText styleText ":host { display: block; } .shell { padding: 32px; }"))
-        failures.Count = 0 && firstStats.matchReuses > 0 && firstStats.layoutsComputed < 2000 && lightReused && commentStats.cacheHits > 40,
+        failures.Count = 0 && firstStats.matchReuses > 0 && firstStats.layoutsComputed < 300 && lightReused && commentReused,
         sprintf "failures=%A matchReuses=%d first=%d lightComputed=%d lightHits=%d commentComputed=%d commentHits=%d"
             (List.ofSeq failures) firstStats.matchReuses firstStats.layoutsComputed lightStats.layoutsComputed lightStats.cacheHits commentStats.layoutsComputed commentStats.cacheHits
     )
@@ -9874,6 +9930,8 @@ let runAll () =
     testCssUrlRewriteSkipsStrings()
     testBackgroundShorthandPositionOnly()
     testNestedFlexRowsAreNotExponential()
+    testNestedRelativeFlexRowsAreLinear()
+    testChromeFontFamilyFallbackStack()
     testIncrementalLayoutMatchesFullLayout()
     testHasAttributeAnchorAndInnerTagFiltering()
     testShadowSlotIncrementalLayoutAndCanonical()

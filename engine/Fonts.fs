@@ -172,7 +172,7 @@ let private declaredFamilies (css: string) : string list =
 /// the user-agent stylesheet's families, in the four styles.
 let catalogSpecs () : string list =
     let families =
-        [ "sans-serif"; "serif"; "monospace" ] @ declaredFamilies Browser.UserAgentCss.css
+        [ "sans-serif"; "serif"; "monospace"; "Arial"; "Times New Roman"; "Courier New" ] @ declaredFamilies Browser.UserAgentCss.css
         |> List.distinct
     [ for family in families do
         for weight, italic in [ 400, false; 700, false; 400, true; 700, true ] do
@@ -347,35 +347,72 @@ type private Lookup =
     | Missing
     | Waiting
 
-/// The system answer for `spec`. An unknown spec becomes pending: the host will look it up.
-let private systemFace (store: Store) (spec: string) : Lookup =
-    let key = spec.ToLowerInvariant()
+let private metricCompatibleGroup = function
+    | "arial" | "arimo" | "liberation sans" -> 1
+    | "times new roman" | "tinos" | "liberation serif" -> 2
+    | "courier new" | "cousine" | "liberation mono" -> 3
+    | "cambria" | "caladea" -> 4
+    | "calibri" | "carlito" -> 5
+    | _ -> 0
+
+let private familyMatchesRequested (requestedLower: string) (returnedFamilies: string list) : bool =
+    let requestedGroup = metricCompatibleGroup requestedLower
+    returnedFamilies
+    |> List.exists (fun f ->
+        let returnedLower = f.Trim().ToLowerInvariant()
+        returnedLower = requestedLower
+        || (requestedGroup <> 0 && metricCompatibleGroup returnedLower = requestedGroup))
+
+let private blinkAlternate = function
+    | "helvetica" -> Some "Arial"
+    | "arial" -> Some "Helvetica"
+    | "times" -> Some "Times New Roman"
+    | "times new roman" -> Some "Times"
+    | "courier" -> Some "Courier New"
+    | "courier new" -> Some "Courier"
+    | _ -> None
+
+/// The system answer for `family` checked against metric equivalence when `requireMatch` is true.
+/// An unknown spec becomes pending: the host will look it up.
+let private systemFaceChecked (store: Store) (family: string) (spec: string) (key: string) (requireMatch: bool) : Lookup =
     match store.Matches.TryGetValue key with
     | true, Matched answer ->
-        match answer.Face with
-        | None -> Missing
-        | Some handle ->
-            match faceState store handle with
-            | FaceReady face -> Found face
-            | FaceFailed _ -> Missing
-            | FacePending -> Waiting
+        if not requireMatch || familyMatchesRequested (family.ToLowerInvariant()) answer.Families then
+            match answer.Face with
+            | None -> Missing
+            | Some handle ->
+                match faceState store handle with
+                | FaceReady face -> Found face
+                | FaceFailed _ -> Missing
+                | FacePending -> Waiting
+        else Missing
     | true, MatchPending _ -> Waiting
     | _ ->
         store.Matches.[key] <- MatchPending spec
         Waiting
 
-/// True when the system really has `family` (fontconfig always answers with something, so the
-/// answer's families say). None while the answer is pending.
+let private systemFamilyInstalled (store: Store) (family: string) : bool option =
+    let name = family.ToLowerInvariant()
+    match store.Matches.TryGetValue name with
+    | true, Matched answer -> Some (familyMatchesRequested name answer.Families)
+    | true, MatchPending _ -> None
+    | _ ->
+        store.Matches.[name] <- MatchPending family
+        None
+
+/// True when the system really has `family` (direct match, metric-compatible equivalent, or
+/// Blink alternate). None while the answer is pending.
 let private familyIsInstalled (store: Store) (family: string) : bool option =
     let name = family.ToLowerInvariant()
     if List.contains name genericFamilies then Some true
     else
-        match store.Matches.TryGetValue name with
-        | true, Matched answer -> Some (answer.Families |> List.exists (fun f -> f.Trim().ToLowerInvariant() = name))
-        | true, MatchPending _ -> None
-        | _ ->
-            store.Matches.[name] <- MatchPending family
-            None
+        match systemFamilyInstalled store family with
+        | Some true -> Some true
+        | Some false ->
+            match blinkAlternate name with
+            | Some alt -> systemFamilyInstalled store alt
+            | None -> Some false
+        | None -> None
 
 let private familyHasWebFont (store: Store) (family: string) : bool =
     store.WebFontFaces.ContainsKey(family.ToLowerInvariant())
@@ -462,19 +499,31 @@ let private webChainFaces (store: Store) (key: string) : Face list =
 let private resolveFontUncached (store: Store) (families: string list) (weight: int) (italic: bool) : (Face * bool) option * string =
     let families = effectiveFamilies store families
     let standIn () = defaultFace store |> Option.map (fun f -> (f, false))
+    let trySystem (family: string) (requireMatch: bool) : Lookup =
+        let spec = buildSpec family weight italic
+        let key = spec.ToLowerInvariant()
+        match cachedFace store key with
+        | Some face -> Found face
+        | None ->
+            match systemFaceChecked store family spec key requireMatch with
+            | Found face ->
+                store.Resolved.[key] <- face.Handle
+                Found face
+            | status -> status
+    let tryFirstSystem candidates =
+        let rec loop = function
+            | [] -> None
+            | (family, requireMatch) :: rest ->
+                match trySystem family requireMatch with
+                | Found face -> Some (Some (face, false), "")
+                | Missing | Waiting -> loop rest
+        loop candidates
     let rec tryFamilies fams =
         match fams with
         | [] ->
-            let spec = buildSpec "sans-serif" weight italic
-            let key = spec.ToLowerInvariant()
-            match cachedFace store key with
-            | Some face -> Some (face, false), ""
-            | None ->
-                match systemFace store spec with
-                | Found face ->
-                    store.Resolved.[key] <- face.Handle
-                    Some (face, false), ""
-                | Missing | Waiting -> standIn (), ""
+            match tryFirstSystem [ "Times New Roman", true; "serif", false; "sans-serif", false ] with
+            | Some resolved -> resolved
+            | None -> standIn (), ""
         | family :: rest ->
             let web =
                 webMatch store family weight italic
@@ -485,16 +534,24 @@ let private resolveFontUncached (store: Store) (families: string list) (weight: 
                 store.WebFontApplied.Add(family.ToLowerInvariant()) |> ignore
                 Some (face, weight >= 600 && faceWeight < 600), key
             | None ->
-                let spec = buildSpec family weight italic
-                let key = spec.ToLowerInvariant()
-                match cachedFace store key with
-                | Some face -> Some (face, false), ""
-                | None ->
-                    match systemFace store spec with
-                    | Found face ->
-                        store.Resolved.[key] <- face.Handle
-                        Some (face, false), ""
-                    | Missing | Waiting -> tryFamilies rest
+                let lower = family.ToLowerInvariant()
+                let resolved =
+                    match lower with
+                    | "sans-serif" -> tryFirstSystem [ "Arial", true; "sans-serif", false ]
+                    | "serif" -> tryFirstSystem [ "Times New Roman", true; "serif", false ]
+                    | "monospace" -> tryFirstSystem [ "Courier New", true; "monospace", false ]
+                    | _ when List.contains lower genericFamilies -> tryFirstSystem [ family, false ]
+                    | _ ->
+                        match trySystem family true with
+                        | Found face -> Some (Some (face, false), "")
+                        | Missing ->
+                            match blinkAlternate lower with
+                            | Some alt -> tryFirstSystem [ alt, true ]
+                            | None -> None
+                        | Waiting -> None
+                match resolved with
+                | Some answer -> answer
+                | None -> tryFamilies rest
     tryFamilies families
 
 /// The resolution of a family list at (weight, italic) in the store's current generation, from
