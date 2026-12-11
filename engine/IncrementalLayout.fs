@@ -391,7 +391,9 @@ type CacheEntry = {
     availableWidth: float            // Must match current context for cache hit
     assignedHeight: float voption     // Definite border-box height assigned by a parent
     blockifiedAsItem: bool            // Flex/grid-item blockification affects computed display
-    parentComputed: Map<string, Value>  // Inherited style it was computed under
+    parentComputed: Map<string, Value>  // Full parent style (used only when non-inherited parent properties are read)
+    parentInherited: Map<string, Value> // Canonical inherited + custom-property layer from parent
+    readsNonInheritedParent: bool       // True when this element read border/padding/etc. via `inherit` or PendingShorthand
     stylesheet: StyleSheet            // By identity: a replaced sheet invalidates everything
     pass: int                         // The layout pass that computed it
     layoutContext: Units.Context      // Includes the percentage reference for an assigned flex width
@@ -416,9 +418,10 @@ let restoreLayoutPass pass = layoutPass <- pass
 let private layoutContextKey assignedWidthReference (ctx: Units.Context) : Units.Context =
     { ctx with ContainingWidth = assignedWidthReference }
 
-let private cacheEntry box computedMap parentComputed stylesheet availWidth assignedHeight blockified assignedWidthReference ctx =
+let private cacheEntry box computedMap parentComputed parentInherited readsNonInherited stylesheet availWidth assignedHeight blockified assignedWidthReference ctx =
     { box = box; computedMap = computedMap; availableWidth = availWidth; assignedHeight = assignedHeight
-      blockifiedAsItem = blockified; parentComputed = parentComputed; stylesheet = stylesheet
+      blockifiedAsItem = blockified; parentComputed = parentComputed; parentInherited = parentInherited
+      readsNonInheritedParent = readsNonInherited; stylesheet = stylesheet
       pass = layoutPass; layoutContext = layoutContextKey assignedWidthReference ctx
       fontGeneration = Browser.Fonts.generation (); alternates = [] }
 
@@ -455,8 +458,12 @@ let private storeCacheEntryCore (keepClean: bool) (recordDelta: bool) (nodeId: N
         | Some previous when keepClean
                              && previous.fontGeneration = entry.fontGeneration
                              && obj.ReferenceEquals(previous.stylesheet, entry.stylesheet)
-                             && (obj.ReferenceEquals(previous.parentComputed, entry.parentComputed)
-                                 || previous.parentComputed = entry.parentComputed) ->
+                             && (if previous.readsNonInheritedParent || entry.readsNonInheritedParent then
+                                     obj.ReferenceEquals(previous.parentComputed, entry.parentComputed)
+                                     || previous.parentComputed = entry.parentComputed
+                                 else
+                                     obj.ReferenceEquals(previous.parentInherited, entry.parentInherited)
+                                     || previous.parentInherited = entry.parentInherited) ->
             ({ previous with pass = layoutPass; alternates = [] } :: (previous.alternates |> List.map (fun a -> { a with pass = layoutPass })))
             |> List.filter (fun e ->
                 e.availableWidth <> entry.availableWidth || e.assignedHeight <> entry.assignedHeight
@@ -2703,14 +2710,25 @@ let rec private layoutNodeInContext canonical projection
     let moduleStateInUse = not containerStack.IsEmpty || parentGridColumns.IsSome || parentGridRows.IsSome
     let keepCleanForStore = not node.dirty && not node.subtreeDirty && not styleInvalidated && not slottedSelfInvalidated && not animated && not moduleStateInUse
     let sameContext (entry: CacheEntry) = entry.layoutContext = layoutContextKey assignedWidthReference ctx
+    let registrations =
+        match indexed with
+        | Some idx -> idx.CustomProperties
+        | None -> Map.empty
+    let curParentInherited =
+        if parentComputed.IsEmpty then parentComputed
+        else Cascade.inheritedLayerOf registrations parentComputed
+    let sameEntryParent (entry: CacheEntry) =
+        if entry.readsNonInheritedParent then
+            obj.ReferenceEquals(entry.parentComputed, parentComputed) || entry.parentComputed = parentComputed
+        else
+            obj.ReferenceEquals(entry.parentInherited, curParentInherited) || entry.parentInherited = curParentInherited
     let unchanged =
         if not node.dirty && not node.subtreeDirty && not animated && not styleInvalidated && not slottedSelfInvalidated && not moduleStateInUse then
             match cached |> Option.bind forThisWidth with
             | Some entry when sameContext entry
                               && entry.fontGeneration = Browser.Fonts.generation ()
                               && obj.ReferenceEquals(entry.stylesheet, stylesheet)
-                              && (obj.ReferenceEquals(entry.parentComputed, parentComputed)
-                                  || entry.parentComputed = parentComputed) -> Some entry
+                              && sameEntryParent entry -> Some entry
             | _ -> None
         else None
     // Within a pass a result stands even on a dirty node: nothing changes between the calls.
@@ -2839,6 +2857,7 @@ let rec private layoutNodeInContext canonical projection
                 QueryContainerWidth = queryContainerWidth ()
                 QueryContainerHeight = queryContainerHeight () }
         let styleStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
+        let mutable nodeReadsNonInherited = false
         let (style, computedMap) =
             if isComment then
                 (Style.Style.defaults, parentComputed)
@@ -2865,9 +2884,11 @@ let rec private layoutNodeInContext canonical projection
                                 memo.Cascades.[node.id] <- result
                                 result
                         | _ -> select ()
+                    if Cascade.readsNonInheritedParent cascaded then nodeReadsNonInherited <- true
                     Cascade.resolveCascadedCached ctxWithContaining idx elem parentComputed sc cascaded
                 | _ ->
                     // Standard path: full cascade
+                    nodeReadsNonInherited <- true
                     Cascade.computeElementStyleResolved ctxWithContaining stylesheet elem parentComputed (Some node.interactiveState) siblingCtx (matchContext ())
         if stats.traceProfile then
             stats.styleTicks <- stats.styleTicks + elapsedTicks styleStart
@@ -2887,6 +2908,7 @@ let rec private layoutNodeInContext canonical projection
             if matched.IsEmpty then (style, computedMap)
             else
                 let cascaded = Cascade.cascade matched
+                if Cascade.readsNonInheritedParent cascaded then nodeReadsNonInherited <- true
                 let outerDeclared =
                     match indexed with
                     | Some idx ->
@@ -3116,7 +3138,7 @@ let rec private layoutNodeInContext canonical projection
                 textPaint = MeasuredText (lines, availWidth)
             }
             // Cache stores with recomputed=false (for future cache hits)
-            let entry = cacheEntry box computedMap parentComputed stylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
+            let entry = cacheEntry box computedMap parentComputed curParentInherited false stylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
             (box, storeCacheEntryCore keepCleanForStore true node.id entry cache)
 
         | ElementNode (tag, attrs, _, _) ->
@@ -3659,7 +3681,7 @@ let rec private layoutNodeInContext canonical projection
                     children = allChildBoxes; recomputed = true
                     textPaint = NoText
                 }
-                let entry = cacheEntry box computedMap parentComputed ownStylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
+                let entry = cacheEntry box computedMap parentComputed curParentInherited nodeReadsNonInherited ownStylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
                 (box, storeCacheEntryCore keepCleanForStore true node.id entry cache)
             else
 
@@ -7084,7 +7106,7 @@ let rec private layoutNodeInContext canonical projection
                 textPaint = NoText
             }
             // Cache stores with recomputed=false (for future cache hits)
-            let entry = cacheEntry box computedMap parentComputed ownStylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
+            let entry = cacheEntry box computedMap parentComputed curParentInherited nodeReadsNonInherited ownStylesheet availWidth assignedHeight blockifyAsFlexGridItem assignedWidthReference ctx
             (box, storeCacheEntryCore keepCleanForStore true node.id entry cache)
 
 and private hasDirtySlotInShadow (n: DomNode) =

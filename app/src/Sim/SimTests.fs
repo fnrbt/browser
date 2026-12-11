@@ -6541,6 +6541,94 @@ let private testDescendantDefinedSelectorSkipsUnmatchedCustomElementAndManyAttrs
             passed, sprintf "w0=%.1f noAnc=%b keepReused=%b w1=%.1f traces=%A" w0 noAncestorMiss keepReused w1 (List.ofSeq traces)
     )
 
+let private testNonInheritedParentChangePreservesChildCacheAndInheritKeywordStillUpdates () =
+    test "VmDocument: non-inherited parent change preserves child cache while inherit keyword and inherited props still update" (fun () ->
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                .p { width: 300px; border-top-left-radius: 4px; color: rgb(10, 20, 30); }
+                #plain { width: 100px; height: 20px; }
+                #inh { width: 100px; height: 20px; border-top-left-radius: inherit; }
+            </style></head><body>
+                <div id="p" class="p">
+                    <div id="plain">Plain</div>
+                    <div id="inh">Inh</div>
+                </div>
+            </body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                | _ -> n.children |> List.tryPick (findId id)
+            let rec findBoxId (id: int) (box: Browser.IncrementalLayout.MLayoutBox) =
+                if box.nodeId = id then Some box
+                else box.children |> List.tryPick (findBoxId id)
+            let p = (findId "p" doc.Root).Value
+            let plain = (findId "plain" doc.Root).Value
+            let inh = (findId "inh" doc.Root).Value
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let traces = ResizeArray<string>()
+            doc.TraceLayout <- Some traces.Add
+            let hasReusedAtLeast minReused =
+                traces
+                |> Seq.exists (fun s ->
+                    if not (s.StartsWith("end ")) then false
+                    else
+                        let idx = s.IndexOf("reused=")
+                        if idx < 0 then false
+                        else
+                            let tail = s.Substring(idx + 7).Split(' ').[0]
+                            match System.Int32.TryParse tail with
+                            | true, n -> n >= minReused
+                            | _ -> false)
+            Browser.MutableDom.setStyle p "padding-top" "8px"
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let noInhMiss = not (traces |> Seq.exists (fun s -> s.Contains("miss:inheritance")))
+            let reusedBoth = hasReusedAtLeast 2
+            traces.Clear()
+            Browser.MutableDom.setStyle p "border-top-left-radius" "12px"
+            let box3 = Browser.VmDocument.layout doc 800.0 600.0
+            let inhRadius = (findBoxId inh.id box3).Value.style.BorderTopLeftRadius
+            let reusedPlain = hasReusedAtLeast 1
+            Browser.MutableDom.setStyle p "color" "rgb(200, 10, 20)"
+            let box4 = Browser.VmDocument.layout doc 800.0 600.0
+            let plainColor = (findBoxId plain.id box4).Value.style.Color
+            let passed =
+                noInhMiss && reusedBoth && inhRadius = Some 12.0 && reusedPlain
+                && plainColor.R = 200uy && plainColor.G = 10uy && plainColor.B = 20uy
+            passed, sprintf "noInhMiss=%b reusedBoth=%b inhRadius=%A reusedPlain=%b plainColor=%A"
+                noInhMiss reusedBoth inhRadius reusedPlain plainColor
+    )
+
+let private testStyleInputsCacheSharesAcrossDistinctNonInheritedParents () =
+    test "Cascade: ByInputs cache shares element style lookups across parents differing only in non-inherited props" (fun () ->
+        let rows =
+            [ for i in 1 .. 10 ->
+                sprintf """<div style="margin-top: %dpx"><span class="chip">Hi</span></div>""" i ]
+            |> String.concat "\n"
+        let html =
+            sprintf """<html><head><style>
+                :root { --tok-a: 1px; --tok-b: rgb(1, 2, 3); --tok-c: 14px; }
+                body { margin: 0; }
+                .chip { color: var(--tok-b); font-size: var(--tok-c); }
+            </style></head><body>%s</body></html>""" rows
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
+        let stats = Browser.IncrementalLayout.createStats()
+        let work = Browser.Cascade.createStyleCacheWork ()
+        stats.styleWork <- Some work
+        ignore (Browser.IncrementalLayout.layoutViewportPass Browser.IncrementalLayout.Standalone root 800.0 600.0 sheet Browser.Units.Context.defaults Map.empty stats)
+        let passed = work.InputHits >= 8
+        passed, sprintf "inputHits=%d inputMisses=%d internMisses=%d" work.InputHits work.InputMisses work.InternMisses
+    )
+
 let private testHostSlottedCombinatorAndSpinnerHide () =
     test "shadow DOM :host(:not([loading])) ::slotted() hides and shows slotted element by host attribute" (fun () ->
         let html =
@@ -10727,6 +10815,8 @@ let runAll () =
     testShadowAttachWithoutSlottedPreservesCleanLightSubtree()
     testUnmatchedSystemFontDeliverySkipsGenerationBump()
     testDescendantDefinedSelectorSkipsUnmatchedCustomElementAndManyAttrs()
+    testNonInheritedParentChangePreservesChildCacheAndInheritKeywordStillUpdates()
+    testStyleInputsCacheSharesAcrossDistinctNonInheritedParents()
     testHostSlottedCombinatorAndSpinnerHide()
     testAspectRatioMaxHeightThroughDisplayContents()
     testMissingFamilySkippedAheadOfWebFont()

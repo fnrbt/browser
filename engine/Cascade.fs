@@ -5050,6 +5050,28 @@ let inheritedProperties = Set.ofList (svgPaintProperties @ [
     "color-scheme"
 ])
 
+let private hasPendingShorthandValue (v: Value) =
+    match v with
+    | CssParser.PendingShorthand _ | CssParser.WithUrlBase (_, CssParser.PendingShorthand _) -> true
+    | _ -> false
+
+/// True if `cascaded` can depend on a non-inherited property or shorthand expansion from `parentComputed`.
+let readsNonInheritedParent (cascaded: Map<string, Value>) : bool =
+    let mutable reads = false
+    for KeyValue(prop, value) in cascaded do
+        if not reads then
+            if hasPendingShorthandValue value then
+                reads <- true
+            else
+                match value with
+                | Keyword "inherit" ->
+                    if prop.StartsWith(logicalCascadePrefix, System.StringComparison.Ordinal)
+                       || (not (Set.contains prop inheritedProperties)
+                           && not (prop.StartsWith("--", System.StringComparison.Ordinal))) then
+                        reads <- true
+                | _ -> ()
+    reads
+
 /// Initial values for properties
 let initialValues = Map.ofList [
     "display", Keyword "block"
@@ -5600,32 +5622,98 @@ let private inheritedBaseCache =
 
 let private inheritedBaseCacheLimit = 20000
 
+let private inheritedLayerCache =
+    System.Collections.Generic.Dictionary<obj, obj * Map<string, Value>>(HashIdentity.Reference)
+
+let private inheritedLayerCacheLimit = 8192
+
 /// Forget the inherited bases. Its keys are the computed styles of one layout pass (a pass interns
 /// its styles afresh, so the next pass has other parents): a layout starts it over, or it would keep
 /// up to 20000 parents of passes long gone, and everything built from them.
 let resetInheritedBaseCache () =
     lock inheritedBaseCache (fun () -> inheritedBaseCache.Clear())
 
+/// Extract or reuse the canonical inherited-property + custom-property layer of `parentStyle`.
+let inheritedLayerOf (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) : Map<string, Value> =
+    lock inheritedLayerCache (fun () ->
+        match inheritedLayerCache.TryGetValue (box parentStyle) with
+        | true, (regs, layer) when obj.ReferenceEquals(regs, registrations) -> layer
+        | _ ->
+            if inheritedLayerCache.Count >= inheritedLayerCacheLimit then inheritedLayerCache.Clear()
+            let layer = initialAndInherited registrations parentStyle
+            inheritedLayerCache.[box parentStyle] <- (box registrations, layer)
+            layer)
+
+let private recordDerivedInheritedLayer
+    (registrations: Map<string, CustomPropertyRegistration>)
+    (parentLayer: Map<string, Value>)
+    (isHtml: bool)
+    (tagName: string)
+    (cascaded: Map<string, Value>)
+    (shared: Map<string, Value>) =
+    let alreadyCached =
+        lock inheritedLayerCache (fun () ->
+            match inheritedLayerCache.TryGetValue (box shared) with
+            | true, (regs, _) -> obj.ReferenceEquals(regs, registrations)
+            | _ -> false)
+    if not alreadyCached then
+        let mutable layer = parentLayer
+        let syncProp (prop: string) =
+            match Map.tryFind prop shared, Map.tryFind prop layer with
+            | Some cv, Some lv when obj.ReferenceEquals(cv, lv) || cv = lv -> ()
+            | Some cv, _ -> layer <- Map.add prop cv layer
+            | None, Some _ -> layer <- Map.remove prop layer
+            | None, None -> ()
+        for KeyValue(prop, _) in uaDefaults isHtml tagName do
+            if Set.contains prop inheritedProperties then syncProp prop
+        for KeyValue(rawProp, _) in cascaded do
+            let prop =
+                if rawProp.StartsWith(logicalCascadePrefix, System.StringComparison.Ordinal) then
+                    let stripLen = logicalCascadePrefix.Length + 4
+                    if rawProp.Length > stripLen then rawProp.Substring(stripLen) else rawProp
+                else rawProp
+            if prop.StartsWith("--", System.StringComparison.Ordinal) then
+                match Map.tryFind prop registrations with
+                | Some reg when not reg.Inherits -> ()
+                | _ -> syncProp prop
+            elif Set.contains prop inheritedProperties then
+                syncProp prop
+        if not registrations.IsEmpty then
+            for KeyValue(name, reg) in registrations do
+                if reg.Inherits then syncProp name
+        syncProp "font-size"
+        syncProp "line-height"
+        syncProp "fill"
+        syncProp "stroke"
+        lock inheritedLayerCache (fun () ->
+            if inheritedLayerCache.Count >= inheritedLayerCacheLimit then inheritedLayerCache.Clear()
+            inheritedLayerCache.[box shared] <- (box registrations, layer))
+
 /// The computed style an element starts from: initial values, under its tag's UA defaults,
 /// under what it inherits from `parentStyle`. Same precedence as adding them in that order.
 let private inheritedBase (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) (isHtml: bool) (tagName: string) : Map<string, Value> =
     let key = uaDefaultsKey isHtml tagName
+    let layer = inheritedLayerOf registrations parentStyle
+    let baseKey = if parentStyle.Count >= initialValues.Count then box layer else box parentStyle
+    let checkMissingInParent = parentStyle.Count < initialValues.Count
     lock inheritedBaseCache (fun () ->
-        let (layer, byTag) =
-            match inheritedBaseCache.TryGetValue (box parentStyle) with
-            | true, (regs, layer, byTag) when obj.ReferenceEquals(regs, registrations) -> (layer, byTag)
+        let byTag =
+            match inheritedBaseCache.TryGetValue baseKey with
+            | true, (regs, _, byTag) when obj.ReferenceEquals(regs, registrations) -> byTag
             | _ ->
                 if inheritedBaseCache.Count >= inheritedBaseCacheLimit then inheritedBaseCache.Clear()
-                let layer = initialAndInherited registrations parentStyle
                 let byTag = System.Collections.Generic.Dictionary<string, Map<string, Value>>()
-                inheritedBaseCache.[box parentStyle] <- (box registrations, layer, byTag)
-                (layer, byTag)
+                inheritedBaseCache.[baseKey] <- (box registrations, layer, byTag)
+                byTag
         match byTag.TryGetValue key with
         | true, b -> b
         | _ ->
             let mutable b = layer
             for KeyValue(prop, value) in uaDefaults isHtml tagName do
-                if not (Set.contains prop inheritedProperties && Map.containsKey prop parentStyle) then
+                let inheritedFromParent =
+                    Set.contains prop inheritedProperties
+                    && (if checkMissingInParent then Map.containsKey prop parentStyle else Map.containsKey prop layer)
+                if not inheritedFromParent then
                     b <- Map.add prop value b
             byTag.[key] <- b
             b)
@@ -8120,9 +8208,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
 /// The longhands of a shorthand that held var() (PendingShorthand): substitute the
 /// element's custom properties into the shorthand's text and expand it. A value that is invalid
 /// after substitution makes the longhand unset (inherited, or its initial value).
-let resolvePendingShorthands (parentComputed: Map<string, Value>) (computed: Map<string, Value>) : Map<string, Value> =
-    // A child inherits the computed paint, not a var() that can be rebound by
-    // the child's custom properties. Invalid substitution falls back to the parent.
+let private resolveComputedPaint (parentComputed: Map<string, Value>) (computed: Map<string, Value>) : Map<string, Value> =
     let computedPaint prop style =
         let substitute v =
             let value =
@@ -8135,7 +8221,12 @@ let resolvePendingShorthands (parentComputed: Map<string, Value>) (computed: Map
         match Map.tryFind prop style with
         | Some ((WithUrlBase _ | Unresolved _) as v) -> substitute v
         | _ -> style
-    let computed = computed |> computedPaint "fill" |> computedPaint "stroke"
+    computed |> computedPaint "fill" |> computedPaint "stroke"
+
+let resolvePendingShorthands (parentComputed: Map<string, Value>) (computed: Map<string, Value>) : Map<string, Value> =
+    // A child inherits the computed paint, not a var() that can be rebound by
+    // the child's custom properties. Invalid substitution falls back to the parent.
+    let computed = resolveComputedPaint parentComputed computed
     let pendingShorthand = function
         | PendingShorthand (shorthand, tokens) -> Some (shorthand, tokens, None)
         | WithUrlBase (baseUrl, PendingShorthand (shorthand, tokens)) -> Some (shorthand, tokens, Some baseUrl)
@@ -8179,6 +8270,13 @@ let resolvePendingShorthands (parentComputed: Map<string, Value>) (computed: Map
                 | Some v -> Map.add prop v result
                 | None -> Map.remove prop result
         result
+
+let resolvePendingShorthandsFor (cascaded: Map<string, Value>) (parentComputed: Map<string, Value>) (computed: Map<string, Value>) : Map<string, Value> =
+    let mutable hasPending = false
+    for KeyValue(_, v) in cascaded do
+        if not hasPending && hasPendingShorthandValue v then hasPending <- true
+    if not hasPending then resolveComputedPaint parentComputed computed
+    else resolvePendingShorthands parentComputed computed
 
 /// CSS Fonts 4 §2.5: the computed value of `font-size` is an absolute length, and that is what
 /// descendants inherit. Left as specified (`1.8em`, `150%`), every descendant re-resolved it
@@ -8547,7 +8645,7 @@ let computeElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet)
     let cascaded = cascadeIndexedElement ctx indexed elem interactiveState siblingCtx matchCtx containers
     let tagName = Dom.Node.tagName elem
     computeStyleWithRegistrations ctx indexed.CustomProperties cascaded parentComputed tagName (Some elem)
-    |> resolvePendingShorthands parentComputed |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
+    |> resolvePendingShorthandsFor cascaded parentComputed |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
 
 /// Compute style with indexed matching and unit resolution
 let computeElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (containers: ContainerInfo list) : Style.Style * Map<string, Value> =
@@ -8559,23 +8657,35 @@ let computeElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedSty
 let private presentationalAttributeNames =
     [ "align"; "bgcolor"; "border"; "cellpadding"; "cellspacing"; "height"; "type"; "valign"; "width" ]
 
-let resolveCascadedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) parentComputed (cache: StyleCache) cascaded =
+let resolveCascadedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (cache: StyleCache) cascaded =
     let tagName = Dom.Node.tagName elem
+    let hasPresentational = presentationalAttributeNames |> List.exists (fun name -> (htmlAttr name elem).IsSome)
+    let mutable hasPending = false
+    for KeyValue(_, v) in cascaded do
+        if not hasPending && hasPendingShorthandValue v then hasPending <- true
+    let parentLayer =
+        if parentComputed.IsEmpty then parentComputed
+        else inheritedLayerOf indexed.CustomProperties parentComputed
+    let needsFullParent = parentComputed.IsEmpty || readsNonInheritedParent cascaded
+    let keyParent = if needsFullParent then parentComputed else parentLayer
     let computeShared () =
         let computed =
             computeStyleWithRegistrations ctx indexed.CustomProperties cascaded parentComputed tagName (Some elem)
-            |> resolvePendingShorthands parentComputed |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
-        internComputedStyle cache ctx computed
+            |> resolvePendingShorthandsFor cascaded parentComputed |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
+        let (shared, style) = internComputedStyle cache ctx computed
+        if not hasPresentational && not hasPending && not parentComputed.IsEmpty then
+            recordDerivedInheritedLayer indexed.CustomProperties parentLayer (hasHtmlUaDefaults (Some elem)) tagName cascaded shared
+        (shared, style)
     let (shared, style) =
         // Presentational attributes are also an input; such elements are computed every time.
-        if presentationalAttributeNames |> List.exists (fun name -> (htmlAttr name elem).IsSome) then
+        if hasPresentational then
             match cache.ByInputs with
             | TracedInputs (w, _) -> w.PresentationalBypasses <- w.PresentationalBypasses + 1
             | PlainInputs _ -> ()
             computeShared ()
         else
             let key =
-                { Parent = parentComputed; Registrations = indexed.CustomProperties
+                { Parent = keyParent; Registrations = indexed.CustomProperties
                   Tag = uaDefaultsKey (hasHtmlUaDefaults (Some elem)) tagName
                   Cascaded = cascaded; Context = ctx }
             match cache.ByInputs with
