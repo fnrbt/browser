@@ -3756,6 +3756,34 @@ let runAwaitBehaviourOnly () =
             (sprintf "globalThis.__deep_parse = (%s) + ':' + (%s);" deepParens deepAdds)
             "__deep_parse"
             "42:150"
+        // Deeply nested AST crossing BaselineV4.maxEmissionDepth (64) must emit cleanly via the EmitTask trampoline.
+        let deepIf = String.replicate 110 "if (true) { " + "globalThis.__deep_emit = (1 ? 7 : 0);" + String.replicate 110 " }"
+        let deepTernary = String.replicate 90 "(true ? " + "99" + String.replicate 90 " : 0)"
+        testGlobalAfterRun "deeply nested AST emits cleanly past BaselineV4 maxEmissionDepth trampoline boundary"
+            (sprintf "%s globalThis.__deep_emit = globalThis.__deep_emit + ':' + (%s);" deepIf deepTernary)
+            "__deep_emit"
+            "7:99"
+        // Top-level IIFEs parse eagerly once while keeping nested inner functions deferred until invoked.
+        testGlobalAfterRun "top-level IIFEs with nested lazy functions, closures, this, and strict mode"
+            """
+            globalThis.__iife_res = '';
+            (function(seed){
+                'use strict';
+                var bump = function(delta){ return seed + delta + ':' + (this === undefined); };
+                globalThis.__iife_res += bump(2);
+            })(10);
+            !function(mult){
+                var selfThis = this === globalThis;
+                var helper = function(v){ return v * mult + ':' + selfThis; };
+                globalThis.__iife_res += '|' + helper(3);
+            }(4);
+            ((x) => {
+                var f = (y) => x + y;
+                globalThis.__iife_res += '|' + f(5);
+            })(20);
+            """
+            "__iife_res"
+            "12:true|12:true|25"
     finally
         for (key, value) in saved do
             System.Environment.SetEnvironmentVariable(key, value)
