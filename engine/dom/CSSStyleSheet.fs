@@ -4,8 +4,15 @@ module Browser.DomImpl.CSSStyleSheet
 open Browser
 open Browser.MutableDom
 open Browser.DomBindings
+open Browser.DomBindings.Types
 
 let receiver (value: JsValue) = JsInterop.tryShared<InlineCssSheet> value
+
+let construct (options: JsValue) : InlineCssSheet =
+    let dict = Binding.dictionary "CSSStyleSheet" options
+    let disabledVal = Binding.dictionaryValue dict "disabled"
+    let disabled = if Binding.isUndefined disabledVal then false else JsInterop.toBoolean disabledVal
+    { Owner = None; Rules = ResizeArray<InlineCssRule>(); RuleList = None; Text = Some ""; Disabled = disabled }
 
 let get_cssRules (self: InlineCssSheet) = CssomState.ruleList self
 let get_rules (self: InlineCssSheet) = get_cssRules self
@@ -14,6 +21,23 @@ let get_ownerRule (_self: InlineCssSheet) = JsInterop.nullValue ()
 let private changed (self: InlineCssSheet) =
     self.Text <- None
     inlineSheetChanged self
+
+let replaceSync (self: InlineCssSheet) (text: string) =
+    for r in self.Rules do
+        r.Sheet <- None
+    self.Rules.Clear()
+    if text <> "" then
+        let owner = Some self
+        for ruleText, kind in CssParser.cssomRuleSources text do
+            if kind <> 3 then
+                self.Rules.Add { Source = ruleText; Kind = kind; Sheet = owner; Value = None }
+    self.Text <- Some text
+    inlineSheetChanged self
+
+let replace (self: InlineCssSheet) (text: string) : JsValue =
+    replaceSync self text
+    let promiseCtor = JsInterop.get (world ()).Realm.Global "Promise"
+    Binding.callMethod promiseCtor "resolve" [ CssomState.sheetValue self ]
 
 let insertRule (self: InlineCssSheet) (rule: string) (index: int64) =
     let kind =

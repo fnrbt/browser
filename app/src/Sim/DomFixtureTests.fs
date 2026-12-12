@@ -1910,6 +1910,42 @@ let private thinDomImageDataFixture =
       Queries = [ query "body" |> withAttr "data-pixels" "retained" ]
       Pixels = [] }
 
+let private domCssStyleSheetScript = """
+(function () {
+    function check(ok, detail) { if (!ok) throw new Error(detail); }
+    var sheet = new CSSStyleSheet();
+    check(sheet instanceof CSSStyleSheet && sheet instanceof StyleSheet, 'instanceof');
+    check(sheet.ownerNode === null && sheet.disabled === false, 'defaults');
+    var dis = new CSSStyleSheet({ disabled: true });
+    check(dis.disabled === true, 'disabled option');
+    var idx = sheet.insertRule('div { color: red; }');
+    check(idx === 0 && sheet.cssRules.length === 1, 'insertRule');
+    sheet.deleteRule(0);
+    check(sheet.cssRules.length === 0, 'deleteRule');
+    sheet.replaceSync('@import "x.css"; p { margin: 0; } span { padding: 0; }');
+    check(sheet.cssRules.length === 2, 'replaceSync skips @import and adds 2 rules');
+    document.body.setAttribute('data-sync', 'ok');
+    sheet.replace('a { color: blue; }').then(function (resolved) {
+        check(resolved === sheet && sheet.cssRules.length === 1, 'replace resolves to sheet');
+        document.body.setAttribute('data-replace', 'ok');
+    });
+})();
+"""
+
+let private domCssStyleSheetFixture =
+    { Name = "constructable CSSStyleSheet"
+      Html = "<html><body></body></html>"
+      Url = "https://example.test/css-style-sheet"
+      Width = 100
+      Height = 100
+      Mode = PageScript domCssStyleSheetScript
+      PumpIterations = 3
+      Queries =
+        [ query "body"
+          |> withAttr "data-sync" "ok"
+          |> withAttr "data-replace" "ok" ]
+      Pixels = [] }
+
 let private fixtures =
     [ fullBrowserAsyncMutationFixture
       modernQuoteDomMutationFixture
@@ -1921,6 +1957,7 @@ let private fixtures =
       modernQuoteDomImageDataFixture
       thinDomSurfaceFixture
       thinDomImageDataFixture
+      domCssStyleSheetFixture
       domWrapperLifecycleFixture
       domClickDelegationFixture
       domCustomElementsFixture ]

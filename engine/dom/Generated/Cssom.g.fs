@@ -67,7 +67,7 @@ let installStyleSheet (realm: Binding.Realm) (ctx: VmDom.Context) =
         (Some (fun this value -> Browser.DomImpl.StyleSheet.set_disabled (Binding.receiverOf "StyleSheet" Browser.DomImpl.StyleSheet.receiver this) (JsInterop.toBoolean value)))
 
 let installCSSStyleSheet (realm: Binding.Realm) (ctx: VmDom.Context) =
-    let target = Binding.defineInterface realm "CSSStyleSheet" (Some "StyleSheet") 0 (None)
+    let target = Binding.defineInterface realm "CSSStyleSheet" (Some "StyleSheet") 0 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.CSSStyleSheet.construct (Binding.arg args 0)))))
     ctx |> ignore
     Binding.attribute realm target "ownerRule"
         (fun this -> Browser.DomImpl.CSSStyleSheet.get_ownerRule (Binding.receiverOf "CSSStyleSheet" Browser.DomImpl.CSSStyleSheet.receiver this))
@@ -81,6 +81,13 @@ let installCSSStyleSheet (realm: Binding.Realm) (ctx: VmDom.Context) =
     Binding.operation1 realm target "deleteRule" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "CSSStyleSheet" "deleteRule" 1 argc
         Browser.DomImpl.CSSStyleSheet.deleteRule (Binding.receiverOf "CSSStyleSheet" Browser.DomImpl.CSSStyleSheet.receiver this) (Binding.toUnsignedLong a0)
+        JsInterop.undefined ())
+    Binding.operation1 realm target "replace" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "CSSStyleSheet" "replace" 1 argc
+        Browser.DomImpl.CSSStyleSheet.replace (Binding.receiverOf "CSSStyleSheet" Browser.DomImpl.CSSStyleSheet.receiver this) (Binding.toUSVString a0))
+    Binding.operation1 realm target "replaceSync" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "CSSStyleSheet" "replaceSync" 1 argc
+        Browser.DomImpl.CSSStyleSheet.replaceSync (Binding.receiverOf "CSSStyleSheet" Browser.DomImpl.CSSStyleSheet.receiver this) (Binding.toUSVString a0)
         JsInterop.undefined ())
     Binding.attribute realm target "rules"
         (fun this -> Browser.DomImpl.CSSStyleSheet.get_rules (Binding.receiverOf "CSSStyleSheet" Browser.DomImpl.CSSStyleSheet.receiver this))
