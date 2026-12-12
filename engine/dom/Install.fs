@@ -352,6 +352,8 @@ let private installExtras (realm: Binding.Realm) =
                     Browser.DomImpl.Attr.set_value (world ()).Ctx (self this) (Binding.toDOMString value))))
     Binding.attribute realm attr "ownerDocument" (fun this -> JsInterop.ofShared (self this).Document) None
     Binding.attribute realm attr "parentNode" (fun this -> ignore (self this); JsInterop.nullValue ()) None
+    Binding.defineInterface realm "CDATASection" (Some "Text") 0 None |> ignore
+    Binding.defineInterface realm "ProcessingInstruction" (Some "CharacterData") 0 None |> ignore
 
 /// The HTML element interface objects (HTMLElement, HTMLParagraphElement, ...) become the HTML
 /// element constructors (HTML §3.2.3) that custom element constructors reach through `super()`,

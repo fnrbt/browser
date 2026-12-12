@@ -287,6 +287,14 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 try process.StandardOutput.BaseStream.Dispose() with _ -> ()
                 try process.StandardError.BaseStream.Dispose() with _ -> ()
                 try do! Task.WhenAll(stdoutDrain, stderrDrain).WaitAsync(TimeSpan.FromSeconds(1.0)) with _ -> ()
+                match result with
+                | Error msg when msg.Contains("Worker pipe closed") ->
+                    let code = try if process.HasExited then sprintf "exit=%d" process.ExitCode else "running" with _ -> "unknown"
+                    let diag = tail.Text
+                    let excerpt = if diag.Length > 2000 then diag.Substring(diag.Length - 2000) else diag
+                    if not (String.IsNullOrWhiteSpace excerpt) then
+                        eprintfn "[engine-vm] worker terminated (%s); tail:\n%s" code excerpt
+                | _ -> ()
                 try process.Dispose() with _ -> ()
                 sharedCanvas |> Option.iter (fun shm -> (shm :> IDisposable).Dispose())
                 completion.TrySetResult(result) |> ignore
