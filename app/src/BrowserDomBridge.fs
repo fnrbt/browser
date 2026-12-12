@@ -750,6 +750,27 @@ let private freshModuleLoadState () =
 
 let mutable private moduleLoadState = freshModuleLoadState ()
 
+let mutable private activeCanvasShm : (nativeint * int) option = None
+let mutable private activeCanvasShmCursor = 0
+
+let setCanvasShm (basePtr: nativeint) (capacity: int) =
+    activeCanvasShm <- if basePtr <> 0n && capacity > 0 then Some (basePtr, capacity) else None
+    activeCanvasShmCursor <- 0
+
+let resetCanvasShmCursor () =
+    activeCanvasShmCursor <- 0
+
+let private stageViewToCanvasShm (viewBits: int32) (expectedBytes: int) : int =
+    match activeCanvasShm with
+    | Some (basePtr, cap) when expectedBytes > 0 && activeCanvasShmCursor <= cap - expectedBytes ->
+        let offset = activeCanvasShmCursor
+        let copied = App.BrowserWasm.copyTypedArrayToNative viewBits (basePtr + nativeint offset) expectedBytes
+        if copied = expectedBytes then
+            activeCanvasShmCursor <- (offset + expectedBytes + 63) &&& (~~~63)
+            offset
+        else -1
+    | _ -> -1
+
 let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerManagedHostBuiltin jit "browser_buffer_from_string"
         [ Js.Compile.Compile.HostArg.Ref ] Js.Compile.Compile.HostResult.Smi
@@ -824,6 +845,11 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
                         (int32 viewBits)
                         (block + nativeint Js.QuoteLang.TypedPtr.Offsets.BlockData)
                         (byteBlockLength block))))
+    Js.Compile.Compile.registerManagedHostBuiltin jit "browser_view_stage_canvas_shm"
+        [ Js.Compile.Compile.HostArg.Raw; Js.Compile.Compile.HostArg.Smi ]
+        Js.Compile.Compile.HostResult.Smi
+        (Js.Compile.Compile.DomBinaryDelegate(fun viewBits expectedBytes ->
+            int64 (stageViewToCanvasShm (int32 viewBits) (int expectedBytes))))
     Js.Compile.Compile.registerManagedHostBuiltin jit "browser_view_copy_from_bytes"
         [ Js.Compile.Compile.HostArg.Raw; Js.Compile.Compile.HostArg.Ref ]
         Js.Compile.Compile.HostResult.Smi

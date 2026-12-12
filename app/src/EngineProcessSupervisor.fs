@@ -248,7 +248,7 @@ module ColdWasm =
 type CallTiming =
     { SendStart: int64; SendEnd: int64; Received: int64; Resumed: int64; RequestBytes: int; ResponseBytes: int }
 
-type Worker private (process: Process, connection: Connection, nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, operationTimeout: TimeSpan, tail: LogTail, stdoutDrain: Task, stderrDrain: Task) =
+type Worker private (process: Process, connection: Connection, nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, operationTimeout: TimeSpan, tail: LogTail, stdoutDrain: Task, stderrDrain: Task, sharedCanvas: SharedCanvasShm option) =
     let processId = process.Id
     let gate = obj()
     let lifetime = new CancellationTokenSource()
@@ -288,6 +288,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 try process.StandardError.BaseStream.Dispose() with _ -> ()
                 try do! Task.WhenAll(stdoutDrain, stderrDrain).WaitAsync(TimeSpan.FromSeconds(1.0)) with _ -> ()
                 try process.Dispose() with _ -> ()
+                sharedCanvas |> Option.iter (fun shm -> (shm :> IDisposable).Dispose())
                 completion.TrySetResult(result) |> ignore
             }
             cleanup |> ignore
@@ -446,6 +447,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
     member _.Completion : Task<Result<unit, string>> = completion.Task
     member _.Diagnostics = tail.Text
     member _.ProcessId = processId
+    member _.SharedCanvas = sharedCanvas
 
     interface IDisposable with
         member _.Dispose() = finish (Ok ())
@@ -465,6 +467,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                     | _ -> operationTimeout
             validateTimeout "operationTimeout" operationTimeout
             let session = Guid.NewGuid()
+            let sharedCanvas = SharedCanvasShm.Create(session)
             let pipeName = "browser-engine-" + Guid.NewGuid().ToString("N")
             // Synchronous throughout (Connection): no asynchronous operation puts the socket into
             // the socket engine's non-blocking mode.
@@ -512,12 +515,14 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                         return raise ex
                 }
                 connection <- Some transport
+                sharedCanvas |> Option.iter (fun shm -> shm.UnlinkFile())
                 App.EngineAttribution.StartLog.mark "parent" "worker-ready"
                 match ready with
                 | Some message when message.Kind = MessageKind.Response && message.RequestId = 1L && message.Payload.Length = 0 ->
-                    return new Worker(process, transport, nativeHandler, operationTimeout, tail, stdoutDrain, stderrDrain)
+                    return new Worker(process, transport, nativeHandler, operationTimeout, tail, stdoutDrain, stderrDrain, sharedCanvas)
                 | _ -> return raise (InvalidDataException("Invalid engine worker readiness message"))
             with ex ->
+                sharedCanvas |> Option.iter (fun shm -> (shm :> IDisposable).Dispose())
                 match connection with
                 | Some transport -> try (transport :> IDisposable).Dispose() with _ -> ()
                 | None -> try pipe.Dispose() with _ -> ()

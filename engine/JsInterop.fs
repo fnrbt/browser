@@ -70,3 +70,4 @@ module JsInterop =
     let typeError<'T> (_message: string) : 'T = outsideVm ()
     let copyViewToBytes (_view: JsValue) (_dest: byte[]) : int = outsideVm ()
     let copyBytesToView (_view: JsValue) (_src: byte[]) : int = outsideVm ()
+    let stageViewToCanvasShm (_view: JsValue) (_expectedBytes: int) : int = outsideVm ()

@@ -1,10 +1,87 @@
+#nowarn "9"
 module App.EngineProcessTransport
 
 open System
 open System.Buffers.Binary
 open System.IO
+open System.IO.MemoryMappedFiles
+open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
+open Microsoft.FSharp.NativeInterop
+
+[<Literal>]
+let CanvasShmCapacity = 16 * 1024 * 1024
+
+type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFile, accessor: MemoryMappedViewAccessor, basePtr: nativeint, capacity: int) =
+    let mutable refCount = 1
+    let mutable ptrAcquired = true
+    let mutable unlinked = 0
+
+    static let shmPath (session: Guid) =
+        let dir = if Directory.Exists "/dev/shm" then "/dev/shm" else Path.GetTempPath()
+        Path.Combine(dir, sprintf "browser-canvas-%s.shm" (session.ToString("N")))
+
+    member _.BasePtr = basePtr
+    member _.Capacity = capacity
+
+    member _.UnlinkFile() =
+        if ownsFile && Interlocked.Exchange(&unlinked, 1) = 0 then
+            try if File.Exists path then File.Delete path with _ -> ()
+
+    member _.AddRef() : bool =
+        let rec spin () =
+            let cur = Volatile.Read(&refCount)
+            if cur <= 0 then false
+            elif Interlocked.CompareExchange(&refCount, cur + 1, cur) = cur then true
+            else spin ()
+        spin ()
+
+    member this.Release() =
+        if Interlocked.Decrement(&refCount) = 0 then
+            if ptrAcquired then
+                ptrAcquired <- false
+                try accessor.SafeMemoryMappedViewHandle.ReleasePointer() with _ -> ()
+            try accessor.Dispose() with _ -> ()
+            try mmf.Dispose() with _ -> ()
+            this.UnlinkFile()
+
+    interface IDisposable with
+        member this.Dispose() = this.Release()
+
+    static member Create(session: Guid) : SharedCanvasShm option =
+        let path = shmPath session
+        try
+            let opts = FileStreamOptions(Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.ReadWrite)
+            if not (OperatingSystem.IsWindows()) then
+                opts.UnixCreateMode <- Nullable(UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+            use fs = new FileStream(path, opts)
+            fs.SetLength(int64 CanvasShmCapacity)
+            let mmf = MemoryMappedFile.CreateFromFile(fs, null, int64 CanvasShmCapacity, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, false)
+            let accessor = mmf.CreateViewAccessor(0L, int64 CanvasShmCapacity, MemoryMappedFileAccess.ReadWrite)
+            let mutable ptr = NativePtr.ofNativeInt<byte> 0n
+            accessor.SafeMemoryMappedViewHandle.AcquirePointer(&ptr)
+            Some (new SharedCanvasShm(path, true, mmf, accessor, NativePtr.toNativeInt ptr, CanvasShmCapacity))
+        with _ ->
+            try if File.Exists path then File.Delete path with _ -> ()
+            None
+
+    static member Open(session: Guid) : SharedCanvasShm option =
+        let path = shmPath session
+        try
+            if not (File.Exists path) then None
+            else
+                use fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite)
+                let cap = int fs.Length
+                if cap <= 0 then None
+                else
+                    let mmf = MemoryMappedFile.CreateFromFile(fs, null, int64 cap, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, false)
+                    let accessor = mmf.CreateViewAccessor(0L, int64 cap, MemoryMappedFileAccess.ReadWrite)
+                    let mutable ptr = NativePtr.ofNativeInt<byte> 0n
+                    accessor.SafeMemoryMappedViewHandle.AcquirePointer(&ptr)
+                    Some (new SharedCanvasShm(path, false, mmf, accessor, NativePtr.toNativeInt ptr, cap))
+        with _ ->
+            None
 
 [<Literal>]
 let MaxPayloadBytes = 16 * 1024 * 1024

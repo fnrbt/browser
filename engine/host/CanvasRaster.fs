@@ -1,3 +1,4 @@
+#nowarn "9"
 /// Bitmap backing for the VM's 2D canvases. A published frame is never modified: both the
 /// renderer and drawImage retain the framebuffer that was current at the time of their draw.
 module Browser.CanvasRaster
@@ -6,6 +7,9 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.IO.Compression
+open System.Runtime.Intrinsics
+open System.Runtime.Intrinsics.X86
+open Microsoft.FSharp.NativeInterop
 open Browser.CanvasBacking
 open Rbt.Renderer
 open Rbt.Renderer.Types
@@ -19,6 +23,44 @@ let inline private encodePremul (r: byte) (g: byte) (b: byte) (a: byte) : uint32
         ||| (uint32 ((int r * ai + 127) / 255) <<< 16)
         ||| (uint32 ((int g * ai + 127) / 255) <<< 8)
         ||| uint32 ((int b * ai + 127) / 255)
+
+let private bgraShuffleMask =
+    Vector256.Create(
+        2uy, 1uy, 0uy, 3uy, 6uy, 5uy, 4uy, 7uy, 10uy, 9uy, 8uy, 11uy, 14uy, 13uy, 12uy, 15uy,
+        2uy, 1uy, 0uy, 3uy, 6uy, 5uy, 4uy, 7uy, 10uy, 9uy, 8uy, 11uy, 14uy, 13uy, 12uy, 15uy)
+
+let private opaqueAlphaMask = Vector256.Create(0xFF000000u).AsByte()
+
+let private copyRgbaToPremulBgra (src: nativeptr<byte>) (dst: nativeptr<uint32>) (count: int) =
+    let mutable i = 0
+    if Avx2.IsSupported && count >= 8 then
+        let simdLimit = count - 8
+        let mask = opaqueAlphaMask
+        let shuffle = bgraShuffleMask
+        while i <= simdLimit do
+            let v = Avx.LoadVector256(NativePtr.add src (i * 4))
+            if Avx2.MoveMask(Avx2.CompareEqual(Avx2.And(v, mask), mask)) = -1 then
+                Avx.Store(NativePtr.add dst i, Avx2.Shuffle(v, shuffle).AsUInt32())
+            else
+                let mutable si = i * 4
+                for k = 0 to 7 do
+                    NativePtr.set dst (i + k)
+                        (encodePremul
+                            (NativePtr.get src si)
+                            (NativePtr.get src (si + 1))
+                            (NativePtr.get src (si + 2))
+                            (NativePtr.get src (si + 3)))
+                    si <- si + 4
+            i <- i + 8
+    while i < count do
+        let si = i * 4
+        NativePtr.set dst i
+            (encodePremul
+                (NativePtr.get src si)
+                (NativePtr.get src (si + 1))
+                (NativePtr.get src (si + 2))
+                (NativePtr.get src (si + 3)))
+        i <- i + 1
 
 let inline private writeUnpremulRgba (pixel: uint32) (dst: byte[]) (di: int) =
     let a = int (Pixel.a pixel)
@@ -157,6 +199,8 @@ type Session() =
     let canvases = Dictionary<int, Surface>()
     let mutable area = 0L
     let dirty = HashSet<int>()
+    let mutable shmBase = 0n
+    let mutable shmCapacity = 0
 
     let finish (s: Surface) =
         if s.Pending.Count > 0 then
@@ -187,6 +231,41 @@ type Session() =
             canvases.[id] <- s
             area <- area + pixels
             s
+
+    let applyPutImageData (surface: Surface) (id: int) (w: int) (h: int) (sw: int) (sh: int)
+                          (dx: int) (dy: int) (dirtyX: int) (dirtyY: int) (dirtyW: int) (dirtyH: int)
+                          (srcPtr: nativeptr<byte>) (byteLen: int) =
+        let mutable sx = dirtyX
+        let mutable sy = dirtyY
+        let mutable dw = dirtyW
+        let mutable dh = dirtyH
+        if dw < 0 then sx <- sx + dw; dw <- -dw
+        if dh < 0 then sy <- sy + dh; dh <- -dh
+        let x0 = max (max 0 sx) (-dx)
+        let y0 = max (max 0 sy) (-dy)
+        let x1 = min (min sw (sx + dw)) (w - dx)
+        let y1 = min (min sh (sy + dh)) (h - dy)
+        if x1 > x0 && y1 > y0 && sw > 0 && sh > 0 && byteLen >= sw * sh * 4 then
+            if dx = 0 && dy = 0 && x0 = 0 && y0 = 0 && x1 = w && y1 = h && sw = w && sh = h then
+                surface.Pending.Clear()
+                dirty.Remove id |> ignore
+                let out = GC.AllocateUninitializedArray<uint32>(w * h)
+                use pOut = fixed &out.[0]
+                copyRgbaToPremulBgra srcPtr pOut (w * h)
+                surface.Published <- Some (Framebuffer.ofArray out w h)
+            else
+                let existing = finish surface
+                dirty.Remove id |> ignore
+                let out =
+                    match existing with
+                    | Some frame -> frame.Px.ToArray()
+                    | None -> Array.zeroCreate<uint32> (w * h)
+                use pOut = fixed &out.[0]
+                for row = y0 to y1 - 1 do
+                    let dstRowBase = (dy + row) * w + dx + x0
+                    let srcRowBase = (row * sw + x0) * 4
+                    copyRgbaToPremulBgra (NativePtr.add srcPtr srcRowBase) (NativePtr.add pOut dstRowBase) (x1 - x0)
+                surface.Published <- Some (Framebuffer.ofArray out w h)
 
     let glyphCommands (runs: TextRun list) fill pen =
         match pen with
@@ -243,42 +322,19 @@ type Session() =
                         | None -> ()
                     | _ -> ()
                 | Drawing.PutImageData(sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH, pixels) ->
-                    let mutable sx = dirtyX
-                    let mutable sy = dirtyY
-                    let mutable dw = dirtyW
-                    let mutable dh = dirtyH
-                    if dw < 0 then sx <- sx + dw; dw <- -dw
-                    if dh < 0 then sy <- sy + dh; dh <- -dh
-                    let x0 = max (max 0 sx) (-dx)
-                    let y0 = max (max 0 sy) (-dy)
-                    let x1 = min (min sw (sx + dw)) (w - dx)
-                    let y1 = min (min sh (sy + dh)) (h - dy)
-                    if x1 > x0 && y1 > y0 && sw > 0 && sh > 0 && pixels.Length >= sw * sh * 4 then
-                        if dx = 0 && dy = 0 && x0 = 0 && y0 = 0 && x1 = w && y1 = h && sw = w && sh = h then
-                            surface.Pending.Clear()
-                            dirty.Remove id |> ignore
-                            let out = Array.zeroCreate<uint32> (w * h)
-                            let mutable si = 0
-                            for i = 0 to out.Length - 1 do
-                                out.[i] <- encodePremul pixels.[si] pixels.[si + 1] pixels.[si + 2] pixels.[si + 3]
-                                si <- si + 4
-                            surface.Published <- Some (Framebuffer.ofArray out w h)
-                        else
-                            let existing = finish surface
-                            dirty.Remove id |> ignore
-                            let out =
-                                match existing with
-                                | Some frame -> frame.Px.ToArray()
-                                | None -> Array.zeroCreate<uint32> (w * h)
-                            for row = y0 to y1 - 1 do
-                                let dstRowBase = (dy + row) * w + dx
-                                let srcRowBase = row * sw
-                                for col = x0 to x1 - 1 do
-                                    let si = (srcRowBase + col) * 4
-                                    out.[dstRowBase + col] <- encodePremul pixels.[si] pixels.[si + 1] pixels.[si + 2] pixels.[si + 3]
-                            surface.Published <- Some (Framebuffer.ofArray out w h)
+                    if sw > 0 && sh > 0 && pixels.Length >= sw * sh * 4 then
+                        use pSrc = fixed &pixels.[0]
+                        applyPutImageData surface id w h sw sh dx dy dirtyX dirtyY dirtyW dirtyH pSrc pixels.Length
+                | Drawing.PutImageDataShm(sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH, shmOffset, byteLen) ->
+                    if sw > 0 && sh > 0 && shmBase <> 0n && shmOffset >= 0 && byteLen >= sw * sh * 4 && int64 shmOffset + int64 byteLen <= int64 shmCapacity then
+                        let pSrc = NativePtr.ofNativeInt<byte> (shmBase + nativeint shmOffset)
+                        applyPutImageData surface id w h sw sh dx dy dirtyX dirtyY dirtyW dirtyH pSrc byteLen
         for id in dirty do finish canvases.[id] |> ignore
         dirty.Clear()
+
+    member _.SetSharedMemory(basePtr: nativeint, capacity: int) =
+        shmBase <- basePtr
+        shmCapacity <- if basePtr <> 0n && capacity > 0 then capacity else 0
 
     member _.TryFramebuffer(id: int) : Framebuffer option =
         match canvases.TryGetValue id with

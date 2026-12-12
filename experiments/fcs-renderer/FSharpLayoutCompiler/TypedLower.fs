@@ -5925,6 +5925,13 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
             let! loweredDest = lower env dest
             return HL.Let([ viewId ], loweredView, HL.Let([ destId ], loweredDest,
                 dwUntagInt (sharedAbiValue "browser_view_copy_to_bytes" [ HL.Var viewId; HL.Var destId ])))
+        | "stageViewToCanvasShm", [ view; expected ] ->
+            let viewId = freshIdent "js_view_src" |> Ident.withKind ValueKind.Value
+            let expectedId = freshIdent "js_shm_bytes"
+            let! loweredView = lower env view
+            let! loweredExpected = intBits expected
+            return HL.Let([ viewId ], loweredView, HL.Let([ expectedId ], loweredExpected,
+                dwUntagInt (sharedAbiValue "browser_view_stage_canvas_shm" [ HL.Var viewId; dwTaggedInt (HL.Var expectedId) ])))
         | "copyBytesToView", [ view; src ] ->
             let viewId = freshIdent "js_view_dst" |> Ident.withKind ValueKind.Value
             let srcId = freshIdent "js_bytes_src" |> Ident.withKind ValueKind.Value

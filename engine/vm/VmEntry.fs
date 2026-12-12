@@ -114,6 +114,7 @@ module private DocumentRuntime =
         let maxBatchBytes = 4 * 1024 * 1024
         let opBytes = function
             | CanvasBacking.BitmapOp.Paint(_, _, _, _, _, CanvasBacking.Drawing.PutImageData(_, _, _, _, _, _, _, _, pixels)) -> pixels.Length + 64
+            | CanvasBacking.BitmapOp.Paint(_, _, _, _, _, CanvasBacking.Drawing.PutImageDataShm(_, _, _, _, _, _, _, _, _, _)) -> 64
             | _ -> 256
         let pendingOps = CanvasBacking.takePending store
         if not pendingOps.IsEmpty then bumpPaintEpoch ()
@@ -122,8 +123,12 @@ module private DocumentRuntime =
             | op :: rest when count = 0 || (count < 128 && bytes + opBytes op <= maxBatchBytes) ->
                 send (op :: batch) (count + 1) (bytes + opBytes op) rest
             | _ when count > 0 ->
+                let finalBatch = remaining.IsEmpty
                 query
-                    (fun w -> w.Byte CanvasWire.QueryTag; CanvasWire.writeOps w (List.rev batch))
+                    (fun w ->
+                        w.Byte CanvasWire.QueryTag
+                        Browser.VmWire.writeBool w finalBatch
+                        CanvasWire.writeOps w (List.rev batch))
                     (fun r ->
                         match r.Byte() with
                         | 9 -> ()

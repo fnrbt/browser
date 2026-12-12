@@ -218,6 +218,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
                 | Some worker -> return worker
                 | None -> return! cold ()
             }
+            broker.AttachSharedCanvas(worker.SharedCanvas)
             App.EngineAttribution.parent.Interval(
                 (if spare.IsSome then "parent.worker-start-spare" else "parent.worker-start"), spawn, App.EngineAttribution.now ())
             let session = new Session(worker, broker, available)

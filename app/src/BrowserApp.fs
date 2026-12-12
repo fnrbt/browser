@@ -3163,7 +3163,12 @@ let run (argv: string array) longWasmTest coldWasm =
                 let sw = System.Diagnostics.Stopwatch.StartNew()
                 while sw.ElapsedMilliseconds < int64 waitMs do
                     pumpBrowseWaitOnce() |> ignore
-                    Threading.Thread.Sleep(10)
+                    let delay =
+                        match vmSession (getActiveTab state) with
+                        | Some session when session.HasPendingWork -> 0
+                        | Some session when session.NextWakeDelayMs >= 0 -> min 10 session.NextWakeDelayMs
+                        | _ -> 10
+                    if delay > 0 then Threading.Thread.Sleep(delay)
                 let mutable settleTicks = 0
                 let hasSettleWork () =
                     match vmSession (getActiveTab state) with

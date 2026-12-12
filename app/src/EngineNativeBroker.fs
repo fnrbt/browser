@@ -40,6 +40,7 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
     let mutable host = new App.EngineVmHost.Session(media, ?inputs = inputs, ?onReady = onReady, cancellationToken = cancellation.Token, maxResourceFetches = 64, maxResourceBytes = int64 (MaxPayload - 4096))
     let mutable sockets = new App.DocumentSocketServices.Session(?onReady = onReady)
     let mutable rtc = new Platform.WebRtcManager.Session(?onReady = onReady)
+    let mutable sharedCanvas : App.EngineProcessTransport.SharedCanvasShm option = None
     let fetches = Dictionary<int, Task<FetchResponse>>()
     let completed = Queue<Completion>()
     let maxOutstanding = 64
@@ -98,6 +99,17 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             true)
                 if ready then notify()), TaskContinuationOptions.ExecuteSynchronously) |> ignore)
 
+    member _.AttachSharedCanvas(shm: App.EngineProcessTransport.SharedCanvasShm option) =
+        lock operationGate (fun () ->
+            checkOpen()
+            host.SetSharedCanvas(0n, 0)
+            sharedCanvas |> Option.iter (fun prev -> (prev :> IDisposable).Dispose())
+            sharedCanvas <- None
+            match shm with
+            | Some s when s.AddRef() ->
+                sharedCanvas <- Some s
+                host.SetSharedCanvas(s.BasePtr, s.Capacity)
+            | _ -> ())
     member _.ResolveImage(handle: int) = host.ResolveImage(handle)
     member _.HasVideoFrame = host.HasVideoFrame
     member _.HasPendingWork =
@@ -251,6 +263,7 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             cancellation <- new CancellationTokenSource()
                             media <- new App.DocumentMediaServices.Session()
                             host <- new App.EngineVmHost.Session(media, ?inputs = inputs, ?onReady = onReady, cancellationToken = cancellation.Token, maxResourceFetches = 64, maxResourceBytes = int64 (MaxPayload - 4096))
+                            sharedCanvas |> Option.iter (fun s -> host.SetSharedCanvas(s.BasePtr, s.Capacity))
                             sockets <- new App.DocumentSocketServices.Session(?onReady = onReady)
                             rtc <- new Platform.WebRtcManager.Session(?onReady = onReady)
                             response ignore
@@ -276,6 +289,9 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                                 completedBytes <- 0L)
                             (sockets :> IDisposable).Dispose()
                             rtc.Dispose()
+                            host.SetSharedCanvas(0n, 0)
+                            sharedCanvas |> Option.iter (fun s -> (s :> IDisposable).Dispose())
+                            sharedCanvas <- None
                             (host :> IDisposable).Dispose()
                             (media :> IDisposable).Dispose()
                             try canceled.GetAwaiter().GetResult() with _ -> ()

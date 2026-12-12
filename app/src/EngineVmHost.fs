@@ -595,6 +595,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
         if resource.Events.Count = 0 then None else Some (resource.Events.Dequeue())
     member _.HasReadyMedia = lock mediaWakeGate (fun () -> readyMedia.Count > 0)
     member _.HasVideoFrame = not videoFrames.IsEmpty
+    member internal _.SetSharedCanvas(basePtr: nativeint, capacity: int) = canvases.SetSharedMemory(basePtr, capacity)
     member internal _.RasterCanvases operations = canvases.Apply operations
     member internal _.ReadCanvasPixels(id: int, w: int, h: int, sx: int, sy: int, sw: int, sh: int) =
         canvases.ReadPixels(id, w, h, sx, sy, sw, sh)
@@ -918,6 +919,7 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             owner.UnloadMedia(Wire.readInt reader)
             success()
         | Browser.CanvasWire.QueryTag ->
+            let _finalBatch = Wire.readBool reader
             let operations = Browser.CanvasWire.readOps reader
             if offset <> bytes.Length then failwith "Trailing canvas raster request bytes"
             owner.RasterCanvases operations

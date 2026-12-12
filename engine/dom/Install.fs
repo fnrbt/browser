@@ -976,11 +976,15 @@ let private installCanvas (ctx: VmDom.Context) (realm: Binding.Realm) =
                 toLong (Binding.arg args 3), toLong (Binding.arg args 4), toLong (Binding.arg args 5), toLong (Binding.arg args 6)
             else 0, 0, sw, sh
         let expected = sw * sh * 4
-        let pixels = Array.zeroCreate<byte> expected
-        let copied = JsInterop.copyViewToBytes data pixels
-        if copied <> expected then
-            Binding.typeError<unit> "Failed to read ImageData pixel buffer."
-        run node (CanvasBacking.Command.PutImageData(sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH, pixels)))
+        let shmOffset = JsInterop.stageViewToCanvasShm data expected
+        if shmOffset >= 0 then
+            run node (CanvasBacking.Command.PutImageDataShm(sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH, shmOffset, expected))
+        else
+            let pixels = Array.zeroCreate<byte> expected
+            let copied = JsInterop.copyViewToBytes data pixels
+            if copied <> expected then
+                Binding.typeError<unit> "Failed to read ImageData pixel buffer."
+            run node (CanvasBacking.Command.PutImageData(sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH, pixels)))
 
     Binding.operation4 realm prototype "getImageData" 4 (fun this count sxVal syVal swVal shVal ->
         let node = context this

@@ -63,6 +63,8 @@ type Session(invoke: byte[] -> byte[]) =
                 match r.Byte() with
                 | 2 | 7 | 9 as tag -> tag, Some(W.readString r)
                 | tag -> tag, None
+        let isFinalCanvasBatch =
+            not (isNull bytes) && bytes.Length >= 2 && int bytes.[0] = Browser.CanvasWire.QueryTag && bytes.[1] = 1uy
         // An image resource (7) is polled until it completes: only its completion is a network record.
         let logId = if tag = 7 then None else resource |> Option.map (fun url -> App.BrowserDomBridge.recordNetworkStart url "GET")
         let mutable status = 0
@@ -75,6 +77,7 @@ type Session(invoke: byte[] -> byte[]) =
                     let body = if W.readBool r then Some(readSegments r) else None
                     payload, body)
             let payload, body = result
+            if isFinalCanvasBatch then App.BrowserDomBridge.resetCanvasShmCursor ()
             status <- if payload.Length > 0 && payload.[0] <> 2uy then 200 else 0
             bodySize <- body |> Option.map (List.sumBy (fun segment -> segment.Count)) |> Option.defaultValue 0
             completed <- payload.Length > 0 && payload.[0] <> 12uy
@@ -164,6 +167,7 @@ type Session(invoke: byte[] -> byte[]) =
             call 10 ignore (fun _ -> ())
             lock gate (fun () -> socketEvents.Clear())
         ResetWorld = fun () ->
+            App.BrowserDomBridge.resetCanvasShmCursor ()
             call 11 ignore (fun _ -> ())
             lock gate (fun () ->
                 for source in fetches.Values do source.TrySetCanceled() |> ignore

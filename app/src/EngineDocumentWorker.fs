@@ -53,6 +53,13 @@ let private parse bytes =
 let run (pipeName: string) (sessionText: string) : int =
     try
         let sessionId = Guid.Parse sessionText
+        let sharedCanvas = SharedCanvasShm.Open(sessionId)
+        use _releaseShm =
+            { new IDisposable with
+                member _.Dispose() =
+                    App.BrowserDomBridge.setCanvasShm 0n 0
+                    sharedCanvas |> Option.iter (fun shm -> (shm :> IDisposable).Dispose()) }
+        sharedCanvas |> Option.iter (fun shm -> App.BrowserDomBridge.setCanvasShm shm.BasePtr shm.Capacity)
         // Synchronous (EngineProcessTransport.Connection): requests and native responses are read
         // on a thread of the worker's own.
         use pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.CurrentUserOnly)
