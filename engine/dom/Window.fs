@@ -154,6 +154,7 @@ let private content frame (url, dom) =
         Binding.defineValue w.Realm value "defaultView" frame.Proxy false false true
         Binding.defineValue w.Realm value "URL" (JsInterop.ofString url) false false true
         Binding.defineValue w.Realm value "documentURI" (JsInterop.ofString url) false false true
+        Binding.defineValue w.Realm value "referrer" (JsInterop.ofString "") false false true
         document
 
 let private indexKey key = Collections.indexOfKey key

@@ -402,6 +402,59 @@ let private testStrictBaselineV4DeferredModuleGraph () =
         Js.Compile.Compile.useBaselineJIT <- prevBaseline
         Js.Program.resetEngineForTesting()
 
+let private testStrictBaselineV4SelfNamespaceModuleImport () =
+    let name = "strict v4 module self-namespace import sees live namespace before body completes"
+    printf "  %-55s " name
+    let keys =
+        [| "JS_BASELINE_V4"
+           "JS_BASELINE_V4_FAIL_UNSUPPORTED"
+           "JS_BASELINE_V4_DEFER_BODIES"
+           "JS_BASELINE_V4_DEFER_BODY_THRESHOLD"
+           "JS_LAZY_THRESHOLD"
+           "JS_FAIL_ENVGET_WITHOUT_ENV" |]
+    let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
+    let prevBaseline = Js.Compile.Compile.useBaselineJIT
+    try
+        try
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", "0")
+            System.Environment.SetEnvironmentVariable("JS_LAZY_THRESHOLD", null)
+            System.Environment.SetEnvironmentVariable("JS_FAIL_ENVGET_WITHOUT_ENV", "1")
+            Js.Compile.Compile.useBaselineJIT <- true
+            Js.Program.resetEngineForTesting()
+            let entryUrl = "https://mod.test/self.js"
+            let entrySource =
+                "import * as self from './self.js';\n" +
+                "export const ids = [1, 2];\n" +
+                "export const seen = self.ids.length;\n" +
+                "export const readLater = () => self.count;\n" +
+                "export let count = 7;\n" +
+                "globalThis.__mod_self_ns_result = [typeof self, seen, readLater()].join('|');\n"
+            let resolve _baseUrl spec =
+                if spec = "./self.js" then entryUrl else failwithf "unexpected specifier %s" spec
+            let fetch url =
+                if url = entryUrl then entrySource else failwithf "unexpected url %s" url
+            let graph = Js.Compile.ModuleLoader.resolveModulesFromUrl resolve entryUrl entryUrl entrySource fetch
+            Js.Program.runModuleGraphForEffects graph
+            let actual = Js.Program.globalPropertyToString "__mod_self_ns_result"
+            let expected = "object|2|7"
+            if actual = expected then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected actual }]
+                printfn "FAIL: expected %s, got %s" expected actual
+        with ex ->
+            results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+            printfn "ERROR: %s" ex.Message
+    finally
+        for (key, value) in saved do
+            System.Environment.SetEnvironmentVariable(key, value)
+        Js.Compile.Compile.useBaselineJIT <- prevBaseline
+        Js.Program.resetEngineForTesting()
+
 let private testStrictBaselineV4BoundInvokerRefreshesAcrossReset () =
     testNativeString
         "strict v4 bound invoker funcidx refreshes across reset"
@@ -1792,6 +1845,18 @@ let runAll () =
     testStrictBaselineV4DeferredBodies "deferred v4 rest cleanup array survives forced gc before forEach"
         "'use strict'; var eh=function(a,...b){ __forceMinorGC(); b.forEach(c=>{ delete a.D[c]; a.order.push(c); }); }; var s={D:Object.create(null),order:[]}; s.D.base=true; var c0=compiledCountNative(); eh(s,'base'); var c1=compiledCountNative(); [String(c1>c0), s.order.join('|'), String(s.D.base)].join(':')"
         "true:base:undefined"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 for-of per-iteration let capture"
+        "'use strict'; function A(){} A.prototype.run=function(v){ return 'A:' + v; }; function B(){} B.prototype.run=function(v){ return 'B:' + v; }; var F=[A,B]; for (let P of F) { let Z = P.prototype.run; P.prototype.run = function(v) { return Z.call(this, v) + '!'; }; } [new A().run('1'), new B().run('2')].join('|')"
+        "A:1!|B:2!"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 outer let mutation in loop deferred closure"
+        "'use strict'; let z = 0; const fns = []; for (let i of [1, 2, 3]) { fns.push(function() { z += i; }); } fns.forEach(function(fn) { fn(); }); String(z)"
+        "6"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 loop let reassigned in deferred closure shares cell"
+        "'use strict'; let set, get; for (let i of [1]) { let a = i; set = function(v) { a = v; }; get = function() { return a; }; } set(42); String(get())"
+        "42"
 
     testPageScript "QuoteLang strict equality matches split string keys"
         "var arr='_noAccessors attached beforeRegister constructor created detached ready registered properties observers'.split(' '); var s=new Set(arr); [arr.indexOf('constructor'), arr.includes('constructor'), s.has('constructor'), s.has(arr[3]), arr[3] === 'constructor'].join(':')"
@@ -3546,6 +3611,7 @@ let runAll () =
         "rejected"
 
     testStrictBaselineV4DeferredModuleGraph()
+    testStrictBaselineV4SelfNamespaceModuleImport()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
