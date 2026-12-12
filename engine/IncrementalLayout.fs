@@ -708,7 +708,9 @@ type LayoutStats = {
     mutable traceMiss: (DomNode -> string -> unit) option
     mutable traceDependent: (DomNode -> string -> unit) option
     mutable traceShadowSheet: (string -> unit) option
-    traceProfile: bool
+    mutable traceProfile: bool
+    mutable cascadeTicks: int64
+    mutable styleResolveTicks: int64
     mutable styleTicks: int64
     mutable pseudoTicks: int64
     mutable shadowIndexTicks: int64
@@ -727,6 +729,8 @@ let createStats () =
         traceDependent = None
         traceShadowSheet = None
         traceProfile = envFlag "BROWSER_TRACE_LAYOUT_PROFILE"
+        cascadeTicks = 0L
+        styleResolveTicks = 0L
         styleTicks = 0L
         pseudoTicks = 0L
         shadowIndexTicks = 0L
@@ -3016,13 +3020,17 @@ let rec private layoutNodeInContext canonical projection
                 match indexed, styleCache with
                 | Some idx, Some sc when (match elem with Dom.Text _ -> true | _ -> false) ->
                     // No selector projection, sibling context, or match-cache entry for text.
-                    Cascade.resolveCascadedCached ctxWithContaining idx elem parentComputed sc Map.empty
+                    let resolveStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
+                    let res = Cascade.resolveCascadedCached ctxWithContaining idx elem parentComputed sc Map.empty
+                    if stats.traceProfile then stats.styleResolveTicks <- stats.styleResolveTicks + elapsedTicks resolveStart
+                    res
                 | Some idx, Some sc ->
                     let select () =
                         match stats.traceEvaluation with
                         | Some record -> record node canonical (not idx.ContainerRules.IsEmpty && not containerStack.IsEmpty)
                         | None -> ()
                         Cascade.cascadeIndexedElementTraced stats.candidateTrace ctxWithContaining idx elem (Some node.interactiveState) siblingCtx (matchContext ()) containerStack
+                    let cascadeStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
                     let cascaded =
                         match stats.selectors with
                         | Some memo when canonical && (idx.ContainerRules.IsEmpty || containerStack.IsEmpty) ->
@@ -3035,8 +3043,12 @@ let rec private layoutNodeInContext canonical projection
                                 memo.Cascades.[node.id] <- result
                                 result
                         | _ -> select ()
+                    if stats.traceProfile then stats.cascadeTicks <- stats.cascadeTicks + elapsedTicks cascadeStart
                     if Cascade.readsNonInheritedParent cascaded then nodeReadsNonInherited <- true
-                    Cascade.resolveCascadedCached ctxWithContaining idx elem parentComputed sc cascaded
+                    let resolveStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
+                    let res = Cascade.resolveCascadedCached ctxWithContaining idx elem parentComputed sc cascaded
+                    if stats.traceProfile then stats.styleResolveTicks <- stats.styleResolveTicks + elapsedTicks resolveStart
+                    res
                 | _ ->
                     // Standard path: full cascade
                     nodeReadsNonInherited <- true

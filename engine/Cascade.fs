@@ -902,7 +902,7 @@ let analyzeDeltaRules (deltaRules: StyleSheet) : (HasAnchorKey * Selector) list 
             | CssParser.ContainerRule rule -> List.iter visit rule.Items
             | CssParser.LayerRule rule -> List.iter visit rule.Items
             | CssParser.ScopeRule rule -> List.iter visit rule.Items
-            | CssParser.KeyframesRule _ | CssParser.FontFaceRule _ -> ()
+            | CssParser.KeyframesRule _ | CssParser.FontFaceRule _ | CssParser.LayerStatement _ -> ()
             | _ -> unsafe <- true
     List.iter visit deltaRules
     if unsafe then None
@@ -1417,7 +1417,8 @@ let createStyleCacheWork () =
 /// declarations, the unit context and the custom-property registrations (by identity).
 [<CustomEquality; NoComparison>]
 type ComputedStyleKey =
-    { Parent: Map<string, Value>
+    { Hash: int
+      Parent: Map<string, Value>
       Registrations: Map<string, CustomPropertyRegistration>
       Tag: string
       Cascaded: Map<string, Value>
@@ -1429,22 +1430,35 @@ type ComputedStyleKey =
         && this.Context = o.Context
     override this.Equals(other: obj) =
         match other with
-        | :? ComputedStyleKey as o -> this.SameScope(o) && this.Cascaded = o.Cascaded
+        | :? ComputedStyleKey as o ->
+            this.Hash = o.Hash
+            && this.SameScope(o)
+            && this.Cascaded.Count = o.Cascaded.Count
+            && (obj.ReferenceEquals(this.Cascaded, o.Cascaded) || this.Cascaded = o.Cascaded)
         | _ -> false
-    member this.HashWithCount(count: int) =
-        let mutable h =
-            System.HashCode.Combine(
-                System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode this.Parent,
-                this.Tag,
-                count,
-                hash this.Context)
-        let mutable n = 0
-        for KeyValue(k, v) in this.Cascaded do
-            if n < 6 then
-                h <- System.HashCode.Combine(h, hash k, hash v)
-                n <- n + 1
-        h
-    override this.GetHashCode() = this.HashWithCount(this.Cascaded.Count)
+    override this.GetHashCode() = this.Hash
+
+let private computeStyleKey
+    (parent: Map<string, Value>)
+    (registrations: Map<string, CustomPropertyRegistration>)
+    (tag: string)
+    (cascaded: Map<string, Value>)
+    (ctx: Units.Context)
+    : ComputedStyleKey =
+    let mutable h =
+        System.HashCode.Combine(
+            System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode parent,
+            tag,
+            cascaded.Count,
+            hash ctx)
+    for KeyValue(k, v) in cascaded do
+        h <- System.HashCode.Combine(h, hash k, hash v)
+    { Hash = h
+      Parent = parent
+      Registrations = registrations
+      Tag = tag
+      Cascaded = cascaded
+      Context = ctx }
 
 /// Only the traced dictionary uses this wrapper. Count the actual dictionary operations
 /// (including insertion), without replaying a lookup or retaining keys in a profiling table.
@@ -1456,19 +1470,23 @@ type TracedStyleKey =
         let width = this.Key.Cascaded.Count
         w.KeyHashes <- w.KeyHashes + 1
         w.HashMapEntries <- w.HashMapEntries + width
-        this.Key.HashWithCount(width)
+        this.Key.Hash
     override this.Equals(other: obj) =
         match other with
         | :? TracedStyleKey as o ->
             let w = this.WorkRef.Value
             w.KeyEquals <- w.KeyEquals + 1
-            if this.Key.SameScope(o.Key) then
+            if this.Key.Hash = o.Key.Hash && this.Key.SameScope(o.Key) then
                 w.MapEquals <- w.MapEquals + 1
                 let left = this.Key.Cascaded
                 let right = o.Key.Cascaded
-                if obj.ReferenceEquals(left, right) then w.SameMap <- w.SameMap + 1
-                else w.DistinctMapLeftEntries <- w.DistinctMapLeftEntries + left.Count
-                left = right
+                if obj.ReferenceEquals(left, right) then
+                    w.SameMap <- w.SameMap + 1
+                    true
+                elif left.Count <> right.Count then false
+                else
+                    w.DistinctMapLeftEntries <- w.DistinctMapLeftEntries + left.Count
+                    left = right
             else false
         | _ -> false
 
@@ -1488,27 +1506,58 @@ let private internStyleHash (ctx: Units.Context) (computed: Map<string, Value>) 
     mix "display"
     mix "position"
     mix "color"
+    mix "font-family"
     mix "font-size"
     mix "font-weight"
     mix "width"
     mix "height"
+    mix "min-width"
+    mix "max-width"
+    mix "min-height"
+    mix "max-height"
     mix "margin-top"
+    mix "margin-right"
+    mix "margin-bottom"
     mix "margin-left"
     mix "padding-top"
+    mix "padding-right"
+    mix "padding-bottom"
     mix "padding-left"
     mix "background-color"
     mix "flex-direction"
+    mix "flex-wrap"
+    mix "flex-grow"
+    mix "flex-shrink"
+    mix "flex-basis"
     mix "gap"
     mix "align-items"
     mix "justify-content"
     mix "border-top-width"
+    mix "border-right-width"
+    mix "border-bottom-width"
+    mix "border-left-width"
     mix "border-radius"
+    mix "box-sizing"
+    mix "box-shadow"
     mix "overflow-x"
     mix "overflow-y"
     mix "opacity"
     mix "line-height"
     mix "text-align"
+    mix "text-decoration"
+    mix "white-space"
+    mix "vertical-align"
+    mix "visibility"
+    mix "z-index"
+    mix "transform"
+    mix "top"
+    mix "right"
+    mix "bottom"
+    mix "left"
     mix "grid-template-columns"
+    mix "grid-template-rows"
+    mix "grid-column"
+    mix "grid-row"
     h
 
 [<CustomEquality; NoComparison>]
@@ -1565,7 +1614,7 @@ let prepareStyleCacheForPass (existing: StyleCache option) (trace: StyleCacheWor
     match existing with
     | Some sc ->
         let internCount, inputCount = styleCacheCounts sc
-        if internCount < 4096 && inputCount < 8192 then
+        if internCount < 16384 && inputCount < 32768 then
             match sc.ByInputs, trace with
             | PlainInputs _, None ->
                 sc.Hits <- 0
@@ -8839,9 +8888,12 @@ let resolveCascadedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (ele
             computeShared ()
         else
             let key =
-                { Parent = keyParent; Registrations = indexed.CustomProperties
-                  Tag = uaDefaultsKey (hasHtmlUaDefaults (Some elem)) tagName
-                  Cascaded = cascaded; Context = effectiveCtx }
+                computeStyleKey
+                    keyParent
+                    indexed.CustomProperties
+                    (uaDefaultsKey (hasHtmlUaDefaults (Some elem)) tagName)
+                    cascaded
+                    effectiveCtx
             match cache.ByInputs with
             | PlainInputs table ->
                 match table.TryGetValue key with

@@ -220,8 +220,6 @@ type Document = {
 let private clearLayoutCache (doc: Document) =
     doc.Cache <- Map.empty
     doc.CacheContents <- Map.empty
-    doc.StyleCache <- None
-    doc.StyleCacheSheet <- None
     doc.ScrollbarProbe <- None
     doc.SelectiveImageUnsafe <- false
 
@@ -773,8 +771,8 @@ let private refreshResourcesCore (doc: Document) =
         doc.PendingFonts <- false
         registerFonts doc doc.Sheet
         doc.PendingStyles <- pendingStyles
-        let fullClear () =
-            match doc.TraceLayout with Some trace -> trace ("evict stylesheet entries=" + string doc.Cache.Count) | None -> ()
+        let fullClear (clearReason: string) =
+            match doc.TraceLayout with Some trace -> trace ("evict stylesheet entries=" + string doc.Cache.Count + " reason=" + clearReason) | None -> ()
             clearLayoutCache doc
             doc.Layout <- None
         let rebindDocCaches () =
@@ -786,48 +784,79 @@ let private refreshResourcesCore (doc: Document) =
                 doc.ScrollbarProbe <- Some { state with Published = doc.Cache; ProbeCache = probeCache' }
             | _ -> doc.ScrollbarProbe <- None
         if hadCache && not doc.Cache.IsEmpty && not baseChanged then
-            let keyOf (id, source, isLink, media, _, _) = (id, source, isLink, media)
-            let newStable = HashSet<int * string * bool * string option>()
-            for id, source, isLink, media, hadPending, _ in newEntries do
-                if not hadPending then newStable.Add (id, source, isLink, media) |> ignore
-            let commonKeys = HashSet<int * string * bool * string option>()
-            for id, source, isLink, media, hadPending, _ in oldEntries do
-                let k = (id, source, isLink, media)
-                if not hadPending && newStable.Contains k then commonKeys.Add k |> ignore
-            let commonOld = oldEntries |> List.choose (fun e -> let k = keyOf e in if commonKeys.Contains k then Some k else None)
-            let commonNew = newEntries |> List.choose (fun e -> let k = keyOf e in if commonKeys.Contains k then Some k else None)
-            if commonOld = commonNew then
-                let deltaRules =
-                    [ for (_, _, _, _, _, rules) as e in oldEntries do
-                        if not (commonKeys.Contains (keyOf e)) then yield! rules
-                      for (_, _, _, _, _, rules) as e in newEntries do
-                        if not (commonKeys.Contains (keyOf e)) then yield! rules ]
-                if deltaRules.IsEmpty then
-                    rebindDocCaches ()
-                    match doc.TraceLayout with Some trace -> trace ("evict stylesheet-noop entries=" + string doc.Cache.Count) | None -> ()
-                    doc.Layout <- None
-                    doc.LastStyleRead <- None
-                    doc.InvalidationVersion <- doc.InvalidationVersion + 1
-                else
-                    match Cascade.analyzeDeltaRules deltaRules with
-                    | Some subjects ->
-                        let matched = ResizeArray<DomNode>()
-                        for KeyValue(_, node) in doc.Nodes do
-                            if matched.Count <= 1500 && IncrementalLayout.nodeMatchesDeltaSubjects subjects node then
-                                matched.Add node
-                        if matched.Count <= 1500 then
-                            for node in matched do MutableDom.markDirtyWith MutableDom.DirtySelfOnly node
-                            rebindDocCaches ()
-                            doc.Layout <- None
-                            doc.LastStyleRead <- None
-                            doc.InvalidationVersion <- doc.InvalidationVersion + 1
-                            match doc.TraceLayout with
-                            | Some trace -> trace ("evict stylesheet-incremental matched=" + string matched.Count + " entries=" + string doc.Cache.Count)
-                            | None -> ()
-                        else fullClear ()
-                    | None -> fullClear ()
-            else fullClear ()
-        else fullClear ()
+            let slotKeyOf (id, _, isLink, media, _, _) = (id, isLink, media)
+            let oldBySlot = Dictionary<int * bool * string option, string * CssParser.StyleSheet>()
+            let newBySlot = Dictionary<int * bool * string option, string * CssParser.StyleSheet>()
+            let mutable slotsUnique = true
+            for (_, source, _, _, hadPending, rules) as e in oldEntries do
+                if not hadPending then
+                    let sk = slotKeyOf e
+                    if oldBySlot.ContainsKey sk then slotsUnique <- false
+                    else oldBySlot.[sk] <- (source, rules)
+            for (_, source, _, _, hadPending, rules) as e in newEntries do
+                if not hadPending then
+                    let sk = slotKeyOf e
+                    if newBySlot.ContainsKey sk then slotsUnique <- false
+                    else newBySlot.[sk] <- (source, rules)
+            if slotsUnique then
+                let commonSlots = HashSet<int * bool * string option>()
+                for KeyValue(sk, _) in oldBySlot do
+                    if newBySlot.ContainsKey sk then commonSlots.Add sk |> ignore
+                let commonOld = oldEntries |> List.choose (fun ((_, _, _, _, hadPending, _) as e) -> let sk = slotKeyOf e in if not hadPending && commonSlots.Contains sk then Some sk else None)
+                let commonNew = newEntries |> List.choose (fun ((_, _, _, _, entryPending, _) as e) -> let sk = slotKeyOf e in if not entryPending && commonSlots.Contains sk then Some sk else None)
+                if commonOld = commonNew then
+                    let deltaRulesBuf = ResizeArray<CssParser.StyleSheetItem>()
+                    for (_, _, _, _, _, rules) as e in oldEntries do
+                        if not (commonSlots.Contains (slotKeyOf e)) then
+                            for r in rules do deltaRulesBuf.Add r
+                    for (_, _, _, _, _, rules) as e in newEntries do
+                        if not (commonSlots.Contains (slotKeyOf e)) then
+                            for r in rules do deltaRulesBuf.Add r
+                    for sk in commonNew do
+                        let oSrc, oRules = oldBySlot.[sk]
+                        let nSrc, nRules = newBySlot.[sk]
+                        if oSrc <> nSrc || oRules.Length <> nRules.Length then
+                            let oArr = Array.ofList oRules
+                            let nArr = Array.ofList nRules
+                            let minLen = min oArr.Length nArr.Length
+                            let mutable prefix = 0
+                            while prefix < minLen && (obj.ReferenceEquals(oArr.[prefix], nArr.[prefix]) || oArr.[prefix] = nArr.[prefix]) do
+                                prefix <- prefix + 1
+                            let mutable oEnd = oArr.Length - 1
+                            let mutable nEnd = nArr.Length - 1
+                            while oEnd >= prefix && nEnd >= prefix && (obj.ReferenceEquals(oArr.[oEnd], nArr.[nEnd]) || oArr.[oEnd] = nArr.[nEnd]) do
+                                oEnd <- oEnd - 1
+                                nEnd <- nEnd - 1
+                            for k = prefix to oEnd do deltaRulesBuf.Add oArr.[k]
+                            for k = prefix to nEnd do deltaRulesBuf.Add nArr.[k]
+                    let deltaRules = List.ofSeq deltaRulesBuf
+                    if deltaRules.IsEmpty then
+                        rebindDocCaches ()
+                        match doc.TraceLayout with Some trace -> trace ("evict stylesheet-noop entries=" + string doc.Cache.Count) | None -> ()
+                        doc.Layout <- None
+                        doc.LastStyleRead <- None
+                        doc.InvalidationVersion <- doc.InvalidationVersion + 1
+                    else
+                        match Cascade.analyzeDeltaRules deltaRules with
+                        | Some subjects ->
+                            let matched = ResizeArray<DomNode>()
+                            for KeyValue(_, node) in doc.Nodes do
+                                if matched.Count <= 1500 && IncrementalLayout.nodeMatchesDeltaSubjects subjects node then
+                                    matched.Add node
+                            if matched.Count <= 1500 then
+                                for node in matched do MutableDom.markDirtyWith MutableDom.DirtySelfOnly node
+                                rebindDocCaches ()
+                                doc.Layout <- None
+                                doc.LastStyleRead <- None
+                                doc.InvalidationVersion <- doc.InvalidationVersion + 1
+                                match doc.TraceLayout with
+                                | Some trace -> trace ("evict stylesheet-incremental matched=" + string matched.Count + " rules=" + string deltaRules.Length + " entries=" + string doc.Cache.Count)
+                                | None -> ()
+                            else fullClear (sprintf "matched=%d" matched.Count)
+                        | None -> fullClear (sprintf "delta-unsafe(%d)" deltaRules.Length)
+                else fullClear "order"
+            else fullClear "duplicate-slots"
+        else fullClear (if not hadCache || doc.Cache.IsEmpty then "empty" else "base-changed")
         if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "stylesheet"
     // Layout and JS share authored resource keys; switch their base before either can read them.
     if baseChanged then
@@ -1359,7 +1388,9 @@ let private layoutForCore reason (doc: Document) width height =
                 Some (HashSet<int>())
             else None
         let runLayout work pass available cache contents =
+            let layoutSw = if doc.TraceLayout.IsSome then Some (System.Diagnostics.Stopwatch.StartNew()) else None
             let stats = IncrementalLayout.createStats ()
+            if doc.TraceLayout.IsSome then stats.traceProfile <- true
             stats.selectors <- Some selectors
             let candidateReport =
                 match wideEvaluations, doc.TraceLayout with
@@ -1432,10 +1463,7 @@ let private layoutForCore reason (doc: Document) width height =
                     { Widths = 0; Lookups = 0; Shapes = 0; Segments = 0; LineLayouts = 0; PreservedLineLayouts = 0 })
             doc.Fonts.TraceText <- textTrace
             let styleWork = stats.styleWork
-            let existingStyleCache =
-                match doc.StyleCache, doc.StyleCacheSheet with
-                | Some sc, Some sh when obj.ReferenceEquals(sh, doc.Sheet) -> Some sc
-                | _ -> None
+            let existingStyleCache = doc.StyleCache
             let result, contents =
                 try
                     ResourceStore.withLayoutOwner doc.Resources doc.Root (fun () ->
@@ -1467,8 +1495,11 @@ let private layoutForCore reason (doc: Document) width height =
             match doc.TraceLayout with
             | Some trace ->
                 let _, _, _, styles = result
-                trace ("end " + reason + " boxes=" + string stats.layoutsComputed + " reused=" + string stats.cacheHits +
-                       " styleHits=" + string styles.Hits + " styleMisses=" + string styles.Misses + " cascadeReuses=" + string stats.matchReuses)
+                let toMs ticks = (ticks * 1000L) / System.Diagnostics.Stopwatch.Frequency
+                let totalMs = match layoutSw with Some sw -> sw.ElapsedMilliseconds | None -> 0L
+                trace (sprintf "end %s totalMs=%d cascadeMs=%d resolveMs=%d styleMs=%d pseudoMs=%d boxes=%d reused=%d styleHits=%d styleMisses=%d cascadeReuses=%d"
+                           reason totalMs (toMs stats.cascadeTicks) (toMs stats.styleResolveTicks) (toMs stats.styleTicks) (toMs stats.pseudoTicks)
+                           stats.layoutsComputed stats.cacheHits styles.Hits styles.Misses stats.matchReuses)
             | None -> ()
             result, contents
         let checkScrollbarState (rootBox: IncrementalLayout.MLayoutBox) =

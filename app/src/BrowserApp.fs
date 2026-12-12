@@ -3105,6 +3105,7 @@ let run (argv: string array) longWasmTest coldWasm =
                 match sw with
                 | Some sw -> eprintfn "[browse-timing] browse.%s=%dms" stage sw.ElapsedMilliseconds
                 | None -> ()
+            if traceBrowseTiming then App.EngineAttribution.parent.Take() |> ignore
             state.LongWasmTestOnNextDocument <- longWasmTest
             state.ColdWasmOnNextDocument <- coldWasm
             try performNavigate url
@@ -3130,8 +3131,18 @@ let run (argv: string array) longWasmTest coldWasm =
                     | true, value -> max 0 value
                     | _ -> 1000
             let pumpBrowseWaitOnce () =
-                pumpVmAsync state |> waitFor
-                ensureVmFrameAsync state width height |> waitFor
+                if traceBrowseTiming then
+                    let psw = System.Diagnostics.Stopwatch.StartNew()
+                    pumpVmAsync state |> waitFor
+                    let pumpMs = psw.ElapsedMilliseconds
+                    let fsw = System.Diagnostics.Stopwatch.StartNew()
+                    ensureVmFrameAsync state width height |> waitFor
+                    let frameMs = fsw.ElapsedMilliseconds
+                    if pumpMs > 50L || frameMs > 50L then
+                        eprintfn "[browse-timing] wait.pump=%dms wait.frame=%dms" pumpMs frameMs
+                else
+                    pumpVmAsync state |> waitFor
+                    ensureVmFrameAsync state width height |> waitFor
 
             let videoFrameReady () = vmSession (getActiveTab state) |> Option.exists (fun session -> session.HasVideoFrame)
 
@@ -3187,6 +3198,10 @@ let run (argv: string array) longWasmTest coldWasm =
                     settleTicks <- settleTicks + 1
                     sleepForSoonTimer()
             logStage "wait"
+            if traceBrowseTiming then
+                for b in App.EngineAttribution.parent.Take() |> Array.sortByDescending (fun b -> b.Ms) do
+                    if b.Ms >= 5.0 then
+                        eprintfn "[browse-attr] %s ms=%.1f count=%d bytes=%d" b.Name b.Ms b.Count b.Bytes
 
             let runtimeDiagRequested =
                 asyncDebugEnabled
