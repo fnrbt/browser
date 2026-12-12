@@ -138,11 +138,9 @@ type Realm(serial: int) =
                 reraise()
             modules.Count
 
-    // One int32 per Wasm byte in a JS raw array; a zero-length small array
-    // reserves four slots. Nonempty page multiples use the large-array header.
+    // One raw byte per Wasm byte in a width-1 BytesBlock (no 4x Smi scaling).
     let backingCost (length: int64) =
-        if length = 0L then Layout.ArrayData + 4L * int64 sizeof<int32>
-        else Layout.LargeArrayData + length * int64 sizeof<int32>
+        int64 Layout.BlockData + length
     // Include the complete staged replacement alongside the current backing.
     // At default geometry (oldSpaceSize = 948 MiB) this permits 64 MiB (1024-page,
     // 256 MiB tagged-Smi) linear memories while fitsHeap still bounds actual usage.
@@ -501,8 +499,21 @@ let private hidden slots key = readSlot (hiddenAddress slots key)
 
 [<Struct>]
 type private ByteStorage =
+    | HeapBytes of data: nativeint
     | HeapWords of data: nativeint
     | HostChain of chainId: int * chainOffset: int
+
+let private bytesBlock data =
+    let v = liveValue data
+    if not (isHeap v) || readHeapTagVal v <> byte Layout.BytesBlockTag then ValueNone
+    else
+        let addr = nativeint (heapAbsolute v)
+        let header = uint32 (Marshal.ReadInt32 addr)
+        if (header &&& 0xFFFFu) <> uint32 (Layout.bytesBlockHeader 1L) then ValueNone
+        else
+            let length = Marshal.ReadInt32(addr, int Layout.BlockLength)
+            if length < 0 then ValueNone
+            else ValueSome(struct (addr + nativeint Layout.BlockData, length))
 
 let private heapWords rawOnly data =
     if not (isArray data) then ValueNone
@@ -527,21 +538,24 @@ let private heapWords rawOnly data =
 
 let private backing slots =
     let data = liveValue (hidden slots Slot.arrayBufferData)
-    if isArray data then
-        match heapWords false data with
-        | ValueSome(struct (words, length)) -> ValueSome(struct (HeapWords words, length))
-        | ValueNone -> ValueNone
-    elif data = jsUndefined then
-        let id = smi (int64 (hidden slots Slot.arrayBufferHostChain))
-        let offset = smi (int64 (hidden slots Slot.arrayBufferHostOffset))
-        let length = smi (int64 (hidden slots Slot.arrayBufferHostLength))
-        if id <= 0 || offset < 0 || length < 0 then ValueNone
-        else
-            match Browser.SharedMemory.immutableBufferChainLength id with
-            | Some total when offset <= total && length <= total - offset ->
-                ValueSome(struct (HostChain(id, offset), length))
-            | _ -> ValueNone
-    else ValueNone // jsNull marks a detached buffer; it cannot fall back to a host chain.
+    match bytesBlock data with
+    | ValueSome(struct (bytesPtr, length)) -> ValueSome(struct (HeapBytes bytesPtr, length))
+    | ValueNone ->
+        if isArray data then
+            match heapWords false data with
+            | ValueSome(struct (words, length)) -> ValueSome(struct (HeapWords words, length))
+            | ValueNone -> ValueNone
+        elif data = jsUndefined then
+            let id = smi (int64 (hidden slots Slot.arrayBufferHostChain))
+            let offset = smi (int64 (hidden slots Slot.arrayBufferHostOffset))
+            let length = smi (int64 (hidden slots Slot.arrayBufferHostLength))
+            if id <= 0 || offset < 0 || length < 0 then ValueNone
+            else
+                match Browser.SharedMemory.immutableBufferChainLength id with
+                | Some total when offset <= total && length <= total - offset ->
+                    ValueSome(struct (HostChain(id, offset), length))
+                | _ -> ValueNone
+        else ValueNone // jsNull marks a detached buffer; it cannot fall back to a host chain.
 
 // Private holder shared with WebAssembly.js. The native side never stores a JS
 // reference outside the JS heap: GC can move the holder and both its buffers.
@@ -561,7 +575,7 @@ let private memoryHolder serial owner =
     struct (addr, instanceId, current)
 
 let private rawBacking data =
-    match heapWords true (liveValue data) with
+    match bytesBlock (liveValue data) with
     | ValueSome backing -> backing
     | ValueNone -> invalidArg "buffer" "Expected a raw ArrayBuffer backing"
 
@@ -668,6 +682,10 @@ let private replaceBacking (realm: Realm) oldBuffer newBuffer =
 
 let private copyBytes storage offset (bytes: byte[]) =
     match storage with
+    | HeapBytes data ->
+        if bytes.Length > 0 then
+            Marshal.Copy(data + nativeint offset, bytes, 0, bytes.Length)
+        true
     | HeapWords data ->
         let start = data + nativeint offset * nativeint sizeof<int32>
         let mutable i = 0
@@ -708,6 +726,9 @@ let internal copyTypedArrayToNative (viewBits: int32) (destPtr: nativeint) (dest
                     if count = 0 then 0
                     else
                         match storage with
+                        | HeapBytes data ->
+                            NativeMemory.Copy((data + nativeint offset).ToPointer(), destPtr.ToPointer(), unativeint count)
+                            count
                         | HeapWords data ->
                             let srcPtr = NativePtr.ofNativeInt<int> (data + nativeint offset * nativeint sizeof<int32>)
                             let dstPtr = NativePtr.ofNativeInt<byte> destPtr
@@ -746,6 +767,9 @@ let internal copyNativeToTypedArray (viewBits: int32) (srcPtr: nativeint) (srcLe
                     if count = 0 then 0
                     else
                         match storage with
+                        | HeapBytes data ->
+                            NativeMemory.Copy(srcPtr.ToPointer(), (data + nativeint offset).ToPointer(), unativeint count)
+                            count
                         | HeapWords data ->
                             let srcPtr = NativePtr.ofNativeInt<byte> srcPtr
                             let dstPtr = NativePtr.ofNativeInt<int> (data + nativeint offset * nativeint sizeof<int32>)
