@@ -138,6 +138,7 @@ type Document = {
     mutable CacheContents: IncrementalLayout.ContentsRelayout
     mutable StyleCache: Cascade.StyleCache option
     mutable StyleCacheSheet: CssParser.StyleSheet option
+    mutable CachedCascades: (CssParser.StyleSheet * float * float * Cascade.MediaEnvironment * int * Dictionary<int, Map<string, CssParser.Value>>) option
     TextPrepCache: IncrementalLayout.TextPreparationCache
     /// Full-width probe preceding the last classic-scrollbar pass, paired with the
     /// published narrow cache. Never resurrect a probe after external cache eviction.
@@ -773,6 +774,7 @@ let private refreshResourcesCore (doc: Document) =
         doc.PendingStyles <- pendingStyles
         let fullClear (clearReason: string) =
             match doc.TraceLayout with Some trace -> trace ("evict stylesheet entries=" + string doc.Cache.Count + " reason=" + clearReason) | None -> ()
+            doc.CachedCascades <- None
             clearLayoutCache doc
             doc.Layout <- None
         let rebindDocCaches () =
@@ -804,7 +806,52 @@ let private refreshResourcesCore (doc: Document) =
                     if newBySlot.ContainsKey sk then commonSlots.Add sk |> ignore
                 let commonOld = oldEntries |> List.choose (fun ((_, _, _, _, hadPending, _) as e) -> let sk = slotKeyOf e in if not hadPending && commonSlots.Contains sk then Some sk else None)
                 let commonNew = newEntries |> List.choose (fun ((_, _, _, _, entryPending, _) as e) -> let sk = slotKeyOf e in if not entryPending && commonSlots.Contains sk then Some sk else None)
+                let rec containsLayerOrProperty (rules: CssParser.StyleSheet) =
+                    rules |> List.exists (function
+                        | CssParser.LayerRule _ | CssParser.LayerStatement _ | CssParser.PropertyRule _ -> true
+                        | CssParser.MediaRule r -> containsLayerOrProperty r.Items
+                        | CssParser.SupportsRule r -> containsLayerOrProperty r.Items
+                        | CssParser.ContainerRule r -> containsLayerOrProperty r.Items
+                        | CssParser.ScopeRule r -> containsLayerOrProperty r.Items
+                        | _ -> false)
+                let keptSlots = HashSet<int * bool * string option>()
+                let movedSlots = ResizeArray<int * bool * string option>()
+                let mutable orderLayerUnsafe = false
                 if commonOld = commonNew then
+                    for sk in commonNew do keptSlots.Add sk |> ignore
+                else
+                    let oldPos = Dictionary<int * bool * string option, int>()
+                    let mutable i = 0
+                    for sk in commonOld do
+                        oldPos.[sk] <- i
+                        i <- i + 1
+                    let newArr = Array.ofList commonNew
+                    let m = newArr.Length
+                    let dp = Array.create m 1
+                    let prev = Array.create m -1
+                    let mutable bestLen = 0
+                    let mutable bestEnd = -1
+                    for j = 0 to m - 1 do
+                        let pj = oldPos.[newArr.[j]]
+                        for k = 0 to j - 1 do
+                            if oldPos.[newArr.[k]] < pj && dp.[k] + 1 > dp.[j] then
+                                dp.[j] <- dp.[k] + 1
+                                prev.[j] <- k
+                        if dp.[j] > bestLen then
+                            bestLen <- dp.[j]
+                            bestEnd <- j
+                    let mutable cur = bestEnd
+                    while cur >= 0 do
+                        keptSlots.Add newArr.[cur] |> ignore
+                        cur <- prev.[cur]
+                    for sk in commonNew do
+                        if not (keptSlots.Contains sk) then
+                            movedSlots.Add sk
+                            if not orderLayerUnsafe && (containsLayerOrProperty (snd oldBySlot.[sk]) || containsLayerOrProperty (snd newBySlot.[sk])) then
+                                orderLayerUnsafe <- true
+                if orderLayerUnsafe then
+                    fullClear "order-layer"
+                else
                     let deltaRulesBuf = ResizeArray<CssParser.StyleSheetItem>()
                     for (_, _, _, _, _, rules) as e in oldEntries do
                         if not (commonSlots.Contains (slotKeyOf e)) then
@@ -812,23 +859,32 @@ let private refreshResourcesCore (doc: Document) =
                     for (_, _, _, _, _, rules) as e in newEntries do
                         if not (commonSlots.Contains (slotKeyOf e)) then
                             for r in rules do deltaRulesBuf.Add r
-                    for sk in commonNew do
+                    for sk in movedSlots do
                         let oSrc, oRules = oldBySlot.[sk]
                         let nSrc, nRules = newBySlot.[sk]
-                        if oSrc <> nSrc || oRules.Length <> nRules.Length then
-                            let oArr = Array.ofList oRules
-                            let nArr = Array.ofList nRules
-                            let minLen = min oArr.Length nArr.Length
-                            let mutable prefix = 0
-                            while prefix < minLen && (obj.ReferenceEquals(oArr.[prefix], nArr.[prefix]) || oArr.[prefix] = nArr.[prefix]) do
-                                prefix <- prefix + 1
-                            let mutable oEnd = oArr.Length - 1
-                            let mutable nEnd = nArr.Length - 1
-                            while oEnd >= prefix && nEnd >= prefix && (obj.ReferenceEquals(oArr.[oEnd], nArr.[nEnd]) || oArr.[oEnd] = nArr.[nEnd]) do
-                                oEnd <- oEnd - 1
-                                nEnd <- nEnd - 1
-                            for k = prefix to oEnd do deltaRulesBuf.Add oArr.[k]
-                            for k = prefix to nEnd do deltaRulesBuf.Add nArr.[k]
+                        if oSrc = nSrc && oRules.Length = nRules.Length then
+                            for r in nRules do deltaRulesBuf.Add r
+                        else
+                            for r in oRules do deltaRulesBuf.Add r
+                            for r in nRules do deltaRulesBuf.Add r
+                    for sk in commonNew do
+                        if keptSlots.Contains sk then
+                            let oSrc, oRules = oldBySlot.[sk]
+                            let nSrc, nRules = newBySlot.[sk]
+                            if oSrc <> nSrc || oRules.Length <> nRules.Length then
+                                let oArr = Array.ofList oRules
+                                let nArr = Array.ofList nRules
+                                let minLen = min oArr.Length nArr.Length
+                                let mutable prefix = 0
+                                while prefix < minLen && (obj.ReferenceEquals(oArr.[prefix], nArr.[prefix]) || oArr.[prefix] = nArr.[prefix]) do
+                                    prefix <- prefix + 1
+                                let mutable oEnd = oArr.Length - 1
+                                let mutable nEnd = nArr.Length - 1
+                                while oEnd >= prefix && nEnd >= prefix && (obj.ReferenceEquals(oArr.[oEnd], nArr.[nEnd]) || oArr.[oEnd] = nArr.[nEnd]) do
+                                    oEnd <- oEnd - 1
+                                    nEnd <- nEnd - 1
+                                for k = prefix to oEnd do deltaRulesBuf.Add oArr.[k]
+                                for k = prefix to nEnd do deltaRulesBuf.Add nArr.[k]
                     let deltaRules = List.ofSeq deltaRulesBuf
                     if deltaRules.IsEmpty then
                         rebindDocCaches ()
@@ -838,23 +894,37 @@ let private refreshResourcesCore (doc: Document) =
                         doc.InvalidationVersion <- doc.InvalidationVersion + 1
                     else
                         match Cascade.analyzeDeltaRules deltaRules with
-                        | Some subjects ->
-                            let matched = ResizeArray<DomNode>()
-                            for KeyValue(_, node) in doc.Nodes do
-                                if matched.Count <= 1500 && IncrementalLayout.nodeMatchesDeltaSubjects subjects node then
-                                    matched.Add node
-                            if matched.Count <= 1500 then
-                                for node in matched do MutableDom.markDirtyWith MutableDom.DirtySelfOnly node
+                        | Ok (selfSubjects, subtreeSubjects) ->
+                            let selfNodes = ResizeArray<DomNode>()
+                            let subtreeNodes = ResizeArray<DomNode>()
+                            let mutable totalAffected = 0
+                            let rec countSubtree (n: DomNode) =
+                                if totalAffected <= 1500 then
+                                    totalAffected <- totalAffected + 1
+                                    for c in n.children do countSubtree c
+                            let checkSelf = not selfSubjects.IsEmpty
+                            let checkSubtree = not subtreeSubjects.IsEmpty
+                            if checkSelf || checkSubtree then
+                                for KeyValue(_, node) in doc.Nodes do
+                                    if totalAffected <= 1500 then
+                                        if checkSubtree && IncrementalLayout.nodeMatchesDeltaSubjects subtreeSubjects node then
+                                            subtreeNodes.Add node
+                                            countSubtree node
+                                        elif checkSelf && IncrementalLayout.nodeMatchesDeltaSubjects selfSubjects node then
+                                            selfNodes.Add node
+                                            totalAffected <- totalAffected + 1
+                            if totalAffected <= 1500 then
+                                for node in selfNodes do MutableDom.markDirtyWith MutableDom.DirtySelfOnly node
+                                for node in subtreeNodes do MutableDom.markDirtyWith MutableDom.DirtyFull node
                                 rebindDocCaches ()
                                 doc.Layout <- None
                                 doc.LastStyleRead <- None
                                 doc.InvalidationVersion <- doc.InvalidationVersion + 1
                                 match doc.TraceLayout with
-                                | Some trace -> trace ("evict stylesheet-incremental matched=" + string matched.Count + " rules=" + string deltaRules.Length + " entries=" + string doc.Cache.Count)
+                                | Some trace -> trace (sprintf "evict stylesheet-incremental matched=%d subtree=%d moved=%d rules=%d entries=%d" selfNodes.Count subtreeNodes.Count movedSlots.Count deltaRules.Length doc.Cache.Count)
                                 | None -> ()
-                            else fullClear (sprintf "matched=%d" matched.Count)
-                        | None -> fullClear (sprintf "delta-unsafe(%d)" deltaRules.Length)
-                else fullClear "order"
+                            else fullClear (sprintf "matched=%d" totalAffected)
+                        | Error why -> fullClear (sprintf "delta-unsafe(%d:%s)" deltaRules.Length why)
             else fullClear "duplicate-slots"
         else fullClear (if not hadCache || doc.Cache.IsEmpty then "empty" else "base-changed")
         if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "stylesheet"
@@ -1000,7 +1070,7 @@ let create (host: Host) url html : Result<Document, string> =
         Refresh = None; Iframes = Map.empty; Resources = ResourceStore.create (); Fonts = Fonts.create ()
         WebFontFaces = Dictionary(); PendingWebFonts = HashSet(); PendingFonts = false; Operations = None
         CurrentScript = None; ReadyState = "loading"
-        Cache = Map.empty; CacheContents = Map.empty; StyleCache = None; StyleCacheSheet = None
+        Cache = Map.empty; CacheContents = Map.empty; StyleCache = None; StyleCacheSheet = None; CachedCascades = None
         TextPrepCache = IncrementalLayout.createTextPreparationCache ()
         LayoutPass = 0; LastScale = 0.0
         ScrollbarProbe = None
@@ -1381,7 +1451,18 @@ let private layoutForCore reason (doc: Document) width height =
     IncrementalLayout.restoreLayoutPass doc.LayoutPass
     useUserAgentOrigin ()
     try
-        let selectors = IncrementalLayout.layoutSelectors ()
+        let mediaEnv = Cascade.getMediaEnvironment ()
+        let cachedCascadesDict =
+            if doc.Root.dirty || doc.Root.subtreeDirty then
+                Dictionary<int, Map<string, CssParser.Value>>()
+            else
+                match doc.CachedCascades with
+                | Some (sheet, w, h, env, ver, dict)
+                    when obj.ReferenceEquals(sheet, doc.Sheet)
+                         && w = width && h = height && env = mediaEnv
+                         && ver = doc.InvalidationVersion -> dict
+                | _ -> Dictionary<int, Map<string, CssParser.Value>>()
+        let selectors = IncrementalLayout.layoutSelectorsWithCascades cachedCascadesDict
         let wideEvaluations =
             if doc.ProfileSelectors && reason = "frame" then
                 doc.ProfileSelectors <- false
@@ -1629,6 +1710,7 @@ let private layoutForCore reason (doc: Document) width height =
             doc.SelectiveImageUnsafe || IncrementalLayout.selectiveImageUnsafeThisLayout ()
         doc.Cache <- cache
         doc.CacheContents <- contents
+        doc.CachedCascades <- Some (doc.Sheet, width, height, mediaEnv, doc.InvalidationVersion, selectors.Cascades)
         doc.LayoutPass <- IncrementalLayout.captureLayoutPass()
         doc.Layout <- Some box
         doc.ViewWidth <- width
@@ -2016,7 +2098,8 @@ let private styleForReadChecked (doc: Document) (indexed: Cascade.IndexedStylesh
                   ShadowHost =
                     match MutableDom.shadowRootOf node with
                     | Some root -> root.parent |> Option.map project
-                    | None -> None }
+                    | None -> None
+                  AncestorBloom = ValueNone }
             let cachedBox = if layoutCurrent then Map.tryFind node.id doc.Cache else None
             let computed =
                 match cachedBox with
@@ -2478,6 +2561,7 @@ let private focusTarget node =
 let private setFocus (doc: Document) (dispatch: DomNode -> DomNode option -> string -> bool -> bool -> bool) node =
     if sameNode doc.Focused node then false
     else
+        doc.CachedCascades <- None
         let previous = doc.Focused
         doc.Focused <- None
         previous |> Option.iter (commitTextChange doc dispatch)

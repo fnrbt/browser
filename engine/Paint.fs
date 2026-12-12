@@ -142,7 +142,7 @@ let private svgImageBox (root: Dom.Node) sheet width height =
                           TypeCount = Map.tryFind tag counts |> Option.defaultValue 0; TagName = tag }
                     let childMc: Cascade.MatchContext =
                         { Ancestors = ancestors; AncestorSiblingCtxs = ancestorSiblings; PrecedingSiblings = prev
-                          FollowingSiblings = rest; SiblingCtx = Some pos; IsRoot = false; HasFocusedDescendant = false; ShadowHost = None
+                          FollowingSiblings = rest; SiblingCtx = Some pos; IsRoot = false; HasFocusedDescendant = false; ShadowHost = None; AncestorBloom = ValueNone
                           ChildCount = if Dom.Node.children child |> List.exists (function Dom.Element _ -> true | Dom.Text s -> not (String.IsNullOrWhiteSpace s) | _ -> false) then 1 else 0 }
                     let acc = match build childCtx computed childMc child with Some b -> b :: acc | None -> acc
                     walk (child :: prev) (if isElement then index + 1 else index)
@@ -156,7 +156,7 @@ let private svgImageBox (root: Dom.Node) sheet width height =
         | _ -> None
     let mc: Cascade.MatchContext =
         { Ancestors = []; AncestorSiblingCtxs = []; PrecedingSiblings = []; FollowingSiblings = []
-          SiblingCtx = None; ChildCount = (Dom.Node.children root).Length; IsRoot = true; HasFocusedDescendant = false; ShadowHost = None }
+          SiblingCtx = None; ChildCount = (Dom.Node.children root).Length; IsRoot = true; HasFocusedDescendant = false; ShadowHost = None; AncestorBloom = ValueNone }
     build { Units.Context.defaults with ViewportWidth = width; ViewportHeight = height } Map.empty mc root
 
 /// Convert font weight to numeric value

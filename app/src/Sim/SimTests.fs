@@ -4391,6 +4391,7 @@ let private testUaDetailsSummaryDisclosureMarker () =
                     IsRoot = false
                     HasFocusedDescendant = false
                     ShadowHost = None
+                    AncestorBloom = ValueNone
                 }
             let closedParent = Browser.Dom.Element ("details", Browser.Dom.HTML, [], [summary])
             let openParent = Browser.Dom.Element ("details", Browser.Dom.HTML, [("open", "")], [summary])

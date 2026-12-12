@@ -679,10 +679,13 @@ type LayoutSelectors = {
     mutable RootMetrics: (float * float) option
 }
 
-let layoutSelectors () =
-    { Deep = System.Collections.Generic.Dictionary(); Cascades = System.Collections.Generic.Dictionary()
+let layoutSelectorsWithCascades cascades =
+    { Deep = System.Collections.Generic.Dictionary(); Cascades = cascades
       FlexMeasurements = System.Collections.Generic.Dictionary()
       FlexFinalMemo = System.Collections.Generic.Dictionary(); RootMetrics = None }
+
+let layoutSelectors () =
+    layoutSelectorsWithCascades (System.Collections.Generic.Dictionary())
 
 let rec private projectDeep memo (node: DomNode) =
     match memo.Deep.TryGetValue node.id with
@@ -2841,6 +2844,8 @@ let rec private layoutNodeInContext canonical projection
     (precedingSiblings: Dom.Element list)
     (followingSiblings: Dom.Element list)
     (ancestorSibCtxs: Cascade.AncestorSiblings list)
+    (ancestorBloomLo: int64)
+    (ancestorBloomHi: int64)
     (blockifyAsFlexGridItem: bool)
     (bidiOverrideContext: (bool * string option) option)
     (hostLightInvalidated: bool)
@@ -2980,6 +2985,7 @@ let rec private layoutNodeInContext canonical projection
         // Selectors-4 :empty — significant children only: whitespace-only text and
         // comments do not prevent a match. (ChildCount feeds only the :empty pseudo.)
         let isRoot = ancestors.IsEmpty && siblingCtx.IsNone
+        let nodeShadowHost = shadowHostOf node
         let matchContext () =
             let children = MutableDom.effectiveChildren node
             let significant c =
@@ -2996,7 +3002,8 @@ let rec private layoutNodeInContext canonical projection
                 Cascade.ChildCount = if children |> List.exists significant then 1 else 0
                 Cascade.IsRoot = isRoot
                 Cascade.HasFocusedDescendant = node.focusedDescendants <> 0
-                Cascade.ShadowHost = shadowHostOf node
+                Cascade.ShadowHost = nodeShadowHost
+                Cascade.AncestorBloom = if nodeShadowHost.IsSome then ValueNone else ValueSome (ancestorBloomLo, ancestorBloomHi)
             }
         // Update context with containing width for percentage resolution and the
         // nearest eligible query-container sizes for cq* units.
@@ -3151,6 +3158,7 @@ let rec private layoutNodeInContext canonical projection
                                 Cascade.IsRoot = false
                                 Cascade.HasFocusedDescendant = false
                                 Cascade.ShadowHost = hostOpt
+                                Cascade.AncestorBloom = ValueNone
                             }
                             let rules =
                                 slotted |> List.choose (fun (prefix, argument, spec, decls) ->
@@ -3668,6 +3676,9 @@ let rec private layoutNodeInContext canonical projection
                     (significantChildren |> List.forall isTableInternalChildOrWrapper)
             let canonicalChild = childCanonical
             let childAncestors = elem :: ancestors
+            let ebLo, ebHi = Cascade.elementBloom elem
+            let childAncestorBloomLo = ancestorBloomLo ||| ebLo
+            let childAncestorBloomHi = ancestorBloomHi ||| ebHi
             let childAncestorSibCtxs = (siblingCtx, precedingSiblings, followingSiblings) :: ancestorSibCtxs
             let measuredRowItem (b: MLayoutBox) =
                 b.style.Position <> Absolute && b.style.Position <> Fixed && b.style.Display <> DisplayNone &&
@@ -3704,7 +3715,7 @@ let rec private layoutNodeInContext canonical projection
                     styleInvalidated <- childStyleInvalidated
                     slottedSelfInvalidated <- childSlottedForChild
                     try
-                        layoutIncrementalWithBidi canonicalChild projection child widthReference width height computedMap stylesheet childCtx c callStats childSiblingCtx indexed callStyleCache childAncestors precedingHere followingSuffixes.[idx + 1] childAncestorSibCtxs blockifyChildrenAsItems childBidiOverrideContext
+                        layoutIncrementalWithBidi canonicalChild projection child widthReference width height computedMap stylesheet childCtx c callStats childSiblingCtx indexed callStyleCache childAncestors precedingHere followingSuffixes.[idx + 1] childAncestorSibCtxs childAncestorBloomLo childAncestorBloomHi blockifyChildrenAsItems childBidiOverrideContext
                     finally
                         styleInvalidated <- prevStyleInv
                         slottedSelfInvalidated <- prevSlottedInv
@@ -4783,7 +4794,7 @@ let rec private layoutNodeInContext canonical projection
                                 markSelectiveImageUnsafe ("subgrid-columns " + string childBox.nodeId)
                                 let spanWidth = gridTrackSpan colOffsets colGap colIdx colSpan
                                 let (reLayouted, newCache') =
-                                    layoutIncrementalWithBidi false projection childNode None spanWidth ValueNone computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] childAncestorSibCtxs true childBidiOverrideContext
+                                    layoutIncrementalWithBidi false projection childNode None spanWidth ValueNone computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] childAncestorSibCtxs childAncestorBloomLo childAncestorBloomHi true childBidiOverrideContext
                                 cache <- newCache'
                                 parentGridColumns <- prevParentCols
                                 parentGridRows <- prevParentRows
@@ -4977,7 +4988,7 @@ let rec private layoutNodeInContext canonical projection
                                     parentGridRowGap <- rowGap
                                     let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                     let (reLayouted, newCache') =
-                                        layoutIncrementalWithBidi false projection childNode None item.width ValueNone computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs true childBidiOverrideContext
+                                        layoutIncrementalWithBidi false projection childNode None item.width ValueNone computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs ancestorBloomLo ancestorBloomHi true childBidiOverrideContext
                                     cache <- newCache'
                                     parentGridRows <- prevParentRows
                                     parentGridRowGap <- prevParentGap
@@ -6005,7 +6016,7 @@ let rec private layoutNodeInContext canonical projection
                                     match nodeChildren |> List.tryFind (fun c -> c.id = child.nodeId) with
                                     | Some childNode ->
                                         let (reChild, newCache') =
-                                            layoutIncrementalWithBidi false projection childNode None colWidth ValueNone computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs false childBidiOverrideContext
+                                            layoutIncrementalWithBidi false projection childNode None colWidth ValueNone computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs ancestorBloomLo ancestorBloomHi false childBidiOverrideContext
                                         cache <- newCache'
                                         reChild
                                     | None -> withTextWidth child colWidth)
@@ -7499,6 +7510,8 @@ and private layoutIncrementalWithBidi canonical projection
     (precedingSiblings: Dom.Element list)
     (followingSiblings: Dom.Element list)
     (ancestorSibCtxs: Cascade.AncestorSiblings list)
+    (ancestorBloomLo: int64)
+    (ancestorBloomHi: int64)
     (blockifyAsFlexGridItem: bool)
     (bidiOverrideContext: (bool * string option) option) : MLayoutBox * LayoutCache =
     let outer = styleInvalidated
@@ -7566,7 +7579,7 @@ and private layoutIncrementalWithBidi canonical projection
         let (box, outCache) =
             layoutNodeInContext canonical projection
                 node assignedWidthReference availWidth assignedHeight parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
-                ancestors precedingSiblings followingSiblings ancestorSibCtxs blockifyAsFlexGridItem bidiOverrideContext lightSubtreeInvalidated slottedMayChange
+                ancestors precedingSiblings followingSiblings ancestorSibCtxs ancestorBloomLo ancestorBloomHi blockifyAsFlexGridItem bidiOverrideContext lightSubtreeInvalidated slottedMayChange
         let nodeUsesPosCB = subtreeUsesPositionedCB
         match stats.selectors with
         | Some memo when canMemoFinal && stats.layoutsComputed > computedBefore
@@ -7803,10 +7816,17 @@ let layoutIncremental
     let savedDeltaLog = flexDeltaLog
     flexMeasureDepth <- 0
     flexDeltaLog <- ResizeArray()
+    let mutable initialBloomLo = 0L
+    let mutable initialBloomHi = 0L
+    if not ancestors.IsEmpty then
+        for a in ancestors do
+            let lo, hi = Cascade.elementBloom a
+            initialBloomLo <- initialBloomLo ||| lo
+            initialBloomHi <- initialBloomHi ||| hi
     try
         layoutIncrementalWithBidi false (selectorProjection stylesheet)
             node None availWidth ValueNone parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
-            ancestors precedingSiblings followingSiblings ancestorSibCtxs false None
+            ancestors precedingSiblings followingSiblings ancestorSibCtxs initialBloomLo initialBloomHi false None
     finally
         flexMeasureDepth <- savedFlexDepth
         flexDeltaLog <- savedDeltaLog
@@ -7823,6 +7843,7 @@ let private rootMatchContextForMetrics =
         Cascade.IsRoot = true
         Cascade.HasFocusedDescendant = false
         Cascade.ShadowHost = None
+        Cascade.AncestorBloom = ValueNone
     }
 
 let private rootFontAndLineHeight
@@ -7972,7 +7993,7 @@ let layoutViewportPassWithStyleCache
         layoutPass <- layoutPass + 1
         let (layoutBox, newLayoutCache) =
             layoutIncrementalWithBidi true (selectorProjection stylesheet) root None availableWidth ValueNone Map.empty stylesheet rootCtx layoutCache stats None
-                (Some indexed) (Some styleCache) [] [] [] [] false None
+                (Some indexed) (Some styleCache) [] [] [] [] 0L 0L false None
         let flowMs = phase()
 
         // Second pass: position absolute/fixed elements
