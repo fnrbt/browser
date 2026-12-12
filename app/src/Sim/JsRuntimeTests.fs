@@ -1866,6 +1866,22 @@ let runAll () =
         "(function(){ 'use strict'; var a='Int8 Uint8'.split(' '); var r=a.push('BigInt64','BigUint64'); return [Array.isArray(a), typeof a.push, r, a.length, a.join('|')].join(':'); })()"
         "true:function:4:4:Int8|Uint8|BigInt64|BigUint64"
 
+    testStrictBaselineV4 "strict v4 Object.create(array) resolves length, index, expando, and Array methods across IC loop"
+        "(function(){ 'use strict'; var proto = [{name:'ID'}, {name:'CLASS'}]; proto.default = {name:'UNI'}; var o = Object.create(proto); var sum = 0; for (var i = 0; i < 10; i++) { sum += o.length + o.default.name.length; } var out = o.slice(0).concat(o.default); return [sum, o.length, o[0].name, o.default.name, out.length, out[2].name].join('|'); })()"
+        "50|2|ID|UNI|3|UNI"
+
+    testStrictBaselineV4 "strict v4 Reflect.construct(Class, [], customNewTarget) with Proxy prototype passes classCallCheck"
+        "(function(){ 'use strict'; class C { constructor() { this.a = 1; this.b = this.init + 2; } } var q = { init: 10 }; function w() {} w.prototype = new Proxy(q, { get(t, k) { return k in t ? t[k] : C.prototype[k]; }, set(t, k, v) { t[k] = v; return true; }, has(t, k) { return k in t || k in C.prototype; } }); Reflect.construct(C, [], w); var directErr = false; try { C(); } catch (e) { directErr = e instanceof TypeError; } return [q.a, q.b, directErr].join('|'); })()"
+        "1|12|true"
+
+    testStrictBaselineV4 "strict v4 Proxy on prototype chain handles trapped and transparent proxies without stale IC"
+        "(function(){ 'use strict'; var target = { base: 7 }; var gets = 0, sets = 0, hasCalls = 0; var p = new Proxy(target, { get(t, k) { gets++; return t[k]; }, set(t, k, v) { sets++; t[k] = v; return true; }, has(t, k) { hasCalls++; return k in t; } }); var o = Object.create(p); var total = 0; for (var i = 0; i < 8; i++) { total += o.base; } o.written = 9; var inHit = 'base' in o; var transp = Object.create(new Proxy({ v: 3 }, {})); var transpSum = 0; for (var j = 0; j < 8; j++) { transpSum += transp.v; } return [total, gets, sets, target.written, Object.prototype.hasOwnProperty.call(o, 'written'), inHit, hasCalls, transpSum].join('|'); })()"
+        "56|8|1|9|false|true|1|24"
+
+    testStrictBaselineV4 "strict v4 Object.create(function) resolves function companion properties"
+        "(function(){ 'use strict'; function f() {} f.tag = 'fn'; var o = Object.create(f); var out = []; for (var i = 0; i < 6; i++) out.push(o.tag); return out.length + ':' + o.tag; })()"
+        "6:fn"
+
     testPageScript "QuoteLang Map uses string content key equality"
         "var key='constructor sentinel'.split(' ')[0]; var m=new Map([[key, 7]]); [m.get('constructor'), m.has('constructor')].join(':')"
         "7:true"
