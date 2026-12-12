@@ -675,6 +675,7 @@ let private replaceBacking (realm: Realm) oldBuffer newBuffer =
         let previousPages = realm.ReplaceMemory(id, oldWords, oldLength, newWords, newLength)
         if previousPages >= 0 then
             Marshal.WriteInt32(dataSlot, jsNull)
+            Js.Runtime.Builtins.bumpTypedArrayCacheEpoch ()
             Marshal.WriteInt32(ownerSlot, jsUndefined)
             Marshal.WriteInt32(currentSlot, jsNull)
             Marshal.WriteInt32(holderSlot holder 2, mkSmi pending)
