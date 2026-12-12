@@ -5918,6 +5918,20 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
         | "valueKind", [ value ] ->
             let! lowered = lower env value
             return js "js_value_kind" [ lowered ]
+        | "copyViewToBytes", [ view; dest ] ->
+            let viewId = freshIdent "js_view_src" |> Ident.withKind ValueKind.Value
+            let destId = freshIdent "js_bytes_dst" |> Ident.withKind ValueKind.Value
+            let! loweredView = lower env view
+            let! loweredDest = lower env dest
+            return HL.Let([ viewId ], loweredView, HL.Let([ destId ], loweredDest,
+                dwUntagInt (sharedAbiValue "browser_view_copy_to_bytes" [ HL.Var viewId; HL.Var destId ])))
+        | "copyBytesToView", [ view; src ] ->
+            let viewId = freshIdent "js_view_dst" |> Ident.withKind ValueKind.Value
+            let srcId = freshIdent "js_bytes_src" |> Ident.withKind ValueKind.Value
+            let! loweredView = lower env view
+            let! loweredSrc = lower env src
+            return HL.Let([ viewId ], loweredView, HL.Let([ srcId ], loweredSrc,
+                dwUntagInt (sharedAbiValue "browser_view_copy_from_bytes" [ HL.Var viewId; HL.Var srcId ])))
         | ("export" | "export0" | "export1" | "export2" | "export3" | "export4" | "export5" | "export6"), [ name; arity; callback ] ->
             let builtin = if mfv.CompiledName = "export" then "fsharp_js_export" else "fsharp_js_" + mfv.CompiledName
             let! loweredName = lower env name

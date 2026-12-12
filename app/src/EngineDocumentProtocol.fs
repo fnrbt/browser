@@ -24,7 +24,15 @@ let decode (bytes: byte[]) (f: W.Reader -> 'T) =
                             if position >= bytes.Length then raise (InvalidDataException("Truncated document payload"))
                             cursor.Position <- position + 1
                             int bytes[position]
-                        Remaining = fun () -> bytes.Length - cursor.Position }
+                        Remaining = fun () -> bytes.Length - cursor.Position
+                        ReadBytes = fun count ->
+                            if count < 0 || count > bytes.Length - cursor.Position then
+                                raise (InvalidDataException("Truncated document payload"))
+                            let slice = Array.zeroCreate<byte> count
+                            if count > 0 then
+                                Array.Copy(bytes, cursor.Position, slice, 0, count)
+                                cursor.Position <- cursor.Position + count
+                            slice }
     readCursors.Add(r, cursor)
     let result = f r
     if cursor.Position <> bytes.Length then raise (InvalidDataException("Trailing document payload"))

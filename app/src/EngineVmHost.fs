@@ -596,6 +596,13 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     member _.HasReadyMedia = lock mediaWakeGate (fun () -> readyMedia.Count > 0)
     member _.HasVideoFrame = not videoFrames.IsEmpty
     member internal _.RasterCanvases operations = canvases.Apply operations
+    member internal _.ReadCanvasPixels(id: int, w: int, h: int, sx: int, sy: int, sw: int, sh: int) =
+        canvases.ReadPixels(id, w, h, sx, sy, sw, sh)
+    member internal _.EncodeCanvasDataUrl(id: int, w: int, h: int, _mimeType: string) : string =
+        if w <= 0 || h <= 0 || w > 16384 || h > 16384 || int64 w * int64 h > 16777216L then "data:,"
+        else
+            let png = Browser.CanvasRaster.encodePng w h (canvases.TryFramebuffer id)
+            "data:image/png;base64," + Convert.ToBase64String(png)
     member _.ResolveImage(handle: int) : obj =
         if handle < 0 then box (canvases.Resolve(-handle))
         else
@@ -677,7 +684,14 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             let value = int bytes.[offset]
             offset <- offset + 1
             value
-          Remaining = fun () -> bytes.Length - offset }
+          Remaining = fun () -> bytes.Length - offset
+          ReadBytes = fun count ->
+            if count < 0 || count > bytes.Length - offset then failwith "Truncated VM query"
+            let slice = Array.zeroCreate<byte> count
+            if count > 0 then
+                Array.Copy(bytes, offset, slice, 0, count)
+                offset <- offset + count
+            slice }
     use response = new System.IO.MemoryStream()
     let sink buffer count = response.Write(buffer, 0, count)
     let mutable writer = Wire.createWriter 1024 System.Int32.MaxValue sink
@@ -908,6 +922,24 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             if offset <> bytes.Length then failwith "Trailing canvas raster request bytes"
             owner.RasterCanvases operations
             success()
+        | Browser.CanvasWire.ReadPixelsTag ->
+            let id = Wire.readInt reader
+            let w = Wire.readInt reader
+            let h = Wire.readInt reader
+            let sx = Wire.readInt reader
+            let sy = Wire.readInt reader
+            let sw = Wire.readInt reader
+            let sh = Wire.readInt reader
+            let rgba = owner.ReadCanvasPixels(id, w, h, sx, sy, sw, sh)
+            writer.Byte 10
+            body <- Some [ ArraySegment<byte>(rgba) ]
+            Wire.writeInt writer 0
+        | Browser.CanvasWire.ToDataUrlTag ->
+            let id = Wire.readInt reader
+            let w = Wire.readInt reader
+            let h = Wire.readInt reader
+            let mimeType = Wire.readString reader
+            text (owner.EncodeCanvasDataUrl(id, w, h, mimeType))
         | Wire.CookieQuery ->
             match reader.Byte() with
             | 0 -> text (Browser.NetworkService.documentCookies (Wire.readString reader))

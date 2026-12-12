@@ -68,3 +68,5 @@ module JsInterop =
 
     let throwValue<'T> (_value: JsValue) : 'T = outsideVm ()
     let typeError<'T> (_message: string) : 'T = outsideVm ()
+    let copyViewToBytes (_view: JsValue) (_dest: byte[]) : int = outsideVm ()
+    let copyBytesToView (_view: JsValue) (_src: byte[]) : int = outsideVm ()

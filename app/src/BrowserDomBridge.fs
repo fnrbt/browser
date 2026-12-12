@@ -813,6 +813,28 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
             else
                 int64 (bufferBuilderAppendBytesFromPrimitives
                         (int builder) (block + nativeint Js.QuoteLang.TypedPtr.Offsets.BlockData) (int count))))
+    Js.Compile.Compile.registerManagedHostBuiltin jit "browser_view_copy_to_bytes"
+        [ Js.Compile.Compile.HostArg.Raw; Js.Compile.Compile.HostArg.Ref ]
+        Js.Compile.Compile.HostResult.Smi
+        (Js.Compile.Compile.DomBinaryDelegate(fun viewBits block ->
+            let block = nativeint block
+            if not (isByteBlock block) then -1L
+            else
+                int64 (App.BrowserWasm.copyTypedArrayToNative
+                        (int32 viewBits)
+                        (block + nativeint Js.QuoteLang.TypedPtr.Offsets.BlockData)
+                        (byteBlockLength block))))
+    Js.Compile.Compile.registerManagedHostBuiltin jit "browser_view_copy_from_bytes"
+        [ Js.Compile.Compile.HostArg.Raw; Js.Compile.Compile.HostArg.Ref ]
+        Js.Compile.Compile.HostResult.Smi
+        (Js.Compile.Compile.DomBinaryDelegate(fun viewBits block ->
+            let block = nativeint block
+            if not (isByteBlock block) then -1L
+            else
+                int64 (App.BrowserWasm.copyNativeToTypedArray
+                        (int32 viewBits)
+                        (block + nativeint Js.QuoteLang.TypedPtr.Offsets.BlockData)
+                        (byteBlockLength block))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_commit"
         (Js.Compile.Compile.DomUnaryDelegate(fun builderId ->
             int64 (bufferBuilderCommitFromPrimitives (int builderId))))

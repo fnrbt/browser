@@ -152,7 +152,14 @@ let private readEnvelope (bytes: byte[]) (readSuccess: Browser.VmWire.Reader -> 
             let value = int bytes.[position]
             position <- position + 1
             value
-          Remaining = fun () -> bytes.Length - position }
+          Remaining = fun () -> bytes.Length - position
+          ReadBytes = fun count ->
+            if count < 0 || count > bytes.Length - position then failwith "Truncated VM document response"
+            let slice = Array.zeroCreate<byte> count
+            if count > 0 then
+                Array.Copy(bytes, position, slice, 0, count)
+                position <- position + count
+            slice }
     let result =
         match reader.Byte() with
         | 0 -> Ok (readSuccess reader)

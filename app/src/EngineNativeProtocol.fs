@@ -59,6 +59,13 @@ let reader (bytes: byte[]) =
             offset <- offset + 1
             value
         Remaining = fun () -> bytes.Length - offset
+        ReadBytes = fun count ->
+            if count < 0 || count > bytes.Length - offset then failwith "Truncated native message"
+            let slice = Array.zeroCreate<byte> count
+            if count > 0 then
+                Array.Copy(bytes, offset, slice, 0, count)
+                offset <- offset + count
+            slice
     }
     r
 

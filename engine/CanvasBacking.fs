@@ -57,6 +57,7 @@ type Drawing =
     | Clear of Segment list
     | Image of source: int * sx: float * sy: float * sw: float * sh: float * dx: float * dy: float * dw: float * dh: float * smooth: bool * alpha: float
     | Text of TextRun list * Color * Pen option
+    | PutImageData of sw: int * sh: int * dx: int * dy: int * dirtyX: int * dirtyY: int * dirtyW: int * dirtyH: int * pixels: byte[]
 
 [<RequireQualifiedAccess>]
 type BitmapOp =
@@ -89,6 +90,7 @@ type Command =
     | SetFont of string | SetTextAlign of string | SetTextBaseline of string
     | FillText of string * float * float * float option
     | StrokeText of string * float * float * float option
+    | PutImageData of sw: int * sh: int * dx: int * dy: int * dirtyX: int * dirtyY: int * dirtyW: int * dirtyH: int * pixels: byte[]
 
 type internal Font = { Css: string; Families: string list; Size: float; Weight: int; Italic: bool }
 
@@ -617,6 +619,37 @@ let execute (node: DomNode) op =
         s.State <- { state with TextBaseline = b }
     | Command.FillText(text, x, y, maxWidth) when state.Alpha > 0. -> drawText node s text x y maxWidth false
     | Command.StrokeText(text, x, y, maxWidth) when state.Alpha > 0. -> drawText node s text x y maxWidth true
+    | Command.PutImageData(sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH, pixels) when s.Width > 0 && s.Height > 0 ->
+        let mutable sx = dirtyX
+        let mutable sy = dirtyY
+        let mutable dw = dirtyW
+        let mutable dh = dirtyH
+        if dw < 0 then sx <- sx + dw; dw <- -dw
+        if dh < 0 then sy <- sy + dh; dh <- -dh
+        let x0 = max (max 0 sx) (-dx)
+        let y0 = max (max 0 sy) (-dy)
+        let x1 = min (min sw (sx + dw)) (s.Width - dx)
+        let y1 = min (min sh (sy + dh)) (s.Height - dy)
+        let cw = x1 - x0
+        let ch = y1 - y0
+        if cw > 0 && ch > 0 && sw > 0 && sh > 0 && pixels.Length >= sw * sh * 4 then
+            // A full-surface opaque PutImageData overwrites all pixels of `id`, so prior
+            // pending ops on `id` are redundant unless another canvas samples `id` first.
+            let fullOverwrite = dx = 0 && dy = 0 && x0 = 0 && y0 = 0 && cw = s.Width && ch = s.Height && sw = s.Width && sh = s.Height
+            if fullOverwrite then
+                let referenced =
+                    current.Pending
+                    |> List.exists (function
+                        | BitmapOp.Paint(_, _, _, _, _, Drawing.Image(source, _, _, _, _, _, _, _, _, _, _)) -> source = id
+                        | _ -> false)
+                if not referenced then
+                    current.Pending <-
+                        current.Pending
+                        |> List.filter (function
+                            | BitmapOp.Reset n
+                            | BitmapOp.Paint(n, _, _, _, _, _) -> n <> id)
+            enqueue (BitmapOp.Paint(id, s.Width, s.Height, identity, [], Drawing.PutImageData(sw, sh, dx, dy, x0, y0, cw, ch, pixels)))
+            s.HasBitmap <- true
     | _ -> pathCommand s.Path state.Transform op
 
 let getString node index =

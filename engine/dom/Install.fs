@@ -591,7 +591,7 @@ let private canvasOperations realm prototype iface (receiver: JsValue -> CanvasT
             run target (command (number a, number b, number c, number d, number e, number f)))
     noArgs, twoArgs, fourArgs, sixArgs
 
-let private installCanvas (realm: Binding.Realm) =
+let private installCanvas (ctx: VmDom.Context) (realm: Binding.Realm) =
     let elementPrototype = Binding.prototypeOf realm "HTMLCanvasElement"
     let contextName = "CanvasRenderingContext2D"
     let prototype = Binding.defineInterface realm contextName None 0 None
@@ -935,6 +935,80 @@ let private installCanvas (realm: Binding.Realm) =
             Binding.throwDomException<unit> "InvalidStateError" "The source canvas has no pixels."
         run dest (CanvasBacking.Command.DrawImage(source, coordinates)))
 
+    let imageDataCtor () = JsInterop.get realm.Global "ImageData"
+    let toLong value =
+        let n = number value
+        if not (finite n) then 0 else int n
+    Binding.operation realm prototype "createImageData" 2 (fun this args ->
+        context this |> ignore
+        Binding.requireArguments contextName "createImageData" 1 args
+        let count = JsInterop.arrayLength args
+        let w, h =
+            if count = 1 then
+                let other = Binding.arg args 0
+                if not (isObject other) then
+                    Binding.typeError<unit> "Failed to execute 'createImageData': parameter 1 is not of type 'ImageData'."
+                abs (toLong (JsInterop.get other "width")), abs (toLong (JsInterop.get other "height"))
+            else
+                abs (toLong (Binding.arg args 0)), abs (toLong (Binding.arg args 1))
+        if w <= 0 || h <= 0 then
+            Binding.throwDomException<unit> "IndexSizeError" "The source width or height is zero."
+        Binding.construct realm (imageDataCtor ()) [ JsInterop.ofInt w; JsInterop.ofInt h ])
+
+    Binding.operation realm prototype "putImageData" 3 (fun this args ->
+        let node = context this
+        Binding.requireArguments contextName "putImageData" 3 args
+        let count = JsInterop.arrayLength args
+        if count >= 4 && count < 7 then
+            Binding.typeError<unit> "putImageData requires 3 or 7 arguments."
+        let imageData = Binding.arg args 0
+        if not (isObject imageData) then
+            Binding.typeError<unit> "Failed to execute 'putImageData': parameter 1 is not of type 'ImageData'."
+        let sw = toLong (JsInterop.get imageData "width")
+        let sh = toLong (JsInterop.get imageData "height")
+        let data = JsInterop.get imageData "data"
+        if sw <= 0 || sh <= 0 || int64 sw * int64 sh * 4L > 67108864L then
+            Binding.typeError<unit> "Invalid ImageData dimensions."
+        let dx = toLong (Binding.arg args 1)
+        let dy = toLong (Binding.arg args 2)
+        let dirtyX, dirtyY, dirtyW, dirtyH =
+            if count >= 7 then
+                toLong (Binding.arg args 3), toLong (Binding.arg args 4), toLong (Binding.arg args 5), toLong (Binding.arg args 6)
+            else 0, 0, sw, sh
+        let expected = sw * sh * 4
+        let pixels = Array.zeroCreate<byte> expected
+        let copied = JsInterop.copyViewToBytes data pixels
+        if copied <> expected then
+            Binding.typeError<unit> "Failed to read ImageData pixel buffer."
+        run node (CanvasBacking.Command.PutImageData(sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH, pixels)))
+
+    Binding.operation4 realm prototype "getImageData" 4 (fun this count sxVal syVal swVal shVal ->
+        let node = context this
+        require "getImageData" 4 count
+        let mutable sx = toLong sxVal
+        let mutable sy = toLong syVal
+        let mutable sw = toLong swVal
+        let mutable sh = toLong shVal
+        if sw = 0 || sh = 0 then
+            Binding.throwDomException<unit> "IndexSizeError" "The source width or height is zero."
+        if sw < 0 then sx <- sx + sw; sw <- -sw
+        if sh < 0 then sy <- sy + sh; sh <- -sh
+        if int64 sw * int64 sh * 4L > 67108864L then
+            Binding.typeError<unit> "ImageData exceeds maximum size."
+        let cw, ch = CanvasBacking.dimensions node
+        let rgba = ctx.ReadCanvasPixels node (int cw) (int ch) sx sy sw sh
+        let img = Binding.construct realm (imageDataCtor ()) [ JsInterop.ofInt sw; JsInterop.ofInt sh ]
+        let copied = JsInterop.copyBytesToView (JsInterop.get img "data") rgba
+        if copied <> rgba.Length then
+            Binding.typeError<unit> "Failed to populate ImageData buffer."
+        img)
+
+    Binding.operation2 realm elementPrototype "toDataURL" 0 (fun this _argc mimeType _quality ->
+        let node = canvas this
+        let cw, ch = CanvasBacking.dimensions node
+        let mime = if Binding.isUndefined mimeType then "image/png" else Binding.toDOMString mimeType
+        JsInterop.ofString (ctx.CanvasToDataUrl node (int cw) (int ch) mime))
+
 let private installTextEditing (ctx: VmDom.Context) (realm: Binding.Realm) =
     let htmlPrototype = Binding.prototypeOf realm "HTMLElement"
     for name, focus in [ "focus", true; "blur", false ] do
@@ -1064,7 +1138,7 @@ let install (ctx: VmDom.Context) =
         w.SurfaceRevokeObjectUrl <- JsInterop.get previousUrl "revokeObjectURL"
     All.install realm ctx
     installExtras realm
-    installCanvas realm
+    installCanvas ctx realm
     Observers.Resize.install realm
     installCustomElements realm
     installTextEditing ctx realm

@@ -1484,6 +1484,75 @@ body { margin: 0; background: white; }
         [ pixel "modern canvas red fillRect" 0 0 32 20 (Color.rgba 255uy 0uy 0uy 255uy) 25 500
           pixel "modern canvas blue stroke" 34 2 26 24 (Color.rgba 0uy 0uy 255uy 255uy) 35 60 ] }
 
+let private modernQuoteDomImageDataFixture =
+    { Name = "modern quotelang canvas ImageData and toDataURL"
+      Url = "https://example.test/dom-fixture/modern-canvas-imagedata"
+      Width = 32
+      Height = 32
+      PumpIterations = 0
+      Mode =
+        PageScript """
+var root = document.getElementById('fixture-root');
+var canvas = document.getElementById('fixture-canvas');
+var ctx = canvas.getContext('2d');
+var ok = true;
+// 1. fillRect flush + getImageData readback
+ctx.fillStyle = 'rgb(0, 255, 0)';
+ctx.fillRect(0, 0, 8, 8);
+var g = ctx.getImageData(1, 1, 2, 2);
+if (g.width !== 2 || g.height !== 2 || g.data[0] !== 0 || g.data[1] !== 255 || g.data[2] !== 0 || g.data[3] !== 255) ok = false;
+// 2. createImageData(w, h) & createImageData(existing)
+var full = ctx.createImageData(8, 8);
+var cloned = ctx.createImageData(full);
+if (cloned.width !== 8 || cloned.height !== 8 || cloned.data.length !== 256) ok = false;
+for (var i = 0; i < 64; i++) {
+  full.data[i * 4 + 0] = 200;
+  full.data[i * 4 + 1] = 100;
+  full.data[i * 4 + 2] = 50;
+  full.data[i * 4 + 3] = 255;
+}
+ctx.putImageData(full, 0, 0);
+var fullBack = ctx.getImageData(0, 0, 8, 8);
+if (fullBack.data[0] !== 200 || fullBack.data[1] !== 100 || fullBack.data[2] !== 50 || fullBack.data[3] !== 255) ok = false;
+// 3. Partial dirty rect + alpha premul/unpremul round-trip
+var patch = ctx.createImageData(4, 4);
+var pi = (1 * 4 + 2) * 4;
+patch.data[pi + 0] = 20;
+patch.data[pi + 1] = 80;
+patch.data[pi + 2] = 240;
+patch.data[pi + 3] = 200;
+ctx.putImageData(patch, 2, 3, 2, 1, 1, 1);
+// Dest pixel is (dx + dirtyX, dy + dirtyY) = (4, 4)
+var partialBack = ctx.getImageData(4, 4, 1, 1);
+if (Math.abs(partialBack.data[0] - 20) > 2 || Math.abs(partialBack.data[1] - 80) > 2 ||
+    Math.abs(partialBack.data[2] - 240) > 2 || partialBack.data[3] !== 200) ok = false;
+var corner = ctx.getImageData(0, 0, 1, 1);
+if (corner.data[0] !== 200 || corner.data[1] !== 100 || corner.data[2] !== 50 || corner.data[3] !== 255) ok = false;
+// 4. Reset to solid opaque for toDataURL + pixel assertion
+var solid = ctx.createImageData(8, 8);
+for (var k = 0; k < 64; k++) {
+  solid.data[k * 4 + 0] = 12;
+  solid.data[k * 4 + 1] = 34;
+  solid.data[k * 4 + 2] = 210;
+  solid.data[k * 4 + 3] = 255;
+}
+ctx.putImageData(solid, 0, 0);
+var url = canvas.toDataURL('image/png');
+if (typeof url !== 'string' || url.indexOf('data:image/png;base64,') !== 0 || url.length < 40) ok = false;
+root.setAttribute('data-imagedata-check', ok ? 'ok' : 'fail');
+"""
+      Html = """<html><head><style>
+body { margin: 0; background: white; }
+#fixture-root { display: block; width: 32px; height: 32px; background: white; }
+#fixture-canvas { display: block; width: 8px; height: 8px; }
+</style></head><body><div id="fixture-root"><canvas id="fixture-canvas" width="8" height="8"></canvas></div></body></html>"""
+      Queries =
+        [ query "#fixture-root"
+          |> withCount 1
+          |> withAttr "data-imagedata-check" "ok" ]
+      Pixels =
+        [ pixel "putImageData solid pixel" 0 0 8 8 (Color.rgba 12uy 34uy 210uy 255uy) 5 64 ] }
+
 let private thinDomSurfaceFixture =
     { Name = "document API mutation, identity and traversal"
       Html = """<html><head><style>
@@ -1848,6 +1917,7 @@ let private fixtures =
       domHostEventsFixture
       modernQuoteDomComputedStyleFixture
       modernQuoteDomCanvasFixture
+      modernQuoteDomImageDataFixture
       thinDomSurfaceFixture
       thinDomImageDataFixture
       domWrapperLifecycleFixture

@@ -63,7 +63,14 @@ module private DocumentRuntime =
             let b = int bytes.[position]
             position <- position + 1
             b
-          Reader.Remaining = fun () -> length - position }
+          Reader.Remaining = fun () -> length - position
+          Reader.ReadBytes = fun count ->
+            if count < 0 || count > length - position then failwith "Truncated VM wire message"
+            let slice = Array.zeroCreate<byte> count
+            if count > 0 then
+                Array.blit bytes position slice 0 count
+                position <- position + count
+            slice }
 
     /// Reuse one VM byte block; each flush crosses to the host exactly once.
     let writer builder capacity =
@@ -92,9 +99,14 @@ module private DocumentRuntime =
         finally Native.hostBufferRelease response |> ignore
 
     let flushCanvases store =
-        let rec send batch count remaining =
+        let maxBatchBytes = 4 * 1024 * 1024
+        let opBytes = function
+            | CanvasBacking.BitmapOp.Paint(_, _, _, _, _, CanvasBacking.Drawing.PutImageData(_, _, _, _, _, _, _, _, pixels)) -> pixels.Length + 64
+            | _ -> 256
+        let rec send batch count bytes remaining =
             match remaining with
-            | op :: rest when count < 128 -> send (op :: batch) (count + 1) rest
+            | op :: rest when count = 0 || (count < 128 && bytes + opBytes op <= maxBatchBytes) ->
+                send (op :: batch) (count + 1) (bytes + opBytes op) rest
             | _ when count > 0 ->
                 query
                     (fun w -> w.Byte CanvasWire.QueryTag; CanvasWire.writeOps w (List.rev batch))
@@ -103,9 +115,38 @@ module private DocumentRuntime =
                         | 9 -> ()
                         | 2 -> failwith (readString r)
                         | _ -> failwith "Invalid canvas raster reply")
-                send [] 0 remaining
+                send [] 0 0 remaining
             | _ -> ()
-        send [] 0 (CanvasBacking.takePending store)
+        send [] 0 0 (CanvasBacking.takePending store)
+
+    let readCanvasPixels store id w h sx sy sw sh : byte[] =
+        flushCanvases store
+        query
+            (fun writer ->
+                writer.Byte CanvasWire.ReadPixelsTag
+                writeInt writer id; writeInt writer w; writeInt writer h
+                writeInt writer sx; writeInt writer sy; writeInt writer sw; writeInt writer sh)
+            (fun r ->
+                match r.Byte () with
+                | 10 ->
+                    let chain = readInt r
+                    try Native.hostBufferBytes chain 0 (Native.hostBufferLength chain)
+                    finally Native.hostBufferRelease chain |> ignore
+                | 2 -> failwith (readString r)
+                | _ -> failwith "Invalid canvas read pixels reply")
+
+    let canvasToDataUrl store id w h mimeType : string =
+        flushCanvases store
+        query
+            (fun writer ->
+                writer.Byte CanvasWire.ToDataUrlTag
+                writeInt writer id; writeInt writer w; writeInt writer h
+                writeString writer mimeType)
+            (fun r ->
+                match r.Byte () with
+                | 1 -> readString r
+                | 2 -> failwith (readString r)
+                | _ -> failwith "Invalid canvas data URL reply")
 
     /// One diagnostic snapshot, no page text or attribute values. Preorder
     /// preserves anonymous boxes, repeated node IDs and child ordering.
@@ -805,6 +846,8 @@ module private DocumentJs =
           IntersectionBoxes = fun ids -> (doc.ViewWidth, doc.ViewHeight), VmDocument.intersectionBoxes doc ids
           ComputedStyle = fun node name -> prepareLayout doc; VmDocument.computedStyle doc node name
           ImageState = fun node -> imageStateFor doc (selectedImage doc node)
+          ReadCanvasPixels = fun node w h sx sy sw sh -> DocumentRuntime.readCanvasPixels doc.Resources.Canvases node.id w h sx sy sw sh
+          CanvasToDataUrl = fun node w h mimeType -> DocumentRuntime.canvasToDataUrl doc.Resources.Canvases node.id w h mimeType
           ScriptAttached = fun node ->
               // A module running now resolved its graph before its body: an import map it
               // inserts merges against those specifiers too.

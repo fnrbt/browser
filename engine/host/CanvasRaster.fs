@@ -2,10 +2,96 @@
 /// renderer and drawImage retain the framebuffer that was current at the time of their draw.
 module Browser.CanvasRaster
 
+open System
 open System.Collections.Generic
+open System.IO
+open System.IO.Compression
 open Browser.CanvasBacking
 open Rbt.Renderer
 open Rbt.Renderer.Types
+
+let inline private encodePremul (r: byte) (g: byte) (b: byte) (a: byte) : uint32 =
+    if a = 255uy then 0xFF000000u ||| (uint32 r <<< 16) ||| (uint32 g <<< 8) ||| uint32 b
+    elif a = 0uy then 0u
+    else
+        let ai = int a
+        (uint32 a <<< 24)
+        ||| (uint32 ((int r * ai + 127) / 255) <<< 16)
+        ||| (uint32 ((int g * ai + 127) / 255) <<< 8)
+        ||| uint32 ((int b * ai + 127) / 255)
+
+let inline private writeUnpremulRgba (pixel: uint32) (dst: byte[]) (di: int) =
+    let a = int (Pixel.a pixel)
+    if a = 255 then
+        dst.[di] <- Pixel.r pixel
+        dst.[di + 1] <- Pixel.g pixel
+        dst.[di + 2] <- Pixel.b pixel
+        dst.[di + 3] <- 255uy
+    elif a > 0 then
+        let half = a / 2
+        dst.[di] <- byte (min 255 ((int (Pixel.r pixel) * 255 + half) / a))
+        dst.[di + 1] <- byte (min 255 ((int (Pixel.g pixel) * 255 + half) / a))
+        dst.[di + 2] <- byte (min 255 ((int (Pixel.b pixel) * 255 + half) / a))
+        dst.[di + 3] <- byte a
+
+let private crcTable =
+    Array.init 256 (fun n ->
+        let mutable c = uint32 n
+        for _ = 0 to 7 do
+            c <- if (c &&& 1u) <> 0u then 0xEDB88320u ^^^ (c >>> 1) else c >>> 1
+        c)
+
+let private crc32 (tag: byte[]) (data: byte[]) (length: int) =
+    let mutable c = 0xFFFFFFFFu
+    for i = 0 to tag.Length - 1 do
+        c <- crcTable.[int ((c ^^^ uint32 tag.[i]) &&& 0xFFu)] ^^^ (c >>> 8)
+    for i = 0 to length - 1 do
+        c <- crcTable.[int ((c ^^^ uint32 data.[i]) &&& 0xFFu)] ^^^ (c >>> 8)
+    c ^^^ 0xFFFFFFFFu
+
+let private writeBigEndian32 (stream: Stream) (value: uint32) =
+    stream.WriteByte(byte (value >>> 24))
+    stream.WriteByte(byte (value >>> 16))
+    stream.WriteByte(byte (value >>> 8))
+    stream.WriteByte(byte value)
+
+let private writeChunk (stream: Stream) (name: string) (data: byte[]) (length: int) =
+    let tag = Text.Encoding.ASCII.GetBytes name
+    writeBigEndian32 stream (uint32 length)
+    stream.Write(tag, 0, 4)
+    if length > 0 then stream.Write(data, 0, length)
+    writeBigEndian32 stream (crc32 tag data length)
+
+let encodePng (width: int) (height: int) (frame: Framebuffer option) : byte[] =
+    use output = new MemoryStream()
+    let signature = [| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |]
+    output.Write(signature, 0, signature.Length)
+    let ihdr = Array.zeroCreate<byte> 13
+    ihdr.[0] <- byte (width >>> 24); ihdr.[1] <- byte (width >>> 16); ihdr.[2] <- byte (width >>> 8); ihdr.[3] <- byte width
+    ihdr.[4] <- byte (height >>> 24); ihdr.[5] <- byte (height >>> 16); ihdr.[6] <- byte (height >>> 8); ihdr.[7] <- byte height
+    ihdr.[8] <- 8uy // bit depth
+    ihdr.[9] <- 6uy // color type RGBA
+    writeChunk output "IHDR" ihdr ihdr.Length
+    use idatBuffer = new MemoryStream()
+    let row = Array.zeroCreate<byte> (1 + width * 4)
+    use zlib = new ZLibStream(idatBuffer, CompressionLevel.Fastest, leaveOpen = true)
+    match frame with
+    | Some fb when fb.W = width && fb.H = height ->
+        let px = fb.Px.Span
+        for y = 0 to height - 1 do
+            row.[0] <- 0uy
+            let srcRow = y * width
+            for x = 0 to width - 1 do
+                writeUnpremulRgba px.[srcRow + x] row (1 + x * 4)
+            zlib.Write(row, 0, row.Length)
+    | _ ->
+        for _ = 0 to height - 1 do
+            zlib.Write(row, 0, row.Length)
+    zlib.Dispose()
+    let idatBytes = idatBuffer.GetBuffer()
+    writeChunk output "IDAT" idatBytes (int idatBuffer.Length)
+    writeChunk output "IEND" [||] 0
+    output.ToArray()
 
 let private color (c: Browser.DrawOp.Color) = Color.rgba c.R c.G c.B c.A
 let private fillRule evenOdd = if evenOdd then EvenOdd else NonZero
@@ -156,8 +242,70 @@ type Session() =
                             else add [ draw ]
                         | None -> ()
                     | _ -> ()
+                | Drawing.PutImageData(sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH, pixels) ->
+                    let mutable sx = dirtyX
+                    let mutable sy = dirtyY
+                    let mutable dw = dirtyW
+                    let mutable dh = dirtyH
+                    if dw < 0 then sx <- sx + dw; dw <- -dw
+                    if dh < 0 then sy <- sy + dh; dh <- -dh
+                    let x0 = max (max 0 sx) (-dx)
+                    let y0 = max (max 0 sy) (-dy)
+                    let x1 = min (min sw (sx + dw)) (w - dx)
+                    let y1 = min (min sh (sy + dh)) (h - dy)
+                    if x1 > x0 && y1 > y0 && sw > 0 && sh > 0 && pixels.Length >= sw * sh * 4 then
+                        if dx = 0 && dy = 0 && x0 = 0 && y0 = 0 && x1 = w && y1 = h && sw = w && sh = h then
+                            surface.Pending.Clear()
+                            dirty.Remove id |> ignore
+                            let out = Array.zeroCreate<uint32> (w * h)
+                            let mutable si = 0
+                            for i = 0 to out.Length - 1 do
+                                out.[i] <- encodePremul pixels.[si] pixels.[si + 1] pixels.[si + 2] pixels.[si + 3]
+                                si <- si + 4
+                            surface.Published <- Some (Framebuffer.ofArray out w h)
+                        else
+                            let existing = finish surface
+                            dirty.Remove id |> ignore
+                            let out =
+                                match existing with
+                                | Some frame -> frame.Px.ToArray()
+                                | None -> Array.zeroCreate<uint32> (w * h)
+                            for row = y0 to y1 - 1 do
+                                let dstRowBase = (dy + row) * w + dx
+                                let srcRowBase = row * sw
+                                for col = x0 to x1 - 1 do
+                                    let si = (srcRowBase + col) * 4
+                                    out.[dstRowBase + col] <- encodePremul pixels.[si] pixels.[si + 1] pixels.[si + 2] pixels.[si + 3]
+                            surface.Published <- Some (Framebuffer.ofArray out w h)
         for id in dirty do finish canvases.[id] |> ignore
         dirty.Clear()
+
+    member _.TryFramebuffer(id: int) : Framebuffer option =
+        match canvases.TryGetValue id with
+        | true, s -> finish s
+        | _ -> None
+
+    member _.ReadPixels(id: int, _w: int, _h: int, sx: int, sy: int, sw: int, sh: int) : byte[] =
+        if sw <= 0 || sh <= 0 then [||]
+        else
+            let out = Array.zeroCreate<byte> (sw * sh * 4)
+            match canvases.TryGetValue id with
+            | true, s ->
+                match finish s with
+                | Some frame ->
+                    let span = frame.Px.Span
+                    let x0 = max 0 (-sx)
+                    let y0 = max 0 (-sy)
+                    let x1 = min sw (frame.W - sx)
+                    let y1 = min sh (frame.H - sy)
+                    for row = y0 to y1 - 1 do
+                        let srcBase = (sy + row) * frame.W + sx
+                        let dstBase = row * sw
+                        for col = x0 to x1 - 1 do
+                            writeUnpremulRgba span.[srcBase + col] out ((dstBase + col) * 4)
+                | None -> ()
+            | _ -> ()
+            out
 
     member _.Resolve(id: int) =
         match canvases.TryGetValue id with

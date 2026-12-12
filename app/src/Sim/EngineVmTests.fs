@@ -1433,6 +1433,33 @@ let runCanvas () =
             assertFrame "paths"
                 [ 8, 8, red; 16, 16, white; 30, 10, white; 31, 29, red
                   39, 8, blue; 46, 15, white; 2, 2, white; 17, 38, blue; 53, 36, red; 46, 36, white ]
+            doc.NavigateJavascript("""javascript:(function(){
+                const img = ctx.createImageData(64, 48);
+                for (let i = 0; i < 64 * 48; i++) {
+                    img.data[i * 4 + 0] = 17;
+                    img.data[i * 4 + 1] = 136;
+                    img.data[i * 4 + 2] = 221;
+                    img.data[i * 4 + 3] = 255;
+                }
+                ctx.putImageData(img, 0, 0);
+                const got = ctx.getImageData(10, 10, 1, 1);
+                if (got.data[0] !== 17 || got.data[1] !== 136 || got.data[2] !== 221 || got.data[3] !== 255)
+                    throw new Error('getImageData mismatch');
+                document.title = surface.toDataURL('image/png');
+            })();void 0""")
+            let pngFrame = doc.Tick(64.0, 48.0, 1.0, 0.0, 0.0)
+            let prefix = "data:image/png;base64,"
+            if not (pngFrame.Title.StartsWith prefix) then
+                failwithf "expected data:image/png;base64, URL, got %s" pngFrame.Title
+            let pngBytes = System.Convert.FromBase64String(pngFrame.Title.Substring(prefix.Length))
+            match Platform.ImageDecode.decodeBytesToFramebuffer pngBytes with
+            | Error err -> failwithf "canvas toDataURL PNG decode failed: %s" err
+            | Ok decoded ->
+                if decoded.W <> 64 || decoded.H <> 48 then
+                    failwithf "canvas toDataURL decoded dimensions %dx%d mismatch" decoded.W decoded.H
+                let expectedColor = Rbt.Renderer.Types.Color.rgb 17uy 136uy 221uy
+                if not (ImageCompare.pixelMatches decoded 10 10 expectedColor 0) then
+                    failwith "canvas toDataURL decoded pixel mismatch"
             printfn "PASS engine-vm canvas bitmap, redraw, reset, and Path2D"
             true
         finally doc.Dispose()
@@ -4150,7 +4177,14 @@ let runWireTests () =
                 let value = int bytes.[offset]
                 offset <- offset + 1
                 value
-              Remaining = fun () -> bytes.Length - offset }
+              Remaining = fun () -> bytes.Length - offset
+              ReadBytes = fun count ->
+                if count < 0 || count > bytes.Length - offset then failwith "Truncated wire test input"
+                let slice = Array.zeroCreate<byte> count
+                if count > 0 then
+                    Array.Copy(bytes, offset, slice, 0, count)
+                    offset <- offset + count
+                slice }
         let value = read reader
         check "complete wire consumption" bytes.Length offset
         value
@@ -4615,6 +4649,9 @@ let runWasmWorkerBudgetTests () =
         | Ok () -> failwith "Expected deadline to terminate document process"
         | Error _ -> ()
         exercise ordinary "String(result(count,1))" "42"
+        exercise ordinary
+            "String(new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,5,4,1,0,128,8,7,5,1,1,109,2,0]))).exports.m.buffer.byteLength)"
+            "67108864"
         printfn "PASS Wasm worker budgets: ordinary (unbounded), supervised fuel/work/depth, reentry, fresh operation, watchdog isolation"
         true
     with ex ->

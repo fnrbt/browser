@@ -3231,6 +3231,14 @@ let runAll () =
         "var a = new Uint8Array([1, 2, 3, 4]); var b = new Uint8Array(6); b.set(a.subarray(1, 3), 2); a.set(a.subarray(0, 3), 1); [b[0], b[2], b[3], a[0], a[1], a[2], a[3]].join(':')"
         "0:2:3:1:1:2:3"
 
+    testStrictBaselineV4 "strict v4 Int32Array set honors subarray, forward and backward overlap"
+        "var buf = new ArrayBuffer(24); var i32 = new Int32Array(buf); for (var i = 0; i < 6; i++) i32[i] = i + 10; var dst = new Int32Array(4); dst.set(i32.subarray(2, 6)); i32.set(i32.subarray(0, 4), 2); var fwd = new Int32Array([1, 2, 3, 4, 5]); fwd.set(fwd.subarray(2, 5), 0); [dst[0], dst[3], i32[0], i32[2], i32[5], fwd[0], fwd[2], fwd[4]].join(':')"
+        "12:15:10:10:13:3:5:5"
+
+    testStrictBaselineV4 "strict v4 typed array copyWithin handles forward backward negative and large copies"
+        "var a = new Uint8Array([1, 2, 3, 4, 5]); a.copyWithin(0, 3); var b = new Uint8Array([1, 2, 3, 4, 5]); b.copyWithin(2, 0, 3); var c = new Uint8Array([1, 2, 3, 4, 5]); c.copyWithin(-2, -4, -1); var big = new Uint8Array(16384); for (var i = 0; i < 4096; i++) big[i] = (i * 7 + 3) & 255; big.copyWithin(4096, 0, 4096); big.copyWithin(2048, 0, 4096); [a.join(','), b.join(','), c.join(','), big[4096], big[4097], big[8191], big[2048], big[2049], big[6143], big[2048 + 2048]].join(':')"
+        "4,5,3,4,5:1,2,1,2,3:1,2,3,2,3:3:10:252:3:10:252:3"
+
     testStrictBaselineV4 "strict v4 typed array object toString tags"
         "var a = new Uint16Array(2); var d = new DataView(a.buffer); [Object.prototype.toString.call(a.buffer), Object.prototype.toString.call(a), Object.prototype.toString.call(d), '__arrayBufferToStringTag' in a.buffer].join(':')"
         "[object ArrayBuffer]:[object Uint16Array]:[object DataView]:false"

@@ -503,7 +503,14 @@ let private byteReader (bytes: byte[]) : VmWire.Reader =
         let b = int bytes.[position.Value]
         position.Value <- position.Value + 1
         b)
-      Remaining = fun () -> bytes.Length - position.Value }
+      Remaining = fun () -> bytes.Length - position.Value
+      ReadBytes = fun count ->
+        if count < 0 || count > bytes.Length - position.Value then failwith "Truncated IndexedDB value"
+        let slice = Array.zeroCreate<byte> count
+        if count > 0 then
+            Array.blit bytes position.Value slice 0 count
+            position.Value <- position.Value + count
+        slice }
 
 let rec private deserializeFrom (r: VmWire.Reader) (objects: ResizeArray<JsValue>) : JsValue =
     let remember (value: JsValue) = objects.Add value; value

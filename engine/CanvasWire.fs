@@ -7,6 +7,10 @@ open Browser.VmWire
 
 [<Literal>]
 let QueryTag = 27
+[<Literal>]
+let ReadPixelsTag = 28
+[<Literal>]
+let ToDataUrlTag = 29
 
 let private writeList w (write: Writer -> 'a -> unit) values =
     writeInt w (List.length values)
@@ -116,6 +120,12 @@ let private writeOp (w: Writer) op =
         | Drawing.Text(runs, color, pen) ->
             w.Byte 4; writeList w writeRun runs; writeColor w color
             match pen with Some p -> writeBool w true; writePen w p | None -> writeBool w false
+        | Drawing.PutImageData(sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH, pixels) ->
+            w.Byte 5
+            writeInt w sw; writeInt w sh; writeInt w dx; writeInt w dy
+            writeInt w dirtyX; writeInt w dirtyY; writeInt w dirtyW; writeInt w dirtyH
+            writeInt w pixels.Length
+            writeBytesDirect w pixels
 
 let private readOp r =
     let f () = readFloat r
@@ -138,6 +148,19 @@ let private readOp r =
                 let runs = readList r 20 readRun
                 let color = readColor r
                 Drawing.Text(runs, color, if readBool r then Some (readPen r) else None)
+            | 5 ->
+                let sw = readInt r
+                let sh = readInt r
+                let dx = readInt r
+                let dy = readInt r
+                let dirtyX = readInt r
+                let dirtyY = readInt r
+                let dirtyW = readInt r
+                let dirtyH = readInt r
+                let len = count r 1
+                if sw <= 0 || sh <= 0 || int64 sw * int64 sh * 4L <> int64 len then
+                    failwith "Invalid canvas ImageData dimensions"
+                Drawing.PutImageData(sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH, readBytes r len)
             | _ -> failwith "Invalid canvas drawing tag"
         BitmapOp.Paint(node, w, h, m, clips, drawing)
     | _ -> failwith "Invalid canvas bitmap operation"

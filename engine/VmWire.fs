@@ -69,7 +69,26 @@ let writeBytes (writer: Writer) (bytes: byte[]) offset count =
         writer.Cursor.[0] <- writer.Cursor.[0] + available
         writer.Written.[0] <- writer.Written.[0] + available
         source <- source + available
-type Reader = { Byte: unit -> int; Remaining: unit -> int }
+
+/// Write a large whole-array payload directly to the sink when it would overflow the current chunk.
+let writeBytesDirect (writer: Writer) (bytes: byte[]) =
+    let count = bytes.Length
+    if count > writer.Limit - writer.Written.[0] then failwith "Wire payload exceeds limit"
+    if count > writer.Buffer.Length - writer.Cursor.[0] then
+        flushWriter writer
+        writer.Sink bytes count
+        writer.Written.[0] <- writer.Written.[0] + count
+    elif count > 0 then
+        Array.blit bytes 0 writer.Buffer writer.Cursor.[0] count
+        writer.Cursor.[0] <- writer.Cursor.[0] + count
+        writer.Written.[0] <- writer.Written.[0] + count
+
+type Reader = { Byte: unit -> int; Remaining: unit -> int; ReadBytes: int -> byte[] }
+
+let readBytes (reader: Reader) count =
+    if count < 0 || count > reader.Remaining () then failwith "Truncated wire message"
+    if count = 0 then [||]
+    else reader.ReadBytes count
 
 let private byteFrom (reader: Reader) =
     let value = reader.Byte ()

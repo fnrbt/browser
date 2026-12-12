@@ -1,7 +1,10 @@
 module App.BrowserWasm
 
+#nowarn "9"
+
 open System
 open System.Runtime.InteropServices
+open Microsoft.FSharp.NativeInterop
 open Js.Compile.Compile
 open Js.Value.Tagged
 open WasmEngine.Compile
@@ -141,10 +144,10 @@ type Realm(serial: int) =
         if length = 0L then Layout.ArrayData + 4L * int64 sizeof<int32>
         else Layout.LargeArrayData + length * int64 sizeof<int32>
     // Include the complete staged replacement alongside the current backing.
-    // At default geometry this permits two 384-page backings (or the decoder's
-    // 308 + 370), not 32 instances each with an independent allowance.
+    // At default geometry (oldSpaceSize = 948 MiB) this permits 64 MiB (1024-page,
+    // 256 MiB tagged-Smi) linear memories while fitsHeap still bounds actual usage.
     let oldSpaceSize = Ctx.readCtx64 (int Js.IR.RuntimeContextLayout.GcOldSpaceSize)
-    let linearBudget = min (192L * 1024L * 1024L + 1024L) (oldSpaceSize / 4L)
+    let linearBudget = min (384L * 1024L * 1024L + 1024L) (oldSpaceSize / 2L)
     let mutable chargedBytes = 0L
     // Synchronous JS finally blocks unwind these in order, even if an
     // ArrayBuffer constructor/prototype lookup reenters the Wasm facade.
@@ -684,6 +687,72 @@ let private copyBytes storage offset (bytes: byte[]) =
             let pin = GCHandle.Alloc(bytes, GCHandleType.Pinned)
             try Browser.SharedMemory.copyImmutableBufferChainTo id (start + offset) (pin.AddrOfPinnedObject()) bytes.Length = bytes.Length
             finally pin.Free()
+
+/// Copies up to `destLen` bytes from a JS TypedArray view directly into a native byte buffer.
+/// Never allocates in or invokes the VM/JS heap. Returns bytes copied, or -1 if invalid/detached.
+let internal copyTypedArrayToNative (viewBits: int32) (destPtr: nativeint) (destLen: int) : int =
+    if destPtr = 0n || destLen < 0 then -1
+    else
+        let slots = hiddenSlots viewBits
+        if not (isSmi (hidden slots Slot.typedArrayBytesPerElement)) then -1
+        else
+            let buffer = hiddenSlots (hidden slots Slot.typedArrayBuffer)
+            let offset = smi (int64 (hidden slots Slot.typedArrayByteOffset))
+            let viewLength = smi (int64 (hidden slots Slot.typedArrayByteLength))
+            match backing buffer with
+            | ValueNone -> -1
+            | ValueSome(struct (storage, bufferLength)) ->
+                if offset < 0 || viewLength < 0 || offset > bufferLength || viewLength > bufferLength - offset then -1
+                else
+                    let count = min viewLength destLen
+                    if count = 0 then 0
+                    else
+                        match storage with
+                        | HeapWords data ->
+                            let srcPtr = NativePtr.ofNativeInt<int> (data + nativeint offset * nativeint sizeof<int32>)
+                            let dstPtr = NativePtr.ofNativeInt<byte> destPtr
+                            let mutable i = 0
+                            let mutable valid = true
+                            while valid && i < count do
+                                let word = NativePtr.get srcPtr i
+                                if word = int Tag.Reserved2 || word = 0 then
+                                    NativePtr.set dstPtr i 0uy
+                                elif isSmi word then
+                                    NativePtr.set dstPtr i (byte (smiValue word &&& 0xFF))
+                                else
+                                    valid <- false
+                                i <- i + 1
+                            if valid then count else -1
+                        | HostChain(id, start) ->
+                            Browser.SharedMemory.copyImmutableBufferChainTo id (start + offset) destPtr count
+
+/// Copies up to `srcLen` bytes from a native byte buffer directly into a materialized JS TypedArray view.
+/// Never allocates in or invokes the VM/JS heap. Returns bytes copied, or -1 if invalid/detached.
+let internal copyNativeToTypedArray (viewBits: int32) (srcPtr: nativeint) (srcLen: int) : int =
+    if srcPtr = 0n || srcLen < 0 then -1
+    else
+        let slots = hiddenSlots viewBits
+        if not (isSmi (hidden slots Slot.typedArrayBytesPerElement)) then -1
+        else
+            let buffer = hiddenSlots (hidden slots Slot.typedArrayBuffer)
+            let offset = smi (int64 (hidden slots Slot.typedArrayByteOffset))
+            let viewLength = smi (int64 (hidden slots Slot.typedArrayByteLength))
+            match backing buffer with
+            | ValueNone -> -1
+            | ValueSome(struct (storage, bufferLength)) ->
+                if offset < 0 || viewLength < 0 || offset > bufferLength || viewLength > bufferLength - offset then -1
+                else
+                    let count = min viewLength srcLen
+                    if count = 0 then 0
+                    else
+                        match storage with
+                        | HeapWords data ->
+                            let srcPtr = NativePtr.ofNativeInt<byte> srcPtr
+                            let dstPtr = NativePtr.ofNativeInt<int> (data + nativeint offset * nativeint sizeof<int32>)
+                            for i = 0 to count - 1 do
+                                NativePtr.set dstPtr i (mkSmi (int (NativePtr.get srcPtr i)))
+                            count
+                        | HostChain _ -> -1
 
 /// mode 0: validate, 1: compile now, 2: start an asynchronous compile.
 let private sourceCommand (realm: Realm) (mode: int) source =

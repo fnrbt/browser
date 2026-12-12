@@ -43,6 +43,8 @@ type Context = {
     MediaPause: DomNode -> unit
     MediaMseAttach: DomNode -> int -> unit
     MediaLoop: DomNode -> bool -> unit
+    ReadCanvasPixels: DomNode -> int -> int -> int -> int -> int -> int -> byte[]
+    CanvasToDataUrl: DomNode -> int -> int -> string -> string
     /// An IndexedDB storage request (IdbWire): writes the operation after the tag, reads the reply.
     IdbQuery: (VmWire.Writer -> unit) -> (VmWire.Reader -> unit) -> unit
 }
