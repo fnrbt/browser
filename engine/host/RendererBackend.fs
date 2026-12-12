@@ -2,10 +2,60 @@
 /// This replaces SkiaBackend for rendering via the custom renderer
 module Browser.RendererBackend
 
+open System.Collections.Concurrent
+open System.Runtime.CompilerServices
 open Browser.DrawOp
 
 // Module abbreviation to avoid name conflicts with DrawOp's Color, FillRule, Filter, etc.
 module R = Rbt.Renderer.Types
+
+let private reducedImageCache =
+    ConditionalWeakTable<R.Framebuffer, ConcurrentDictionary<struct (int * int * int * int * int * int), R.Framebuffer * R.Rect>>()
+
+let private getReducedImage (srcFb: R.Framebuffer) (srcRect: R.Rect) (dstRect: R.Rect) (transform: R.Matrix3x2) : R.Framebuffer * R.Rect * R.Rect * bool =
+    let sx, sy = float srcRect.Pos.X, float srcRect.Pos.Y
+    let sw, sh = float srcRect.Size.X, float srcRect.Size.Y
+    let dx, dy = float dstRect.Pos.X, float dstRect.Pos.Y
+    let dw, dh = float dstRect.Size.X, float dstRect.Size.Y
+    let xAxis = sqrt (transform.M11 * transform.M11 + transform.M12 * transform.M12)
+    let yAxis = sqrt (transform.M21 * transform.M21 + transform.M22 * transform.M22)
+    let determinant = abs (transform.M11 * transform.M22 - transform.M12 * transform.M21)
+    let xLength = if yAxis > 0.0 then abs dw * determinant / yAxis else 0.0
+    let yLength = if xAxis > 0.0 then abs dh * determinant / xAxis else 0.0
+    let isAxisAlignedUnscaled =
+        transform.M11 = 1.0 && transform.M12 = 0.0 && transform.M21 = 0.0 && transform.M22 = 1.0
+    if srcFb.W <= 0 || srcFb.H <= 0 || sw <= 0.0 || sh <= 0.0 || xLength <= 0.0 || yLength <= 0.0 ||
+       (xLength >= sw && yLength >= sh) then
+        srcFb, srcRect, dstRect, true
+    else
+        let targetW =
+            if isAxisAlignedUnscaled then float (max 1 (int (round (min sw xLength))))
+            else min sw xLength
+        let targetH =
+            if isAxisAlignedUnscaled then float (max 1 (int (round (min sh yLength))))
+            else min sh yLength
+        let rw = max 1 (int (ceil targetW))
+        let rh = max 1 (int (ceil targetH))
+        let key =
+            struct (
+                int (round (sx * 100.0)),
+                int (round (sy * 100.0)),
+                int (round (sw * 100.0)),
+                int (round (sh * 100.0)),
+                rw,
+                rh)
+        let perFb = reducedImageCache.GetOrCreateValue(srcFb)
+        let reducedFb, reducedSrc =
+            perFb.GetOrAdd(key, fun _ ->
+                let targetDst = R.rect dx dy (float rw) (float rh)
+                Rbt.Renderer.ImageReduction.prepare srcFb srcRect targetDst R.Matrix3x2.identity)
+        if isAxisAlignedUnscaled && xLength <= sw && yLength <= sh
+           && abs (float reducedFb.W - dw) <= 1.0 && abs (float reducedFb.H - dh) <= 1.0 then
+            // Pre-filtered to 1:1 device pixels; smooth=false hits tryDrawImageUnscaled span CopyTo
+            // even at fractional dx/dy without losing prefilter quality.
+            reducedFb, reducedSrc, R.rect dx dy (float reducedFb.W) (float reducedFb.H), false
+        else
+            reducedFb, reducedSrc, dstRect, true
 
 // ============================================================================
 // State tracking
@@ -248,20 +298,168 @@ let private toFilter (f: DrawOp.Filter) : R.Filter =
 // Main translation
 // ============================================================================
 
+type ScrollTransform =
+    | FixedLayer
+    | StickyLayer of
+        baseX: float * baseY: float * boxW: float * boxH: float *
+        leftOpt: float option * rightOpt: float option * topOpt: float option * bottomOpt: float option *
+        containingBlock: (float * float * float * float) option *
+        portX: float * portY: float * portW: float * portH: float
+
+type private ScrollNode =
+    | StaticCmds of Rbt.Renderer.Cmd list
+    | DynamicLayer of kind: ScrollTransform * children: ScrollNode list
+    | WrapClip of path: R.PathSeg list * fillRule: R.FillRule * boundsClip: (R.PathSeg list) option * children: ScrollNode list
+    | WrapMask of mask: Rbt.Renderer.Cmd list * boundsClip: (R.PathSeg list) option * children: ScrollNode list
+    | WrapGroup of matrix: R.Matrix3x2 * children: ScrollNode list
+    | WrapFilter of filters: R.Filter list * children: ScrollNode list
+
+type ScrollableCmds =
+    private
+        { Nodes: ScrollNode list
+          HasScrollLayers: bool }
+
+let emptyScrollableCmds : ScrollableCmds =
+    { Nodes = []
+      HasScrollLayers = false }
+
+let private stickyDelta
+    (baseX: float) (baseY: float) (boxW: float) (boxH: float)
+    (leftOpt: float option) (rightOpt: float option) (topOpt: float option) (bottomOpt: float option)
+    (containingBlock: (float * float * float * float) option)
+    (portX: float) (portY: float) (portW: float) (portH: float)
+    (sx: float) (sy: float) : float * float =
+    let dx =
+        match leftOpt, rightOpt with
+        | Some l, _ ->
+            let desired = max 0.0 (portX + l - baseX + sx)
+            match containingBlock with
+            | Some (cbX, _, cbW, _) -> min desired (max 0.0 (cbX + cbW - baseX - boxW))
+            | None -> desired
+        | None, Some r ->
+            let desired = min 0.0 (portX + portW - r - boxW - baseX + sx)
+            match containingBlock with
+            | Some (cbX, _, _, _) -> max desired (min 0.0 (cbX - baseX))
+            | None -> desired
+        | None, None -> 0.0
+    let dy =
+        match topOpt, bottomOpt with
+        | Some t, _ ->
+            let desired = max 0.0 (portY + t - baseY + sy)
+            match containingBlock with
+            | Some (_, cbY, _, cbH) -> min desired (max 0.0 (cbY + cbH - baseY - boxH))
+            | None -> desired
+        | None, Some b ->
+            min 0.0 (portY + portH - b - boxH - baseY + sy)
+        | None, None -> 0.0
+    if abs dx > 0.5 || abs dy > 0.5 then (dx, dy) else (0.0, 0.0)
+
+let private evalScrollTransform (scrollX: float) (scrollY: float) (kind: ScrollTransform) : R.Matrix3x2 =
+    let sx, sy = max 0.0 scrollX, max 0.0 scrollY
+    match kind with
+    | FixedLayer ->
+        if sx = 0.0 && sy = 0.0 then R.Matrix3x2.identity
+        else R.Matrix3x2.translate sx sy
+    | StickyLayer (baseX, baseY, boxW, boxH, leftOpt, rightOpt, topOpt, bottomOpt, containingBlock, portX, portY, portW, portH) ->
+        let dx, dy = stickyDelta baseX baseY boxW boxH leftOpt rightOpt topOpt bottomOpt containingBlock portX portY portW portH sx sy
+        if dx = 0.0 && dy = 0.0 then R.Matrix3x2.identity
+        else R.Matrix3x2.translate dx dy
+
+let rec private resolveNodes (scrollX: float) (scrollY: float) (nodes: ScrollNode list) : Rbt.Renderer.Cmd list =
+    let out = ResizeArray<Rbt.Renderer.Cmd>()
+    for node in nodes do
+        match node with
+        | StaticCmds cmds ->
+            out.AddRange(cmds)
+        | DynamicLayer (kind, children) ->
+            let childCmds = resolveNodes scrollX scrollY children
+            if not childCmds.IsEmpty then
+                let m = evalScrollTransform scrollX scrollY kind
+                if m = R.Matrix3x2.identity then out.AddRange(childCmds)
+                else out.Add(Rbt.Renderer.Cmd.Group(m, 1.0, childCmds))
+        | WrapClip (path, fillRule, boundsClip, children) ->
+            let childCmds = resolveNodes scrollX scrollY children
+            if not childCmds.IsEmpty then
+                let clipCmd = Rbt.Renderer.Cmd.Clip(path, fillRule, childCmds)
+                match boundsClip with
+                | Some bPath -> out.Add(Rbt.Renderer.Cmd.Clip(bPath, R.NonZero, [ clipCmd ]))
+                | None -> out.Add(clipCmd)
+        | WrapMask (mask, boundsClip, children) ->
+            let childCmds = resolveNodes scrollX scrollY children
+            if not childCmds.IsEmpty then
+                let maskCmd = Rbt.Renderer.Cmd.Mask(mask, childCmds)
+                match boundsClip with
+                | Some bPath -> out.Add(Rbt.Renderer.Cmd.Clip(bPath, R.NonZero, [ maskCmd ]))
+                | None -> out.Add(maskCmd)
+        | WrapGroup (matrix, children) ->
+            let childCmds = resolveNodes scrollX scrollY children
+            if not childCmds.IsEmpty then
+                if matrix = R.Matrix3x2.identity then out.AddRange(childCmds)
+                else out.Add(Rbt.Renderer.Cmd.Group(matrix, 1.0, childCmds))
+        | WrapFilter (filters, children) ->
+            let childCmds = resolveNodes scrollX scrollY children
+            if not childCmds.IsEmpty then
+                out.Add(Rbt.Renderer.Cmd.Filtered(filters, childCmds))
+    List.ofSeq out
+
+let resolveScroll (scrollX: float) (scrollY: float) (scrollable: ScrollableCmds) : Rbt.Renderer.Cmd list =
+    if not scrollable.HasScrollLayers then
+        match scrollable.Nodes with
+        | [] -> []
+        | [ StaticCmds cmds ] -> cmds
+        | nodes -> resolveNodes scrollX scrollY nodes
+    else
+        resolveNodes scrollX scrollY scrollable.Nodes
+
+type private CmdBuffer =
+    { StaticBuf: ResizeArray<Rbt.Renderer.Cmd>
+      Nodes: ResizeArray<ScrollNode>
+      mutable HasDynamic: bool }
+
+let private newBuffer () =
+    { StaticBuf = ResizeArray<Rbt.Renderer.Cmd>()
+      Nodes = ResizeArray<ScrollNode>()
+      HasDynamic = false }
+
+let private flushStatic (buf: CmdBuffer) =
+    if buf.StaticBuf.Count > 0 then
+        buf.Nodes.Add(StaticCmds (List.ofSeq buf.StaticBuf))
+        buf.StaticBuf.Clear()
+
+let private addDynamicNode (buf: CmdBuffer) (node: ScrollNode) =
+    flushStatic buf
+    buf.Nodes.Add(node)
+    buf.HasDynamic <- true
+
+let private finishBufferNodes (buf: CmdBuffer) : ScrollNode list =
+    flushStatic buf
+    List.ofSeq buf.Nodes
+
+let private bufferIsEmpty (buf: CmdBuffer) =
+    buf.StaticBuf.Count = 0 && buf.Nodes.Count = 0
+
 type private CommandScope =
     | SavedState of RenderState
-    | TransformGroup of R.Matrix3x2 * ResizeArray<Rbt.Renderer.Cmd>
-    | ClipGroup of path: R.PathSeg list * bounds: (float * float * float * float) option * isRect: bool * empty: bool * saved: RenderState * parent: ResizeArray<Rbt.Renderer.Cmd>
-    | MaskGroup of mask: Rbt.Renderer.Cmd list * bounds: (float * float * float * float) option * saved: RenderState * parent: ResizeArray<Rbt.Renderer.Cmd>
-    | FilterGroup of R.Filter list * ResizeArray<Rbt.Renderer.Cmd>
+    | TransformGroup of R.Matrix3x2 * CmdBuffer
+    | ScrollGroup of ScrollTransform * CmdBuffer
+    | ClipGroup of path: R.PathSeg list * bounds: (float * float * float * float) option * isRect: bool * empty: bool * saved: RenderState * parent: CmdBuffer
+    | MaskGroup of mask: Rbt.Renderer.Cmd list * bounds: (float * float * float * float) option * saved: RenderState * parent: CmdBuffer
+    | FilterGroup of R.Filter list * CmdBuffer
 
 let private hasNonAxisAlignedTransform (remaining: CommandScope list) =
     remaining |> List.exists (function TransformGroup (m, _) -> m.M12 <> 0.0 || m.M21 <> 0.0 | _ -> false)
 
-/// Translate a list of DrawOps into a Rbt.Renderer.Cmd list
-let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
+let private currentLinearTransform (scopes: CommandScope list) : R.Matrix3x2 =
+    let rec loop acc = function
+        | [] -> acc
+        | TransformGroup (m, _) :: rest -> loop (R.Matrix3x2.multiply acc m) rest
+        | _ :: rest -> loop acc rest
+    loop R.Matrix3x2.identity scopes
+
+/// Translate a list of DrawOps into a scroll-resolved ScrollableCmds tree
+let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
     let mutable state = createState()
-    let mutable cmds = ResizeArray<Rbt.Renderer.Cmd>()
+    let mutable cmds = newBuffer()
     let mutable scopes : CommandScope list = []
 
     // A clip opened inside a translated sticky box belongs to that transform,
@@ -269,24 +467,34 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
     // clip moves the contents, not the clip. Preserve opening order for both.
     let push scope =
         scopes <- scope :: scopes
-        cmds <- ResizeArray()
+        cmds <- newBuffer()
     let transform matrix =
         if matrix <> R.Matrix3x2.identity then
             match scopes with
-            | TransformGroup (prior, parent) :: rest when cmds.Count = 0 ->
+            | TransformGroup (prior, parent) :: rest when bufferIsEmpty cmds ->
                 scopes <- TransformGroup (R.Matrix3x2.multiply matrix prior, parent) :: rest
             | _ -> push (TransformGroup (matrix, cmds))
     let rec closeTransforms () =
         match scopes with
         | TransformGroup (matrix, parent) :: rest ->
-            if cmds.Count > 0 then
-                if matrix = R.Matrix3x2.identity then parent.AddRange cmds
-                else parent.Add(Rbt.Renderer.Cmd.Group(matrix, 1.0, List.ofSeq cmds))
+            if not (bufferIsEmpty cmds) then
+                if cmds.HasDynamic then
+                    addDynamicNode parent (WrapGroup (matrix, finishBufferNodes cmds))
+                elif matrix = R.Matrix3x2.identity then
+                    parent.StaticBuf.AddRange(cmds.StaticBuf)
+                else
+                    parent.StaticBuf.Add(Rbt.Renderer.Cmd.Group(matrix, 1.0, List.ofSeq cmds.StaticBuf))
+            cmds <- parent
+            scopes <- rest
+            closeTransforms ()
+        | ScrollGroup (kind, parent) :: rest ->
+            if not (bufferIsEmpty cmds) then
+                addDynamicNode parent (DynamicLayer (kind, finishBufferNodes cmds))
             cmds <- parent
             scopes <- rest
             closeTransforms ()
         | _ -> ()
-    let emit cmd = cmds.Add(cmd)
+    let emit cmd = cmds.StaticBuf.Add(cmd)
     // An image under the current opacity: nothing at 0, an opacity filter below 1.
     let emitImage cmd =
         if state.Opacity <= 0.0 then ()
@@ -305,48 +513,67 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
                 state <- saved
                 scopes <- rest
             | ClipGroup (path, bounds, isRect, empty, saved, parent) :: rest ->
-                if not empty && cmds.Count > 0 then
-                    let clipCmd = Rbt.Renderer.Cmd.Clip(path, R.NonZero, List.ofSeq cmds)
-                    if isRect then
-                        parent.Add(clipCmd)
+                if not empty && not (bufferIsEmpty cmds) then
+                    let boundsClip =
+                        if isRect then None
+                        else
+                            match bounds with
+                            | Some (minX, minY, maxX, maxY) when not (hasNonAxisAlignedTransform rest) ->
+                                let bx = floor minX - 1.0
+                                let by = floor minY - 1.0
+                                let bw = ceil maxX + 1.0 - bx
+                                let bh = ceil maxY + 1.0 - by
+                                Some (rectPath bx by bw bh)
+                            | _ -> None
+                    if cmds.HasDynamic then
+                        addDynamicNode parent (WrapClip (path, R.NonZero, boundsClip, finishBufferNodes cmds))
                     else
+                        let clipCmd = Rbt.Renderer.Cmd.Clip(path, R.NonZero, List.ofSeq cmds.StaticBuf)
+                        match boundsClip with
+                        | Some bPath -> parent.StaticBuf.Add(Rbt.Renderer.Cmd.Clip(bPath, R.NonZero, [ clipCmd ]))
+                        | None -> parent.StaticBuf.Add(clipCmd)
+                cmds <- parent
+                state <- saved
+                scopes <- rest
+            | MaskGroup (mask, bounds, saved, parent) :: rest ->
+                if not mask.IsEmpty && not (bufferIsEmpty cmds) then
+                    let boundsClip =
                         match bounds with
                         | Some (minX, minY, maxX, maxY) when not (hasNonAxisAlignedTransform rest) ->
                             let bx = floor minX - 1.0
                             let by = floor minY - 1.0
                             let bw = ceil maxX + 1.0 - bx
                             let bh = ceil maxY + 1.0 - by
-                            parent.Add(Rbt.Renderer.Cmd.Clip(rectPath bx by bw bh, R.NonZero, [ clipCmd ]))
-                        | _ ->
-                            parent.Add(clipCmd)
-                cmds <- parent
-                state <- saved
-                scopes <- rest
-            | MaskGroup (mask, bounds, saved, parent) :: rest ->
-                if not mask.IsEmpty && cmds.Count > 0 then
-                    let maskCmd = Rbt.Renderer.Cmd.Mask(mask, List.ofSeq cmds)
-                    match bounds with
-                    | Some (minX, minY, maxX, maxY) when not (hasNonAxisAlignedTransform rest) ->
-                        let bx = floor minX - 1.0
-                        let by = floor minY - 1.0
-                        let bw = ceil maxX + 1.0 - bx
-                        let bh = ceil maxY + 1.0 - by
-                        parent.Add(Rbt.Renderer.Cmd.Clip(rectPath bx by bw bh, R.NonZero, [ maskCmd ]))
-                    | _ ->
-                        parent.Add(maskCmd)
+                            Some (rectPath bx by bw bh)
+                        | None -> None
+                    if cmds.HasDynamic then
+                        addDynamicNode parent (WrapMask (mask, boundsClip, finishBufferNodes cmds))
+                    else
+                        let maskCmd = Rbt.Renderer.Cmd.Mask(mask, List.ofSeq cmds.StaticBuf)
+                        match boundsClip with
+                        | Some bPath -> parent.StaticBuf.Add(Rbt.Renderer.Cmd.Clip(bPath, R.NonZero, [ maskCmd ]))
+                        | None -> parent.StaticBuf.Add(maskCmd)
                 cmds <- parent
                 state <- saved
                 scopes <- rest
             | FilterGroup (filters, parent) :: rest ->
-                if cmds.Count > 0 then
-                    parent.Add(Rbt.Renderer.Cmd.Filtered(filters, List.ofSeq cmds))
+                if not (bufferIsEmpty cmds) then
+                    if cmds.HasDynamic then
+                        addDynamicNode parent (WrapFilter (filters, finishBufferNodes cmds))
+                    else
+                        parent.StaticBuf.Add(Rbt.Renderer.Cmd.Filtered(filters, List.ofSeq cmds.StaticBuf))
                 cmds <- parent
                 scopes <- rest
             | _ -> ()
 
         | Translate(tx, ty) ->
             transform (R.Matrix3x2.translate tx ty)
+        | TranslateViewportFixed ->
+            push (ScrollGroup (FixedLayer, cmds))
+        | TranslateViewportSticky(baseX, baseY, boxW, boxH, leftOpt, rightOpt, topOpt, bottomOpt, containingBlock, portX, portY, portW, portH) ->
+            push (ScrollGroup (StickyLayer (baseX, baseY, boxW, boxH, leftOpt, rightOpt, topOpt, bottomOpt, containingBlock, portX, portY, portW, portH), cmds))
         | Rotate angle ->
+            transform (R.Matrix3x2.rotate (angle * System.Math.PI / 180.0))
             transform (R.Matrix3x2.rotate (angle * System.Math.PI / 180.0))
         | Scale(sx, sy) ->
             transform (R.Matrix3x2.scale sx sy)
@@ -567,7 +794,9 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
         | DrawOp.DrawImage(x, y, w, h, fb) ->
             let srcRect = R.rect 0.0 0.0 (float fb.W) (float fb.H)
             let dstRect = R.rect x y w h
-            emitImage (Rbt.Renderer.Cmd.DrawImage(Browser.ImageHandles.framebufferOf fb, srcRect, dstRect, true))
+            let outFb, outSrc, outDst, smooth =
+                getReducedImage (Browser.ImageHandles.framebufferOf fb) srcRect dstRect (currentLinearTransform scopes)
+            emitImage (Rbt.Renderer.Cmd.DrawImage(outFb, outSrc, outDst, smooth))
 
         | DrawOp.DrawImageNearest(x, y, w, h, fb) ->
             let srcRect = R.rect 0.0 0.0 (float fb.W) (float fb.H)
@@ -577,7 +806,9 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
         | DrawOp.DrawImageRegion(dx, dy, dw, dh, sx, sy, sw, sh, fb) ->
             let srcRect = R.rect sx sy sw sh
             let dstRect = R.rect dx dy dw dh
-            emitImage (Rbt.Renderer.Cmd.DrawImage(Browser.ImageHandles.framebufferOf fb, srcRect, dstRect, true))
+            let outFb, outSrc, outDst, smooth =
+                getReducedImage (Browser.ImageHandles.framebufferOf fb) srcRect dstRect (currentLinearTransform scopes)
+            emitImage (Rbt.Renderer.Cmd.DrawImage(outFb, outSrc, outDst, smooth))
 
         // A sharp, unshifted inset shadow (inset 0 0 0 Npx: a stroke drawn inside the box) is a ring:
         // the box minus the box shrunk by the spread, filled even-odd (react.dev's secondary button,
@@ -671,4 +902,11 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
 
     closeTransforms ()
 
-    Seq.toList cmds
+    let nodes = finishBufferNodes cmds
+    { Nodes = nodes; HasScrollLayers = cmds.HasDynamic }
+
+and translateAt (scrollX: float) (scrollY: float) (ops: DrawOp list) : Rbt.Renderer.Cmd list =
+    translateScrollable ops |> resolveScroll scrollX scrollY
+
+and translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
+    translateAt 0.0 0.0 ops

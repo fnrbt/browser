@@ -297,6 +297,7 @@ type TabState = {
     mutable VmScrollbarColor: (Color * Color) option
     /// The viewport used to generate ContentCmds, not the latest requested scroll.
     mutable VmView: (int * int * float * float * float) option
+    mutable ContentScrollable: Browser.RendererBackend.ScrollableCmds
     mutable ContentCmds: Cmd list
     mutable ContentHeight: float
     mutable ContentWidth: float
@@ -327,6 +328,7 @@ let private createTabState () : TabState = {
     VmScrollbarWidth = 0.0
     VmScrollbarColor = None
     VmView = None
+    ContentScrollable = Browser.RendererBackend.emptyScrollableCmds
     ContentCmds = []
     ContentHeight = 0.0
     ContentWidth = 0.0
@@ -343,6 +345,7 @@ let private closeVmTab (tab: TabState) =
     tab.VmGeneration <- tab.VmGeneration + 1L
     tab.VmFrameCurrent <- false
     tab.VmView <- None
+    tab.ContentScrollable <- Browser.RendererBackend.emptyScrollableCmds
     tab.ContentCmds <- []
     tab.VmWakeTimer |> Option.iter (fun timer -> timer.Dispose())
     tab.VmWakeTimer <- None
@@ -868,6 +871,7 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
     tab.VmGeneration <- tab.VmGeneration + 1L
     let generation = tab.VmGeneration
     // Drop translated image references before releasing their native owner.
+    tab.ContentScrollable <- Browser.RendererBackend.emptyScrollableCmds
     tab.ContentCmds <- []
     tab.VmWakeTimer |> Option.iter (fun timer -> timer.Change(Threading.Timeout.Infinite, Threading.Timeout.Infinite) |> ignore)
     tab.VmDocument |> Option.iter (fun previous -> previous.Dispose())
@@ -950,6 +954,7 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
     let onFailure (ex: exn) =
         if tab.VmGeneration = generation then
             tab.VmView <- None
+            tab.ContentScrollable <- Browser.RendererBackend.emptyScrollableCmds
             let font = Font.regular ()
             tab.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 ("Document failed: " + ex.Message), Solid Color.red) ]
             tab.VmTitle <- "Document failed: " + ex.Message
@@ -989,6 +994,7 @@ let private loadPdfIntoTab (state: BrowserState) (tab: TabState) (url: string) (
         tab.ContentDirty <- true
     with ex ->
         eprintfn "PDF load error: %s" ex.Message
+        tab.ContentScrollable <- Browser.RendererBackend.emptyScrollableCmds
         let font = Font.regular ()
         tab.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 ("Failed to load PDF: " + ex.Message), Solid Color.red) ]
         tab.ContentDirty <- false
@@ -1006,7 +1012,11 @@ let private commitVmFrame (state: BrowserState) (tab: TabState) generation
         tab.VmWakeAt <- Int64.MaxValue
         if measurementInputs.IsSome then measurementOps <- Some frame.Ops
         tab.VmView <- Some (width, height, zoom, scrollX, scrollY)
-        tab.ContentCmds <- App.EngineAttribution.time "detail.ui.translate" (fun () -> Browser.RenderService.translate frame.Ops)
+        if not frame.OpsUnchanged then
+            tab.ContentScrollable <-
+                App.EngineAttribution.time "detail.ui.translate" (fun () ->
+                    Browser.RenderService.translateScrollable frame.Ops)
+        tab.ContentCmds <- Browser.RenderService.resolveScroll (scrollX / zoom) (scrollY / zoom) tab.ContentScrollable
         tab.ContentHeight <- max (float height / zoom) frame.ContentHeight
         tab.ContentWidth <- max (float width / zoom) frame.ContentWidth
         if frame.Ready && state.Width = width && vmViewportHeight state = height && state.ZoomLevel = zoom then
@@ -1859,7 +1869,212 @@ let private rootScrollbarGeometry (state: BrowserState) (tab: TabState) =
 let private closeContextMenu (state: BrowserState) =
     state.ContextMenu.Value <- None
 
-let private pageContent (state: BrowserState) (tab: TabState) x y =
+let private cullCommandsToViewport (viewX: float) (viewY: float) (viewW: float) (viewH: float)
+                                   (rootTransform: Matrix3x2) (commands: Cmd list) : Cmd list =
+    let inline intersect (struct (ax, ay, bx, by)) (struct (cx, cy, dx, dy)) =
+        struct (max ax cx, max ay cy, min bx dx, min by dy)
+    let inline hasArea (struct (ax, ay, bx, by)) = ax < bx && ay < by
+    let transformBox (m: Matrix3x2) (lx0: float) (ly0: float) (lx1: float) (ly1: float) =
+        let p00x = m.M11 * lx0 + m.M21 * ly0 + m.DX
+        let p00y = m.M12 * lx0 + m.M22 * ly0 + m.DY
+        if m.M12 = 0.0 && m.M21 = 0.0 then
+            let p11x = m.M11 * lx1 + m.DX
+            let p11y = m.M22 * ly1 + m.DY
+            struct (min p00x p11x, min p00y p11y, max p00x p11x, max p00y p11y)
+        else
+            let p10x = m.M11 * lx1 + m.M21 * ly0 + m.DX
+            let p10y = m.M12 * lx1 + m.M22 * ly0 + m.DY
+            let p01x = m.M11 * lx0 + m.M21 * ly1 + m.DX
+            let p01y = m.M12 * lx0 + m.M22 * ly1 + m.DY
+            let p11x = m.M11 * lx1 + m.M21 * ly1 + m.DX
+            let p11y = m.M12 * lx1 + m.M22 * ly1 + m.DY
+            struct (min (min p00x p10x) (min p01x p11x),
+                    min (min p00y p10y) (min p01y p11y),
+                    max (max p00x p10x) (max p01x p11x),
+                    max (max p00y p10y) (max p01y p11y))
+    let inline intersects (m: Matrix3x2) clip (struct (lx0, ly0, lx1, ly1)) =
+        let struct (wx0, wy0, wx1, wy1) = transformBox m lx0 ly0 lx1 ly1
+        hasArea (intersect clip (struct (wx0 - 1.0, wy0 - 1.0, wx1 + 1.0, wy1 + 1.0)))
+    let pathBounds (segs: PathSeg list) =
+        let mutable lx0, ly0 = Double.PositiveInfinity, Double.PositiveInfinity
+        let mutable lx1, ly1 = Double.NegativeInfinity, Double.NegativeInfinity
+        let mutable arcPad = 0.0
+        let inline addPt (p: Vec2) =
+            let x, y = float p.X, float p.Y
+            if x < lx0 then lx0 <- x
+            if y < ly0 then ly0 <- y
+            if x > lx1 then lx1 <- x
+            if y > ly1 then ly1 <- y
+        for seg in segs do
+            match seg with
+            | MoveTo p | LineTo p -> addPt p
+            | QuadTo (cp, pt) -> addPt cp; addPt pt
+            | CubicTo (cp1, cp2, pt) -> addPt cp1; addPt cp2; addPt pt
+            | ArcTo (rx, ry, _, _, _, pt) ->
+                addPt pt
+                arcPad <- max arcPad (2.0 * max (float rx) (float ry))
+            | PathSeg.Close -> ()
+        struct (lx0 - arcPad, ly0 - arcPad, lx1 + arcPad, ly1 + arcPad)
+    let expandForFilters (m: Matrix3x2) (filters: Filter list) (struct (cx0, cy0, cx1, cy1)) =
+        let sx = sqrt (m.M11 * m.M11 + m.M12 * m.M12)
+        let sy = sqrt (m.M21 * m.M21 + m.M22 * m.M22)
+        let s = max 1.0 (max sx sy)
+        let mutable padX = 0.0
+        let mutable padY = 0.0
+        let mutable zeroOpacity = false
+        for f in filters do
+            match f with
+            | OpacityFilter op when op <= 0.0 -> zeroOpacity <- true
+            | Blur r ->
+                let p = float (max 0 r) * 3.0 * s + 2.0
+                padX <- padX + p
+                padY <- padY + p
+            | DropShadow (dx, dy, r, _) ->
+                let wdx = abs (m.M11 * dx + m.M21 * dy)
+                let wdy = abs (m.M12 * dx + m.M22 * dy)
+                let p = float (max 0 r) * 3.0 * s + 2.0
+                padX <- padX + wdx + p
+                padY <- padY + wdy + p
+            | _ -> ()
+        zeroOpacity, struct (cx0 - padX, cy0 - padY, cx1 + padX, cy1 + padY)
+    let rec cull (m: Matrix3x2) (clip: struct (float * float * float * float)) (items: Cmd list) : Cmd list =
+        if not (hasArea clip) || items.IsEmpty then [] else
+        let out = ResizeArray<Cmd>(items.Length)
+        for cmd in items do
+            match cmd with
+            | Clear _ ->
+                out.Add(cmd)
+            | Line (p0, p1, _, width) ->
+                let hw = abs (float width) + 1.0
+                let x0, x1 = min (float p0.X) (float p1.X) - hw, max (float p0.X) (float p1.X) + hw
+                let y0, y1 = min (float p0.Y) (float p1.Y) - hw, max (float p0.Y) (float p1.Y) + hw
+                if intersects m clip (struct (x0, y0, x1, y1)) then out.Add(cmd)
+            | FillRect (r, _)
+            | FillRoundedRect (r, _, _)
+            | FillRoundedRect4 (r, _, _, _, _, _)
+            | DrawImage (_, _, r, _)
+            | DrawImageReduced (_, _, r, _) ->
+                let x, y, rw, rh = float r.Pos.X, float r.Pos.Y, float r.Size.X, float r.Size.Y
+                if rw > 0.0 && rh > 0.0 && intersects m clip (struct (x, y, x + rw, y + rh)) then out.Add(cmd)
+            | StrokeRect (r, _, width) ->
+                let pad = abs (float width) + 1.0
+                let x, y, rw, rh = float r.Pos.X, float r.Pos.Y, float r.Size.X, float r.Size.Y
+                if intersects m clip (struct (x - pad, y - pad, x + rw + pad, y + rh + pad)) then out.Add(cmd)
+            | StrokeRoundedRect (r, _, style)
+            | StrokeRoundedRect4 (r, _, _, _, _, style) ->
+                let pad = abs (float style.Width) + 1.0
+                let x, y, rw, rh = float r.Pos.X, float r.Pos.Y, float r.Size.X, float r.Size.Y
+                if intersects m clip (struct (x - pad, y - pad, x + rw + pad, y + rh + pad)) then out.Add(cmd)
+            | DrawBorder (r, top, right, bottom, left, _, _, _, _) ->
+                let pad = max (max (float top.Width) (float right.Width)) (max (float bottom.Width) (float left.Width)) + 1.0
+                let x, y, rw, rh = float r.Pos.X, float r.Pos.Y, float r.Size.X, float r.Size.Y
+                if intersects m clip (struct (x - pad, y - pad, x + rw + pad, y + rh + pad)) then out.Add(cmd)
+            | FillCircle (c, radius, _) ->
+                let r = abs (float radius) + 1.0
+                if intersects m clip (struct (float c.X - r, float c.Y - r, float c.X + r, float c.Y + r)) then out.Add(cmd)
+            | FillTri (a, b, c, _) ->
+                let x0 = min (float a.X) (min (float b.X) (float c.X))
+                let y0 = min (float a.Y) (min (float b.Y) (float c.Y))
+                let x1 = max (float a.X) (max (float b.X) (float c.X))
+                let y1 = max (float a.Y) (max (float b.Y) (float c.Y))
+                if intersects m clip (struct (x0, y0, x1, y1)) then out.Add(cmd)
+            | FillPath (segs, _, _) ->
+                let struct (x0, y0, x1, y1) = pathBounds segs
+                if x0 <= x1 && y0 <= y1 && intersects m clip (struct (x0, y0, x1, y1)) then out.Add(cmd)
+            | StrokePath (segs, style)
+            | StrokeToFill (segs, style, _, _) ->
+                let struct (x0, y0, x1, y1) = pathBounds segs
+                let pad = abs (float style.Width) + 1.0
+                if x0 <= x1 && y0 <= y1 && intersects m clip (struct (x0 - pad, y0 - pad, x1 + pad, y1 + pad)) then out.Add(cmd)
+            | BoxShadow (r, ox, oy, blur, spread, _, inset, _) ->
+                let x, y, rw, rh = float r.Pos.X, float r.Pos.Y, float r.Size.X, float r.Size.Y
+                let box =
+                    if inset then struct (x, y, x + rw, y + rh)
+                    else
+                        let pad = abs (float spread) + float (max 0 blur) * 3.0 + 2.0
+                        struct (x + min 0.0 ox - pad, y + min 0.0 oy - pad, x + rw + max 0.0 ox + pad, y + rh + max 0.0 oy + pad)
+                if intersects m clip box then out.Add(cmd)
+            | DrawGlyphs (origin, runs, _) ->
+                let mutable gx0, gy0 = Double.PositiveInfinity, Double.PositiveInfinity
+                let mutable gx1, gy1 = Double.NegativeInfinity, Double.NegativeInfinity
+                let ox, oy = float origin.X, float origin.Y
+                for run in runs do
+                    let fs = max 1.0 run.FontSize
+                    let advFallback = fs * 2.5
+                    let asc = fs * 2.0
+                    let desc = fs * 1.2
+                    for g in run.Glyphs do
+                        let x0 = ox + g.X - fs * 0.5
+                        let x1 = ox + g.X + max advFallback g.XAdv
+                        let y0 = oy + g.Y - asc
+                        let y1 = oy + g.Y + desc
+                        if x0 < gx0 then gx0 <- x0
+                        if y0 < gy0 then gy0 <- y0
+                        if x1 > gx1 then gx1 <- x1
+                        if y1 > gy1 then gy1 <- y1
+                if gx0 <= gx1 && gy0 <= gy1 && intersects m clip (struct (gx0, gy0, gx1, gy1)) then out.Add(cmd)
+            | Blit (src, pos, opacity) ->
+                if opacity > 0.0 then
+                    let x, y = float pos.X, float pos.Y
+                    if intersects m clip (struct (x, y, x + float src.W, y + float src.H)) then out.Add(cmd)
+            | BlitTexture (_, pos, w, h, opacity)
+            | BlitExternalTexture (_, pos, w, h, opacity) ->
+                if opacity > 0.0 then
+                    let x, y = float pos.X, float pos.Y
+                    if intersects m clip (struct (x, y, x + float w, y + float h)) then out.Add(cmd)
+            | Group (xform, opacity, children) ->
+                if opacity > 0.0 then
+                    let culled = cull (Matrix3x2.multiply xform m) clip children
+                    if not culled.IsEmpty then out.Add(Group (xform, opacity, culled))
+            | Clip (clipPath, fillRule, children) ->
+                let struct (lx0, ly0, lx1, ly1) = pathBounds clipPath
+                if lx0 <= lx1 && ly0 <= ly1 then
+                    let struct (wx0, wy0, wx1, wy1) = transformBox m lx0 ly0 lx1 ly1
+                    let narrowed = intersect clip (struct (wx0 - 1.0, wy0 - 1.0, wx1 + 1.0, wy1 + 1.0))
+                    if hasArea narrowed then
+                        let culled = cull m narrowed children
+                        if not culled.IsEmpty then out.Add(Clip (clipPath, fillRule, culled))
+            | Filtered (filters, children) ->
+                let zeroOpacity, expanded = expandForFilters m filters clip
+                if not zeroOpacity then
+                    let culled = cull m expanded children
+                    if not culled.IsEmpty then out.Add(Filtered (filters, culled))
+            | TransparencyGroup (isolated, knockout, opacity, mode, mask, children) ->
+                if opacity > 0.0 then
+                    let culled = cull m clip children
+                    if not culled.IsEmpty then out.Add(TransparencyGroup (isolated, knockout, opacity, mode, mask, culled))
+            | ColorManagedGroup (conv, isolated, knockout, opacity, mode, mask, children) ->
+                if opacity > 0.0 then
+                    let culled = cull m clip children
+                    if not culled.IsEmpty then out.Add(ColorManagedGroup (conv, isolated, knockout, opacity, mode, mask, culled))
+            | ColorManagedGroup4 (conv, isolated, knockout, opacity, mode, mask, children) ->
+                if opacity > 0.0 then
+                    let culled = cull m clip children
+                    if not culled.IsEmpty then out.Add(ColorManagedGroup4 (conv, isolated, knockout, opacity, mode, mask, culled))
+            | Mask (mask, children) ->
+                let culled = cull m clip children
+                if not culled.IsEmpty then out.Add(Mask (mask, culled))
+            | SaveRestore children ->
+                let culled = cull m clip children
+                if not culled.IsEmpty then out.Add(SaveRestore culled)
+            | Blend (mode, children) ->
+                let culled = cull m clip children
+                if not culled.IsEmpty then out.Add(Blend (mode, culled))
+            | AntiAlias (samples, children) ->
+                let culled = cull m clip children
+                if not culled.IsEmpty then out.Add(AntiAlias (samples, culled))
+            | BackdropFilter (clipPath, fillRule, filters, children) ->
+                let struct (lx0, ly0, lx1, ly1) = pathBounds clipPath
+                if lx0 <= lx1 && ly0 <= ly1 && intersects m clip (struct (lx0, ly0, lx1, ly1)) then
+                    let culled = cull m clip children
+                    out.Add(BackdropFilter (clipPath, fillRule, filters, culled))
+            | _ ->
+                out.Add(cmd)
+        List.ofSeq out
+    if viewW <= 0.0 || viewH <= 0.0 then []
+    else cull rootTransform (struct (viewX, viewY, viewX + viewW, viewY + viewH)) commands
+
+let private pageContent (state: BrowserState) (tab: TabState) x y w h =
     // Fixed and sticky draw operations compensate for the scroll used by their VM
     // tick. While a newer scroll is pending, present the entire last committed view.
     let zoom, sx, sy =
@@ -1867,7 +2082,8 @@ let private pageContent (state: BrowserState) (tab: TabState) x y =
         | Some (_, _, zoom, sx, sy) -> zoom, sx, sy
         | None -> state.ZoomLevel, 0.0, 0.0
     let transform = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate (x - sx) (y - sy))
-    Group(transform, 1.0, tab.ContentCmds)
+    let visibleCmds = cullCommandsToViewport x y w h transform tab.ContentCmds
+    Group(transform, 1.0, visibleCmds)
 
 let private renderPage (state: BrowserState) x y w h =
     if w <= 0.0 || h <= 0.0 then [] else
@@ -1875,7 +2091,7 @@ let private renderPage (state: BrowserState) x y w h =
     let zoom = state.ZoomLevel
     let clip = [ MoveTo(vec2 x y); LineTo(vec2 (x + w) y); LineTo(vec2 (x + w) (y + h))
                  LineTo(vec2 x (y + h)); PathSeg.Close ]
-    let page = Cmd.Clip(clip, NonZero, [ pageContent state tab x y ])
+    let page = Cmd.Clip(clip, NonZero, [ pageContent state tab x y w h ])
     let scrollbar =
         match rootScrollbarGeometry state tab with
         | Some (b, thumbY, thumbHeight, _) ->
@@ -1902,7 +2118,7 @@ let private viewportCommands (state: BrowserState) (width: int) (height: int) =
             Clear Color.white :: pdf.Paint(0.0, 0.0)
         finally dispose()
     | None ->
-        [ Clear tab.VmBackground; pageContent state tab 0.0 0.0 ]
+        [ Clear tab.VmBackground; pageContent state tab 0.0 0.0 (float width) (float height) ]
 
 let private makeFrame (state: BrowserState) =
     createRoot (fun _ ->

@@ -117,6 +117,9 @@ let rec private opLines (indent: string) (op: DrawOp) : string list =
     | Save -> line [ "Save" ]
     | Restore -> line [ "Restore" ]
     | Translate(x, y) -> line [ "Translate"; px x; px y ]
+    | TranslateViewportFixed -> line [ "TranslateViewportFixed" ]
+    | TranslateViewportSticky(baseX, baseY, _, _, _, _, _, _, _, _, _, _, _) ->
+        line [ "TranslateViewportSticky"; px baseX; px baseY ]
     | Rotate d -> line [ "Rotate"; px d ]
     | Scale(x, y) -> line [ "Scale"; px x; px y ]
     | Skew(x, y) -> line [ "Skew"; px x; px y ]

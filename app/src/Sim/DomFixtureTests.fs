@@ -245,7 +245,7 @@ let private runVmFixture fixture (script: string option) afterScript =
             let frame = doc.Tick(w, h, 1.0, 0.0, 0.0)
             let background: Color = { R = frame.Background.R; G = frame.Background.G; B = frame.Background.B; A = frame.Background.A }
             let window = App.Sim.SimWindow.SimWindow(fixture.Width, fixture.Height)
-            let fb = window.RenderSingle(fun _ _ -> [ Clear background ] @ Browser.RenderService.translate frame.Ops)
+            let fb = window.RenderSingle(fun _ _ -> [ Clear background ] @ Browser.RenderService.translateAt frame.ScrollX frame.ScrollY frame.Ops)
             let queryFailures = fixture.Queries |> List.collect (queryOnVm doc)
             let console, _ = doc.TakeDiagnostics()
             let scriptFailures =

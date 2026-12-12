@@ -341,7 +341,7 @@ let runCanvasPixels () =
         let b = frame.Background
         let background = Rbt.Renderer.Types.Color.rgba b.R b.G b.B b.A
         Rbt.Renderer.Scene.render (Rbt.Renderer.Raster.create()) 60 32
-            (Rbt.Renderer.Cmd.Clear background :: Browser.RendererBackend.translate frame.Ops)
+            (Rbt.Renderer.Cmd.Clear background :: Browser.RendererBackend.translateAt frame.ScrollX frame.ScrollY frame.Ops)
     let pixel (fb: Rbt.Renderer.Types.Framebuffer) x y r g b =
         let expected = Rbt.Renderer.Types.Color.rgb r g b
         if not (ImageCompare.pixelMatches fb x y expected 0) then
@@ -1420,7 +1420,7 @@ let runCanvas () =
                 if frame.Title <> title then failwithf "expected canvas phase %s, got %s" title frame.Title
                 let fb =
                     Rbt.Renderer.Scene.render (Rbt.Renderer.Raster.create()) 64 48
-                        (Rbt.Renderer.Cmd.Clear white :: Browser.RendererBackend.translate frame.Ops)
+                        (Rbt.Renderer.Cmd.Clear white :: Browser.RendererBackend.translateAt frame.ScrollX frame.ScrollY frame.Ops)
                 for x, y, color in points do
                     if not (ImageCompare.pixelMatches fb x y color 0) then
                         failwithf "canvas phase %s: unexpected pixel at (%d, %d)" title x y
@@ -3925,7 +3925,7 @@ let runReplay () =
             let painted = frame clippedDoc
             let white = Rbt.Renderer.Types.Color.white
             let fb = Rbt.Renderer.Scene.render (Rbt.Renderer.Raster.create()) 160 64
-                         (Rbt.Renderer.Cmd.Clear white :: Browser.RendererBackend.translate painted.Ops)
+                         (Rbt.Renderer.Cmd.Clear white :: Browser.RendererBackend.translateAt painted.ScrollX painted.ScrollY painted.Ops)
             let matches x y color = App.Sim.ImageCompare.pixelMatches fb x y color 0
             observe "round photo crops its corners; square cover photo crops only outside its box"
                 [true;true;true;true;true] [matches 17 9 white; matches 36 28 red; matches 87 28 white;
@@ -3981,8 +3981,11 @@ let runReplay () =
                 400.0, 300.0, 1.0, inputs = priorityInputs, nativeServices = priorityServices) with
             | Ok doc -> doc
             | Error reason -> failwithf "Photo admission document refused: %s" reason
+        let mutable lastPriorityOps : Browser.DrawOp.DrawOp list = []
         let priorityFrame () =
-            App.EngineVm.decodeFrame (priorityDoc.TickBytes(400.0, 300.0, 1.0, 0.0, 0.0)) priorityBroker.ResolveImage
+            let decoded = App.EngineVm.decodeFrameWithCache 0.0 0.0 lastPriorityOps (priorityDoc.TickBytes(400.0, 300.0, 1.0, 0.0, 0.0)) priorityBroker.ResolveImage
+            lastPriorityOps <- decoded.Ops
+            decoded
         try
             let first = priorityFrame ()
             observe "first story photo paints while the later photo is held" (false, [ true ])
@@ -4025,8 +4028,11 @@ let runReplay () =
                                                   nativeServices = delayedServices) with
             | Ok doc -> doc
             | Error reason -> failwithf "Delayed replay document refused: %s" reason
+        let mutable lastDelayedOps : Browser.DrawOp.DrawOp list = []
         let delayedFrame width =
-            App.EngineVm.decodeFrame (delayedDoc.TickBytes(width, 300.0, 1.0, 0.0, 0.0)) delayedBroker.ResolveImage
+            let decoded = App.EngineVm.decodeFrameWithCache 0.0 0.0 lastDelayedOps (delayedDoc.TickBytes(width, 300.0, 1.0, 0.0, 0.0)) delayedBroker.ResolveImage
+            lastDelayedOps <- decoded.Ops
+            decoded
         let imageGeometry (painted: App.EngineVm.Frame) =
             [ for op in painted.Ops do
                 match op with
@@ -4880,7 +4886,7 @@ let runVideoPlaybackTest () =
             |> awaitResult
         let window = App.Sim.SimWindow.SimWindow(80, 80)
         let draw (frame: App.EngineVm.Frame) =
-            window.RenderSingle(fun _ _ -> Browser.RenderService.translate frame.Ops)
+            window.RenderSingle(fun _ _ -> Browser.RenderService.translateAt frame.ScrollX frame.ScrollY frame.Ops)
         let pump () =
             document.PumpFrameAsync(80.0, 80.0, 1.0, 0.0, 0.0) |> awaitResult
         let waitForColor color =
@@ -4972,7 +4978,7 @@ let runVideoCaptureTest () =
                 let mutable found = None
                 while found.IsNone && elapsed.ElapsedMilliseconds < 4000L do
                     let page = document.PumpFrameAsync(80.0, 80.0, 1.0, 0.0, 0.0) |> awaitResult
-                    let commands = Browser.RenderService.translate page.Ops
+                    let commands = Browser.RenderService.translateAt page.ScrollX page.ScrollY page.Ops
                     let draws pixels = App.BrowserApp.drawsVideoFrame (Rbt.Renderer.Types.rect 0.0 0.0 80.0 80.0) pixels commands
                     let step =
                         match sessionId with

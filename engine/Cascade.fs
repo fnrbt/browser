@@ -886,7 +886,7 @@ let analyzeDeltaRules (deltaRules: StyleSheet) : (HasAnchorKey * Selector) list 
             match item with
             | CssParser.NormalRule rule ->
                 ruleCount <- ruleCount + 1
-                if ruleCount > 500 then unsafe <- true
+                if ruleCount > 2000 then unsafe <- true
                 else
                     for sel in rule.Selectors do
                         if not unsafe then
@@ -900,6 +900,9 @@ let analyzeDeltaRules (deltaRules: StyleSheet) : (HasAnchorKey * Selector) list 
             | CssParser.MediaRule rule -> List.iter visit rule.Items
             | CssParser.SupportsRule rule -> List.iter visit rule.Items
             | CssParser.ContainerRule rule -> List.iter visit rule.Items
+            | CssParser.LayerRule rule -> List.iter visit rule.Items
+            | CssParser.ScopeRule rule -> List.iter visit rule.Items
+            | CssParser.KeyframesRule _ | CssParser.FontFaceRule _ -> ()
             | _ -> unsafe <- true
     List.iter visit deltaRules
     if unsafe then None

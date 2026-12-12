@@ -136,6 +136,9 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
 // this document's host resource session, never DOM/layout objects or VM pointers.
 type Frame =
     { Ops: Browser.DrawOp.DrawOp list
+      OpsUnchanged: bool
+      ScrollX: float
+      ScrollY: float
       ContentWidth: float
       ContentHeight: float
       Title: string
@@ -169,7 +172,7 @@ let private readEnvelope (bytes: byte[]) (readSuccess: Browser.VmWire.Reader -> 
     if position <> bytes.Length then failwith "Trailing VM document response bytes"
     result
 
-let decodeFrame (bytes: byte[]) (resolveImage: int -> obj) : Frame =
+let decodeFrameWithCache (scrollX: float) (scrollY: float) (previousOps: Browser.DrawOp.DrawOp list) (bytes: byte[]) (resolveImage: int -> obj) : Frame =
     match readEnvelope bytes (fun r ->
         let w = Browser.VmWire.readFloat r
         let h = Browser.VmWire.readFloat r
@@ -184,11 +187,18 @@ let decodeFrame (bytes: byte[]) (resolveImage: int -> obj) : Frame =
                 Some (readColor (), readColor ())
             else None
         let ready = Browser.VmWire.readBool r
-        let ops = Browser.VmWire.readDrawOps r resolveImage
-        { Ops = ops; ContentWidth = w; ContentHeight = h
+        let opsUnchanged = Browser.VmWire.readBool r
+        let ops =
+            if opsUnchanged then previousOps
+            else Browser.VmWire.readDrawOps r resolveImage
+        { Ops = ops; OpsUnchanged = opsUnchanged; ScrollX = scrollX; ScrollY = scrollY
+          ContentWidth = w; ContentHeight = h
           Title = title; Background = color; ScrollbarWidth = scrollbarWidth; ScrollbarColor = scrollbarColor; Ready = ready }) with
     | Ok frame -> frame
     | Error (_, why) -> failwithf "VM document tick failed: %s" why
+
+let decodeFrame (bytes: byte[]) (resolveImage: int -> obj) : Frame =
+    decodeFrameWithCache 0.0 0.0 [] bytes resolveImage
 
 let mutable private unavailable: string option = None
 
@@ -336,6 +346,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 ({ Payload = payload; Body = body }: App.EngineVmHost.QueryResponse))
         new App.EngineVmHost.Session(state.MediaSession, ?inputs = inputs, ?query = query)
     let mutable session = makeSession bridge
+    let mutable lastOps : Browser.DrawOp.DrawOp list = []
     let mutable refresh: (float * string) option = None
     let mutable scriptContinuation = false
     let carriedCommands = System.Collections.Generic.Queue<App.BrowserDomBridge.VmWindowCommand>()
@@ -557,7 +568,9 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 Browser.VmWire.writeFloat w value)
 
     member _.Tick(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Frame =
-        decodeFrame (this.TickBytes(width, height, scale, scrollX, scrollY)) session.ResolveImage
+        let frame = decodeFrameWithCache scrollX scrollY lastOps (this.TickBytes(width, height, scale, scrollX, scrollY)) session.ResolveImage
+        lastOps <- frame.Ops
+        frame
 
     /// Runs `source` in the page and returns its completion value when that is a string ("" otherwise),
     /// without the javascript: URL's navigation (`--browse --dump-dom`).
@@ -595,6 +608,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 | None -> App.BrowserDomBridge.freshBridgeState()
             bridge <- { fresh with NativeServices = nativeServices }
             session <- makeSession bridge
+            lastOps <- []
             refresh <- None
             disposed <- false
             match this.Initialize html with
@@ -635,6 +649,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                             App.BrowserDomBridge.clearCurrentRegion()
                             App.BrowserDomBridge.restoreBridgeState inactiveBridge.Value
             finally
+                lastOps <- []
                 checkpoint <- None
                 App.BrowserDomBridge.disposeBridgeState bridge
                 disposed <- true

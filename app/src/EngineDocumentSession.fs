@@ -37,7 +37,9 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     let mutable released = 0
     let mutable busy = 0
     let mutable lastTiming = P.noTiming
+    let mutable lastOps : Browser.DrawOp.DrawOp list = []
     let release () =
+        lastOps <- []
         Interlocked.Exchange(&closed, 1) |> ignore
         if Interlocked.Exchange(&released, 1) = 0 then
             (worker :> IDisposable).Dispose()
@@ -96,7 +98,10 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         let request = P.encode (fun w ->
             w.Byte 2
             for value in [ width; height; scale; scrollX; scrollY ] do W.writeFloat w value)
-        return! call request (fun result -> App.EngineVm.decodeFrame result broker.ResolveImage)
+        return! call request (fun result ->
+            let frame = App.EngineVm.decodeFrameWithCache scrollX scrollY lastOps result broker.ResolveImage
+            lastOps <- frame.Ops
+            frame)
     }
     member _.InputAsync(input: W.InputEvent) : Task<W.InputResult> = task {
         return! call (P.encode (fun w -> w.Byte 4; W.writeInputEvent w input)) (fun result -> P.decode result W.readInputResult)
@@ -114,14 +119,21 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
                 let frame = if W.readBool r then Some (P.readBytes r) else None
                 response, frame)
             |> fun (response, frame) ->
-                response, frame |> Option.map (fun bytes -> App.EngineVm.decodeFrame bytes broker.ResolveImage))
+                response,
+                frame |> Option.map (fun bytes ->
+                    let decoded = App.EngineVm.decodeFrameWithCache scrollX scrollY lastOps bytes broker.ResolveImage
+                    lastOps <- decoded.Ops
+                    decoded))
     }
     /// A turn and the frame at this view after it, in one call.
     member _.PumpFrameAsync(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Task<App.EngineVm.Frame> = task {
         let request = P.encode (fun w ->
             w.Byte 11
             for value in [ width; height; scale; scrollX; scrollY ] do W.writeFloat w value)
-        return! call request (fun result -> App.EngineVm.decodeFrame result broker.ResolveImage)
+        return! call request (fun result ->
+            let frame = App.EngineVm.decodeFrameWithCache scrollX scrollY lastOps result broker.ResolveImage
+            lastOps <- frame.Ops
+            frame)
     }
     member _.PumpAsync() : Task = (task {
         do! call [| 5uy |] unitResult

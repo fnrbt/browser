@@ -32,6 +32,10 @@ let private defaultViewportPaintContext =
       ViewportHeight = 0.0 }
 
 let mutable viewportPaintContext = defaultViewportPaintContext
+/// When true, root-viewport position:fixed and position:sticky emit scroll-independent
+/// marker DrawOps so the host can update scroll without re-painting in the VM.
+let mutable scrollIndependentLayers = false
+let mutable usedScrollDependentBackground = false
 
 /// The top layer of the document being painted (CSS Position 4 §2), bottom first: each element's
 /// node id and the style of its ::backdrop (if one is given). Set by the caller for one paint.
@@ -1063,12 +1067,14 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
     // Fixed boxes are laid out against the viewport but the display list is in
     // document coordinates; keep them in the viewport when the host scrolls.
     let isFixed = style.Position = Style.Fixed
-    let appliedFixed = isFixed && fixedDepth = 0 &&
-                       (viewportPaintContext.ScrollX <> 0.0 || viewportPaintContext.ScrollY <> 0.0)
+    let appliedFixed =
+        isFixed && fixedDepth = 0 &&
+        (scrollIndependentLayers || viewportPaintContext.ScrollX <> 0.0 || viewportPaintContext.ScrollY <> 0.0)
     if isFixed then fixedDepth <- fixedDepth + 1
     if appliedFixed then
         ops.Add(Save)
-        ops.Add(Translate(viewportPaintContext.ScrollX, viewportPaintContext.ScrollY))
+        if scrollIndependentLayers then ops.Add(TranslateViewportFixed)
+        else ops.Add(Translate(viewportPaintContext.ScrollX, viewportPaintContext.ScrollY))
 
 
     // position:sticky — shift the box back toward the scrollport edge as the nearest
@@ -1080,34 +1086,40 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             let containingBlock =
                 if stickyContainingBlockCtx.Count > 0 then Some (stickyContainingBlockCtx.Peek())
                 else None
-            let dx =
-                match style.Left, style.Right with
-                | Some l, _ ->
-                    let desired = max 0.0 (portX + l - baseX + sx)
-                    match containingBlock with
-                    | Some (cbX, _, cbW, _) -> min desired (max 0.0 (cbX + cbW - baseX - box.width))
-                    | None -> desired
-                | None, Some r ->
-                    let desired = min 0.0 (portX + portW - r - box.width - baseX + sx)
-                    match containingBlock with
-                    | Some (cbX, _, _, _) -> max desired (min 0.0 (cbX - baseX))
-                    | None -> desired
-                | None, None -> 0.0
-            let dy =
-                match style.Top, style.Bottom with
-                | Some t, _ ->
-                    let desired = max 0.0 (portY + t - baseY + sy)
-                    match containingBlock with
-                    | Some (_, cbY, _, cbH) -> min desired (max 0.0 (cbY + cbH - baseY - box.height))
-                    | None -> desired
-                | None, Some b ->
-                    min 0.0 (portY + portH - b - box.height - baseY + sy)
-                | None, None -> 0.0
-            if abs dx > 0.5 || abs dy > 0.5 then
+            if scrollIndependentLayers && stickyScrollCtx.Count = 1
+               && (style.Left.IsSome || style.Right.IsSome || style.Top.IsSome || style.Bottom.IsSome) then
                 ops.Add(Save)
-                ops.Add(Translate(dx, dy))
+                ops.Add(TranslateViewportSticky(baseX, baseY, box.width, box.height, style.Left, style.Right, style.Top, style.Bottom, containingBlock, portX, portY, portW, portH))
                 true
-            else false
+            else
+                let dx =
+                    match style.Left, style.Right with
+                    | Some l, _ ->
+                        let desired = max 0.0 (portX + l - baseX + sx)
+                        match containingBlock with
+                        | Some (cbX, _, cbW, _) -> min desired (max 0.0 (cbX + cbW - baseX - box.width))
+                        | None -> desired
+                    | None, Some r ->
+                        let desired = min 0.0 (portX + portW - r - box.width - baseX + sx)
+                        match containingBlock with
+                        | Some (cbX, _, _, _) -> max desired (min 0.0 (cbX - baseX))
+                        | None -> desired
+                    | None, None -> 0.0
+                let dy =
+                    match style.Top, style.Bottom with
+                    | Some t, _ ->
+                        let desired = max 0.0 (portY + t - baseY + sy)
+                        match containingBlock with
+                        | Some (_, cbY, _, cbH) -> min desired (max 0.0 (cbY + cbH - baseY - box.height))
+                        | None -> desired
+                    | None, Some b ->
+                        min 0.0 (portY + portH - b - box.height - baseY + sy)
+                    | None, None -> 0.0
+                if abs dx > 0.5 || abs dy > 0.5 then
+                    ops.Add(Save)
+                    ops.Add(Translate(dx, dy))
+                    true
+                else false
         else false
 
 
@@ -1287,6 +1299,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 let (ox, oy, ow, oh) =
                     match style.BackgroundAttachment with
                     | Some Style.AttachFixed when viewportPaintContext.ViewportWidth > 0.0 && viewportPaintContext.ViewportHeight > 0.0 ->
+                        usedScrollDependentBackground <- true
                         (viewportPaintContext.ScrollX,
                          viewportPaintContext.ScrollY,
                          viewportPaintContext.ViewportWidth,
@@ -3228,7 +3241,11 @@ let private paintBoxUsing (stacking: StackingPlan) (absX: float) (absY: float) (
                         layered.Add(Save)
                         if opacity < 1.0 then layered.Add(SetOpacity opacity)
                         layered.Add(SetFillColor color)
-                        layered.Add(FillRect(v.ScrollX, v.ScrollY, v.ViewportWidth, v.ViewportHeight))
+                        if scrollIndependentLayers then
+                            layered.Add(TranslateViewportFixed)
+                            layered.Add(FillRect(0.0, 0.0, v.ViewportWidth, v.ViewportHeight))
+                        else
+                            layered.Add(FillRect(v.ScrollX, v.ScrollY, v.ViewportWidth, v.ViewportHeight))
                         layered.Add(Restore)
                     | _ -> ()
                 | None -> ()

@@ -502,6 +502,17 @@ let rec private writeOp (writer: Writer) imageHandle op =
         writeList writer (fun (p: ClipFigure) ->
             let a,b,c,d,e,g = p.Matrix
             s p.PathData; writeRule writer p.Rule; f a; f b; f c; f d; f e; f g) paths
+    | TranslateViewportFixed -> tag 52
+    | TranslateViewportSticky(baseX, baseY, boxW, boxH, left, right, top, bottom, cb, portX, portY, portW, portH) ->
+        tag 53
+        f baseX; f baseY; f boxW; f boxH
+        writeRadius writer left; writeRadius writer right
+        writeRadius writer top; writeRadius writer bottom
+        match cb with
+        | None -> writeBool writer false
+        | Some (cbX, cbY, cbW, cbH) ->
+            writeBool writer true; f cbX; f cbY; f cbW; f cbH
+        f portX; f portY; f portW; f portH
 
 let rec private readOp reader resolveImage depth =
     let f () = readFloat reader
@@ -576,6 +587,22 @@ let rec private readOp reader resolveImage depth =
             let data = s ()
             let fill = rule ()
             { PathData = data; Rule = fill; Matrix = f (), f (), f (), f (), f (), f () }))
+    | 52 -> TranslateViewportFixed
+    | 53 ->
+        let baseX = f ()
+        let baseY = f ()
+        let boxW = f ()
+        let boxH = f ()
+        let left = readRadius reader
+        let right = readRadius reader
+        let top = readRadius reader
+        let bottom = readRadius reader
+        let cb = if readBool reader then Some (f (), f (), f (), f ()) else None
+        let portX = f ()
+        let portY = f ()
+        let portW = f ()
+        let portH = f ()
+        TranslateViewportSticky(baseX, baseY, boxW, boxH, left, right, top, bottom, cb, portX, portY, portW, portH)
     | _ -> failwith "Invalid draw operation tag"
 
 let writeDrawOps (writer: Writer) (imageHandle: obj -> int) (ops: DrawOp list) =

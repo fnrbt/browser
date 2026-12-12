@@ -94,7 +94,7 @@ module private OnVm =
         let w, h = viewport
         let window = App.Sim.SimWindow.SimWindow(int w, int h)
         let background: Color = { R = frame.Background.R; G = frame.Background.G; B = frame.Background.B; A = frame.Background.A }
-        window.RenderSingle(fun _ _ -> [ Clear background ] @ Browser.RenderService.translate frame.Ops)
+        window.RenderSingle(fun _ _ -> [ Clear background ] @ Browser.RenderService.translateAt frame.ScrollX frame.ScrollY frame.Ops)
 
 let private test (name: string) (f: unit -> bool * string) =
     match chromeTestFilter with

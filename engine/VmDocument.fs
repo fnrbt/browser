@@ -142,6 +142,8 @@ type Document = {
     /// Full-width probe preceding the last classic-scrollbar pass, paired with the
     /// published narrow cache. Never resurrect a probe after external cache eviction.
     mutable ScrollbarProbe: ScrollbarProbeState option
+    mutable LastScrollbarWidth: float
+    mutable LastScrollbarBottom: float
     mutable LayoutPass: int
     mutable LastScale: float
     mutable Layout: IncrementalLayout.MLayoutBox option
@@ -811,9 +813,9 @@ let private refreshResourcesCore (doc: Document) =
                     | Some subjects ->
                         let matched = ResizeArray<DomNode>()
                         for KeyValue(_, node) in doc.Nodes do
-                            if matched.Count <= 500 && IncrementalLayout.nodeMatchesDeltaSubjects subjects node then
+                            if matched.Count <= 1500 && IncrementalLayout.nodeMatchesDeltaSubjects subjects node then
                                 matched.Add node
-                        if matched.Count <= 500 then
+                        if matched.Count <= 1500 then
                             for node in matched do MutableDom.markDirtyWith MutableDom.DirtySelfOnly node
                             rebindDocCaches ()
                             doc.Layout <- None
@@ -973,6 +975,8 @@ let create (host: Host) url html : Result<Document, string> =
         TextPrepCache = IncrementalLayout.createTextPreparationCache ()
         LayoutPass = 0; LastScale = 0.0
         ScrollbarProbe = None
+        LastScrollbarWidth = 0.0
+        LastScrollbarBottom = 0.0
         LastStyleRead = None
         Layout = None; InvalidationVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
         PaintOrder = None
@@ -1329,6 +1333,8 @@ let private layoutForCore reason (doc: Document) width height =
     // values even when their own available width has not changed.
     if width <> doc.ViewWidth || height <> doc.ViewHeight then
         clearLayoutCache doc
+        doc.LastScrollbarWidth <- 0.0
+        doc.LastScrollbarBottom <- 0.0
     let pairedState =
         match doc.ScrollbarProbe with
         | Some state when obj.ReferenceEquals(doc.Cache, state.Published) -> Some state
@@ -1494,30 +1500,42 @@ let private layoutForCore reason (doc: Document) width height =
             doc.SelectiveImageUnsafe <-
                 doc.SelectiveImageUnsafe || IncrementalLayout.selectiveImageUnsafeThisLayout ()
         let mutable attemptedNarrow = None
+        let hintScrollbar =
+            if doc.CaptureScrollbar.IsNone && width = doc.ViewWidth && height = doc.ViewHeight then
+                match pairedState with
+                | Some state when state.ScrollbarWidth > 0.0 && width > state.ScrollbarWidth
+                                  && state.LastBottom > height * 1.15 ->
+                    Some (state.ScrollbarWidth, true)
+                | None when doc.LastScrollbarWidth > 0.0 && width > doc.LastScrollbarWidth
+                            && doc.LastScrollbarBottom > height * 1.15 ->
+                    Some (doc.LastScrollbarWidth, false)
+                | _ -> None
+            else None
         let steadyNarrow =
-            match pairedState with
-            | Some state when doc.CaptureScrollbar.IsNone && width = doc.ViewWidth && height = doc.ViewHeight
-                              && state.ScrollbarWidth > 0.0 && width > state.ScrollbarWidth
-                              && state.LastBottom > height * 1.15 ->
+            match hintScrollbar with
+            | Some (hintSw, isPaired) ->
+                let narrowPass = if isPaired then IncrementalLayout.ScrollbarProbe else IncrementalLayout.Standalone
                 let (narrowBox, narrowCache, _, _), narrowContents =
-                    runLayout None IncrementalLayout.ScrollbarProbe (width - state.ScrollbarWidth) doc.Cache doc.CacheContents
+                    runLayout None narrowPass (width - hintSw) doc.Cache doc.CacheContents
                 noteUnsafe ()
                 let narrowHtml, rootCanScroll, stable, narrowBottom = checkScrollbarState narrowBox
-                if rootCanScroll && not stable && narrowHtml.style.ScrollbarWidth = state.ScrollbarWidth
+                if rootCanScroll && not stable && narrowHtml.style.ScrollbarWidth = hintSw
                    && narrowBottom > height * 1.15 then
-                    IncrementalLayout.finishViewportLayout doc.Root
+                    if isPaired then IncrementalLayout.finishViewportLayout doc.Root
                     doc.ScrollbarProbe <- Some {
                         Published = narrowCache
                         ProbeCache = Map.empty
                         ProbeContents = Map.empty
-                        ScrollbarWidth = state.ScrollbarWidth
+                        ScrollbarWidth = hintSw
                         LastBottom = narrowBottom
                     }
+                    doc.LastScrollbarWidth <- hintSw
+                    doc.LastScrollbarBottom <- narrowBottom
                     Some (narrowBox, narrowCache, narrowContents)
                 else
-                    attemptedNarrow <- Some (narrowBox, narrowCache, narrowContents, state.ScrollbarWidth, narrowBottom)
+                    attemptedNarrow <- Some (narrowBox, narrowCache, narrowContents, hintSw, narrowBottom)
                     None
-            | _ -> None
+            | None -> None
         let box, cache, contents =
             match steadyNarrow with
             | Some res -> res
@@ -1527,7 +1545,7 @@ let private layoutForCore reason (doc: Document) width height =
                     | Some state when state.ProbeCache.IsEmpty -> doc.Cache, doc.CacheContents, false
                     | _ -> probeCache, probeContents, paired
                 let probePass =
-                    if attemptedNarrow.IsSome then IncrementalLayout.ScrollbarCommit
+                    if attemptedNarrow.IsSome && fallbackPaired then IncrementalLayout.ScrollbarCommit
                     elif fallbackPaired then IncrementalLayout.ScrollbarProbe
                     else IncrementalLayout.Standalone
                 let (first, firstCache, _, _), firstContents = runLayout None probePass width fallbackProbeCache fallbackProbeContents
@@ -1544,6 +1562,8 @@ let private layoutForCore reason (doc: Document) width height =
                             ScrollbarWidth = sw
                             LastBottom = nbottom
                         }
+                        doc.LastScrollbarWidth <- sw
+                        doc.LastScrollbarBottom <- nbottom
                         nb, nc, ncontents
                     | _ ->
                         let work = doc.CaptureScrollbar |> Option.map (fun _ -> Dictionary<int,int>())
@@ -1565,9 +1585,13 @@ let private layoutForCore reason (doc: Document) width height =
                             ScrollbarWidth = html.style.ScrollbarWidth
                             LastBottom = narrowBottom
                         }
+                        doc.LastScrollbarWidth <- html.style.ScrollbarWidth
+                        doc.LastScrollbarBottom <- narrowBottom
                         b, c, contents
                 else
                     if fallbackPaired && attemptedNarrow.IsNone then IncrementalLayout.finishViewportLayout doc.Root
+                    doc.LastScrollbarWidth <- 0.0
+                    doc.LastScrollbarBottom <- firstBottom
                     first, firstCache, firstContents
         noteUnsafe ()
         doc.SelectiveImageUnsafe <-

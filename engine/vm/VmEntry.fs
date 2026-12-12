@@ -98,11 +98,25 @@ module private DocumentRuntime =
         try readResponse (reader response)
         finally Native.hostBufferRelease response |> ignore
 
+    let mutable private paintEpoch = 0L
+    let bumpPaintEpoch () = paintEpoch <- paintEpoch + 1L
+
+    let mutable private lastFramePaint :
+        (IncrementalLayout.MLayoutBox * Browser.Selection.SelectionRange option * Map<int, float * float> *
+         (int * Browser.Style.Style option) list * float * float * float * int64 *
+         float * float * DrawOp.Color) option = None
+
+    let resetPaintCache () =
+        paintEpoch <- 0L
+        lastFramePaint <- None
+
     let flushCanvases store =
         let maxBatchBytes = 4 * 1024 * 1024
         let opBytes = function
             | CanvasBacking.BitmapOp.Paint(_, _, _, _, _, CanvasBacking.Drawing.PutImageData(_, _, _, _, _, _, _, _, pixels)) -> pixels.Length + 64
             | _ -> 256
+        let pendingOps = CanvasBacking.takePending store
+        if not pendingOps.IsEmpty then bumpPaintEpoch ()
         let rec send batch count bytes remaining =
             match remaining with
             | op :: rest when count = 0 || (count < 128 && bytes + opBytes op <= maxBatchBytes) ->
@@ -117,7 +131,7 @@ module private DocumentRuntime =
                         | _ -> failwith "Invalid canvas raster reply")
                 send [] 0 0 remaining
             | _ -> ()
-        send [] 0 0 (CanvasBacking.takePending store)
+        send [] 0 0 pendingOps
 
     let readCanvasPixels store id w h sx sy sw sh : byte[] =
         flushCanvases store
@@ -449,6 +463,7 @@ module private DocumentRuntime =
                     value
             match pollImage absolute with
             | Some completion ->
+                bumpPaintEpoch ()
                 let neededIntrinsicSize = ResourceStore.pendingIntrinsicSize store url
                 if not fullLayoutClear && neededIntrinsicSize then
                     match ResourceStore.intrinsicEvictionPaths store url with
@@ -469,10 +484,12 @@ module private DocumentRuntime =
             match frame with
             | Error "loading" -> store.Documents.[url] <- ResourceStore.DocumentPending
             | _ ->
+                if wasPending then bumpPaintEpoch ()
                 ResourceStore.deliverPreparedDocument store url frame
                 if wasPending then
                     fullLayoutClear <- true
         let fontsDelivered = deliverFonts doc
+        if fontsDelivered then bumpPaintEpoch ()
         if fullLayoutClear || fontsDelivered then
             VmDocument.invalidateResourceLayout doc
             if fullLayoutClear then mark 12
@@ -525,62 +542,96 @@ module private DocumentRuntime =
         let root = layoutForFrame doc
         mark 2
         doc.Layout <- Some root
-        let html, body = canvasBox root
-        // CSS 2.1 §14.2: a root with no background (a transparent colour is none) takes the
-        // body's. TodoMVC's body #f5f5f5 was left on the 850px body box over a white canvas.
-        let opaqueBg (c: DrawOp.Color option) = c |> Option.filter (fun c -> c.A > 0uy)
-        let background =
-            match opaqueBg html.style.BackgroundColor with
-            | Some c -> c
-            | None -> body |> Option.bind (fun b -> opaqueBg b.style.BackgroundColor) |> Option.defaultValue DrawOp.Color.white
-        let imageUrl =
-            match html.style.BackgroundImage with
-            | Some url -> Some url
-            | None -> body |> Option.bind (fun b -> b.style.BackgroundImage)
-        let bgOps =
-            match imageUrl with
-            | Some url ->
-                match ResourceStore.image url with
-                | ResourceStore.ImageReady bitmap when bitmap.W > 0 && bitmap.H > 0 ->
-                    let iw, ih = float bitmap.W, float bitmap.H
-                    let s = max (width / iw) (height / ih)
-                    let w, h = iw * s, ih * s
-                    [ DrawOp.DrawImage(scrollX + (width - w) / 2.0, scrollY + (height - h) / 2.0, w, h, bitmap) ]
-                | _ -> []
-            | None -> []
-        let w, h = extent root
-        // The persistent selection and DOM live in the traced document root.
-        // Paint's legacy globals are borrowed only for this synchronous call.
-        let oldSelection = Browser.Selection.currentSelection
-        let oldRoot = Browser.Selection.domRoot
-        let oldEditable = Browser.Selection.focusedEditableId
-        let oldScroll = Paint.scrollState
-        let oldViewport = Paint.viewportPaintContext
-        let oldTextNodes = Paint.selectionTextNodes
-        let oldTextOffsets = Paint.selectionTextOffsets
         let topLayer = VmDocument.topLayerForPaint doc
-        let ops =
-            try
-                Browser.Selection.currentSelection <- doc.Selection
-                Browser.Selection.domRoot <- Some doc.Root
-                Browser.Selection.focusedEditableId <- None
-                Paint.scrollState <- doc.InnerScroll
-                Paint.setViewportPaintContext scrollX scrollY width height
-                Paint.selectionTextNodes <- Some doc.Nodes
-                Paint.selectionTextOffsets <- Map.empty
-                Paint.topLayer <- topLayer
-                bgOps @ Paint.paintWithStacking (VmDocument.stackingFor doc root) root
-            finally
-                Browser.Selection.currentSelection <- oldSelection
-                Browser.Selection.domRoot <- oldRoot
-                Browser.Selection.focusedEditableId <- oldEditable
-                Paint.scrollState <- oldScroll
-                Paint.viewportPaintContext <- oldViewport
-                Paint.selectionTextNodes <- oldTextNodes
-                Paint.selectionTextOffsets <- oldTextOffsets
-                Paint.topLayer <- []
-        mark 3
-        max width w, max height h, background, ops
+        let unchangedHit =
+            match lastFramePaint with
+            | Some (prevRoot, prevSelection, prevInnerScroll, prevTopLayer, prevWidth, prevHeight, prevScale, prevEpoch, prevW, prevH, prevBg)
+                when obj.ReferenceEquals(prevRoot, root)
+                     && prevSelection = doc.Selection
+                     && prevInnerScroll = doc.InnerScroll
+                     && prevTopLayer = topLayer
+                     && prevWidth = width
+                     && prevHeight = height
+                     && prevScale = doc.LastScale
+                     && prevEpoch = paintEpoch
+                     && not doc.ResourcesDirty ->
+                Some (prevW, prevH, prevBg)
+            | _ -> None
+        match unchangedHit with
+        | Some (cw, ch, bg) ->
+            mark 3
+            cw, ch, bg, [], true
+        | None ->
+            let html, body = canvasBox root
+            // CSS 2.1 §14.2: a root with no background (a transparent colour is none) takes the
+            // body's. TodoMVC's body #f5f5f5 was left on the 850px body box over a white canvas.
+            let opaqueBg (c: DrawOp.Color option) = c |> Option.filter (fun c -> c.A > 0uy)
+            let background =
+                match opaqueBg html.style.BackgroundColor with
+                | Some c -> c
+                | None -> body |> Option.bind (fun b -> opaqueBg b.style.BackgroundColor) |> Option.defaultValue DrawOp.Color.white
+            let imageUrl =
+                match html.style.BackgroundImage with
+                | Some url -> Some url
+                | None -> body |> Option.bind (fun b -> b.style.BackgroundImage)
+            let bgOps =
+                match imageUrl with
+                | Some url ->
+                    match ResourceStore.image url with
+                    | ResourceStore.ImageReady bitmap when bitmap.W > 0 && bitmap.H > 0 ->
+                        let iw, ih = float bitmap.W, float bitmap.H
+                        let s = max (width / iw) (height / ih)
+                        let w, h = iw * s, ih * s
+                        [ DrawOp.DrawImage(scrollX + (width - w) / 2.0, scrollY + (height - h) / 2.0, w, h, bitmap) ]
+                    | _ -> []
+                | None -> []
+            let w, h = extent root
+            // The persistent selection and DOM live in the traced document root.
+            // Paint's legacy globals are borrowed only for this synchronous call.
+            let oldSelection = Browser.Selection.currentSelection
+            let oldRoot = Browser.Selection.domRoot
+            let oldEditable = Browser.Selection.focusedEditableId
+            let oldScroll = Paint.scrollState
+            let oldViewport = Paint.viewportPaintContext
+            let oldScrollIndependent = Paint.scrollIndependentLayers
+            let oldScrollDepBg = Paint.usedScrollDependentBackground
+            let oldTextNodes = Paint.selectionTextNodes
+            let oldTextOffsets = Paint.selectionTextOffsets
+            let mutable scrollDepBg = false
+            let ops =
+                try
+                    Browser.Selection.currentSelection <- doc.Selection
+                    Browser.Selection.domRoot <- Some doc.Root
+                    Browser.Selection.focusedEditableId <- None
+                    Paint.scrollState <- doc.InnerScroll
+                    Paint.setViewportPaintContext scrollX scrollY width height
+                    Paint.scrollIndependentLayers <- true
+                    Paint.usedScrollDependentBackground <- false
+                    Paint.selectionTextNodes <- Some doc.Nodes
+                    Paint.selectionTextOffsets <- Map.empty
+                    Paint.topLayer <- topLayer
+                    let result = bgOps @ Paint.paintWithStacking (VmDocument.stackingFor doc root) root
+                    scrollDepBg <- Paint.usedScrollDependentBackground
+                    result
+                finally
+                    Browser.Selection.currentSelection <- oldSelection
+                    Browser.Selection.domRoot <- oldRoot
+                    Browser.Selection.focusedEditableId <- oldEditable
+                    Paint.scrollState <- oldScroll
+                    Paint.viewportPaintContext <- oldViewport
+                    Paint.scrollIndependentLayers <- oldScrollIndependent
+                    Paint.usedScrollDependentBackground <- oldScrollDepBg
+                    Paint.selectionTextNodes <- oldTextNodes
+                    Paint.selectionTextOffsets <- oldTextOffsets
+                    Paint.topLayer <- []
+            let totalW, totalH = max width w, max height h
+            if bgOps.IsEmpty && not scrollDepBg then
+                lastFramePaint <-
+                    Some (root, doc.Selection, doc.InnerScroll, topLayer, width, height, doc.LastScale, paintEpoch, totalW, totalH, background)
+            else
+                lastFramePaint <- None
+            mark 3
+            totalW, totalH, background, ops, false
 
     let mutable unreadyFrames = 0
 
@@ -805,7 +856,7 @@ module private DocumentJs =
             doc.PendingMedia <- node :: doc.PendingMedia
 
     let private clearVideo (doc: VmDocument.Document) (node: MutableDom.DomNode) =
-        doc.Resources.VideoFrames.Remove node.id |> ignore
+        if doc.Resources.VideoFrames.Remove node.id then DocumentRuntime.bumpPaintEpoch ()
         if doc.Resources.VideoSizes.Remove node.id then VmDocument.invalidateVideoLayout doc node
 
     let private inputEventDetails (related: MutableDom.DomNode option) eventType bubbles cancelable =
@@ -1093,7 +1144,9 @@ module private DocumentJs =
             // The host resolves this handle to the current native frame when it consumes paint.
             match doc.Resources.VideoFrames.TryGetValue node.id with
             | true, bitmap when bitmap.W = frameWidth && bitmap.H = frameHeight && unbox<int> bitmap.Pixels = frameHandle -> ()
-            | _ -> doc.Resources.VideoFrames.[node.id] <- { W = frameWidth; H = frameHeight; Pixels = box frameHandle }
+            | _ ->
+                doc.Resources.VideoFrames.[node.id] <- { W = frameWidth; H = frameHeight; Pixels = box frameHandle }
+                DocumentRuntime.bumpPaintEpoch ()
         if width > 0 then
             match doc.Resources.VideoSizes.TryGetValue node.id with
             | true, (w, h) when w = width && h = height -> ()
@@ -1406,6 +1459,7 @@ let documentMain (iterations: int) : int64 =
                 let height = Browser.VmWire.readFloat input
                 let scale = Browser.VmWire.readFloat input
                 DocumentRuntime.install (ResourceStore.create ()) (Fonts.create ())
+                DocumentRuntime.resetPaintCache ()
                 match Browser.VmDocument.create DocumentRuntime.host url html with
                 | Ok doc ->
                     let diagnostics = DocumentRuntime.query (fun w -> w.Byte 201) (fun r -> r.Byte())
@@ -1461,7 +1515,7 @@ let documentMain (iterations: int) : int64 =
                     DocumentRuntime.install doc.Resources doc.Fonts
                     let requests = DocumentJs.prepareImageRequests doc
                     DocumentJs.settleImageRequests doc requests false
-                    let w, h, color, ops = DocumentRuntime.frame doc
+                    let w, h, color, ops, opsUnchanged = DocumentRuntime.frame doc
                     DocumentJs.sampleIntersections doc
                     let ready =
                         doc.ReadyState = "complete" && doc.PendingImages.IsEmpty && doc.ResourceEvents.Count = 0
@@ -1492,7 +1546,9 @@ let documentMain (iterations: int) : int64 =
                         output.Byte (int track.R); output.Byte (int track.G); output.Byte (int track.B); output.Byte (int track.A)
                     | None -> ()
                     Browser.VmWire.writeBool output ready
-                    Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops
+                    Browser.VmWire.writeBool output opsUnchanged
+                    if not opsUnchanged then
+                        Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops
                     flushOutput ()
                     DocumentRuntime.mark 4
             | 3 ->
