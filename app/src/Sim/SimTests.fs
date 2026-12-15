@@ -12418,6 +12418,113 @@ let private testBatch27VisualAndCssParity () =
             layerOk mediaStrideOk propsOk pseudoHeightOk maskVarOk multiGradOk gradRenderOk svgUseColorOk bodyOverflowOk
     )
 
+let private testBatch28LayoutAndAnimParity () =
+    test "Batch 28: float wrap+width, grid row-span, flex-col shrink, display:none svg symbol, anim forwards/scroll" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+
+        // 1. Float width constraint + float wrapping + shrink-to-fit float parent maxWidth
+        let cssFloat = Browser.CssParser.parse """
+            body { margin: 0; }
+            #fltBox { float: left; width: 100px; }
+            #fltChild { height: 20px; }
+            #wrap { width: 120px; }
+            #fa { float: left; width: 70px; height: 20px; }
+            #fb { float: left; width: 70px; height: 20px; }
+            #stf { display: inline-block; }
+            #fc { float: left; width: 55px; height: 15px; }
+        """
+        let domFloat = Browser.HtmlParser.parse """<html><body>
+            <div id="fltBox"><div id="fltChild">x</div></div>
+            <div id="wrap"><div id="fa"></div><div id="fb"></div></div>
+            <div style="clear:both"></div>
+            <div id="stf"><div id="fc"></div></div>
+        </body></html>"""
+        let boxFloat, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domFloat) 400.0 300.0 cssFloat Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let floatConstraintOk =
+            match findById "fltChild" boxFloat with
+            | Some b -> abs (b.width - 100.0) < 0.5
+            | None -> false
+        let floatWrapOk =
+            match findById "fb" boxFloat with
+            | Some b -> abs b.x < 0.5 && b.y >= 19.5
+            | None -> false
+        let floatStfOk =
+            match findById "stf" boxFloat with
+            | Some b -> abs (b.width - 55.0) < 0.5
+            | None -> false
+
+        // 2. Grid row-spanning (auto 1fr keeps row 0 short; 1fr 1fr splits evenly)
+        let cssGrid = Browser.CssParser.parse """
+            body { margin: 0; }
+            .g1 { display: grid; width: 100px; grid-template-columns: 50px 50px; grid-template-rows: auto 1fr; }
+            .g2 { display: grid; width: 100px; grid-template-columns: 50px 50px; grid-template-rows: 1fr 1fr; }
+        """
+        let domGrid = Browser.HtmlParser.parse """<html><body>
+            <div class="g1">
+                <div style="grid-column:1;grid-row:1;height:20px"></div>
+                <div id="g1r2" style="grid-column:1;grid-row:2;height:10px"></div>
+                <div style="grid-column:2;grid-row:1 / span 2;height:80px"></div>
+            </div>
+            <div class="g2">
+                <div style="grid-column:1;grid-row:1;height:20px"></div>
+                <div id="g2r2" style="grid-column:1;grid-row:2;height:20px"></div>
+                <div style="grid-column:2;grid-row:1 / span 2;height:100px"></div>
+            </div>
+        </body></html>"""
+        let boxGrid, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domGrid) 400.0 300.0 cssGrid Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let gridSpanOk =
+            match findById "g1r2" boxGrid, findById "g2r2" boxGrid with
+            | Some r1, Some r2 -> abs (r1.y - 20.0) < 0.5 && abs (r2.y - 50.0) < 0.5
+            | _ -> false
+
+        // 3. Flex-column height: 100% shrinks to inner content height
+        let cssFlex = Browser.CssParser.parse """
+            body { margin: 0; }
+            #col { display: flex; flex-direction: column; width: 100px; height: 60px; }
+            #fill { height: 100%; flex-shrink: 1; }
+            #inner { height: 20px; }
+            #fix { height: 30px; flex-shrink: 0; }
+        """
+        let domFlex = Browser.HtmlParser.parse """<html><body><div id="col"><div id="fill"><div id="inner"></div></div><div id="fix"></div></div></body></html>"""
+        let boxFlex, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domFlex) 400.0 300.0 cssFlex Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let flexShrinkOk =
+            match findById "fill" boxFlex with
+            | Some b -> abs (b.height - 30.0) < 0.5
+            | None -> false
+
+        // 4. Hidden SVG sprite (<svg style="display:none"><symbol>...) rendered via <use>
+        let domSym = Browser.HtmlParser.parse """<html><body style="margin:0"><svg style="display:none"><symbol id="b28s" viewBox="0 0 10 10"><rect width="10" height="10" fill="rgb(255, 0, 0)"/></symbol></svg><svg id="vis" width="20" height="20"><use href="#b28s" width="20" height="20"/></svg></body></html>"""
+        let boxSym, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domSym) 200.0 200.0 [] Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let opsSym = Browser.Paint.paintBox 0.0 0.0 boxSym
+        let hiddenSvgOk =
+            opsSym |> List.exists (function Browser.DrawOp.SetFillColor c -> c.R = 255uy && c.G = 0uy && c.B = 0uy | _ -> false)
+
+        // 5. Transition.animateStyle duration=0 forwards + scrollAnimatedStyle visibility
+        let baseS = { Browser.Style.Style.defaults with Visibility = Some Browser.Style.VisibilityVisible; Opacity = Some 1.0 }
+        let hidS = { baseS with Visibility = Some Browser.Style.VisibilityHidden; Opacity = Some 0.0 }
+        let anim0 : Browser.Transition.ActiveAnimation =
+            { NodeId = 1; AnimationName = "a"; Keyframes = [ (0.0, baseS); (100.0, hidS) ]; BaseStyle = baseS
+              RequiresLayout = false; Duration = 0.0; Delay = 0.0; Timing = Browser.Style.Linear
+              IterationCount = Some 1.0; Direction = Browser.Style.AnimationNormal; FillMode = Browser.Style.AnimationForwards
+              StartTime = 0.0; Timeline = Browser.Style.TimelineAuto; RangeStart = Browser.Style.RangeNormal
+              RangeEnd = Browser.Style.RangeNormal; ElementTop = 0.0; ElementHeight = 10.0
+              AnimatedProps = Set.ofList [ "visibility"; "opacity" ] }
+        let forwards0Ok =
+            match Browser.Transition.animateStyle anim0 10.0 with
+            | Some s -> s.Visibility = Some Browser.Style.VisibilityHidden && s.Opacity = Some 0.0
+            | None -> false
+        let scrollAnim = { anim0 with Duration = 100.0; Timeline = Browser.Style.TimelineScroll(Browser.Style.ScrollerRoot, Browser.Style.AxisBlock) }
+        let scrollStyle0 = Browser.Transition.scrollAnimatedStyle scrollAnim 1.0
+        let scrollVisOk = scrollStyle0.Visibility = Some Browser.Style.VisibilityHidden && scrollStyle0.Opacity = Some 0.0
+
+        let ok = floatConstraintOk && floatWrapOk && floatStfOk && gridSpanOk && flexShrinkOk && hiddenSvgOk && forwards0Ok && scrollVisOk
+        ok, sprintf "fltW=%b fltWrap=%b fltStf=%b grid=%b flex=%b svg=%b fwd0=%b scrVis=%b"
+            floatConstraintOk floatWrapOk floatStfOk gridSpanOk flexShrinkOk hiddenSvgOk forwards0Ok scrollVisOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -12906,6 +13013,7 @@ let runAll () =
     testBatch25VisualAndCssParity()
     testBatch26VisualAndCssParity()
     testBatch27VisualAndCssParity()
+    testBatch28LayoutAndAnimParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

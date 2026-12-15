@@ -2650,6 +2650,23 @@ let runDomBindings () =
                     im.width = 45; im.height = 19;
                     return z.concat([im.width, im.height, im.getAttribute('width'), im.getAttribute('height')]).join('|');
                 });
+                t('Intl NumberFormat percent and DisplayNames', '1.765399%|25%|percent|English|Swedish|English|United States|undefined', function () {
+                    var pct = new Intl.NumberFormat('en-US', { style: 'percent', minimumFractionDigits: 6, maximumFractionDigits: 6 });
+                    var pdef = new Intl.NumberFormat('en-US', { style: 'percent' });
+                    var dl = new Intl.DisplayNames(['en'], { type: 'language' });
+                    var dr = new Intl.DisplayNames(['en'], { type: 'region' });
+                    var dn = new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' });
+                    return [
+                        pct.format(0.01765399),
+                        pdef.format(0.25),
+                        pdef.resolvedOptions().style,
+                        dl.of('en'),
+                        dl.of('sv'),
+                        dl.of('en-US'),
+                        dr.of('US'),
+                        String(dn.of('ZZ'))
+                    ].join('|');
+                });
                 t('HTMLElement innerText and matchMedia', 'hi|not all|false||true', function () {
                     var d = document.createElement('div');
                     d.innerText = 'hi';

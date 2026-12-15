@@ -106,9 +106,16 @@ module private DocumentRuntime =
          (int * Browser.Style.Style option) list * float * float * float * int64 *
          float * float * DrawOp.Color) option = None
 
+    let mutable private lastKeyframesSheet : CssParser.StyleSheet option = None
+    let mutable private lastKeyframes : Map<string, (float * CssParser.Declaration list) list> = Map.empty
+    let mutable private animStartTimes : Map<int, Map<string, float>> = Map.empty
+
     let resetPaintCache () =
         paintEpoch <- 0L
         lastFramePaint <- None
+        lastKeyframesSheet <- None
+        lastKeyframes <- Map.empty
+        animStartTimes <- Map.empty
 
     let flushCanvases store =
         let maxBatchBytes = 4 * 1024 * 1024
@@ -528,6 +535,139 @@ module private DocumentRuntime =
         let body = html.children |> List.tryFind (fun b -> b.tag = "body")
         html, body
 
+    let perfNowMs () =
+        let g = JsInterop.globalThis ()
+        let perf = JsInterop.get g "performance"
+        if JsInterop.isNullOrUndefined perf then 0.0
+        else
+            let nowFn = JsInterop.get perf "now"
+            if JsInterop.isCallable nowFn then
+                JsInterop.toNumber (JsInterop.invoke nowFn perf (JsInterop.newArray 0))
+            else 0.0
+
+    let buildCssAnimationOverrides
+        (doc: VmDocument.Document)
+        (root: IncrementalLayout.MLayoutBox)
+        (width: float)
+        (height: float)
+        (totalW: float)
+        (totalH: float)
+        (scrollX: float)
+        (scrollY: float) : Map<MutableDom.NodeId, Style.Style> * bool =
+        let sheetChanged =
+            match lastKeyframesSheet with
+            | Some prev -> not (obj.ReferenceEquals(prev, doc.Sheet))
+            | None -> true
+        if sheetChanged then
+            lastKeyframesSheet <- Some doc.Sheet
+            lastKeyframes <- Cascade.extractKeyframes doc.Sheet
+        if lastKeyframes.IsEmpty then Map.empty, false
+        else
+            let now = perfNowMs ()
+            let htmlBox, _ = canvasBox root
+            let rootFontSize = htmlBox.style.FontSize
+            let rootLineHeight = htmlBox.style.FontSize * (htmlBox.style.LineHeight |> Option.defaultValue 1.15)
+            let scrollCtx : Transition.ScrollProgressCtx =
+                { ScrollY = scrollY
+                  MaxScrollY = max 0.0 (totalH - height)
+                  ScrollX = scrollX
+                  MaxScrollX = max 0.0 (totalW - width)
+                  ViewportH = height }
+            let mutable overrides = Map.empty
+            let mutable hasDynamic = false
+            let rec walk absX absY (box: IncrementalLayout.MLayoutBox) =
+                if box.style.Display <> Style.DisplayNone then
+                    let ax = absX + box.x
+                    let ay = absY + box.y
+                    match box.style.Animation with
+                    | Some specs when box.nodeId > 0 && not specs.IsEmpty ->
+                        let mutable currentBase = box.style
+                        let mutable updated = false
+                        let ctx : Units.Context =
+                            { Units.Context.defaults with
+                                RootFontSize = rootFontSize
+                                FontSize = box.style.FontSize
+                                LineHeight = box.style.FontSize * (box.style.LineHeight |> Option.defaultValue 1.15)
+                                RootLineHeight = rootLineHeight
+                                ViewportWidth = width
+                                ViewportHeight = height
+                                QuirksMode = doc.QuirksMode }
+                        for spec in specs do
+                            match Map.tryFind spec.Name lastKeyframes with
+                            | Some rawFrames when not rawFrames.IsEmpty ->
+                                let mutable animProps = Set.empty
+                                let mutable kfs = []
+                                for (pct, decls) in rawFrames do
+                                    let mutable kfComputed = box.computed
+                                    for d in decls do
+                                        let prop = d.Property.ToLowerInvariant()
+                                        animProps <- Set.add prop animProps
+                                        let rv =
+                                            match d.Value with
+                                            | CssParser.Unresolved _
+                                            | CssParser.WithUrlBase _ ->
+                                                Cascade.resolveVarFor prop box.computed d.Value
+                                            | v -> v
+                                        kfComputed <- Map.add prop rv kfComputed
+                                    kfs <- (pct, Cascade.valueToStyle ctx kfComputed) :: kfs
+                                let resolvedKfs = List.rev kfs
+                                let startTime =
+                                    match spec.Timeline with
+                                    | Style.TimelineAuto | Style.TimelineNone ->
+                                        let perNode = Map.tryFind box.nodeId animStartTimes |> Option.defaultValue Map.empty
+                                        match Map.tryFind spec.Name perNode with
+                                        | Some st -> st
+                                        | None ->
+                                            animStartTimes <- Map.add box.nodeId (Map.add spec.Name now perNode) animStartTimes
+                                            now
+                                    | _ -> 0.0
+                                let activeAnim : Transition.ActiveAnimation =
+                                    { NodeId = box.nodeId
+                                      AnimationName = spec.Name
+                                      Keyframes = resolvedKfs
+                                      BaseStyle = currentBase
+                                      RequiresLayout = false
+                                      Duration = spec.Duration
+                                      Delay = spec.Delay
+                                      Timing = spec.Timing
+                                      IterationCount = spec.IterationCount
+                                      Direction = spec.Direction
+                                      FillMode = spec.FillMode
+                                      StartTime = startTime
+                                      Timeline = spec.Timeline
+                                      RangeStart = spec.RangeStart
+                                      RangeEnd = spec.RangeEnd
+                                      ElementTop = ay
+                                      ElementHeight = box.height
+                                      AnimatedProps = animProps }
+                                match spec.Timeline with
+                                | Style.TimelineAuto | Style.TimelineNone ->
+                                    match Transition.animateStyle activeAnim now with
+                                    | Some s ->
+                                        currentBase <- s
+                                        updated <- true
+                                    | None -> ()
+                                    let stillRunning =
+                                        match spec.IterationCount with
+                                        | None -> spec.Duration > 0.0
+                                        | Some count -> now - startTime < spec.Duration * count + spec.Delay
+                                    if stillRunning then hasDynamic <- true
+                                | _ ->
+                                    hasDynamic <- true
+                                    match Transition.scrollProgress activeAnim scrollCtx with
+                                    | Some p ->
+                                        currentBase <- Transition.scrollAnimatedStyle activeAnim p
+                                        updated <- true
+                                    | None -> ()
+                            | _ -> ()
+                        if updated then
+                            overrides <- Map.add box.nodeId currentBase overrides
+                    | _ -> ()
+                    for child in box.children do
+                        walk ax ay child
+            walk 0.0 0.0 root
+            overrides, hasDynamic
+
     let layoutForFrame (doc: VmDocument.Document) =
         // Resize callbacks can change the title or stylesheet before this frame
         // is painted. Refresh only newly dirtied metadata, not pending resources.
@@ -591,6 +731,8 @@ module private DocumentRuntime =
                     | _ -> []
                 | None -> []
             let w, h = extent root
+            let totalW, totalH = max width w, max height h
+            let animOverrides, hasDynamicAnim = buildCssAnimationOverrides doc root width height totalW totalH scrollX scrollY
             // The persistent selection and DOM live in the traced document root.
             // Paint's legacy globals are borrowed only for this synchronous call.
             let oldSelection = Browser.Selection.currentSelection
@@ -602,7 +744,8 @@ module private DocumentRuntime =
             let oldScrollDepBg = Paint.usedScrollDependentBackground
             let oldTextNodes = Paint.selectionTextNodes
             let oldTextOffsets = Paint.selectionTextOffsets
-            let mutable scrollDepBg = false
+            let oldStyleOverrides = Paint.styleOverrides
+            let mutable scrollDepBg = hasDynamicAnim
             let ops =
                 try
                     Browser.Selection.currentSelection <- doc.Selection
@@ -615,8 +758,9 @@ module private DocumentRuntime =
                     Paint.selectionTextNodes <- Some doc.Nodes
                     Paint.selectionTextOffsets <- Map.empty
                     Paint.topLayer <- topLayer
+                    Paint.styleOverrides <- animOverrides
                     let result = bgOps @ Paint.paintWithStacking (VmDocument.stackingFor doc root) root
-                    scrollDepBg <- Paint.usedScrollDependentBackground
+                    scrollDepBg <- scrollDepBg || Paint.usedScrollDependentBackground
                     result
                 finally
                     Browser.Selection.currentSelection <- oldSelection
@@ -628,8 +772,8 @@ module private DocumentRuntime =
                     Paint.usedScrollDependentBackground <- oldScrollDepBg
                     Paint.selectionTextNodes <- oldTextNodes
                     Paint.selectionTextOffsets <- oldTextOffsets
+                    Paint.styleOverrides <- oldStyleOverrides
                     Paint.topLayer <- []
-            let totalW, totalH = max width w, max height h
             if bgOps.IsEmpty && not scrollDepBg then
                 lastFramePaint <-
                     Some (root, doc.Selection, doc.InnerScroll, topLayer, width, height, doc.LastScale, paintEpoch, totalW, totalH, background)
@@ -1478,6 +1622,7 @@ module private DocumentJs =
             | Some _ -> invoke0 doc "teardown"
             | None -> ()
         finally
+            DocumentRuntime.resetPaintCache ()
             Browser.DomBindings.FontLoading.detach ()
             VmDom.detach (context doc)
             VmDocument.dispose doc

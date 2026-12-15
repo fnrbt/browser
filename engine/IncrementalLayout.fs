@@ -1521,8 +1521,42 @@ let private gridFixedTrackFloor maximum (ctx: Units.Context) (b: MLayoutBox) =
 /// Approximate min-content block size for column flex automatic minimum size.
 /// The subtree has already been laid out, so the used block size is the best local
 /// evidence we have without a separate intrinsic relayout pass.
-let minContentBlockSize (b: MLayoutBox) : float =
-    b.height
+let rec minContentBlockSize (b: MLayoutBox) : float =
+    if b.style.Height.IsNone || isReplacedTag b.tag then
+        b.height
+    else
+        let padding = b.style.BoxModel.Padding
+        let border = b.style.BoxModel.Border
+        let vEdges = padding.Top + padding.Bottom + border.Top.Width + border.Bottom.Width
+        let inFlow =
+            b.children
+            |> List.filter (fun c ->
+                c.style.Display <> DisplayNone
+                && c.style.Position <> Absolute
+                && c.style.Position <> Fixed
+                && c.tag <> "comment"
+                && not (isWhitespaceOnly c))
+        if inFlow.IsEmpty then
+            min b.height vEdges
+        else
+            let isFlexCol =
+                (b.style.Display = Flex || b.style.Display = InlineFlex)
+                && (b.style.FlexDirection = Some Column || b.style.FlexDirection = Some ColumnReverse)
+            if b.style.Display = Block || isFlexCol then
+                let mutable total = vEdges
+                for c in inFlow do
+                    let cm = c.style.BoxModel.Margin
+                    total <- total + minContentBlockSize c + cm.Top + cm.Bottom
+                if isFlexCol then
+                    let gap = b.style.RowGap |> Option.orElse b.style.Gap |> Option.defaultValue 0.0
+                    total <- total + gap * float (max 0 (inFlow.Length - 1))
+                min b.height total
+            else
+                let mutable maxBottom = vEdges
+                for c in inFlow do
+                    let cb = c.y + minContentBlockSize c + c.style.BoxModel.Margin.Bottom + padding.Bottom + border.Bottom.Width
+                    if cb > maxBottom then maxBottom <- cb
+                min b.height maxBottom
 
 /// Resolve a `vertical-align: <length>` offset to pixels. Positive raises the
 /// box above the baseline, negative lowers it. em/rem resolve against font-size;
@@ -3508,13 +3542,65 @@ let rec private layoutNodeInContext canonical projection
             (box, storeCacheEntryCore keepCleanForStore true node.id entry cache)
 
         | ElementNode (tag, attrs, _, _) ->
+            // Preserve hidden <svg> <symbol>/<defs> subtrees so Paint.lookupSvgId
+            // can resolve <use href="#..."> even when the sprite <svg> is display:none.
+            let rec hasHiddenSvgResource (n: DomNode) =
+                match n.kind with
+                | ElementNode ("svg", _, _, _) ->
+                    let rec hasRes (c: DomNode) =
+                        match c.kind with
+                        | ElementNode (ct, ca, _, _) ->
+                            ct = "symbol" || ct = "defs" || ca.ContainsKey "id" || List.exists hasRes c.children
+                        | _ -> false
+                    List.exists hasRes n.children
+                | ElementNode _ -> List.exists hasHiddenSvgResource n.children
+                | _ -> false
+            let rec buildHiddenSvgTree (inSvg: bool) (parentComp: Map<string, CssParser.Value>) (n: DomNode) : MLayoutBox list =
+                match n.kind with
+                | ElementNode (t, a, _, _) ->
+                    let el = toCascadeElement false n
+                    let comp = Cascade.computeElementStyle ctxWithContaining stylesheet el parentComp (Some n.interactiveState) None None
+                    let st = Cascade.valueToStyle ctxWithContaining comp
+                    if inSvg then
+                        let childInSvg = t <> "foreignObject"
+                        [ {
+                            nodeId = n.id; tag = t; text = None; attrs = a
+                            computed = comp
+                            style = st; x = 0.0; y = 0.0; width = 0.0; height = 0.0
+                            children = if childInSvg then n.children |> List.collect (buildHiddenSvgTree true comp) else []
+                            recomputed = false; textPaint = NoText
+                        } ]
+                    elif t = "svg" && hasHiddenSvgResource n then
+                        [ {
+                            nodeId = n.id; tag = "svg"; text = None; attrs = a
+                            computed = comp
+                            style = { st with Display = DisplayNone }
+                            x = 0.0; y = 0.0; width = 0.0; height = 0.0
+                            children = n.children |> List.collect (buildHiddenSvgTree true comp)
+                            recomputed = false; textPaint = NoText
+                        } ]
+                    else
+                        n.children |> List.collect (buildHiddenSvgTree false comp)
+                | TextNode txt when inSvg ->
+                    [ {
+                        nodeId = n.id; tag = "text"; text = Some txt; attrs = Map.empty
+                        computed = Map.empty
+                        style = Style.defaults; x = 0.0; y = 0.0; width = 0.0; height = 0.0
+                        children = []; recomputed = false; textPaint = NoText
+                    } ]
+                | _ -> []
             // Skip invisible elements — display:none or known non-rendered tags
             if style.Display = DisplayNone || tag = "style" || tag = "script" || tag = "head" || tag = "title" || tag = "meta" || tag = "link" then
+                let hiddenChildren =
+                    if tag = "svg" then node.children |> List.collect (buildHiddenSvgTree true computedMap)
+                    elif style.Display = DisplayNone && hasHiddenSvgResource node then node.children |> List.collect (buildHiddenSvgTree false computedMap)
+                    else []
+                let hiddenAttrs = if tag = "svg" then attrs else Map.empty
                 let box = {
-                    nodeId = node.id; tag = tag; text = None; attrs = Map.empty
+                    nodeId = node.id; tag = tag; text = None; attrs = hiddenAttrs
                     computed = computedMap
                     style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0
-                    children = []; recomputed = true
+                    children = hiddenChildren; recomputed = true
                     textPaint = NoText
                 }
                 // This subtree no longer participates in layout. Do not leave its
@@ -3673,7 +3759,7 @@ let rec private layoutNodeInContext canonical projection
                 elif isFlexRow then
                     // Use large value to get intrinsic width, but not infinity
                     intrinsicFlexWidth
-                elif style.Float <> FloatNone then
+                elif style.Float <> FloatNone && style.Width.IsNone then
                     // Floated elements use shrink-to-fit: measure children at intrinsic width
                     100000.0
                 elif (style.Display = InlineBlock || style.Display = InlineFlex || style.Display = InlineGrid || style.Display = InlineTable) && style.Width.IsNone then
@@ -5187,23 +5273,63 @@ let rec private layoutNodeInContext canonical projection
                         let relX = relativeGridOffset childBox "left" "right" spanWidth childBox.style.Left childBox.style.Right
                         positionedItems.Add({ childBox with x = xPos + margin.Left + xOffset + relX; width = itemWidth })
 
-                    // An item spanning several rows adds only what those rows lack together, to the last
-                    // of them. It set the height of its first row: MDN's contents column spans the header
-                    // and body rows, and the header row became as tall as the contents list.
+                    // CSS Grid §11.5 steps 3 & 4: size row-spanning items in ascending span order,
+                    // first for non-flex spans, then for flex-crossing spans (keeping auto 1fr in 1fr
+                    // while splitting symmetric 1fr 1fr / auto auto deficits evenly).
                     if not useSubgridRows then
-                        for (idx, item) in positionedItems |> Seq.indexed do
-                            let (_, _, first, rowSpan) = gridPositions.[idx]
-                            if rowSpan > 1 then
-                                let last = first + rowSpan - 1
-                                let mutable spanned = rowGap * float (rowSpan - 1)
-                                for r in first .. last do spanned <- spanned + rowHeights.[r]
-                                let m = item.style.BoxModel.Margin
-                                let outer = item.height + m.Top + m.Bottom
-                                if outer > spanned then
-                                    let mutable grow = last
-                                    while grow >= first && not (hasIntrinsicRowMinimum rowTracks.[grow]) do
-                                        grow <- grow - 1
-                                    if grow >= first then rowHeights.[grow] <- rowHeights.[grow] + (outer - spanned)
+                        let isFlexRowTrack = function
+                            | Style.GridFr _ -> true
+                            | Style.GridMinMax (_, Style.GridFr _) -> true
+                            | _ -> false
+                        let spanningItems =
+                            positionedItems
+                            |> Seq.indexed
+                            |> Seq.choose (fun (idx, item) ->
+                                let (_, _, first, rowSpan) = gridPositions.[idx]
+                                if rowSpan > 1 then Some (item, first, rowSpan) else None)
+                            |> Seq.sortBy (fun (_, _, rowSpan) -> rowSpan)
+                            |> Seq.toArray
+                        let distributeSpanPass wantFlex =
+                            for (item, first, rowSpan) in spanningItems do
+                                let last = min (rowTracks.Length - 1) (first + rowSpan - 1)
+                                if last >= first then
+                                    let mutable crossesFlex = false
+                                    let mutable spanned = rowGap * float (last - first)
+                                    for r in first .. last do
+                                        if isFlexRowTrack rowTracks.[r] then crossesFlex <- true
+                                        spanned <- spanned + rowHeights.[r]
+                                    if crossesFlex = wantFlex then
+                                        let m = item.style.BoxModel.Margin
+                                        let outer = item.height + m.Top + m.Bottom
+                                        let deficit = outer - spanned
+                                        if deficit > 0.0 then
+                                            if not wantFlex then
+                                                let mutable grow = last
+                                                while grow >= first && not (hasIntrinsicRowMinimum rowTracks.[grow]) do
+                                                    grow <- grow - 1
+                                                if grow >= first then rowHeights.[grow] <- rowHeights.[grow] + deficit
+                                            else
+                                                let mutable targetCount = 0
+                                                for r in first .. last do
+                                                    if hasIntrinsicRowMinimum rowTracks.[r] && isFlexRowTrack rowTracks.[r] then
+                                                        targetCount <- targetCount + 1
+                                                if targetCount > 0 then
+                                                    let share = deficit / float targetCount
+                                                    for r in first .. last do
+                                                        if hasIntrinsicRowMinimum rowTracks.[r] && isFlexRowTrack rowTracks.[r] then
+                                                            rowHeights.[r] <- rowHeights.[r] + share
+                                                else
+                                                    let mutable fallbackCount = 0
+                                                    for r in first .. last do
+                                                        if hasIntrinsicRowMinimum rowTracks.[r] then
+                                                            fallbackCount <- fallbackCount + 1
+                                                    if fallbackCount > 0 then
+                                                        let share = deficit / float fallbackCount
+                                                        for r in first .. last do
+                                                            if hasIntrinsicRowMinimum rowTracks.[r] then
+                                                                rowHeights.[r] <- rowHeights.[r] + share
+                        distributeSpanPass false
+                        distributeSpanPass true
 
                     if not useSubgridRows then
                         let gaps = rowGap * float (max 0 (rowHeights.Length - 1))
@@ -6390,7 +6516,7 @@ let rec private layoutNodeInContext canonical projection
                                 let cWidth = max (inset.Left + inset.Right) maxWidth
                                 let cHeight = y + inset.Bottom
                                 (cWidth, cHeight, positionedItems |> List.ofSeq)
-                        elif not floatChildren.IsEmpty && (nonFloatChildren |> List.forall (fun c -> isWhitespaceOnly c || isInlineLevel c)) then
+                        elif not floatChildren.IsEmpty && (nonFloatChildren |> List.exists (fun c -> not (isWhitespaceOnly c))) && (nonFloatChildren |> List.forall (fun c -> isWhitespaceOnly c || isInlineLevel c)) then
                             // Mixed: floats + inline content - inline content wraps around floats
                             let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
                             let positionedItems = ResizeArray<MLayoutBox>()
@@ -6804,43 +6930,42 @@ let rec private layoutNodeInContext canonical projection
 
                             // Handle floats
                             match childBox.style.Float with
-                            | FloatLeft ->
-                                // Position after existing left floats at current Y
-                                let floatY = y + childMargin.Top
-                                let existingLeftWidth =
-                                    floatExclusions |> Seq.filter (fun f ->
-                                        f.Side = FloatLeft && f.Bottom > floatY)
-                                    |> Seq.sumBy (fun f -> f.Width)
-                                let floatX = inset.Left + existingLeftWidth + childMargin.Left
+                            | FloatLeft | FloatRight as side ->
+                                let outerW = childBox.width + childMargin.Left + childMargin.Right
+                                let mutable floatY = y + childMargin.Top
+                                let mutable leftW = 0.0
+                                let mutable rightW = 0.0
+                                let mutable placing = true
+                                let mutable guard = 0
+                                while placing && guard <= floatExclusions.Count do
+                                    guard <- guard + 1
+                                    leftW <- 0.0
+                                    rightW <- 0.0
+                                    let mutable minNextBottom = System.Double.MaxValue
+                                    for f in floatExclusions do
+                                        if f.Bottom > floatY then
+                                            if f.Side = FloatLeft then leftW <- leftW + f.Width
+                                            elif f.Side = FloatRight then rightW <- rightW + f.Width
+                                            if f.Bottom < minNextBottom then minNextBottom <- f.Bottom
+                                    if childAvailWidth < 50000.0 && (leftW > 0.0 || rightW > 0.0) && leftW + rightW + outerW > childAvailWidth + 0.5 && minNextBottom < System.Double.MaxValue && minNextBottom > floatY then
+                                        floatY <- minNextBottom
+                                    else
+                                        placing <- false
+                                let floatX =
+                                    if side = FloatLeft then inset.Left + leftW + childMargin.Left
+                                    else max inset.Left (inset.Left + childAvailWidth - rightW - childMargin.Right - childBox.width)
                                 let positioned = { childBox with x = floatX; y = floatY }
                                 positionedItems.Add(positioned)
-                                leftFloatMaxY <- max leftFloatMaxY (floatY + childBox.height)
-                                // Track exclusion zone
+                                let floatBottom = floatY + childBox.height + childMargin.Bottom
+                                if side = FloatLeft then leftFloatMaxY <- max leftFloatMaxY floatBottom
+                                else rightFloatMaxY <- max rightFloatMaxY floatBottom
                                 floatExclusions.Add({
-                                    Side = FloatLeft
-                                    Top = floatY
-                                    Bottom = floatY + childBox.height
-                                    Width = childBox.width + childMargin.Left + childMargin.Right
+                                    Side = side
+                                    Top = floatY - childMargin.Top
+                                    Bottom = floatBottom
+                                    Width = outerW
                                 })
-                                // Don't update prevMarginBottom - floats don't participate in margin collapse
-                            | FloatRight ->
-                                // Position before existing right floats at current Y
-                                let floatY = y + childMargin.Top
-                                let existingRightWidth =
-                                    floatExclusions |> Seq.filter (fun f ->
-                                        f.Side = FloatRight && f.Bottom > floatY)
-                                    |> Seq.sumBy (fun f -> f.Width)
-                                let xPos = childAvailWidth - childBox.width - existingRightWidth - childMargin.Right + inset.Left
-                                let positioned = { childBox with x = xPos; y = floatY }
-                                positionedItems.Add(positioned)
-                                rightFloatMaxY <- max rightFloatMaxY (floatY + childBox.height)
-                                // Track exclusion zone
-                                floatExclusions.Add({
-                                    Side = FloatRight
-                                    Top = floatY
-                                    Bottom = floatY + childBox.height
-                                    Width = childBox.width + childMargin.Left + childMargin.Right
-                                })
+                                maxWidth <- max maxWidth (leftW + rightW + outerW)
                                 // Don't update prevMarginBottom - floats don't participate in margin collapse
                             | FloatNone ->
                                 // Normal block element with margin collapse
@@ -7012,6 +7137,13 @@ let rec private layoutNodeInContext canonical projection
                         // OUT onto the parent's outer bottom margin (it was removed from height above).
                         if parentCollapsesBottom then
                             outerMarginBottom <- collapseMargins style.BoxModel.Margin.Bottom prevMarginBottom
+
+                        if childAvailWidth >= 50000.0 then
+                            for i in 0 .. positionedItems.Count - 1 do
+                                let item = positionedItems.[i]
+                                if item.style.Float = FloatRight && item.style.Position <> Absolute && item.style.Position <> Fixed && item.x > inset.Left + maxWidth then
+                                    let shifted = max inset.Left (item.x - (childAvailWidth - maxWidth))
+                                    positionedItems.[i] <- { item with x = shifted }
 
                         // Container height must encompass floats
                         let finalHeight = max adjustedY (max leftFloatMaxY rightFloatMaxY)
@@ -7564,11 +7696,22 @@ let rec private layoutNodeInContext canonical projection
             let outerStyle =
                 if outerMarginTop = style.BoxModel.Margin.Top && outerMarginBottom = style.BoxModel.Margin.Bottom then cascadedStyle
                 else { cascadedStyle with BoxModel = { style.BoxModel with Margin = { style.BoxModel.Margin with Top = outerMarginTop; Bottom = outerMarginBottom } } }
+            let hiddenSvgChildren =
+                allChildBoxes
+                |> List.filter (fun c -> c.style.Display = DisplayNone && not c.children.IsEmpty)
+            let finalChildren =
+                if hiddenSvgChildren.IsEmpty then positionedBoxes
+                else
+                    let missing =
+                        hiddenSvgChildren
+                        |> List.filter (fun h -> not (positionedBoxes |> List.exists (fun p -> p.nodeId = h.nodeId)))
+                    if missing.IsEmpty then positionedBoxes
+                    else positionedBoxes @ missing
             let box = {
                 nodeId = node.id; tag = tag; text = None; attrs = attrs
                 computed = computedMap
                 style = outerStyle; x = 0.0; y = 0.0; width = width; height = height
-                children = positionedBoxes; recomputed = true
+                children = finalChildren; recomputed = true
                 textPaint = NoText
             }
             // Cache stores with recomputed=false (for future cache hits)

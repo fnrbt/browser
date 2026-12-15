@@ -335,8 +335,8 @@ let interpolateStyle (style1: Style) (style2: Style) (property: string) (progres
         match style1.Transform, style2.Transform with
         | Some t1s, Some t2s when t1s.Length = t2s.Length ->
             let interpolated = List.map2 (fun tf1 tf2 -> interpolateTransform tf1 tf2 t) t1s t2s
-            { s with Transform = Some interpolated }
-        | _ -> s
+            { s with Transform = Some interpolated; Visibility = if t < 0.5 then style1.Visibility else style2.Visibility }
+        | _ -> { s with Visibility = if t < 0.5 then style1.Visibility else style2.Visibility }
 
     | _ -> style1  // Property not supported for transition
 
@@ -365,10 +365,15 @@ let interpolateAtTime (startStyle: Style) (endStyle: Style) (elapsedMs: float) :
 // Animation runtime helpers (pure functions, no mutable state)
 // ============================================================================
 
+let rec private listLast = function
+    | [x] -> x
+    | _ :: xs -> listLast xs
+    | [] -> failwith "empty keyframes"
+
 /// Find bounding keyframes for a given percentage
 let findBoundingKeyframes (pct: float) (kfs: (float * Style) list) =
     let mutable before = List.head kfs
-    let mutable after = List.last kfs
+    let mutable after = listLast kfs
     for kf in kfs do
         if fst kf <= pct then before <- kf
     for kf in List.rev kfs do
@@ -400,14 +405,18 @@ let animateStyle (anim: ActiveAnimation) (now: float) : Style option =
         else
             match anim.FillMode with
             | AnimationBackwards | AnimationBoth ->
-                Some (snd anim.Keyframes.[0])
+                Some (snd (List.head anim.Keyframes))
             | _ -> None
-    elif anim.Duration <= 0.0 then None
+    elif anim.Duration <= 0.0 then
+        match anim.FillMode with
+        | AnimationForwards | AnimationBoth when not anim.Keyframes.IsEmpty ->
+            Some (snd (listLast anim.Keyframes))
+        | _ -> None
     elif jumpToEndForHeadless then
         // Apply the last keyframe's animated values *on top of* the base style
         // so non-animated properties (background, padding, etc.) are preserved.
         // Most animations only animate opacity/transform/color; cover those.
-        let endKf = snd (List.last anim.Keyframes)
+        let endKf = snd (listLast anim.Keyframes)
         let merged = anim.BaseStyle
         let merged = match endKf.Opacity with Some _ -> { merged with Opacity = endKf.Opacity } | None -> merged
         let merged = match endKf.BackgroundColor with Some _ -> { merged with BackgroundColor = endKf.BackgroundColor } | None -> merged
@@ -428,7 +437,7 @@ let animateStyle (anim: ActiveAnimation) (now: float) : Style option =
         if totalIter >= maxIter then
             match anim.FillMode with
             | AnimationForwards | AnimationBoth ->
-                Some (snd (List.last anim.Keyframes))
+                Some (snd (listLast anim.Keyframes))
             | _ -> None
         else
             let frac = totalIter - floor totalIter
@@ -491,7 +500,7 @@ let scrollAnimatedStyle (anim: ActiveAnimation) (progress: float) : Style =
         if raw.IsEmpty then [(0.0, baseS); (100.0, baseS)]
         else
             let withStart = if fst (List.head raw) > 0.0 then (0.0, baseS) :: raw else raw
-            if fst (List.last withStart) < 100.0 then withStart @ [(100.0, baseS)] else withStart
+            if fst (listLast withStart) < 100.0 then withStart @ [(100.0, baseS)] else withStart
     let pct0 = progress * 100.0
     let pct =
         match anim.Direction with
@@ -505,16 +514,18 @@ let scrollAnimatedStyle (anim: ActiveAnimation) (progress: float) : Style =
     // A keyframe value that resolves to None (e.g. transparent background) still
     // overrides the base — that's why we key off declared property names, not
     // whether the resolved option is Some.
-    let pick prop sel = if anim.AnimatedProps.Contains prop then sel interp else sel baseS
+    let pick prop sel = if Set.contains prop anim.AnimatedProps then sel interp else sel baseS
     { baseS with
         BackgroundColor = pick "background-color" (fun s -> s.BackgroundColor)
+        Color = pick "color" (fun s -> s.Color)
         Opacity = pick "opacity" (fun s -> s.Opacity)
         Transform = pick "transform" (fun s -> s.Transform)
         Filter = pick "filter" (fun s -> s.Filter)
         BackdropFilter = pick "backdrop-filter" (fun s -> s.BackdropFilter)
         Width = pick "width" (fun s -> s.Width)
         Height = pick "height" (fun s -> s.Height)
-        BorderRadius = pick "border-radius" (fun s -> s.BorderRadius) }
+        BorderRadius = pick "border-radius" (fun s -> s.BorderRadius)
+        Visibility = pick "visibility" (fun s -> s.Visibility) }
 
 /// Build style overrides map from active animations and transitions.
 /// scrollCtx resolves scroll/view-driven animations (animation-timeline).
