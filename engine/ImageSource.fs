@@ -374,7 +374,7 @@ module ImageSource =
         | "image/jpeg" | "image/jpg" | "image/pjpeg"
         | "image/gif" | "image/bmp" | "image/x-ms-bmp"
         | "image/x-icon" | "image/vnd.microsoft.icon" | "image/ico"
-        | "image/webp" | "image/avif" | "image/svg+xml" -> true
+        | "image/webp" | "image/avif" | "image/jxl" | "image/svg+xml" -> true
         | _ -> false
 
     /// The candidate for a device pixel ratio: the first of the lowest density that is at least

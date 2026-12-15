@@ -5511,14 +5511,40 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         match decl.Value with
         | Keyword "none" -> [{ decl with Property = "animation-name"; Value = Keyword "none" }]
         | Keyword s ->
-            let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+            let splitTopLevelSpaces (text: string) =
+                let tokens = ResizeArray<string>()
+                let mutable depth = 0
+                let mutable tokenStart = -1
+                for i = 0 to text.Length - 1 do
+                    let ch = text.[i]
+                    if ch = '(' then
+                        if tokenStart < 0 then tokenStart <- i
+                        depth <- depth + 1
+                    elif ch = ')' then
+                        if tokenStart < 0 then tokenStart <- i
+                        if depth > 0 then depth <- depth - 1
+                    elif (ch = ' ' || ch = '\t' || ch = '\r' || ch = '\n') && depth = 0 then
+                        if tokenStart >= 0 then
+                            tokens.Add(text.Substring(tokenStart, i - tokenStart))
+                            tokenStart <- -1
+                    else
+                        if tokenStart < 0 then tokenStart <- i
+                if tokenStart >= 0 then
+                    tokens.Add(text.Substring(tokenStart, text.Length - tokenStart))
+                tokens.ToArray()
+            let parts = splitTopLevelSpaces s
             let isDuration (p: string) =
                 if p.EndsWith("ms") then
                     match System.Double.TryParse(p.Substring(0, p.Length - 2)) with (true, _) -> true | _ -> false
                 elif p.EndsWith("s") then
                     match System.Double.TryParse(p.Substring(0, p.Length - 1)) with (true, _) -> true | _ -> false
                 else false
-            let isTimingFn (p: string) = List.contains p ["ease"; "linear"; "ease-in"; "ease-out"; "ease-in-out"]
+            let isTimingFn (p: string) =
+                let low = p.ToLowerInvariant()
+                List.contains low ["ease"; "linear"; "ease-in"; "ease-out"; "ease-in-out"; "step-start"; "step-end"]
+                || (low.StartsWith("cubic-bezier(") && low.EndsWith(")"))
+                || (low.StartsWith("steps(") && low.EndsWith(")"))
+                || (low.StartsWith("linear(") && low.EndsWith(")"))
             let isDirection (p: string) = List.contains p ["normal"; "reverse"; "alternate"; "alternate-reverse"]
             let isFillMode (p: string) = List.contains p ["none"; "forwards"; "backwards"; "both"]
             let isPlayState (p: string) = p = "running" || p = "paused"

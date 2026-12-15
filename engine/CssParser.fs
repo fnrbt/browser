@@ -3534,6 +3534,7 @@ let private tryLinearDirectionFromComponents values =
 
 let private lengthPxFromComponent value =
     match value with
+    | CvNumber (0.0, _) -> Some 0.0
     | CvDimension (n, _, unit) ->
         match unit.ToLowerInvariant() with
         | "px" -> Some n

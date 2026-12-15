@@ -575,7 +575,6 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
             push (ScrollGroup (StickyLayer (baseX, baseY, boxW, boxH, leftOpt, rightOpt, topOpt, bottomOpt, containingBlock, portX, portY, portW, portH), cmds))
         | Rotate angle ->
             transform (R.Matrix3x2.rotate (angle * System.Math.PI / 180.0))
-            transform (R.Matrix3x2.rotate (angle * System.Math.PI / 180.0))
         | Scale(sx, sy) ->
             transform (R.Matrix3x2.scale sx sy)
         | Skew(_, _) -> ()

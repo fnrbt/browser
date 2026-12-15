@@ -81,29 +81,59 @@ let private midpointColor (a: Color) (b: Color) =
 
 let private resolveGradientColorStops (lineLength: float option) (stops: Browser.Style.GradientColorStop list) =
     let count = stops.Length
-    let resolved =
-        stops
-        |> List.mapi (fun i stop ->
-            let pos =
+    if count = 0 then []
+    else
+        let stopArr = Array.ofList stops
+        let positions = Array.create count None
+        for i = 0 to count - 1 do
+            let stop = stopArr.[i]
+            positions.[i] <-
                 match stop.Position, stop.PositionPx, lineLength with
-                | Some f, Some px, Some len when len > 0.0 -> f + px / len
-                | Some f, _, _ -> f
-                | None, Some px, Some len when len > 0.0 -> px / len
-                | None, _, _ -> float i / float (max 1 (count - 1))
-            (pos, stop.Color, stop.InterpolationHint))
-    let expanded = ResizeArray<float * Color>()
-    for i in 0 .. resolved.Length - 1 do
-        let (pos, color, hint) = resolved.[i]
-        expanded.Add(pos, color)
-        match hint with
-        | Some h when i + 1 < resolved.Length ->
-            let (nextPos, nextColor, _) = resolved.[i + 1]
-            let lo = min pos nextPos
-            let hi = max pos nextPos
-            if h > lo && h < hi then
-                expanded.Add(h, midpointColor color nextColor)
-        | _ -> ()
-    expanded |> Seq.toList
+                | Some f, Some px, Some len when len > 0.0 -> Some (f + px / len)
+                | Some f, _, _ -> Some f
+                | None, Some px, Some len when len > 0.0 -> Some (px / len)
+                | None, _, _ ->
+                    if i = 0 then Some 0.0
+                    elif i = count - 1 then Some 1.0
+                    else None
+        let mutable hasMax = false
+        let mutable maxPos = 0.0
+        for i = 0 to count - 1 do
+            match positions.[i] with
+            | Some p ->
+                if hasMax && p < maxPos then
+                    positions.[i] <- Some maxPos
+                else
+                    hasMax <- true
+                    maxPos <- p
+            | None -> ()
+        for i = 1 to count - 2 do
+            if positions.[i].IsNone then
+                let mutable j = i + 1
+                while j < count - 1 && positions.[j].IsNone do
+                    j <- j + 1
+                let startPos = positions.[i - 1] |> Option.defaultValue 0.0
+                let endPos = positions.[j] |> Option.defaultValue 1.0
+                let span = float (j - (i - 1))
+                for k = i to j - 1 do
+                    positions.[k] <- Some (startPos + (endPos - startPos) * float (k - (i - 1)) / span)
+        let resolved =
+            Array.init count (fun i ->
+                let pos = positions.[i] |> Option.defaultValue (float i / float (max 1 (count - 1)))
+                (pos, stopArr.[i].Color, stopArr.[i].InterpolationHint))
+        let expanded = ResizeArray<float * Color>()
+        for i = 0 to resolved.Length - 1 do
+            let (pos, color, hint) = resolved.[i]
+            expanded.Add(pos, color)
+            match hint with
+            | Some h when i + 1 < resolved.Length ->
+                let (nextPos, nextColor, _) = resolved.[i + 1]
+                let lo = min pos nextPos
+                let hi = max pos nextPos
+                if h > lo && h < hi then
+                    expanded.Add(h, midpointColor color nextColor)
+            | _ -> ()
+        expanded |> Seq.toList
 
 /// Render SVG content at a given position/size (delegates to impl set later). The slot is filled
 /// by the module-level `do` at the end of this file; an empty slot means this file's
@@ -498,8 +528,10 @@ let private repeatNormalPositions start areaStart areaSize tileSize =
     else
         let areaEnd = areaStart + areaSize
         let mutable first = start
-        while first - tileSize >= areaStart do
+        while first > areaStart do
             first <- first - tileSize
+        while first + tileSize <= areaStart do
+            first <- first + tileSize
         let positions = ResizeArray<float>()
         let mutable cur = first
         while cur < areaEnd do
@@ -549,6 +581,7 @@ type SvgContext = {
     UseScope: SvgUseScope option
     ActiveUses: string list
     CurrentColor: Color option
+    InheritedFill: CssParser.Value option
     PatternContents: Map<string, MLayoutBox list>  // pattern children by id
     ViewportW: float  // current SVG viewport width (for <use> default sizing)
     ViewportH: float
@@ -560,6 +593,7 @@ let emptySvgCtx = {
     UseScope = None
     ActiveUses = []
     CurrentColor = None
+    InheritedFill = None
     PatternContents = Map.empty
     ViewportW = 0.0
     ViewportH = 0.0
@@ -581,15 +615,25 @@ let private svgColor (svgCtx: SvgContext) (box: MLayoutBox) value opacity =
         | _ -> Color.black
     if opacity = 1. then c else { c with A = byte (float c.A * opacity) }
 
-let private shapeFill box =
-    svgProperty box "fill" |> Option.defaultValue (CssParser.Color (0uy,0uy,0uy,255uy))
+let private isExplicitSvgFill (box: MLayoutBox) (v: CssParser.Value) =
+    match v with
+    | CssParser.Color (0uy, 0uy, 0uy, 255uy) -> box.attrs.ContainsKey "fill"
+    | _ -> true
+
+let private shapeFill (svgCtx: SvgContext) box =
+    match svgProperty box "fill", svgCtx.InheritedFill with
+    | Some v, Some inherited when not svgCtx.ActiveUses.IsEmpty && not (isExplicitSvgFill box v) ->
+        inherited
+    | Some v, _ -> v
+    | None, Some inherited -> inherited
+    | None, None -> CssParser.Color (0uy, 0uy, 0uy, 255uy)
 
 let private isNoPaint = function
     | CssParser.Keyword s -> s.Equals("none", StringComparison.OrdinalIgnoreCase)
     | _ -> false
 
 let private beginFill (ops: ResizeArray<DrawOp>) (svgCtx: SvgContext) box =
-    let fill = shapeFill box
+    let fill = shapeFill svgCtx box
     if isNoPaint fill then false else
     ops.Add(SetFillColor (svgColor svgCtx box fill (svgOpacity box "fill-opacity")))
     true
@@ -1586,56 +1630,110 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             | Browser.ResourceStore.ImageReady bitmap ->
                 placeTiles (float bitmap.W) (float bitmap.H) (fun tx ty tw th -> ops.Add(DrawImage(tx, ty, tw, th, bitmap)))
             | Browser.ResourceStore.ImagePending | Browser.ResourceStore.ImageFailed _ -> ()
-        let emitGradientLayer gradient =
-            match gradient with
-            | Style.LinearGradient (dir, stops, repeating) ->
-                let angle = match dir with
-                            | Style.ToTop -> 0.0
-                            | Style.ToBottom -> 180.0
-                            | Style.ToLeft -> 270.0
-                            | Style.ToRight -> 90.0
-                            | Style.ToTopLeft -> 315.0
-                            | Style.ToTopRight -> 45.0
-                            | Style.ToBottomLeft -> 225.0
-                            | Style.ToBottomRight -> 135.0
-                            | Style.Angle deg -> deg
-                // CSS gradient-line length for this angle (0deg = "to top",
-                // increasing clockwise): |W·sin α| + |H·cos α|. Length-positioned
-                // stops are a fraction of that line.
-                let lineLen =
-                    let rad = angle * System.Math.PI / 180.0
-                    abs (box.width * sin rad) + abs (bgH * cos rad)
-                let colorStops = resolveGradientColorStops (Some lineLen) stops
-                ops.Add(FillLinearGradient(x, bgY, box.width, bgH, angle, colorStops, bgRadius, repeating))
-            | Style.RadialGradient (_shape, size, position, radiusPx, stops, repeating) ->
-                let (atXpct, atYpct) = position |> Option.defaultValue (50.0, 50.0)
-                let cx = x + box.width * atXpct / 100.0
-                let cy = bgY + bgH * atYpct / 100.0
-                let r =
-                    match radiusPx with
-                    | Some rp -> rp
-                    | None ->
-                        // Distances from the gradient center to the box sides.
-                        let dl = abs (cx - x)
-                        let dr = abs ((x + box.width) - cx)
-                        let dt = abs (cy - bgY)
-                        let db = abs ((bgY + bgH) - cy)
-                        match size with
-                        | Style.ClosestSide -> List.min [dl; dr; dt; db]
-                        | Style.FarthestSide -> List.max [dl; dr; dt; db]
-                        | Style.ClosestCorner ->
-                            let mx = min dl dr
-                            let my = min dt db
-                            sqrt (mx * mx + my * my)
-                        | Style.FarthestCorner ->
-                            let mx = max dl dr
-                            let my = max dt db
-                            sqrt (mx * mx + my * my)
-                let colorStops = resolveGradientColorStops None stops
-                ops.Add(FillRadialGradient(x, bgY, box.width, bgH, cx, cy, max 0.0 r, colorStops, bgRadius, repeating))
-            | Style.ConicGradient (fromAngle, atX, atY, stops, repeating) ->
-                let colorStops = resolveGradientColorStops None stops
-                ops.Add(FillConicGradient(x, bgY, box.width, bgH, fromAngle, atX, atY, colorStops, bgRadius, repeating))
+        let emitGradientLayer layerIdx gradient =
+            let paintGradientRect (tx: float) (ty: float) (tw: float) (th: float) =
+                let tileRadius =
+                    if abs (tx - x) < 0.5 && abs (ty - bgY) < 0.5 && abs (tw - box.width) < 0.5 && abs (th - bgH) < 0.5 then bgRadius
+                    else None
+                match gradient with
+                | Style.LinearGradient (dir, stops, repeating) ->
+                    let angle = match dir with
+                                | Style.ToTop -> 0.0
+                                | Style.ToBottom -> 180.0
+                                | Style.ToLeft -> 270.0
+                                | Style.ToRight -> 90.0
+                                | Style.ToTopLeft -> 315.0
+                                | Style.ToTopRight -> 45.0
+                                | Style.ToBottomLeft -> 225.0
+                                | Style.ToBottomRight -> 135.0
+                                | Style.Angle deg -> deg
+                    // CSS gradient-line length for this angle (0deg = "to top",
+                    // increasing clockwise): |W·sin α| + |H·cos α|. Length-positioned
+                    // stops are a fraction of that line.
+                    let lineLen =
+                        let rad = angle * System.Math.PI / 180.0
+                        abs (tw * sin rad) + abs (th * cos rad)
+                    let colorStops = resolveGradientColorStops (Some lineLen) stops
+                    ops.Add(FillLinearGradient(tx, ty, tw, th, angle, colorStops, tileRadius, repeating))
+                | Style.RadialGradient (_shape, size, position, radiusPx, stops, repeating) ->
+                    let (atXpct, atYpct) = position |> Option.defaultValue (50.0, 50.0)
+                    let cx = tx + tw * atXpct / 100.0
+                    let cy = ty + th * atYpct / 100.0
+                    let r =
+                        match radiusPx with
+                        | Some rp -> rp
+                        | None ->
+                            // Distances from the gradient center to the box sides.
+                            let dl = abs (cx - tx)
+                            let dr = abs ((tx + tw) - cx)
+                            let dt = abs (cy - ty)
+                            let db = abs ((ty + th) - cy)
+                            match size with
+                            | Style.ClosestSide -> List.min [dl; dr; dt; db]
+                            | Style.FarthestSide -> List.max [dl; dr; dt; db]
+                            | Style.ClosestCorner ->
+                                let mx = min dl dr
+                                let my = min dt db
+                                sqrt (mx * mx + my * my)
+                            | Style.FarthestCorner ->
+                                let mx = max dl dr
+                                let my = max dt db
+                                sqrt (mx * mx + my * my)
+                    let colorStops = resolveGradientColorStops None stops
+                    ops.Add(FillRadialGradient(tx, ty, tw, th, cx, cy, max 0.0 r, colorStops, tileRadius, repeating))
+                | Style.ConicGradient (fromAngle, atX, atY, stops, repeating) ->
+                    let colorStops = resolveGradientColorStops None stops
+                    ops.Add(FillConicGradient(tx, ty, tw, th, fromAngle, atX, atY, colorStops, tileRadius, repeating))
+            let layerPosition = layerPositionFor layerIdx
+            let layerPositionValue = layerPositionValueFor layerIdx
+            let layerSize = layerSizeFor layerIdx
+            let layerRepeat = layerRepeatFor layerIdx
+            let layerOrigin = layerOriginFor layerIdx
+            let isDefaultPlacement =
+                match layerSize with
+                | None | Some Style.AutoSize | Some Style.Cover | Some Style.Contain -> true
+                | _ -> false
+            if isDefaultPlacement
+               && layerPosition.IsNone
+               && layerPositionValue.IsNone
+               && layerOrigin = Style.ClipPaddingBox
+               && style.BackgroundAttachment <> Some Style.AttachFixed then
+                paintGradientRect x bgY box.width bgH
+            else
+                let (ox, oy, ow, oh) =
+                    match style.BackgroundAttachment with
+                    | Some Style.AttachFixed when viewportPaintContext.ViewportWidth > 0.0 && viewportPaintContext.ViewportHeight > 0.0 ->
+                        usedScrollDependentBackground <- true
+                        (viewportPaintContext.ScrollX,
+                         viewportPaintContext.ScrollY,
+                         viewportPaintContext.ViewportWidth,
+                         viewportPaintContext.ViewportHeight)
+                    | _ -> getBackgroundOriginBoundsForOrigin layerOrigin x bgY box.width bgH style
+                let resolveGradAxis axis basis =
+                    match axis with
+                    | Style.SizeAuto -> basis
+                    | Style.SizePx px -> max 0.0 px
+                    | Style.SizePercent pct -> max 0.0 (basis * pct / 100.0)
+                    | Style.SizeCalc expr ->
+                        match Units.evalCalcTypedWithPercentageBase (Some basis) Units.Context.defaults expr with
+                        | Some (px, Units.CalcLengthPercentageValue) -> max 0.0 px
+                        | _ -> basis
+                let (finalW, finalH) =
+                    match layerSize with
+                    | Some (Style.ExplicitSize (wAxis, hAxis)) -> (resolveGradAxis wAxis ow, resolveGradAxis hAxis oh)
+                    | _ -> (ow, oh)
+                if finalW > 0.0 && finalH > 0.0 then
+                    let (posX, posY) =
+                        match layerPositionValue with
+                        | Some _ -> calculateBackgroundPositionValue layerPositionValue ox oy ow oh finalW finalH
+                        | None -> calculateBackgroundPosition layerPosition ox oy ow oh finalW finalH
+                    let tiles = planBackgroundTiles layerRepeat x bgY box.width bgH posX posY finalW finalH
+                    let mutable drawn = 0
+                    for tileY in tiles.Ys do
+                        for tileX in tiles.Xs do
+                            if drawn < 256 then
+                                drawn <- drawn + 1
+                                paintGradientRect tileX tileY tiles.TileWidth tiles.TileHeight
         let withBackgroundLayerClip layerIdx paintLayer =
             if layerClipFor layerIdx = Style.ClipText then
                 if not textMaskOps.IsEmpty then
@@ -1652,13 +1750,13 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 withBackgroundLayerClip layerIdx (fun () ->
                     match layer with
                     | Style.BackgroundUrl url -> emitImageLayer layerIdx url
-                    | Style.BackgroundGradient gradient -> emitGradientLayer gradient)
+                    | Style.BackgroundGradient gradient -> emitGradientLayer layerIdx gradient)
         | [] ->
             // Back-compat path for callers that still populate only the legacy split fields.
             for (layerIdx, url) in List.rev (List.mapi (fun i u -> (i, u)) bgImageLayers) do
                 withBackgroundLayerClip layerIdx (fun () -> emitImageLayer layerIdx url)
-            for gradient in List.rev style.BackgroundGradients do
-                withBackgroundLayerClip 0 (fun () -> emitGradientLayer gradient)
+            for (layerIdx, gradient) in List.rev (List.mapi (fun i g -> (i, g)) style.BackgroundGradients) do
+                withBackgroundLayerClip layerIdx (fun () -> emitGradientLayer layerIdx gradient)
 
         paintBoxShadows true
 
@@ -2488,7 +2586,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
         | "path", _ ->
             match box.attrs.TryFind "d" with
             | Some pathData ->
-                let fill = shapeFill box
+                let fill = shapeFill svgCtx box
                 let fillOpacity = svgOpacity box "fill-opacity"
                 let fillRule =
                     match svgProperty box "fill-rule" with
@@ -2589,7 +2687,11 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                     | Some t -> for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
                     | None -> ()
                     ops.Add(Translate(ux, uy))
-                    let instance = { svgCtx with ActiveUses = refId :: svgCtx.ActiveUses; CurrentColor = Some style.Color }
+                    let useFill =
+                        match svgProperty box "fill" with
+                        | Some v when isExplicitSvgFill box v -> Some v
+                        | v -> svgCtx.InheritedFill |> Option.orElse v
+                    let instance = { svgCtx with ActiveUses = refId :: svgCtx.ActiveUses; CurrentColor = Some style.Color; InheritedFill = useFill }
                     match target.tag with
                     | "symbol" ->
                         // A symbol supplies a viewport, but is not itself painted.
@@ -2658,35 +2760,6 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                     | _ -> None
                 | None -> None
             if isTextLike then
-                // Draw input border when non-zero, or fallback border when border-style was not declared
-                let hasDeclaredBorderStyle =
-                    Map.containsKey "border-top-style" box.computed
-                    || Map.containsKey "border-right-style" box.computed
-                    || Map.containsKey "border-bottom-style" box.computed
-                    || Map.containsKey "border-left-style" box.computed
-                let bw = formBorderWidth (if hasDeclaredBorderStyle then 0.0 else 1.0)
-                if bw > 0.0 then
-                    let bc = formBorderColor (Color.rgb 169uy 169uy 169uy)
-                    ops.Add(SetStrokeColor bc)
-                    ops.Add(SetLineWidth bw)
-                    match getCornerRadii style with
-                    | Some (tl, _, _, _) -> ops.Add(StrokeRoundRect(x, y, box.width, box.height, tl))
-                    | None -> ops.Add(StrokeRect(x, y, box.width, box.height))
-                // Background: paint fallback white only if background-color was not declared
-                let bgOpt =
-                    match style.BackgroundColor with
-                    | Some bg -> Some bg
-                    | None ->
-                        if Map.containsKey "background-color" box.computed then None
-                        else Some Color.white
-                match bgOpt with
-                | Some bg ->
-                    ops.Add(SetFillColor bg)
-                    let inset = if bw > 0.0 then max 1.0 bw else 0.0
-                    match getCornerRadii style with
-                    | Some (tl, _, _, _) -> ops.Add(FillRoundRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset, max 0.0 (tl - inset)))
-                    | None -> ops.Add(FillRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset))
-                | None -> ()
                 // Get value (from formValues or from attribute)
                 let value =
                     match Map.tryFind box.nodeId formValues with
@@ -2710,16 +2783,17 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                     else style.PlaceholderColor |> Option.defaultValue (Color.rgb 169uy 169uy 169uy)
                 let padLeft = style.BoxModel.Padding.Left
                 let padRight = style.BoxModel.Padding.Right
-                let insetBorder = if bw > 0.0 then bw else 0.0
-                let textX = x + insetBorder + (if padLeft > 0.0 then padLeft else 4.0)
+                let insetLeft = max 0.0 style.BoxModel.Border.Left.Width
+                let insetRight = max 0.0 style.BoxModel.Border.Right.Width
+                let textX = x + insetLeft + (if padLeft > 0.0 then padLeft else 4.0)
                 let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
                 let fontWeight = fontWeightToInt style.FontWeight
                 let fontItalic = fontStyleToItalic style.FontStyle
                 let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily
                 ops.Add(SetFillColor textColor)
                 // Clip text to input bounds
-                let clipL = x + insetBorder
-                let clipW = max 0.0 (box.width - 2.0 * insetBorder - padRight)
+                let clipL = x + insetLeft
+                let clipW = max 0.0 (box.width - insetLeft - insetRight - padRight)
                 ops.Add(SaveClip(clipL, y, clipW, box.height))
                 emitShapedText ops (displayOrder style displayText) textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
                 ops.Add(RestoreClip)
@@ -3276,6 +3350,10 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             let defs = collectDefs box
             let scope = if svgCtx.InViewport then svgCtx.UseScope else Some { Root = box; Parent = svgCtx.UseScope; ById = None }
             let patternContents = collectPatternContents box
+            let svgFill =
+                match svgProperty box "fill" with
+                | Some v when isExplicitSvgFill box v -> Some v
+                | v -> svgCtx.InheritedFill |> Option.orElse v
             { svgCtx with
                 Defs =
                     { svgCtx.Defs with
@@ -3286,10 +3364,17 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                         Masks = Map.fold (fun m k v -> Map.add k v m) svgCtx.Defs.Masks defs.Masks
                         Filters = Map.fold (fun m k v -> Map.add k v m) svgCtx.Defs.Filters defs.Filters }
                 UseScope = scope
+                CurrentColor = Some box.style.Color
+                InheritedFill = svgFill
                 PatternContents = Map.fold (fun m k v -> Map.add k v m) svgCtx.PatternContents patternContents
                 InViewport = true; ViewportW = childViewportW; ViewportH = childViewportH }
         elif box.tag = "foreignObject" then { svgCtx with InViewport = false }
-        else svgCtx
+        else
+            if svgCtx.InViewport then
+                match svgProperty box "fill" with
+                | Some v when isExplicitSvgFill box v -> { svgCtx with InheritedFill = Some v }
+                | _ -> svgCtx
+            else svgCtx
 
     // Handle <math> MathML content (paint all math children internally)
     let mathHandled =

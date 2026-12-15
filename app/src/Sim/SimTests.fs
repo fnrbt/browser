@@ -895,14 +895,15 @@ let private testResponsiveSelection () =
         let nosizes = pickImg (responsiveEnv 700.0 1.0) [ "srcset", "a.jpg 480w, b.jpg 800w, c.jpg 1600w" ] []
         (narrow = Some "a.jpg" && wide = Some "b.jpg" && wide2 = Some "c.jpg" && vw = Some "b.jpg" && nosizes = Some "b.jpg"),
         sprintf "%A %A %A %A %A" narrow wide wide2 vw nosizes)
-    test "picture: unsupported JXL source, then WebP, then img fallback picks WebP (and AVIF picks AVIF)" (fun () ->
+    test "picture: unsupported HEIC source, then WebP, then img fallback picks WebP (and AVIF/JXL pick themselves)" (fun () ->
         let env = responsiveEnv 800.0 1.0
-        let sources = [ [ "type", "image/jxl"; "srcset", "a.jxl" ]; [ "type", "image/webp"; "srcset", "a.webp" ] ]
+        let sources = [ [ "type", "image/heic"; "srcset", "a.heic" ]; [ "type", "image/webp"; "srcset", "a.webp" ] ]
         let img = [ "src", "a.jpg" ]
         let r = pickImg env img sources
         let onlyAvif = pickImg env img [ [ "type", "image/avif"; "srcset", "a.avif" ] ]
-        let jxl = pickImg env img [ [ "type", "image/jxl"; "srcset", "a.jxl" ] ]
-        (r = Some "a.webp" && onlyAvif = Some "a.avif" && jxl = Some "a.jpg"), sprintf "%A %A %A" r onlyAvif jxl)
+        let onlyJxl = pickImg env img [ [ "type", "image/jxl"; "srcset", "a.jxl" ] ]
+        let heic = pickImg env img [ [ "type", "image/heic"; "srcset", "a.heic" ] ]
+        (r = Some "a.webp" && onlyAvif = Some "a.avif" && onlyJxl = Some "a.jxl" && heic = Some "a.jpg"), sprintf "%A %A %A %A" r onlyAvif onlyJxl heic)
     test "picture: media-conditioned sources" (fun () ->
         let sources = [ [ "media", "(min-width: 1000px)"; "srcset", "wide.jpg" ]; [ "media", "(min-width: 600px)"; "srcset", "mid.jpg" ] ]
         let img = [ "src", "small.jpg" ]
@@ -930,7 +931,8 @@ let private testResponsiveSelection () =
         let t =
             Browser.ImageSource.isSupportedImageType "image/webp; q=1"
             && Browser.ImageSource.isSupportedImageType "image/avif"
-            && not (Browser.ImageSource.isSupportedImageType "image/jxl")
+            && Browser.ImageSource.isSupportedImageType "image/jxl"
+            && not (Browser.ImageSource.isSupportedImageType "image/heic")
         (v1 = 300.0 && v2 = 640.0 && v3 = 608.0 && v4 = 200.0 && t), sprintf "%f %f %f %f %b" v1 v2 v3 v4 t)
 
 /// A resource store in which the host has delivered decoded images of these sizes, for `f`.
@@ -984,8 +986,8 @@ let private testResponsiveLayout () =
             finally
                 Browser.ImageSource.setDevicePixelRatio 1.0))
     test "layout: <picture> intrinsic size follows the selected source" (fun () ->
-        withDeliveredImages [ "a.webp", 120, 60; "a.jpg", 40, 20; "a.jxl", 999, 999 ] (fun () ->
-            let html = """<html><body><picture><source type="image/jxl" srcset="a.jxl"><source type="image/webp" srcset="a.webp"><img src="a.jpg"></picture></body></html>"""
+        withDeliveredImages [ "a.webp", 120, 60; "a.jpg", 40, 20; "a.heic", 999, 999 ] (fun () ->
+            let html = """<html><body><picture><source type="image/heic" srcset="a.heic"><source type="image/webp" srcset="a.webp"><img src="a.jpg"></picture></body></html>"""
             let dom = Browser.HtmlParser.parse html
             let factory = Browser.MutableDom.createFactory()
             let root = Browser.MutableDom.fromDomNode factory dom
@@ -2170,7 +2172,7 @@ let private testGradientBarePercentageHint () =
     )
 
 let private testBrokenImageAltAndPictureFallbackPaint () =
-    test "img: unsupported JXL paints alt text, <picture> paints the img's JPEG, AVIF decodes" (fun () ->
+    test "img: unsupported HEIC paints alt text, <picture> paints the img's JPEG, AVIF decodes" (fun () ->
         let oldSyncMode = Browser.ImageLoader.syncMode
         try
             Browser.ImageLoader.syncMode <- true
@@ -2178,12 +2180,12 @@ let private testBrokenImageAltAndPictureFallbackPaint () =
             let fixture name = "file://" + System.IO.Path.Combine(System.AppContext.BaseDirectory, "test-images", name)
             let jpg = fixture "thumb-480x360.jpg"
             let avif = fixture "kimono.avif"
-            let brokenJxl = "data:image/jxl;base64,AAAA"
+            let brokenHeic = "data:image/heic;base64,AAAA"
             let html =
                 sprintf """<html><head><style>body { margin: 0; } img { display: block; }</style></head><body>
                     <img id="broken" src="%s" alt="kimono" width="120" height="40">
-                    <picture><source srcset="%s" type="image/jxl"><img id="pic" src="%s" width="48" height="36"></picture>
-                    </body></html>""" brokenJxl brokenJxl jpg
+                    <picture><source srcset="%s" type="image/heic"><img id="pic" src="%s" width="48" height="36"></picture>
+                    </body></html>""" brokenHeic brokenHeic jpg
             let dom = Browser.HtmlParser.parse html
             let factory = Browser.MutableDom.createFactory()
             let mutableRoot = Browser.MutableDom.fromDomNode factory dom
@@ -12525,6 +12527,97 @@ let private testBatch28LayoutAndAnimParity () =
             floatConstraintOk floatWrapOk floatStfOk gridSpanOk flexShrinkOk hiddenSvgOk forwards0Ok scrollVisOk
     )
 
+let private testBatch29VisualAndLayoutParity () =
+    test "Batch 29: flex calc/clamp, gradient 0 stop, anim cubic-bezier, float order, relayoutBlock, input UA, SVG currentColor, image/jxl" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText =
+            let css = Browser.CssParser.parse cssText
+            let dom = Browser.HtmlParser.parse htmlText
+            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) 400.0 300.0 css Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+            box
+
+        // 1. Flex row width: clamp(...) and calc(...)
+        let boxFlex = layoutHtml "body { margin: 0; } #row { display: flex; width: 400px; }" """<html><body><div id="row"><div id="f1" style="width:clamp(50px, 50%, 150px);height:10px"></div><div id="f2" style="width:calc(50% - 20px);height:10px"></div></div></body></html>"""
+        let flexCalcOk =
+            match findById "f1" boxFlex, findById "f2" boxFlex with
+            | Some b1, Some b2 -> abs (b1.width - 150.0) < 0.5 && abs (b2.width - 180.0) < 0.5
+            | _ -> false
+
+        // 2. Unitless 0 length stop in linear-gradient + inline BackgroundGradients preserved on flattenInlineContent
+        let boxGrad = layoutHtml "body { margin: 0; }" """<html><body><div id="host"><span id="gspan" style="background-image:linear-gradient(to right, rgb(255,0,0) 0, rgb(0,0,255) 100px)">hi</span></div></body></html>"""
+        let gradOk =
+            match findById "gspan" boxGrad with
+            | Some b -> not b.style.BackgroundGradients.IsEmpty
+            | None -> false
+
+        // 3. animation shorthand with cubic-bezier(...)
+        let boxAnim = layoutHtml "body { margin: 0; }" """<html><body><div id="anim" style="animation: 2s cubic-bezier(0.25, 0.1, 0.25, 1) forwards slideIn"></div></body></html>"""
+        let animOk =
+            match findById "anim" boxAnim with
+            | Some b ->
+                b.computed.TryFind "animation-name" = Some (Browser.CssParser.Keyword "slideIn")
+                && b.computed.TryFind "animation-timing-function" = Some (Browser.CssParser.Keyword "cubic-bezier(0.25, 0.1, 0.25, 1)")
+            | None -> false
+
+        // 4. Full-width float following inline content preserves DOM order
+        let boxFig = layoutHtml "body { margin: 0; }" """<html><body><div id="fig" style="width:200px"><img id="im" width="100" height="50"><div id="cap" style="float:left;width:100%;height:20px">cap</div></div></body></html>"""
+        let figOrderOk =
+            match findById "im" boxFig, findById "cap" boxFig with
+            | Some im, Some cap -> cap.y >= im.y + im.height - 0.5
+            | _ -> false
+
+        // 5. relayoutBlock mixed inline run stays single-row and collapses margins without double-counting
+        let boxTbl = layoutHtml "body { margin: 0; } p { margin: 10px 0; }" """<html><body><table style="width:300px"><tr><td id="nav"><div style="height:2px"></div><span id="s1" style="background:#eee">Home</span> <span id="s2" style="background:#eee">New</span></td></tr><tr><td><div id="wrap"><p id="p1">One</p><p id="p2">Two</p></div></td></tr></table></body></html>"""
+        let tblOk =
+            match findById "s1" boxTbl, findById "s2" boxTbl, findById "wrap" boxTbl, findById "p1" boxTbl, findById "p2" boxTbl with
+            | Some s1, Some s2, Some wrap, Some p1, Some p2 ->
+                abs (s1.y - s2.y) < 1.0
+                && abs p1.y < 0.5
+                && abs ((p2.y - (p1.y + p1.height)) - 10.0) < 0.5
+                && abs (wrap.height - (p2.y + p2.height)) < 0.5
+            | _ -> false
+
+        // 6. Text <input> gets white background & 1px border via UA CSS
+        let boxInput = layoutHtml (Browser.UserAgentCss.css + "\nbody { margin: 0; }") """<html><body><input id="inp" type="text"></body></html>"""
+        let inputOk =
+            match findById "inp" boxInput with
+            | Some inp ->
+                (match inp.style.BackgroundColor with Some bg -> bg.R = 255uy && bg.G = 255uy && bg.B = 255uy | None -> false)
+                && abs (inp.style.BoxModel.Border.Top.Width - 1.0) < 0.1
+            | None -> false
+
+        // 7. <svg fill="currentColor"><use href="..."/></svg> inherits currentColor onto <path>
+        let boxSvg = layoutHtml "body { margin: 0; }" """<html><body><svg style="display:none"><symbol id="b29s" viewBox="0 0 10 10"><path d="M0 0 L10 0 L10 10 Z"/></symbol></svg><svg style="color:rgb(12, 34, 56)" fill="currentColor" width="10" height="10"><use href="#b29s" width="10" height="10"/></svg></body></html>"""
+        let opsSvg = Browser.Paint.paintBox 0.0 0.0 boxSvg
+        let svgFillOk =
+            opsSvg |> List.exists (function Browser.DrawOp.SetFillColor c -> c.R = 12uy && c.G = 34uy && c.B = 56uy | _ -> false)
+
+        // 8. image/jxl recognized as supported image MIME type
+        let jxlMimeOk = Browser.ImageSource.isSupportedImageType "image/jxl"
+
+        // 9. Gradient honors background-size / background-position / background-repeat
+        let boxGradSized = layoutHtml "body { margin: 0; }" """<html><body><span style="display:inline-block;width:80px;height:20px;background-image:linear-gradient(to right, rgb(255,0,0) 0, rgb(255,0,0) 100%);background-size:100% 1px;background-position:0 100%;background-repeat:no-repeat">hi</span></body></html>"""
+        let opsGradSized = Browser.Paint.paintBox 0.0 0.0 boxGradSized
+        let gradSizeOk =
+            opsGradSized |> List.exists (function Browser.DrawOp.FillLinearGradient(_, gy, gw, gh, _, _, _, _) -> abs (gw - 80.0) < 0.5 && abs (gh - 1.0) < 0.1 && gy >= 18.5 | _ -> false)
+
+        // 10. CSS Images 3 §3.4.3 color-stop fixup clamps out-of-order stop 0 up to preceding stop
+        let boxStopFixup = layoutHtml "body { margin: 0; }" """<html><body><span style="display:inline-block;width:80px;height:20px;background-image:linear-gradient(180deg, transparent calc(100% - 1px), rgb(255,0,0) 0)">hi</span></body></html>"""
+        let opsStopFixup = Browser.Paint.paintBox 0.0 0.0 boxStopFixup
+        let stopFixupOk =
+            opsStopFixup |> List.exists (function
+                | Browser.DrawOp.FillLinearGradient(_, _, _, _, _, stops, _, _) ->
+                    stops.Length = 2 && abs (fst stops.[0] - 0.95) < 0.01 && abs (fst stops.[1] - 0.95) < 0.01
+                | _ -> false)
+
+        let ok = flexCalcOk && gradOk && animOk && figOrderOk && tblOk && inputOk && svgFillOk && jxlMimeOk && gradSizeOk && stopFixupOk
+        ok, sprintf "flexCalc=%b grad=%b anim=%b figOrder=%b tbl=%b input=%b svgFill=%b jxl=%b gradSize=%b stopFixup=%b"
+            flexCalcOk gradOk animOk figOrderOk tblOk inputOk svgFillOk jxlMimeOk gradSizeOk stopFixupOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -13014,6 +13107,7 @@ let runAll () =
     testBatch26VisualAndCssParity()
     testBatch27VisualAndCssParity()
     testBatch28LayoutAndAnimParity()
+    testBatch29VisualAndLayoutParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

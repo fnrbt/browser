@@ -1189,7 +1189,7 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
             // here already); it is Some 0.0 on every element, so counting it kept every span and
             // link as one box: Wikipedia's citation notice, a span with a <br>, was laid out as a
             // block of its own and its links lost the words they wrapped.
-            let hasBoxDecoration = child.style.BackgroundColor.IsSome || hasBorder || child.style.BackgroundImage.IsSome
+            let hasBoxDecoration = child.style.BackgroundColor.IsSome || hasBorder || child.style.BackgroundImage.IsSome || not child.style.BackgroundGradients.IsEmpty || not child.style.BackgroundLayers.IsEmpty
             let isPreFormatted = match child.style.WhiteSpace with Some "pre" | Some "pre-wrap" | Some "pre-line" | Some "break-spaces" -> true | _ -> false
             let keepDecoration =
                 hasBoxDecoration &&
@@ -4334,6 +4334,13 @@ let rec private layoutNodeInContext canonical projection
                             match item.computed |> Map.tryFind "width" with
                             | Some (Length (pct, "%")) ->
                                 Some (flexBorderBox true item (pct / 100.0 * containerMainSize))
+                            | Some (Calc _ as value) ->
+                                let itemCtx =
+                                    { childCtx with
+                                        FontSize = item.style.FontSize
+                                        LineHeight = item.style.FontSize * (item.style.LineHeight |> Option.defaultValue 1.15) }
+                                Units.resolveWithPercentageBase (Some containerMainSize) itemCtx value
+                                |> Option.map (fun px -> flexBorderBox true item (max 0.0 px))
                             | _ -> None
                     let mainEdges = flexMainEdges isRow
                     let outerMainSize = flexBorderBox isRow
@@ -5802,11 +5809,71 @@ let rec private layoutNodeInContext canonical projection
                                 { cell with width = newWidth; children = positionedItems |> List.ofSeq; height = maxH + cellPad.Bottom }
                             else
                                 // Block children: adjust positions, widths, and re-layout content
-                                let rec relayoutBlock (block: MLayoutBox) (newW: float) : MLayoutBox =
+                                let rec relayoutMixedChildren
+                                    (parentStyle: Style.Style)
+                                    (isCellRoot: bool)
+                                    (children: MLayoutBox list)
+                                    (availW: float)
+                                    (inset: BoxModel.Sides<float>)
+                                    : MLayoutBox list * float =
+                                    let textAlign = parseTextAlignDir parentStyle.TextAlign (parentStyle.Direction = Some "rtl")
+                                    let textAlignLast = TextLayout.parseTextAlignLastDir parentStyle.TextAlignLast (parentStyle.Direction = Some "rtl")
+                                    let parentCollapsesTop =
+                                        not isCellRoot && canCollapseTopMargin parentStyle.BoxModel.Padding parentStyle.BoxModel.Border parentStyle
+                                    let parentCollapsesBottom =
+                                        not isCellRoot && canCollapseBottomMargin parentStyle.BoxModel.Padding parentStyle.BoxModel.Border parentStyle
+                                    let positioned = ResizeArray<MLayoutBox>()
+                                    let inlineRun = ResizeArray<MLayoutBox>()
+                                    let mutable y = inset.Top
+                                    let mutable isFirstFlow = true
+                                    let mutable prevMarginBottom = 0.0
+                                    let flushInlineRun () =
+                                        if inlineRun |> Seq.exists (fun c -> not (isWhitespaceOnly c)) then
+                                            if not isFirstFlow then
+                                                y <- y + prevMarginBottom
+                                            let flatRun = flattenInlineContent (inlineRun |> List.ofSeq)
+                                            let inlinePad = { BoxModel.Sides.Top = 0.0; Bottom = 0.0; Left = inset.Left; Right = inset.Right }
+                                            let (_, rh, items) = layoutInlineFormattingContextWithLast flatRun availW inlinePad textAlign textAlignLast
+                                            for item in items do
+                                                positioned.Add({ item with y = item.y + y })
+                                            y <- y + rh
+                                            isFirstFlow <- false
+                                            prevMarginBottom <- 0.0
+                                        inlineRun.Clear()
+                                    for child in children do
+                                        if isWhitespaceOnly child then
+                                            if inlineRun.Count > 0 then inlineRun.Add(child)
+                                        elif child.style.Position = Absolute || child.style.Position = Fixed then
+                                            flushInlineRun ()
+                                            positioned.Add(child)
+                                        elif isInlineLevel child && child.style.Float = FloatNone then
+                                            inlineRun.Add(child)
+                                        else
+                                            flushInlineRun ()
+                                            let chMargin = child.style.BoxModel.Margin
+                                            let childW =
+                                                match child.style.Display with
+                                                | Block when child.style.Width.IsNone -> max 0.0 (availW - chMargin.Left - chMargin.Right)
+                                                | Table | InlineTable when child.style.Width.IsNone -> min child.width availW
+                                                | _ -> child.width
+                                            let relaid = relayoutBlock child childW
+                                            let gap =
+                                                if isFirstFlow && parentCollapsesTop then 0.0
+                                                elif isFirstFlow then chMargin.Top
+                                                else collapseMargins prevMarginBottom chMargin.Top
+                                            y <- y + gap
+                                            positioned.Add({ relaid with x = inset.Left + chMargin.Left; y = y })
+                                            y <- y + relaid.height
+                                            prevMarginBottom <- chMargin.Bottom
+                                            isFirstFlow <- false
+                                    flushInlineRun ()
+                                    let contentEnd = if parentCollapsesBottom then y else y + prevMarginBottom
+                                    (positioned |> List.ofSeq, contentEnd + inset.Bottom)
+                                and relayoutBlock (block: MLayoutBox) (newW: float) : MLayoutBox =
                                     if abs (block.width - newW) < 0.5 then { block with width = newW }
                                     else
                                     let pad = block.style.BoxModel.Padding
-                                    let cw = newW - pad.Left - pad.Right
+                                    let cw = max 0.0 (newW - pad.Left - pad.Right)
                                     if hasOnlyInlineChildren block.children && not block.children.IsEmpty then
                                         let flatChildren = flattenInlineContent block.children
                                         let textAlign = parseTextAlignDir block.style.TextAlign (block.style.Direction = Some "rtl")
@@ -5814,36 +5881,10 @@ let rec private layoutNodeInContext canonical projection
                                         let (_, ch, newCh) = layoutInlineFormattingContextWithLast flatChildren cw pad textAlign textAlignLast
                                         { block with width = newW; children = newCh; height = ch }
                                     else
-                                        let mutable by = pad.Top
-                                        let newCh =
-                                            block.children |> List.map (fun ch ->
-                                                let chW =
-                                                    match ch.style.Display with
-                                                    | Block when ch.style.Width.IsNone -> cw
-                                                    | Table | InlineTable when ch.style.Width.IsNone -> min ch.width cw
-                                                    | _ -> ch.width
-                                                let relaid = relayoutBlock ch chW
-                                                let chMargin = ch.style.BoxModel.Margin
-                                                by <- by + chMargin.Top
-                                                let pos = { relaid with x = pad.Left; y = by }
-                                                by <- by + relaid.height + chMargin.Bottom
-                                                pos)
-                                        { block with width = newW; children = newCh; height = by + pad.Bottom }
-                                let mutable y = cellPad.Top
-                                let newChildren =
-                                    cell.children |> List.map (fun child ->
-                                        let childW =
-                                            match child.style.Display with
-                                            | Block when child.style.Width.IsNone -> contentWidth
-                                            | Table | InlineTable when child.style.Width.IsNone -> min child.width contentWidth
-                                            | _ -> child.width
-                                        let relaid = relayoutBlock child childW
-                                        let childMargin = child.style.BoxModel.Margin
-                                        y <- y + childMargin.Top
-                                        let positioned = { relaid with x = cellPad.Left; y = y }
-                                        y <- y + relaid.height + childMargin.Bottom
-                                        positioned)
-                                { cell with width = newWidth; children = newChildren; height = y + cellPad.Bottom }
+                                        let (newCh, newH) = relayoutMixedChildren block.style false block.children cw pad
+                                        { block with width = newW; children = newCh; height = newH }
+                                let (newChildren, newHeight) = relayoutMixedChildren cell.style true cell.children contentWidth cellPad
+                                { cell with width = newWidth; children = newChildren; height = newHeight }
 
                     // Calculate column widths
                     let columnWidths =
@@ -6516,7 +6557,15 @@ let rec private layoutNodeInContext canonical projection
                                 let cWidth = max (inset.Left + inset.Right) maxWidth
                                 let cHeight = y + inset.Bottom
                                 (cWidth, cHeight, positionedItems |> List.ofSeq)
-                        elif not floatChildren.IsEmpty && (nonFloatChildren |> List.exists (fun c -> not (isWhitespaceOnly c))) && (nonFloatChildren |> List.forall (fun c -> isWhitespaceOnly c || isInlineLevel c)) then
+                        elif not floatChildren.IsEmpty
+                             && not (match exposed |> List.tryFind (fun c -> not (isWhitespaceOnly c)) with
+                                     | Some firstChild when firstChild.style.Float = FloatNone ->
+                                         floatChildren |> List.exists (fun fc ->
+                                             let fm = fc.style.BoxModel.Margin
+                                             fc.width + fm.Left + fm.Right >= childAvailWidth - 1.0)
+                                     | _ -> false)
+                             && (nonFloatChildren |> List.exists (fun c -> not (isWhitespaceOnly c)))
+                             && (nonFloatChildren |> List.forall (fun c -> isWhitespaceOnly c || isInlineLevel c)) then
                             // Mixed: floats + inline content - inline content wraps around floats
                             let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
                             let positionedItems = ResizeArray<MLayoutBox>()

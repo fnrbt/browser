@@ -2687,6 +2687,16 @@ let runDomBindings () =
                     var m = /^(?:\s*(<[\w\W]+>)[^>]*|#([\w-]+))$/.exec(html);
                     return [!!m, m ? m[1].length : 0].join('|');
                 });
+                t('JSON.parse large integers above 29-bit Smi', '1797124697000|-1797124697000|268435455|268435456|-268435456|-268435457', function () {
+                    return [
+                        JSON.parse('1797124697000'),
+                        JSON.parse('-1797124697000'),
+                        JSON.parse('268435455'),
+                        JSON.parse('268435456'),
+                        JSON.parse('-268435456'),
+                        JSON.parse('-268435457')
+                    ].join('|');
+                });
                 document.title = failures.length ? failures.join(' || ') : 'ok';
             });
         });
