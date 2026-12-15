@@ -32,18 +32,23 @@ let private readRequest (r: W.Reader) : Browser.HttpFetch.HttpRequest =
         | _ -> failwith "Invalid HTTP body tag"
     { Url = url; Method = methodName; Headers = headers; Body = body }
 
-type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> unit) =
+type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> unit,
+             ?documentUrl: string, ?sessionStorage: App.IndexedDbHost.SessionStorage) =
     let gate = obj()
     let operationGate = obj()
     let mutable cancellation = new CancellationTokenSource()
     let mutable media = new App.DocumentMediaServices.Session()
-    let mutable host = new App.EngineVmHost.Session(media, ?inputs = inputs, ?onReady = onReady, cancellationToken = cancellation.Token, maxResourceFetches = 64, maxResourceBytes = int64 (MaxPayload - 4096))
+    let createHost () =
+        let owner = new App.EngineVmHost.Session(media, ?inputs = inputs, ?onReady = onReady, ?documentUrl = documentUrl, cancellationToken = cancellation.Token, maxResourceFetches = 256, maxResourceBytes = int64 (MaxPayload - 4096))
+        sessionStorage |> Option.iter (App.IndexedDbHost.bindSessionStorage owner)
+        owner
+    let mutable host = createHost ()
     let mutable sockets = new App.DocumentSocketServices.Session(?onReady = onReady)
     let mutable rtc = new Platform.WebRtcManager.Session(?onReady = onReady)
     let mutable sharedCanvas : App.EngineProcessTransport.SharedCanvasShm option = None
     let fetches = Dictionary<int, Task<FetchResponse>>()
     let completed = Queue<Completion>()
-    let maxOutstanding = 64
+    let maxOutstanding = 256
     let mutable disposed = 0
     let mutable completedBytes = 0L
     let mutable worldGeneration = 0
@@ -115,7 +120,8 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
     member _.HasPendingWork =
         lock gate (fun () ->
             disposed = 0 && (completed.Count > 0 || sockets.TryPeekEvent().IsSome || rtc.HasPendingEvents
-                             || host.HasReadyScriptFetches || host.HasReadyWebFonts || host.HasReadyMedia))
+                             || host.HasReadyScriptFetches || host.HasReadyWebFonts || host.HasReadyMedia
+                             || host.HasWorkerEvents))
 
     member _.HandleAsync(payload: byte[], cancellationToken: CancellationToken) : Task<byte[]> =
         try
@@ -219,7 +225,7 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                                        if count < 0 || count > 64 || count > r.Remaining() / 4 then failwith "Invalid ICE server count"
                                        Choice1Of2(rtc.CreatePeerConnection([for _ in 1 .. count -> W.readString r]))
                                 | 2 -> Choice2Of2(rtc.CreateOffer(W.readInt r))
-                                | 3 -> W.readInt r |> ignore; Choice2Of2("") // No answer generation in the current RTC backend.
+                                | 3 -> Choice2Of2(rtc.CreateAnswer(W.readInt r))
                                 | 4 -> rtc.SetLocalDescription(W.readInt r, W.readString r, W.readString r); Choice1Of2 1
                                 | 5 -> rtc.SetRemoteDescription(W.readInt r, W.readString r, W.readString r); Choice1Of2 1
                                 | 6 -> rtc.AddIceCandidate(W.readInt r, W.readString r, W.readString r); Choice1Of2 1
@@ -227,6 +233,7 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                                 | 8 -> rtc.EnableMedia(W.readInt r); Choice1Of2 1
                                 | 9 -> Choice1Of2(rtc.CreateDataChannel(W.readInt r, W.readString r))
                                 | 10 -> rtc.SendDataChannelMessage(W.readInt r, W.readInt r, W.readString r); Choice1Of2 1
+                                | 11 -> Choice2Of2(rtc.HandleRpc(W.readInt r, W.readString r, W.readString r))
                                 | _ -> failwith "Invalid RTC operation"
                             response (fun w -> match result with Choice1Of2 n -> w.Byte 1; W.writeInt w n | Choice2Of2 text -> w.Byte 2; W.writeString w text)
                         | 9 ->
@@ -262,7 +269,7 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             canceled.ContinueWith(Action<Task>(fun _ -> oldCancellation.Dispose())) |> ignore
                             cancellation <- new CancellationTokenSource()
                             media <- new App.DocumentMediaServices.Session()
-                            host <- new App.EngineVmHost.Session(media, ?inputs = inputs, ?onReady = onReady, cancellationToken = cancellation.Token, maxResourceFetches = 64, maxResourceBytes = int64 (MaxPayload - 4096))
+                            host <- createHost ()
                             sharedCanvas |> Option.iter (fun s -> host.SetSharedCanvas(s.BasePtr, s.Capacity))
                             sockets <- new App.DocumentSocketServices.Session(?onReady = onReady)
                             rtc <- new Platform.WebRtcManager.Session(?onReady = onReady)

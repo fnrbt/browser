@@ -24,6 +24,7 @@
     <!-- Control protocol -->
     <Compile Include="src/ControlServer.fs" />
     <Compile Include="src/EngineAttribution.fs" />
+    <Compile Include="src/ShmRingTransport.fs" />
     <Compile Include="src/EngineProcessTransport.fs" />
     <Compile Include="src/EngineProcessSupervisor.fs" />
     <Compile Include="src/EngineVmInputs.fs" />
@@ -31,6 +32,7 @@
     <Compile Include="src/DocumentMediaServices.fs" />
     <Compile Include="src/EngineNativeProtocol.fs" />
     <Compile Include="src/BrowserWasm.fs" />
+    <Compile Include="src/DedicatedWorker.fs" />
     <!-- Browser DOM/JS bridge -->
     <Compile Include="src/BrowserDomBridge.fs" />
     <!-- VM host query and persistent document API precede browser shell consumers. -->
@@ -67,10 +69,13 @@
     <Content Include="../tests/compat/test_wasm_*.html" Link="test-pages/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../tools/heavy.sh;../tools/heavy-admission.sh;../tools/heavy-owned.py" Link="tools/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="src/WebAssembly.js" LogicalName="Browser.WebAssembly.js" />
+    <EmbeddedResource Include="src/DedicatedWorker.js" LogicalName="Browser.DedicatedWorker.js" />
     <EmbeddedResource Include="src/TextCoding.js" LogicalName="Browser.TextCoding.js" />
+    <EmbeddedResource Include="src/WebRtc.js" LogicalName="Browser.WebRtc.js" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Rbt.Renderer" Version="$(RbtRendererVersion)" />
+    <PackageReference Include="Rbt.Renderer" Version="$(RbtRendererVersion)" Condition="'$(RbtRendererProject)' == ''" />
+    <ProjectReference Include="$(RbtRendererProject)" Condition="'$(RbtRendererProject)' != ''" />
     <PackageReference Include="Rbt.Platform" Version="0.1.0" />
     <PackageReference Include="Rbt.Wisp" Version="0.2.6-tk86.2" />
     <PackageReference Include="Rbt.Wisp.PdfView" Version="0.2.6-tk86.2" />
@@ -79,7 +84,6 @@
     <ProjectReference Include="../engine/host/Engine.Host.fsproj" />
     <!-- The F# language pack and its runtime builtins (no FCS): the VM engine runs under it. -->
     <ProjectReference Include="../js/FSharpRuntime/Js.FSharpRuntime.fsproj" />
-    <PackageReference Include="Sfu.Signaling" Version="0.1.1" />
   </ItemGroup>
   <!-- Runtime settings of the browser process and its document workers (both run this
        runtimeconfig). Measured on the AVIF decoder compiled in this process

@@ -94,7 +94,7 @@ type Session(invoke: byte[] -> byte[]) =
         let logId = App.BrowserDomBridge.recordNetworkStart request.Url request.Method
         try
             lock gate (fun () ->
-                if id <= 0 || fetches.Count >= 64 then failwith "Invalid or excessive native fetch registration"
+                if id <= 0 || fetches.Count >= 256 then failwith "Invalid or excessive native fetch registration"
                 if nextRemoteFetchId = Int32.MaxValue then failwith "Native fetch ID space exhausted"
                 nextRemoteFetchId <- nextRemoteFetchId + 1
                 let remoteId = nextRemoteFetchId
@@ -192,6 +192,9 @@ type Session(invoke: byte[] -> byte[]) =
         RtcEnableMedia = fun id -> rtcUnit 8 (fun w -> writeInt w id)
         RtcCreateDataChannel = fun id label -> rtcInt 9 (fun w -> writeInt w id; writeString w label)
         RtcSendDataChannel = fun id dc data -> rtcUnit 10 (fun w -> writeInt w id; writeInt w dc; writeString w data)
+        RtcRpc = fun id op argJson ->
+            if op = "createPeerConnection" then lock gate (fun () -> eventSources <- true)
+            rtcText 11 (fun w -> writeInt w id; writeString w op; writeString w argJson)
         MediaCreate = fun () -> media 1 ignore
         MediaAppend = fun id segments -> media 2 (fun w -> writeInt w id; writeSegments w segments)
         MediaEnd = fun id -> media 3 (fun w -> writeInt w id) <> 0

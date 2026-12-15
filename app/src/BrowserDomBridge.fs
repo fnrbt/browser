@@ -875,10 +875,12 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     // them (HostDom.takeResolvedModules): it keeps the set and merges later import maps with it.
     Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_take_resolved_modules"
         (Js.Compile.Compile.DomNullaryDelegate(fun () ->
-            let text = Browser.ImportMap.serializeRecords (List.ofSeq moduleLoadState.ResolvedModules)
-            moduleLoadState.ResolvedModules.Clear()
-            let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer (System.Text.Encoding.UTF8.GetBytes text)
-            int64 (Browser.SharedMemory.createImmutableBufferChain [ segmentId ])))
+            if moduleLoadState.ResolvedModules.Count = 0 then 0L
+            else
+                let text = Browser.ImportMap.serializeRecords (List.ofSeq moduleLoadState.ResolvedModules)
+                moduleLoadState.ResolvedModules.Clear()
+                let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer (System.Text.Encoding.UTF8.GetBytes text)
+                int64 (Browser.SharedMemory.createImmutableBufferChain [ segmentId ])))
     let readRequest chainId parse =
         match takeScriptSource chainId with
         | None -> None
@@ -1123,7 +1125,8 @@ let mutable private wsEvents = System.Collections.Concurrent.ConcurrentQueue<int
 let mutable private nextWsId = 1
 // WebRTC state — events come from Platform.WebRtcManager, consumed by JS builtins
 let mutable private rtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
-let mutable private rtcSession = Platform.WebRtcManager.Session()
+let mutable private rtcJsonEvents = System.Collections.Concurrent.ConcurrentQueue<string>()
+let mutable private rtcSession = Platform.WebRtcManager.Session(onReady = wakeHostWait)
 
 let private createWsChainFromBytes (bytes: byte[]) : int =
     let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer bytes
@@ -1276,8 +1279,7 @@ let private rtcCreateOffer (pcId: int) : int =
     createWsChainFromString sdp
 
 let private rtcCreateAnswer (pcId: int) : int =
-    // This RTC implementation has no answer generation; preserve the empty result.
-    let sdp = match nativeServices with Some services -> services.RtcCreateAnswer pcId | None -> ""
+    let sdp = match nativeServices with Some services -> services.RtcCreateAnswer pcId | None -> rtcSession.CreateAnswer pcId
     createWsChainFromString sdp
 
 let private rtcSetLocalDescription (pcId: int) (typeChainId: int) (sdpChainId: int) : int =
@@ -1325,6 +1327,20 @@ let private rtcSendDataChannel (pcId: int) (dcId: int) (dataChainId: int) : int 
     | Some services -> services.RtcSendDataChannel pcId dcId data
     | None -> rtcSession.SendDataChannelMessage(pcId, dcId, data)
     1
+
+let private rtcRpc (pcId: int) (opChainId: int) (argChainId: int) : int =
+    let op = takeUtf8ChainString opChainId
+    let argJson = takeUtf8ChainString argChainId
+    let result =
+        match nativeServices with
+        | Some services -> services.RtcRpc pcId op argJson
+        | None -> rtcSession.HandleRpc(pcId, op, argJson)
+    createWsChainFromString result
+
+let private rtcTakeEvent () : int =
+    match rtcJsonEvents.TryDequeue() with
+    | true, json -> createWsChainFromString json
+    | false, _ -> 0
 
 // Ring buffer event polling state
 let mutable private currentRegion : Browser.SharedMemory.SharedRegion option = None
@@ -1381,6 +1397,7 @@ type BridgeTabState = {
     WasmRealm: App.BrowserWasm.Realm option
     RtcSession: Platform.WebRtcManager.Session
     RtcEvents: System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>
+    RtcJsonEvents: System.Collections.Concurrent.ConcurrentQueue<string>
 }
 
 /// Save current module-level bridge state into a snapshot
@@ -1411,6 +1428,7 @@ let saveBridgeState () : BridgeTabState = {
     WasmRealm = App.BrowserWasm.capture()
     RtcSession = rtcSession
     RtcEvents = rtcEvents
+    RtcJsonEvents = rtcJsonEvents
 }
 
 /// Restore module-level bridge state from a snapshot
@@ -1445,6 +1463,7 @@ let restoreBridgeState (s: BridgeTabState) =
     nextWsId <- s.NextWsId
     rtcSession <- s.RtcSession
     rtcEvents <- s.RtcEvents
+    rtcJsonEvents <- s.RtcJsonEvents
 
 /// Create a fresh (empty) bridge state for a new tab
 let freshBridgeState () : BridgeTabState = {
@@ -1472,8 +1491,9 @@ let freshBridgeState () : BridgeTabState = {
     NextWsId = 1
     VmWindow = None
     WasmRealm = None
-    RtcSession = Platform.WebRtcManager.Session()
+    RtcSession = Platform.WebRtcManager.Session(onReady = wakeHostWait)
     RtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
+    RtcJsonEvents = System.Collections.Concurrent.ConcurrentQueue<string>()
 }
 
 let freshBridgeStateWithReplay (inputs: App.EngineVmInputs.ReplayInputs) : BridgeTabState =
@@ -1506,6 +1526,7 @@ let disposeBridgeState (s: BridgeTabState) : unit =
     releaseTrackedFetchBodyChainRefs s.LiveFetchBodyChainRefs
     s.RtcSession.Dispose()
     s.RtcEvents.Clear()
+    s.RtcJsonEvents.Clear()
     (s.MediaSession :> System.IDisposable).Dispose()
 
 // ============================================================================
@@ -1605,6 +1626,12 @@ let private registerWebRtcPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_rtc_dc_send"
         (Js.Compile.Compile.DomTernaryDelegate(fun pcId dcId dataChainId ->
             int64 (rtcSendDataChannel (int pcId) (int dcId) (int dataChainId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_rtc_rpc"
+        (Js.Compile.Compile.DomTernaryDelegate(fun pcId opChainId argChainId ->
+            int64 (rtcRpc (int pcId) (int opChainId) (int argChainId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_rtc_take_event"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            int64 (rtcTakeEvent ())))
 
 // ============================================================================
 // Fetch async (fetch() with background HTTP)
@@ -1817,9 +1844,13 @@ let sweepRtcEventsToRing () : bool =
                     | Platform.WebRtcManager.RtcDataChannelClose _ -> 6
                     | Platform.WebRtcManager.RtcError _ -> 7
                     | Platform.WebRtcManager.RtcTrack _ -> 8
+                    | Platform.WebRtcManager.RtcJsonEvent _ -> 9
                 if Browser.NativeBridge.sendRtcEvent region pcHandle subType then
                     let mutable dequeued = Unchecked.defaultof<int * Platform.WebRtcManager.RtcEventKind>
-                    rtcEvents.TryDequeue(&dequeued) |> ignore
+                    if rtcEvents.TryDequeue(&dequeued) then
+                        match Platform.WebRtcManager.serializeEventToJson (fst dequeued) (snd dequeued) with
+                        | Some json -> rtcJsonEvents.Enqueue(json)
+                        | None -> ()
                     wrote <- true
                 else keepWriting <- false
         wrote
@@ -1975,6 +2006,12 @@ let private registerVmTurnPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
         (Js.Compile.Compile.DomNullaryDelegate(fun () -> if vmTimerFetchYieldActive() then 1L else 0L))
     Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_vm_has_navigation"
         (Js.Compile.Compile.DomNullaryDelegate(fun () -> if vmWindowHasNavigation() then 1L else 0L))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_shared_dup_handle"
+        (Js.Compile.Compile.DomUnaryDelegate(fun handleId -> int64 (App.DedicatedWorker.SharedFdStaging.dupHandleToOutgoingFd (int handleId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_shared_adopt_incoming"
+        (Js.Compile.Compile.DomUnaryDelegate(fun fdIndex -> int64 (App.DedicatedWorker.SharedFdStaging.adoptIncomingFd (int fdIndex))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_shared_ipc_mode"
+        (Js.Compile.Compile.DomUnaryDelegate(fun mode -> App.DedicatedWorker.SharedFdStaging.setIpcMode (int mode); 1L))
 
 type MediaBridgeTestStats = {
     Creates: int
@@ -2179,8 +2216,54 @@ let private textCodingScript = lazy (
     use reader = new IO.StreamReader(stream)
     reader.ReadToEnd())
 
+/// Full W3C WebRTC + MediaDevices runtime for the VM window.
+let private webRtcScript = lazy (
+    use stream = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("Browser.WebRtc.js")
+    use reader = new IO.StreamReader(stream)
+    reader.ReadToEnd())
+
 /// Test documents additionally expose `__browserTestReport`.
 let mutable vmTestReportRuntime = false
+
+let private sharedCloneBridgeScript = """(function () {
+    var wasmShared = globalThis.__browserWasmShared;
+    if (wasmShared !== undefined) delete globalThis.__browserWasmShared;
+    var sabProto = typeof SharedArrayBuffer === 'function' ? SharedArrayBuffer.prototype : undefined;
+    globalThis.__browserSharedClone = {
+        tryDup: function (v) {
+            if (wasmShared) {
+                var wm = wasmShared.tryExport(v);
+                if (wm) {
+                    var fdi = $browser_shared_dup_handle(wm[0]);
+                    if (fdi === -1) return [0, 0, 0, 0, 0];
+                    return [20, fdi, wm[1], wm[2], 0];
+                }
+            }
+            var hid = $js_sab_handle(v);
+            if (hid >= 0) {
+                var fdIdx = $browser_shared_dup_handle(hid);
+                if (fdIdx === -1) return [0, 0, 0, 0, 0];
+                return [19, fdIdx, v.byteLength, v.maxByteLength, v.growable ? 1 : 0];
+            }
+            return null;
+        },
+        adoptSab: function (fdIdx) {
+            var hid = $browser_shared_adopt_incoming(fdIdx);
+            if (hid < 0 || !sabProto) return null;
+            var sab = Object.create(sabProto);
+            if (!$js_sab_attach(sab, hid)) return null;
+            return sab;
+        },
+        adoptWasmMem: function (fdIdx, initPages, maxPages) {
+            var hid = $browser_shared_adopt_incoming(fdIdx);
+            if (hid < 0 || !wasmShared) return null;
+            return wasmShared.adopt(hid, initPages, maxPages);
+        },
+        ipcMode: function (mode) {
+            return $browser_shared_ipc_mode(mode);
+        }
+    };
+})();"""
 
 /// Install the browser runtime in the current VM document world. The document URL is the
 /// base for relative requests and their Origin, Referer and Sec-Fetch-* headers.
@@ -2199,6 +2282,10 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) (documen
     installWebRtcQuoteLangRuntimeGlobals jit
     if vmTestReportRuntime then installTestReportRuntimeSurface jit
     App.BrowserWasm.install jit
+    let cloneEntry = Js.Compile.Compile.compileWithBuiltinAccess true jit sharedCloneBridgeScript
+    Js.Compile.Compile.runWithHeapNamed "browser-shared-clone-install" cloneEntry |> ignore
+    Js.Compile.BridgeClass.syncAllocPtr()
     Js.Program.runPageScriptForEffects textCodingScript.Value
+    Js.Program.runPageScriptForEffects webRtcScript.Value
     Js.Compile.BaselineV4.invalidateAllICSlots()
 

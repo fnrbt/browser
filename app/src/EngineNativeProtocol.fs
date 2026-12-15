@@ -41,6 +41,7 @@ type Services = {
     RtcEnableMedia: int -> unit
     RtcCreateDataChannel: int -> string -> int
     RtcSendDataChannel: int -> int -> string -> unit
+    RtcRpc: int -> string -> string -> string
     MediaCreate: unit -> int
     MediaAppend: int -> ArraySegment<byte> list -> int
     MediaEnd: int -> bool
@@ -134,6 +135,7 @@ let writeRtcEvent w (kind: Platform.WebRtcManager.RtcEventKind) =
     | Platform.WebRtcManager.RtcDataChannelClose id -> w.Byte 6; Wire.writeInt w id
     | Platform.WebRtcManager.RtcError message -> w.Byte 7; text message
     | Platform.WebRtcManager.RtcTrack(kind, track, stream) -> w.Byte 8; text kind; text track; text stream
+    | Platform.WebRtcManager.RtcJsonEvent json -> w.Byte 9; text json
 
 let readRtcEvent (r: Wire.Reader) =
     let text () = Wire.readString r
@@ -146,6 +148,7 @@ let readRtcEvent (r: Wire.Reader) =
     | 6 -> Platform.WebRtcManager.RtcDataChannelClose(Wire.readInt r)
     | 7 -> Platform.WebRtcManager.RtcError(text())
     | 8 -> Platform.WebRtcManager.RtcTrack(text(), text(), text())
+    | 9 -> Platform.WebRtcManager.RtcJsonEvent(text())
     | _ -> failwith "Invalid RTC event tag"
 
 let writeSocketEvent (w: Wire.Writer) (kind: App.DocumentSocketServices.Event) =

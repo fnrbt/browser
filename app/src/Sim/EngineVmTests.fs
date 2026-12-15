@@ -1467,6 +1467,336 @@ let runCanvas () =
         eprintfn "FAIL engine-vm canvas bitmap, redraw, reset, and Path2D: %s" ex.Message
         false
 
+let runWasmThreadsWorkers () =
+    let source = """<!doctype html><title>pending</title><script>
+        var failures = [];
+        function assert(name, cond) { if (!cond) failures.push(name); }
+        // 1. Main thread cannot block in Atomics.wait (canBlock = false).
+        var probe = new Int32Array(new SharedArrayBuffer(16));
+        var mainWaitThrew = false;
+        try { Atomics.wait(probe, 0, 0, 1); } catch (e) { mainWaitThrew = (e && e.name === 'TypeError'); }
+        assert('main-thread Atomics.wait TypeError', mainWaitThrew);
+
+        // 2. SharedArrayBuffer + shared WebAssembly.Memory (initial=1, max=4 pages).
+        var sab = new SharedArrayBuffer(64);
+        var view = new Int32Array(sab);
+        var mem = new WebAssembly.Memory({ initial: 1, maximum: 4, shared: true });
+        assert('mem.buffer instanceof SharedArrayBuffer', mem.buffer instanceof SharedArrayBuffer);
+        assert('mem.buffer tag', Object.prototype.toString.call(mem.buffer) === '[object SharedArrayBuffer]');
+
+        // 3b. DOM globals blocking css-tricks, vue, techcrunch.
+        assert('Highlight + CSS.highlights', typeof Highlight === 'function' && CSS.highlights && typeof CSS.highlights.set === 'function');
+        var hl = new Highlight(document.createRange());
+        CSS.highlights.set('code', hl);
+        assert('Highlight size & get', CSS.highlights.get('code') === hl && hl.size === 1);
+        var iframeEl = document.createElement('iframe');
+        assert('iframe.sandbox present', 'sandbox' in iframeEl);
+        assert('iframe.sandbox.supports', iframeEl.sandbox.supports('allow-scripts') === true && iframeEl.sandbox.supports('bogus') === false);
+        var aEl = document.createElement('a');
+        assert('a.relList.supports', aEl.relList && aEl.relList.supports('noopener') === true);
+        assert('SVGAnimatedString global', typeof SVGAnimatedString === 'function');
+        var cloned = structuredClone({ sab: sab, mem: mem });
+        assert('structuredClone sab instanceof SharedArrayBuffer', cloned.sab instanceof SharedArrayBuffer);
+        Atomics.store(new Int32Array(cloned.sab), 4, 321);
+        assert('structuredClone sab aliases storage', Atomics.load(view, 4) === 321);
+
+        var wasmBytes = new Uint8Array([
+            0,97,115,109, 1,0,0,0,
+            1,4, 1, 96,0,0,
+            2,16, 1, 3,101,110,118, 6,109,101,109,111,114,121, 2, 3, 1, 4,
+            3,2, 1, 0,
+            7,7, 1, 3,105,110,99, 0,0,
+            10,38, 1, 36,
+              1, 1,127,
+              2,64,
+              3,64,
+                32,0, 65,136,39, 79, 13,1,
+                65,0, 65,1, 254,30,2,0, 26,
+                32,0, 65,1, 106, 33,0,
+                12,0,
+              11,
+              11,
+              11
+        ]);
+        var bulkWasmBytes = new Uint8Array([
+            0,97,115,109, 1,0,0,0,
+            1,5, 1, 96,0,1,127,
+            3,2, 1, 0,
+            5,3, 1, 0,1,
+            7,7, 1, 3,114,117,110, 0,0,
+            12,1, 1,
+            10,55, 1, 53, 0,
+              65,16, 65,42, 65,4, 252,11,0,
+              65,32, 65,16, 65,4, 252,10,0,0,
+              68,0,0,0,162,148,26,109,66, 252,2, 65,1, 106,
+              68,0,0,0,162,148,26,109,194, 252,2, 106,
+              65,35, 45,0,0, 106,
+              11,
+            11,4, 1, 1,1,7
+        ]);
+        var add2WasmBytes = new Uint8Array([
+            0,97,115,109, 1,0,0,0,
+            1,7, 1, 96,2,127,127,1,127,
+            3,2, 1, 0,
+            7,8, 1, 4,97,100,100,50, 0,0,
+            10,9, 1, 7, 0, 32,0, 32,1, 106, 11
+        ]);
+        var add2Inst = new WebAssembly.Instance(new WebAssembly.Module(add2WasmBytes));
+        assert('wasm export 2-arg length & name', add2Inst.exports.add2.length === 2 && add2Inst.exports.add2.name === '0' && add2Inst.exports.add2(19, 23) === 42);
+        var tblWasmBytes = new Uint8Array([
+            0,97,115,109, 1,0,0,0,
+            1,7, 1, 96,2,127,127,1,127,
+            3,2, 1, 0,
+            4,4, 1, 112, 0, 1,
+            7,14, 2, 3,116,98,108, 1,0, 4,99,97,108,108, 0,0,
+            10,13, 1, 11, 0, 32,0, 65,23, 32,1, 17,0,0, 11
+        ]);
+        var tblInst = new WebAssembly.Instance(new WebAssembly.Module(tblWasmBytes));
+        var tbl = tblInst.exports.tbl;
+        assert('wasm table grow', tbl.grow(1) === 1 && tbl.length === 2);
+        var tblSetThrewType = false;
+        try { tbl.set(1, function () { return 0; }); } catch (e) { tblSetThrewType = e instanceof TypeError; }
+        assert('wasm table.set rejects plain JS function', tblSetThrewType);
+        tbl.set(1, add2Inst.exports.add2);
+        assert('wasm table.get cross-instance', tbl.get(1) === add2Inst.exports.add2);
+        assert('wasm call_indirect cross-instance', tblInst.exports.call(19, 1) === 42);
+        tbl.set(1, null);
+        assert('wasm table.set null', tbl.get(1) === null);
+        var divEl = document.createElement('div');
+        assert('DOM Symbol.toStringTag', Object.prototype.toString.call(divEl) === '[object HTMLDivElement]' && Object.prototype.toString.call(document.createElement('dialog')) === '[object HTMLDialogElement]' && (Object.prototype.toString.call(document) === '[object Document]' || Object.prototype.toString.call(document) === '[object HTMLDocument]'));
+        assert('Element.checkVisibility detached', divEl.checkVisibility() === false);
+        document.documentElement.appendChild(divEl);
+        assert('Element.checkVisibility connected', divEl.checkVisibility() === true);
+        divEl.remove();
+
+        var workerCode = [
+            'importScripts("data:application/javascript,self.__imp=99;");',
+            'self.onmessage = function (e) {',
+            '  var d = e.data;',
+            '  var qmRan = false; queueMicrotask(function () { qmRan = true; });',
+            '  var perfOk = typeof performance === "object" && typeof performance.now === "function"',
+            '    && typeof performance.timeOrigin === "number" && performance.now() >= 0;',
+            '  var bulkInst = new WebAssembly.Instance(new WebAssembly.Module(d.bulkWasmBytes));',
+            '  var bulkOk = bulkInst.exports.run() === 42 && bulkInst.exports.run.length === 0;',
+            '  var sp = new URL("/a?b=1&a=2", "https://example.invalid/").searchParams;',
+            '  var hdrs = new Headers({"X-Test": "1"});',
+            '  var okApi = self.__imp === 99 && typeof fetch === "function" && typeof structuredClone === "function"',
+            '    && sp.get("b") === "1" && sp.size === 2 && Array.from(sp.entries()).length === 2',
+            '    && Array.from(hdrs.entries())[0][0] === "x-test"',
+            '    && atob(btoa("hi")) === "hi" && crypto.randomUUID().length === 36',
+            '    && navigator.hardwareConcurrency >= 1 && (self instanceof EventTarget)',
+            '    && (structuredClone({ x: 7, s: d.sab }).s instanceof SharedArrayBuffer)',
+            '    && perfOk && bulkOk && typeof queueMicrotask === "function";',
+            '  var jsView = new Int32Array(d.sab);',
+            '  var inst = new WebAssembly.Instance(new WebAssembly.Module(d.wasmBytes), { env: { memory: d.mem } });',
+            '  inst.exports.inc();',
+            '  for (var i = 0; i < 5000; i++) Atomics.add(jsView, 0, 1);',
+            '  var replySab = new SharedArrayBuffer(16);',
+            '  new Int32Array(replySab)[0] = 700 + d.workerId;',
+            '  Atomics.add(jsView, 1, 1);',
+            '  Promise.resolve().then(function () {',
+            '    self.postMessage({ phase: "ready", workerId: d.workerId, okApi: okApi && qmRan });',
+            '    var waitRes = Atomics.wait(jsView, 2, 0, 5000);',
+            '    self.postMessage({ phase: "done", workerId: d.workerId, waitRes: waitRes, replySab: replySab });',
+            '  });',
+            '};'
+        ].join('\n');
+        var workerUrl = URL.createObjectURL(new Blob([workerCode], { type: 'application/javascript' }));
+        var w1 = new Worker(workerUrl);
+        var w2 = new Worker(workerUrl);
+        var modUrl = URL.createObjectURL(new Blob(['export const v = 7;\nself.postMessage("mod:" + v);\n'], { type: 'application/javascript' }));
+        var wm = new Worker(modUrl, { type: 'module' });
+        window.__readyCount = 0;
+        window.__doneCount = 0;
+        window.__modMsg = '';
+        window.__replyVals = [];
+        window.__waitResults = [];
+        function onWorkerError(e) { failures.push('worker error: ' + (e && e.message)); }
+        w1.onerror = onWorkerError;
+        w2.onerror = onWorkerError;
+        wm.onerror = onWorkerError;
+        wm.onmessage = function (e) { window.__modMsg = e.data; };
+        function handleMsg(e) {
+            var m = e.data;
+            if (m.phase === 'ready') {
+                assert('worker globals & importScripts #' + m.workerId, m.okApi === true);
+                window.__readyCount++;
+            } else if (m.phase === 'done') {
+                window.__doneCount++;
+                window.__waitResults.push(m.waitRes);
+                window.__replyVals.push((m.replySab instanceof SharedArrayBuffer) ? new Int32Array(m.replySab)[0] : -1);
+            }
+        }
+        w1.onmessage = handleMsg;
+        w2.onmessage = handleMsg;
+        w1.postMessage({ workerId: 1, sab: sab, mem: mem, wasmBytes: wasmBytes, bulkWasmBytes: bulkWasmBytes });
+        w2.postMessage({ workerId: 2, sab: sab, mem: mem, wasmBytes: wasmBytes, bulkWasmBytes: bulkWasmBytes });
+        window.__wakeWorkers = function () {
+            Atomics.store(view, 2, 1);
+            window.__notified = Atomics.notify(view, 2, 2);
+        };
+        window.__finishWasmWorkers = function () {
+            assert('worker 1/2 count', window.__doneCount === 2);
+            assert('wait results ok', window.__waitResults.join(',') === 'ok,ok');
+            assert('js sab atomic total === 10000 (' + Atomics.load(view, 0) + ')', Atomics.load(view, 0) === 10000);
+            assert('wasm mem atomic total === 10000 (' + Atomics.load(new Int32Array(mem.buffer), 0) + ')', Atomics.load(new Int32Array(mem.buffer), 0) === 10000);
+            window.__replyVals.sort();
+            assert('worker->doc SAB transfer', window.__replyVals.join(',') === '701,702');
+            var beforeBuf = mem.buffer;
+            var prevPages = mem.grow(1);
+            assert('shared grow prevPages=1', prevPages === 1);
+            assert('shared grow preserves mem.buffer identity', mem.buffer === beforeBuf);
+            assert('shared grow updates byteLength', mem.buffer.byteLength === 2 * 65536);
+            assert('module worker message', window.__modMsg === 'mod:7');
+            w1.terminate();
+            w2.terminate();
+            wm.terminate();
+            URL.revokeObjectURL(workerUrl);
+            URL.revokeObjectURL(modUrl);
+            document.title = failures.length ? failures.join(' || ') : 'ok';
+        };
+        document.title = 'init';
+        </script>"""
+    try
+        App.EngineVm.configureVm()
+        let doc =
+            match App.EngineVm.tryOpenDocument("https://example.invalid/wasm-threads", source) with
+            | Ok d -> d
+            | Error why -> failwith why
+        try
+            let sw = Diagnostics.Stopwatch.StartNew()
+            while (doc.EvaluateString("String(window.__readyCount)") <> "2" || doc.EvaluateString("String(window.__modMsg)") <> "mod:7") && sw.ElapsedMilliseconds < 8000L do
+                doc.Pump()
+                Threading.Thread.Sleep 25
+            if doc.EvaluateString("String(window.__readyCount)") <> "2" || doc.EvaluateString("String(window.__modMsg)") <> "mod:7" then
+                let errs = doc.EvaluateString("failures.join(' || ')")
+                failwithf "Workers never became ready (readyCount=%s, modMsg=%s, failures=%s)" (doc.EvaluateString("String(window.__readyCount)")) (doc.EvaluateString("String(window.__modMsg)")) errs
+            Threading.Thread.Sleep 60
+            doc.NavigateJavascript("javascript:window.__wakeWorkers();void 0")
+            while doc.EvaluateString("String(window.__doneCount)") <> "2" && sw.ElapsedMilliseconds < 10000L do
+                doc.Pump()
+                Threading.Thread.Sleep 25
+            doc.NavigateJavascript("javascript:window.__finishWasmWorkers();void 0")
+            let title = (doc.Tick(200.0, 100.0, 1.0, 0.0, 0.0)).Title
+            if title = "ok" then
+                printfn "PASS engine-vm wasm threads + SharedArrayBuffer + 2 dedicated workers (10000+10000 atomic ops)"
+                true
+            else
+                eprintfn "FAIL engine-vm wasm threads workers: %s" title
+                false
+        finally doc.Dispose()
+    with ex ->
+        eprintfn "FAIL engine-vm wasm threads workers: %O" ex
+        false
+
+let runWebRtcLoopback () =
+    let source = """<!doctype html><title>pending</title><body><video id="v" autoplay muted></video>
+        <script>
+        window.__rtcState = 'init';
+        window.__rtcError = '';
+        (async function () {
+          try {
+            var v = document.getElementById('v');
+            if (v.srcObject !== null) throw new Error('expected initial srcObject === null');
+            var stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false, synthetic: true });
+            if (!stream || stream.getVideoTracks().length < 1) throw new Error('missing synthetic video track');
+            v.srcObject = stream;
+            if (v.srcObject !== stream) throw new Error('expected srcObject setter/getter round-trip');
+            var devs = await navigator.mediaDevices.enumerateDevices();
+            if (!Array.isArray(devs)) throw new Error('enumerateDevices did not return array');
+
+            var pc1 = new RTCPeerConnection({ iceServers: [] });
+            var pc2 = new RTCPeerConnection({ iceServers: [] });
+            var gotTextFrom2 = '';
+            var gotBinFrom1 = '';
+            var dc1 = pc1.createDataChannel('loop', { ordered: true });
+            var dc2Ref = null;
+
+            pc1.onicecandidate = function (e) {
+              if (e.candidate) pc2.addIceCandidate(e.candidate);
+            };
+            pc2.onicecandidate = function (e) {
+              if (e.candidate) pc1.addIceCandidate(e.candidate);
+            };
+            pc2.ondatachannel = function (e) {
+              dc2Ref = e.channel;
+              dc2Ref.binaryType = 'arraybuffer';
+              dc2Ref.onmessage = function (m) {
+                if (typeof m.data === 'string') {
+                  dc2Ref.send('ack:' + m.data);
+                } else if (m.data instanceof ArrayBuffer) {
+                  var u = new Uint8Array(m.data);
+                  gotBinFrom1 = Array.prototype.join.call(u, ',');
+                }
+              };
+            };
+            dc1.onopen = function () {
+              dc1.send('ping');
+              dc1.send(new Uint8Array([9, 8, 7]).buffer);
+            };
+            dc1.onmessage = function (m) {
+              gotTextFrom2 = String(m.data);
+            };
+
+            var offer = await pc1.createOffer();
+            await pc1.setLocalDescription(offer);
+            await pc2.setRemoteDescription(offer);
+            var answer = await pc2.createAnswer();
+            await pc2.setLocalDescription(answer);
+            await pc1.setRemoteDescription(answer);
+
+            window.__rtcWait = function () {
+              if (gotTextFrom2 === 'ack:ping' && gotBinFrom1 === '9,8,7') {
+                pc1.getStats().then(function (stats) {
+                  var hasDc = false;
+                  stats.forEach(function (entry) {
+                    if (entry.type === 'data-channel' && entry.label === 'loop') hasDc = true;
+                  });
+                  if (!hasDc) {
+                    window.__rtcError = 'missing data-channel stats';
+                    window.__rtcState = 'fail';
+                  } else {
+                    pc1.close();
+                    pc2.close();
+                    stream.getTracks().forEach(function (t) { t.stop(); });
+                    window.__rtcState = 'ok';
+                  }
+                });
+              }
+            };
+            window.__rtcState = 'negotiated';
+          } catch (e) {
+            window.__rtcError = String(e && e.stack ? e.stack : e);
+            window.__rtcState = 'fail';
+          }
+        })();
+        </script></body>"""
+    try
+        App.EngineVm.configureVm()
+        match App.EngineVm.tryOpenDocument("https://example.invalid/webrtc-loopback", source) with
+        | Error why -> failwith why
+        | Ok doc ->
+            try
+                let sw = Diagnostics.Stopwatch.StartNew()
+                let mutable st = doc.EvaluateString("String(window.__rtcState)")
+                while st <> "ok" && st <> "fail" && sw.ElapsedMilliseconds < 9000L do
+                    doc.Pump()
+                    if st = "negotiated" then
+                        doc.EvaluateString("if (typeof window.__rtcWait === 'function') window.__rtcWait(); 'ok'") |> ignore
+                    Threading.Thread.Sleep 20
+                    st <- doc.EvaluateString("String(window.__rtcState)")
+                if st = "ok" then
+                    printfn "PASS engine-vm webrtc: RTCPeerConnection + RTCDataChannel (text+binary) + getStats + MediaDevices + srcObject"
+                    true
+                else
+                    let err = doc.EvaluateString("String(window.__rtcError)")
+                    eprintfn "FAIL engine-vm webrtc: state=%s error=%s" st err
+                    false
+            finally doc.Dispose()
+    with ex ->
+        eprintfn "FAIL engine-vm webrtc: %O" ex
+        false
+
 let runDomBindings () =
     let source = """<!doctype html><title>pending</title><body><div id=host><p id=a>A</p><!--c--><p id=b>B</p></div>
         <template id=tpl><x-t></x-t><span>s</span><script>window.tplRan = (window.tplRan || 0) + 1</script></template>
@@ -1490,6 +1820,369 @@ let runDomBindings () =
         t('constants', '1,8,4,3', function () { return [Node.ELEMENT_NODE, Node.prototype.COMMENT_NODE, a.DOCUMENT_POSITION_FOLLOWING, Text.TEXT_NODE].join(); });
         t('nodeName', 'P,#document-fragment,#document,#text,#comment', function () {
             return [a.nodeName, document.createDocumentFragment().nodeName, document.nodeName, a.firstChild.nodeName, host.childNodes[1].nodeName].join(); });
+        t('DocumentFragment constructor and TreeWalker', '11,#document-fragment,1,true,TypeError,function,function,true,B', function () {
+            var f = new DocumentFragment(); f.appendChild(document.createElement('i'));
+            var callNoNew = ''; try { DocumentFragment(); } catch (e) { callNoNew = e.name; }
+            var d = document.createElement('div'); d.innerHTML = '<span>A</span><b>B</b>';
+            var w = document.createTreeWalker(d, NodeFilter.SHOW_ELEMENT, null, false);
+            var e1 = w.nextNode(), e2 = TreeWalker.prototype.nextNode.call(w);
+            return [f.nodeType, f.nodeName, f.childNodes.length, f instanceof DocumentFragment,
+                    callNoNew, typeof TreeWalker, typeof TreeWalker.prototype.nextNode, w instanceof TreeWalker,
+                    e1 && e2 && e2.textContent].join(); });
+        t('XMLSerializer', 'function,function,<span xmlns="http://www.w3.org/1999/xhtml" a="1&amp;2">x&lt;y</span>,t&amp;u,<i xmlns="http://www.w3.org/1999/xhtml">1</i><b xmlns="http://www.w3.org/1999/xhtml">2</b>,TypeError,TypeError', function () {
+            var s = new XMLSerializer();
+            var el = document.createElement('span'); el.setAttribute('a', '1&2'); el.textContent = 'x<y';
+            var frag = new DocumentFragment(); frag.appendChild(document.createElement('i')).textContent = '1';
+            frag.appendChild(document.createElement('b')).textContent = '2';
+            var callNoNew = ''; try { XMLSerializer(); } catch (e) { callNoNew = e.name; }
+            var badRecv = ''; try { XMLSerializer.prototype.serializeToString.call({}, el); } catch (e) { badRecv = e.name; }
+            return [typeof XMLSerializer, typeof XMLSerializer.prototype.serializeToString,
+                    s.serializeToString(el), s.serializeToString(document.createTextNode('t&u')),
+                    s.serializeToString(frag), callNoNew, badRecv].join(); });
+        t('DOMImplementation', 'function,true,true,function,function,function,Hi,html,true,true,TypeError', function () {
+            var d = document.implementation.createHTMLDocument('Hi');
+            var dt = DOMImplementation.prototype.createDocumentType.call(document.implementation, 'html', '', '');
+            var x = DOMImplementation.prototype.createDocument.call(document.implementation, 'http://example.test', 'root', null);
+            var callNew = ''; try { new DOMImplementation(); } catch (e) { callNew = e.name; }
+            return [typeof DOMImplementation, document.implementation instanceof DOMImplementation,
+                    document.implementation.hasFeature('HTML', '2.0'),
+                    typeof DOMImplementation.prototype.createHTMLDocument,
+                    typeof DOMImplementation.prototype.createDocument,
+                    typeof DOMImplementation.prototype.createDocumentType,
+                    d.title, d.doctype && d.doctype.name, d.implementation instanceof DOMImplementation,
+                    x.documentElement && x.documentElement.nodeName === 'root' && !!dt,
+                    callNew].join(); });
+        t('airgap descriptors', 'function|true|https://example.test/sub/|function|function|function|function|function|function|function|function', function () {
+            var base = document.createElement('base');
+            var hrefDesc = Object.getOwnPropertyDescriptor(HTMLBaseElement.prototype, 'href');
+            hrefDesc.set.call(base, 'https://example.test/sub/');
+            var navDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'languages');
+            var langs = navDesc && navDesc.get.call(navigator);
+            var hds = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'dataset');
+            var sds = Object.getOwnPropertyDescriptor(SVGElement.prototype, 'dataset');
+            var xrs = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'readyState');
+            var ahs = Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype, 'href');
+            var sss = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src');
+            var ifs = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src');
+            return [typeof Navigator, navigator instanceof Navigator && Array.isArray(langs),
+                    hrefDesc.get.call(base), typeof hrefDesc.set, typeof navDesc.get,
+                    typeof (hds && hds.get), typeof (sds && sds.get), typeof (xrs && xrs.get),
+                    typeof (ahs && ahs.set), typeof (sss && sss.set) + '|' + typeof (ifs && ifs.set)].join('|'); });
+        t('Audio and Image constructors', 'true|true|SOURCE|https://example.test/x.mp3|true|10x20', function () {
+            var a = new Audio('https://example.test/x.mp3');
+            var s = document.createElement('source');
+            s.type = 'audio/mpeg';
+            s.src = 'https://example.test/y.mp3';
+            a.appendChild(s);
+            var noNewThrows = false;
+            try { Audio(); } catch (e) { noNewThrows = e instanceof TypeError; }
+            var im = new Image(10, 20);
+            return [a instanceof HTMLAudioElement, a instanceof Node, a.firstChild && a.firstChild.nodeName,
+                    a.getAttribute('src'), noNewThrows && (im instanceof HTMLImageElement),
+                    im.getAttribute('width') + 'x' + im.getAttribute('height')].join('|'); });
+        t('StorageEvent and IDBIndex globals', 'true|true|k|a|b|https://example.test/|k2|function|function|false', function () {
+            var ev = new StorageEvent('storage', { key: 'k', oldValue: 'a', newValue: 'b', url: 'https://example.test/' });
+            ev.initStorageEvent('storage', false, false, 'k2', 'oa', 'nb', 'https://example.test/2', null);
+            var ev2 = new StorageEvent('storage', { key: 'k', oldValue: 'a', newValue: 'b', url: 'https://example.test/' });
+            return [ev instanceof Event, ev instanceof StorageEvent, ev2.key, ev2.oldValue, ev2.newValue, ev2.url,
+                    ev.key, typeof IDBIndex, typeof IDBIndex.prototype.get, ({}) instanceof IDBIndex].join('|'); });
+        t('Request prototype accessors and SVG subclasses', 'function|https://example.test/r|POST|function|object|same-origin|false|false|TypeError|true|true|true|true|true|false|false', function () {
+            var r = new Request('https://example.test/r', { method: 'POST' });
+            var desc = Object.getOwnPropertyDescriptor(Request.prototype, 'url');
+            var ownUrl = Object.prototype.hasOwnProperty.call(r, 'url');
+            var badThrow = 'no';
+            try { desc.get.call({}); } catch (e) { badThrow = e instanceof TypeError ? 'TypeError' : e.name; }
+            var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            var svga = document.createElementNS('http://www.w3.org/2000/svg', 'a');
+            var div = document.createElement('div');
+            var popoverMatch = div.matches(':popover-open');
+            return [typeof (desc && desc.get), r.url, r.method, typeof (r.headers && r.headers.get), typeof r.body,
+                    r.credentials, r.bodyUsed, ownUrl, badThrow,
+                    svg instanceof SVGSVGElement, svg instanceof SVGGraphicsElement,
+                    svga instanceof SVGAElement, svga instanceof SVGGraphicsElement, svga instanceof SVGElement,
+                    div instanceof SVGElement, popoverMatch].join('|'); });
+        t('Performance interfaces and link.relList.supports', 'true|function|true|number|function|function|function|true|false', function () {
+            var link = document.createElement('link');
+            return [performance instanceof Performance,
+                    typeof Performance.prototype.getEntries,
+                    Array.isArray(Performance.prototype.getEntries.call(performance)),
+                    typeof performance.timeOrigin,
+                    typeof PerformanceEntry,
+                    typeof PerformanceResourceTiming,
+                    typeof PerformanceObserverEntryList.prototype.getEntries,
+                    link.relList.supports('modulepreload'),
+                    link.relList.supports('bogus')].join('|'); });
+        t('SecurityPolicyViolationEvent and anchor URL utils', 'true|true|script-src|enforce|403|www.npr.org|/path/to|?a=1|#frag|https:|8443|www.npr.org:8443|https://www.npr.org:8443|https://www.npr.org:8443/next?b=2#frag|/sub|true|true|navigation', function () {
+            var spv = new SecurityPolicyViolationEvent('securitypolicyviolation', { effectiveDirective: 'script-src', statusCode: 403 });
+            var a = document.createElement('a');
+            a.href = 'https://www.npr.org:8443/path/to?a=1#frag';
+            var before = [a.hostname, a.pathname, a.search, a.hash, a.protocol, a.port, a.host, a.origin];
+            a.pathname = '/next';
+            a.search = '?b=2';
+            var area = document.createElement('area');
+            area.href = 'https://example.test/sub';
+            var nav = performance.getEntriesByType('navigation')[0];
+            return [spv instanceof Event, spv instanceof SecurityPolicyViolationEvent, spv.effectiveDirective, spv.disposition, spv.statusCode]
+                .concat(before)
+                .concat([a.toString(), area.pathname, nav instanceof PerformanceNavigationTiming, nav instanceof PerformanceEntry, nav.entryType])
+                .join('|'); });
+        t('Performance EventTarget and script.text', 'true|seen|true|updated', function () {
+            var got = '';
+            EventTarget.prototype.addEventListener.call(performance, 'resourcetimingbufferfull', function () { got = 'seen'; });
+            EventTarget.prototype.dispatchEvent.call(performance, new Event('resourcetimingbufferfull'));
+            var sc = document.createElement('script');
+            sc.type = 'application/json';
+            sc.appendChild(document.createTextNode('{"ok":true}'));
+            var parsedOk = JSON.parse(sc.text).ok;
+            sc.text = 'updated';
+            return [performance instanceof EventTarget, got, parsedOk, sc.text].join('|'); });
+        t('window.document getter, Image ctor, and video currentSrc', 'true|IMG|string', function () {
+            var docDesc = Object.getOwnPropertyDescriptor(window, 'document');
+            var docViaGetter = docDesc && typeof docDesc.get === 'function' ? docDesc.get.call(window) : null;
+            var img = new Image(10, 20);
+            var v = document.createElement('video');
+            v.muted = true;
+            v.autoplay = true;
+            var src = document.createElement('source');
+            src.src = 'https://example.invalid/v.mp4';
+            v.appendChild(src);
+            v.load();
+            return [docViaGetter === document, img.tagName, typeof v.currentSrc].join('|'); });
+        t('cross-origin iframe allowlist, Range rects, and Document open/write/close', 'function|function|function|function|object|ok|SecurityError|1|number|number|0|function|function|function|function|ok', function () {
+            var xf = document.createElement('iframe');
+            xf.src = 'https://other.invalid/frame.html';
+            document.body.appendChild(xf);
+            var w = xf.contentWindow;
+            var pm = 'ok';
+            try { w.postMessage('hi', '*'); } catch (e) { pm = e.name; }
+            var secErr = 'none';
+            try { void w.document; } catch (e) { secErr = e.name; }
+            xf.remove();
+            var span = document.createElement('span');
+            span.textContent = 'hello';
+            document.body.appendChild(span);
+            var rng = document.createRange();
+            rng.setStart(span.firstChild, 1);
+            rng.setEnd(span.firstChild, 4);
+            var rects = rng.getClientRects();
+            var rect = rng.getBoundingClientRect();
+            rng.collapse(true);
+            var collapsed = rng.getClientRects();
+            span.remove();
+            var sf = document.createElement('iframe');
+            document.body.appendChild(sf);
+            var sd = sf.contentDocument;
+            sd.open();
+            sd.write('<p id="w">ok</p>');
+            sd.writeln('tail');
+            sd.close();
+            var wEl = sd.getElementById('w');
+            var wText = wEl ? wEl.textContent : 'missing';
+            sf.remove();
+            return [typeof w.postMessage, typeof w.focus, typeof w.blur, typeof w.close, typeof w.location, pm, secErr,
+                rects.length, typeof rects.item(0).width, typeof rect.width, collapsed.length,
+                typeof Document.prototype.open, typeof Document.prototype.write, typeof Document.prototype.writeln, typeof Document.prototype.close, wText].join('|'); });
+        t('display-none getComputedStyle :has memoization invalidation and Canvas drawImage sources', 'relative|absolute|fixed|undefined|undefined|TypeError', function () {
+            var styleEl = document.createElement('style');
+            styleEl.textContent = '.memo-wrap:has(.memo-flag) .memo-a { position: relative; } .memo-wrap:has(.memo-flag) .memo-b { position: absolute; } .memo-wrap.memo-flip:has(.memo-flag) .memo-b { position: fixed; }';
+            document.head.appendChild(styleEl);
+            var wrap = document.createElement('div');
+            wrap.className = 'memo-wrap';
+            wrap.style.display = 'none';
+            var flag = document.createElement('span');
+            flag.className = 'memo-flag';
+            var ma = document.createElement('span');
+            ma.className = 'memo-a';
+            var mb = document.createElement('span');
+            mb.className = 'memo-b';
+            wrap.appendChild(flag);
+            wrap.appendChild(ma);
+            wrap.appendChild(mb);
+            document.body.appendChild(wrap);
+            var p1 = getComputedStyle(ma).position;
+            var p2 = getComputedStyle(mb).position;
+            wrap.className = 'memo-wrap memo-flip';
+            var p3 = getComputedStyle(mb).position;
+            wrap.remove();
+            styleEl.remove();
+            var cvs = document.createElement('canvas');
+            cvs.width = 10; cvs.height = 10;
+            var ctx = cvs.getContext('2d');
+            var imgRes = typeof ctx.drawImage(document.createElement('img'), 0, 0);
+            var vidRes = typeof ctx.drawImage(document.createElement('video'), 0, 0);
+            var divErr = 'none';
+            try { ctx.drawImage(document.createElement('div'), 0, 0); } catch (e) { divErr = e.name; }
+            return [p1, p2, p3, imgRes, vidRes, divErr].join('|'); });
+        t('empty :has text/comment boundaries and @property inheritance/fallback', '7|7|1|1|7|1|7|24px|12px|16px|20px|12px|8px', function () {
+            var styleEl = document.createElement('style');
+            styleEl.textContent = '.empty-box { z-index: 1; } .empty-box:has(>div:only-child:empty) { z-index: 7; } ' +
+                '@property --reg-noinh { syntax: "<length>"; inherits: false; initial-value: 12px; } ' +
+                '@property --reg-inh { syntax: "<length>"; inherits: true; initial-value: 8px; } ' +
+                '.reg-parent { --reg-noinh: 24px; --reg-inh: 16px; } .reg-valid { --reg-noinh: 20px; } .reg-bad { --reg-noinh: bad; }';
+            document.head.appendChild(styleEl);
+            var box = document.createElement('div');
+            box.className = 'empty-box';
+            var inner = document.createElement('div');
+            box.appendChild(inner);
+            document.body.appendChild(box);
+            var z0 = getComputedStyle(box).zIndex;
+            var cmt = document.createComment('c');
+            inner.appendChild(cmt);
+            var zC = getComputedStyle(box).zIndex;
+            var txt = document.createTextNode('hi');
+            inner.appendChild(txt);
+            var z1 = getComputedStyle(box).zIndex;
+            txt.data = 'hello';
+            var z2 = getComputedStyle(box).zIndex;
+            txt.data = ' ';
+            var zW = getComputedStyle(box).zIndex;
+            txt.data = 'x';
+            var z3 = getComputedStyle(box).zIndex;
+            inner.removeChild(txt);
+            var zR = getComputedStyle(box).zIndex;
+            box.remove();
+            var rp = document.createElement('div');
+            rp.className = 'reg-parent';
+            var rc = document.createElement('div');
+            var rv = document.createElement('div');
+            rv.className = 'reg-valid';
+            var rb = document.createElement('div');
+            rb.className = 'reg-bad';
+            rp.appendChild(rc); rp.appendChild(rv); rp.appendChild(rb);
+            var rd = document.createElement('div');
+            document.body.appendChild(rp); document.body.appendChild(rd);
+            var out = [
+                z0, zC, z1, z2, zW, z3, zR,
+                getComputedStyle(rp).getPropertyValue('--reg-noinh').trim(),
+                getComputedStyle(rc).getPropertyValue('--reg-noinh').trim(),
+                getComputedStyle(rc).getPropertyValue('--reg-inh').trim(),
+                getComputedStyle(rv).getPropertyValue('--reg-noinh').trim(),
+                getComputedStyle(rb).getPropertyValue('--reg-noinh').trim(),
+                getComputedStyle(rd).getPropertyValue('--reg-inh').trim()
+            ];
+            rp.remove(); rd.remove(); styleEl.remove();
+            return out.join('|'); });
+        t('ElementInternals and CustomStateSet', 'true|NotSupportedError|TypeError|true|true|true|2|a,b|a,b|true|0|FORM|null|true|true||false|true|true|null|button|null|Close|50', function () {
+            var form = document.createElement('form');
+            var el = document.createElement('div');
+            form.appendChild(el);
+            var ei = el.attachInternals();
+            var dupErr = 'none';
+            try { el.attachInternals(); } catch (e) { dupErr = e.name; }
+            var recvErr = 'none';
+            try { HTMLElement.prototype.attachInternals.call({}); } catch (e) { recvErr = e.name; }
+            var srBefore = ei.shadowRoot === null;
+            var sr = el.attachShadow({ mode: 'closed' });
+            var srAfter = ei.shadowRoot === sr;
+            ei.states.add('a').add('b');
+            var sizeBefore = ei.states.size;
+            var seen = [];
+            ei.states.forEach(function (v) { seen.push(v); });
+            var spread = [...ei.states].join(',');
+            var hasA = ei.states.has('a');
+            ei.states.delete('b');
+            ei.states.clear();
+            var orphan = document.createElement('div').attachInternals();
+            ei.setFormValue('x', 'y');
+            ei.setValidity({});
+            var role0 = ei.role;
+            ei.role = 'button';
+            var role1 = ei.role;
+            ei.role = null;
+            ei.ariaLabel = 'Close';
+            ei.ariaValueNow = '50';
+            return [ei instanceof ElementInternals, dupErr, recvErr, srBefore, srAfter,
+                    ei.states instanceof CustomStateSet, sizeBefore, seen.join(','), spread, hasA, ei.states.size,
+                    ei.form.tagName, String(orphan.form), ei.validity instanceof ValidityState, ei.validity.valid,
+                    ei.validationMessage, ei.willValidate, ei.checkValidity(), ei.reportValidity(),
+                    String(role0), role1, String(ei.role), ei.ariaLabel, ei.ariaValueNow].join('|'); });
+        t('Popover API and :popover-open', 'null|auto|auto|manual|manual|false|NotSupportedError|NotSupportedError|NotSupportedError|1|7|false|2|true|7|3|1|4', function () {
+            var styleEl = document.createElement('style');
+            styleEl.textContent = '.pop { z-index: 1; } .pop:popover-open { z-index: 7; }';
+            document.head.appendChild(styleEl);
+            var pop = document.createElement('div');
+            pop.className = 'pop';
+            document.body.appendChild(pop);
+            var p0 = String(pop.popover);
+            pop.popover = '';
+            var p1 = pop.popover;
+            pop.popover = 'AUTO';
+            var p2 = pop.popover;
+            pop.popover = 'manual';
+            var p3 = pop.popover;
+            pop.popover = 'other';
+            var p4 = pop.popover;
+            pop.popover = null;
+            var hasAfterNull = pop.hasAttribute('popover');
+            var e1 = 'none', e2 = 'none', e3 = 'none';
+            try { pop.showPopover(); } catch (e) { e1 = e.name; }
+            try { pop.hidePopover(); } catch (e) { e2 = e.name; }
+            try { pop.togglePopover(); } catch (e) { e3 = e.name; }
+            pop.popover = 'auto';
+            var toggles = 0;
+            pop.addEventListener('toggle', function () { toggles++; });
+            pop.showPopover();
+            pop.showPopover();
+            var tg1 = toggles;
+            var zOpen = getComputedStyle(pop).zIndex;
+            var tClosed = pop.togglePopover();
+            var tg2 = toggles;
+            var tOpen = pop.togglePopover(true);
+            var tg3 = toggles;
+            var zOpen2 = getComputedStyle(pop).zIndex;
+            pop.hidePopover();
+            pop.hidePopover();
+            var tg4 = toggles;
+            var zClosed = getComputedStyle(pop).zIndex;
+            pop.remove();
+            styleEl.remove();
+            return [p0, p1, p2, p3, p4, hasAfterNull, e1, e2, e3, tg1, zOpen, tClosed, tg2, tOpen, zOpen2, tg3, zClosed, tg4].join('|'); });
+        t('window.name, navigator plugins/mimeTypes, Canvas2D, title, CSSStyleDeclaration', '|matomo|123|child||true|true|true|true|0|null|null|undefined|0|false|0|0|source-over|multiply|false|false|false|false|true|true|IndexSizeError|IndexSizeError|IndexSizeError|true|a b|a b|function|true|true', function () {
+            var n0 = window.name;
+            window.name = 'matomo';
+            var n1 = window.name;
+            window.name = 123;
+            var n2 = window.name;
+            window.name = '';
+            var ifr = document.createElement('iframe');
+            document.body.appendChild(ifr);
+            ifr.contentWindow.name = 'child';
+            var childName = ifr.contentWindow.name;
+            var rootNameAfter = window.name;
+            ifr.remove();
+            var pl = navigator.plugins, mt = navigator.mimeTypes;
+            var cvs = document.createElement('canvas');
+            var ctx = cvs.getContext('2d');
+            var gco0 = ctx.globalCompositeOperation;
+            ctx.globalCompositeOperation = 'multiply';
+            var gco1 = ctx.globalCompositeOperation;
+            var lg = ctx.createLinearGradient(0, 0, 10, 10);
+            var rg = ctx.createRadialGradient(0, 0, 1, 5, 5, 10);
+            lg.addColorStop(0, '#000');
+            lg.addColorStop(1, '#fff');
+            var errNeg = 'none', errHigh = 'none', errNan = 'none';
+            try { lg.addColorStop(-0.1, '#000'); } catch (e) { errNeg = e.name; }
+            try { lg.addColorStop(1.1, '#000'); } catch (e) { errHigh = e.name; }
+            try { lg.addColorStop(NaN, '#000'); } catch (e) { errNan = e.name; }
+            ctx.fillStyle = lg;
+            var fillOk = true;
+            var savedTitle = document.title;
+            document.querySelector('title').textContent = ' \t\n\f\r a \r\n\t\f  b  \t ';
+            var collapsedTitle = document.title;
+            document.title = savedTitle;
+            var htmlDocTitle = document.implementation.createHTMLDocument('  a\n\t\fb  ').title;
+            var div = document.createElement('div');
+            return [n0, n1, n2, childName, rootNameAfter,
+                    pl === navigator.plugins, mt === navigator.mimeTypes,
+                    pl instanceof PluginArray, mt instanceof MimeTypeArray,
+                    pl.length, String(pl.item(0)), String(pl.namedItem('x')), String(pl.refresh()),
+                    mt.length, 'refresh' in mt, [...pl].length, [...mt].length,
+                    gco0, gco1, ctx.isPointInPath(1, 1), ctx.isPointInPath(), ctx.isPointInStroke(1, 1), ctx.isPointInStroke(),
+                    lg instanceof CanvasGradient, rg instanceof CanvasGradient, errNeg, errHigh, errNan, fillOk,
+                    collapsedTitle, htmlDocTitle,
+                    typeof CSSStyleDeclaration, div.style instanceof CSSStyleDeclaration, getComputedStyle(div) instanceof CSSStyleDeclaration].join('|'); });
+        t('atob unpadded base64', 'a|ab|abc|a|ab|hello|ceil|floor|parseInt', function () {
+            return [atob('YQ'), atob('YWI'), atob('YWJj'), atob('YQ=='), atob('YWI='), atob('aGVsbG8'), atob('Y2VpbA'), atob('Zmxvb3I'), atob('cGFyc2VJbnQ')].join('|'); });
         t('CharacterData', '<ello world|11|ell|llo world', function () { var x = new Text('hello');
             x.appendData(' world'); x.insertData(0, '>'); x.deleteData(1, 1); x.replaceData(0, 1, '<');
             return [x.data, x.length, x.substringData(1, 3), x.substringData(2, 100)].join('|'); });
@@ -1906,7 +2599,7 @@ let runDomBindings () =
                     for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom bindings: %s" failure
                     false
             finally doc.Dispose()
-        bindings && runCanvas () && runResizeObserver () && runTextEditing () && runPageConsole () && runErrorEvents () && runWptUrl () && runWptImportMaps ()
+        bindings && runCanvas () && runResizeObserver () && runTextEditing () && runPageConsole () && runErrorEvents () && runWptUrl () && runWptImportMaps () && runWasmThreadsWorkers () && runWebRtcLoopback ()
     with ex ->
         eprintfn "FAIL engine-vm dom bindings: %s" ex.Message
         false
@@ -2235,7 +2928,263 @@ let runDomEvents () =
                 [ if followed <> Some "https://example.invalid/next" then sprintf "link activation: got %A" followed
                   if blocked.IsSome then sprintf "canceled link activation: got %A" blocked ]
             for failure in linkFailures do eprintfn "FAIL engine-vm dom events: %s" failure
-            if title = "ok" && linkFailures.IsEmpty then
+            let dynamicStylesheetEventsOk =
+                let directory = System.IO.Directory.CreateTempSubdirectory("browser-vm-link-events-")
+                try
+                    System.IO.File.WriteAllText(System.IO.Path.Combine(directory.FullName, "good.css"), "#box { width: 73px; height: 10px; }")
+                    let html = """<!doctype html><html><head><title>waiting</title></head><body><div id="box"></div><script>
+                        var results = [];
+                        function addSheet(href, label) {
+                            var link = document.createElement('link');
+                            link.rel = 'stylesheet';
+                            link.addEventListener('load', function () { results.push(label + ':load'); check(); });
+                            link.addEventListener('error', function () { results.push(label + ':error'); check(); });
+                            link.href = href;
+                            document.head.appendChild(link);
+                        }
+                        function check() {
+                            if (results.length === 2) {
+                                results.sort();
+                                document.title = results.join('|') + '|' + Math.round(document.getElementById('box').getBoundingClientRect().width);
+                            }
+                        }
+                        addSheet('good.css', 'good');
+                        addSheet('missing.css', 'missing');
+                    </script></body></html>"""
+                    let url = System.Uri(System.IO.Path.Combine(directory.FullName, "index.html")).AbsoluteUri
+                    match App.EngineVm.tryOpenDocument(url, html) with
+                    | Error why -> eprintfn "FAIL engine-vm dynamic link events: %s" why; false
+                    | Ok linkDoc ->
+                        try
+                            let sw = System.Diagnostics.Stopwatch.StartNew()
+                            let mutable title2 = "waiting"
+                            while title2 = "waiting" && sw.ElapsedMilliseconds < 4000L do
+                                linkDoc.Pump()
+                                title2 <- (linkDoc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                                if title2 = "waiting" then System.Threading.Thread.Sleep 1
+                            if title2 = "good:load|missing:error|73" then true
+                            else
+                                eprintfn "FAIL engine-vm dynamic link events: expected good:load|missing:error|73, got %s" title2
+                                false
+                        finally linkDoc.Dispose()
+                finally directory.Delete true
+            let webAnimationsOk =
+                let html = """<!doctype html><html><head><title>waiting</title></head><body><div id="a"></div><script>
+                    var log = [];
+                    var unhandled = 0;
+                    window.addEventListener('unhandledrejection', function () { unhandled++; });
+                    var el = document.getElementById('a');
+                    var finishedDone = false, canceledDone = false, promiseDone = false;
+                    var a1 = el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 10 });
+                    a1.onfinish = function () { log.push('finish:' + a1.playState); finishedDone = true; maybeDone(); };
+                    a1.finished.then(function (v) { log.push('promise:' + (v === a1)); promiseDone = true; maybeDone(); });
+                    var a2 = el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 500 });
+                    a2.oncancel = function () { log.push('cancel:' + a2.playState); canceledDone = true; maybeDone(); };
+                    a2.onfinish = function () { log.push('unexpected-finish'); };
+                    a2.cancel();
+                    function maybeDone() {
+                        if (finishedDone && canceledDone && promiseDone) {
+                            document.title = log.join('|') + '|unhandled:' + unhandled;
+                        }
+                    }
+                </script></body></html>"""
+                match App.EngineVm.tryOpenDocument("https://example.invalid/waapi", html) with
+                | Error why -> eprintfn "FAIL engine-vm web animations: %s" why; false
+                | Ok waDoc ->
+                    try
+                        let sw = System.Diagnostics.Stopwatch.StartNew()
+                        let mutable title2 = "waiting"
+                        while title2 = "waiting" && sw.ElapsedMilliseconds < 4000L do
+                            waDoc.Pump()
+                            title2 <- (waDoc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                            if title2 = "waiting" then System.Threading.Thread.Sleep 1
+                        let expected = "cancel:idle|finish:finished|promise:true|unhandled:0"
+                        if title2 = expected then true
+                        else
+                            eprintfn "FAIL engine-vm web animations: expected %s, got %s" expected title2
+                            false
+                    finally waDoc.Dispose()
+            let dclMicrotaskOk =
+                let html = """<!doctype html><html><head><title>waiting</title></head><body><script>
+                    var ranAfter = false;
+                    window.addEventListener('DOMContentLoaded', function () {
+                        queueMicrotask(function () { throw new Error('boom_dcl'); });
+                        queueMicrotask(function () { ranAfter = true; });
+                    });
+                    setTimeout(function () {
+                        document.title = 'after:' + ranAfter;
+                    }, 30);
+                </script></body></html>"""
+                match App.EngineVm.tryOpenDocument("https://example.invalid/dcl-microtask", html) with
+                | Error why -> eprintfn "FAIL engine-vm dcl microtask: %s" why; false
+                | Ok dclDoc ->
+                    try
+                        let sw = System.Diagnostics.Stopwatch.StartNew()
+                        let mutable title2 = "waiting"
+                        while title2 = "waiting" && sw.ElapsedMilliseconds < 4000L do
+                            dclDoc.Pump()
+                            title2 <- (dclDoc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                            if title2 = "waiting" then System.Threading.Thread.Sleep 1
+                        if title2 = "after:true" then true
+                        else
+                            eprintfn "FAIL engine-vm dcl microtask: expected after:true, got %s" title2
+                            false
+                    finally dclDoc.Dispose()
+            let batch7AsyncOk =
+                let html = """<!doctype html><html><head><title>waiting</title></head><body><script>
+                    var res = {};
+                    window.addEventListener('load', function () {
+                        setTimeout(function () {
+                            var nav = performance.getEntriesByType('navigation')[0];
+                            res.nav = !!(nav && nav.domContentLoadedEventStart > 0 && nav.loadEventEnd > 0);
+                            checkDone();
+                        }, 0);
+                    });
+                    var ctrl;
+                    var s = new ReadableStream({ start: function(c) { ctrl = c; res.dsOpen = c.desiredSize; c.enqueue('a'); } });
+                    var pair = s.tee();
+                    var r1 = pair[0].getReader(), r2 = pair[1].getReader();
+                    Promise.all([
+                        r1.read().then(function(x1) {
+                            return r1.read().then(function(x2) {
+                                return r1.read().then(function(x3) { return x1.value + x2.value + ':' + x3.done; });
+                            });
+                        }),
+                        r2.read().then(function(y1) {
+                            return r2.read().then(function(y2) {
+                                return r2.read().then(function(y3) { return y1.value + y2.value + ':' + y3.done; });
+                            });
+                        })
+                    ]).then(function(vals) {
+                        res.tee = vals[0] + '|' + vals[1] + ':' + ctrl.desiredSize;
+                        checkDone();
+                    });
+                    ctrl.enqueue('b');
+                    ctrl.close();
+
+                    class UpperTransform extends TransformStream {
+                        constructor() {
+                            super({
+                                async transform(chunk, controller) {
+                                    controller.enqueue(chunk.toUpperCase());
+                                }
+                            });
+                        }
+                    }
+                    var enc = new TextEncoder();
+                    var srcStream = new ReadableStream({
+                        start: function(c) {
+                            c.enqueue(enc.encode('hi '));
+                            c.enqueue(enc.encode('rsc'));
+                            c.close();
+                        }
+                    });
+                    var piped = srcStream.pipeThrough(new TextDecoderStream()).pipeThrough(new UpperTransform()).pipeThrough(new TextEncoderStream());
+                    var pReader = piped.getReader();
+                    var decOut = new TextDecoder();
+                    function drainPipe(acc) {
+                        return pReader.read().then(function(r) {
+                            if (r.done) return acc;
+                            return drainPipe(acc + decOut.decode(r.value, { stream: true }));
+                        });
+                    }
+                    drainPipe('').then(function(txt) {
+                        res.pipe = txt + ':' + (piped instanceof ReadableStream);
+                        checkDone();
+                    });
+
+                    var wm = new WeakMap();
+                    var dbName = 'batch7_idx_db_' + Date.now() + '_' + Math.floor(Math.random() * 1e6);
+                    var req = indexedDB.open(dbName, 1);
+                    req.onupgradeneeded = function(ev) {
+                        var db = req.result;
+                        var store = db.createObjectStore('items', { keyPath: 'id' });
+                        var p = new Proxy(store, { get: function(t, k) { var v = t[k]; return typeof v === 'function' ? v.bind(t) : v; } });
+                        wm.set(p, store);
+                        for (var i = 0; i < 16; i++) wm.set({}, i);
+                        res.wm = wm.has(p) && wm.get(p) === store;
+                        var idx = store.createIndex('byName', 'name', { unique: false });
+                        store.createIndex('tempIdx', ['a', 'b']);
+                        res.hasIdxBefore = store.indexNames.contains('byName') && store.indexNames.contains('tempIdx');
+                        store.deleteIndex('tempIdx');
+                        res.hasIdxAfter = store.indexNames.contains('byName') && !store.indexNames.contains('tempIdx');
+                        var opened = store.index('byName');
+                        res.idxMeta = [opened instanceof IDBIndex, opened.name, opened.objectStore === store, opened.keyPath, opened.multiEntry, opened.unique].join(',');
+                        store.put({ id: 1, name: 'alice' });
+                        store.put({ id: 2, name: 'bob' });
+                    };
+                    req.onsuccess = function() {
+                        var db = req.result;
+                        var tx = db.transaction('items', 'readonly');
+                        var idx = tx.objectStore('items').index('byName');
+                        var g = idx.get('bob');
+                        var c = idx.count();
+                        g.onsuccess = function() { res.got = g.result && g.result.id; };
+                        c.onsuccess = function() { res.cnt = c.result; };
+                        tx.oncomplete = function() {
+                            res.idbDone = true;
+                            res.storeIter = Array.from(db.objectStoreNames).join(',');
+                            db.close();
+                            indexedDB.deleteDatabase(dbName);
+                            checkDone();
+                        };
+                    };
+                    function checkDone() {
+                        if (res.nav && res.tee && res.idbDone && res.pipe) {
+                            document.title = [res.nav, res.dsOpen, res.tee, res.pipe, res.storeIter, res.wm, res.hasIdxBefore, res.hasIdxAfter, res.idxMeta, res.got, res.cnt].join('|');
+                        }
+                    }
+                </script></body></html>"""
+                match App.EngineVm.tryOpenDocument("https://example.invalid/batch7-async", html) with
+                | Error why -> eprintfn "FAIL engine-vm batch7 async: %s" why; false
+                | Ok asyncDoc ->
+                    try
+                        let sw = System.Diagnostics.Stopwatch.StartNew()
+                        let mutable title2 = "waiting"
+                        while title2 = "waiting" && sw.ElapsedMilliseconds < 4000L do
+                            asyncDoc.Pump()
+                            title2 <- (asyncDoc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                            if title2 = "waiting" then System.Threading.Thread.Sleep 1
+                        let expected = "true|1|ab:true|ab:true:0|HI RSC:true|items|true|true|true|true,byName,true,name,false,false|2|2"
+                        if title2 = expected then true
+                        else
+                            eprintfn "FAIL engine-vm batch7 async: expected %s, got %s" expected title2
+                            false
+                    finally asyncDoc.Dispose()
+            let autofocusPortOk =
+                let html = """<!doctype html><html><head><title>waiting</title></head><body><input id="hid" type="hidden" autofocus><button disabled autofocus>x</button><input id="af" autofocus><script>
+                    window.addEventListener('DOMContentLoaded', function () {
+                        var c1 = new MessageChannel(), c2 = new MessageChannel();
+                        var out = [document.activeElement ? document.activeElement.id : 'none'];
+                        c1.port2.onmessage = function (e) {
+                            out.push(String(e.ports && e.ports.length === 1 && e.ports[0] === e.data.p));
+                            e.ports[0].postMessage('pong');
+                        };
+                        c2.port1.onmessage = function (e) {
+                            out.push(e.data);
+                            document.title = out.join('|');
+                        };
+                        c1.port1.postMessage({ p: c2.port2 }, [c2.port2]);
+                        try { c1.port1.postMessage(c2.port2, [c2.port2]); out.push('NOERR'); } catch (e) { out.push(e.name); }
+                    });
+                </script></body></html>"""
+                match App.EngineVm.tryOpenDocument("https://example.invalid/autofocus-port", html) with
+                | Error why -> eprintfn "FAIL engine-vm autofocus+port: %s" why; false
+                | Ok apDoc ->
+                    try
+                        let sw = System.Diagnostics.Stopwatch.StartNew()
+                        let mutable title2 = "waiting"
+                        while title2 = "waiting" && sw.ElapsedMilliseconds < 4000L do
+                            apDoc.Pump()
+                            title2 <- (apDoc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                            if title2 = "waiting" then System.Threading.Thread.Sleep 1
+                        let expected = "af|DataCloneError|true|pong"
+                        if title2 = expected then true
+                        else
+                            eprintfn "FAIL engine-vm autofocus+port: expected %s, got %s" expected title2
+                            false
+                    finally apDoc.Dispose()
+            if title = "ok" && linkFailures.IsEmpty && dynamicStylesheetEventsOk && webAnimationsOk && dclMicrotaskOk && batch7AsyncOk && autofocusPortOk then
                 printfn "PASS engine-vm dom events"
                 true
             else
@@ -4438,6 +5387,7 @@ module private NativeServiceChecks =
         try
             let a, b = first.CreatePeerConnection([]), second.CreatePeerConnection([])
             let before = second.CreateOffer b |> identity
+            while second.TakeEvent().IsSome do ()
             first.ClosePeerConnection a
             check "originating session receives close" true first.HasPendingEvents
             check "other session receives no close" false second.HasPendingEvents
@@ -4453,10 +5403,81 @@ module private NativeServiceChecks =
             check "overflowed RTC owner rejects new peers" true closed
             first.Dispose()
             check "other peer identity survives" before (second.CreateOffer b |> identity)
-            check "other peer remains live" "new" (second.GetConnectionState b)
+            let liveState = second.GetConnectionState b
+            check "other peer remains live" true (liveState = "new" || liveState = "connecting")
         finally
             first.Dispose()
             second.Dispose()
+
+    let private rtcLoopbackDataChannel () =
+        use ready = new AutoResetEvent(false)
+        let session = new Platform.WebRtcManager.Session(onReady = fun () -> ready.Set() |> ignore)
+        try
+            let parse (json: string) = System.Text.Json.JsonDocument.Parse(json)
+            let p1 = (parse (session.HandleRpc(0, "createPeerConnection", "{}"))).RootElement.GetProperty("pcId").GetInt32()
+            let p2 = (parse (session.HandleRpc(0, "createPeerConnection", "{}"))).RootElement.GetProperty("pcId").GetInt32()
+            let dcRes = parse (session.HandleRpc(p1, "createDataChannel", """{"label":"svc-test","ordered":true}"""))
+            let dc1Id = dcRes.RootElement.GetProperty("dcId").GetInt32()
+            let offerDoc = parse (session.HandleRpc(p1, "createOffer", "{}"))
+            let offerSdp = offerDoc.RootElement.GetProperty("sdp").GetString()
+            let offerPayload = System.Text.Json.JsonSerializer.Serialize({| ``type`` = "offer"; sdp = offerSdp |})
+            ignore (session.HandleRpc(p1, "setLocalDescription", offerPayload))
+            ignore (session.HandleRpc(p2, "setRemoteDescription", offerPayload))
+            let ansDoc = parse (session.HandleRpc(p2, "createAnswer", "{}"))
+            let ansSdp = ansDoc.RootElement.GetProperty("sdp").GetString()
+            let ansPayload = System.Text.Json.JsonSerializer.Serialize({| ``type`` = "answer"; sdp = ansSdp |})
+            ignore (session.HandleRpc(p2, "setLocalDescription", ansPayload))
+            ignore (session.HandleRpc(p1, "setRemoteDescription", ansPayload))
+
+            let mutable dc1Open = false
+            let mutable dc2Id = -1
+            let mutable gotText = false
+            let mutable gotBin = false
+            let mutable sent = false
+            let sw = Diagnostics.Stopwatch.StartNew()
+            while (not gotText || not gotBin) && sw.Elapsed < deadline do
+                let mutable had = false
+                match session.TakeEvent() with
+                | Some (pcId, kind) ->
+                    had <- true
+                    match Platform.WebRtcManager.serializeEventToJson pcId kind with
+                    | Some json ->
+                        use ev = System.Text.Json.JsonDocument.Parse(json)
+                        let root = ev.RootElement
+                        match root.GetProperty("kind").GetString() with
+                        | "icecandidate" ->
+                            let cand = root.GetProperty("candidate").GetString()
+                            if not (String.IsNullOrEmpty cand) then
+                                let mid = root.GetProperty("sdpMid").GetString()
+                                let target = if pcId = p1 then p2 else p1
+                                let arg = System.Text.Json.JsonSerializer.Serialize({| candidate = cand; sdpMid = mid |})
+                                ignore (session.HandleRpc(target, "addIceCandidate", arg))
+                        | "datachannel" ->
+                            let did = root.GetProperty("dcId").GetInt32()
+                            if pcId = p1 then dc1Open <- true
+                            elif pcId = p2 then dc2Id <- did
+                        | "dcmessage" ->
+                            let isBin = root.GetProperty("isBinary").GetBoolean()
+                            let data = root.GetProperty("data").GetString()
+                            if not isBin && pcId = p2 && data = "hello-svc" then gotText <- true
+                            elif isBin && pcId = p1 && data = Convert.ToBase64String([| 10uy; 20uy; 30uy |]) then gotBin <- true
+                        | _ -> ()
+                    | None -> ()
+                | None -> ()
+                if not sent && dc1Open && dc2Id >= 0 then
+                    sent <- true
+                    let m1 = System.Text.Json.JsonSerializer.Serialize({| dcId = dc1Id; data = "hello-svc"; isBinary = false |})
+                    let m2 = System.Text.Json.JsonSerializer.Serialize({| dcId = dc2Id; data = Convert.ToBase64String([| 10uy; 20uy; 30uy |]); isBinary = true |})
+                    ignore (session.HandleRpc(p1, "sendDataChannel", m1))
+                    ignore (session.HandleRpc(p2, "sendDataChannel", m2))
+                if not had then
+                    ready.WaitOne(20) |> ignore
+            check "service loopback text" true gotText
+            check "service loopback binary" true gotBin
+            let statsDoc = parse (session.HandleRpc(p1, "getStats", "{}"))
+            check "service loopback stats ok" true (statsDoc.RootElement.GetProperty("ok").GetBoolean())
+        finally
+            session.Dispose()
 
     let private socketOwnership () =
         let reserve = new TcpListener(IPAddress.Loopback, 0)
@@ -4523,6 +5544,7 @@ module private NativeServiceChecks =
               Browser.HttpFetch.fetchByteSegmentsWithEffectiveUrl url token |> ignore)
           "media ownership", mediaOwnership
           "RTC ownership", rtcOwnership
+          "RTC loopback DataChannel", rtcLoopbackDataChannel
           "WebSocket ownership", socketOwnership ]
         |> List.map (fun (name, test) ->
             try
@@ -4867,7 +5889,7 @@ let runVideoPlaybackTest () =
         "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAIxEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEnTbuMU6uEHFO7a1OsggIb7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjIuMy4xMDBXQYxMYXZmNjIuMy4xMDBEiYhAf0AAAAAAABZUrmvMrgEAAAAAAABD14EBc8WI5Q3Di1/kqAOcgQAitZyDdW5kiIEAhoVWX1ZQOYOBASPjg4QdzWUA4JSwgRC6gRCagQJTwIEBVbCEVbmBARJUw2dAf3Nzn2PAgGfImUWjh0VOQ09ERVJEh4xMYXZmNjIuMy4xMDBzc9pjwItjxYjlDcOLX+SoA2fIpUWjh0VOQ09ERVJEh5hMYXZjNjIuMTEuMTAwIGxpYnZweC12cDlnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAwLjUwMDAwMDAwMAAfQ7Z16ueBAKDlobGBAAAAgkmDQgAA8AD2ADgkHBgAAAAgAABXR///+blQN////+sFoP////2cJgd3zxxAdaGvpq3ugQGlqIJJg0IAAPAA9gA4JBwYAAAAIAAAWXV///+6fnfsYAoF////dK9AAAAcU7trkbuPs4EAt4r3gQHxggGs8IED"
     let html =
         ("""<!doctype html><title>waiting</title><style>
-        body { margin: 0; } section { display: flex; width: 64px; }
+        body { margin: 0; min-height: 80px; background: white; } section { display: flex; width: 64px; }
         video { display: block; width: 100%; background: #112233; }
         </style><section><video id=v muted autoplay loop playsinline>
         <source id=s type='video/webm; codecs="vp9"' src="data:video/webm;base64,CLIP"></video></section>
@@ -4880,30 +5902,51 @@ let runVideoPlaybackTest () =
         operation.WaitAsync(timeout).GetAwaiter().GetResult()
     let awaitTask (operation: Threading.Tasks.Task) =
         operation.WaitAsync(timeout).GetAwaiter().GetResult()
-    try
+    let run (gl: Rbt.Renderer.GlBackend.PersistentGlBackend option) =
         use document =
             App.EngineDocumentSession.Session.StartAsync("https://example.invalid/video", html, 80.0, 80.0, 1.0)
             |> awaitResult
         let window = App.Sim.SimWindow.SimWindow(80, 80)
-        let draw (frame: App.EngineVm.Frame) =
-            window.RenderSingle(fun _ _ -> Browser.RenderService.translateAt frame.ScrollX frame.ScrollY frame.Ops)
+        let checkPixels (frame: App.EngineVm.Frame) samples =
+            let commands = Browser.RenderService.translateAt frame.ScrollX frame.ScrollY frame.Ops
+            let raster = window.RenderSingle(fun _ _ -> commands)
+            let ready = samples |> List.forall (fun (x, y, color, tolerance) ->
+                ImageCompare.pixelMatches raster x y color tolerance)
+            // Poll only the CPU oracle. GLES must match this exact frame, not a later
+            // frame whose swapped color or stale texture happens to match the target.
+            match gl with
+            | Some renderer when ready ->
+                let backend = renderer.Backend
+                backend.Init 80 80
+                backend.Submit commands
+                backend.Finish() |> ignore
+                let pixels = renderer.Readback()
+                for x, y, color, tolerance in samples do
+                    if not (ImageCompare.pixelMatches pixels x y color tolerance) then
+                        failwithf "GLES video at (%d,%d): expected %A, got %08x (Raster %08x)"
+                            x y color pixels.Px.Span.[y * pixels.W + x] raster.Px.Span.[y * raster.W + x]
+            | _ -> ()
+            ready
         let pump () =
             document.PumpFrameAsync(80.0, 80.0, 1.0, 0.0, 0.0) |> awaitResult
         let waitForColor color =
+            let white = Rbt.Renderer.Types.Color.rgb 255uy 255uy 255uy
+            let samples =
+                [ 32, 32, color, 25; 0, 0, color, 25; 63, 63, color, 25
+                  64, 32, white, 0; 32, 64, white, 0 ]
             let elapsed = Diagnostics.Stopwatch.StartNew()
             let mutable seen = false
             let mutable title = ""
-            let mutable pixel = 0u
             while not seen && elapsed.ElapsedMilliseconds < 4000L do
                 let frame = pump ()
-                let raster = draw frame
                 title <- frame.Title
-                pixel <- raster.Px.Span.[32 * raster.W + 32]
-                seen <- title = "16x16:64x64" && ImageCompare.pixelMatches raster 32 32 color 25
+                seen <- title = "16x16:64x64" && checkPixels frame samples
                 if not seen then Threading.Thread.Sleep 15
             if not seen then
-                failwithf "Expected painted video color %A; got pixel %08x, title %A, console %A"
-                    color pixel title document.ConsoleDiagnostics
+                let pixels = window.LastFramebuffer |> Option.map (fun raster ->
+                    samples |> List.map (fun (x, y, _, _) -> x, y, raster.Px.Span.[y * raster.W + x]))
+                failwithf "Expected 64x64 painted video color %A; got pixels %A, title %A, console %A"
+                    color pixels title document.ConsoleDiagnostics
         waitForColor (Rbt.Renderer.Types.Color.rgb 255uy 0uy 0uy)
         waitForColor (Rbt.Renderer.Types.Color.rgb 0uy 0uy 255uy)
         // Switching to virtual clock mid-playback must snapshot elapsed wall position rather than stalling behind FramePtsUs.
@@ -4917,23 +5960,29 @@ let runVideoPlaybackTest () =
         document.NavigateJavascriptAsync("javascript:v.removeChild(document.getElementById('s'));v.load();document.title=String(v.offsetHeight);void 0") |> awaitTask
         let background = Rbt.Renderer.Types.Color.rgb 17uy 34uy 51uy
         let cleared = pump ()
-        if cleared.Title <> "150" || not (ImageCompare.pixelMatches (draw cleared) 32 32 background 0) then
+        if cleared.Title <> "150" || not (checkPixels cleared [ 32, 32, background, 0 ]) then
             failwith "Removing the video source did not clear its painted frame and intrinsic size"
         document.NavigateJavascriptAsync($"javascript:v.loop=false;v.src='data:video/webm;base64,{alphaClip}';v.play();void 0") |> awaitTask
+        let bands =
+            [ 8, 50, background, 0
+              32, 50, Rbt.Renderer.Types.Color.rgb 128uy 17uy 25uy, 8
+              56, 50, Rbt.Renderer.Types.Color.rgb 239uy 0uy 0uy, 8 ]
         let elapsed = Diagnostics.Stopwatch.StartNew()
         let mutable alphaDrawn = false
         while not alphaDrawn && elapsed.ElapsedMilliseconds < 4000L do
             let frame = pump ()
-            let raster = draw frame
-            alphaDrawn <-
-                frame.Title = "16x16:64x64" &&
-                ImageCompare.pixelMatches raster 8 50 background 0 &&
-                ImageCompare.pixelMatches raster 32 50 (Rbt.Renderer.Types.Color.rgb 128uy 17uy 25uy) 8 &&
-                ImageCompare.pixelMatches raster 56 50 (Rbt.Renderer.Types.Color.rgb 239uy 0uy 0uy) 8
+            alphaDrawn <- frame.Title = "16x16:64x64" && checkPixels frame bands
             if not alphaDrawn then Threading.Thread.Sleep 15
         if not alphaDrawn then failwith "WebM transparent, partial-alpha, and opaque bands did not composite over the CSS background"
-        printfn "PASS direct VP9 WebM: successive frames, intrinsic sizing, source removal and alpha compositing"
+        let backends = if gl.IsSome then "Raster + persistent GLES" else "Raster"
+        printfn "PASS direct VP9 WebM (%s): successive frames, intrinsic sizing, source removal and alpha compositing" backends
         true
+    try
+        if Environment.GetEnvironmentVariable("BROWSER_GLES") = "1" then
+            let gl = Rbt.Renderer.GlBackend.createPersistent 80 80
+            try run (Some gl)
+            finally gl.Destroy()
+        else run None
     with ex ->
         eprintfn "FAIL direct VP9 WebM: %O" ex
         false

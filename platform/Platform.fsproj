@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RbtImageVersion Condition="'$(RbtImageVersion)' == ''">0.1.6</RbtImageVersion>
+    <RbtTlsVersion Condition="'$(RbtTlsVersion)' == ''">0.2.0</RbtTlsVersion>
     <RbtRendererVersion Condition="'$(RbtRendererVersion)' == ''">0.1.17</RbtRendererVersion>
     <OutputType>Library</OutputType>
     <TargetFramework>net10.0</TargetFramework>
@@ -8,17 +9,26 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="src/ImageDecode.fs" />
+    <Compile Include="src/LiveVideoCodec.fs" />
+    <Compile Include="src/LiveAudioEngine.fs" />
+    <Compile Include="src/MediaCapture.fs" />
     <Compile Include="src/VideoDecode.fs" />
     <Compile Include="src/OpusCodec.fs" />
     <Compile Include="src/AudioPlayback.fs" />
+    <Compile Include="src/ProxyTunnel.fs" />
+    <Compile Include="src/BrowserHttp.fs" />
     <Compile Include="src/LiveKitSignaling.fs" />
     <Compile Include="src/WebRtcManager.fs" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="Rbt.Tls" Version="$(RbtTlsVersion)" Condition="'$(RbtTlsProject)' == ''" />
+    <ProjectReference Include="$(RbtTlsProject)" Condition="'$(RbtTlsProject)' != ''" />
     <PackageReference Include="Rbt.EventLoop" Version="0.2.0" />
-    <PackageReference Include="Rbt.Renderer" Version="$(RbtRendererVersion)" />
+    <PackageReference Include="Rbt.Renderer" Version="$(RbtRendererVersion)" Condition="'$(RbtRendererProject)' == ''" />
+    <ProjectReference Include="$(RbtRendererProject)" Condition="'$(RbtRendererProject)' != ''" />
     <PackageReference Include="Rbt.Image" Version="$(RbtImageVersion)" />
-    <PackageReference Include="Sfu.Domain" Version="0.1.1" />
-    <PackageReference Include="Sfu.Protocols" Version="0.1.1" />
+    <ProjectReference Include="../rbt-webrtc/Rbt.WebRtc.fsproj" Condition="'$(RbtWebRtcProject)' == '' And Exists('../rbt-webrtc/Rbt.WebRtc.fsproj')" />
+    <ProjectReference Include="../../rbt-webrtc/Rbt.WebRtc.fsproj" Condition="'$(RbtWebRtcProject)' == '' And !Exists('../rbt-webrtc/Rbt.WebRtc.fsproj')" />
+    <ProjectReference Include="$(RbtWebRtcProject)" Condition="'$(RbtWebRtcProject)' != ''" />
   </ItemGroup>
 </Project>

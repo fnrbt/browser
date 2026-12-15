@@ -77,7 +77,7 @@ type private DirectSource = {
 }
 
 type private VideoSession = {
-    NodeId: int
+    mutable NodeId: int
     Direct: DirectSource option
     mutable State: VideoState
     mutable Width: int
@@ -112,6 +112,7 @@ let private emptyStats = {
 }
 
 let private sessions = Dictionary<int, VideoSession>()
+let private webRtcDecoders = Dictionary<int, Platform.LiveVideoCodec.LiveVideoDecoder>()
 let private sessionsLock = obj()
 let mutable private debugStats = emptyStats
 let mutable private liveWorkers = 0
@@ -188,15 +189,26 @@ let private setError (s: VideoSession) =
     Monitor.PulseAll(sessionsLock)
 
 let closeSession sessionId =
-    let direct =
+    let direct, rtcDec =
         lock sessionsLock (fun () ->
-            match sessions.TryGetValue(sessionId) with
-            | true, s ->
-                sessions.Remove(sessionId) |> ignore
-                s.Removed <- true
-                Monitor.PulseAll(sessionsLock)
-                s.Direct
-            | _ -> None)
+            let d =
+                match sessions.TryGetValue(sessionId) with
+                | true, s ->
+                    sessions.Remove(sessionId) |> ignore
+                    s.Removed <- true
+                    Monitor.PulseAll(sessionsLock)
+                    s.Direct
+                | _ -> None
+            let dec =
+                match webRtcDecoders.TryGetValue(sessionId) with
+                | true, x ->
+                    webRtcDecoders.Remove(sessionId) |> ignore
+                    Some x
+                | _ -> None
+            d, dec)
+    match rtcDec with
+    | Some d -> try (d :> IDisposable).Dispose() with _ -> ()
+    | None -> ()
     match direct with
     | Some source -> source.Closed.Cancel()
     | None -> ()
@@ -223,10 +235,82 @@ let triggerDeferredOpen sessionId =
         else false) false
     if failed then signal onReady
 
-let openVideoWebRtc sessionId nodeId = openVideoDeferred sessionId nodeId
+let openVideoWebRtc sessionId nodeId =
+    let wake =
+        lock sessionsLock (fun () ->
+            match sessions.TryGetValue(sessionId) with
+            | true, s when not s.Removed ->
+                s.NodeId <- nodeId
+                s.Frame.IsSome
+            | _ ->
+                let s = newSession nodeId None
+                s.State <- Playing
+                s.PlayStartWallUs <- nowUs()
+                sessions.[sessionId] <- s
+                false)
+    if wake then signal onReady
 
-let feedWebRtcFrame sessionId (data: byte[]) (_isKeyframe: bool) (_timestamp: uint32) =
-    appendStreamBytes sessionId (int64 data.Length)
+let rebindVideoNode sessionId nodeId =
+    let wake =
+        lock sessionsLock (fun () ->
+            match sessions.TryGetValue(sessionId) with
+            | true, s when not s.Removed ->
+                s.NodeId <- nodeId
+                true
+            | _ -> false)
+    if wake then signal onReady
+
+let feedWebRtcFramebuffer sessionId (fb: Framebuffer) (timestamp: uint32) =
+    let updated =
+        lock sessionsLock (fun () ->
+            match sessions.TryGetValue(sessionId) with
+            | true, s when not s.Removed ->
+                s.Width <- fb.W
+                s.Height <- fb.H
+                s.Frame <- Some fb
+                s.State <- Playing
+                s.Serial <- s.Serial + 1L
+                s.FramePtsUs <- int64 timestamp * 1000L / 90L
+                debugStats <-
+                    { debugStats with
+                        DecodeFrames = debugStats.DecodeFrames + 1
+                        LastWidth = fb.W
+                        LastHeight = fb.H
+                        LastNodeId = s.NodeId
+                        LastPtsUs = s.FramePtsUs }
+                s.NodeId > 0
+            | _ -> false)
+    if updated then signal onReady
+
+let feedWebRtcCodecFrame sessionId (codec: Platform.LiveVideoCodec.VideoCodec) (data: byte[]) (_isKeyframe: bool) (timestamp: uint32) =
+    if not (isNull data) && data.Length > 0 then
+        appendStreamBytes sessionId (int64 data.Length)
+        let decoderOpt =
+            lock sessionsLock (fun () ->
+                match sessions.TryGetValue(sessionId) with
+                | true, s when not s.Removed ->
+                    match webRtcDecoders.TryGetValue(sessionId) with
+                    | true, dec when dec.Codec = codec -> Some dec
+                    | true, oldDec ->
+                        webRtcDecoders.Remove(sessionId) |> ignore
+                        try (oldDec :> IDisposable).Dispose() with _ -> ()
+                        let dec = new Platform.LiveVideoCodec.LiveVideoDecoder(codec)
+                        webRtcDecoders.[sessionId] <- dec
+                        Some dec
+                    | false, _ ->
+                        let dec = new Platform.LiveVideoCodec.LiveVideoDecoder(codec)
+                        webRtcDecoders.[sessionId] <- dec
+                        Some dec
+                | _ -> None)
+        match decoderOpt with
+        | Some dec ->
+            match dec.Decode(data) with
+            | Some fb -> feedWebRtcFramebuffer sessionId fb timestamp
+            | None -> ()
+        | None -> ()
+
+let feedWebRtcFrame sessionId (data: byte[]) (isKeyframe: bool) (timestamp: uint32) =
+    feedWebRtcCodecFrame sessionId Platform.LiveVideoCodec.VideoCodec.H264 data isKeyframe timestamp
 
 let play sessionId =
     withSession sessionId (fun s ->

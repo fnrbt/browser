@@ -766,11 +766,34 @@ let createOperations (ctx: Context) : JsValue =
         jsRect { x = x; y = y; width = width; height = height })
     add "elementFromPoint" 2 (fun args ->
         jsOptional (ctx.ElementFromPoint (JsInterop.toNumber (arg args 0)) (JsInterop.toNumber (arg args 1))))
-    add "documentWrite" 2 (fun args ->
+    let mutable childWriteBuffers : Map<int, string> = Map.empty
+    add "documentOpen" 1 (fun args ->
         let doc = document ctx args 0
         if not (obj.ReferenceEquals(doc, ctx.Document)) then
-            JsInterop.typeError<unit> "Cannot write to an inert parsed document"
-        ctx.Write (str args 1)
+            childWriteBuffers <- Map.add doc.id "" childWriteBuffers
+            while doc.firstChild.IsSome do
+                MutableDom.removeChild doc doc.firstChild.Value
+        doneValue ())
+    add "documentWrite" 2 (fun args ->
+        let doc = document ctx args 0
+        if obj.ReferenceEquals(doc, ctx.Document) then
+            ctx.Write (str args 1)
+        else
+            let prev = Map.tryFind doc.id childWriteBuffers |> Option.defaultValue ""
+            let combined = prev + str args 1
+            childWriteBuffers <- Map.add doc.id combined childWriteBuffers
+            while doc.firstChild.IsSome do
+                MutableDom.removeChild doc doc.firstChild.Value
+            withOwner ctx doc (fun () ->
+                for tree in HtmlParser.parseInertHtmlDocument combined do
+                    let child = MutableDom.fromDomNode ctx.Factory tree
+                    markScriptsInert child
+                    MutableDom.appendChild doc child)
+        doneValue ())
+    add "documentClose" 1 (fun args ->
+        let doc = document ctx args 0
+        if not (obj.ReferenceEquals(doc, ctx.Document)) then
+            childWriteBuffers <- Map.remove doc.id childWriteBuffers
         doneValue ())
     add "historyUrlChanged" 1 (fun args -> JsInterop.ofString (ctx.UrlChanged (str args 0)))
     add "locationComponent" 1 (fun args -> JsInterop.ofString (ctx.LocationComponent (JsInterop.toInt (arg args 0))))
@@ -800,6 +823,7 @@ let createOperations (ctx: Context) : JsValue =
     add "mediaPause" 1 (fun args -> ctx.MediaPause (element ctx args 0); doneValue ())
     add "mediaMseAttach" 2 (fun args -> ctx.MediaMseAttach (element ctx args 0) (JsInterop.toInt (arg args 1)); doneValue ())
     add "mediaLoop" 2 (fun args -> ctx.MediaLoop (element ctx args 0) (JsInterop.toBoolean (arg args 1)); doneValue ())
+    add "mediaNodeId" 1 (fun args -> JsInterop.ofNumber (float (element ctx args 0).id))
     table
 
 /// Install hooks after the runtime surface has supplied initializeNode and record. Attribute
