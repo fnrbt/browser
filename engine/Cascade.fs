@@ -1463,9 +1463,9 @@ let fontUrlPriority (url: string) : int =
     let bare =
         let q = u.IndexOf('?')
         if q >= 0 then u.Substring(0, q) else u
-    if bare.EndsWith(".ttf") || bare.EndsWith(".otf") then 0
-    elif bare.EndsWith(".woff") then 10        // not supported but harmless attempt
-    elif bare.EndsWith(".woff2") then 20
+    if bare.EndsWith(".woff2") then 0
+    elif bare.EndsWith(".woff") then 10
+    elif bare.EndsWith(".ttf") || bare.EndsWith(".otf") then 20
     elif bare.EndsWith(".eot") then 30
     elif bare.EndsWith(".svg") then 40         // SVG fonts — never supported
     else 5                                      // unknown extension; try anyway
@@ -3101,7 +3101,7 @@ let private knownSupportsProperties =
         "position"; "top"; "right"; "bottom"; "left"; "z-index"; "overflow"; "scrollbar-gutter"; "scrollbar-width"; "scrollbar-color"; "opacity"
         "flex"; "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"
         "flex-grow"; "flex-shrink"; "flex-basis"; "order"; "align-self"
-        "grid-template-columns"; "grid-template-rows"; "grid-auto-flow"; "grid-column"; "grid-row"; "gap"
+        "grid-template"; "grid-template-columns"; "grid-template-rows"; "grid-template-areas"; "grid-auto-flow"; "grid-column"; "grid-row"; "gap"
         "grid-column-start"; "grid-column-end"; "grid-row-start"; "grid-row-end"
         "border"; "border-top"; "border-right"; "border-bottom"; "border-left"
         "border-width"; "border-style"; "border-color"; "border-radius"
@@ -4654,6 +4654,7 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             Some [decl.Property + "-start"; decl.Property + "-end"]
         | "inset" -> Some ["top"; "right"; "bottom"; "left"]
         | "grid-column" | "grid-row" -> Some [decl.Property + "-start"; decl.Property + "-end"]
+        | "grid-template" -> Some ["grid-template-rows"; "grid-template-columns"; "grid-template-areas"]
         | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius"
         | "border-start-start-radius" | "border-start-end-radius" | "border-end-start-radius" | "border-end-end-radius" ->
             Some [decl.Property; decl.Property + "-y"]
@@ -5508,6 +5509,90 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                 | _ -> false
             if parseFontParts (componentsOfText value) then List.ofSeq results else [decl]
         | _ -> [decl]
+    | "grid-template" ->
+        match decl.Value with
+        | Keyword "none" ->
+            [ { decl with Property = "grid-template-rows"; Value = Keyword "none" }
+              { decl with Property = "grid-template-columns"; Value = Keyword "none" }
+              { decl with Property = "grid-template-areas"; Value = Keyword "none" } ]
+        | Keyword raw ->
+            let s = raw.Trim()
+            // Split on first top-level '/' outside quotes, parens, and [...] line-name brackets.
+            let mutable slashIdx = -1
+            let mutable parenDepth = 0
+            let mutable bracketDepth = 0
+            let mutable inQuote = '\000'
+            let mutable i = 0
+            while i < s.Length && slashIdx < 0 do
+                let c = s.[i]
+                if inQuote <> '\000' then
+                    if c = '\\' && i + 1 < s.Length then i <- i + 1
+                    elif c = inQuote then inQuote <- '\000'
+                elif c = '"' || c = '\'' then
+                    inQuote <- c
+                elif c = '(' then parenDepth <- parenDepth + 1
+                elif c = ')' && parenDepth > 0 then parenDepth <- parenDepth - 1
+                elif c = '[' then bracketDepth <- bracketDepth + 1
+                elif c = ']' && bracketDepth > 0 then bracketDepth <- bracketDepth - 1
+                elif c = '/' && parenDepth = 0 && bracketDepth = 0 then
+                    slashIdx <- i
+                i <- i + 1
+            let leftPart = if slashIdx >= 0 then s.Substring(0, slashIdx).Trim() else s
+            let colsPart = if slashIdx >= 0 then Some (s.Substring(slashIdx + 1).Trim()) else None
+            if leftPart.Contains("\"") || leftPart.Contains("'") then
+                // Areas syntax: ( [line-names]? <string> <track-size>? [line-names]? )+ ( / <explicit-track-list> )?
+                let areas = ResizeArray<string>()
+                let rows = ResizeArray<string>()
+                let mutable pos = 0
+                let mutable pendingTokens = System.Text.StringBuilder()
+                let flushPendingAsRowSize () =
+                    let t = pendingTokens.ToString().Trim()
+                    pendingTokens.Clear() |> ignore
+                    if areas.Count > 0 then
+                        rows.Add(if t = "" then "auto" else t)
+                while pos < leftPart.Length do
+                    let c = leftPart.[pos]
+                    if c = '"' || c = '\'' then
+                        if areas.Count > 0 then flushPendingAsRowSize ()
+                        else pendingTokens.Clear() |> ignore
+                        let q = c
+                        pos <- pos + 1
+                        let qsb = System.Text.StringBuilder()
+                        while pos < leftPart.Length && leftPart.[pos] <> q do
+                            if leftPart.[pos] = '\\' && pos + 1 < leftPart.Length then
+                                qsb.Append(leftPart.[pos + 1]) |> ignore
+                                pos <- pos + 2
+                            else
+                                qsb.Append(leftPart.[pos]) |> ignore
+                                pos <- pos + 1
+                        if pos < leftPart.Length then pos <- pos + 1
+                        areas.Add("\"" + qsb.ToString() + "\"")
+                    elif c = '[' then
+                        // Skip [line-name] annotations between rows
+                        pos <- pos + 1
+                        while pos < leftPart.Length && leftPart.[pos] <> ']' do pos <- pos + 1
+                        if pos < leftPart.Length then pos <- pos + 1
+                    else
+                        pendingTokens.Append(c) |> ignore
+                        pos <- pos + 1
+                if areas.Count > 0 then
+                    flushPendingAsRowSize ()
+                    let areasVal = String.concat " " areas
+                    let rowsVal = String.concat " " rows
+                    let colsVal = match colsPart with Some c when c <> "" -> c | _ -> "none"
+                    [ { decl with Property = "grid-template-areas"; Value = Keyword areasVal }
+                      { decl with Property = "grid-template-rows"; Value = CssParser.parseDeclarationValue "grid-template-rows" rowsVal }
+                      { decl with Property = "grid-template-columns"; Value = CssParser.parseDeclarationValue "grid-template-columns" colsVal } ]
+                else
+                    [decl]
+            else
+                match colsPart with
+                | Some cols when cols <> "" && leftPart <> "" ->
+                    [ { decl with Property = "grid-template-rows"; Value = CssParser.parseDeclarationValue "grid-template-rows" leftPart }
+                      { decl with Property = "grid-template-columns"; Value = CssParser.parseDeclarationValue "grid-template-columns" cols }
+                      { decl with Property = "grid-template-areas"; Value = Keyword "none" } ]
+                | _ -> [decl]
+        | _ -> [decl]
     | _ -> [decl]
 
 /// Leaf shorthands whose per-component expansion may leave longhands unspecified.
@@ -5544,6 +5629,7 @@ let private varShorthandLonghands (prop: string) : string list option =
         Some [prop + "-start"; prop + "-end"]
     | "inset" -> Some [ "top"; "right"; "bottom"; "left" ]
     | "grid-column" | "grid-row" -> Some [ prop + "-start"; prop + "-end" ]
+    | "grid-template" -> Some [ "grid-template-rows"; "grid-template-columns"; "grid-template-areas" ]
     | "gap" -> Some [ "row-gap"; "column-gap" ]
     | "flex" -> Some [ "flex-grow"; "flex-shrink"; "flex-basis" ]
     | "flex-flow" -> Some [ "flex-direction"; "flex-wrap" ]
@@ -8426,6 +8512,10 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         Order =
             match get "order" with
             | Some (Length (v, _)) -> Some (int v)
+            | Some (Calc expr) ->
+                match Units.evalCalcTyped selfCtx expr with
+                | Some (v, Units.CalcNumberValue) -> Some (int (System.Math.Round v))
+                | _ -> None
             | Some (Keyword s) ->
                 match System.Int32.TryParse(s) with
                 | (true, v) -> Some v
@@ -8501,6 +8591,10 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         ZIndex =
             match get "z-index" with
             | Some (Length (z, _)) -> Some (int (max -2147483648.0 (min 2147483647.0 z)))
+            | Some (Calc expr) ->
+                match Units.evalCalcTyped selfCtx expr with
+                | Some (z, Units.CalcNumberValue) -> Some (int (max -2147483648.0 (min 2147483647.0 (System.Math.Round z))))
+                | _ -> None
             | Some (Keyword s) -> cssInteger s
             | _ -> None
 

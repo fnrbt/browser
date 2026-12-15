@@ -664,7 +664,8 @@ let private discoverResources (doc: Document) baseUrl =
         match node.kind with
         | ElementNode ("template", _, _, _) -> ()
         | ElementNode (tag, attrs, _, _) ->
-            if tag = "title" && title.IsNone then title <- Some (MutableDom.getTextContent node)
+            if tag = "title" && node.namespaceKind = Dom.HTML && title.IsNone then
+                title <- Some (MutableDom.getTextContent node)
             if tag = "style" then
                 match MutableDom.inlineStyleText node with
                 | Some css -> styles.Add(node.id, css, false, Map.tryFind "media" attrs)

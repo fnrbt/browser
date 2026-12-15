@@ -1756,6 +1756,32 @@ let fetchByteSegmentsBounded (url: string) (maxBytes: int64) (cancellationToken:
     let _, segments, contentType, _ = fetchByteSegmentsWithContentTypeBoundedCore maxBytes false url cancellationToken
     segments, contentType
 
+/// Do not reuse a cache entry fetched under a different redirect policy.
+let fetchWorkerScript (owner: Uri) (url: string) (maxBytes: int64) (token: CancellationToken) =
+    if not (isHttpUri owner && isHttpUrl url) then invalidArg "url" "Expected HTTP(S) worker URL"
+    if cacheOfflineOnly() then
+        let targetUri = Uri(url)
+        let sameOrigin =
+            String.Equals(owner.Scheme, targetUri.Scheme, StringComparison.OrdinalIgnoreCase)
+            && String.Equals(owner.Host, targetUri.Host, StringComparison.OrdinalIgnoreCase)
+            && owner.Port = targetUri.Port
+        if not sameOrigin then cacheMissOffline url
+        match tryReadCachedSegmentsBounded maxBytes (hashUrl url) url true token with
+        | Some (status, segments, contentType) when status >= 200 && status < 300 ->
+            segmentsToBytes segments, contentType, url
+        | _ -> cacheMissOffline url
+    else
+    use request = new HttpRequestMessage(HttpMethod.Get, url)
+    request.Options.Set(scriptOrigin, owner)
+    request.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "worker") |> ignore
+    request.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "same-origin") |> ignore
+    use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead, token)
+    response.EnsureSuccessStatusCode() |> ignore
+    ensureDeclaredLengthWithinBound url maxBytes response
+    use stream = response.Content.ReadAsStreamAsync(token).GetAwaiter().GetResult()
+    let bytes = readStreamSegmentsBounded url maxBytes stream token |> segmentsToBytes
+    bytes, responseContentType response, responseEffectiveUrl url response
+
 let fetchByteSegmentsWithContentType (url: string) =
     let _, segments, contentType, _ = fetchByteSegmentsWithContentTypeCore false url CancellationToken.None
     segments, contentType

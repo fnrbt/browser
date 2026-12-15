@@ -2575,6 +2575,28 @@ let runDomBindings () =
                 t('markup MO records', ['childList:T:4+I,#text,B,#comment:2-P,P', 'childList:T:2+U,U:1-I', 'childList:T:2+S,#text:0-',
                     'childList:U:2+#text,EM:0-', 'childList:T:0+:7-U,U,#text,B,S,#text,#comment'].join('/'), function () { return html.join('/'); });
                 t('markup content', '<i>x</i>t<b>y</b><!--c-->|<u>1z<em></em></u><u>2</u>t<b>y</b><s></s>s<!--c-->||0', function () { return htmlContent.join('|'); });
+                t('intl number 64-bit', '625,791,629,091', function () { return new Intl.NumberFormat('en-US').format(625791629091); });
+                t('intl datetimeformat', 'December 11, 2026|Dec 12', function () {
+                    return [
+                        new Intl.DateTimeFormat('en-US', { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' }).format(new Date('2026-12-11T12:00:00Z')),
+                        new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(new Date('2026-12-12T12:00:00Z'))
+                    ].join('|');
+                });
+                t('date toLocale', 'Dec 11', function () {
+                    return new Date('2026-12-11T12:00:00Z').toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+                });
+                t('style setter', 'red', function () {
+                    var s = document.createElement('div');
+                    s.style = 'color: red';
+                    return s.style.color;
+                });
+                t('bind fast and slow', '42:10|42:15', function () {
+                    var obj = { v: 42 };
+                    var f = function (a, b) { return this.v + ':' + (a + b); };
+                    var b0 = f.bind(obj);
+                    var b1 = f.bind(obj, 10);
+                    return b0(4, 6) + '|' + b1(5);
+                });
                 document.title = failures.length ? failures.join(' || ') : 'ok';
             });
         });

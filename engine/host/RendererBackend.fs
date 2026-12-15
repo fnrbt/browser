@@ -609,7 +609,7 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
             state.DashOffset <- offset * 1.0<R.px>
 
         | SetOpacity opacity ->
-            state.Opacity <- opacity
+            state.Opacity <- state.Opacity * max 0.0 (min 1.0 opacity)
 
         | SaveClip(x, y, w, h) ->
             push (ClipGroup (rectPath x y w h, None, true, (w <= 0.0 || h <= 0.0), copyState state, cmds))

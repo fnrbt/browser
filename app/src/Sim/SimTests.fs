@@ -895,14 +895,14 @@ let private testResponsiveSelection () =
         let nosizes = pickImg (responsiveEnv 700.0 1.0) [ "srcset", "a.jpg 480w, b.jpg 800w, c.jpg 1600w" ] []
         (narrow = Some "a.jpg" && wide = Some "b.jpg" && wide2 = Some "c.jpg" && vw = Some "b.jpg" && nosizes = Some "b.jpg"),
         sprintf "%A %A %A %A %A" narrow wide wide2 vw nosizes)
-    test "picture: AVIF source, then WebP, then img fallback picks WebP" (fun () ->
+    test "picture: unsupported JXL source, then WebP, then img fallback picks WebP (and AVIF picks AVIF)" (fun () ->
         let env = responsiveEnv 800.0 1.0
-        let sources = [ [ "type", "image/avif"; "srcset", "a.avif" ]; [ "type", "image/webp"; "srcset", "a.webp" ] ]
+        let sources = [ [ "type", "image/jxl"; "srcset", "a.jxl" ]; [ "type", "image/webp"; "srcset", "a.webp" ] ]
         let img = [ "src", "a.jpg" ]
         let r = pickImg env img sources
         let onlyAvif = pickImg env img [ [ "type", "image/avif"; "srcset", "a.avif" ] ]
         let jxl = pickImg env img [ [ "type", "image/jxl"; "srcset", "a.jxl" ] ]
-        (r = Some "a.webp" && onlyAvif = Some "a.jpg" && jxl = Some "a.jpg"), sprintf "%A %A %A" r onlyAvif jxl)
+        (r = Some "a.webp" && onlyAvif = Some "a.avif" && jxl = Some "a.jpg"), sprintf "%A %A %A" r onlyAvif jxl)
     test "picture: media-conditioned sources" (fun () ->
         let sources = [ [ "media", "(min-width: 1000px)"; "srcset", "wide.jpg" ]; [ "media", "(min-width: 600px)"; "srcset", "mid.jpg" ] ]
         let img = [ "src", "small.jpg" ]
@@ -927,7 +927,10 @@ let private testResponsiveSelection () =
         let v2 = Browser.ImageSource.sourceSize env None
         let v3 = Browser.ImageSource.sourceSize env (Some "(min-width: 1000px) 500px, calc(100vw - 2em)")
         let v4 = Browser.ImageSource.sourceSize env (Some "min(50vw, 200px)")
-        let t = Browser.ImageSource.isSupportedImageType "image/webp; q=1" && not (Browser.ImageSource.isSupportedImageType "image/avif")
+        let t =
+            Browser.ImageSource.isSupportedImageType "image/webp; q=1"
+            && Browser.ImageSource.isSupportedImageType "image/avif"
+            && not (Browser.ImageSource.isSupportedImageType "image/jxl")
         (v1 = 300.0 && v2 = 640.0 && v3 = 608.0 && v4 = 200.0 && t), sprintf "%f %f %f %f %b" v1 v2 v3 v4 t)
 
 /// A resource store in which the host has delivered decoded images of these sizes, for `f`.
@@ -981,8 +984,8 @@ let private testResponsiveLayout () =
             finally
                 Browser.ImageSource.setDevicePixelRatio 1.0))
     test "layout: <picture> intrinsic size follows the selected source" (fun () ->
-        withDeliveredImages [ "a.webp", 120, 60; "a.jpg", 40, 20; "a.avif", 999, 999 ] (fun () ->
-            let html = """<html><body><picture><source type="image/avif" srcset="a.avif"><source type="image/webp" srcset="a.webp"><img src="a.jpg"></picture></body></html>"""
+        withDeliveredImages [ "a.webp", 120, 60; "a.jpg", 40, 20; "a.jxl", 999, 999 ] (fun () ->
+            let html = """<html><body><picture><source type="image/jxl" srcset="a.jxl"><source type="image/webp" srcset="a.webp"><img src="a.jpg"></picture></body></html>"""
             let dom = Browser.HtmlParser.parse html
             let factory = Browser.MutableDom.createFactory()
             let root = Browser.MutableDom.fromDomNode factory dom
@@ -2167,7 +2170,7 @@ let private testGradientBarePercentageHint () =
     )
 
 let private testBrokenImageAltAndPictureFallbackPaint () =
-    test "img: AVIF paints alt text, <picture> paints the img's JPEG" (fun () ->
+    test "img: unsupported JXL paints alt text, <picture> paints the img's JPEG, AVIF decodes" (fun () ->
         let oldSyncMode = Browser.ImageLoader.syncMode
         try
             Browser.ImageLoader.syncMode <- true
@@ -2175,11 +2178,12 @@ let private testBrokenImageAltAndPictureFallbackPaint () =
             let fixture name = "file://" + System.IO.Path.Combine(System.AppContext.BaseDirectory, "test-images", name)
             let jpg = fixture "thumb-480x360.jpg"
             let avif = fixture "kimono.avif"
+            let brokenJxl = "data:image/jxl;base64,AAAA"
             let html =
                 sprintf """<html><head><style>body { margin: 0; } img { display: block; }</style></head><body>
                     <img id="broken" src="%s" alt="kimono" width="120" height="40">
-                    <picture><source srcset="%s" type="image/avif"><img id="pic" src="%s" width="48" height="36"></picture>
-                    </body></html>""" avif avif jpg
+                    <picture><source srcset="%s" type="image/jxl"><img id="pic" src="%s" width="48" height="36"></picture>
+                    </body></html>""" brokenJxl brokenJxl jpg
             let dom = Browser.HtmlParser.parse html
             let factory = Browser.MutableDom.createFactory()
             let mutableRoot = Browser.MutableDom.fromDomNode factory dom
@@ -2202,11 +2206,11 @@ let private testBrokenImageAltAndPictureFallbackPaint () =
                     | _ -> false)
             let jpegPainted =
                 ops |> List.exists (function
-                    | Browser.DrawOp.DrawImage (_, _, w, h, fb) -> fb.W = 480 && fb.H = 360 && abs (w - 48.0) < 0.5 && abs (h - 36.0) < 0.5
+                    | Browser.DrawOp.DrawImage (_, _, w, h, fb) -> fb.W = 480 && fb.H = 360 && abs (w - 48.0) < 0.5 && abs (h - 48.0 * 36.0 / 48.0) < 0.5
                     | _ -> false)
             let images = ops |> List.filter (function Browser.DrawOp.DrawImage _ -> true | _ -> false) |> List.length
             let avifResult = match Browser.ImageLoader.loadImage avif with Ok _ -> "ok" | Error e -> e
-            (altPainted && jpegPainted && images = 1 && avifResult = "unsupported format: avif"),
+            (altPainted && jpegPainted && images = 1 && avifResult = "ok"),
             sprintf "altPainted=%b jpegPainted=%b images=%d avif=%s" altPainted jpegPainted images avifResult
         finally
             Browser.ImageLoader.syncMode <- oldSyncMode
@@ -11865,6 +11869,68 @@ let private testFlexColumnCrossAxisAutoMarginAndAbsCenter () =
         | c, e, s -> false, sprintf "missing boxes: c=%A e=%A s=%A" c e s
     )
 
+let private testBatch22VisualAndCssParity () =
+    test "Batch 22: grid-template, z-index calc(), font priority, svg mask, opacity multiply, flex OOF paint order, AVIF" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .g { display: grid; width: 200px; grid-template: "a b" 20px "c c" 30px / 50px 1fr; }
+            .z { position: relative; z-index: calc(-10); width: 10px; height: 10px; }
+            .maskwrap svg { width: 40px; height: 40px; }
+            .zero { opacity: 0; }
+            .zero .inner { opacity: 0.5; width: 20px; height: 20px; background: #ff0000; }
+            .flexhero { display: flex; position: relative; width: 40px; height: 40px; }
+            .flexhero .bg { position: absolute; inset: 0; background: #ff0000; }
+            .flexhero .fg { position: relative; width: 40px; height: 40px; background: #0000ff; }
+        </style></head><body>
+            <div class="g"><div style="grid-area:a"></div><div style="grid-area:b"></div><div id="c" style="grid-area:c"></div></div>
+            <div id="zbox" class="z"></div>
+            <div id="maskwrap" class="maskwrap"><svg width="40" height="40"><mask id="m"><rect width="40" height="40" fill="red"></rect></mask></svg></div>
+            <div id="zerowrap" class="zero"><div class="inner"></div></div>
+            <div id="flexhero" class="flexhero"><div class="bg"></div><div class="fg"></div></div>
+        </body></html>"""
+        let root = layoutFor html 400.0
+        let rec find id (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let gridC = find "c" root
+        let zbox = find "zbox" root
+        let maskOps = find "maskwrap" root |> Option.map Browser.Paint.paint |> Option.defaultValue []
+        let zeroOps = find "zerowrap" root |> Option.map Browser.Paint.paint |> Option.defaultValue []
+        let heroBox = find "flexhero" root
+        let hasFill opList = opList |> List.exists (function Browser.DrawOp.FillRect _ -> true | _ -> false)
+        let fontOk =
+            Browser.Cascade.fontUrlPriority "https://x/a.woff2" < Browser.Cascade.fontUrlPriority "https://x/a.woff"
+            && Browser.Cascade.fontUrlPriority "https://x/a.woff" < Browser.Cascade.fontUrlPriority "https://x/a.ttf"
+        let avifOk = Browser.ImageSource.isSupportedImageType "image/avif; charset=utf-8"
+        let win = App.Sim.SimWindow.SimWindow(40, 40)
+        let nestedRaster =
+            win.RenderSingle(fun _ _ ->
+                Browser.RendererBackend.translate [
+                    Browser.DrawOp.SetFillColor { R = 255uy; G = 255uy; B = 255uy; A = 255uy }
+                    Browser.DrawOp.FillRect (0.0, 0.0, 40.0, 40.0)
+                    Browser.DrawOp.SetOpacity 0.5
+                    Browser.DrawOp.SetOpacity 0.5
+                    Browser.DrawOp.SetFillColor { R = 0uy; G = 0uy; B = 0uy; A = 255uy }
+                    Browser.DrawOp.FillRect (0.0, 0.0, 40.0, 40.0)
+                ])
+        let nestedPx = nestedRaster.Px.Span.[10 * nestedRaster.W + 10]
+        let nestedRed = byte ((nestedPx >>> 16) &&& 0xFFu)
+        let opacityMulOk = nestedRed > 170uy && nestedRed < 215uy // white * (1 - 0.25) ~= 191, not 127
+        let heroBlueOk =
+            match heroBox with
+            | Some hb ->
+                let hRaster = win.RenderSingle(fun _ _ -> Browser.RendererBackend.translate (Browser.Paint.paint { hb with x = 0.0; y = 0.0 }))
+                ImageCompare.pixelMatches hRaster 20 20 (Rbt.Renderer.Types.Color.rgb 0uy 0uy 255uy) 10
+            | None -> false
+        let gridOk =
+            match gridC with
+            | Some c -> abs (c.width - 200.0) < 0.5 && abs (c.y - 20.0) < 0.5
+            | None -> false
+        let zOk = match zbox with Some z -> z.style.ZIndex = Some -10 | None -> false
+        let ok = gridOk && zOk && not (hasFill maskOps) && not (hasFill zeroOps) && fontOk && avifOk && opacityMulOk && heroBlueOk
+        ok, sprintf "grid=%b z=%b maskEmpty=%b zeroEmpty=%b font=%b avif=%b opMul=%b(r=%d) heroBlue=%b"
+            gridOk zOk (not (hasFill maskOps)) (not (hasFill zeroOps)) fontOk avifOk opacityMulOk nestedRed heroBlueOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -12347,6 +12413,7 @@ let runAll () =
     testLinearGradientColorSpaceAndCalcStop()
     testContentUnsetIsNone()
     testFlexColumnCrossAxisAutoMarginAndAbsCenter()
+    testBatch22VisualAndCssParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

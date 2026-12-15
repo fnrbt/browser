@@ -85,12 +85,11 @@ let private resolveGradientColorStops (lineLength: float option) (stops: Browser
         stops
         |> List.mapi (fun i stop ->
             let pos =
-                match stop.Position with
-                | Some f -> f
-                | None ->
-                    match stop.PositionPx, lineLength with
-                    | Some px, Some len when len > 0.0 -> px / len
-                    | _ -> float i / float (max 1 (count - 1))
+                match stop.Position, stop.PositionPx, lineLength with
+                | Some f, Some px, Some len when len > 0.0 -> f + px / len
+                | Some f, _, _ -> f
+                | None, Some px, Some len when len > 0.0 -> px / len
+                | None, _, _ -> float i / float (max 1 (count - 1))
             (pos, stop.Color, stop.InterpolationHint))
     let expanded = ResizeArray<float * Color>()
     for i in 0 .. resolved.Length - 1 do
@@ -430,6 +429,15 @@ let private strokeRectWithRadiusDelta (x: float) (y: float) (w: float) (h: float
 
 /// Calculate background image dimensions based on background-size
 let calculateBackgroundSize (bgSize: Style.BackgroundSize option) (boxWidth: float) (boxHeight: float) (imgWidth: float) (imgHeight: float) : float * float =
+    let resolve axis basis =
+        match axis with
+        | Style.SizeAuto -> None
+        | Style.SizePx px -> Some px
+        | Style.SizePercent pct -> Some (basis * pct / 100.0)
+        | Style.SizeCalc expr ->
+            match Units.evalCalcTypedWithPercentageBase (Some basis) Units.Context.defaults expr with
+            | Some (px, Units.CalcLengthPercentageValue) -> Some (max 0.0 px)
+            | _ -> None
     match bgSize with
     | Some Style.Cover ->
         let scale = max (boxWidth / imgWidth) (boxHeight / imgHeight)
@@ -437,24 +445,8 @@ let calculateBackgroundSize (bgSize: Style.BackgroundSize option) (boxWidth: flo
     | Some Style.Contain ->
         let scale = min (boxWidth / imgWidth) (boxHeight / imgHeight)
         (imgWidth * scale, imgHeight * scale)
-    | Some (Style.ExplicitSize(Some w, Some h)) -> (w, h)
-    | Some (Style.ExplicitSize(Some w, None)) ->
-        let scale = w / imgWidth
-        (w, imgHeight * scale)
-    | Some (Style.ExplicitSize(None, Some h)) ->
-        let scale = h / imgHeight
-        (imgWidth * scale, h)
-    | Some Style.AutoSize | None -> (imgWidth, imgHeight)
-
-let calculateBackgroundSizeValue (bgSize: Style.BackgroundSizeValue option) (boxWidth: float) (boxHeight: float) (imgWidth: float) (imgHeight: float) : float * float =
-    let resolve axis fallback =
-        match axis with
-        | Style.SizeAuto -> None
-        | Style.SizePx px -> Some px
-        | Style.SizePercent pct -> Some (fallback * pct / 100.0)
-    match bgSize with
-    | Some size ->
-        match resolve size.Width boxWidth, resolve size.Height boxHeight with
+    | Some (Style.ExplicitSize(width, height)) ->
+        match resolve width boxWidth, resolve height boxHeight with
         | Some w, Some h -> (w, h)
         | Some w, None ->
             let scale = w / imgWidth
@@ -463,7 +455,7 @@ let calculateBackgroundSizeValue (bgSize: Style.BackgroundSizeValue option) (box
             let scale = h / imgHeight
             (imgWidth * scale, h)
         | None, None -> (imgWidth, imgHeight)
-    | None -> (imgWidth, imgHeight)
+    | Some Style.AutoSize | None -> (imgWidth, imgHeight)
 
 /// Calculate background image position based on background-position
 let calculateBackgroundPosition (bgPos: (float * float) option) (boxX: float) (boxY: float) (boxWidth: float) (boxHeight: float) (imgWidth: float) (imgHeight: float) : float * float =
@@ -1056,6 +1048,9 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             else box.style
         resolvePercentageCornerRadii (max 0.0 box.width) (max 0.0 box.height) computed
 
+    // CSS opacity: 0 hides the entire stacking-context subtree cleanly (never resurrected by descendants).
+    if (style.Opacity |> Option.exists (fun o -> o <= 0.0)) then [] else
+
     // Only the outer SVG is an HTML box. Its graphics descendants draw in the
     // current SVG user coordinate system, never at their HTML flow positions.
     let baseX = if svgCtx.InViewport then 0. else absX + box.x
@@ -1265,10 +1260,6 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             match style.BackgroundSizes with
             | [] -> style.BackgroundSize
             | ss -> List.tryItem (i % List.length ss) ss
-        let layerSizeValueFor i =
-            match style.BackgroundSizeValues with
-            | [] -> style.BackgroundSizeValue
-            | ss -> List.tryItem (i % List.length ss) ss
         let layerRepeatFor i =
             match style.BackgroundRepeats with
             | [] -> style.BackgroundRepeat
@@ -1289,7 +1280,6 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             let layerPosition = layerPositionFor layerIdx
             let layerPositionValue = layerPositionValueFor layerIdx
             let layerSize = layerSizeFor layerIdx
-            let layerSizeValue = layerSizeValueFor layerIdx
             let layerRepeat = layerRepeatFor layerIdx
             let layerOrigin = layerOriginFor layerIdx
             // background-size / -position / -repeat for an image of intrinsic size imgW x imgH:
@@ -1305,10 +1295,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                          viewportPaintContext.ViewportWidth,
                          viewportPaintContext.ViewportHeight)
                     | _ -> getBackgroundOriginBoundsForOrigin layerOrigin x bgY box.width bgH style
-                let (finalW, finalH) =
-                    match layerSizeValue with
-                    | Some _ -> calculateBackgroundSizeValue layerSizeValue ow oh imgW imgH
-                    | None -> calculateBackgroundSize layerSize ow oh imgW imgH
+                let (finalW, finalH) = calculateBackgroundSize layerSize ow oh imgW imgH
                 if finalW > 0.0 && finalH > 0.0 then
                     let (posX, posY) =
                         match layerPositionValue with
@@ -3028,7 +3015,9 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
     // containers — their content is only painted when referenced via <use>.
     let isSvgNonRenderingContainer =
         match box.tag with
-        | "symbol" | "defs" | "metadata" | "title" | "desc" -> true
+        | "symbol" | "defs" | "metadata" | "title" | "desc"
+        | "mask" | "clipPath" | "clippath" | "pattern" | "filter" | "marker"
+        | "linearGradient" | "lineargradient" | "radialGradient" | "radialgradient" -> true
         | _ -> false
     if not rubyHandled && not mathHandled && not isSvgNonRenderingContainer then
         // SVG elements that applied their own transform use local coordinates for children

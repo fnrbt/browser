@@ -9,9 +9,49 @@ module Platform.ImageDecode
 open System
 open System.Collections.Concurrent
 open System.IO
+open System.Runtime.InteropServices
 open System.Threading
 open Rbt.Renderer
 open Rbt.Image
+
+#nowarn "9"
+
+module private NativeHeif =
+    [<Struct; StructLayout(LayoutKind.Sequential)>]
+    type HeifError =
+        val mutable Code: int
+        val mutable Subcode: int
+        val mutable Message: nativeint
+
+    [<DllImport("libheif.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern nativeint heif_context_alloc()
+
+    [<DllImport("libheif.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern void heif_context_free(nativeint ctx)
+
+    [<DllImport("libheif.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern HeifError heif_context_read_from_memory_without_copy(nativeint ctx, nativeint mem, unativeint size, nativeint options)
+
+    [<DllImport("libheif.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern HeifError heif_context_get_primary_image_handle(nativeint ctx, nativeint& handle)
+
+    [<DllImport("libheif.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern int heif_image_handle_get_width(nativeint handle)
+
+    [<DllImport("libheif.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern int heif_image_handle_get_height(nativeint handle)
+
+    [<DllImport("libheif.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern HeifError heif_decode_image(nativeint handle, nativeint& img, int colorspace, int chroma, nativeint options)
+
+    [<DllImport("libheif.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern nativeint heif_image_get_plane_readonly(nativeint img, int channel, int& stride)
+
+    [<DllImport("libheif.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern void heif_image_release(nativeint img)
+
+    [<DllImport("libheif.so.1", CallingConvention = CallingConvention.Cdecl)>]
+    extern void heif_image_handle_release(nativeint handle)
 
 type private EncodedImage =
     | LocalFile of string
@@ -45,6 +85,75 @@ let private describe (e: DecodeError) =
     | LimitExceeded what -> sprintf "image too large: %s" what
     | InternalError what -> sprintf "image decoder error: %s" what
 
+let private looksLikeAvif (data: byte[]) =
+    data.Length >= 12
+    && data.[4] = byte 'f' && data.[5] = byte 't' && data.[6] = byte 'y' && data.[7] = byte 'p'
+    && (
+        (data.[8] = byte 'a' && data.[9] = byte 'v' && data.[10] = byte 'i' && (data.[11] = byte 'f' || data.[11] = byte 's'))
+        || (data.[8] = byte 'm' && data.[9] = byte 'i' && data.[10] = byte 'f' && data.[11] = byte '1')
+    )
+
+let private errMessage (err: NativeHeif.HeifError) =
+    if err.Message <> 0n then Marshal.PtrToStringUTF8(err.Message) |> Option.ofObj |> Option.defaultValue "AVIF decode error"
+    else sprintf "AVIF error %d" err.Code
+
+let private tryDecodeAvif (data: byte[]) : Result<Framebuffer, string> =
+    try
+        let ctx = NativeHeif.heif_context_alloc()
+        if ctx = 0n then Error "failed to allocate AVIF context"
+        else
+            let mutable handle = 0n
+            let mutable img = 0n
+            let pin = GCHandle.Alloc(data, GCHandleType.Pinned)
+            try
+                let rErr = NativeHeif.heif_context_read_from_memory_without_copy(ctx, pin.AddrOfPinnedObject(), unativeint data.Length, 0n)
+                if rErr.Code <> 0 then Error (errMessage rErr)
+                else
+                    let hErr = NativeHeif.heif_context_get_primary_image_handle(ctx, &handle)
+                    if hErr.Code <> 0 || handle = 0n then Error (errMessage hErr)
+                    else
+                        let w = NativeHeif.heif_image_handle_get_width(handle)
+                        let h = NativeHeif.heif_image_handle_get_height(handle)
+                        if w <= 0 || h <= 0 then Error "invalid AVIF dimensions"
+                        elif int64 w * int64 h > maxPixels then Error "image too large: AVIF exceeds limit"
+                        else
+                            let dErr = NativeHeif.heif_decode_image(handle, &img, 1, 11, 0n)
+                            if dErr.Code <> 0 || img = 0n then Error (errMessage dErr)
+                            else
+                                let mutable stride = 0
+                                let ptr = NativeHeif.heif_image_get_plane_readonly(img, 10, &stride)
+                                if ptr = 0n || stride < w * 4 then Error "missing AVIF RGBA plane"
+                                else
+                                    let pixels = GC.AllocateUninitializedArray<uint32>(w * h)
+                                    let rowBuf = Array.zeroCreate<byte> (w * 4)
+                                    for y = 0 to h - 1 do
+                                        Marshal.Copy(ptr + nativeint (y * stride), rowBuf, 0, w * 4)
+                                        let rowBase = y * w
+                                        for x = 0 to w - 1 do
+                                            let i = x * 4
+                                            let r = rowBuf.[i]
+                                            let g = rowBuf.[i + 1]
+                                            let b = rowBuf.[i + 2]
+                                            let a = rowBuf.[i + 3]
+                                            if a = 255uy then
+                                                pixels.[rowBase + x] <- Pixel.pack b g r 255uy
+                                            elif a = 0uy then
+                                                pixels.[rowBase + x] <- 0u
+                                            else
+                                                let ai = int a
+                                                let pr = byte ((int r * ai + 127) / 255)
+                                                let pg = byte ((int g * ai + 127) / 255)
+                                                let pb = byte ((int b * ai + 127) / 255)
+                                                pixels.[rowBase + x] <- Pixel.pack pb pg pr a
+                                    Ok (Framebuffer.ofArray pixels w h)
+            finally
+                if img <> 0n then NativeHeif.heif_image_release(img)
+                if handle <> 0n then NativeHeif.heif_image_handle_release(handle)
+                NativeHeif.heif_context_free(ctx)
+                pin.Free()
+    with ex ->
+        Error (sprintf "AVIF decode failed: %s" ex.Message)
+
 /// Decode recorded bytes with the same size and format handling as file decoding.
 let private decodeBytes (data: byte[]) (targetW: int) (targetH: int) (fit: byte) : Result<Framebuffer, string> =
     let maxW, maxH =
@@ -68,6 +177,10 @@ let private decodeBytes (data: byte[]) (targetW: int) (targetH: int) (fit: byte)
     | Ok img ->
         let b = img.Frames.[0].Bitmap
         Ok (Framebuffer.ofArray b.Pixels b.Width b.Height)
+    | Error (UnsupportedFormat ImageFormat.Avif) ->
+        tryDecodeAvif data
+    | Error (UnsupportedFormat _) when looksLikeAvif data ->
+        tryDecodeAvif data
     | Error e -> Error (describe e)
 
 /// Decode bytes synchronously without using the process-wide URL cache.

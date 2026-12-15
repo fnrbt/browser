@@ -4040,10 +4040,20 @@ let rec private layoutNodeInContext canonical projection
                     // Also filter out absolute/fixed children — they're out of flow and must
                     // not participate in flex layout (otherwise their static positions advance
                     // the main axis and bloat the container's content size).
-                    let outOfFlowChildren =
-                        allChildBoxes
-                        |> List.filter (fun c ->
+                    let indexedAll = allChildBoxes |> List.mapi (fun i c -> (i, c))
+                    let outOfFlowIndexed =
+                        indexedAll
+                        |> List.filter (fun (_, c) ->
                             c.style.Position = Absolute || c.style.Position = Fixed)
+                    let inFlowDomIndex = System.Collections.Generic.Dictionary<int, int>()
+                    let inFlowAnonIndices = ResizeArray<int>()
+                    for (i, c) in indexedAll do
+                        if not (c.style.Position = Absolute || c.style.Position = Fixed)
+                           && not (isWhitespaceOnly c) && c.style.Display <> DisplayNone && c.tag <> "comment" then
+                            if c.nodeId > 0 then
+                                if not (inFlowDomIndex.ContainsKey c.nodeId) then inFlowDomIndex.[c.nodeId] <- i
+                            else
+                                inFlowAnonIndices.Add(i)
                     let childList =
                         allChildBoxes
                         |> List.filter (fun c -> not (isWhitespaceOnly c))
@@ -4624,21 +4634,44 @@ let rec private layoutNodeInContext canonical projection
                             let h = if isRow then totalCrossSize + inset.Top + inset.Bottom
                                     else containerMainSize + inset.Top + inset.Bottom
                             (w, h)
-                    // Re-attach out-of-flow children with their static position (top of
-                    // container content). They'll be re-positioned by positionAbsoluteElements.
-                    for oof in outOfFlowChildren do
-                        positionedItems.Add({ oof with x = inset.Left; y = inset.Top })
-                    (cWidth, cHeight, positionedItems |> List.ofSeq)
+                    // Re-attach out-of-flow children preserving DOM document order relative to
+                    // in-flow flex items (their static position is at container content origin
+                    // until positionAbsoluteElements resolves them).
+                    if outOfFlowIndexed.IsEmpty then
+                        (cWidth, cHeight, positionedItems |> List.ofSeq)
+                    else
+                        let mutable anonCursor = 0
+                        let tagged = ResizeArray<int * MLayoutBox>(positionedItems.Count + outOfFlowIndexed.Length)
+                        for item in positionedItems do
+                            let domIdx =
+                                if item.nodeId > 0 then
+                                    match inFlowDomIndex.TryGetValue item.nodeId with
+                                    | true, idx -> idx
+                                    | _ -> 0
+                                else
+                                    let idx = if anonCursor < inFlowAnonIndices.Count then inFlowAnonIndices.[anonCursor] else 0
+                                    anonCursor <- anonCursor + 1
+                                    idx
+                            let ord = max -1000 (min 1000 (item.style.Order |> Option.defaultValue 0))
+                            tagged.Add((ord * 1_000_000 + domIdx, item))
+                        for (domIdx, oof) in outOfFlowIndexed do
+                            tagged.Add((domIdx, { oof with x = inset.Left; y = inset.Top }))
+                        let sorted = tagged |> List.ofSeq |> List.sortBy fst |> List.map snd
+                        (cWidth, cHeight, sorted)
 
                 | Grid | InlineGrid ->
                     let childList = ResizeArray<MLayoutBox>()
+                    let childDomIndices = ResizeArray<int>()
                     let mutable outOfFlow = []
+                    let mutable gridDomIdx = 0
                     for child in allChildBoxes do
                         if child.style.Display <> DisplayNone && child.tag <> "comment" && not (isWhitespaceOnly child) then
                             if child.style.Position = Absolute || child.style.Position = Fixed then
-                                outOfFlow <- child :: outOfFlow
+                                outOfFlow <- (gridDomIdx, child) :: outOfFlow
                             else
                                 childList.Add(child)
+                                childDomIndices.Add(gridDomIdx)
+                        gridDomIdx <- gridDomIdx + 1
                     let useSubgridColumns = style.SubgridColumns && parentGridColumns.IsSome && parentGridColumns.Value.Owner = node.id
                     let useSubgridRows = style.SubgridRows && parentGridRows.IsSome && parentGridRows.Value.Owner = node.id
                     // Cascade expands gap into both longhands. Only the current
@@ -5122,14 +5155,24 @@ let rec private layoutNodeInContext canonical projection
                                 | _ -> 0.0  // start / baseline: top of the cell
                             finalItems.Add({ item with y = yPos + m.Top + alignOff + relY })
 
-                    // Out-of-flow children don't occupy cells or contribute to track sizing.
-                    for child in List.rev outOfFlow do
-                        finalItems.Add({ child with x = inset.Left; y = inset.Top })
+                    // Re-attach out-of-flow children preserving DOM order relative to grid items.
+                    let finalOrderedItems =
+                        if outOfFlow.IsEmpty then finalItems |> List.ofSeq
+                        else
+                            let tagged = ResizeArray<int * MLayoutBox>(finalItems.Count + outOfFlow.Length)
+                            for i = 0 to finalItems.Count - 1 do
+                                let item = finalItems.[i]
+                                let di = if i < childDomIndices.Count then childDomIndices.[i] else i
+                                let ord = max -1000 (min 1000 (item.style.Order |> Option.defaultValue 0))
+                                tagged.Add((ord * 1_000_000 + di, item))
+                            for (di, child) in List.rev outOfFlow do
+                                tagged.Add((di, { child with x = inset.Left; y = inset.Top }))
+                            tagged |> List.ofSeq |> List.sortBy fst |> List.map snd
 
                     let totalWidth = colOffsets.[columnWidths.Length] + colGapsTotal + inset.Left + inset.Right
                     let totalHeight = rowOffsets.[rowHeights.Length] + rowGap * float (max 0 (rowHeights.Length - 1)) + inset.Top + inset.Bottom
 
-                    (totalWidth, totalHeight, finalItems |> List.ofSeq)
+                    (totalWidth, totalHeight, finalOrderedItems)
 
                 | Table | InlineTable ->
                     // CSS Table layout with colspan and rowspan support

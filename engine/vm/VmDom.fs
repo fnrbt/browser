@@ -696,6 +696,10 @@ let createOperations (ctx: Context) : JsValue =
     add "querySelectorAll" 2 (fun args ->
         Query.querySelectorAll (node ctx args 0) (str args 1) |> jsArray)
     add "matches" 2 (fun args -> JsInterop.ofBoolean (Query.matches (element ctx args 0) (str args 1)))
+    add "htmlTitleElement" 1 (fun args ->
+        Query.querySelectorAll (node ctx args 0) "title"
+        |> List.tryFind (fun n -> n.namespaceKind = Browser.Dom.HTML)
+        |> jsOptional)
     add "styleGet" 2 (fun args -> JsInterop.ofString (MutableDom.getStyle (element ctx args 0) (str args 1) |> Option.defaultValue ""))
     add "styleSet" 3 (fun args ->
         let n = element ctx args 0

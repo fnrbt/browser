@@ -63,8 +63,9 @@ let rec execute (ctx: Context) (op: DrawOp) =
         ctx.Ctx.lineWidth <- w
 
     | SetOpacity opacity ->
-        ctx.GlobalAlpha <- opacity
-        ctx.Ctx.globalAlpha <- opacity
+        let next = ctx.GlobalAlpha * max 0.0 (min 1.0 opacity)
+        ctx.GlobalAlpha <- next
+        ctx.Ctx.globalAlpha <- next
 
     | SaveClip (x, y, w, h) ->
         ctx.Ctx.save()
