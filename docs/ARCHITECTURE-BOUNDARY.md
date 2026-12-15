@@ -25,6 +25,31 @@ the helper. Decoded frames stay on the host; VM paint refers to them by handle. 
 GPU device. Unsupported sources must report a media error rather than playing a poster. A shared-memory frame pool
 or VA-API can replace the transport or decoder later without changing that boundary.
 
+### TLS transport
+
+HTTPS and secure WebSockets use `Rbt.Tls` from Forge. For a source checkout, pass
+`-p:RbtTlsProject="$(realpath ../rbt-tls/src/Rbt.Tls.fsproj)"` to restore and build.
+The browser advertises HTTP/1.1 and negotiates TLS 1.3 or TLS 1.2 (ECDHE, extended master
+secret and AEAD). The host checks the server name, server authentication purpose and system
+trust store. There is no fallback to platform TLS or plaintext. WebRTC's datagram transport
+is separate.
+
+### GLES presentation
+
+`BROWSER_GLES=1` selects persistent GLES for `--browse` and X11 (readback for PNG or X11 SHM).
+On Wayland it requests Rbt.Platform's direct GBM/DMA-BUF presenter; check for `[gldirect] active`
+rather than assuming hardware support. The platform can fall back to SHM. Raster remains the default.
+With `LIBGL_ALWAYS_SOFTWARE=1` the browser instead renders through GLES and reads back for Wayland
+SHM. `../rbt-composit/scripts/record-wisp.py --browser --browser-gles` requires GLES in both
+processes and records the composited output. Raster remains the default for browser recordings.
+
+To use a renderer checkout before its package is published, pass
+`-p:RbtRendererProject="$(realpath ../rbt-renderer/Rbt.Renderer.fsproj)"` to `dotnet build app/App.fsproj`
+(including restore). Run `--engine-video-playback-test` with `BROWSER_GLES=1 EGL_PLATFORM=surfaceless
+LIBGL_ALWAYS_SOFTWARE=1` for Mesa without a display. This checks decoded video through both backends;
+it does not exercise a hardware decoder or DMA-BUF scanout. The GLES runtime needs `libEGL.so.1`
+and `libGLESv2.so.2`.
+
 ## The split in `engine/`
 
 `engine/Engine.fsproj` is the VM corpus: the files of the left column above, the only project the FCS harness

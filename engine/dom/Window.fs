@@ -180,6 +180,82 @@ let private named frame source name =
 let private securityError () =
     Binding.throwDomException<JsValue> "SecurityError" "Blocked access to a cross-origin frame."
 
+let private crossOriginNoop name =
+    JsInterop.export0 name 0 (fun _ _ -> JsInterop.undefined ())
+
+let private framePostMessage =
+    JsInterop.export "postMessage" 2 (fun _ args ->
+        Binding.requireArguments "Window" "postMessage" 1 args
+        JsInterop.undefined ())
+
+let private crossOriginLocation (frame: FrameContext) =
+    let w = world ()
+    let target = JsInterop.newObject ()
+    let handler = JsInterop.newObject ()
+    let replaceFn =
+        JsInterop.export1 "replace" 1 (fun _ argc urlVal ->
+            Binding.requireArgumentCount "Location" "replace" 1 argc
+            let url = Binding.toUSVString urlVal
+            Attributes.set w.Ctx frame.Element "src" url None
+            JsInterop.undefined ())
+    JsInterop.set handler "get" (JsInterop.export3 "get" 3 (fun _ _ _ key _ ->
+        if JsInterop.valueKind key = 5 then
+            match JsInterop.toString key with
+            | "replace" -> replaceFn
+            | "then" -> JsInterop.undefined ()
+            | _ -> securityError ()
+        else securityError ()))
+    JsInterop.set handler "set" (JsInterop.export4 "set" 4 (fun _ _ _ key value _ ->
+        if JsInterop.valueKind key = 5 && JsInterop.toString key = "href" then
+            let url = Binding.toUSVString value
+            Attributes.set w.Ctx frame.Element "src" url None
+            JsInterop.ofBoolean true
+        else securityError ()))
+    JsInterop.set handler "has" (JsInterop.export2 "has" 2 (fun _ _ _ key ->
+        if JsInterop.valueKind key = 5 then
+            match JsInterop.toString key with
+            | "href" | "replace" -> JsInterop.ofBoolean true
+            | _ -> securityError ()
+        else JsInterop.ofBoolean false))
+    Binding.construct w.Realm (JsInterop.get w.Realm.Global "Proxy") [ target; handler ]
+
+let private sameOriginLocation (frame: FrameContext) =
+    let w = world ()
+    let urlStr = frame.Document |> Option.map fst |> Option.defaultValue "about:blank"
+    let loc = JsInterop.newObject ()
+    let setStr k v = JsInterop.set loc k (JsInterop.ofString v)
+    match WhatwgUrl.parse urlStr None with
+    | Some r ->
+        setStr "href" (WhatwgUrl.href r)
+        setStr "origin" (WhatwgUrl.origin r)
+        setStr "protocol" (WhatwgUrl.getProtocol r)
+        setStr "host" (WhatwgUrl.getHost r)
+        setStr "hostname" (WhatwgUrl.getHostname r)
+        setStr "port" (WhatwgUrl.getPort r)
+        setStr "pathname" (WhatwgUrl.getPathname r)
+        setStr "search" (WhatwgUrl.getSearch r)
+        setStr "hash" (WhatwgUrl.getHash r)
+    | None ->
+        setStr "href" urlStr
+        setStr "origin" "null"
+        setStr "protocol" "about:"
+        setStr "host" ""
+        setStr "hostname" ""
+        setStr "port" ""
+        setStr "pathname" (if urlStr.StartsWith("about:", System.StringComparison.Ordinal) then urlStr.Substring 6 else "")
+        setStr "search" ""
+        setStr "hash" ""
+    JsInterop.set loc "toString" (JsInterop.export0 "toString" 0 (fun _ _ -> JsInterop.ofString urlStr))
+    let nav name =
+        JsInterop.export1 name 1 (fun _ argc urlVal ->
+            Binding.requireArgumentCount "Location" name 1 argc
+            let url = Binding.toUSVString urlVal
+            Attributes.set w.Ctx frame.Element "src" url None
+            JsInterop.undefined ())
+    JsInterop.set loc "replace" (nav "replace")
+    JsInterop.set loc "assign" (nav "assign")
+    loc
+
 let private proxyHandler (handler: JsValue) = (JsInterop.tryShared<FrameContext> handler).Value
 
 let private namedTarget target key =
@@ -200,6 +276,11 @@ let private getProperty frame target key receiver =
     | "closed" -> JsInterop.ofBoolean frame.Closed
     | "opener" -> JsInterop.nullValue ()
     | "length" -> JsInterop.ofInt (List.length (childFrames frame source))
+    | "postMessage" -> framePostMessage
+    | "focus" -> crossOriginNoop "focus"
+    | "blur" -> crossOriginNoop "blur"
+    | "close" -> crossOriginNoop "close"
+    | "location" -> if cross then crossOriginLocation frame else sameOriginLocation frame
     | "then" when cross -> JsInterop.undefined ()
     | _ ->
         let child = if index < 0 then None else indexed frame source index
@@ -263,7 +344,7 @@ let private traps () =
             let index = indexKey key
             let name = if JsInterop.valueKind key = 5 then JsInterop.toString key else ""
             match name with
-            | "window" | "self" | "frames" | "parent" | "top" | "closed" | "opener" | "length" | "document" | "name" | "frameElement" -> JsInterop.ofBoolean true
+            | "window" | "self" | "frames" | "parent" | "top" | "closed" | "opener" | "length" | "document" | "name" | "frameElement" | "postMessage" | "focus" | "blur" | "close" | "location" -> JsInterop.ofBoolean true
             | _ ->
                 if index >= 0 && (indexed frame source index).IsSome then JsInterop.ofBoolean true
                 elif namedTarget target key && (named frame source name).IsSome then JsInterop.ofBoolean true
@@ -272,7 +353,7 @@ let private traps () =
             match JsInterop.valueKind key with
             | 5 ->
                 match JsInterop.toString key with
-                | "window" | "self" | "frames" | "parent" | "top" | "closed" | "opener" | "length" -> JsInterop.ofBoolean true
+                | "window" | "self" | "frames" | "parent" | "top" | "closed" | "opener" | "length" | "postMessage" | "focus" | "blur" | "close" | "location" -> JsInterop.ofBoolean true
                 | _ -> securityError ()
             | _ -> blocked ()))
     JsInterop.set handler "set" (JsInterop.export4 "set" 4 (fun this _ target key value receiver ->
@@ -293,7 +374,14 @@ let private traps () =
         let found = if index >= 0 then indexed frame (accessibleSource frame) index else None
         match found with
         | Some value -> descriptor value
-        | None -> if allows frame then reflect "getOwnPropertyDescriptor" [ target; key ] else securityError ()))
+        | None ->
+            if allows frame then reflect "getOwnPropertyDescriptor" [ target; key ]
+            elif JsInterop.valueKind key = 5 then
+                match JsInterop.toString key with
+                | "window" | "self" | "frames" | "parent" | "top" | "closed" | "opener" | "length" | "postMessage" | "focus" | "blur" | "close" | "location" ->
+                    descriptor (getProperty frame target key frame.Proxy)
+                | _ -> securityError ()
+            else securityError ()))
     JsInterop.set handler "ownKeys" (JsInterop.export1 "ownKeys" 1 (fun this _ target ->
         let frame = proxyHandler this
         if not (allows frame) then JsInterop.newArray 0
@@ -350,6 +438,42 @@ let install (realm: Binding.Realm) =
     w.FrameTraps <- traps ()
     let globalWindow = realm.Global
     let replace name = Some (fun this value -> Binding.defineValue realm this name value true true true)
+    // CSSOM View: the aliases are independently replaceable, but report the
+    // same live CSS-pixel position until shadowed.
+    let scrollAttribute name horizontal =
+        Binding.attribute realm globalWindow name (fun this ->
+            Binding.receiverOf "Window" receiver this |> ignore
+            let x, y = w.Ctx.ViewportScroll ()
+            JsInterop.ofNumber (if horizontal then x else y)) (replace name)
+    scrollAttribute "scrollX" true
+    scrollAttribute "pageXOffset" true
+    scrollAttribute "scrollY" false
+    scrollAttribute "pageYOffset" false
+    let rec findFrameByProxy node proxy =
+        match frameOf node with
+        | Some frame when JsInterop.strictEquals frame.Proxy proxy -> Some frame
+        | _ ->
+            let mutable found = None
+            let mutable child = node.firstChild
+            while found.IsNone && child.IsSome do
+                found <- findFrameByProxy child.Value proxy
+                child <- child.Value.nextSibling
+            if found.IsNone then
+                match node.shadowRoot with
+                | Some shadow -> found <- findFrameByProxy shadow proxy
+                | None -> ()
+            found
+    Binding.attribute realm globalWindow "document" (fun this ->
+        if JsInterop.strictEquals this globalWindow then JsInterop.ofShared w.Ctx.Document
+        else
+            match findFrameByProxy w.Ctx.Document this with
+            | Some frame ->
+                match accessibleSource frame with
+                | Some doc -> JsInterop.ofShared (content frame doc)
+                | None when frame.Closed ->
+                    frame.Document |> Option.map (snd >> JsInterop.ofShared) |> Option.defaultValue (JsInterop.undefined ())
+                | None -> securityError ()
+            | None -> Binding.typeError<JsValue> "Illegal invocation") None
     Binding.attribute realm globalWindow "frames" (fun this -> Binding.receiverOf "Window" receiver this) (replace "frames")
     Binding.attribute realm globalWindow "length" (fun this -> ignore (Binding.receiverOf "Window" receiver this); JsInterop.ofInt w.PublishedFrameCount) (replace "length")
     Binding.attribute realm globalWindow "frameElement" (fun this -> ignore (Binding.receiverOf "Window" receiver this); JsInterop.nullValue ()) None

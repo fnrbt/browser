@@ -13,7 +13,7 @@ let private eventInterfaces =
     [ "Event"; "CustomEvent"; "UIEvent"; "MouseEvent"; "PointerEvent"; "WheelEvent"; "KeyboardEvent"; "FocusEvent"
       "InputEvent"; "CompositionEvent"; "ErrorEvent"; "PromiseRejectionEvent"; "MessageEvent"; "HashChangeEvent"
       "PopStateEvent"; "PageTransitionEvent"; "ProgressEvent"; "AnimationEvent"; "TransitionEvent"; "SubmitEvent"; "CloseEvent"; "FormDataEvent"
-      "DragEvent"; "ClipboardEvent" ]
+      "DragEvent"; "ClipboardEvent"; "StorageEvent"; "SecurityPolicyViolationEvent" ]
 
 /// HTML element interfaces F# defines, by local name: an element of the name gets the prototype.
 let private htmlElements =
@@ -30,10 +30,10 @@ let private htmlElementInterfaces = htmlElements |> List.map snd
 let private owned =
     [ "CharacterData"; "Text"; "Comment"; "MutationObserver"; "MutationRecord"; "CustomElementRegistry"
       "NodeList"; "HTMLCollection"; "NamedNodeMap"; "DOMTokenList"; "Attr"; "URL"; "URLSearchParams"
-      "AbortController"; "AbortSignal"; "SVGElement"; "FormData"; "ValidityState"
+      "AbortController"; "AbortSignal"; "SVGElement"; "SVGGraphicsElement"; "SVGSVGElement"; "SVGAElement"; "FormData"; "ValidityState"
       "Blob"; "File"; "FileList"; "FileReader"; "HTMLOptionsCollection"; "TextDecoder"
       "DataTransfer"; "DataTransferItemList"; "DataTransferItem"; "MessageChannel"; "MessagePort" ] @ htmlElementInterfaces @ eventInterfaces
-        @ [ "CanvasRenderingContext2D"; "TextMetrics"; "Path2D" ]
+        @ [ "CanvasRenderingContext2D"; "TextMetrics"; "Path2D"; "CanvasGradient" ]
 
 /// Own properties the QuoteLang surface puts on the document node that would hide the
 /// Document, Node and ParentNode members F# now defines on the prototypes.
@@ -41,7 +41,7 @@ let private shadowedDocumentMembers =
     [ "createElement"; "createElementNS"; "createTextNode"; "createComment"; "createDocumentFragment"
       "getElementById"; "getElementsByTagName"; "getElementsByClassName"; "querySelector"; "querySelectorAll"
       "importNode"; "contains"; "documentElement"; "head"; "body"; "nodeType"; "nodeName"
-      "ownerDocument"; "parentNode"; "parentElement"; "cookie" ]
+      "ownerDocument"; "parentNode"; "parentElement"; "cookie"; "implementation" ]
 
 /// CSS.escape (CSSOM §8.1 "serialize an identifier").
 let private cssEscape (ident: string) =
@@ -80,9 +80,120 @@ let private installCssNamespace (realm: Binding.Realm) =
         let escape =
             JsInterop.export "escape" 1 (fun _ args ->
                 JsInterop.ofString (cssEscape (JsInterop.toString (Binding.arg args 0))))
+        let setCtor = JsInterop.get realm.Global "Set"
+        let mapCtor = JsInterop.get realm.Global "Map"
+        let iterSym = JsInterop.get (JsInterop.get realm.Global "Symbol") "iterator"
+        let highlightProto =
+            Binding.defineInterface realm "Highlight" None 0 (Some (fun this args ->
+                let obj = Binding.constructed realm this (JsInterop.newObject ())
+                let backing = Binding.construct realm setCtor []
+                let n = JsInterop.arrayLength args
+                for i in 0 .. n - 1 do
+                    Binding.callMethod backing "add" [ JsInterop.getIndex args i ] |> ignore
+                JsInterop.set obj "__ranges" backing
+                JsInterop.set obj "__priority" (JsInterop.ofInt 0)
+                JsInterop.set obj "__type" (JsInterop.ofString "highlight")
+                obj))
+        let requireHighlightRanges this =
+            let backing = JsInterop.get this "__ranges"
+            if Binding.isUndefined backing then Binding.typeError<JsValue> "Illegal invocation"
+            else backing
+        Binding.attribute realm highlightProto "priority"
+            (fun this -> requireHighlightRanges this |> ignore; JsInterop.get this "__priority")
+            (Some (fun this v -> requireHighlightRanges this |> ignore; JsInterop.set this "__priority" (JsInterop.ofNumber (JsInterop.toNumber v))))
+        Binding.attribute realm highlightProto "type"
+            (fun this -> requireHighlightRanges this |> ignore; JsInterop.get this "__type")
+            (Some (fun this v -> requireHighlightRanges this |> ignore; JsInterop.set this "__type" (JsInterop.ofString (Binding.toDOMString v))))
+        Binding.attribute realm highlightProto "size"
+            (fun this -> JsInterop.get (requireHighlightRanges this) "size") None
+        Binding.operation1 realm highlightProto "add" 1 (fun this argc v ->
+            Binding.requireArgumentCount "Highlight" "add" 1 argc
+            Binding.callMethod (requireHighlightRanges this) "add" [ v ] |> ignore
+            this)
+        Binding.operation1 realm highlightProto "delete" 1 (fun this argc v ->
+            Binding.requireArgumentCount "Highlight" "delete" 1 argc
+            Binding.callMethod (requireHighlightRanges this) "delete" [ v ])
+        Binding.operation1 realm highlightProto "has" 1 (fun this argc v ->
+            Binding.requireArgumentCount "Highlight" "has" 1 argc
+            Binding.callMethod (requireHighlightRanges this) "has" [ v ])
+        Binding.operation0 realm highlightProto "clear" 0 (fun this _ ->
+            Binding.callMethod (requireHighlightRanges this) "clear" [])
+        Binding.operation2 realm highlightProto "forEach" 1 (fun this argc cb thisArg ->
+            Binding.requireArgumentCount "Highlight" "forEach" 1 argc
+            let b = requireHighlightRanges this
+            Binding.callMethod b "forEach" (if not (Binding.isUndefined thisArg) then [ cb; thisArg ] else [ cb ]))
+        for m in [ "entries"; "keys"; "values" ] do
+            Binding.operation0 realm highlightProto m 0 (fun this _ ->
+                Binding.callMethod (requireHighlightRanges this) m [])
+        Binding.defineValueKey realm highlightProto iterSym
+            (JsInterop.export0 "[Symbol.iterator]" 0 (fun this _ ->
+                Binding.callMethod (requireHighlightRanges this) "values" []))
+            true false true
+        let registryProto = Binding.defineInterface realm "HighlightRegistry" None 0 None
+        let requireRegistryMap this =
+            let backing = JsInterop.get this "__map"
+            if Binding.isUndefined backing then Binding.typeError<JsValue> "Illegal invocation"
+            else backing
+        Binding.attribute realm registryProto "size"
+            (fun this -> JsInterop.get (requireRegistryMap this) "size") None
+        Binding.operation1 realm registryProto "get" 1 (fun this argc k ->
+            Binding.requireArgumentCount "HighlightRegistry" "get" 1 argc
+            Binding.callMethod (requireRegistryMap this) "get" [ k ])
+        Binding.operation2 realm registryProto "set" 2 (fun this argc k v ->
+            Binding.requireArgumentCount "HighlightRegistry" "set" 2 argc
+            Binding.callMethod (requireRegistryMap this) "set" [ k; v ] |> ignore
+            this)
+        Binding.operation1 realm registryProto "has" 1 (fun this argc k ->
+            Binding.requireArgumentCount "HighlightRegistry" "has" 1 argc
+            Binding.callMethod (requireRegistryMap this) "has" [ k ])
+        Binding.operation1 realm registryProto "delete" 1 (fun this argc k ->
+            Binding.requireArgumentCount "HighlightRegistry" "delete" 1 argc
+            Binding.callMethod (requireRegistryMap this) "delete" [ k ])
+        Binding.operation0 realm registryProto "clear" 0 (fun this _ ->
+            Binding.callMethod (requireRegistryMap this) "clear" [])
+        Binding.operation2 realm registryProto "forEach" 1 (fun this argc cb thisArg ->
+            Binding.requireArgumentCount "HighlightRegistry" "forEach" 1 argc
+            let b = requireRegistryMap this
+            Binding.callMethod b "forEach" (if not (Binding.isUndefined thisArg) then [ cb; thisArg ] else [ cb ]))
+        for m in [ "entries"; "keys"; "values" ] do
+            Binding.operation0 realm registryProto m 0 (fun this _ ->
+                Binding.callMethod (requireRegistryMap this) m [])
+        Binding.defineValueKey realm registryProto iterSym
+            (JsInterop.export0 "[Symbol.iterator]" 0 (fun this _ ->
+                Binding.callMethod (requireRegistryMap this) "entries" []))
+            true false true
+        let highlightsRegistry = JsInterop.newObject ()
+        Binding.setPrototype realm highlightsRegistry registryProto
+        JsInterop.set highlightsRegistry "__map" (Binding.construct realm mapCtor [])
+        Binding.defineValue realm css "highlights" highlightsRegistry true false true
         Binding.defineValue realm css "supports" supports true false true
         Binding.defineValue realm css "escape" escape true false true
         Binding.defineValue realm realm.Global "CSS" css true false true
+
+/// Legacy Navigation Timing. A same-document history change does not replace this object.
+let private installPerformanceNavigation (realm: Binding.Realm) navigationType =
+    let prototype = Binding.defineInterface realm "PerformanceNavigation" None 0 None
+    let navigation = JsInterop.newObject ()
+    Binding.setPrototype realm navigation prototype
+    for name, code in [ "TYPE_NAVIGATE", 0; "TYPE_RELOAD", 1; "TYPE_BACK_FORWARD", 2; "TYPE_RESERVED", 255 ] do
+        Binding.constant realm prototype name (JsInterop.ofInt code)
+    let check this =
+        if not (JsInterop.strictEquals this navigation) then Binding.typeError<unit> "Illegal invocation"
+    // The network layer exposes only the final URL, not a verified same-origin redirect chain.
+    let redirectCount = JsInterop.ofInt 0
+    let kind = JsInterop.ofInt navigationType
+    Binding.attribute realm prototype "type" (fun this -> check this; kind) None
+    Binding.attribute realm prototype "redirectCount" (fun this -> check this; redirectCount) None
+    Binding.operation0 realm prototype "toJSON" 0 (fun this _ ->
+        check this
+        let result = JsInterop.newObject ()
+        JsInterop.set result "type" kind
+        JsInterop.set result "redirectCount" redirectCount
+        result)
+    let performance = JsInterop.get realm.Global "performance"
+    Binding.attribute realm performance "navigation" (fun this ->
+        if not (JsInterop.strictEquals this performance) then Binding.typeError<JsValue> "Illegal invocation"
+        else navigation) None
 
 /// PerformanceObserver (Performance Timeline §6) with no supported entry types: the page can
 /// construct, observe and disconnect one, and supportedEntryTypes tells it nothing is delivered.
@@ -110,6 +221,19 @@ let private installPerformanceObserver (realm: Binding.Realm) =
         let ctor = JsInterop.get prototype "constructor"
         let types = JsInterop.newArray 0
         Binding.defineValue realm ctor "supportedEntryTypes" types false true true
+    if JsInterop.isNullOrUndefined (JsInterop.get realm.Global "PerformanceEntry") then
+        let entryProto = Binding.defineInterface realm "PerformanceEntry" None 0 None
+        let illegal _ = Binding.typeError<JsValue> "Illegal invocation"
+        for prop in [ "name"; "entryType"; "startTime"; "duration" ] do
+            Binding.attribute realm entryProto prop illegal None
+        Binding.operation0 realm entryProto "toJSON" 0 (fun _ _ -> illegal ())
+        Binding.defineInterface realm "PerformanceResourceTiming" (Some "PerformanceEntry") 0 None |> ignore
+        Binding.defineInterface realm "PerformanceNavigationTiming" (Some "PerformanceResourceTiming") 0 None |> ignore
+    if JsInterop.isNullOrUndefined (JsInterop.get realm.Global "PerformanceObserverEntryList") then
+        let listProto = Binding.defineInterface realm "PerformanceObserverEntryList" None 0 None
+        Binding.operation0 realm listProto "getEntries" 0 (fun _ _ -> JsInterop.newArray 0)
+        Binding.operation1 realm listProto "getEntriesByType" 1 (fun _ _ _ -> JsInterop.newArray 0)
+        Binding.operation1 realm listProto "getEntriesByName" 1 (fun _ _ _ -> JsInterop.newArray 0)
 
 /// DOMException (WebIDL §3.14.1), when the world has none: an Error with a name and a code.
 let private installDomException (realm: Binding.Realm) =
@@ -154,14 +278,15 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
     let symbolCtor = JsInterop.get realm.Global "Symbol"
     let world =
         { Ctx = ctx; Realm = realm
-          MutationObservers = []; NextObserver = 0; MutationMicrotaskQueued = false; Suppress = 0
-          NotifyTask = JsInterop.undefined ()
+          PendingMutationObservers = []; NextObserver = 0; MutationObserverCount = 0; Suppress = 0
+          QueueMutationTask = Observers.createMutationScheduler realm
           ResizeObservers = []; NextResizeObserver = 0; ResizeSample = None
           RequestResizeFrame = ignore
           Definitions = []; WhenDefined = []; DefinitionRunning = false
           ReactionStack = []; Backup = ResizeArray<DomNode>(); BackupQueued = false; BackupTask = JsInterop.undefined ()
           Version = 0; Prototypes = []; CollectionTraps = JsInterop.undefined ()
           CssRuleListTraps = JsInterop.undefined ()
+          AdoptedSheetTraps = JsInterop.undefined ()
           CollectionKey = Binding.callWith symbolCtor (JsInterop.undefined ()) [ JsInterop.ofString "collection" ]
           Failed = failedMarker; ReportAndFail = reportAndFail
           Window = newTargetState realm.Global false
@@ -169,7 +294,9 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
           PublishedFrameNames = Set.empty; PublishedFrameCount = 0
           TargetKey = Binding.callWith symbolCtor (JsInterop.undefined ()) [ JsInterop.ofString "eventTarget" ]
           EventTargetPrototype = JsInterop.undefined (); EventConstructors = []
+          InvokeObjectListener = Events.createObjectListenerInvoker ()
           Performance = JsInterop.get realm.Global "performance"
+          NavigationTimingEntry = JsInterop.undefined ()
           ReportingError = false
           Swallow = JsInterop.export1 "swallow" 1 (fun _ _ _ -> JsInterop.undefined ())
           PendingErrors = []; Reporter = Events.reportError
@@ -179,7 +306,6 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
           SubmitForm = (fun _ _ _ _ -> ()); FiringSubmission = []; ConstructingEntryList = []
           BlobUrls = []; BlobUrlSerial = 0; SelectIndexAccessors = ResizeArray<JsValue * JsValue>(); SurfaceCreateObjectUrl = JsInterop.undefined (); SurfaceRevokeObjectUrl = JsInterop.undefined () }
     setWorld world
-    world.NotifyTask <- Observers.createNotifyTask ()
     world.BackupTask <- Reactions.createBackupTask ()
     world.CollectionTraps <- Collections.createTraps ()
 
@@ -327,12 +453,17 @@ let private installExtras (realm: Binding.Realm) =
     let arrayPrototype = JsInterop.get (JsInterop.get realm.Global "Array") "prototype"
     let iterator = JsInterop.get (JsInterop.get realm.Global "Symbol") "iterator"
     let values = JsInterop.get arrayPrototype "values"
-    for name in [ "NodeList"; "HTMLCollection"; "NamedNodeMap"; "DOMTokenList" ] do
+    for name in [ "NodeList"; "HTMLCollection"; "NamedNodeMap"; "DOMTokenList"; "DOMStringList"; "FileList" ] do
         let prototype = Binding.prototypeOf realm name
         Binding.defineValueKey realm prototype iterator values true false true
         if name = "NodeList" || name = "DOMTokenList" then
             for method in [ "entries"; "keys"; "values"; "forEach" ] do
                 Binding.defineValue realm prototype method (JsInterop.get arrayPrototype method) true true true
+    let perfCtor = JsInterop.get realm.Global "Performance"
+    if JsInterop.isCallable perfCtor then
+        let perfProto = JsInterop.get perfCtor "prototype"
+        if JsInterop.valueKind perfProto >= 6 then
+            Binding.setPrototype realm perfProto (Binding.prototypeOf realm "EventTarget")
     Binding.attribute realm (Binding.prototypeOf realm "Element") "classList"
         (fun this -> Collections.tokenList (Binding.receiver "Element" Browser.DomImpl.Element.is this) "class")
         (Some (fun this value ->
@@ -388,6 +519,7 @@ let private installEvents (realm: Binding.Realm) =
     let w = world ()
     w.EventTargetPrototype <- Binding.prototypeOf realm "EventTarget"
     w.EventConstructors <- eventInterfaces |> List.map (fun name -> name, JsInterop.get realm.Global name)
+    Events.installLegacy realm
     let objectPrototype = JsInterop.get realm.ObjectCtor "prototype"
     let getPrototypeOf = JsInterop.get realm.ObjectCtor "getPrototypeOf"
     if JsInterop.strictEquals (Binding.callWith getPrototypeOf realm.ObjectCtor [ realm.Global ]) objectPrototype then
@@ -514,41 +646,130 @@ let private installUrlExtras (realm: Binding.Realm) =
         true true true
     Binding.defineValue realm realm.Global "webkitURL" (JsInterop.get realm.Global "URL") true false true
 
-/// DOMImplementation.createDocument (DOM §4.5.1) on document.implementation: an XML document
-/// (type "xml", content type application/xml), with the document element when the qualified name
-/// is not empty and the doctype when one is given.
-let private installCreateDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
-    let implementation = JsInterop.get (JsInterop.ofShared ctx.Document) "implementation"
-    if JsInterop.valueKind implementation >= 6 then
-        Binding.operation3 realm implementation "createDocumentType" 3 (fun _ argc qualifiedName publicId systemId ->
-            Binding.requireArgumentCount "DOMImplementation" "createDocumentType" 3 argc
-            let name = Binding.toDOMString qualifiedName
-            let colon = name.IndexOf ':'
-            if not (validName true name)
-               || (colon >= 0 && (colon = 0 || not (validName true (name.Substring(colon + 1))) || name.IndexOf(':', colon + 1) >= 0)) then
-                invalidName<unit> name
-            let publicId = Binding.toDOMString publicId
-            let systemId = Binding.toDOMString systemId
-            VmDom.withOwner ctx ctx.Document (fun () -> createDocumentType ctx.Factory name publicId systemId)
-            |> JsInterop.ofShared)
-        Binding.defineValue realm implementation "createDocument"
-            (JsInterop.export3 "createDocument" 2 (fun _ argc ns qualifiedName doctype ->
-                Binding.requireArgumentCount "DOMImplementation" "createDocument" 2 argc
-                let document = createDocument ctx.Factory
-                document.xmlDocument <- true
-                let ns = Binding.toNullableString ns
-                let name = Binding.toDOMStringLegacyNull qualifiedName
-                let element =
-                    if name = "" then None
-                    else Some (Browser.DomImpl.Document.createElementNS ctx document ns name (JsInterop.undefined ()))
-                match Binding.toNullableNode "DocumentType" Browser.DomImpl.DocumentType.is doctype with
-                | Some node -> Tree.append ctx node document |> ignore
-                | None -> ()
-                match element with
-                | Some e -> Tree.append ctx e document |> ignore
-                | None -> ()
-                JsInterop.ofShared document))
-            true true true
+/// DOMImplementation (DOM §4.5.1): interface, prototype operations, and Document.prototype.implementation.
+let private installDomImplementation (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let rawImpl = JsInterop.get (JsInterop.ofShared ctx.Document) "implementation"
+    let implementation =
+        if JsInterop.valueKind rawImpl >= 6 then rawImpl
+        else JsInterop.newObject ()
+    let proto = Binding.defineInterface realm "DOMImplementation" None 0 None
+    Binding.setPrototype realm implementation proto
+    JsInterop.delete implementation "createHTMLDocument" |> ignore
+    let checkImplReceiver (this: JsValue) =
+        if not (JsInterop.strictEquals this implementation) then
+            Binding.typeError<unit> "Illegal invocation"
+    Binding.operation3 realm proto "createDocumentType" 3 (fun this argc qualifiedName publicId systemId ->
+        checkImplReceiver this
+        Binding.requireArgumentCount "DOMImplementation" "createDocumentType" 3 argc
+        let name = Binding.toDOMString qualifiedName
+        let colon = name.IndexOf ':'
+        if not (validName true name)
+           || (colon >= 0 && (colon = 0 || not (validName true (name.Substring(colon + 1))) || name.IndexOf(':', colon + 1) >= 0)) then
+            invalidName<unit> name
+        let publicId = Binding.toDOMString publicId
+        let systemId = Binding.toDOMString systemId
+        VmDom.withOwner ctx ctx.Document (fun () -> createDocumentType ctx.Factory name publicId systemId)
+        |> JsInterop.ofShared)
+    Binding.operation3 realm proto "createDocument" 2 (fun this argc ns qualifiedName doctype ->
+        checkImplReceiver this
+        Binding.requireArgumentCount "DOMImplementation" "createDocument" 2 argc
+        let document = createDocument ctx.Factory
+        document.xmlDocument <- true
+        let ns = Binding.toNullableString ns
+        let name = Binding.toDOMStringLegacyNull qualifiedName
+        let element =
+            if name = "" then None
+            else Some (Browser.DomImpl.Document.createElementNS ctx document ns name (JsInterop.undefined ()))
+        match Binding.toNullableNode "DocumentType" Browser.DomImpl.DocumentType.is doctype with
+        | Some node -> Tree.append ctx node document |> ignore
+        | None -> ()
+        match element with
+        | Some e -> Tree.append ctx e document |> ignore
+        | None -> ()
+        JsInterop.ofShared document)
+    Binding.operation1 realm proto "createHTMLDocument" 0 (fun this argc title ->
+        checkImplReceiver this
+        let doc = createDocument ctx.Factory
+        VmDom.withOwner ctx doc (fun () ->
+            let doctype = createDocumentType ctx.Factory "html" "" ""
+            let html = Browser.DomImpl.Document.createElement ctx doc "html" (JsInterop.undefined ())
+            let head = Browser.DomImpl.Document.createElement ctx doc "head" (JsInterop.undefined ())
+            let body = Browser.DomImpl.Document.createElement ctx doc "body" (JsInterop.undefined ())
+            Tree.append ctx doctype doc |> ignore
+            Tree.append ctx html doc |> ignore
+            Tree.append ctx head html |> ignore
+            if JsInterop.toInt argc >= 1 && not (Binding.isUndefined title) then
+                let titleEl = Browser.DomImpl.Document.createElement ctx doc "title" (JsInterop.undefined ())
+                let text = Browser.DomImpl.Document.createTextNode ctx doc (Binding.toDOMString title)
+                Tree.append ctx text titleEl |> ignore
+                Tree.append ctx titleEl head |> ignore
+            Tree.append ctx body html |> ignore)
+        JsInterop.ofShared doc)
+    Binding.operation0 realm proto "hasFeature" 0 (fun this _ ->
+        checkImplReceiver this
+        JsInterop.ofBoolean true)
+    let docProto = Binding.prototypeOf realm "Document"
+    if JsInterop.valueKind docProto >= 6 then
+        Binding.attribute realm docProto "implementation"
+            (fun this ->
+                Binding.receiver "Document" Browser.DomImpl.Document.is this |> ignore
+                implementation)
+            None
+
+[<SharedJsObject>]
+type private XmlSerializerState = { Brand: bool }
+
+let private xmlEscapeText (text: string) =
+    text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;")
+
+let private xmlEscapeAttr (text: string) =
+    text.Replace("&", "&amp;").Replace("\"", "&quot;").Replace("<", "&lt;").Replace(">", "&gt;")
+
+let private xmlVoidHtml =
+    set [ "area"; "base"; "br"; "col"; "embed"; "hr"; "img"; "input"; "link"; "meta"; "param"; "source"; "track"; "wbr" ]
+
+let rec private serializeXmlNode (inheritedNs: string option) (node: DomNode) : string =
+    let kind = nodeKind node
+    if kind = 9 || kind = 11 then
+        node.children |> List.map (serializeXmlNode None) |> String.concat ""
+    else
+        match node.kind with
+        | ElementNode ("#doctype", attrs, _, _) ->
+            let name = Map.tryFind "name" attrs |> Option.defaultValue "html"
+            let publicId = Map.tryFind "publicId" attrs |> Option.defaultValue ""
+            let systemId = Map.tryFind "systemId" attrs |> Option.defaultValue ""
+            if publicId <> "" then sprintf "<!DOCTYPE %s PUBLIC \"%s\" \"%s\">" name publicId systemId
+            elif systemId <> "" then sprintf "<!DOCTYPE %s SYSTEM \"%s\">" name systemId
+            else sprintf "<!DOCTYPE %s>" name
+        | TextNode text -> xmlEscapeText text
+        | CommentNode text -> sprintf "<!--%s-->" text
+        | ElementNode (tag, attrs, _, _) ->
+            let nsDecl =
+                match node.namespaceUri with
+                | Some ns when Some ns <> inheritedNs && not (Map.containsKey "xmlns" attrs) && not (tag.Contains(":")) ->
+                    sprintf " xmlns=\"%s\"" (xmlEscapeAttr ns)
+                | _ -> ""
+            let attrStr =
+                attributeNamesInOrder node
+                |> List.map (fun k -> sprintf " %s=\"%s\"" k (xmlEscapeAttr (Map.find k attrs)))
+                |> String.concat ""
+            let nextNs = if node.namespaceUri.IsSome then node.namespaceUri else inheritedNs
+            if node.children.IsEmpty && (node.namespaceUri <> Some htmlNamespace || Set.contains tag xmlVoidHtml) then
+                sprintf "<%s%s%s/>" tag nsDecl attrStr
+            else
+                let inner = node.children |> List.map (serializeXmlNode nextNs) |> String.concat ""
+                sprintf "<%s%s%s>%s</%s>" tag nsDecl attrStr inner tag
+
+/// XMLSerializer (DOM Parsing §3.2): constructor + serializeToString(root).
+let private installXmlSerializer (realm: Binding.Realm) =
+    let proto =
+        Binding.defineInterface realm "XMLSerializer" None 0
+            (Some (fun this _ -> Binding.constructed realm this (JsInterop.ofShared { Brand = true })))
+    Binding.operation1 realm proto "serializeToString" 1 (fun this argc root ->
+        Binding.receiverOf "XMLSerializer" JsInterop.tryShared<XmlSerializerState> this |> ignore
+        Binding.requireArgumentCount "XMLSerializer" "serializeToString" 1 argc
+        let node = Binding.toNode "Node" Binding.anyNode root
+        JsInterop.ofString (serializeXmlNode None node))
 
 type private CanvasTarget =
     | CanvasNode of DomNode
@@ -562,6 +783,9 @@ type private CanvasTextMetrics = { Width: float; Ascent: float; Descent: float }
 
 [<SharedJsObject>]
 type private CanvasTransform = { Components: float[] }
+
+[<SharedJsObject>]
+type private CanvasGradientState = { Stops: ResizeArray<float * string> }
 
 let private executeCanvasTarget target command =
     match target with
@@ -722,24 +946,12 @@ let private installCanvas (ctx: VmDom.Context) (realm: Binding.Realm) =
     let reflect = JsInterop.get realm.Global "Reflect"
     let reflectGet = JsInterop.get reflect "get"
     let iteratorMethod value = Binding.callWith reflectGet reflect [ value; iteratorKey ]
-    let forEachSequence value method' (visit: JsValue -> unit) =
-        if not (JsInterop.isCallable method') then Binding.typeError<unit> "The provided value is not iterable."
-        let empty = JsInterop.newArray 0
-        let iterator = JsInterop.invoke method' value empty
-        if not (isObject iterator) then Binding.typeError<unit> "The iterator is not an object."
-        let next = JsInterop.get iterator "next"
-        let mutable done' = false
-        while not done' do
-            let result = JsInterop.invoke next iterator empty
-            if not (isObject result) then Binding.typeError<unit> "The iterator result is not an object."
-            done' <- JsInterop.toBoolean (JsInterop.get result "done")
-            if not done' then visit (JsInterop.get result "value")
     Binding.operation1 realm prototype "setLineDash" 1 (fun this count value ->
         let node = context this
         require "setLineDash" 1 count
         if not (isObject value) then Binding.typeError<unit> "The provided value is not iterable."
         let dash = ResizeArray<float>()
-        forEachSequence value (iteratorMethod value) (fun item -> dash.Add(number item))
+        Binding.forEachSequence value (iteratorMethod value) (fun item -> dash.Add(number item))
         run node (CanvasBacking.Command.SetLineDash(dash.ToArray())))
     Binding.operation0 realm prototype "getLineDash" 0 (fun this _ ->
         let dash = CanvasBacking.getLineDash (context this)
@@ -803,7 +1015,7 @@ let private installCanvas (ctx: VmDom.Context) (realm: Binding.Realm) =
             if isObject radii then
                 let method' = iteratorMethod radii
                 if JsInterop.isNullOrUndefined method' then addRadius radii
-                else forEachSequence radii method' addRadius
+                else Binding.forEachSequence radii method' addRadius
             else addRadius radii
             if finite x && finite y && finite w && finite h then
                 let rangeError message =
@@ -924,18 +1136,26 @@ let private installCanvas (ctx: VmDom.Context) (realm: Binding.Realm) =
             let limit = if Binding.isUndefined maxWidth then None else Some (number maxWidth)
             run node (command (text, x, y, limit)))
 
+    let isCanvasImageSource node =
+        isCanvas node
+        || (isHtmlElement node && (localNameOf node = "img" || localNameOf node = "video"))
+        || (node.namespaceUri = Some svgNamespace && localNameOf node = "image")
+
     Binding.operation realm prototype "drawImage" 3 (fun this args ->
         let dest = context this
         Binding.requireArguments contextName "drawImage" 3 args
         let count = JsInterop.arrayLength args
         if count <> 3 && count <> 5 && count < 9 then
             Binding.typeError<unit> "drawImage requires 3, 5, or 9 arguments."
-        let source = Binding.toNode "HTMLCanvasElement" isCanvas (Binding.arg args 0)
+        let source = Binding.toNode "CanvasImageSource" isCanvasImageSource (Binding.arg args 0)
         let coordinates = Array.init (min 8 (count - 1)) (fun i -> number (Binding.arg args (i + 1)))
-        let width, height = CanvasBacking.dimensions source
-        if width = 0L || height = 0L then
-            Binding.throwDomException<unit> "InvalidStateError" "The source canvas has no pixels."
-        run dest (CanvasBacking.Command.DrawImage(source, coordinates)))
+        if isCanvas source then
+            let width, height = CanvasBacking.dimensions source
+            if width = 0L || height = 0L then
+                Binding.throwDomException<unit> "InvalidStateError" "The source canvas has no pixels."
+            run dest (CanvasBacking.Command.DrawImage(source, coordinates))
+        else
+            JsInterop.undefined ())
 
     let imageDataCtor () = JsInterop.get realm.Global "ImageData"
     let toLong value =
@@ -1014,6 +1234,49 @@ let private installCanvas (ctx: VmDom.Context) (realm: Binding.Realm) =
         let cw, ch = CanvasBacking.dimensions node
         let mime = if Binding.isUndefined mimeType then "image/png" else Binding.toDOMString mimeType
         JsInterop.ofString (ctx.CanvasToDataUrl node (int cw) (int ch) mime))
+
+    let gradientPrototype = Binding.defineInterface realm "CanvasGradient" None 0 None
+    let gradientOf value = Binding.receiverOf "CanvasGradient" JsInterop.tryShared<CanvasGradientState> value
+    Binding.operation2 realm gradientPrototype "addColorStop" 2 (fun this argc offset color ->
+        let g = gradientOf this
+        Binding.requireArgumentCount "CanvasGradient" "addColorStop" 2 argc
+        let off = number offset
+        if not (finite off) || off < 0.0 || off > 1.0 then
+            Binding.throwDomException<unit> "IndexSizeError" "The provided value is outside the range [0.0, 1.0]."
+        g.Stops.Add((off, Binding.toDOMString color))
+        JsInterop.undefined ())
+    let newGradient () =
+        let grad = JsInterop.ofShared { Stops = ResizeArray<float * string>() }
+        Binding.setPrototype realm grad gradientPrototype
+        grad
+    Binding.operation4 realm prototype "createLinearGradient" 4 (fun this count x0 y0 x1 y1 ->
+        context this |> ignore
+        require "createLinearGradient" 4 count
+        ignore (number x0, number y0, number x1, number y1)
+        newGradient ())
+    Binding.operation6 realm prototype "createRadialGradient" 6 (fun this count x0 y0 r0 x1 y1 r1 ->
+        context this |> ignore
+        require "createRadialGradient" 6 count
+        ignore (number x0, number y0, number x1, number y1)
+        let r0 = number r0
+        let r1 = number r1
+        if (finite r0 && r0 < 0.0) || (finite r1 && r1 < 0.0) then
+            Binding.throwDomException<unit> "IndexSizeError" "The radius provided is negative."
+        newGradient ())
+    for name in [ "isPointInPath"; "isPointInStroke" ] do
+        Binding.operation3 realm prototype name 2 (fun this _ _ _ _ ->
+            context this |> ignore
+            JsInterop.ofBoolean false)
+    let compositeOps = System.Collections.Generic.Dictionary<int, string>()
+    Binding.attribute realm prototype "globalCompositeOperation"
+        (fun this ->
+            let node = context this
+            match compositeOps.TryGetValue node.id with
+            | true, op -> JsInterop.ofString op
+            | false, _ -> JsInterop.ofString "source-over")
+        (Some (fun this value ->
+            let node = context this
+            compositeOps.[node.id] <- Binding.toDOMString value))
 
 let private installTextEditing (ctx: VmDom.Context) (realm: Binding.Realm) =
     let htmlPrototype = Binding.prototypeOf realm "HTMLElement"
@@ -1117,24 +1380,1096 @@ let installSelection (realm: Binding.Realm) (doc: VmDocument.Document) =
         Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this |> ignore
         selection)
 
-/// ShadowRoot.innerHTML: the ShadowRoot interface object comes from the runtime's DOM surface.
-let private installShadowRootInnerHtml (ctx: VmDom.Context) (realm: Binding.Realm) =
+/// The ShadowRoot interface object comes from the runtime's DOM surface.
+let private installDocumentAndShadowRoot (ctx: VmDom.Context) (realm: Binding.Realm) =
+    let adoptedSheets iface receiver =
+        Binding.attribute realm (Binding.prototypeOf realm iface) "adoptedStyleSheets"
+            (fun this -> CssomState.getAdoptedSheets (receiver this))
+            (Some (fun this value -> CssomState.setAdoptedSheets (receiver this) value))
+    adoptedSheets "Document" (Binding.receiver "Document" Browser.DomImpl.Document.is)
     if JsInterop.isCallable (JsInterop.get realm.Global "ShadowRoot") then
-        let shadowRoot (this: JsValue) =
-            match JsInterop.tryShared<DomNode> this with
-            | Some node when isShadowRoot node -> node
-            | _ -> Binding.typeError<DomNode> "Illegal invocation"
+        let shadowRoot this = Binding.receiver "ShadowRoot" isShadowRoot this
+        adoptedSheets "ShadowRoot" shadowRoot
         Binding.attribute realm (Binding.prototypeOf realm "ShadowRoot") "innerHTML"
             (fun this -> Browser.DomImpl.Element.get_shadowRootInnerHTML (shadowRoot this))
             (Some (fun this value ->
                 Reactions.scope (fun () -> Browser.DomImpl.Element.set_shadowRootInnerHTML ctx (shadowRoot this) value)))
 
-let install (ctx: VmDom.Context) =
+[<SharedJsObject>]
+type private AnimState = {
+    Target: DomNode
+    mutable Id: string
+    mutable PlayState: string
+    Duration: float
+    Delay: float
+    Iterations: float
+    mutable CurrentTime: float option
+    mutable StartTime: float option
+    mutable PlaybackRate: float
+    mutable TimerId: JsValue option
+    mutable FinishedPromise: (JsValue * JsValue * JsValue) option
+}
+
+/// Web Animations subset (`Animation`, `Element.prototype.animate`, `getAnimations`):
+/// drives lifecycle (`running` -> `finished`, or `idle` via `cancel()`), `onfinish` /
+/// `oncancel` handlers, `EventTarget` listeners, and a lazily-allocated `.finished`
+/// Promise so unused canceled animations never emit unhandled rejections.
+let private installWebAnimations (realm: Binding.Realm) (_ctx: VmDom.Context) =
+    let animProto = Binding.defineInterface realm "Animation" (Some "EventTarget") 0 None
+    let activeByNode = System.Collections.Generic.Dictionary<int, ResizeArray<JsValue>>()
+    let setTimeoutFn = JsInterop.get realm.Global "setTimeout"
+    let clearTimeoutFn = JsInterop.get realm.Global "clearTimeout"
+
+    let animState this =
+        match JsInterop.tryShared<AnimState> this with
+        | Some s -> s
+        | None -> Binding.typeError<AnimState> "Illegal invocation"
+
+    let addActive (nodeId: int) (animObj: JsValue) =
+        let list =
+            match activeByNode.TryGetValue nodeId with
+            | true, existing -> existing
+            | false, _ ->
+                let created = ResizeArray<JsValue>()
+                activeByNode.[nodeId] <- created
+                created
+        if not (list |> Seq.exists (fun item -> JsInterop.strictEquals item animObj)) then
+            list.Add animObj
+
+    let removeActive (nodeId: int) (animObj: JsValue) =
+        match activeByNode.TryGetValue nodeId with
+        | true, list ->
+            for i in list.Count - 1 .. -1 .. 0 do
+                if JsInterop.strictEquals list.[i] animObj then list.RemoveAt i
+            if list.Count = 0 then activeByNode.Remove nodeId |> ignore
+        | false, _ -> ()
+
+    let clearAnimTimer (s: AnimState) =
+        match s.TimerId with
+        | Some tid ->
+            Binding.callWith clearTimeoutFn realm.Global [ tid ] |> ignore
+            s.TimerId <- None
+        | None -> ()
+
+    let createCapability () =
+        let callbacks = JsInterop.newArray 2
+        let executor = JsInterop.export2 "animPromiseExecutor" 2 (fun _ _ resolve reject ->
+            JsInterop.setIndex callbacks 0 resolve
+            JsInterop.setIndex callbacks 1 reject
+            JsInterop.undefined ())
+        let promise = Binding.construct realm (JsInterop.get realm.Global "Promise") [ executor ]
+        promise, JsInterop.getIndex callbacks 0, JsInterop.getIndex callbacks 1
+
+    let abortError () =
+        Binding.construct realm (JsInterop.get realm.Global "DOMException")
+            [ JsInterop.ofString "The user aborted a request."; JsInterop.ofString "AbortError" ]
+
+    let dispatchAnimEvent (animObj: JsValue) (eventType: string) (currentTime: float option) =
+        let event = Events.create [ "Event" ] eventType (JsInterop.newObject ())
+        let evObj = JsInterop.ofShared event
+        Binding.setPrototype realm evObj (Binding.prototypeOf realm "Event")
+        event.Trusted <- true
+        JsInterop.set evObj "currentTime"
+            (match currentTime with Some t -> JsInterop.ofNumber t | None -> JsInterop.nullValue ())
+        JsInterop.set evObj "timelineTime" (JsInterop.ofNumber 0.0)
+        match Events.targetOf animObj with
+        | Some target -> Events.dispatch event target |> ignore
+        | None -> ()
+
+    let finite (n: float) = not (System.Double.IsNaN n || System.Double.IsInfinity n)
+
+    let finishAnimation (animObj: JsValue) (s: AnimState) =
+        if s.PlayState <> "finished" then
+            clearAnimTimer s
+            s.PlayState <- "finished"
+            s.CurrentTime <-
+                Some (if finite s.Iterations && finite s.Duration then s.Duration * max 1.0 s.Iterations else s.Duration)
+            removeActive s.Target.id animObj
+            match s.FinishedPromise with
+            | Some (_, resolve, _) -> Binding.callWith resolve (JsInterop.undefined ()) [ animObj ] |> ignore
+            | None -> ()
+            dispatchAnimEvent animObj "finish" s.CurrentTime
+
+    let cancelAnimation (animObj: JsValue) (s: AnimState) =
+        if s.PlayState <> "idle" then
+            clearAnimTimer s
+            s.PlayState <- "idle"
+            s.CurrentTime <- None
+            s.StartTime <- None
+            removeActive s.Target.id animObj
+            match s.FinishedPromise with
+            | Some (_, _, reject) -> Binding.callWith reject (JsInterop.undefined ()) [ abortError () ] |> ignore
+            | None -> ()
+            dispatchAnimEvent animObj "cancel" None
+
+    let scheduleFinish (animObj: JsValue) (s: AnimState) =
+        clearAnimTimer s
+        if finite s.Iterations && finite s.Duration && finite s.Delay then
+            let totalMs = max 0.0 (s.Delay + s.Duration * max 0.0 s.Iterations)
+            let onDone = JsInterop.export0 "animationFinishTimer" 0 (fun _ _ ->
+                if s.PlayState = "running" then finishAnimation animObj s
+                JsInterop.undefined ())
+            let tid = Binding.callWith setTimeoutFn realm.Global [ onDone; JsInterop.ofNumber totalMs ]
+            s.TimerId <- Some tid
+
+    Binding.attribute realm animProto "id"
+        (fun this -> JsInterop.ofString (animState this).Id)
+        (Some (fun this v -> (animState this).Id <- Binding.toDOMString v))
+    Binding.attribute realm animProto "playState"
+        (fun this -> JsInterop.ofString (animState this).PlayState) None
+    Binding.attribute realm animProto "pending"
+        (fun this -> ignore (animState this); JsInterop.ofBoolean false) None
+    Binding.attribute realm animProto "playbackRate"
+        (fun this -> JsInterop.ofNumber (animState this).PlaybackRate)
+        (Some (fun this v -> (animState this).PlaybackRate <- JsInterop.toNumber v))
+    Binding.attribute realm animProto "currentTime"
+        (fun this -> match (animState this).CurrentTime with Some t -> JsInterop.ofNumber t | None -> JsInterop.nullValue ())
+        (Some (fun this v ->
+            let s = animState this
+            s.CurrentTime <- if JsInterop.isNullOrUndefined v then None else Some (JsInterop.toNumber v)))
+    Binding.attribute realm animProto "startTime"
+        (fun this -> match (animState this).StartTime with Some t -> JsInterop.ofNumber t | None -> JsInterop.nullValue ())
+        (Some (fun this v ->
+            let s = animState this
+            s.StartTime <- if JsInterop.isNullOrUndefined v then None else Some (JsInterop.toNumber v)))
+    for eventAttr, eventName in [ "onfinish", "finish"; "oncancel", "cancel"; "onremove", "remove" ] do
+        Binding.attribute realm animProto eventAttr
+            (fun this -> ignore (animState this); Events.getHandler this eventName)
+            (Some (fun this v -> ignore (animState this); Events.setHandler this eventName v))
+    Binding.attribute realm animProto "effect" (fun this ->
+        let s = animState this
+        let eff = JsInterop.newObject ()
+        JsInterop.set eff "target" (JsInterop.ofShared s.Target)
+        let mkTiming () =
+            let timing = JsInterop.newObject ()
+            JsInterop.set timing "duration" (JsInterop.ofNumber s.Duration)
+            JsInterop.set timing "delay" (JsInterop.ofNumber s.Delay)
+            JsInterop.set timing "iterations" (JsInterop.ofNumber s.Iterations)
+            timing
+        JsInterop.set eff "getTiming" (JsInterop.export0 "getTiming" 0 (fun _ _ -> mkTiming ()))
+        JsInterop.set eff "getComputedTiming" (JsInterop.export0 "getComputedTiming" 0 (fun _ _ -> mkTiming ()))
+        eff) None
+    Binding.attribute realm animProto "ready" (fun this ->
+        ignore (animState this)
+        Binding.callMethod (JsInterop.get realm.Global "Promise") "resolve" [ this ]) None
+    Binding.attribute realm animProto "finished" (fun this ->
+        let s = animState this
+        match s.FinishedPromise with
+        | Some (p, _, _) -> p
+        | None ->
+            let p, resolve, reject as cap = createCapability ()
+            s.FinishedPromise <- Some cap
+            if s.PlayState = "finished" then
+                Binding.callWith resolve (JsInterop.undefined ()) [ this ] |> ignore
+            elif s.PlayState = "idle" then
+                Binding.callWith reject (JsInterop.undefined ()) [ abortError () ] |> ignore
+            p) None
+
+    Binding.operation0 realm animProto "finish" 0 (fun this _ ->
+        finishAnimation this (animState this)
+        JsInterop.undefined ())
+    Binding.operation0 realm animProto "cancel" 0 (fun this _ ->
+        cancelAnimation this (animState this)
+        JsInterop.undefined ())
+    Binding.operation0 realm animProto "pause" 0 (fun this _ ->
+        let s = animState this
+        clearAnimTimer s
+        s.PlayState <- "paused"
+        JsInterop.undefined ())
+    Binding.operation0 realm animProto "play" 0 (fun this _ ->
+        let s = animState this
+        if s.PlayState <> "running" then
+            s.PlayState <- "running"
+            if s.CurrentTime.IsNone then s.CurrentTime <- Some 0.0
+            if s.StartTime.IsNone then s.StartTime <- Some 0.0
+            addActive s.Target.id this
+            scheduleFinish this s
+        JsInterop.undefined ())
+    Binding.operation0 realm animProto "reverse" 0 (fun this _ ->
+        let s = animState this
+        s.PlaybackRate <- -s.PlaybackRate
+        JsInterop.undefined ())
+    Binding.operation1 realm animProto "updatePlaybackRate" 1 (fun this _ rate ->
+        (animState this).PlaybackRate <- JsInterop.toNumber rate
+        JsInterop.undefined ())
+    Binding.operation0 realm animProto "commitStyles" 0 (fun this _ -> ignore (animState this); JsInterop.undefined ())
+    Binding.operation0 realm animProto "persist" 0 (fun this _ -> ignore (animState this); JsInterop.undefined ())
+
+    let elemProto = Binding.prototypeOf realm "Element"
+    Binding.operation2 realm elemProto "animate" 1 (fun this _ _keyframes options ->
+        let target = Binding.receiver "Element" Browser.DomImpl.Element.is this
+        let mutable duration = 0.0
+        let mutable delay = 0.0
+        let mutable iterations = 1.0
+        let mutable id = ""
+        let kind = JsInterop.valueKind options
+        if kind = 4 then
+            duration <- max 0.0 (JsInterop.toNumber options)
+        elif kind >= 6 then
+            let d = JsInterop.get options "duration"
+            if JsInterop.valueKind d = 4 then
+                let n = JsInterop.toNumber d
+                if not (System.Double.IsNaN n) then duration <- max 0.0 n
+            let dl = JsInterop.get options "delay"
+            if JsInterop.valueKind dl = 4 then
+                let n = JsInterop.toNumber dl
+                if not (System.Double.IsNaN n) then delay <- n
+            let it = JsInterop.get options "iterations"
+            if JsInterop.valueKind it = 4 then
+                let n = JsInterop.toNumber it
+                if not (System.Double.IsNaN n) then iterations <- max 0.0 n
+            let rawId = JsInterop.get options "id"
+            if not (Binding.isUndefined rawId) then id <- Binding.toDOMString rawId
+        let state = {
+            Target = target; Id = id; PlayState = "running"
+            Duration = duration; Delay = delay; Iterations = iterations
+            CurrentTime = Some 0.0; StartTime = Some 0.0; PlaybackRate = 1.0
+            TimerId = None; FinishedPromise = None
+        }
+        let animObj = JsInterop.ofShared state
+        Binding.setPrototype realm animObj animProto
+        addActive target.id animObj
+        scheduleFinish animObj state
+        animObj)
+
+    Binding.operation0 realm elemProto "getAnimations" 0 (fun this _ ->
+        let target = Binding.receiver "Element" Browser.DomImpl.Element.is this
+        match activeByNode.TryGetValue target.id with
+        | true, list ->
+            let arr = JsInterop.newArray list.Count
+            for i in 0 .. list.Count - 1 do JsInterop.setIndex arr i list.[i]
+            arr
+        | false, _ -> JsInterop.newArray 0)
+
+    Binding.operation0 realm (Binding.prototypeOf realm "Document") "getAnimations" 0 (fun this _ ->
+        ignore (Binding.receiver "Document" Browser.DomImpl.Document.is this)
+        let all = ResizeArray<JsValue>()
+        for KeyValue(_, list) in activeByNode do
+            for a in list do all.Add a
+        let arr = JsInterop.newArray all.Count
+        for i in 0 .. all.Count - 1 do JsInterop.setIndex arr i all.[i]
+        arr)
+
+/// Missing WebIDL reflected prototype descriptors, `Navigator`, `dataset` on HTML/SVG,
+/// and `XMLHttpRequest.prototype` accessors expected by DOM wrappers such as airgap.js.
+let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: VmDom.Context) =
+    let getOwnPropDesc (target: JsValue) (prop: string) =
+        Binding.callMethod realm.ObjectCtor "getOwnPropertyDescriptor" [ target; JsInterop.ofString prop ]
+    let hasOwnProp (target: JsValue) (prop: string) =
+        JsInterop.valueKind (getOwnPropDesc target prop) >= 6
+    let tryProto (name: string) =
+        let ctor = JsInterop.get realm.Global name
+        if JsInterop.isCallable ctor then
+            let proto = JsInterop.get ctor "prototype"
+            if JsInterop.valueKind proto >= 6 then Some proto else None
+        else None
+
+    let reflectString (protoName: string) (propName: string) (attrName: string) =
+        match tryProto protoName with
+        | Some proto when not (hasOwnProp proto propName) ->
+            Binding.attribute realm proto propName
+                (fun this ->
+                    let node = Binding.receiver protoName Browser.DomImpl.Element.is this
+                    JsInterop.ofString (Browser.DomImpl.Element.getAttribute node attrName |> Option.defaultValue ""))
+                (Some (fun this v ->
+                    let node = Binding.receiver protoName Browser.DomImpl.Element.is this
+                    Browser.DomImpl.Element.setAttribute ctx node attrName v))
+        | _ -> ()
+
+    let reflectUrl (protoName: string) (propName: string) (attrName: string) (fallbackDocUrl: bool) =
+        match tryProto protoName with
+        | Some proto when not (hasOwnProp proto propName) ->
+            Binding.attribute realm proto propName
+                (fun this ->
+                    let node = Binding.receiver protoName Browser.DomImpl.Element.is this
+                    match Browser.DomImpl.Element.getAttribute node attrName with
+                    | Some v when v <> "" -> JsInterop.ofString (ctx.ResolveUrl v)
+                    | Some _ -> JsInterop.ofString (ctx.ResolveUrl "")
+                    | None -> JsInterop.ofString (if fallbackDocUrl then ctx.ResolveUrl "" else ""))
+                (Some (fun this v ->
+                    let node = Binding.receiver protoName Browser.DomImpl.Element.is this
+                    Browser.DomImpl.Element.setAttribute ctx node attrName v))
+        | _ -> ()
+
+    let reflectBool (protoName: string) (propName: string) (attrName: string) =
+        match tryProto protoName with
+        | Some proto when not (hasOwnProp proto propName) ->
+            Binding.attribute realm proto propName
+                (fun this ->
+                    let node = Binding.receiver protoName Browser.DomImpl.Element.is this
+                    JsInterop.ofBoolean (Browser.DomImpl.Element.hasAttribute node attrName))
+                (Some (fun this v ->
+                    let node = Binding.receiver protoName Browser.DomImpl.Element.is this
+                    if JsInterop.toBoolean v then Browser.DomImpl.Element.setAttribute ctx node attrName (JsInterop.ofString "")
+                    else Browser.DomImpl.Element.removeAttribute ctx node attrName))
+        | _ -> ()
+
+    reflectUrl "HTMLBaseElement" "href" "href" false
+    reflectString "HTMLBaseElement" "target" "target"
+    reflectUrl "HTMLAnchorElement" "href" "href" false
+    reflectString "HTMLAnchorElement" "download" "download"
+    reflectString "HTMLAnchorElement" "ping" "ping"
+    reflectString "HTMLAnchorElement" "target" "target"
+    reflectString "HTMLAnchorElement" "rel" "rel"
+    reflectUrl "HTMLAreaElement" "href" "href" false
+    reflectString "HTMLAreaElement" "download" "download"
+    reflectString "HTMLAreaElement" "ping" "ping"
+    reflectString "HTMLAreaElement" "target" "target"
+    reflectString "HTMLAreaElement" "rel" "rel"
+    let installHyperlinkUrlUtils (protoName: string) =
+        match tryProto protoName with
+        | Some proto ->
+            let parseHref (node: DomNode) : WhatwgUrl.UrlRecord option =
+                match Browser.DomImpl.Element.getAttribute node "href" with
+                | None -> None
+                | Some raw ->
+                    let baseUrl = WhatwgUrl.parse (ctx.ResolveUrl "") None
+                    WhatwgUrl.parse raw baseUrl
+            let urlPart (propName: string) (getPart: WhatwgUrl.UrlRecord -> string) (setPart: (WhatwgUrl.UrlRecord -> string -> unit) option) =
+                if not (hasOwnProp proto propName) then
+                    let setterOpt =
+                        setPart |> Option.map (fun setter ->
+                            fun this v ->
+                                let node = Binding.receiver protoName Browser.DomImpl.Element.is this
+                                match parseHref node with
+                                | Some url ->
+                                    setter url (Binding.toUSVString v)
+                                    Browser.DomImpl.Element.setAttribute ctx node "href" (JsInterop.ofString (WhatwgUrl.href url))
+                                | None -> ())
+                    Binding.attribute realm proto propName
+                        (fun this ->
+                            let node = Binding.receiver protoName Browser.DomImpl.Element.is this
+                            parseHref node |> Option.map getPart |> Option.defaultValue "" |> JsInterop.ofString)
+                        setterOpt
+            urlPart "origin" WhatwgUrl.origin None
+            urlPart "protocol" WhatwgUrl.getProtocol (Some WhatwgUrl.setProtocol)
+            urlPart "username" (fun u -> u.Username) (Some WhatwgUrl.setUsername)
+            urlPart "password" (fun u -> u.Password) (Some WhatwgUrl.setPassword)
+            urlPart "host" WhatwgUrl.getHost (Some WhatwgUrl.setHost)
+            urlPart "hostname" WhatwgUrl.getHostname (Some WhatwgUrl.setHostname)
+            urlPart "port" WhatwgUrl.getPort (Some WhatwgUrl.setPort)
+            urlPart "pathname" WhatwgUrl.getPathname (Some WhatwgUrl.setPathname)
+            urlPart "search" WhatwgUrl.getSearch (Some WhatwgUrl.setSearch)
+            urlPart "hash" WhatwgUrl.getHash (Some WhatwgUrl.setHash)
+            if not (hasOwnProp proto "toString") then
+                Binding.operation0 realm proto "toString" 0 (fun this _ ->
+                    let node = Binding.receiver protoName Browser.DomImpl.Element.is this
+                    match Browser.DomImpl.Element.getAttribute node "href" with
+                    | Some v -> JsInterop.ofString (ctx.ResolveUrl v)
+                    | None -> JsInterop.ofString "")
+        | None -> ()
+    installHyperlinkUrlUtils "HTMLAnchorElement"
+    installHyperlinkUrlUtils "HTMLAreaElement"
+    reflectUrl "HTMLScriptElement" "src" "src" false
+    reflectString "HTMLScriptElement" "type" "type"
+    reflectString "HTMLScriptElement" "crossOrigin" "crossorigin"
+    reflectString "HTMLScriptElement" "integrity" "integrity"
+    reflectString "HTMLScriptElement" "referrerPolicy" "referrerpolicy"
+    match tryProto "HTMLScriptElement" with
+    | Some scriptProto when not (hasOwnProp scriptProto "text") ->
+        Binding.attribute realm scriptProto "text"
+            (fun this ->
+                let node = Binding.receiver "HTMLScriptElement" Browser.DomImpl.Element.is this
+                let sb = System.Text.StringBuilder()
+                let mutable child = node.firstChild
+                while child.IsSome do
+                    match child.Value.kind with
+                    | TextNode data -> sb.Append(data) |> ignore
+                    | _ -> ()
+                    child <- child.Value.nextSibling
+                JsInterop.ofString (sb.ToString()))
+            (Some (fun this v ->
+                let node = Binding.receiver "HTMLScriptElement" Browser.DomImpl.Element.is this
+                Reactions.scope (fun () ->
+                    Browser.DomImpl.Node.set_textContent ctx node (Binding.toNullableString v))))
+    | _ -> ()
+    match tryProto "Range" with
+    | Some rangeProto ->
+        let makeDomRect x y w h =
+            let r = JsInterop.newObject ()
+            JsInterop.set r "x" (JsInterop.ofNumber x)
+            JsInterop.set r "y" (JsInterop.ofNumber y)
+            JsInterop.set r "width" (JsInterop.ofNumber w)
+            JsInterop.set r "height" (JsInterop.ofNumber h)
+            JsInterop.set r "top" (JsInterop.ofNumber y)
+            JsInterop.set r "left" (JsInterop.ofNumber x)
+            JsInterop.set r "right" (JsInterop.ofNumber (x + w))
+            JsInterop.set r "bottom" (JsInterop.ofNumber (y + h))
+            Binding.operation0 realm r "toJSON" 0 (fun this _ ->
+                let out = JsInterop.newObject ()
+                for k in [ "x"; "y"; "width"; "height"; "top"; "left"; "right"; "bottom" ] do
+                    JsInterop.set out k (JsInterop.get this k)
+                out)
+            r
+        let computeRangeRect (range: RangeState) =
+            if range.StartNode.id = range.EndNode.id && range.StartOffset = range.EndOffset then None
+            else
+                let rec findElem (n: DomNode option) =
+                    match n with
+                    | None -> None
+                    | Some cur ->
+                        match cur.kind with
+                        | ElementNode _ -> Some cur
+                        | _ -> findElem (treeParent cur)
+                match findElem (Some range.StartNode) with
+                | None -> None
+                | Some elem ->
+                    let x, y, w, h = ctx.Layout elem
+                    match range.StartNode.kind with
+                    | TextNode text when range.StartNode.id = range.EndNode.id && text.Length > 0 ->
+                        let s = max 0L (min (int64 text.Length) range.StartOffset)
+                        let e = max s (min (int64 text.Length) range.EndOffset)
+                        let span = e - s
+                        if span < int64 text.Length && w > 0.0 then
+                            let x' = x + w * (float s / float text.Length)
+                            let w' = w * (float span / float text.Length)
+                            Some (makeDomRect x' y w' h)
+                        else Some (makeDomRect x y w h)
+                    | _ -> Some (makeDomRect x y w h)
+        if not (hasOwnProp rangeProto "getClientRects") then
+            Binding.operation0 realm rangeProto "getClientRects" 0 (fun this _ ->
+                let range = Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this
+                let arr =
+                    match computeRangeRect range with
+                    | Some rect ->
+                        let a = JsInterop.newArray 1
+                        JsInterop.setIndex a 0 rect
+                        a
+                    | None -> JsInterop.newArray 0
+                Binding.operation1 realm arr "item" 1 (fun this argc a0 ->
+                    Binding.requireArgumentCount "DOMRectList" "item" 1 argc
+                    let i = JsInterop.toInt a0
+                    let len = JsInterop.arrayLength this
+                    if i >= 0 && i < len then JsInterop.getIndex this i else JsInterop.nullValue ())
+                arr)
+        if not (hasOwnProp rangeProto "getBoundingClientRect") then
+            Binding.operation0 realm rangeProto "getBoundingClientRect" 0 (fun this _ ->
+                let range = Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this
+                match computeRangeRect range with
+                | Some rect -> rect
+                | None -> makeDomRect 0.0 0.0 0.0 0.0)
+    | None -> ()
+    reflectUrl "HTMLIFrameElement" "src" "src" false
+    reflectString "HTMLIFrameElement" "srcdoc" "srcdoc"
+    reflectString "HTMLIFrameElement" "name" "name"
+    reflectString "HTMLIFrameElement" "allow" "allow"
+    reflectString "HTMLIFrameElement" "width" "width"
+    reflectString "HTMLIFrameElement" "height" "height"
+    reflectBool "HTMLIFrameElement" "credentialless" "credentialless"
+    match tryProto "HTMLIFrameElement" with
+    | Some iframeProto when not (hasOwnProp iframeProto "sandbox") ->
+        Binding.attribute realm iframeProto "sandbox"
+            (fun this ->
+                let node = Binding.receiver "HTMLIFrameElement" (fun n -> isHtmlElement n && localNameOf n = "iframe") this
+                Collections.tokenList node "sandbox")
+            (Some (fun this value ->
+                let node = Binding.receiver "HTMLIFrameElement" (fun n -> isHtmlElement n && localNameOf n = "iframe") this
+                Browser.DomImpl.Element.setAttribute ctx node "sandbox" (JsInterop.ofString (Binding.toDOMString value))))
+    | _ -> ()
+    reflectUrl "HTMLFrameElement" "src" "src" false
+    reflectString "HTMLFrameElement" "name" "name"
+    reflectUrl "HTMLImageElement" "src" "src" false
+    reflectString "HTMLImageElement" "srcset" "srcset"
+    reflectString "HTMLImageElement" "alt" "alt"
+    reflectString "HTMLImageElement" "sizes" "sizes"
+    reflectString "HTMLImageElement" "crossOrigin" "crossorigin"
+    reflectString "HTMLImageElement" "referrerPolicy" "referrerpolicy"
+    reflectString "HTMLImageElement" "loading" "loading"
+    reflectString "HTMLImageElement" "decoding" "decoding"
+    reflectUrl "HTMLMediaElement" "src" "src" false
+    match tryProto "HTMLMediaElement" with
+    | Some mediaProto when not (hasOwnProp mediaProto "currentSrc") ->
+        Binding.attribute realm mediaProto "currentSrc"
+            (fun this ->
+                let node = Binding.receiver "HTMLMediaElement" Browser.DomImpl.Element.is this
+                let stored = JsInterop.get this "__browserMediaCurrentSrc"
+                if JsInterop.valueKind stored = 5 then stored
+                else
+                    match Browser.DomImpl.Element.getAttribute node "src" with
+                    | Some v when v <> "" -> JsInterop.ofString (ctx.ResolveUrl v)
+                    | _ -> JsInterop.ofString "")
+            None
+    | _ -> ()
+    reflectUrl "HTMLVideoElement" "poster" "poster" false
+    reflectUrl "HTMLSourceElement" "src" "src" false
+    reflectString "HTMLSourceElement" "srcset" "srcset"
+    reflectString "HTMLSourceElement" "type" "type"
+    reflectString "HTMLSourceElement" "media" "media"
+    reflectString "HTMLSourceElement" "sizes" "sizes"
+    reflectUrl "HTMLTrackElement" "src" "src" false
+    reflectString "HTMLTrackElement" "kind" "kind"
+    reflectString "HTMLTrackElement" "srclang" "srclang"
+    reflectString "HTMLTrackElement" "label" "label"
+    reflectUrl "HTMLObjectElement" "data" "data" false
+    reflectString "HTMLObjectElement" "type" "type"
+    reflectString "HTMLObjectElement" "name" "name"
+    reflectUrl "HTMLEmbedElement" "src" "src" false
+    reflectString "HTMLEmbedElement" "type" "type"
+    reflectUrl "HTMLLinkElement" "href" "href" false
+    reflectString "HTMLLinkElement" "rel" "rel"
+    reflectString "HTMLLinkElement" "as" "as"
+    reflectString "HTMLLinkElement" "type" "type"
+    reflectString "HTMLLinkElement" "media" "media"
+    reflectString "HTMLLinkElement" "crossOrigin" "crossorigin"
+    reflectString "HTMLLinkElement" "integrity" "integrity"
+    reflectString "HTMLLinkElement" "referrerPolicy" "referrerpolicy"
+    for protoName, tagName in [ "HTMLLinkElement", "link"; "HTMLAnchorElement", "a"; "HTMLAreaElement", "area"; "HTMLFormElement", "form" ] do
+        match tryProto protoName with
+        | Some proto when not (hasOwnProp proto "relList") ->
+            Binding.attribute realm proto "relList"
+                (fun this ->
+                    let node = Binding.receiver protoName (fun n -> isHtmlElement n && localNameOf n = tagName) this
+                    Collections.tokenList node "rel")
+                (Some (fun this value ->
+                    let node = Binding.receiver protoName (fun n -> isHtmlElement n && localNameOf n = tagName) this
+                    Browser.DomImpl.Element.setAttribute ctx node "rel" (JsInterop.ofString (Binding.toDOMString value))))
+        | _ -> ()
+    reflectUrl "HTMLInputElement" "formAction" "formaction" true
+    reflectUrl "HTMLButtonElement" "formAction" "formaction" true
+
+    match tryProto "Document" with
+    | Some docProto when not (hasOwnProp docProto "xmlVersion") ->
+        Binding.attribute realm docProto "xmlVersion"
+            (fun this -> ignore (Binding.receiver "Document" Browser.DomImpl.Document.is this); JsInterop.nullValue ())
+            (Some (fun this _ -> ignore (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
+    | _ -> ()
+
+    match tryProto "Element" with
+    | Some elemProto ->
+        let datasetDesc = getOwnPropDesc elemProto "dataset"
+        if JsInterop.valueKind datasetDesc >= 6 then
+            for targetName in [ "HTMLElement"; "SVGElement" ] do
+                match tryProto targetName with
+                | Some proto when not (hasOwnProp proto "dataset") ->
+                    Binding.callWith realm.DefineProperty realm.ObjectCtor [ proto; JsInterop.ofString "dataset"; datasetDesc ] |> ignore
+                | _ -> ()
+    | None -> ()
+
+    let navProto = Binding.defineInterface realm "Navigator" None 0 None
+    let nav = JsInterop.get realm.Global "navigator"
+    if JsInterop.valueKind nav >= 6 then
+        let langs = JsInterop.get nav "languages"
+        Binding.setPrototype realm nav navProto
+        if not (hasOwnProp navProto "languages") then
+            Binding.attribute realm navProto "languages"
+                (fun this ->
+                    if JsInterop.valueKind this < 6 then Binding.typeError<JsValue> "Illegal invocation"
+                    else
+                        let d = getOwnPropDesc this "languages"
+                        if JsInterop.valueKind d >= 6 then JsInterop.get d "value" else langs)
+                None
+        JsInterop.delete nav "languages" |> ignore
+        let iterKey = JsInterop.get (JsInterop.get realm.Global "Symbol") "iterator"
+        let arrayValues = JsInterop.get (JsInterop.get (JsInterop.get realm.Global "Array") "prototype") "values"
+        let makeNavArray (ifaceName: string) (withRefresh: bool) =
+            let proto = Binding.defineInterface realm ifaceName None 0 None
+            Binding.attribute realm proto "length" (fun _ -> JsInterop.ofInt 0) None
+            Binding.operation1 realm proto "item" 1 (fun _ _ _ -> JsInterop.nullValue ())
+            Binding.operation1 realm proto "namedItem" 1 (fun _ _ _ -> JsInterop.nullValue ())
+            if withRefresh then
+                Binding.operation0 realm proto "refresh" 0 (fun _ _ -> JsInterop.undefined ())
+            Binding.defineValueKey realm proto iterKey
+                (JsInterop.export0 "values" 0 (fun _ _ -> Binding.callWith arrayValues (JsInterop.newArray 0) []))
+                true false true
+            let instance = JsInterop.newObject ()
+            Binding.setPrototype realm instance proto
+            instance
+        let pluginsObj = makeNavArray "PluginArray" true
+        let mimeTypesObj = makeNavArray "MimeTypeArray" false
+        for prop, cached in [ "plugins", pluginsObj; "mimeTypes", mimeTypesObj ] do
+            if not (hasOwnProp navProto prop) then
+                Binding.attribute realm navProto prop
+                    (fun this ->
+                        if JsInterop.valueKind this < 6 then Binding.typeError<JsValue> "Illegal invocation"
+                        else cached)
+                    None
+
+    match tryProto "XMLHttpRequest" with
+    | Some xhrProto ->
+        let defaults : (string * JsValue) list =
+            [ "readyState", JsInterop.ofInt 0
+              "status", JsInterop.ofInt 0
+              "statusText", JsInterop.ofString ""
+              "response", JsInterop.ofString ""
+              "responseText", JsInterop.ofString ""
+              "responseType", JsInterop.ofString ""
+              "responseURL", JsInterop.ofString ""
+              "withCredentials", JsInterop.ofBoolean false ]
+        for prop, defVal in defaults do
+            if not (hasOwnProp xhrProto prop) then
+                Binding.attribute realm xhrProto prop
+                    (fun this ->
+                        if JsInterop.valueKind this < 6 then Binding.typeError<JsValue> "Illegal invocation"
+                        else
+                            let d = getOwnPropDesc this prop
+                            if JsInterop.valueKind d >= 6 then JsInterop.get d "value" else defVal)
+                    (Some (fun this value ->
+                        if JsInterop.valueKind this < 6 then Binding.typeError<unit> "Illegal invocation"
+                        Binding.defineValue realm this prop value true true true))
+    | None -> ()
+
+/// The Audio legacy factory function (HTML §4.8.10.1): new Audio(src) creates a detached
+/// <audio> element backed by a real F# DomNode rather than a QuoteLang wrapper object.
+let private installAudioConstructor (realm: Binding.Realm) =
+    let audioPrototype = Binding.prototypeOf realm "HTMLAudioElement"
+    let audio =
+        JsInterop.export "Audio" 0 (fun this args ->
+            if JsInterop.valueKind this < 6 || JsInterop.strictEquals this realm.Global then
+                Binding.typeError<JsValue> "Failed to construct 'Audio': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
+            else
+                let w = world ()
+                Reactions.scope (fun () ->
+                    let element = Reactions.createElement w.Ctx w.Ctx.Document "audio" (Some htmlNamespace) None true
+                    Attributes.set w.Ctx element "preload" "auto" None
+                    let src = Binding.arg args 0
+                    if not (Binding.isUndefined src) then
+                        Attributes.set w.Ctx element "src" (Binding.toDOMString src) None
+                    Binding.constructed realm this (JsInterop.ofShared element)))
+    Binding.defineValue realm audio "prototype" audioPrototype false false false
+    Binding.defineValue realm realm.Global "Audio" audio true false true
+
+[<SharedJsObject>]
+type private CustomStateSetState = { Backing: JsValue }
+
+[<SharedJsObject>]
+type private ElementInternalsState = {
+    Element: DomNode
+    States: JsValue
+    mutable Aria: Map<string, string>
+}
+
+/// ElementInternals + CustomStateSet + HTMLElement.prototype.attachInternals (HTML §4.13.5).
+let private installElementInternals (realm: Binding.Realm) =
+    let customStateSetProto = Binding.defineInterface realm "CustomStateSet" None 0 None
+    let stateSetOf value = Binding.receiverOf "CustomStateSet" JsInterop.tryShared<CustomStateSetState> value
+    Binding.operation1 realm customStateSetProto "add" 1 (fun this argc value ->
+        Binding.requireArgumentCount "CustomStateSet" "add" 1 argc
+        let s = stateSetOf this
+        Binding.callMethod s.Backing "add" [ JsInterop.ofString (Binding.toDOMString value) ] |> ignore
+        this)
+    Binding.operation1 realm customStateSetProto "delete" 1 (fun this argc value ->
+        Binding.requireArgumentCount "CustomStateSet" "delete" 1 argc
+        let s = stateSetOf this
+        Binding.callMethod s.Backing "delete" [ JsInterop.ofString (Binding.toDOMString value) ])
+    Binding.operation1 realm customStateSetProto "has" 1 (fun this argc value ->
+        Binding.requireArgumentCount "CustomStateSet" "has" 1 argc
+        let s = stateSetOf this
+        Binding.callMethod s.Backing "has" [ JsInterop.ofString (Binding.toDOMString value) ])
+    Binding.operation0 realm customStateSetProto "clear" 0 (fun this _ ->
+        let s = stateSetOf this
+        Binding.callMethod s.Backing "clear" [] |> ignore
+        JsInterop.undefined ())
+    Binding.attribute realm customStateSetProto "size" (fun this -> JsInterop.get (stateSetOf this).Backing "size") None
+    Binding.operation2 realm customStateSetProto "forEach" 1 (fun this argc callback thisArg ->
+        Binding.requireArgumentCount "CustomStateSet" "forEach" 1 argc
+        if not (JsInterop.isCallable callback) then
+            Binding.typeError<unit> "Failed to execute 'forEach' on 'CustomStateSet': parameter 1 is not of type 'Function'."
+        let s = stateSetOf this
+        let wrapper = JsInterop.export3 "forEach" 3 (fun _ _ v k _ -> Binding.callWith callback thisArg [ v; k; this ])
+        Binding.callMethod s.Backing "forEach" [ wrapper ] |> ignore
+        JsInterop.undefined ())
+    let iterKey = JsInterop.get (JsInterop.get realm.Global "Symbol") "iterator"
+    let valuesFn = JsInterop.export0 "values" 0 (fun this _ -> Binding.callMethod (stateSetOf this).Backing "values" [])
+    Binding.defineValue realm customStateSetProto "values" valuesFn true true true
+    Binding.defineValue realm customStateSetProto "keys" valuesFn true true true
+    Binding.defineValue realm customStateSetProto "entries"
+        (JsInterop.export0 "entries" 0 (fun this _ -> Binding.callMethod (stateSetOf this).Backing "entries" []))
+        true true true
+    Binding.defineValueKey realm customStateSetProto iterKey valuesFn true false true
+
+    let proto = Binding.defineInterface realm "ElementInternals" None 0 None
+    let internalsOf value = Binding.receiverOf "ElementInternals" JsInterop.tryShared<ElementInternalsState> value
+    let rec closestForm (node: DomNode option) =
+        match node with
+        | None -> None
+        | Some n when isHtmlElement n && localNameOf n = "form" -> Some n
+        | Some n -> closestForm (treeParent n)
+    Binding.attribute realm proto "shadowRoot" (fun this -> Binding.ofNodeOption (internalsOf this).Element.shadowRoot) None
+    Binding.attribute realm proto "states" (fun this -> (internalsOf this).States) None
+    Binding.attribute realm proto "form" (fun this -> Binding.ofNodeOption (closestForm (treeParent (internalsOf this).Element))) None
+    Binding.attribute realm proto "validity" (fun this -> Forms.validityObject (internalsOf this).Element) None
+    Binding.attribute realm proto "validationMessage" (fun this -> ignore (internalsOf this); JsInterop.ofString "") None
+    Binding.attribute realm proto "willValidate" (fun this -> ignore (internalsOf this); JsInterop.ofBoolean false) None
+    Binding.operation0 realm proto "checkValidity" 0 (fun this _ -> ignore (internalsOf this); JsInterop.ofBoolean true)
+    Binding.operation0 realm proto "reportValidity" 0 (fun this _ -> ignore (internalsOf this); JsInterop.ofBoolean true)
+    Binding.operation2 realm proto "setFormValue" 1 (fun this _ _ _ -> ignore (internalsOf this); JsInterop.undefined ())
+    Binding.operation3 realm proto "setValidity" 0 (fun this _ _ _ _ -> ignore (internalsOf this); JsInterop.undefined ())
+    let ariaProps =
+        [ "role"; "ariaAtomic"; "ariaAutoComplete"; "ariaBusy"; "ariaChecked"
+          "ariaColCount"; "ariaColIndex"; "ariaColSpan"; "ariaCurrent"; "ariaDescription"
+          "ariaDisabled"; "ariaExpanded"; "ariaHasPopup"; "ariaHidden"; "ariaInvalid"
+          "ariaKeyShortcuts"; "ariaLabel"; "ariaLevel"; "ariaLive"; "ariaModal"
+          "ariaMultiLine"; "ariaMultiSelectable"; "ariaOrientation"; "ariaPlaceholder"
+          "ariaPosInSet"; "ariaPressed"; "ariaReadOnly"; "ariaRequired"
+          "ariaRoleDescription"; "ariaRowCount"; "ariaRowIndex"; "ariaRowSpan"
+          "ariaSelected"; "ariaSetSize"; "ariaSort"; "ariaValueMax"
+          "ariaValueMin"; "ariaValueNow"; "ariaValueText" ]
+    for prop in ariaProps do
+        Binding.attribute realm proto prop
+            (fun this ->
+                match Map.tryFind prop (internalsOf this).Aria with
+                | Some v -> JsInterop.ofString v
+                | None -> JsInterop.nullValue ())
+            (Some (fun this value ->
+                let state = internalsOf this
+                match Binding.toNullableString value with
+                | Some v -> state.Aria <- Map.add prop v state.Aria
+                | None -> state.Aria <- Map.remove prop state.Aria))
+
+    let internalsByNode = System.Collections.Generic.Dictionary<int, JsValue>()
+    let setCtor = JsInterop.get realm.Global "Set"
+    Binding.operation0 realm (Binding.prototypeOf realm "HTMLElement") "attachInternals" 0 (fun this _ ->
+        let node = Binding.receiver "HTMLElement" isHtmlElement this
+        if internalsByNode.ContainsKey node.id then
+            Binding.throwDomException<JsValue> "NotSupportedError"
+                "ElementInternals for the specified element was already attached."
+        else
+            let backing = Binding.construct realm setCtor []
+            let states = JsInterop.ofShared { Backing = backing }
+            Binding.setPrototype realm states customStateSetProto
+            let internals = JsInterop.ofShared { Element = node; States = states; Aria = Map.empty }
+            Binding.setPrototype realm internals proto
+            internalsByNode.[node.id] <- internals
+            internals)
+
+/// Popover API on HTMLElement.prototype (HTML §6.12).
+let private installPopover (ctx: VmDom.Context) (realm: Binding.Realm) =
+    let htmlProto = Binding.prototypeOf realm "HTMLElement"
+    let htmlReceiver this = Binding.receiver "HTMLElement" isHtmlElement this
+    let isPopoverOpen (node: DomNode) = (getAttribute node " popover-open").IsSome
+    let setPopoverOpen (node: DomNode) (targetOpen: bool) =
+        if (getAttribute node "popover").IsNone then
+            Binding.throwDomException<unit> "NotSupportedError"
+                "Not supported on elements that do not have a valid value for the 'popover' attribute."
+        let wasOpen = isPopoverOpen node
+        if wasOpen <> targetOpen then
+            suppressed (fun () ->
+                if targetOpen then MutableDom.setAttribute node " popover-open" "1"
+                else MutableDom.removeAttribute node " popover-open")
+            let init = JsInterop.newObject ()
+            JsInterop.set init "bubbles" (JsInterop.ofBoolean false)
+            JsInterop.set init "cancelable" (JsInterop.ofBoolean false)
+            let ev = Events.construct "Event" "toggle" init
+            ev.Trusted <- true
+            let evJs = JsInterop.ofShared ev
+            JsInterop.set evJs "oldState" (JsInterop.ofString (if targetOpen then "closed" else "open"))
+            JsInterop.set evJs "newState" (JsInterop.ofString (if targetOpen then "open" else "closed"))
+            Events.dispatch ev (NodeTarget node) |> ignore
+        targetOpen
+    Binding.attribute realm htmlProto "popover"
+        (fun this ->
+            let node = htmlReceiver this
+            match getAttribute node "popover" with
+            | None -> JsInterop.nullValue ()
+            | Some v ->
+                if v = "" || v.Equals("auto", System.StringComparison.OrdinalIgnoreCase) then JsInterop.ofString "auto"
+                else JsInterop.ofString "manual")
+        (Some (fun this value ->
+            let node = htmlReceiver this
+            Reactions.scope (fun () ->
+                match Binding.toNullableString value with
+                | Some v -> Attributes.set ctx node "popover" v None
+                | None -> Attributes.remove ctx node "popover")))
+    Binding.operation0 realm htmlProto "showPopover" 0 (fun this _ ->
+        setPopoverOpen (htmlReceiver this) true |> ignore
+        JsInterop.undefined ())
+    Binding.operation0 realm htmlProto "hidePopover" 0 (fun this _ ->
+        setPopoverOpen (htmlReceiver this) false |> ignore
+        JsInterop.undefined ())
+    Binding.operation1 realm htmlProto "togglePopover" 0 (fun this _ force ->
+        let node = htmlReceiver this
+        let targetOpen =
+            if Binding.isUndefined force then not (isPopoverOpen node)
+            else JsInterop.toBoolean force
+        JsInterop.ofBoolean (setPopoverOpen node targetOpen))
+
+/// Top-level window.name accessor (HTML §7.2.2), distinct from iframe proxy name in Window.fs.
+let private installWindowName (realm: Binding.Realm) =
+    let mutable windowName = ""
+    Binding.attribute realm realm.Global "name"
+        (fun this ->
+            ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this)
+            JsInterop.ofString windowName)
+        (Some (fun this value ->
+            ignore (Binding.receiverOf "Window" Browser.DomImpl.Window.receiver this)
+            windowName <- Binding.toDOMString value))
+
+/// StorageEvent interface (HTML §12.2.4) inheriting from Event.
+let private installStorageEvent (realm: Binding.Realm) =
+    let optStr (v: JsValue) =
+        if JsInterop.isNullOrUndefined v then JsInterop.nullValue ()
+        else JsInterop.ofString (Binding.toDOMString v)
+    let optBool (v: JsValue) =
+        if Binding.isUndefined v then JsInterop.ofBoolean false
+        else JsInterop.ofBoolean (JsInterop.toBoolean v)
+    let optUrl (v: JsValue) =
+        if Binding.isUndefined v then JsInterop.ofString ""
+        else JsInterop.ofString (Binding.toUSVString v)
+    let optArea (v: JsValue) =
+        if JsInterop.isNullOrUndefined v then JsInterop.nullValue ()
+        elif JsInterop.valueKind v >= 6 then v
+        else Binding.typeError<JsValue> "Failed to construct 'StorageEvent': member storageArea is not of type Storage."
+    let target = Binding.defineInterface realm "StorageEvent" (Some "Event") 1 (Some (fun this args ->
+        Binding.requireArguments "StorageEvent" "constructor" 1 args
+        let init = Binding.dictionary "StorageEvent" (Binding.arg args 1)
+        let fields = JsInterop.newObject ()
+        JsInterop.set fields "bubbles" (optBool (Binding.dictionaryValue init "bubbles"))
+        JsInterop.set fields "cancelable" (optBool (Binding.dictionaryValue init "cancelable"))
+        JsInterop.set fields "composed" (optBool (Binding.dictionaryValue init "composed"))
+        JsInterop.set fields "key" (optStr (Binding.dictionaryValue init "key"))
+        JsInterop.set fields "oldValue" (optStr (Binding.dictionaryValue init "oldValue"))
+        JsInterop.set fields "newValue" (optStr (Binding.dictionaryValue init "newValue"))
+        JsInterop.set fields "url" (optUrl (Binding.dictionaryValue init "url"))
+        JsInterop.set fields "storageArea" (optArea (Binding.dictionaryValue init "storageArea"))
+        Binding.constructed realm this (JsInterop.ofShared (Events.create [ "StorageEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))
+    for prop in [ "key"; "oldValue"; "newValue"; "url"; "storageArea" ] do
+        Binding.attribute realm target prop (fun this -> Events.field "StorageEvent" this prop) None
+    Binding.operation realm target "initStorageEvent" 1 (fun this args ->
+        match Events.eventOf "StorageEvent" this with
+        | None -> Binding.typeError<JsValue> "Illegal invocation"
+        | Some event ->
+            Binding.requireArguments "StorageEvent" "initStorageEvent" 1 args
+            if not event.Dispatching then
+                let eventType = Binding.toDOMString (Binding.arg args 0)
+                let bubbles = JsInterop.toBoolean (Binding.arg args 1)
+                let cancelable = JsInterop.toBoolean (Binding.arg args 2)
+                Events.initialize event eventType bubbles cancelable
+                JsInterop.set event.Fields "key" (optStr (Binding.arg args 3))
+                JsInterop.set event.Fields "oldValue" (optStr (Binding.arg args 4))
+                JsInterop.set event.Fields "newValue" (optStr (Binding.arg args 5))
+                JsInterop.set event.Fields "url" (optUrl (Binding.arg args 6))
+                JsInterop.set event.Fields "storageArea" (optArea (Binding.arg args 7))
+            JsInterop.undefined ())
+
+/// SecurityPolicyViolationEvent interface (CSP3 §4.2) inheriting from Event.
+let private installSecurityPolicyViolationEvent (realm: Binding.Realm) =
+    let optBool (v: JsValue) =
+        if Binding.isUndefined v then JsInterop.ofBoolean false
+        else JsInterop.ofBoolean (JsInterop.toBoolean v)
+    let optStr (defaultVal: string) (v: JsValue) =
+        if Binding.isUndefined v then JsInterop.ofString defaultVal
+        else JsInterop.ofString (Binding.toUSVString v)
+    let optInt (v: JsValue) =
+        if Binding.isUndefined v then JsInterop.ofInt 0
+        else JsInterop.ofInt (int (Binding.toUnsignedLong v))
+    let target = Binding.defineInterface realm "SecurityPolicyViolationEvent" (Some "Event") 1 (Some (fun this args ->
+        Binding.requireArguments "SecurityPolicyViolationEvent" "constructor" 1 args
+        let init = Binding.dictionary "SecurityPolicyViolationEvent" (Binding.arg args 1)
+        let fields = JsInterop.newObject ()
+        JsInterop.set fields "bubbles" (optBool (Binding.dictionaryValue init "bubbles"))
+        JsInterop.set fields "cancelable" (optBool (Binding.dictionaryValue init "cancelable"))
+        JsInterop.set fields "composed" (optBool (Binding.dictionaryValue init "composed"))
+        for prop in [ "documentURI"; "referrer"; "blockedURI"; "effectiveDirective"; "violatedDirective"; "originalPolicy"; "sourceFile"; "sample" ] do
+            JsInterop.set fields prop (optStr "" (Binding.dictionaryValue init prop))
+        JsInterop.set fields "disposition" (optStr "enforce" (Binding.dictionaryValue init "disposition"))
+        for prop in [ "statusCode"; "lineNumber"; "columnNumber" ] do
+            JsInterop.set fields prop (optInt (Binding.dictionaryValue init prop))
+        Binding.constructed realm this (JsInterop.ofShared (Events.create [ "SecurityPolicyViolationEvent"; "Event" ] (Binding.toDOMString (Binding.arg args 0)) fields))))
+    for prop in [ "documentURI"; "referrer"; "blockedURI"; "effectiveDirective"; "violatedDirective"; "originalPolicy"; "sourceFile"; "sample"; "disposition"; "statusCode"; "lineNumber"; "columnNumber" ] do
+        Binding.attribute realm target prop (fun this -> Events.field "SecurityPolicyViolationEvent" this prop) None
+
+/// IDBIndex interface/prototype (IndexedDB §4.6) and IDBObjectStore index methods.
+let private installIdbIndex (realm: Binding.Realm) =
+    let receiver this = Binding.receiverOf "IDBIndex" (JsInterop.tryShared<IndexedDb.IndexState>) this
+    let target = Binding.defineInterface realm "IDBIndex" None 0 None
+    Binding.attribute realm target "name" (fun this -> JsInterop.ofString (receiver this).Schema.Name) None
+    Binding.attribute realm target "objectStore" (fun this -> JsInterop.ofShared (receiver this).Store) None
+    Binding.attribute realm target "keyPath" (fun this -> IndexedDb.keyPathValue (receiver this).Schema.KeyPath) None
+    Binding.attribute realm target "multiEntry" (fun this -> JsInterop.ofBoolean (receiver this).Schema.MultiEntry) None
+    Binding.attribute realm target "unique" (fun this -> JsInterop.ofBoolean (receiver this).Schema.Unique) None
+    Binding.operation1 realm target "get" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "IDBIndex" "get" 1 argc
+        IndexedDb.indexGet (receiver this) a0 false)
+    Binding.operation1 realm target "getKey" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "IDBIndex" "getKey" 1 argc
+        IndexedDb.indexGet (receiver this) a0 true)
+    Binding.operation2 realm target "getAll" 0 (fun this _ a0 a1 ->
+        let count = if Binding.isUndefined a1 then None else Some (Binding.toUnsignedLong a1)
+        IndexedDb.indexGetAll (receiver this) a0 count false)
+    Binding.operation2 realm target "getAllKeys" 0 (fun this _ a0 a1 ->
+        let count = if Binding.isUndefined a1 then None else Some (Binding.toUnsignedLong a1)
+        IndexedDb.indexGetAll (receiver this) a0 count true)
+    Binding.operation1 realm target "count" 0 (fun this _ a0 ->
+        IndexedDb.indexCount (receiver this) a0)
+    Binding.operation2 realm target "openCursor" 0 (fun this _ a0 a1 ->
+        IndexedDb.indexOpenCursor (receiver this) a0 a1 false)
+    Binding.operation2 realm target "openKeyCursor" 0 (fun this _ a0 a1 ->
+        IndexedDb.indexOpenCursor (receiver this) a0 a1 true)
+    let storeProto = Binding.prototypeOf realm "IDBObjectStore"
+    let storeReceiver this = Binding.receiverOf "IDBObjectStore" Browser.DomImpl.IDBObjectStore.receiver this
+    Binding.operation3 realm storeProto "createIndex" 2 (fun this argc a0 a1 a2 ->
+        Binding.requireArgumentCount "IDBObjectStore" "createIndex" 2 argc
+        Browser.DomImpl.IDBObjectStore.createIndex (storeReceiver this) (Binding.toDOMString a0) a1 a2)
+    Binding.operation1 realm storeProto "deleteIndex" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "IDBObjectStore" "deleteIndex" 1 argc
+        Browser.DomImpl.IDBObjectStore.deleteIndex (storeReceiver this) (Binding.toDOMString a0)
+        JsInterop.undefined ())
+    Binding.operation1 realm storeProto "index" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "IDBObjectStore" "index" 1 argc
+        Browser.DomImpl.IDBObjectStore.index (storeReceiver this) (Binding.toDOMString a0))
+
+/// SVG interface hierarchy additions (SVG 2): SVGGraphicsElement -> SVGElement, and
+/// SVGSVGElement / SVGAElement -> SVGGraphicsElement so `instanceof` checks work for SVG tags.
+let private installSvgSubclasses (realm: Binding.Realm) =
+    Binding.defineInterface realm "SVGGraphicsElement" (Some "SVGElement") 0 None |> ignore
+    Binding.defineInterface realm "SVGSVGElement" (Some "SVGGraphicsElement") 0 None |> ignore
+    Binding.defineInterface realm "SVGAElement" (Some "SVGGraphicsElement") 0 None |> ignore
+    let svgAnimStrProto = Binding.defineInterface realm "SVGAnimatedString" None 0 None
+    Binding.attribute realm svgAnimStrProto "baseVal"
+        (fun this -> let v = JsInterop.get this "__val" in if JsInterop.valueKind v = 5 then v else JsInterop.ofString "")
+        (Some (fun this value -> JsInterop.set this "__val" (JsInterop.ofString (Binding.toDOMString value))))
+    Binding.attribute realm svgAnimStrProto "animVal"
+        (fun this -> let v = JsInterop.get this "__val" in if JsInterop.valueKind v = 5 then v else JsInterop.ofString "")
+        None
+
+/// Live PerformanceNavigationTiming entry returned by `performance.getEntriesByType("navigation")`.
+let private installNavigationTimingEntry (ctx: VmDom.Context) (realm: Binding.Realm) (navigationType: int) =
+    let navTimingCtor = JsInterop.get realm.Global "PerformanceNavigationTiming"
+    let perfCtor = JsInterop.get realm.Global "Performance"
+    if JsInterop.isCallable navTimingCtor && JsInterop.isCallable perfCtor then
+        let navProto = JsInterop.get navTimingCtor "prototype"
+        let navEntry = JsInterop.newObject ()
+        Binding.setPrototype realm navEntry navProto
+        let navUrl = ctx.ResolveUrl ""
+        let navKind =
+            match navigationType with
+            | 1 -> "reload"
+            | 2 -> "back_forward"
+            | _ -> "navigate"
+        let numberFields =
+            [ "startTime"; "duration"
+              "unloadEventStart"; "unloadEventEnd"; "redirectStart"; "redirectEnd"; "fetchStart"
+              "domainLookupStart"; "domainLookupEnd"; "connectStart"; "connectEnd"; "secureConnectionStart"
+              "requestStart"; "responseStart"; "responseEnd"
+              "domInteractive"; "domContentLoadedEventStart"; "domContentLoadedEventEnd"
+              "domComplete"; "loadEventStart"; "loadEventEnd"; "activationStart"
+              "transferSize"; "encodedBodySize"; "decodedBodySize"; "workerStart" ]
+        let def name value = Binding.defineValue realm navEntry name value true true true
+        def "name" (JsInterop.ofString navUrl)
+        def "entryType" (JsInterop.ofString "navigation")
+        def "initiatorType" (JsInterop.ofString "navigation")
+        def "deliveryType" (JsInterop.ofString "")
+        def "nextHopProtocol" (JsInterop.ofString "")
+        def "renderBlockingStatus" (JsInterop.ofString "non-blocking")
+        def "type" (JsInterop.ofString navKind)
+        def "redirectCount" (JsInterop.ofInt 0)
+        for field in numberFields do
+            def field (JsInterop.ofNumber 0.0)
+        let copyKeys =
+            [ "name"; "entryType"; "startTime"; "duration"; "initiatorType"; "deliveryType"
+              "nextHopProtocol"; "renderBlockingStatus"; "type"; "redirectCount" ] @ numberFields
+        Binding.operation0 realm navProto "toJSON" 0 (fun this _ ->
+            if not (JsInterop.strictEquals this (world ()).NavigationTimingEntry) then
+                Binding.typeError<JsValue> "Illegal invocation"
+            else
+                let out = JsInterop.newObject ()
+                for k in copyKeys do JsInterop.set out k (JsInterop.get this k)
+                out)
+        (world ()).NavigationTimingEntry <- navEntry
+        let perfProto = JsInterop.get perfCtor "prototype"
+        let requirePerf this =
+            if not (JsInterop.strictEquals this (world ()).Performance) then
+                Binding.typeError<unit> "Illegal invocation"
+        let singleEntry () =
+            let arr = JsInterop.newArray 1
+            JsInterop.setIndex arr 0 (world ()).NavigationTimingEntry
+            arr
+        Binding.operation0 realm perfProto "getEntries" 0 (fun this _ ->
+            requirePerf this
+            singleEntry ())
+        Binding.operation1 realm perfProto "getEntriesByType" 1 (fun this argc a0 ->
+            requirePerf this
+            Binding.requireArgumentCount "Performance" "getEntriesByType" 1 argc
+            if Binding.toDOMString a0 = "navigation" then singleEntry () else JsInterop.newArray 0)
+        Binding.operation2 realm perfProto "getEntriesByName" 1 (fun this argc a0 a1 ->
+            requirePerf this
+            Binding.requireArgumentCount "Performance" "getEntriesByName" 1 argc
+            let targetName = Binding.toDOMString a0
+            let matchesType = Binding.isUndefined a1 || Binding.toDOMString a1 = "navigation"
+            let entry = (world ()).NavigationTimingEntry
+            if matchesType && targetName = JsInterop.toString (JsInterop.get entry "name") then singleEntry ()
+            else JsInterop.newArray 0)
+
+/// Element.prototype.checkVisibility (CSSOM View / HTML): returns false when disconnected,
+/// any shadow-including ancestor has display:none, or requested visibility/opacity checks fail.
+let private installElementCheckVisibility (ctx: VmDom.Context) (realm: Binding.Realm) =
+    let elementProto = Binding.prototypeOf realm "Element"
+    let hasOwn =
+        JsInterop.valueKind (Binding.callMethod realm.ObjectCtor "getOwnPropertyDescriptor" [ elementProto; JsInterop.ofString "checkVisibility" ]) >= 6
+    if not hasOwn then
+        Binding.operation1 realm elementProto "checkVisibility" 0 (fun this _ options ->
+            let elem = Binding.receiver "Element" Browser.DomImpl.Element.is this
+            if not (isConnected elem) then JsInterop.ofBoolean false
+            else
+                let opts = Binding.dictionary "CheckVisibilityOptions" options
+                let optBool name =
+                    let v = Binding.dictionaryValue opts name
+                    not (Binding.isUndefined v) && JsInterop.toBoolean v
+                let checkVis = optBool "visibilityProperty" || optBool "checkVisibilityCSS"
+                let checkOpacity = optBool "opacityProperty" || optBool "checkOpacity"
+                let isZeroOpacity (s: string) =
+                    s <> "" && JsInterop.toNumber (JsInterop.ofString s) = 0.0
+                let rec hiddenInTree (curOpt: DomNode option) =
+                    match curOpt with
+                    | None -> false
+                    | Some cur ->
+                        if nodeKind cur = 1
+                           && (ctx.ComputedStyle cur "display" = "none"
+                               || (checkOpacity && isZeroOpacity (ctx.ComputedStyle cur "opacity"))) then
+                            true
+                        else
+                            hiddenInTree cur.parent
+                if hiddenInTree (Some elem) then JsInterop.ofBoolean false
+                elif checkVis then
+                    let vis = ctx.ComputedStyle elem "visibility"
+                    JsInterop.ofBoolean (vis <> "hidden" && vis <> "collapse")
+                else
+                    JsInterop.ofBoolean true)
+
+let private toStringTagInterfaces =
+    [ "Window"; "Document"; "HTMLDocument"; "Node"; "Element"; "HTMLElement"
+      "DocumentFragment"; "ShadowRoot"; "EventTarget"; "CSSStyleDeclaration"
+      "StyleSheetList"; "CSSStyleSheet"; "Location"; "History"; "Screen"; "Navigator"
+      "IntersectionObserver"; "IntersectionObserverEntry"; "ResizeObserver"
+      "MediaQueryList"; "DOMRect"; "DOMRectReadOnly"
+      "XMLHttpRequest"; "Headers"; "Request"; "Response"
+      "Performance"; "Storage"; "Crypto"; "DOMException"; "DOMParser"; "ImageData"
+      "MediaError"; "MediaSource"; "SourceBuffer"; "TreeWalker"
+      "WebSocket"; "RTCPeerConnection"
+      "ReadableStream"; "ReadableStreamDefaultController"; "ReadableStreamDefaultReader"
+      "WritableStream"; "WritableStreamDefaultWriter"
+      "TransformStream"; "TransformStreamDefaultController"
+      "TextEncoder"; "TextEncoderStream"; "TextDecoderStream" ]
+
+/// Ensures every existing global DOM interface prototype (plus all HTML*/SVG* element prototypes
+/// and location's prototype) has `[Symbol.toStringTag] = ifaceName` if missing.
+let private installToStringTags (realm: Binding.Realm) =
+    let tagGlobal name =
+        let ctor = JsInterop.get realm.Global name
+        if JsInterop.isCallable ctor then
+            Binding.ensureToStringTag realm (JsInterop.get ctor "prototype") name
+    for name in toStringTagInterfaces do
+        tagGlobal name
+    let names = Binding.callWith (JsInterop.get realm.ObjectCtor "getOwnPropertyNames") realm.ObjectCtor [ realm.Global ]
+    for i in 0 .. JsInterop.arrayLength names - 1 do
+        let name = JsInterop.toString (JsInterop.getIndex names i)
+        if (name.StartsWith "HTML" || name.StartsWith "SVG") && name.EndsWith "Element" then
+            tagGlobal name
+    let loc = JsInterop.get realm.Global "location"
+    if JsInterop.valueKind loc >= 6 then
+        let locProto = Binding.callMethod realm.ObjectCtor "getPrototypeOf" [ loc ]
+        Binding.ensureToStringTag realm locProto "Location"
+
+let install (ctx: VmDom.Context) navigationType =
     let realm = Binding.createRealm owned
     installDomException realm
     installCssNamespace realm
+    installPerformanceNavigation realm navigationType
     installPerformanceObserver realm
     createWorld ctx realm
+    installNavigationTimingEntry ctx realm navigationType
+    StructuredClone.install realm
+    WebStorage.install realm
     // The File API's static members of URL (createObjectURL, revokeObjectURL) are F#'s for a
     // Blob or File; the surface keeps the object URLs of anything else (a MediaSource).
     let previousUrl = JsInterop.get realm.Global "URL"
@@ -1143,15 +2478,23 @@ let install (ctx: VmDom.Context) =
         w.SurfaceCreateObjectUrl <- JsInterop.get previousUrl "createObjectURL"
         w.SurfaceRevokeObjectUrl <- JsInterop.get previousUrl "revokeObjectURL"
     All.install realm ctx
+    installSvgSubclasses realm
+    installStorageEvent realm
+    installSecurityPolicyViolationEvent realm
+    installIdbIndex realm
     installExtras realm
     installCanvas ctx realm
     Observers.Resize.install realm
     installCustomElements realm
     installTextEditing ctx realm
+    installElementInternals realm
+    installPopover ctx realm
     installEvents realm
     Browser.DomImpl.Window.install realm
+    installWindowName realm
     installHooks ctx
-    installCreateDocument realm ctx
+    installDomImplementation realm ctx
+    installXmlSerializer realm
     installUrlExtras realm
     installBlobFetch realm
     let document = JsInterop.ofShared ctx.Document
@@ -1162,6 +2505,8 @@ let install (ctx: VmDom.Context) =
     Binding.constant realm (JsInterop.get realm.Global "Node") "DOCUMENT_TYPE_NODE" (JsInterop.ofInt 10)
     // Elements whose interface F# defines and the QuoteLang surface does not give them.
     let svgPrototype = Binding.prototypeOf realm "SVGElement"
+    let svgSvgPrototype = Binding.prototypeOf realm "SVGSVGElement"
+    let svgAPrototype = Binding.prototypeOf realm "SVGAElement"
     let elementPrototypes = htmlElements |> List.map (fun (local, iface) -> local, Binding.prototypeOf realm iface)
     let assign (node: DomNode) =
         match node.kind with
@@ -1169,7 +2514,13 @@ let install (ctx: VmDom.Context) =
         | CommentNode _ -> Binding.setPrototype realm (JsInterop.ofShared node) commentPrototype
         | ElementNode ("#doctype", _, _, _) -> Binding.setPrototype realm (JsInterop.ofShared node) doctypePrototype
         | ElementNode _ ->
-            if node.namespaceUri = Some svgNamespace then Binding.setPrototype realm (JsInterop.ofShared node) svgPrototype
+            if node.namespaceUri = Some svgNamespace then
+                let proto =
+                    match localNameOf node with
+                    | "svg" -> svgSvgPrototype
+                    | "a" -> svgAPrototype
+                    | _ -> svgPrototype
+                Binding.setPrototype realm (JsInterop.ofShared node) proto
             elif isHtmlElement node then
                 let local = localNameOf node
                 match elementPrototypes |> List.tryFind (fun (name, _) -> name = local) with
@@ -1192,4 +2543,9 @@ let install (ctx: VmDom.Context) =
         match node.templateContent with Some fragment -> walk fragment | None -> ()
     walk ctx.Document
     Browser.DomImpl.Window.syncRoot ()
-    installShadowRootInnerHtml ctx realm
+    installDocumentAndShadowRoot ctx realm
+    installWebAnimations realm ctx
+    installAirgapAndReflectedDescriptors realm ctx
+    installAudioConstructor realm
+    installElementCheckVisibility ctx realm
+    installToStringTags realm

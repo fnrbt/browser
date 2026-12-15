@@ -32,7 +32,7 @@ type CompileResult =
 /// WASM host manages all instances
 type WasmHost() =
     let instances = Dictionary<int, WasmInstance>()
-    let httpClient = new HttpClient()
+    let httpClient = Platform.BrowserHttp.createClient HttpClient.DefaultProxy Net.DecompressionMethods.None
     let mutable nextInstanceId = 1
 
     /// Reserve 4GB virtual memory for WASM linear memory (guard page technique)

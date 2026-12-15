@@ -75,14 +75,14 @@ image either.)
    snapshot) and writable `Segments` (dual-mapped memfd regions) for code emitted after load: page scripts, callback stubs
    that differ from the snapshot's, lazy stubs. `CodeRanges` lists both; a snapshot of a loaded JIT captures both.
    `TryPatchExecAddress` refuses a patch that lands in the image (`[jit] REFUSED: ...`).
-2. **Fixed load address.** A fresh JIT puts its first segment at `PreferredCodeBase` (0x560000000000) when it is free,
+2. **Fixed load address.** A fresh JIT puts its first segment at `PreferredCodeBase` (0x460000000000) when it is free,
    and each further segment right after the previous one (rel32 calls between segments stay in range). The snapshot
    records each segment's address; the loader maps it there, so nothing is relocated. The private segment is placed
    right after the image (2 MiB aligned; then one region further, then below the image), so rel32 calls in both
    directions stay in range.
 3. **Fallback.** When an address is taken, or with `JS_SHARED_CODE_IMAGE=0`, the loader copies the code into private
    segments at kernel-chosen addresses and applies the saved relocation table, as before, and says so:
-   `[snapshot] WARNING: shared code image NOT used (segment 0's address 0x560000000000 is taken (mmap errno 17)):
+   `[snapshot] WARNING: shared code image NOT used (segment 0's address 0x460000000000 is taken (mmap errno 17)):
    loading a private, relocated copy of ...; its code pages are not shared with other processes`.
    `JS_SHARED_CODE_IMAGE_OCCUPY=1` is the test hook: it maps a page at the first segment's address before loading. The
    jsruntime test `JIT snapshot reload relocates a private copy when its image address is taken` loads a snapshot of the
@@ -115,7 +115,7 @@ image either.)
 ## Deviations from the plan
 
 * **The fixed address is not chosen per snapshot at build time but is the same for every snapshot**: a fresh JIT asks
-  for 0x560000000000, and the snapshot records the address it got. Every snapshot is built by a fresh JIT
+  for 0x460000000000, and the snapshot records the address it got. Every snapshot is built by a fresh JIT
   (`buildRuntimeSnapshotAtomically` sets `JS_SNAPSHOT_AUTO=0`), and a process loads one snapshot, so one address
   suffices; a snapshot whose builder found the address taken records another and is mapped there.
 * **The import table holds more than the call targets of the plan.** Its slot assignment is per process (slots are

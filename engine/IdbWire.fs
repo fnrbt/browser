@@ -70,6 +70,27 @@ let OpCursor = 15
 [<Literal>]
 let OpDatabases = 16
 
+/// Web Storage shares this synchronous storage channel and error envelope, not IDB's
+/// databases. All requests start with session (bool), origin. Results are nullable
+/// strings (present flag then string), an integer, a counted list, or empty.
+[<Literal>]
+let OpStorageGet = 17 // key -> value?
+[<Literal>]
+let OpStorageSet = 18 // key, value
+[<Literal>]
+let OpStorageRemove = 19 // key
+[<Literal>]
+let OpStorageClear = 20
+[<Literal>]
+let OpStorageLength = 21 // -> count
+[<Literal>]
+let OpStorageKey = 22 // index -> key?
+[<Literal>]
+let OpStorageKeys = 23 // -> count, keys
+/// UTF-16 code units per area, including keys.
+[<Literal>]
+let StorageQuota = 5242880
+
 [<Literal>]
 let ModeReadOnly = 0
 [<Literal>]

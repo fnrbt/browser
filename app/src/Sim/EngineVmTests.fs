@@ -2600,6 +2600,11 @@ let runDomBindings () =
                     list[0].mode = 'hidden';
                     return [list.length, mode0, list[0] === tr.track, tr.readyState, list[0].mode, typeof tr.track.addCue === 'function' ? 'ok' : 'no'].join('|');
                 });
+                t('new.target strict', 'call|ctor|other', function () {
+                    function G() { 'use strict'; return new.target === G ? 'ctor' : (new.target === undefined ? 'call' : 'other'); }
+                    var obj = { fn: G };
+                    return [G(), (new G()).toString ? (function () { function C() { 'use strict'; this.k = new.target === C ? 'ctor' : 'other'; } return (new C()).k; })() : 'err', (function () { function D() { 'use strict'; this.k = new.target === Date ? 'other' : 'bad'; } return Reflect.construct(D, [], Date).k; })()].join('|');
+                });
                 t('intl datetimeformat en-CA', '2026-12-12', function () {
                     return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date('2026-12-13T02:50:00Z'));
                 });

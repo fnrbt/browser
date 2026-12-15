@@ -12,6 +12,8 @@ open Storage.BPlusTree
 type LocalStorage = {
     Tree: BPlusTree<string, string>
     Origin: string
+    /// UTF-16 code units in all keys and values, for quota checks.
+    Units: int
 }
 
 let private stringCompare (a: string) (b: string) = System.String.Compare(a, b, System.StringComparison.Ordinal)
@@ -20,19 +22,27 @@ let private stringCompare (a: string) (b: string) = System.String.Compare(a, b, 
 let createLocalStorage (origin: string) : LocalStorage = {
     Tree = BPlusTree.empty stringCompare
     Origin = origin
+    Units = 0
 }
 
 let localGet (store: LocalStorage) (key: string) : string option =
     BPlusTree.tryFind key store.Tree
 
 let localSet (store: LocalStorage) (key: string) (value: string) : LocalStorage =
-    { store with Tree = BPlusTree.insert key value store.Tree }
+    match localGet store key with
+    | Some old when old = value -> store
+    | previous ->
+        let delta = match previous with None -> key.Length + value.Length | Some old -> value.Length - old.Length
+        { store with Tree = BPlusTree.insert key value store.Tree; Units = store.Units + delta }
 
 let localRemove (store: LocalStorage) (key: string) : LocalStorage =
-    { store with Tree = BPlusTree.delete key store.Tree }
+    match localGet store key with
+    | None -> store
+    | Some old ->
+        { store with Tree = BPlusTree.delete key store.Tree; Units = store.Units - key.Length - old.Length }
 
 let localClear (store: LocalStorage) : LocalStorage =
-    { store with Tree = BPlusTree.empty stringCompare }
+    if store.Tree.Count = 0 then store else createLocalStorage store.Origin
 
 let localKeys (store: LocalStorage) : string list =
     BPlusTree.toSeq store.Tree

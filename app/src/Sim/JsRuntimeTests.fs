@@ -455,6 +455,73 @@ let private testStrictBaselineV4SelfNamespaceModuleImport () =
         Js.Compile.Compile.useBaselineJIT <- prevBaseline
         Js.Program.resetEngineForTesting()
 
+let private testStrictBaselineV4LiveNamedModuleImport () =
+    let name = "strict v4 module named imports see live lazy updates and undefined receiver"
+    printf "  %-55s " name
+    let keys =
+        [| "JS_BASELINE_V4"
+           "JS_BASELINE_V4_FAIL_UNSUPPORTED"
+           "JS_BASELINE_V4_DEFER_BODIES"
+           "JS_BASELINE_V4_DEFER_BODY_THRESHOLD"
+           "JS_LAZY_THRESHOLD"
+           "JS_FAIL_ENVGET_WITHOUT_ENV" |]
+    let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
+    let prevBaseline = Js.Compile.Compile.useBaselineJIT
+    try
+        try
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", "0")
+            System.Environment.SetEnvironmentVariable("JS_LAZY_THRESHOLD", null)
+            System.Environment.SetEnvironmentVariable("JS_FAIL_ENVGET_WITHOUT_ENV", "1")
+            Js.Compile.Compile.useBaselineJIT <- true
+            Js.Program.resetEngineForTesting()
+            let depUrl = "https://mod.test/lazy-dep.js"
+            let entryUrl = "https://mod.test/lazy-entry.js"
+            let depSource =
+                "export var fn;\n" +
+                "export var count = 0;\n" +
+                "export function init() {\n" +
+                "  count = 10;\n" +
+                "  fn = function() { return this === undefined ? 42 : -1; };\n" +
+                "}\n"
+            let entrySource =
+                "import { fn, count, init } from './lazy-dep.js';\n" +
+                "const before = String(fn) + ':' + count;\n" +
+                "function readFnTop() { return fn(); }\n" +
+                "function readShadowBlock() { let fn = () => 99; return fn(); }\n" +
+                "function readShadowParam(fn) { return fn; }\n" +
+                "function outerDeferred() {\n" +
+                "  return function innerDeferred() { return [count, fn(), readShadowBlock(), readShadowParam(77)].join(':'); };\n" +
+                "}\n" +
+                "init();\n" +
+                "const topAfter = [count, fn(), readFnTop()].join(':');\n" +
+                "const innerAfter = outerDeferred()();\n" +
+                "globalThis.__mod_live_named_result = [before, topAfter, innerAfter].join('|');\n"
+            let resolve _baseUrl spec =
+                if spec = "./lazy-dep.js" then depUrl else failwithf "unexpected specifier %s" spec
+            let fetch url =
+                if url = depUrl then depSource else failwithf "unexpected url %s" url
+            let graph = Js.Compile.ModuleLoader.resolveModulesFromUrl resolve entryUrl entryUrl entrySource fetch
+            Js.Program.runModuleGraphForEffects graph
+            let actual = Js.Program.globalPropertyToString "__mod_live_named_result"
+            let expected = "undefined:0|10:42:42|10:42:99:77"
+            if actual = expected then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected actual }]
+                printfn "FAIL: expected %s, got %s" expected actual
+        with ex ->
+            results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+            printfn "ERROR: %s" ex.Message
+    finally
+        for (key, value) in saved do
+            System.Environment.SetEnvironmentVariable(key, value)
+        Js.Compile.Compile.useBaselineJIT <- prevBaseline
+        Js.Program.resetEngineForTesting()
+
 let private testStrictBaselineV4BoundInvokerRefreshesAcrossReset () =
     testNativeString
         "strict v4 bound invoker funcidx refreshes across reset"
@@ -1870,11 +1937,45 @@ let runAll () =
         "(function(){ 'use strict'; var proto = [{name:'ID'}, {name:'CLASS'}]; proto.default = {name:'UNI'}; var o = Object.create(proto); var sum = 0; for (var i = 0; i < 10; i++) { sum += o.length + o.default.name.length; } var out = o.slice(0).concat(o.default); return [sum, o.length, o[0].name, o.default.name, out.length, out[2].name].join('|'); })()"
         "50|2|ID|UNI|3|UNI"
 
-    testStrictBaselineV4 "strict v4 Reflect.construct(Class, [], customNewTarget) with Proxy prototype passes classCallCheck"
+    testStrictBaselineV4 "strict v4 class calls reject forged and previously constructed receivers"
+        """(function(){
+            var calls=0;
+            class C { constructor(x){ calls++; this.x=x; } }
+            function Other(){}
+            var fake=Object.create(C.prototype), real=new C(1), custom=Reflect.construct(C,[2],Other);
+            function rejected(o){ try { C.call(o,99); return false; } catch(e){ return e instanceof TypeError; } }
+            return [rejected(fake),rejected(real),rejected(custom),calls,'x' in fake,real.x,custom.x,custom instanceof Other].join('|');
+        })()"""
+        "true|true|true|2|false|1|2|true"
+
+    testStrictBaselineV4 "strict v4 derived class calls fail before defaults or a constructor that returns its own object"
+        """(function(){
+            var defaults=0, bodies=0;
+            function Parent(){}
+            class D extends Parent { constructor(x,y=++defaults){ bodies++; return {value:x+y}; } }
+            var o=new D(5), rejected=false;
+            try { Reflect.apply(D,Object.create(D.prototype),[7]); } catch(e){ rejected=e instanceof TypeError; }
+            return [rejected,defaults,bodies,o.value,D.length].join('|');
+        })()"""
+        "true|1|1|6|1"
+
+    testStrictBaselineV4 "strict v4 super forwards construction but a nested ordinary call on this still fails"
+        """(function(){
+            var nested=false;
+            class Base { constructor(x){ this.x=x; if(x) try { Base.call(this,0); } catch(e){ nested=e instanceof TypeError; } } }
+            class Mid extends Base { constructor(x){ super(x+1); } }
+            class Leaf extends Mid {}
+            function Other(){}
+            var o=Reflect.construct(Leaf,[6],Other);
+            return [nested,o.x,Object.getPrototypeOf(o)===Other.prototype].join('|');
+        })()"""
+        "true|7|true"
+
+    testStrictBaselineV4 "strict v4 Reflect.construct(Class, [], customNewTarget) uses a Proxy prototype"
         "(function(){ 'use strict'; class C { constructor() { this.a = 1; this.b = this.init + 2; } } var q = { init: 10 }; function w() {} w.prototype = new Proxy(q, { get(t, k) { return k in t ? t[k] : C.prototype[k]; }, set(t, k, v) { t[k] = v; return true; }, has(t, k) { return k in t || k in C.prototype; } }); Reflect.construct(C, [], w); var directErr = false; try { C(); } catch (e) { directErr = e instanceof TypeError; } return [q.a, q.b, directErr].join('|'); })()"
         "1|12|true"
 
-    testStrictBaselineV4 "strict v4 Reflect.construct on derived hierarchy passes base classCallCheck"
+    testStrictBaselineV4 "strict v4 Reflect.construct on derived hierarchy preserves custom prototypes"
         "(function(){ 'use strict'; class Base { constructor() { this.b = 1; } } class Mid extends Base { constructor() { super(); this.m = 2; } } class Leaf extends Mid { constructor() { super(); this.l = 3; } } var q = { existing: 10 }; function w() {} w.prototype = new Proxy(q, { get(t, k) { return k in t ? t[k] : Leaf.prototype[k]; }, set(t, k, v) { t[k] = v; return true; }, has(t, k) { return k in t || k in Leaf.prototype; } }); Reflect.construct(Leaf, [], w); function wPlain() {} var pInst = Reflect.construct(Leaf, [], wPlain); var errB = false, errM = false, errL = false; try { Base(); } catch (e) { errB = e instanceof TypeError; } try { Mid(); } catch (e) { errM = e instanceof TypeError; } try { Leaf(); } catch (e) { errL = e instanceof TypeError; } return [q.b, q.m, q.l, q.existing, pInst.b, pInst.m, pInst.l, Object.getPrototypeOf(pInst) === wPlain.prototype, errB, errM, errL].join('|'); })()"
         "1|2|3|10|1|2|3|true|true|true|true"
 
@@ -3220,6 +3321,23 @@ let runAll () =
         "var a = Array(2).concat([3]); var calls = 0; var r = a.reduce(function(acc, v, i) { calls++; return acc + v + i; }, 10); var b = Array(2).concat([3, 4]); var calls2 = 0; var r2 = b.reduce(function(acc, v, i) { calls2++; return acc + v + i; }); calls + ':' + r + ':' + calls2 + ':' + r2"
         "1:15:1:10"
 
+    testStrictBaselineV4 "strict v4 reduce distinguishes missing and undefined accumulators in both directions"
+        """var out = []; for (var method of ['reduce', 'reduceRight']) {
+            var fold = Array.prototype[method];
+            try { fold.call(Array(3), function() {}); } catch(e) { out.push(e instanceof TypeError); }
+            out.push(fold.call(Array(3), function() {}, undefined) === undefined);
+            out.push(fold.call([,2,,5], function(a,v,i) { return (a === undefined ? '' : a) + i; }, undefined));
+            out.push(fold.call([,2,,5], function(a,v) { return a - v; }));
+        } out.join(':')"""
+        "true:true:13:-3:true:true:31:3"
+
+    testStrictBaselineV4 "strict v4 find returns the value observed by the predicate"
+        """var reads = 0, source = { length: 1, get 0() { return ++reads; } };
+           var first = Array.prototype.find.call(source, function() { return true; });
+           var last = [9].findLast(function(v,i,a) { a[i] = 7; return true; });
+           [first, reads, last].join(':')"""
+        "1:1:9"
+
     testStrictBaselineV4 "strict v4 sparse slice reverse and flat preserve holes"
         "var a = Array(2).concat(['x']); var s = a.slice(0, 3); var before = Object.keys(s).join(','); s.reverse(); var fmCalls = 0; var fm = a.flatMap(function(v) { fmCalls++; return Array(1).concat(v); }); var fl = [Array(1).concat('y')].flat(); before + ':' + Object.keys(s).join(',') + ':' + s[0] + ':' + s.length + ':' + fmCalls + ':' + fm.length + ':' + Object.keys(fm).join(',') + ':' + fm[0] + ':' + fl.length + ':' + Object.keys(fl).join(',') + ':' + fl[0]"
         "2:0:x:3:1:1:0:x:1:0:y"
@@ -3636,6 +3754,346 @@ let runAll () =
 
     testStrictBaselineV4DeferredModuleGraph()
     testStrictBaselineV4SelfNamespaceModuleImport()
+    testStrictBaselineV4LiveNamedModuleImport()
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Object(primitive) boxes primitives and SWR stableHash hashes arrays"
+        "(function(){ var s = Object('news'), n = Object(42), b = Object(true), sym = Symbol('s'), sy = Object(sym), obj = {x:1}, arr = [1]; var wm = new WeakMap(), d = 0, O = Object; function h(e){ var t, n2 = typeof e, o = e && e.constructor, isD = o == Date; if (O(e) !== e || isD || o == RegExp) t = isD ? e.toJSON() : 'symbol' == n2 ? e.toString() : 'string' == n2 ? JSON.stringify(e) : '' + e; else { if (t = wm.get(e)) return t; if (t = ++d + '~', wm.set(e, t), o == Array) { t = '@'; for (var r = 0; r < e.length; r++) t += h(e[r]) + ','; wm.set(e, t); } } return t; } globalThis.__obj_box_res = [s !== 'news', typeof s, s.valueOf(), s.length, n !== 42 && n.valueOf() === 42, b !== true && b.valueOf() === true, sy !== sym && typeof sy === 'object', Object(obj) === obj, Object(arr) === arr, typeof Object(null), typeof Object(undefined), h(['news'])].join('|'); })();"
+        "__obj_box_res"
+        "true|object|news|4|true|true|true|true|true|object|object|@\"news\","
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Proxy.revocable delegates traps and throws after revoke"
+        "(function(){ var log = []; var target = { a: 1, b: 2 }; var pr = Proxy.revocable(target, { get: function(t, k, r){ log.push('get:' + String(k)); return Reflect.get(t, k, r); }, set: function(t, k, v, r){ log.push('set:' + String(k)); return Reflect.set(t, k, v, r); }, deleteProperty: function(t, k){ log.push('del:' + String(k)); return delete t[k]; } }); var arrPr = Proxy.revocable([10, 20], {}); var p = pr.proxy; var r1 = p.a; p.c = 3; var r3 = p.c; var r2 = 'b' in p; var ks = Object.keys(p).join(','); var d1 = delete p.b; var isArr = Array.isArray(arrPr.proxy); var revRet = pr.revoke(); var revRet2 = pr.revoke(); function catches(fn){ try { fn(); return 'no'; } catch (e) { return e instanceof TypeError ? 'TypeError' : e.name; } } globalThis.__proxy_rev_res = [r1, r3, r2, ks, d1, isArr, revRet === undefined, revRet2 === undefined, log.join(';'), catches(function(){ return p.a; }), catches(function(){ p.x = 1; }), catches(function(){ return 'a' in p; }), catches(function(){ return Object.keys(p); })].join('|'); })();"
+        "__proxy_rev_res"
+        "1|3|true|a,b,c|true|true|true|true|get:a;set:c;get:c;del:b|TypeError|TypeError|TypeError|TypeError"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 class field initializers use enclosing lexical scope and not constructor parameters"
+        "(function(){ function t(x){ return 'outer:' + x; } class Base { m(){ return 'base'; } } class A { #e = t('ok'); pub = t('pub'); constructor(e, t){ var p = 'inner'; this.arg = t + ':' + p; } getE(){ return this.#e; } } class B extends Base { #e = t('der'); sup = super.m(); constructor(t){ super(); this.arg = t; } getE(){ return this.#e; } } var a = new A(1, 'ctor'); var b = new B('ctor2'); globalThis.__cls_field_scope = [a.getE(), a.pub, a.arg, b.getE(), b.sup, b.arg].join('|'); })();"
+        "__cls_field_scope"
+        "outer:ok|outer:pub|ctor:inner|outer:der|base|ctor2"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Date setUTC setters and multi-argument Date setters update UTC components"
+        "(function(){ var e = new Date(Date.UTC(2025, 11, 9, 13, 42, 31, 500)); var t = new Date(Date.UTC(e.getFullYear(), e.getMonth(), e.getDate(), e.getHours(), e.getMinutes(), e.getSeconds(), e.getMilliseconds())); t.setUTCFullYear(e.getFullYear()); var diff = e.getTime() - t.getTime(); var d = new Date(Date.UTC(2025, 0, 1, 10, 20, 30, 400)); d.setHours(0, 0, 0, 0); var u = new Date(Date.UTC(2025, 0, 1, 0, 0, 0, 0)); u.setUTCFullYear(2026, 2, 15); u.setUTCHours(4, 5, 6, 7); var u2 = new Date(Date.UTC(2026, 0, 1, 0, 0, 0, 0)); u2.setUTCMonth(5, 20); u2.setUTCMinutes(7, 8, 9); u2.setUTCDate(21); u2.setUTCSeconds(11, 22); u2.setUTCMilliseconds(33); globalThis.__date_utc_setters = [diff, d.toISOString(), u.toISOString(), u2.getUTCMonth(), u2.getUTCDate(), u2.getUTCMinutes(), u2.getUTCSeconds(), u2.getUTCMilliseconds()].join('|'); })();"
+        "__date_utc_setters"
+        "0|2025-01-01T00:00:00.000Z|2026-03-15T04:05:06.007Z|5|21|7|11|33"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Intl.Collator compares strings and exposes resolvedOptions"
+        "(function(){ var c = new Intl.Collator(undefined, { sensitivity: 'base' }); var c2 = new Intl.Collator('en-US', { sensitivity: 'variant', numeric: true }); var cmp = c.compare; var ro = c.resolvedOptions(); var ro2 = c2.resolvedOptions(); globalThis.__intl_collator = [c.compare('Foo', 'foo'), c.compare('a', 'b') < 0, c.compare('b', 'a') > 0, cmp('a', 'b') < 0, ro.sensitivity, ro2.locale, ro2.numeric, Intl.Collator.supportedLocalesOf(['en-US']).join(',')].join('|'); })();"
+        "__intl_collator"
+        "0|true|true|true|base|en-US|true|en-US"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Intl.DurationFormat formats durations and exposes resolvedOptions"
+        "(function(){ var d = new Intl.DurationFormat('en-US', { style: 'short' }); var dl = new Intl.DurationFormat('en-US', { style: 'long' }); var dn = new Intl.DurationFormat('en-US', { style: 'narrow' }); var dd = new Intl.DurationFormat('en-US', { style: 'digital' }); var ro = dd.resolvedOptions(); globalThis.__intl_dur = [typeof Intl.DurationFormat, d.format({ hours: 1, minutes: 2, seconds: 3 }), dl.format({ hours: 1, minutes: 2 }), dn.format({ minutes: 5, seconds: 9 }), dd.format({ minutes: 3, seconds: 5 }), dd.format({ hours: 1, minutes: 3, seconds: 5 }), ro.locale, ro.style, ro.hours, ro.minutes, Intl.DurationFormat.supportedLocalesOf(['en-US']).join(',')].join('|'); })();"
+        "__intl_dur"
+        "function|1 hr, 2 min, 3 sec|1 hour, 2 minutes|5m 9s|3:05|1:03:05|en-US|digital|numeric|2-digit|en-US"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Intl.PluralRules fraction options and RegExp u/v flags and getters"
+        "(function(){ var pr = new Intl.PluralRules('en'); var prStrip = new Intl.PluralRules('en', { trailingZeroDisplay: 'stripToMinimum' }); var prMin = new Intl.PluralRules('en', { minimumFractionDigits: 2 }); var ro = prMin.resolvedOptions(); var reU = new RegExp('a', 'gu'); var reV = new RegExp('a', 'gv'); globalThis.__pr_re_uv = [pr.select('1.0'), pr.select(1), prStrip.select('1.0'), prMin.select(1), ro.minimumFractionDigits, ro.trailingZeroDisplay, 'unicode' in RegExp.prototype, 'unicodeSets' in RegExp.prototype, reU.flags, reU.unicode, reU.unicodeSets, reV.flags, reV.unicode, reV.unicodeSets, RegExp.prototype.unicodeSets === undefined].join('|'); })();"
+        "__pr_re_uv"
+        "other|one|one|other|2|auto|true|true|gu|true|false|gv|false|true|true"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise.toStringTag Intl.supportedValuesOf and Date English/invalid string parsing"
+        "(function(){ var pTag = Object.prototype.toString.call(Promise.resolve()); var iTag = Object.prototype.toString.call(Intl); var tzs = Intl.supportedValuesOf('timeZone'); var units = Intl.supportedValuesOf('unit'); var svErr = 'none'; try { Intl.supportedValuesOf('nope'); } catch(e) { svErr = e.name; } var d1 = new Date('December 11, 2026'); var d2 = new Date('Fri, 11 Dec 2026 12:34:56 GMT'); var d3 = new Date('12/11/2026'); var dBad = new Date('not-a-date'); globalThis.__b17_builtins = [pTag, iTag, tzs.indexOf('UTC') >= 0, units.indexOf('day') >= 0, svErr, d1.getFullYear(), d1.getMonth(), d1.getDate(), d2.getUTCFullYear(), d2.getUTCMonth(), d2.getUTCDate(), d2.getUTCHours(), d3.getFullYear(), d3.getMonth(), d3.getDate(), Number.isNaN(dBad.getTime()), dBad.toString(), Number.isNaN(Date.parse('not-a-date'))].join('|'); })();"
+        "__b17_builtins"
+        "[object Promise]|[object Intl]|true|true|RangeError|2026|11|11|2026|11|11|12|2026|11|11|true|Invalid Date|true"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 WeakMap WeakSet Map Set preserve Proxy keys beyond index threshold without corrupting handler"
+        "(function(){ var handler = { get: function(t, k) { return t[k]; } }; var t1 = { v: 11 }; var t2 = { v: 22 }; var p1 = new Proxy(t1, handler); var p2 = new Proxy(t2, handler); var wm = new WeakMap(); var ws = new WeakSet(); var mp = new Map(); var st = new Set(); wm.set(p1, t1); wm.set(p2, t2); ws.add(p1); mp.set(p1, 'm1'); mp.set(p2, 'm2'); st.add(p1); for (var i = 0; i < 20; i++) { var o = { i: i }; wm.set(o, i); ws.add(o); mp.set(o, i); st.add(o); } globalThis.__proxy_colls = [wm.has(p1), wm.get(p1) === t1, wm.has(p2), wm.get(p2) === t2, ws.has(p1), mp.get(p1), mp.get(p2), st.has(p1), typeof handler.get, p1.v, p2.v].join('|'); })();"
+        "__proxy_colls"
+        "true|true|true|true|true|m1|m2|true|function|11|22"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 numeric-key object destructuring reads indexed elements"
+        "(function(){ var arr = ['zero', ['one'], 'two', 'three', 'four', 'five']; var { 0: a, 1: b, 5: c } = arr; var loopVal = ''; for (var { 1: x } of [arr]) { loopVal = x[0]; } var { 0: ch } = 'hi'; var { 1: mid, ...rest } = ['a', 'b', 'c']; var { 0: u8 } = new Uint8Array([42]); globalThis.__num_destr = [a, b[0], c, loopVal, ch, mid, rest[0], rest[2], 1 in rest, u8].join('|'); })();"
+        "__num_destr"
+        "zero|one|five|one|h|b|a|c|false|42"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 RegExp flag getters and Unicode character classes"
+        "(function(){ var reAll = /abc/gimsyud; var reLit = /a/g; var reCall = RegExp('x', 'gu'); var reRe = new RegExp(/a/g, 'i'); var rRange = /[\\u2753-\\u2755]/; var rHeart = /[\\u2665]/; var rNeg = /[^\\u2753-\\u2755]/; var rCtrl = /[\\0-\\b]/; globalThis.__re_b9 = [reAll.global, reAll.ignoreCase, reAll.multiline, reAll.dotAll, reAll.sticky, reAll.unicode, reAll.hasIndices, reLit.global, reCall.global, reCall.unicode, reRe.source, reRe.flags, reRe.global, reRe.ignoreCase, RegExp.prototype.global === undefined, rRange.test('T'), rRange.test('\\u2754'), rHeart.test('e'), rHeart.test('\\u2665'), rNeg.test('T'), rNeg.test('\\u2754'), rCtrl.test('\\0'), rCtrl.test('\\b'), rCtrl.test('0'), rCtrl.test('A')].join('|'); })();"
+        "__re_b9"
+        "true|true|true|true|true|true|true|true|true|true|a|i|false|true|true|false|true|false|true|true|false|true|true|false|false"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 RegExp Unicode properties inside character classes"
+        "(function(){ var rPS = /[\\p{P}\\p{S}]/u; var rSPS = /[\\s\\p{P}\\p{S}]/u; var rNotSPS = /[^\\s\\p{P}\\p{S}]/u; var rLN = /[\\p{L}\\p{N}]/u; var rNotL = /[\\P{L}]/u; var rQuote = /[\\p{Pi}\\p{Ps}\"']/u; var rLB = /(?<=[\\s\\p{P}\\p{S}])a/u; globalThis.__re_b11 = [rPS.test('p'), rPS.test('!'), rPS.test('$'), rSPS.test(' '), rSPS.test('a'), rNotSPS.test('a'), rNotSPS.test(' '), rNotSPS.test('!'), rLN.test('a'), rLN.test('7'), rLN.test('!'), rNotL.test('a'), rNotL.test('7'), rQuote.test('('), rQuote.test('\"'), rQuote.test('a'), rLB.test('!a'), rLB.test('ba')].join('|'); })();"
+        "__re_b11"
+        "false|true|true|true|false|true|false|false|true|true|false|false|true|true|true|false|true|false"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 computed generator methods in object literals"
+        "(function(){ var sym = Symbol('g'); var key = 'gen'; var o = { *[sym](){ yield 1; yield 2; }, *[key](){ yield 3; } }; globalThis.__comp_gen = [Array.from(o[sym]()).join(','), Array.from(o.gen()).join(','), o[sym].name, o.gen.name].join('|'); })();"
+        "__comp_gen"
+        "1,2|3|[g]|gen"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 bare yield before comma bracket colon question and newline"
+        "(function(){ function* g(){ var a = yield, b = 2; var arr = [yield]; var c = true ? yield : 9; var d = false ? 0 : yield; var e = ({ [yield]: 42 })[undefined]; var f = yield\n* 2; return [a, b, arr[0], c, d, e, f].join(','); } var it = g(); var y1 = it.next(); var y2 = it.next(10); var y3 = it.next(20); var y4 = it.next(30); var y5 = it.next(40); var y6 = it.next(undefined); var fin = it.next(5); globalThis.__bare_yield = [y1.value, y2.value, y3.value, y4.value, y5.value, y6.value, fin.done, fin.value].join('|'); })();"
+        "__bare_yield"
+        "||||||true|10,2,20,30,40,42,10"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 RegExp d flag hasIndices and match indices"
+        "(function(){ var t = /a(b)(c)?/d.test('ab'); var m = /a(b)(c)?/d.exec('zab'); var mg = /(?<x>a)(?<y>b)?/d.exec('za'); var mm = 'zab'.match(/a(b)/d); var rg = /a/dg; var t1 = rg.test('aa'); var l1 = rg.lastIndex; var m2 = rg.exec('aa'); var l2 = rg.lastIndex; globalThis.__re_d = [t, m[0], m.indices[0].join(','), m.indices[1].join(','), m.indices[2] === undefined, m.indices.groups === undefined, mg.indices.groups.x.join(','), mg.indices.groups.y === undefined, Object.getPrototypeOf(mg.indices.groups) === null, mm.indices[1].join(','), t1, l1, m2.indices[0].join(','), l2].join('|'); })();"
+        "__re_d"
+        "true|ab|1,3|2,3|true|true|1,2|true|true|2,3|true|1|1,2|2"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 AsyncFunction intrinsic and dynamic async constructor"
+        "(function(){ var af = async function(){ return 1; }; var aa = async () => 2; var AsyncFn = Object.getPrototypeOf(af).constructor; var dyn = new AsyncFn('a', 'b', 'return await Promise.resolve(a + b);'); globalThis.__async_fn_meta = [Object.getPrototypeOf(aa) === Object.getPrototypeOf(af), Object.getPrototypeOf(af) === AsyncFn.prototype, AsyncFn === AsyncFunction, AsyncFn.name, AsyncFn.length, AsyncFn.prototype[Symbol.toStringTag], Object.getPrototypeOf(AsyncFn) === Function, Object.getPrototypeOf(AsyncFn.prototype) === Function.prototype, Object.getPrototypeOf(dyn) === AsyncFn.prototype].join('|'); dyn(20, 22).then(function(v){ globalThis.__async_fn_meta = globalThis.__async_fn_meta + '|' + v; }); })();"
+        "__async_fn_meta"
+        "true|true|true|AsyncFunction|1|AsyncFunction|true|true|true|42"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 WeakRef and FinalizationRegistry"
+        "(function(){ var obj = { k: 1 }; var sym = Symbol('s'); var wr1 = new WeakRef(obj); var wr2 = new WeakRef(sym); var badWr = 0; try { new WeakRef(123); } catch (e) { if (e instanceof TypeError) badWr++; } try { new WeakRef(Symbol.for('reg')); } catch (e) { if (e instanceof TypeError) badWr++; } try { WeakRef.prototype.deref.call({}); } catch (e) { if (e instanceof TypeError) badWr++; } var fr = new FinalizationRegistry(function(){}); var t1 = {}; var t2 = {}; var tok = {}; fr.register(t1, 'h1', tok); fr.register(t2, 'h2', tok); var u1 = fr.unregister(tok); var u2 = fr.unregister(tok); var badFr = 0; try { new FinalizationRegistry(123); } catch (e) { if (e instanceof TypeError) badFr++; } try { fr.register(t1, t1); } catch (e) { if (e instanceof TypeError) badFr++; } try { fr.register(123, 'h'); } catch (e) { if (e instanceof TypeError) badFr++; } try { fr.register(t1, 'h', 123); } catch (e) { if (e instanceof TypeError) badFr++; } try { fr.unregister(undefined); } catch (e) { if (e instanceof TypeError) badFr++; } globalThis.__weak_refs = [wr1.deref() === obj, wr2.deref() === sym, Object.prototype.toString.call(wr1), badWr, u1, u2, Object.prototype.toString.call(fr), badFr].join('|'); })();"
+        "__weak_refs"
+        "true|true|[object WeakRef]|3|true|false|[object FinalizationRegistry]|5"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Object.prototype.toString on Proxy"
+        "(function(){ var argsProxy = (function(){ return new Proxy(arguments, {}); })(); globalThis.__proxy_tostring = [Object.prototype.toString.call(new Proxy([], {})), Object.prototype.toString.call(new Proxy(new Proxy([], {}), {})), Object.prototype.toString.call(new Proxy(function(){}, {})), Object.prototype.toString.call(new Proxy({}, {})), Object.prototype.toString.call(new Proxy({ [Symbol.toStringTag]: 'Custom' }, {})), Object.prototype.toString.call(argsProxy)].join('|'); })();"
+        "__proxy_tostring"
+        "[object Array]|[object Array]|[object Function]|[object Object]|[object Custom]|[object Object]"
+
+    printfn ""
+    printfn "--- SharedArrayBuffer and Atomics ---"
+
+    testStrictBaselineV4 "strict v4 SharedArrayBuffer basics, prototype, and ArrayBuffer rejection"
+        """
+        (function(){
+            var sab = new SharedArrayBuffer(16);
+            var callNoNew = '';
+            try { SharedArrayBuffer(8); } catch (e) { callNoNew = e.name; }
+            var abByteLenErr = '';
+            try { Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get.call(sab); } catch (e) { abByteLenErr = e.name; }
+            var abSliceErr = '';
+            try { ArrayBuffer.prototype.slice.call(sab, 0, 4); } catch (e) { abSliceErr = e.name; }
+            var badOptsErr = '';
+            try { new SharedArrayBuffer(16, { maxByteLength: 8 }); } catch (e) { badOptsErr = e.name; }
+            return [
+                sab instanceof SharedArrayBuffer,
+                sab instanceof ArrayBuffer,
+                sab.byteLength,
+                sab.maxByteLength,
+                sab.growable,
+                Object.prototype.toString.call(sab),
+                sab[Symbol.toStringTag],
+                ArrayBuffer.isView(sab),
+                SharedArrayBuffer[Symbol.species] === SharedArrayBuffer,
+                callNoNew,
+                abByteLenErr,
+                abSliceErr,
+                badOptsErr
+            ].join('|');
+        })()
+        """
+        "true|false|16|16|false|[object SharedArrayBuffer]|SharedArrayBuffer|false|true|TypeError|TypeError|TypeError|RangeError"
+
+    testStrictBaselineV4 "strict v4 SharedArrayBuffer grow, slice, and Symbol.species"
+        """
+        (function(){
+            var fixed = new SharedArrayBuffer(4);
+            var nonGrowErr = '';
+            try { fixed.grow(8); } catch (e) { nonGrowErr = e.name; }
+
+            var sab = new SharedArrayBuffer(8, { maxByteLength: 32 });
+            var u8 = new Uint8Array(sab);
+            for (var i = 0; i < 8; i++) u8[i] = i + 10;
+            var s1 = sab.slice(2, 6);
+            var s1View = new Uint8Array(s1);
+            s1View[0] = 99;
+
+            var b0 = sab.byteLength;
+            sab.grow(16);
+            var b1 = sab.byteLength;
+            sab.grow(16);
+            var b2 = sab.byteLength;
+            var shrinkErr = '';
+            try { sab.grow(8); } catch (e) { shrinkErr = e.name; }
+            var overMaxErr = '';
+            try { sab.grow(64); } catch (e) { overMaxErr = e.name; }
+
+            class MySAB extends SharedArrayBuffer {}
+            var sub = new MySAB(4);
+            var subSlice = sub.slice(1, 3);
+            return [
+                nonGrowErr,
+                sab.maxByteLength,
+                sab.growable,
+                b0, b1, b2,
+                s1 instanceof SharedArrayBuffer,
+                s1.growable,
+                s1.byteLength,
+                s1View[1],
+                u8[2],
+                shrinkErr,
+                overMaxErr,
+                subSlice instanceof MySAB,
+                subSlice.byteLength
+            ].join('|');
+        })()
+        """
+        "TypeError|32|true|8|16|16|true|false|4|13|12|RangeError|RangeError|true|2"
+
+    testStrictBaselineV4 "strict v4 TypedArray and DataView over SAB and grown SAB"
+        """
+        (function(){
+            var sab = new SharedArrayBuffer(8, { maxByteLength: 32 });
+            var autoI32 = new Int32Array(sab);
+            var fixedI32 = new Int32Array(sab, 0, 2);
+            var autoDv = new DataView(sab);
+            var fixedDv = new DataView(sab, 0, 8);
+            autoI32[0] = 0x11223344;
+            autoDv.setInt32(4, -55, true);
+            var before = [autoI32.length, fixedI32.length, autoDv.byteLength, fixedDv.byteLength, autoDv.getInt32(0, true), fixedI32[1]].join(',');
+
+            sab.grow(16);
+            autoI32[3] = 777;
+            autoDv.setUint16(8, 0xABCD, false);
+            var fixedDvErr = '';
+            try { fixedDv.getInt32(8); } catch (e) { fixedDvErr = e.name; }
+
+            var copyFromSab = new Uint8Array(new Uint8Array(sab));
+            var sub = autoI32.subarray(2);
+            var readI32 = autoI32[3];
+            var readDv = autoDv.getInt32(12, true);
+            var readSub1 = sub[1];
+            var setTarget = new Uint8Array(sab);
+            setTarget.set([5, 6, 7], 12);
+            return [
+                before,
+                autoI32.length,
+                fixedI32.length,
+                fixedI32[3] === undefined,
+                autoDv.byteLength,
+                fixedDv.byteLength,
+                readI32,
+                readDv,
+                new Uint8Array(sab)[8],
+                new Uint8Array(sab)[9],
+                fixedDvErr,
+                copyFromSab.buffer instanceof ArrayBuffer,
+                copyFromSab.length,
+                setTarget[12], setTarget[14],
+                sub.length, readSub1
+            ].join('|');
+        })()
+        """
+        "2,2,8,8,287454020,-55|4|2|true|16|8|777|777|171|205|RangeError|true|16|5|7|2|777"
+
+    testStrictBaselineV4 "strict v4 Atomics isLockFree, tag, and all 8 integer TypedArray ops"
+        """
+        (function(){
+            var lockFree = [
+                Atomics.isLockFree(1), Atomics.isLockFree(2), Atomics.isLockFree(4), Atomics.isLockFree(8),
+                Atomics.isLockFree(0), Atomics.isLockFree(3), Atomics.isLockFree(5), Atomics.isLockFree(NaN)
+            ].join(',');
+            var sab = new SharedArrayBuffer(32);
+
+            var i8 = new Int8Array(sab);
+            var u8 = new Uint8Array(sab);
+            var s8 = Atomics.store(i8, 0, -5);
+            var a8 = Atomics.add(i8, 0, 2);
+            var c8 = Atomics.compareExchange(i8, 0, -3, 120);
+            var o8 = Atomics.or(u8, 1, 0xA5);
+            var x8 = Atomics.xor(u8, 1, 0xFF);
+
+            var i16 = new Int16Array(sab);
+            var u16 = new Uint16Array(sab);
+            Atomics.store(i16, 1, -10);
+            var sub16 = Atomics.sub(i16, 1, 5);
+            var and16 = Atomics.and(u16, 1, 0xFF0F);
+            var ex16 = Atomics.exchange(u16, 1, 0x1234);
+
+            var i32 = new Int32Array(sab);
+            var u32 = new Uint32Array(sab);
+            Atomics.store(u32, 1, 0xFFFFFFFF);
+            var u32Load = Atomics.load(u32, 1);
+            var i32Load = Atomics.load(i32, 1);
+            var i32Cex = Atomics.compareExchange(i32, 1, -1, 42);
+
+            var bi64 = new BigInt64Array(sab);
+            var bu64 = new BigUint64Array(sab);
+            var s64 = Atomics.store(bi64, 2, -10n);
+            var a64 = Atomics.add(bi64, 2, 3n);
+            var l64 = Atomics.load(bi64, 2);
+            Atomics.store(bu64, 3, (1n << 63n) + 7n);
+            var lu64 = Atomics.load(bu64, 3);
+            var cex64 = Atomics.compareExchange(bu64, 3, (1n << 63n) + 7n, 99n);
+
+            return [
+                Atomics[Symbol.toStringTag],
+                Object.prototype.toString.call(Atomics),
+                lockFree,
+                s8, a8, c8, Atomics.load(i8, 0),
+                o8, x8, Atomics.load(u8, 1),
+                sub16, and16, ex16, Atomics.load(u16, 1),
+                u32Load, i32Load, i32Cex, Atomics.load(i32, 1),
+                s64.toString(), a64.toString(), l64.toString(),
+                lu64.toString(), cex64.toString(), Atomics.load(bu64, 3).toString()
+            ].join('|');
+        })()
+        """
+        "Atomics|[object Atomics]|true,true,true,true,false,false,false,false|-5|-5|-3|120|0|165|90|-10|65521|65281|4660|4294967295|-1|-1|42|-10|-10|-7|9223372036854775815|9223372036854775815|99"
+
+    testStrictBaselineV4 "strict v4 Atomics wait, notify, pause, and error checks"
+        """
+        (function(){
+            var sab = new SharedArrayBuffer(16);
+            var ia = new Int32Array(sab);
+            var bi = new BigInt64Array(sab);
+            Atomics.store(ia, 0, 7);
+            Atomics.store(bi, 1, 11n);
+            var w1 = Atomics.wait(ia, 0, 8, 100);
+            var w2 = Atomics.wait(ia, 0, 7, 1);
+            var w3 = Atomics.wait(bi, 1, 12n, 100);
+            var w4 = Atomics.wait(bi, 1, 11n, 1);
+            var n0 = Atomics.notify(ia, 0, 1);
+            var n1 = Atomics.notify(bi, 1, 1);
+            var p0 = Atomics.pause();
+            var p1 = Atomics.pause(4);
+
+            var errs = [];
+            try { Atomics.load(new Int32Array(new ArrayBuffer(8)), 0); } catch (e) { errs.push(e.name); }
+            try { Atomics.load(new Uint8ClampedArray(sab), 0); } catch (e) { errs.push(e.name); }
+            try { Atomics.load(new Float32Array(sab), 0); } catch (e) { errs.push(e.name); }
+            try { Atomics.wait(new Uint32Array(sab), 0, 0, 0); } catch (e) { errs.push(e.name); }
+            try { Atomics.notify(new Int16Array(sab), 0, 1); } catch (e) { errs.push(e.name); }
+            try { Atomics.load(ia, -1); } catch (e) { errs.push(e.name); }
+            try { Atomics.load(ia, 4); } catch (e) { errs.push(e.name); }
+            try { Atomics.pause(-1); } catch (e) { errs.push(e.name); }
+            try { Atomics.pause(1.5); } catch (e) { errs.push(e.name); }
+            try { Atomics.pause('2'); } catch (e) { errs.push(e.name); }
+
+            return [w1, w2, w3, w4, n0, n1, p0 === undefined, p1 === undefined, errs.join(',')].join('|');
+        })()
+        """
+        "not-equal|timed-out|not-equal|timed-out|0|0|true|true|TypeError,TypeError,TypeError,TypeError,TypeError,RangeError,RangeError,RangeError,RangeError,TypeError"
+
+    testNativeString "Atomics.wait throws TypeError when agent cannot block"
+        (fun () ->
+            Js.Runtime.SharedBuffer.setAgentCanBlock false
+            try
+                Js.Program.runToString
+                    "(function(){ var ia = new Int32Array(new SharedArrayBuffer(8)); try { var r = Atomics.wait(ia, 0, 0, 0); return 'no-throw:' + r; } catch (e) { return e.name; } })()"
+            finally
+                Js.Runtime.SharedBuffer.setAgentCanBlock true)
+        "TypeError"
+
+    testNativeString "SharedBufferRegistry cross-thread wait/notify and adoptFd"
+        (fun () ->
+            let struct (h1, dataPtr1, lenPtr1) = Js.Runtime.SharedBuffer.SharedBufferRegistry.create 8L 16L true false
+            let fd2 = Js.Runtime.SharedBuffer.SharedBufferRegistry.dupFd h1
+            let struct (h2, dataPtr2, _lenPtr2, isGrowable2) = Js.Runtime.SharedBuffer.SharedBufferRegistry.adoptFd fd2 -1L
+            try
+                Js.Runtime.SharedBuffer.atomicStore dataPtr1 4 42L |> ignore
+                let mutable waitRes = -99
+                let t =
+                    System.Threading.Tasks.Task.Run(fun () ->
+                        waitRes <- Js.Runtime.SharedBuffer.atomicWait32 dataPtr2 42 5000.0)
+                System.Threading.Thread.Sleep(30)
+                Js.Runtime.SharedBuffer.atomicStore dataPtr1 4 99L |> ignore
+                let woken = Js.Runtime.SharedBuffer.atomicNotify dataPtr1 1
+                t.Wait()
+                let grown = Js.Runtime.SharedBuffer.SharedBufferRegistry.grow h1 16L
+                let readLen = System.Runtime.InteropServices.Marshal.ReadInt64(lenPtr1)
+                let readVal = Js.Runtime.SharedBuffer.atomicLoad dataPtr2 4
+                sprintf "%b:%d:%d:%d:%d:%d" isGrowable2 waitRes woken grown readLen readVal
+            finally
+                Js.Runtime.SharedBuffer.SharedBufferRegistry.release h2
+                Js.Runtime.SharedBuffer.SharedBufferRegistry.release h1)
+        "true:0:1:16:16:99"
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

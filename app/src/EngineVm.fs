@@ -344,7 +344,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             nativeServices |> Option.map (fun services -> fun bytes ->
                 let payload, body = services.Query bytes
                 ({ Payload = payload; Body = body }: App.EngineVmHost.QueryResponse))
-        new App.EngineVmHost.Session(state.MediaSession, ?inputs = inputs, ?query = query)
+        new App.EngineVmHost.Session(state.MediaSession, ?inputs = inputs, ?query = query, documentUrl = url)
     let mutable session = makeSession bridge
     let mutable lastOps : Browser.DrawOp.DrawOp list = []
     let mutable refresh: (float * string) option = None
@@ -449,10 +449,14 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         let request = encodeRequest writeRequest
         App.EngineAttribution.Child.mark (App.EngineAttribution.Child.VmEntry + int request.[0])
         App.EngineVmHost.withSession owner.Session (fun () ->
+            let prevCanBlock = Js.Runtime.SharedBuffer.getAgentCanBlock ()
+            Js.Runtime.SharedBuffer.setAgentCanBlock false
             Browser.SharedMemory.setEngineInput request
             let chain =
                 try Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint documentDispatchLabel thunk
-                finally Browser.SharedMemory.setEngineInput [||]
+                finally
+                    Browser.SharedMemory.setEngineInput [||]
+                    Js.Runtime.SharedBuffer.setAgentCanBlock prevCanBlock
             App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmReturned
             if chain <= 0L || chain > int64 Int32.MaxValue then
                 failwithf "VM document entry returned invalid chain %d" chain
@@ -469,7 +473,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     static member private ReadEnvelope(_owner: Document, bytes: byte[], readSuccess: Browser.VmWire.Reader -> 'T) =
         readEnvelope bytes readSuccess
 
-    member private _.Initialize(html: string) : Result<unit, string> =
+    member private _.Initialize(html: string, navigationType: int) : Result<unit, string> =
         let width, height, scale = viewport
         let response =
             try
@@ -493,7 +497,10 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             try
                 App.EngineVmHost.withSession session (fun () ->
                     App.BrowserDomBridge.installVmBrowserRuntime region url)
-                scriptContinuation <- this.Request(5, Browser.VmWire.readBool)
+                let installed = Document.Call(this, fun w -> w.Byte 5; w.Byte navigationType)
+                match Document.ReadEnvelope(this, installed, Browser.VmWire.readBool) with
+                | Ok more -> scriptContinuation <- more
+                | Error (_, why) -> failwithf "VM document installation failed: %s" why
             with _ ->
                 this.Dispose()
                 reraise()
@@ -508,13 +515,13 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
 
     static member TryCreate(url: string, html: string, width: float, height: float, scale: float,
                             ?inputs: App.EngineVmInputs.ReplayInputs,
-                            ?nativeServices: App.EngineNativeProtocol.Services) : Result<Document, string> =
+                            ?nativeServices: App.EngineNativeProtocol.Services, ?navigationType: int) : Result<Document, string> =
         match unavailable with
         | Some reason -> Error reason
         | None ->
             Document.EnsureEntry() |> ignore
             let owner = Document(url, width, height, scale, inputs, nativeServices)
-            match owner.Initialize html with
+            match owner.Initialize(html, defaultArg navigationType 0) with
             | Ok () -> Ok owner
             | Error why -> Error why
 
@@ -611,7 +618,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             lastOps <- []
             refresh <- None
             disposed <- false
-            match this.Initialize html with
+            match this.Initialize(html, 0) with
             | Ok () -> ()
             | Error why -> failwithf "VM javascript URL replacement failed: %s" why
         | None -> this.Request(7, ignore)
@@ -791,7 +798,7 @@ let engineDiff (args: string list) : int =
         let case =
             if Directory.Exists source then loadCase source width height
             elif source.StartsWith("http://") || source.StartsWith("https://") then
-                use client = new Net.Http.HttpClient()
+                use client = Platform.BrowserHttp.createClient Net.Http.HttpClient.DefaultProxy Net.DecompressionMethods.None
                 client.DefaultRequestHeaders.UserAgent.ParseAdd userAgent
                 { Name = source; Html = fetchText client source; Css = ""; Width = width; Height = height }
             else { Name = source; Html = File.ReadAllText source; Css = ""; Width = width; Height = height }
@@ -914,7 +921,7 @@ let engineRecord (args: string list) : int =
             match rest with
             | w :: h :: _ -> int w, int h
             | _ -> 1024, 768
-        use client = new Net.Http.HttpClient()
+        use client = Platform.BrowserHttp.createClient Net.Http.HttpClient.DefaultProxy Net.DecompressionMethods.None
         client.DefaultRequestHeaders.UserAgent.ParseAdd userAgent
         let html = fetchText client url
         let baseUri = Uri url

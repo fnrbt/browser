@@ -167,7 +167,7 @@ type Session(?onReady: unit -> unit) =
                     for protocol in protocols do
                         let p = protocol.Trim()
                         if p <> "" then conn.Socket.Options.AddSubProtocol p
-                    do! conn.Socket.ConnectAsync(Uri(url), conn.Cancellation.Token)
+                    do! Platform.BrowserHttp.connectWebSocket conn.Socket (Uri url) conn.Cancellation.Token
                     let protocol = if isNull conn.Socket.SubProtocol then "" else conn.Socket.SubProtocol
                     if enqueue conn (Open protocol) then
                         let buffer = Array.zeroCreate<byte> 65536

@@ -186,13 +186,22 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     } :> Task)
     interface IDisposable with member _.Dispose() = release ()
 
+    /// Standalone documents have a fresh browsing context.
     static member StartAsync(url: string, html: string, width: float, height: float, scale: float,
                              ?inputs: App.EngineVmInputs.ReplayInputs, ?longWasmTest: bool,
-                             ?coldWasm: (string * string)) : Task<Session> = task {
+                             ?coldWasm: (string * string), ?navigationType: int) : Task<Session> =
+        Session.StartInTabAsync(None, url, html, width, height, scale, ?inputs = inputs,
+                                ?longWasmTest = longWasmTest, ?coldWasm = coldWasm, ?navigationType = navigationType)
+
+    static member StartInTabAsync(sessionStorage: App.IndexedDbHost.SessionStorage option,
+                                  url: string, html: string, width: float, height: float, scale: float,
+                                  ?inputs: App.EngineVmInputs.ReplayInputs, ?longWasmTest: bool,
+                                  ?coldWasm: (string * string), ?navigationType: int) : Task<Session> = task {
         let longWasmTest = defaultArg longWasmTest false
         if coldWasm.IsSome && not longWasmTest then invalidOp "Cold Wasm requires a supervised document"
         let available = Event<unit>()
-        let broker = new App.EngineNativeBroker.Session(inputs, onReady = (fun () -> available.Trigger()))
+        let broker = new App.EngineNativeBroker.Session(inputs, onReady = (fun () -> available.Trigger()),
+                                                       documentUrl = url, ?sessionStorage = sessionStorage)
         let mutable brokerOwned = true
         try
             let spawn = App.EngineAttribution.now ()
@@ -231,6 +240,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
                     W.writeFloat w width
                     W.writeFloat w height
                     W.writeFloat w scale
+                    w.Byte (defaultArg navigationType 0)
                     match inputs with
                     | None -> W.writeBool w false
                     | Some clock -> W.writeBool w true; P.writeInt64 w clock.NowMs

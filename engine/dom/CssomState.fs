@@ -1,4 +1,4 @@
-/// Shared state and indexed access for the CSSOM bindings of inline style sheets.
+/// Shared state and indexed access for CSSOM sheets and their live lists.
 module Browser.DomBindings.CssomState
 
 open Browser
@@ -24,7 +24,10 @@ let ruleAt (state: RuleList) (index: int64) =
     if index < int64 rules.Count then ruleValue rules.[int index] else JsInterop.nullValue ()
 
 let private indexOf (key: JsValue) =
-    if JsInterop.valueKind key <> 5 then -1L
+    if JsInterop.valueKind key = 4 then
+        let number = JsInterop.toNumber key
+        if number >= 0.0 && number < 4294967295.0 && System.Math.Floor number = number then int64 number else -1L
+    elif JsInterop.valueKind key <> 5 then -1L
     else
         let text = JsInterop.toString key
         match System.Int64.TryParse text with
@@ -110,7 +113,9 @@ let inlineSheet (node: DomNode) =
         | Some sheet -> sheetValue sheet
         | None ->
             let source = styleElementSource node
-            let sheet = { Owner = Some node; Rules = ResizeArray<InlineCssRule>(); RuleList = None; Text = Some source; Disabled = false }
+            let sheet =
+                { Owner = Some node; ConstructorDocument = None; Media = None; Adopters = Map.empty
+                  Rules = ResizeArray<InlineCssRule>(); RuleList = None; Text = Some source; Disabled = false }
             if source <> "" then
                 let owner = Some sheet
                 for text, kind in CssParser.cssomRuleSources source do
@@ -119,3 +124,113 @@ let inlineSheet (node: DomNode) =
             Binding.setPrototype (world ()).Realm value (prototypeNamed "CSSStyleSheet")
             attachInlineSheet node sheet
             value
+
+// WebIDL ObservableArray<CSSStyleSheet>. A real Array target supplies ordinary
+// reads, iteration, descriptors and enumeration. The mutation traps maintain
+// the dense, ordered rendering list, including repeated occurrences.
+let private sheetArgument value =
+    match JsInterop.tryShared<InlineCssSheet> value with
+    | Some sheet -> sheet
+    | None -> Binding.typeError<InlineCssSheet> "The value is not a CSSStyleSheet."
+
+let private checkAdoption (root: DomNode) (sheet: InlineCssSheet) =
+    match sheet.ConstructorDocument with
+    | Some document when obj.ReferenceEquals(document, documentOf root) -> ()
+    | _ -> Binding.throwDomException<unit> "NotAllowedError" "The stylesheet must be constructed in this document."
+
+let private truncateSheets (state: AdoptedSheets) count =
+    if count < state.Sheets.Count then
+        changingAdoptedSheets state
+        while state.Sheets.Count > count do state.Sheets.RemoveAt(state.Sheets.Count - 1)
+        JsInterop.set state.Target "length" (JsInterop.ofInt count)
+
+let private setSheetProperty (state: AdoptedSheets) index value =
+    if index < 0L then
+        let length = Binding.toUnsignedLong value
+        if float length <> JsInterop.toNumber value then
+            let realm = (world ()).Realm
+            JsInterop.throwValue<unit> (Binding.construct realm (JsInterop.get realm.Global "RangeError")
+                                            [ JsInterop.ofString "Invalid array length" ])
+        if length > int64 state.Sheets.Count then false
+        else
+            truncateSheets state (int length)
+            true
+    elif index > int64 state.Sheets.Count then false
+    else
+        let sheet = sheetArgument value
+        checkAdoption state.Root sheet
+        let i = int index
+        if i = state.Sheets.Count || not (obj.ReferenceEquals(state.Sheets.[i], sheet)) then
+            changingAdoptedSheets state
+            if i = state.Sheets.Count then state.Sheets.Add sheet
+            else state.Sheets.[i] <- sheet
+            JsInterop.setIndex state.Target i value
+        true
+
+let private adoptedSheetTraps (realm: Binding.Realm) =
+    let traps = JsInterop.newObject ()
+    let length = JsInterop.ofString "length"
+    let stateOf handler = (JsInterop.tryShared<AdoptedSheets> handler).Value
+    JsInterop.set traps "set" (JsInterop.export4 "set" 4 (fun handler _ target key value _ ->
+        let index = indexOf key
+        if index >= 0L || JsInterop.strictEquals key length then
+            JsInterop.ofBoolean (setSheetProperty (stateOf handler) index value)
+        else reflect realm "set" [ target; key; value ]))
+    JsInterop.set traps "deleteProperty" (JsInterop.export2 "deleteProperty" 2 (fun handler _ target key ->
+        let index = indexOf key
+        if index >= 0L then
+            let state = stateOf handler
+            let last = state.Sheets.Count - 1
+            let allowed = index = int64 last
+            if allowed then truncateSheets state last
+            JsInterop.ofBoolean allowed
+        elif JsInterop.strictEquals key length then JsInterop.ofBoolean false
+        else reflect realm "deleteProperty" [ target; key ]))
+    JsInterop.set traps "defineProperty" (JsInterop.export3 "defineProperty" 3 (fun handler _ target key descriptor ->
+        let index = indexOf key
+        if index < 0L && not (JsInterop.strictEquals key length) then
+            reflect realm "defineProperty" [ target; key; descriptor ]
+        else
+            let accepts name flag =
+                not (JsInterop.has descriptor name) || JsInterop.toBoolean (JsInterop.get descriptor name) = flag
+            let allowed =
+                not (JsInterop.has descriptor "get" || JsInterop.has descriptor "set")
+                && accepts "configurable" (index >= 0L) && accepts "enumerable" (index >= 0L)
+                && accepts "writable" true
+            JsInterop.ofBoolean (allowed && (not (JsInterop.has descriptor "value")
+                || setSheetProperty (stateOf handler) index (JsInterop.get descriptor "value")))))
+    JsInterop.set traps "preventExtensions" (JsInterop.export0 "preventExtensions" 1 (fun _ _ -> JsInterop.ofBoolean false))
+    traps
+
+let private adoption (root: DomNode) =
+    match root.adoptedSheets with
+    | Some state -> state
+    | None ->
+        let w = world ()
+        if Binding.isUndefined w.AdoptedSheetTraps then w.AdoptedSheetTraps <- adoptedSheetTraps w.Realm
+        let state =
+            { Root = root; Sheets = ResizeArray<InlineCssSheet>(); Observing = false
+              Target = JsInterop.newArray 0; Proxy = JsInterop.undefined () }
+        let handler = JsInterop.ofShared state
+        Binding.setPrototype w.Realm handler w.AdoptedSheetTraps
+        state.Proxy <- Binding.construct w.Realm (JsInterop.get w.Realm.Global "Proxy") [ state.Target; handler ]
+        root.adoptedSheets <- Some state
+        state
+
+let getAdoptedSheets root = (adoption root).Proxy
+
+let setAdoptedSheets root value =
+    // Convert the whole sequence first (including assignment of the list to
+    // itself). The CSSOM adoption steps then run in order, after clearing it.
+    let realm = (world ()).Realm
+    let iterator = JsInterop.get (JsInterop.get realm.Global "Symbol") "iterator"
+    if JsInterop.valueKind value < 6 then Binding.typeError<unit> "The provided value is not iterable."
+    let sheets = ResizeArray<InlineCssSheet>()
+    Binding.forEachSequence value (reflect realm "get" [ value; iterator ]) (fun item -> sheets.Add(sheetArgument item))
+    let state = adoption root
+    if state.Sheets.Count > 0 then truncateSheets state 0
+    elif sheets.Count > 0 then changingAdoptedSheets state
+    for sheet in sheets do
+        checkAdoption root sheet
+        JsInterop.setIndex state.Target state.Sheets.Count (sheetValue sheet)
+        state.Sheets.Add sheet

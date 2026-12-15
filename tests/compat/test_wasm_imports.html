@@ -5,6 +5,80 @@
     function check(ok, label) { if (!ok) throw new Error(label); }
     function section(id, bytes) { return [id,bytes.length].concat(bytes); }
     function body(bytes) { return [bytes.length+2,0].concat(bytes,[11]); }
+    function throws(type, action, label) {
+        try { action(); } catch (e) { if (e instanceof type) return; throw e; }
+        throw new Error('missing '+label);
+    }
+    function memoryImports(exported) {
+        // An imported memory that may not be re-exported. g, s and w are
+        // memory.grow, memory.size and store8. No imported functions.
+        var exports=[3,1,103,0,0,1,115,0,1,1,119,0,2];
+        if (exported) { exports[0]=5; exports=exports.concat([1,109,2,0,1,110,2,0]); }
+        return new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0].concat(
+            section(1,[3,96,1,127,1,127,96,0,1,127,96,2,127,127,0]),
+            section(2,[1,1,101,1,109,2,1,1,4]), section(3,[3,0,1,2]), section(7,exports),
+            section(10,[3].concat(body([32,0,64,0]),body([63,0]),body([32,0,32,1,58,0,0]))))));
+    }
+    function checkMemoryImports(exportedMemory) {
+        var header=[0,97,115,109,1,0,0,0], entry=[1,101,1,109,2,1,1,4];
+        var imports=section(2,[1].concat(entry));
+        check(!WebAssembly.validate(new Uint8Array(header.concat(section(2,[2].concat(entry,entry))))),'two memory imports');
+        check(!WebAssembly.validate(new Uint8Array(header.concat(imports,section(5,[1,0,1])))),'import plus definition');
+        check(!WebAssembly.validate(new Uint8Array(header.concat(imports,section(7,[1,1,120,0,0])))),'memory is not a function');
+        check(!WebAssembly.validate(new Uint8Array(header.concat(section(2,[1,1,101,1,109,2,1,3,2])))),'invalid import limits');
+        var mod=memoryImports(true);
+        function bind(m) { return new WebAssembly.Instance(mod,{e:{m:m}}).exports; }
+        throws(WebAssembly.LinkError,function(){bind({buffer:exportedMemory.buffer});},'unbranded memory');
+        throws(WebAssembly.LinkError,function(){bind(new WebAssembly.Memory({initial:1}));},'missing maximum');
+        throws(WebAssembly.LinkError,function(){bind(new WebAssembly.Memory({initial:1,maximum:5}));},'larger maximum');
+        var m=new WebAssembly.Memory({initial:0,maximum:3});
+        throws(WebAssembly.LinkError,function(){bind(m);},'minimum too small');
+        m.grow(1);
+        var peer=bind(m), sibling=new WebAssembly.Instance(memoryImports(false),{e:{m:m}}).exports;
+        check(peer.m===m && peer.n===m && peer.s()===1 && sibling.s()===1,'current minimum and alias identity');
+        var reexport=bind(exportedMemory);
+        reexport.w(31,41);
+        check(reexport.m===exportedMemory && new Uint8Array(exportedMemory.buffer)[31]===41,'reimport defined memory');
+        var old=new Uint8Array(m.buffer);
+        old[0]=13;
+        // Two functions with different signatures, separated by the memory.
+        // f(x) = a(x) + b() + memory.size + load8(131072). b grows a sibling.
+        var mixed=new WebAssembly.Module(new Uint8Array(header.concat(
+            section(1,[2,96,1,127,1,127,96,0,1,127]),
+            section(2,[3,1,101,1,97,0,0].concat(entry,[1,101,1,98,0,1])),
+            section(3,[1,0]), section(7,[3,1,102,0,2,1,98,0,1,1,109,2,0]),
+            section(10,[1].concat(body([32,0,16,0,16,1,106,63,0,106,65,128,128,8,45,0,0,106]))))));
+        var meta=WebAssembly.Module.imports(mixed), order='';
+        check(meta.length===3 && meta[0].name==='a' && meta[1].kind==='memory' && meta[1].module==='e' &&
+            meta[1].name==='m' && meta[2].kind==='function' && meta[2].name==='b','mixed descriptors');
+        function b() {
+            var before=m.buffer;
+            check(sibling.g(1)===2 && before.byteLength===0,'sibling Wasm growth detaches');
+            peer.w(131072,99);
+            return 7;
+        }
+        var mixedExports=new WebAssembly.Instance(mixed,{e:{
+            get a(){order+='a';return function(x){return x+1;};},
+            get m(){order+='m';return m;},
+            get b(){order+='b';m.grow(1);return b;}
+        }}).exports;
+        check(order==='amb' && mixedExports.m===m && old.length===0 && sibling.s()===2,'later getter grows before binding');
+        check(mixedExports.f(4)===114 && peer.s()===3 && sibling.s()===3,'outer load and bounds after sibling growth');
+        var current=m.buffer;
+        check(peer.g(1)===-1 && m.buffer===current && new Uint8Array(current)[0]===13,'actual maximum and preserved prefix');
+        check(peer.g(0)===3 && current.byteLength===0 && new Uint8Array(m.buffer)[131072]===99,'Wasm zero grow detaches');
+        // No callback or re-export: use the direct invocation path. The data
+        // fits the current size, not the smaller declared import minimum.
+        var dataMod=new WebAssembly.Module(new Uint8Array(header.concat(
+            section(1,[1,96,0,1,127]),imports,section(3,[1,0]),section(7,[1,1,114,0,0]),
+            section(10,[1].concat(body([65,128,128,8,45,0,0]))),
+            section(11,[2,0,65,128,128,8,11,2,5,6,2,0,65,128,128,8,11,1,42]))));
+        var direct=new WebAssembly.Instance(dataMod,{e:{m:m}}).exports;
+        check(direct.r()===42 && new Uint8Array(m.buffer)[131073]===6,'imported data uses current bounds and segment order');
+        sibling.w(131072,8);
+        check(peer.g(0)===3 && direct.r()===8,'direct import rebinds without replaying data');
+        throws(WebAssembly.RuntimeError,function(){new WebAssembly.Instance(dataMod,{e:{m:exportedMemory}});},'data out of bounds');
+    }
     try {
         // Imports e.h:(i32)->i32 and e.s:(i32)->(). f(x)=h(x)+x; g resumes with a load from page 1.
         var bytes = new Uint8Array([0,97,115,109,1,0,0,0].concat(
@@ -59,6 +133,7 @@
         try { new WebAssembly.Instance(module,{e:{h:exp.s,s:exp.s}}); }
         catch(e) { link=e instanceof WebAssembly.LinkError; }
         check(link,'mismatched Wasm result type');
+        checkMemoryImports(exp.m);
         report('WASM IMPORT PASS');
     } catch(e) { report('WASM IMPORT FAIL: '+e); }
 })();

@@ -6,8 +6,10 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\..\compiler\Compiler.fsproj" />
-    <ProjectReference Include="..\..\..\js\Js.fsproj" />
+    <PackageReference Include="Rbt.Compiler.Core" Version="$(RbtCompilerVersion)" Condition="'$(RbtCompilerDir)' == ''" />
+    <PackageReference Include="Rbt.Compiler.Js" Version="$(RbtCompilerVersion)" Condition="'$(RbtCompilerDir)' == ''" />
+    <ProjectReference Include="$(RbtCompilerDir)/compiler/Compiler.fsproj" Condition="'$(RbtCompilerDir)' != ''" />
+    <ProjectReference Include="$(RbtCompilerDir)/js/Js.fsproj" Condition="'$(RbtCompilerDir)' != ''" />
     <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
   </ItemGroup>
 

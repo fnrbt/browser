@@ -59,6 +59,30 @@
         throws(TypeError,function(){nested.grow(-0.5);},'negative fractional delta');
         check(nested.buffer===unchanged,'bad delta does not detach');
         check(empty.m.grow(1)===0 && empty.x(65532,29)===0,'grow from zero');
+        throws(TypeError,function(){WebAssembly.Memory({initial:1});},'constructor requires new');
+        throws(TypeError,function(){new WebAssembly.Memory({});},'missing initial');
+        throws(TypeError,function(){new WebAssembly.Memory({initial:-1});},'negative initial');
+        throws(TypeError,function(){new WebAssembly.Memory({initial:0,maximum:NaN});},'invalid maximum');
+        throws(TypeError,function(){new WebAssembly.Memory({initial:0,shared:true});},'shared needs maximum');
+        throws(RangeError,function(){new WebAssembly.Memory({initial:2,maximum:1});},'reversed limits');
+        throws(RangeError,function(){new WebAssembly.Memory({initial:65537});},'initial exceeds wasm32');
+        throws(RangeError,function(){new WebAssembly.Memory({initial:0,maximum:65537});},'maximum exceeds wasm32');
+        var order='', standalone=new WebAssembly.Memory({
+            get initial(){order+='i';return '0';},
+            get maximum(){order+='m';return 1.75;},
+            get shared(){order+='s';return false;}
+        });
+        check(order==='ims' && standalone instanceof WebAssembly.Memory && standalone.buffer instanceof ArrayBuffer,
+            'standalone descriptor and brand');
+        var first=standalone.buffer;
+        check(standalone.grow(1)===0 && standalone.buffer.byteLength===65536,'standalone grows from zero');
+        throws(TypeError,function(){new Uint8Array(first);},'detached initial zero buffer');
+        var last=new Uint8Array(standalone.buffer);
+        last[65535]=29;
+        check(standalone.grow(0)===1 && last.length===0 && new Uint8Array(standalone.buffer)[65535]===29,
+            'standalone zero growth preserves contents and detaches');
+        throws(RangeError,function(){standalone.grow(1);},'standalone declared maximum');
+        throws(TypeError,function(){standalone.grow.call({},1);},'grow brand');
         result='WASM GROW PASS';
     } catch(e) { result='WASM GROW FAIL: '+e; }
     document.title=result;document.getElementById('result').textContent=result;console.log(result);

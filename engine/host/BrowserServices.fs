@@ -541,6 +541,8 @@ module RenderService =
     let translateAt = Browser.RendererBackend.translateAt
     let translateScrollable = Browser.RendererBackend.translateScrollable
     let resolveScroll = Browser.RendererBackend.resolveScroll
+    let resolveForComposition = Browser.RendererBackend.resolveForComposition
+    let prepareRasterImages = Browser.RendererBackend.prepareRasterImages
     /// A web font loaded on a background thread: registered at the next settle.
     let registerWebFont = Browser.FontCache.queueWebFont
     let measureTextForStyle = Browser.TextMetrics.measureTextForStyle

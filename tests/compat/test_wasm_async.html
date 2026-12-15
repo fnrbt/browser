@@ -78,6 +78,17 @@
         check('instantiate(bytes) resolves {module, instance}', result.module instanceof WebAssembly.Module &&
             result.instance.exports.add(40, 2) === 42);
     }));
+    // An import-only module re-exports memory zero.
+    var memoryBytes = new Uint8Array([0,97,115,109,1,0,0,0,2,9,1,1,101,1,109,2,1,1,2,7,5,1,1,109,2,0]);
+    var memory = new WebAssembly.Memory({initial: 1, maximum: 2});
+    steps.push(WebAssembly.instantiate(memoryBytes, {e:{m:memory}}).then(function (result) {
+        check('async memory re-export preserves identity', result.instance.exports.m === memory);
+        return WebAssembly.instantiate(result.module, {e:{m:new WebAssembly.Memory({initial:0})}}).then(function () {
+            check('incompatible async memory import refused', false);
+        }, function (error) {
+            check('async memory import rejects with LinkError', error instanceof WebAssembly.LinkError);
+        });
+    }));
     steps.push(WebAssembly.compile(twoResults).then(function () {
         check('a multi-value module is refused', false);
     }, function (error) {

@@ -23,6 +23,10 @@ let MaxRandomBytes = 65536
 [<Literal>]
 let CookieQuery = 205
 
+/// Classic dedicated workers: construct, post, terminate and take one queued event.
+[<Literal>]
+let DedicatedWorkerQuery = 42
+
 /// A bounded cursor over a reusable chunk. The sink consumes the first count bytes synchronously;
 /// it must not retain the chunk because the next write reuses it.
 type Writer =

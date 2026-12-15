@@ -17,13 +17,25 @@ let private newRecord (kind: string) (target: DomNode) (name: string option) (ns
     Binding.setPrototype (world ()).Realm (JsInterop.ofShared record) (prototypeNamed "MutationRecord")
     record
 
-let rec private notify () =
+let takeRecords (observer: MutationObserverState) : JsValue =
+    let records = observer.Records
+    observer.Records <- []
+    let mutable index = records.Length
+    let array = JsInterop.newArray index
+    for record in records do
+        index <- index - 1
+        JsInterop.setIndex array index (JsInterop.ofShared record)
+    array
+
+/// Snapshot only pending observers, in creation order, before invoking any callbacks.
+/// Each queue stays live until its turn: a callback can add records for a later
+/// observer in this batch, but a newly pending observer waits for the next microtask.
+let private notify () =
     let w = world ()
-    w.MutationMicrotaskQueued <- false
-    let observers = w.MutationObservers
+    let observers = w.PendingMutationObservers |> List.sortWith (fun a b -> a.Sequence - b.Sequence)
+    w.PendingMutationObservers <- []
+    for observer in observers do observer.Pending <- false
     for observer in observers do
-        let records = List.rev observer.Records
-        observer.Records <- []
         for node in observer.TransientNodes do
             match tryNodeState node with
             | Some state ->
@@ -31,33 +43,31 @@ let rec private notify () =
                     state.Observers |> List.filter (fun r -> not (r.Source.IsSome && obj.ReferenceEquals(r.Observer, observer)))
             | None -> ()
         observer.TransientNodes <- []
-        if not records.IsEmpty then
-            let array = JsInterop.newArray records.Length
-            records |> List.iteri (fun i r -> JsInterop.setIndex array i (JsInterop.ofShared r))
+        if not observer.Records.IsEmpty then
             let self = JsInterop.ofShared observer
-            callReporting observer.Callback self [ array; self ] |> ignore
-    w.MutationObservers <-
-        w.MutationObservers |> List.filter (fun o -> not o.Nodes.IsEmpty || not o.Records.IsEmpty)
+            callReporting observer.Callback self [ takeRecords observer; self ] |> ignore
 
-/// "Queue a mutation observer microtask".
-let private queueMicrotask () =
-    let w = world ()
-    if not w.MutationMicrotaskQueued then
-        w.MutationMicrotaskQueued <- true
-        let args = JsInterop.newArray 1
-        JsInterop.setIndex args 0 w.NotifyTask
-        JsInterop.invoke (JsInterop.get w.Realm.Global "queueMicrotask") w.Realm.Global args |> ignore
-
-let createNotifyTask () =
-    JsInterop.export0 "notifyMutationObservers" 0 (fun _ _ ->
+/// Keep the original queueMicrotask, not a replacement installed by page script.
+let createMutationScheduler (realm: Binding.Realm) =
+    let enqueue = JsInterop.get realm.Global "queueMicrotask"
+    let args = JsInterop.newArray 1
+    JsInterop.setIndex args 0 (JsInterop.export0 "notifyMutationObservers" 0 (fun _ _ ->
         notify ()
-        JsInterop.undefined ())
+        JsInterop.undefined ()))
+    fun () -> JsInterop.invoke enqueue realm.Global args |> ignore
+
+let private markPending (w: World) (observer: MutationObserverState) =
+    if not observer.Pending then
+        observer.Pending <- true
+        let pending = w.PendingMutationObservers
+        w.PendingMutationObservers <- observer :: pending
+        if pending.IsEmpty then w.QueueMutationTask ()
 
 /// "Queue a mutation record" of `kind` for `target`.
 let queueRecord (kind: string) (target: DomNode) (name: string option) (ns: string option) (oldValue: string option)
                 (added: DomNode list) (removed: DomNode list) (previous: DomNode option) (next: DomNode option) =
     let w = world ()
-    if not w.MutationObservers.IsEmpty then
+    if w.MutationObserverCount <> 0 then
         // The interested observers, first met first, each with the old value it is given.
         let mutable interested: (MutationObserverState * string option) list = []
         let mutable node = Some target
@@ -86,11 +96,10 @@ let queueRecord (kind: string) (target: DomNode) (name: string option) (ns: stri
                                 interested |> List.map (fun (o, v) -> if obj.ReferenceEquals(o, r.Observer) then (o, oldValue) else (o, v))
             | _ -> ()
             node <- treeParent n
-        if not interested.IsEmpty then
-            for observer, old in List.rev interested do
-                let record = newRecord kind target name ns old added removed previous next
-                observer.Records <- record :: observer.Records
-            queueMicrotask ()
+        for observer, old in interested do
+            let record = newRecord kind target name ns old added removed previous next
+            observer.Records <- record :: observer.Records
+            markPending w observer
 
 /// "Queue a tree mutation record".
 let queueTreeRecord (target: DomNode) (added: DomNode list) (removed: DomNode list) (previous: DomNode option) (next: DomNode option) =
@@ -110,7 +119,7 @@ let attributeIdentity (element: DomNode) (qualified: string) : string * string o
 let fromPrimitive (kind: string) (target: DomNode) (attr: string option) (oldValue: string option)
                   (added: DomNode list) (removed: DomNode list) (previous: DomNode option) (next: DomNode option) =
     let w = world ()
-    if w.Suppress = 0 && not w.MutationObservers.IsEmpty then
+    if w.Suppress = 0 && w.MutationObserverCount <> 0 then
         match attr with
         | Some qualified ->
             let local, ns = attributeIdentity target qualified
@@ -121,7 +130,7 @@ let fromPrimitive (kind: string) (target: DomNode) (attr: string option) (oldVal
 /// parent's inclusive ancestors gets a transient registration on the removed node.
 let addTransientObservers (parent: DomNode) (removed: DomNode list) =
     let w = world ()
-    if not w.MutationObservers.IsEmpty then
+    if w.MutationObserverCount <> 0 then
         let mutable ancestor = Some parent
         while ancestor.IsSome do
             let a = ancestor.Value
@@ -129,12 +138,23 @@ let addTransientObservers (parent: DomNode) (removed: DomNode list) =
             | Some state ->
                 for r in state.Observers do
                     if r.Subtree then
+                        // Further removals in a detached subtree still refer to the
+                        // original registration, so observe() can revoke them all.
+                        let source = defaultArg r.Source r
                         for node in removed do
                             let target = nodeState node
-                            target.Observers <-
-                                target.Observers @ [ { r with Source = Some r } ]
-                            if not (List.exists (fun n -> obj.ReferenceEquals(n, node)) r.Observer.TransientNodes) then
-                                r.Observer.TransientNodes <- node :: r.Observer.TransientNodes
+                            let exists =
+                                target.Observers |> List.exists (fun other ->
+                                    match other.Source with
+                                    | Some s -> obj.ReferenceEquals(s, source)
+                                    | None -> false)
+                            if not exists then
+                                target.Observers <- target.Observers @ [ { source with Source = Some source } ]
+                                let observer = source.Observer
+                                if not (List.exists (fun n -> obj.ReferenceEquals(n, node)) observer.TransientNodes) then
+                                    observer.TransientNodes <- node :: observer.TransientNodes
+                                // Even an attributes-only observer needs the cleanup checkpoint.
+                                markPending w observer
             | None -> ()
             ancestor <- treeParent a
 
@@ -143,18 +163,9 @@ let addTransientObservers (parent: DomNode) (removed: DomNode list) =
 let create (callback: JsValue) : MutationObserverState =
     let w = world ()
     w.NextObserver <- w.NextObserver + 1
-    let observer = { Callback = callback; Sequence = w.NextObserver; Nodes = []; TransientNodes = []; Records = [] }
+    let observer = { Callback = callback; Sequence = w.NextObserver; Pending = false; Nodes = []; TransientNodes = []; Records = [] }
     Binding.setPrototype w.Realm (JsInterop.ofShared observer) (prototypeNamed "MutationObserver")
     observer
-
-let private remember (observer: MutationObserverState) =
-    let w = world ()
-    if not (List.exists (fun o -> obj.ReferenceEquals(o, observer)) w.MutationObservers) then
-        let before, after = w.MutationObservers |> List.partition (fun o -> o.Sequence < observer.Sequence)
-        w.MutationObservers <- before @ (observer :: after)
-
-let private optionMember (options: JsValue) (name: string) =
-    if JsInterop.isNullOrUndefined options then JsInterop.undefined () else JsInterop.get options name
 
 /// A sequence<DOMString> argument: an array or an array-like (iterables other than arrays are
 /// not converted).
@@ -169,19 +180,34 @@ let stringSequence (value: JsValue) : string list =
 
 /// observe(target, options) (DOM §4.3.1).
 let observe (observer: MutationObserverState) (target: DomNode) (options: JsValue) =
-    if not (JsInterop.isNullOrUndefined options) && JsInterop.valueKind options < 6 then
-        Binding.typeError<unit> "Failed to execute 'observe' on 'MutationObserver': The provided value is not of type 'MutationObserverInit'."
-    let present name = not (Binding.isUndefined (optionMember options name))
-    let flag name = JsInterop.toBoolean (optionMember options name)
-    let childList = flag "childList"
-    let mutable attributes = flag "attributes"
-    let mutable characterData = flag "characterData"
-    let subtree = flag "subtree"
-    let attributeOldValue = flag "attributeOldValue"
-    let characterDataOldValue = flag "characterDataOldValue"
-    let filter = if present "attributeFilter" then Some (stringSequence (optionMember options "attributeFilter")) else None
-    if (present "attributeOldValue" || filter.IsSome) && not (present "attributes") then attributes <- true
-    if present "characterDataOldValue" && not (present "characterData") then characterData <- true
+    // WebIDL dictionaries are converted once in lexicographic order. In particular
+    // an explicitly false old-value option still implies observing that kind.
+    let init = Binding.dictionary "MutationObserver" options
+    let read name = Binding.dictionaryValue init name
+    let filterValue = read "attributeFilter"
+    let filter =
+        if Binding.isUndefined filterValue then None
+        else
+            let g = (world ()).Realm.Global
+            let key = JsInterop.get (JsInterop.get g "Symbol") "iterator"
+            let method' = Binding.callMethod (JsInterop.get g "Reflect") "get" [ filterValue; key ]
+            let mutable names = []
+            Binding.forEachSequence filterValue method' (fun item -> names <- Binding.toDOMString item :: names)
+            Some names
+    let oldAttr = read "attributeOldValue"
+    let attributeOldValue = JsInterop.toBoolean oldAttr
+    let attr = read "attributes"
+    let attributes =
+        if Binding.isUndefined attr then filter.IsSome || not (Binding.isUndefined oldAttr)
+        else JsInterop.toBoolean attr
+    let data = read "characterData"
+    let oldData = read "characterDataOldValue"
+    let characterDataOldValue = JsInterop.toBoolean oldData
+    let characterData =
+        if Binding.isUndefined data then not (Binding.isUndefined oldData)
+        else JsInterop.toBoolean data
+    let childList = JsInterop.toBoolean (read "childList")
+    let subtree = JsInterop.toBoolean (read "subtree")
     let fail message =
         Binding.typeError<unit> ("Failed to execute 'observe' on 'MutationObserver': " + message)
     if not (childList || attributes || characterData) then
@@ -216,10 +242,15 @@ let observe (observer: MutationObserverState) (target: DomNode) (options: JsValu
                                   CharacterData = characterData; Subtree = subtree
                                   AttributeOldValue = attributeOldValue; CharacterDataOldValue = characterDataOldValue
                                   AttributeFilter = filter; Source = None } ]
+        if observer.Nodes.IsEmpty then
+            let w = world ()
+            w.MutationObserverCount <- w.MutationObserverCount + 1
         observer.Nodes <- target :: observer.Nodes
-    remember observer
 
 let disconnect (observer: MutationObserverState) =
+    if not observer.Nodes.IsEmpty then
+        let w = world ()
+        w.MutationObserverCount <- w.MutationObserverCount - 1
     for node in observer.Nodes @ observer.TransientNodes do
         match tryNodeState node with
         | Some state -> state.Observers <- state.Observers |> List.filter (fun r -> not (obj.ReferenceEquals(r.Observer, observer)))
@@ -227,13 +258,6 @@ let disconnect (observer: MutationObserverState) =
     observer.Nodes <- []
     observer.TransientNodes <- []
     observer.Records <- []
-
-let takeRecords (observer: MutationObserverState) : JsValue =
-    let records = List.rev observer.Records
-    observer.Records <- []
-    let array = JsInterop.newArray records.Length
-    records |> List.iteri (fun i r -> JsInterop.setIndex array i (JsInterop.ofShared r))
-    array
 
 /// Resize Observer §3.4, sampled at the render update rather than a DOM mutation.
 module Resize =

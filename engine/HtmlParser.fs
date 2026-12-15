@@ -486,8 +486,13 @@ let private nextTreeToken keepScript (state: LexerState) (pending: PendingTokens
         pending.Second <- TEof
         token
 
+// HTML input stream preprocessing precedes tokenization, not entity decoding.
+let private normalizeInput (html: string) =
+    if html.IndexOf('\r') < 0 then html
+    else html.Replace("\r\n", "\n").Replace("\r", "\n")
+
 let private tokenizeResizeArray keepScript input =
-    let state = { Input = input; Pos = 0 }
+    let state = { Input = normalizeInput input; Pos = 0 }
     let pending = { First = TEof; Second = TEof }
     let tokens = ResizeArray<Token>()
     let mutable finished = false
@@ -2390,7 +2395,7 @@ let startMutableDocument (factory: Browser.MutableDom.NodeFactory) (html: string
     document.ownerDocument <- None
     factory.ownerDocument <- Some document
     { Builder = builder
-      Lexer = { Input = html; Pos = 0 }
+      Lexer = { Input = normalizeInput html; Pos = 0 }
       Pending = { First = TEof; Second = TEof }
       FactoryValue = factory
       Lookahead = None
@@ -2474,6 +2479,17 @@ let advanceMutableDocument (state: MutableParseState) : MutableParseStep =
 let resumeMutableDocument (state: MutableParseState) : MutableParseStep =
     if not state.Waiting then invalidOp "No parser-blocking script is pending"
     state.Waiting <- false
+    // Consecutive writes can split a CRLF. Normalize their combined input
+    // without changing the tokenizer's position in the preceding document.
+    match state.WritePosition with
+    | Some finish ->
+        let lexer = state.Lexer
+        let mutable i = lexer.Pos
+        while i < finish && lexer.Input.[i] <> '\r' do i <- i + 1
+        if i < finish then
+            let normalized = normalizeInput (lexer.Input.Substring(i, finish - i))
+            lexer.Input <- lexer.Input.Substring(0, i) + normalized + lexer.Input.Substring(finish)
+    | None -> ()
     state.WritePosition <- None
     advanceMutableDocument state
 

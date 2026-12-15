@@ -2,7 +2,7 @@
 
 **An ordinary page in the typed-VM browser decodes `kimono.avif` with the unmodified `@jsquash/avif` 2.1.1 Wasm binary and JS glue.** The page returned 722 × 1024 pixels; the server received all 2,957,312 RGBA bytes with reference SHA-256 `5e58eb117a175dea0945589e952abd9ccc807a5cc9993306d43acf51d36bb1d6`. No native `<img>` decoder or prepared Wasm artifact is needed. The separate supervised harness still tests the prepared-artifact path.
 
-## Page modules (2026-11-25)
+## Page modules
 
 **A page's WebAssembly is admitted, compiled and run as in other browsers.** One admission path
 (`wasm/Validation.fs`) serves pages and the supervised harness; its limits are the
@@ -21,23 +21,20 @@
 
 Limits of this engine, rejected with a `CompileError` naming them: more than one result (neither
 tier returns several values), control nesting over 10,000 (both tiers compile structured control
-recursively; measured at that depth), an operand stack over 65,536, more than 16 parameters on a
-function crossing the JS boundary (the facade's invocation packet), import parameters other than
-i32 and results other than i32/f64, export parameters other than i32/i64/f64 and results other
-than i32/i64, non-function imports, and `memory.grow` on exported memory. A module that validates
-but does not fit the code generator (a native frame over 1 MiB, more than 1 GiB of native code)
-is a `CompileError` too. Every MVP numeric opcode is admitted.
+recursively; measured at that depth), an operand stack over 65,536, more than 32 parameters on a
+function crossing the JS boundary, and imports other than functions or one unshared wasm32
+memory. A module that validates but does not fit the code generator (a native frame over 1 MiB,
+more than 1 GiB of native code) is a `CompileError` too. Every MVP numeric opcode is admitted.
 
 Runtime: a page entry has no fuel or work bound (a long-running export is a long-running script;
 the document worker's operation deadline still applies). Its call depth is what the entering
 thread's stack holds at the module's largest frame (`Compile.fs` stackDepthAllowance, 2 MiB kept
 for host code, at most 200,000); overflow is a `RangeError`, never a fault. A memory the module
 keeps is an mmap reservation of its maximum (4 GiB without one), committed on first touch; the
-realm charges it against 1 TiB of address space. An exported memory is a JS ArrayBuffer, one Smi
-per byte in the JS heap: the realm's heap budget (192 MiB of backing, about two 384-page memories)
-is the real limit there, and past it instantiation and `grow` are `RangeError`s. Engines reserve
-4 GiB plus guard pages for every memory; that needs an ArrayBuffer backed by raw bytes outside the
-JS heap, which this runtime does not have yet.
+realm charges it against 1 TiB of address space. JS-visible memories use raw ArrayBuffer bytes.
+The realm budgets roughly 384 MiB or half its old space, whichever is smaller, including both
+buffers during growth. Each buffer must be smaller than 256 MiB and fit in the available heap.
+A declared maximum does not guarantee that growth will succeed.
 
 `WebAssembly.compile`, `instantiate(bytes)`, `compileStreaming` and `instantiateStreaming` copy the
 bytes on the page's thread, compile on one process-wide compile thread (units in parallel on the
@@ -193,9 +190,9 @@ Keep ordinary page quotas. Give an isolated job a finite host-owned budget cover
 
    The pinned decoder contains 3,976 untyped `select` instructions. Its original function 199 body, extracted unchanged into a single-function module, failed browser validation before `select` was admitted. The managed browser now matches Node for that body on `0`, `−1`, `INT32_MIN` and `0x12345678`. The native gate separately checks that an unselected operand can trap and that unreachable code cannot hide a concrete type mismatch. This runs a decoder leaf, not the decoder.
 
-5. **Instantiate real state and expose live memory.** Validate globals, segments and indices; initialize per-instance state in Wasm order, with no partially usable exports after failure. Export a genuine `Memory.buffer` shared by native instructions and JS typed arrays/DataView. Ordinary JS raw arrays store Smi bytes; a copied buffer cannot stand in for mutable native memory. Define backing-store ownership, bulk reads/writes, growth, failure and old-view detachment. Retained views must keep their storage alive. **Exit:** JS writes visible to Wasm and vice versa, data segments visible on first call, independent instances, successful and failed growth, correct refreshed views, release on close. Raise budgets only against these ownership and capacity gates.
+5. **Instantiate real state and expose live memory.** Validate globals, segments and indices; initialize per-instance state in Wasm order, with no partially usable exports after failure. Export a genuine `Memory.buffer` shared by native instructions and JS typed arrays/DataView. **Exit:** JS writes visible to Wasm and vice versa, data segments visible on first call, independent instances, successful and failed growth, correct refreshed views, release on close.
 
-   Landed: `647e1d67c1` validates private i32 globals and active data. `d0f938f168` introduced exported memory. `Memory.buffer` is an actual ArrayBuffer; JS and native code read and write the same backing words. Each instance owns independent state, aliases preserve identity, and native calls resolve the current backing after argument coercion. JS `Memory.grow` supports exports within the 384-page and realm backing-store limits, preserves bytes, and detaches the old buffer on success. Standalone `new WebAssembly.Memory(...)` and the native `memory.grow` opcode on exported memory remain unsupported.
+   `new WebAssembly.Memory({initial: 1, maximum: 4})` creates an unshared memory that multiple instances can import. Re-exporting it preserves object identity. Module-defined memories remain independent per instance. JS `grow` and native `memory.grow` preserve existing bytes on success, detach the old buffer and expose the new buffer to all importers. Failed growth leaves existing views usable; JS throws `RangeError` while Wasm returns −1. SharedArrayBuffer-backed memory and memory64 are not supported.
 
    `1584449fb8` adds private Wasm `memory.grow` and dynamic native bounds. Growth returns the old page count; failure returns −1 without changing the size or bytes. Tests cover growth from zero, multiple functions sharing the new bounds, isolated instances, a dropped growth result and the four-page implementation cap. This is distinct from JS `Memory.prototype.grow`, which must detach old views even on successful `grow(0)`.
 

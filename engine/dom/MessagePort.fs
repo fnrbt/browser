@@ -1,7 +1,6 @@
 /// MessagePort (HTML §9.4.4): an event target entangled with another port. A message posted on
 /// one waits in the other's port message queue until that queue is enabled (start(), or
 /// setting onmessage), and is then delivered in a task as a MessageEvent.
-/// The message is not cloned: structuredClone is the identity in this engine too.
 module Browser.DomImpl.MessagePort
 
 open Browser
@@ -17,14 +16,18 @@ let private queueTask (task: unit -> unit) =
     Binding.callWith (JsInterop.get w.Realm.Global "setTimeout") w.Realm.Global [ callback; JsInterop.ofInt 0 ] |> ignore
 
 /// Fires a message event at the port (HTML §9.4.4, the message port post message steps).
-let private deliver (port: MessagePortState) (data: JsValue) =
+let private deliver (port: MessagePortState) (packet: JsValue) =
+    let data = JsInterop.getIndex packet 0
+    let ports = JsInterop.getIndex packet 1
     let init = JsInterop.newObject ()
-    JsInterop.set init "data" data
     JsInterop.set init "origin" (JsInterop.ofString "")
     JsInterop.set init "lastEventId" (JsInterop.ofString "")
     JsInterop.set init "source" (JsInterop.nullValue ())
-    JsInterop.set init "ports" (JsInterop.newArray 0)
+    JsInterop.set init "ports" ports
     let e = Events.construct "MessageEvent" "message" init
+    // Set the actual payload after WebIDL conversion: explicit undefined in the
+    // constructor's init dictionary would otherwise default to null.
+    JsInterop.set e.Fields "data" data
     e.Trusted <- true
     Events.dispatchWith e (ObjectTarget (portTarget port)) None |> ignore
 
@@ -41,13 +44,19 @@ let rec private schedule (port: MessagePortState) =
                 schedule port
             | _ -> ())
 
-/// postMessage(message, transfer) / postMessage(message, options): queued at the entangled
-/// port; nothing happens when this port is not entangled (closed, or its peer closed).
+/// Clone synchronously, even on a disentangled port. A getter can close either
+/// port, and a cloning error must reach the caller without enqueuing a task.
 let postMessage (self: MessagePortState) (args: JsValue) =
-    let data = Binding.arg args 0
+    let data, ports = StructuredClone.cloneMessageWithPorts (Binding.arg args 0) (Binding.arg args 1)
     match self.Peer with
     | Some peer when not self.Closed && not peer.Closed ->
-        peer.Pending <- peer.Pending @ [ data ]
+        let portArray = JsInterop.newArray ports.Length
+        for i in 0 .. ports.Length - 1 do
+            JsInterop.setIndex portArray i ports.[i]
+        let packet = JsInterop.newArray 2
+        JsInterop.setIndex packet 0 data
+        JsInterop.setIndex packet 1 portArray
+        peer.Pending <- peer.Pending @ [ packet ]
         schedule peer
     | _ -> ()
     JsInterop.undefined ()

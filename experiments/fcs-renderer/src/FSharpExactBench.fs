@@ -275,6 +275,9 @@ let setStructuralBench (iterations: int) : int64 =
         acc <- mix acc (int64 (Set.count (Set.difference more other)))
         acc <- mix acc (int64 (Set.count (Set.intersect more other)))
         acc <- mix acc (flag (Set.ofList [ 3; 1; 2 ] = Set.ofList [ 2; 3; 1; 1 ]))
+        let ascending = Set.ofList [ i; i+1; i+2; i+3 ]
+        acc <- mix acc (flag (ascending = Set.ofList [ i+3; i+2; i+1; i ]))
+        acc <- mix acc (flag (ascending = Set.add (i+4) (Set.remove i ascending)))
         acc <- mix acc (flag (Set.isSubset (Set.ofList [ "b"; "a" ]) (Set.ofList [ "c"; "a"; "b" ])))
         let names = Set.ofList [ "pear"; "Apple"; "fig"; "apple"; "fig" ]
         for n in names do
@@ -301,6 +304,11 @@ let mapStructuralBench (iterations: int) : int64 =
         acc <- mix acc (int64 (Map.count byPoint))
         for KeyValue(p, s) in byPoint do
             acc <- mix acc (int64 p.X * 100L + int64 p.Y * 10L + int64 s.Length)
+        let rebuilt = Map.ofList [ (point (i + 4), "e"); (point (i + 3), "d"); (point (i + 2), "c"); (point (i + 1), "b"); (point i, "replaced") ]
+        acc <- mix acc (flag (byPoint = rebuilt))
+        acc <- mix acc (flag (byPoint = Map.add (point i) "replaced" byPoint))
+        acc <- mix acc (flag (byPoint = Map.add (point (i + 4)) "changed" byPoint))
+        acc <- mix acc (flag (byPoint = Map.empty))
         let smaller = Map.remove (point (i + 1)) byPoint
         acc <- mix acc (int64 (Map.count smaller))
         acc <- mix acc (flag (Map.containsKey (point (i + 1)) smaller))

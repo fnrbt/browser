@@ -3514,9 +3514,10 @@ try {
     String(inert.nodeType) + ':' + String(inert.documentElement && inert.documentElement.nodeName) + ':' + String(inert.body && inert.body.nodeName),
     String(inertSpan && inertSpan.textContent) + ':' + String(inertText && inertText.nodeValue),
     typeof CharacterData + ':' + typeof CharacterData.prototype + ':' + typeof CDATASection + ':' + typeof CDATASection.prototype + ':' + typeof ProcessingInstruction + ':' + typeof ProcessingInstruction.prototype,
-    typeof Window + ':' + typeof Window.prototype + ':' + String(window instanceof Window) + ':' + typeof Window.prototype.addEventListener
+    typeof Window + ':' + typeof Window.prototype + ':' + String(window instanceof Window) + ':' + typeof Window.prototype.addEventListener,
+    typeof TreeWalker + ':' + typeof TreeWalker.prototype.nextNode + ':' + String(all instanceof TreeWalker)
   ].join('|');
-  var expected = '-1|function|function|3:A|1:SPAN|true|A:B:null|SPAN:null|1|true|9:HTML:BODY|I:I|function:object:function:object:function:object|function:object:true:function';
+  var expected = '-1|function|function|3:A|1:SPAN|true|A:B:null|SPAN:null|1|true|9:HTML:BODY|I:I|function:object:function:object:function:object|function:object:true:function|function:function:true';
   __browserTestReport(2311, out === expected, 'expected ' + expected + ', got ' + out);
 } catch (e) {
   __browserTestReport(2311, false, 'error=' + (e && e.name) + ':' + (e && e.message));
@@ -9752,7 +9753,9 @@ let private testNetworkRequestResponseSurfaceOnly () =
         networkStep = 'after-header-methods';
         var req = new Request('__PAYLOAD_URL__', {method:'POST', headers:h, body:'payload', credentials:'include'});
         var reqClone = req.clone();
-        var reqOverride = new Request(req, {method:'GET', headers:{'X-Next':'C'}});
+        var rejectedBody = false;
+        try { new Request(req, {method:'GET'}); } catch (e) { rejectedBody = e instanceof TypeError; }
+        var reqOverride = new Request(req, {method:'PUT', headers:{'X-Next':'C'}});
         networkStep = 'after-requests';
         var constructors = [
           h.has('content-type'),
@@ -9766,12 +9769,13 @@ let private testNetworkRequestResponseSurfaceOnly () =
           reqClone.url === req.url,
           reqClone.method,
           reqOverride.method,
+          rejectedBody,
           reqOverride.headers.has('x-next'),
           reqOverride.headers.get('x-next'),
           headerMapType + ':' + String(Object.prototype.hasOwnProperty.call(h, '__headersMap')) + ':' + h.get('content-type')
         ].join('|');
         networkStep = 'after-constructors';
-        var expected = 'true|application/json|false|x-test=B,content-type=application/json|POST|include|application/json|payload|true|POST|GET|true|C|undefined:true:application/json';
+        var expected = 'true|application/json|false|x-test=A, B,content-type=application/json|POST|include|application/json|payload|true|POST|PUT|true|true|C|undefined:true:application/json';
         __browserTestReport(1104, constructors === expected, 'started=' + networkStarted + ' step=' + networkStep + ' constructors=' + constructors);
         } catch (e) {
           __browserTestReport(1104, false, 'step=' + networkStep + ' ctor=' + typeof Headers + ' proto=' + (Headers ? typeof Headers.prototype : 'missing') + ' protoAppend=' + (Headers && Headers.prototype ? typeof Headers.prototype.append : 'missing') + ' h=' + typeof h + ' append=' + headerAppendType + ' map=' + headerMapType + ' isCtor=' + (h === Headers) + ' error=' + (e && e.name) + ':' + (e && e.message));
@@ -10226,6 +10230,35 @@ let private testDevToolsConsoleScroll () =
         let remaining = countColor back 0 300 600 200 color 15
         hidden = 0 && revealed > 50 && leaked = 0 && remaining = 0,
         sprintf "red pixels before=%d, at bottom=%d, above the panel=%d, after scrolling back=%d" hidden revealed leaked remaining)
+
+let private testPerformanceNavigation () =
+    test "PerformanceNavigation distinguishes reload and traversal before page scripts" (fun () ->
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let html = """<!doctype html><script>
+            const n = performance.navigation;
+            history.replaceState(null, '', '#state');
+            n.type = 99;
+            window.addEventListener('load', () => {
+                if (n === performance.navigation && n instanceof PerformanceNavigation &&
+                    n.TYPE_NAVIGATE === 0 && n.TYPE_RELOAD === 1 && n.TYPE_BACK_FORWARD === 2 &&
+                    n.TYPE_RESERVED === 255 && n.redirectCount === 0 && n.toJSON().type === n.type)
+                    document.title = String(n.type);
+            });
+        </script>"""
+        for path in [ "/a"; "/b" ] do
+            server.AddHandler(path, fun ctx ->
+                ctx.Response.ContentType <- "text/html"
+                ctx.Response.Close(System.Text.Encoding.UTF8.GetBytes html, false))
+        server.Start()
+        let state = TestHelpers.createBlankBrowser 400 300
+        let observe action =
+            action ()
+            App.BrowserApp.TestHelpers.settleVm state
+            (TestHelpers.getActiveTab state).VmTitle
+        let openPage path () = state.Callbacks.OnNavigate (server.BaseUrl + path)
+        let titles = [ observe (openPage "/a"); observe state.Callbacks.OnReload; observe (openPage "/b")
+                       observe state.Callbacks.OnBack; observe state.Callbacks.OnForward ]
+        titles = ["0"; "1"; "0"; "2"; "2"], sprintf "navigation types: %A" titles)
 
 let private testHttpErrorDocumentNavigation () =
     test "HTTP error document navigation preserves body and status" (fun () ->
@@ -10927,6 +10960,7 @@ let runAll () =
     testTabStripButtons()
     testToolbarControls()
     testKeyboardAltNavigation()
+    testPerformanceNavigation()
     testHttpErrorDocumentNavigation()
 
     printfn ""
@@ -11036,6 +11070,7 @@ let runChromeShellOnly () =
     testDevToolsConsoleEntries()
     testDevToolsConsoleScroll()
     testDevToolsNetworkEntries()
+    testPerformanceNavigation()
     testHttpErrorDocumentNavigation()
     testContextMenuRightClick()
     testContextMenuDismissOnClick()

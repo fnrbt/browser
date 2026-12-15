@@ -226,48 +226,64 @@ let private saveBookmarks (engine: StorageEngine) =
         |> Seq.toArray
     File.WriteAllLines(bmPath, lines)
 
-/// Save localStorage to disk.
+/// DOMStrings can contain newlines and unmatched surrogates. Store their UTF-16 code
+/// units directly, not through a line reader or a Unicode scalar encoder.
 let private saveLocalStorage (engine: StorageEngine) (origin: string) (store: LocalStorage) =
     let dir = Path.Combine(engine.BaseDir, hashOrigin origin)
     ensureDir dir
     let path = Path.Combine(dir, "_localstorage.dat")
-    let lines =
-        BPlusTree.toSeq store.Tree
-        |> Seq.map (fun (k, v) ->
-            // Encode key-value as length-prefixed pairs
-            sprintf "%d:%s%d:%s" k.Length k v.Length v)
-        |> Seq.toArray
-    File.WriteAllLines(path, lines)
+    let temporary = Path.Combine(dir, Path.GetRandomFileName())
+    let write () =
+        use file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+        use writer = new BinaryWriter(file)
+        let put (s: string) =
+            writer.Write(s.Length)
+            file.Write(Runtime.InteropServices.MemoryMarshal.AsBytes(s.AsSpan()))
+        writer.Write(0xffuy)
+        for k, v in BPlusTree.toSeq store.Tree do
+            put k
+            put v
+    try
+        write ()
+        File.Move(temporary, path, true)
+    finally
+        File.Delete temporary
 
-/// Load localStorage from disk.
 let private loadLocalStorage (engine: StorageEngine) (origin: string) : LocalStorage =
-    let dir = Path.Combine(engine.BaseDir, hashOrigin origin)
-    let path = Path.Combine(dir, "_localstorage.dat")
-    if File.Exists(path) then
-        try
-            let lines = File.ReadAllLines(path)
-            let mutable store = createLocalStorage origin
-            for line in lines do
-                // Parse length-prefixed format: "keyLen:keyvalueLen:value"
-                let colonIdx = line.IndexOf(':')
-                if colonIdx > 0 then
-                    match Int32.TryParse(line.Substring(0, colonIdx)) with
-                    | true, keyLen ->
-                        let keyStart = colonIdx + 1
-                        if keyStart + keyLen <= line.Length then
-                            let key = line.Substring(keyStart, keyLen)
-                            let rest = line.Substring(keyStart + keyLen)
-                            let colonIdx2 = rest.IndexOf(':')
-                            if colonIdx2 > 0 then
-                                match Int32.TryParse(rest.Substring(0, colonIdx2)) with
-                                | true, _valLen ->
-                                    let value = rest.Substring(colonIdx2 + 1)
-                                    store <- localSet store key value
-                                | _ -> ()
-                    | _ -> ()
-            store
-        with _ -> createLocalStorage origin
-    else createLocalStorage origin
+    let path = Path.Combine(engine.BaseDir, hashOrigin origin, "_localstorage.dat")
+    let mutable store = createLocalStorage origin
+    if File.Exists path then
+        use file = File.OpenRead path
+        if file.ReadByte() = 0xff then
+            use reader = new BinaryReader(file)
+            let get () =
+                let n = reader.ReadInt32()
+                if n < 0 || int64 n > (file.Length - file.Position) / 2L then
+                    raise (EndOfStreamException("Invalid localStorage string length"))
+                String.Create(n, file, Buffers.SpanAction<char, FileStream>(fun chars source ->
+                    source.ReadExactly(Runtime.InteropServices.MemoryMarshal.AsBytes(chars))))
+            while file.Position < file.Length do
+                let key = get ()
+                store <- localSet store key (get ())
+        else
+            // Existing profiles used UTF-8 "keyLen:keyvalueLen:value" records.
+            file.Position <- 0L
+            use reader = new StreamReader(file)
+            let text = reader.ReadToEnd()
+            let mutable pos = 0
+            let get () =
+                let colon = text.IndexOf(':', pos)
+                if colon < 0 then raise (InvalidDataException("Missing localStorage field length"))
+                match Int32.TryParse(text.AsSpan(pos, colon - pos)) with
+                | true, n when n >= 0 && n <= text.Length - colon - 1 ->
+                    pos <- colon + 1 + n
+                    text.Substring(colon + 1, n)
+                | _ -> raise (InvalidDataException("Invalid localStorage field length"))
+            while pos < text.Length do
+                let key = get ()
+                store <- localSet store key (get ())
+                while pos < text.Length && (text.[pos] = '\r' || text.[pos] = '\n') do pos <- pos + 1
+    store
 
 // =========================================================================
 // Public API
@@ -284,8 +300,8 @@ let getLocalStorage (engine: StorageEngine) (origin: string) : LocalStorage =
 
 /// Update localStorage for an origin and persist.
 let setLocalStorage (engine: StorageEngine) (origin: string) (store: LocalStorage) =
-    engine.LocalStores <- Map.add origin store engine.LocalStores
     saveLocalStorage engine origin store
+    engine.LocalStores <- Map.add origin store engine.LocalStores
 
 /// Get the cookie jar.
 let getCookieJar (engine: StorageEngine) : CookieJar =

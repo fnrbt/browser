@@ -9,6 +9,59 @@ open Browser.DrawOp
 // Module abbreviation to avoid name conflicts with DrawOp's Color, FillRule, Filter, etc.
 module R = Rbt.Renderer.Types
 
+// A 1:1 smooth DrawImage is almost a Blit, but the renderer normalizes pixel
+// centres and then multiplies back. A one-ulp miss can truncate a channel by
+// one. Keep those samples, including their alpha, exactly as Raster draws them.
+let private sampleCanvas (src: R.Framebuffer) =
+    let coordinate size i = (float i + 0.5) / float size * float size - 0.5
+    let exact size =
+        let mutable i = 0
+        while i < size && coordinate size i = float i do i <- i + 1
+        i = size
+    if exact src.W && exact src.H then src
+    else
+        let xs = Array.init src.W (coordinate src.W)
+        let pixels = System.GC.AllocateUninitializedArray<uint32>(src.W * src.H)
+        let original = src.Px.Span
+        for y = 0 to src.H - 1 do
+            let row = y * src.W
+            let v = coordinate src.H y
+            for x = 0 to src.W - 1 do
+                let u = xs.[x]
+                pixels.[row + x] <-
+                    if u = float x && v = float y then original.[row + x]
+                    else Rbt.Renderer.Raster.sampleBilinear src u v
+        R.Framebuffer.ofArray pixels src.W src.H
+
+// CanvasRaster publishes immutable snapshots. Sample lazily, after culling,
+// and never change the pixels retained for readback or subsequent draws.
+let private canvasSamples = ConditionalWeakTable<R.Framebuffer, Lazy<R.Framebuffer>>()
+
+let internal registerCanvasFrame (frame: R.Framebuffer) =
+    canvasSamples.GetValue(frame, fun src -> lazy (sampleCanvas src)) |> ignore
+    frame
+
+// Blit transforms the origin, not the size, and truncates its position. Only
+// substitute at the final device transform, leaving groups and effects intact.
+let prepareRasterImages (m: R.Matrix3x2) (commands: Rbt.Renderer.Cmd list) =
+    let integral (x: float) = float (int x) = x
+    let tryCanvas = function
+        | Rbt.Renderer.Cmd.DrawImage(src, region, dst, true)
+            when region.Pos.X = 0.0<R.px> && region.Pos.Y = 0.0<R.px>
+                 && float region.Size.X = float src.W && float region.Size.Y = float src.H
+                 && dst.Size = region.Size && integral (float dst.Pos.X) && integral (float dst.Pos.Y) ->
+            match canvasSamples.TryGetValue src with
+            | true, samples -> ValueSome (struct (samples, dst.Pos))
+            | _ -> ValueNone
+        | _ -> ValueNone
+    if m.M11 = 1.0 && m.M22 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0
+       && integral m.DX && integral m.DY && List.exists (tryCanvas >> ValueOption.isSome) commands then
+        commands |> List.map (fun cmd ->
+            match tryCanvas cmd with
+            | ValueSome (struct (samples, pos)) -> Rbt.Renderer.Cmd.Blit(samples.Value, pos, 1.0)
+            | ValueNone -> cmd)
+    else commands
+
 let private reducedImageCache =
     ConditionalWeakTable<R.Framebuffer, ConcurrentDictionary<struct (int * int * int * int * int * int), R.Framebuffer * R.Rect>>()
 
@@ -403,7 +456,8 @@ let rec private resolveNodes (scrollX: float) (scrollY: float) (nodes: ScrollNod
                 out.Add(Rbt.Renderer.Cmd.Filtered(filters, childCmds))
     List.ofSeq out
 
-let resolveScroll (scrollX: float) (scrollY: float) (scrollable: ScrollableCmds) : Rbt.Renderer.Cmd list =
+/// Resolve layers without assuming the transform a composing parent will apply.
+let resolveForComposition (scrollX: float) (scrollY: float) (scrollable: ScrollableCmds) : Rbt.Renderer.Cmd list =
     if not scrollable.HasScrollLayers then
         match scrollable.Nodes with
         | [] -> []
@@ -411,6 +465,11 @@ let resolveScroll (scrollX: float) (scrollY: float) (scrollable: ScrollableCmds)
         | nodes -> resolveNodes scrollX scrollY nodes
     else
         resolveNodes scrollX scrollY scrollable.Nodes
+
+/// A standalone, unzoomed viewport translated by the requested scroll.
+let resolveScroll (scrollX: float) (scrollY: float) (scrollable: ScrollableCmds) =
+    resolveForComposition scrollX scrollY scrollable
+    |> prepareRasterImages (R.Matrix3x2.translate (-scrollX) (-scrollY))
 
 type private CmdBuffer =
     { StaticBuf: ResizeArray<Rbt.Renderer.Cmd>
@@ -924,7 +983,7 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
     { Nodes = nodes; HasScrollLayers = cmds.HasDynamic }
 
 and translateAt (scrollX: float) (scrollY: float) (ops: DrawOp list) : Rbt.Renderer.Cmd list =
-    translateScrollable ops |> resolveScroll scrollX scrollY
+    translateScrollable ops |> resolveForComposition scrollX scrollY
 
 and translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
     translateAt 0.0 0.0 ops

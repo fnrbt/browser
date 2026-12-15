@@ -90,6 +90,8 @@ type DomRectReadOnlyState = { mutable Rect: DamageTracker.Rect }
 type MutationObserverState = {
     Callback: JsValue
     Sequence: int
+    /// In the world's pending set, even if takeRecords() has emptied the queue.
+    mutable Pending: bool
     /// Nodes it is registered on.
     mutable Nodes: DomNode list
     /// Nodes holding a transient registration of it (removed from a subtree it observes).
@@ -266,6 +268,7 @@ type EventState = {
     mutable StopImmediate: bool
     mutable Canceled: bool
     mutable InPassiveListener: bool
+    mutable Initialized: bool
     mutable Dispatching: bool
     mutable Trusted: bool
     TimeStamp: float
@@ -331,14 +334,15 @@ type World = {
     Ctx: VmDom.Context
     Realm: Binding.Realm
     // Mutation observers (DOM §4.3).
-    mutable MutationObservers: MutationObserverState list
+    mutable PendingMutationObservers: MutationObserverState list
     mutable NextObserver: int
-    mutable MutationMicrotaskQueued: bool
+    /// Skip the ancestor walk when there are no registrations, without keeping
+    /// every observed subtree alive from the world.
+    mutable MutationObserverCount: int
+    QueueMutationTask: unit -> unit
     /// Primitive mutations made while this is positive queue no records of their own: the
     /// algorithm that made them queues the record the specification asks for.
     mutable Suppress: int
-    /// The task that notifies mutation observers.
-    mutable NotifyTask: JsValue
     mutable ResizeObservers: ResizeObserverState list
     mutable NextResizeObserver: int
     mutable ResizeSample: (IncrementalLayout.MLayoutBox * float) option
@@ -357,6 +361,7 @@ type World = {
     mutable Prototypes: (string * JsValue) list
     mutable CollectionTraps: JsValue
     mutable CssRuleListTraps: JsValue
+    mutable AdoptedSheetTraps: JsValue
     /// The key under which a collection proxy answers its own state (a symbol of this world).
     mutable CollectionKey: JsValue
     /// What a protected call returns when the callee threw (after reporting it).
@@ -373,9 +378,11 @@ type World = {
     /// The key under which an object of the QuoteLang surface keeps its TargetState.
     mutable TargetKey: JsValue
     mutable EventTargetPrototype: JsValue
+    InvokeObjectListener: JsValue
     /// The constructors of the event interfaces, for the events the host fires.
     mutable EventConstructors: (string * JsValue) list
     mutable Performance: JsValue
+    mutable NavigationTimingEntry: JsValue
     /// Set while an exception is reported (an error in an error handler is not reported again).
     mutable ReportingError: bool
     /// A function that returns undefined (what a call whose exception is dropped returns).

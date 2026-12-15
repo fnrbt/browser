@@ -113,11 +113,32 @@ type Realm(serial: int) =
     let moduleLimit = 1024
     let modules = ResizeArray<CompiledModule>()
     let instanceLimit = 1024
-    let instances = ResizeArray<struct (ValidatedInstance * bool)>()
+    // Memory handles are independent of instance handles. A standalone memory
+    // or an instance-defined export is charged once, regardless of its importers.
+    let memoryLimit = 1024
+    let memories = ResizeArray<BorrowedMemory>()
+    let sharedHandles = Collections.Generic.Dictionary<int, int>()
+    let instances = ResizeArray<struct (ValidatedInstance * bool * int)>()
+
+    let createSharedMemoryFromRegistry (initial: int) (maximum: int) : struct (int * BorrowedMemory) =
+        let initBytes = int64 initial <<< 16
+        let maxBytes = int64 maximum <<< 16
+        let struct (handleId, _, _) = Js.Runtime.SharedBuffer.SharedBufferRegistry.create initBytes maxBytes false true
+        try
+            match Js.Runtime.SharedBuffer.SharedBufferRegistry.getDescriptor handleId with
+            | None -> invalidOp "Missing SharedBufferDescriptor"
+            | Some d ->
+                let limits : WasmEngine.Ast.MemType = { Min = initial; Max = Some maximum; Shared = true }
+                let mem = BorrowedMemory.FromSharedDescriptor(limits, d.Fd, d.BasePtr, d.LengthPtr, d.DataPtr, false)
+                struct (handleId, mem)
+        with _ ->
+            Js.Runtime.SharedBuffer.SharedBufferRegistry.release handleId
+            reraise ()
     // The native instance keeps this relay, never a JS value. An export binds it
     // only while Invoke is on the stack; nested entries restore the outer call.
     let mutable dispatchImport : int -> int64[] -> int64 = fun _ _ -> invalidOp "No active Wasm import call"
     let import index args = dispatchImport index args
+    let externalTable callbackIndex args = dispatchImport (-(callbackIndex + 2)) args
     let mutable lastResult = 0L
     let mutable disposed = false
     let jobs = Collections.Generic.Dictionary<int, CompileJob>()
@@ -142,8 +163,7 @@ type Realm(serial: int) =
     let backingCost (length: int64) =
         int64 Layout.BlockData + length
     // Include the complete staged replacement alongside the current backing.
-    // At default geometry (oldSpaceSize = 948 MiB) this permits 64 MiB (1024-page,
-    // 256 MiB tagged-Smi) linear memories while fitsHeap still bounds actual usage.
+    // The ArrayBuffer byte length must also be representable as a JS Smi.
     let oldSpaceSize = Ctx.readCtx64 (int Js.IR.RuntimeContextLayout.GcOldSpaceSize)
     let linearBudget = min (384L * 1024L * 1024L + 1024L) (oldSpaceSize / 2L)
     let mutable chargedBytes = 0L
@@ -156,7 +176,7 @@ type Realm(serial: int) =
             let oldFree = oldSpaceSize - (Ctx.readCtx64 (int Ctx.ContextOffsets.OldAllocPtr) - oldBase)
             cost <= oldFree - Ctx.readCtx64 (int Ctx.ContextOffsets.YoungSize)
         if cost < 0L || cost > linearBudget - chargedBytes || pending.Count >= instanceLimit
-           || (jsBacked && not (fitsHeap ())) then false
+           || (jsBacked && (cost > backingCost 268435455L || not (fitsHeap ()))) then false
         else
             pending.Add(struct (key, cost))
             chargedBytes <- chargedBytes + cost
@@ -170,9 +190,11 @@ type Realm(serial: int) =
     // LinearMemory) that costs address space, not JS heap: its whole capacity,
     // up to 4 GiB, is charged against the realm's address space instead.
     let initialCost (compiled: CompiledModule) =
-        match compiled.ExportedMemoryBytes with
-        | ValueSome n -> backingCost n
-        | ValueNone -> 0L
+        if compiled.IsSharedMemory then 0L
+        else
+            match compiled.DefinedExportMemory with
+            | Some limits -> backingCost (int64 limits.Min <<< 16)
+            | None -> 0L
     let addressSpaceBudget = 1L <<< 40 // 1 TiB, as V8 bounds its Wasm memory reservations
     let mutable reservedAddressSpace = 0L
 
@@ -259,14 +281,96 @@ type Realm(serial: int) =
         selectedEntry <- index
         0
 
+    member internal _.ReserveStandalone(pages: int) =
+        not disposed && memories.Count < memoryLimit && uint pages <= uint MaxMemoryPages
+        && reserve 0 (backingCost (int64 pages <<< 16)) true
+
+    member internal _.CreateStandalone(length: int, maximum: int) =
+        if disposed || memories.Count >= memoryLimit || not (isPending 0 (backingCost (int64 length))) then -1
+        else
+            let limits : WasmEngine.Ast.MemType =
+                { Min = length >>> 16; Max = (if maximum = -1 then None else Some maximum); Shared = false }
+            memories.Add(new BorrowedMemory(limits))
+            commitReservation 0L
+            memories.Count
+
+    member internal _.CreateSharedStandalone(initial: int, maximum: int) =
+        if disposed || memories.Count >= memoryLimit
+           || uint initial > uint MaxMemoryPages
+           || uint maximum > uint MaxMemoryPages
+           || initial > maximum then -1
+        else
+            let created =
+                try Some (createSharedMemoryFromRegistry initial maximum)
+                with _ -> None
+            match created with
+            | None -> -1
+            | Some struct (handleId, mem) ->
+                memories.Add mem
+                sharedHandles.[memories.Count] <- handleId
+                memories.Count
+
+    member internal _.AdoptSharedMemory(handleId: int, maxPages: int) =
+        if disposed || memories.Count >= memoryLimit || uint maxPages > uint MaxMemoryPages then -1
+        else
+            match Js.Runtime.SharedBuffer.SharedBufferRegistry.getDescriptor handleId with
+            | None -> -1
+            | Some d ->
+                let expectedMaxBytes = int64 maxPages <<< 16
+                if d.MaxByteLength <> expectedMaxBytes || (d.Flags &&& Js.Runtime.SharedBuffer.FlagWasm) = 0L then -1
+                else
+                    let curBytes = Js.Runtime.SharedBuffer.atomicLoad d.LengthPtr 8
+                    let curPages = int (curBytes >>> 16)
+                    if curPages < 0 || curPages > maxPages then -1
+                    else
+                        Js.Runtime.SharedBuffer.SharedBufferRegistry.retain handleId
+                        try
+                            let limits : WasmEngine.Ast.MemType = { Min = curPages; Max = Some maxPages; Shared = true }
+                            let mem = BorrowedMemory.FromSharedDescriptor(limits, d.Fd, d.BasePtr, d.LengthPtr, d.DataPtr, false)
+                            memories.Add mem
+                            sharedHandles.[memories.Count] <- handleId
+                            memories.Count
+                        with _ ->
+                            Js.Runtime.SharedBuffer.SharedBufferRegistry.release handleId
+                            -1
+
+    member internal _.GrowShared(id: int, deltaPages: int) =
+        if disposed || id <= 0 || id > memories.Count then -1
+        else
+            let mem = memories.[id - 1]
+            if not mem.Shared then -1 else mem.GrowShared(deltaPages)
+
+    member internal _.SharedMemoryField(id: int, field: int) =
+        if disposed || id <= 0 || id > memories.Count then -1
+        else
+            let mem = memories.[id - 1]
+            match field with
+            | 0 -> int (mem.ByteLength >>> 16)
+            | 1 -> if mem.Shared then 1 else 0
+            | 2 -> mem.MaxPages
+            | 3 -> mem.SharedMemfd
+            | 4 ->
+                match sharedHandles.TryGetValue id with
+                | true, h -> h
+                | false, _ -> -1
+            | _ -> -1
+
+    member internal _.TrySharedMemory(id: int) : BorrowedMemory option =
+        if disposed || id <= 0 || id > memories.Count then None
+        else
+            let mem = memories.[id - 1]
+            if mem.Shared then Some mem else None
+
     member _.ReserveInstanceMemory(id: int) =
         if disposed || id <= 0 || id > modules.Count || instances.Count >= instanceLimit then -2
         else
             let compiled = modules.[id - 1]
-            if compiled.ExportedMemoryBytes |> ValueOption.exists (fun n -> n > int64 Int32.MaxValue) then -2
-            elif compiled.ExportedMemoryBytes.IsNone && compiled.OwnedMemoryBytes > addressSpaceBudget - reservedAddressSpace then -2
-            elif reserve id (initialCost compiled) compiled.ExportedMemoryBytes.IsSome then
-                compiled.ExportedMemoryBytes |> ValueOption.map int |> ValueOption.defaultValue -1
+            if compiled.DefinedExportMemory.IsSome && memories.Count >= memoryLimit then -2
+            elif compiled.DefinedExportMemory.IsNone && compiled.OwnedMemoryBytes > addressSpaceBudget - reservedAddressSpace then -2
+            elif reserve id (initialCost compiled) (compiled.DefinedExportMemory.IsSome && not compiled.IsSharedMemory) then
+                match compiled.DefinedExportMemory with
+                | Some limits -> limits.Min <<< 16
+                | None -> -1
             else -2
 
     member _.EndMemoryReservation() =
@@ -275,27 +379,54 @@ type Realm(serial: int) =
         pending.RemoveAt index
         chargedBytes <- chargedBytes - cost
 
-    member _.Instantiate(id: int, backing: struct (nativeint * int) voption) =
+    member _.Instantiate(id: int, memoryId: int, backing: struct (nativeint * int) voption) =
         if disposed || id <= 0 || id > modules.Count || instances.Count >= instanceLimit then 0
         else
             let compiled = modules.[id - 1]
-            if not (isPending id (initialCost compiled)) || compiled.ExportedMemoryBytes.IsSome <> backing.IsSome then 0
+            let fresh = compiled.DefinedExportMemory.IsSome
+            if not (isPending id (initialCost compiled)) || compiled.ImportedMemory.IsSome <> (memoryId > 0)
+               || (fresh || memoryId > 0) <> backing.IsSome then 0
+            elif fresh && memories.Count >= memoryLimit then -3
             else
-                let hasCallback = compiled.ImportCount <> 0 || compiled.UsesExportedMemoryGrow
+                let hasCallback = compiled.FunctionImportCount <> 0 || compiled.UsesHostMemoryGrow
+                let mutable freshSharedHandleId = -1
                 let instance =
                     try
                         Some(
-                            match backing with
-                            | ValueSome(struct (words, length)) when hasCallback -> compiled.Instantiate(words, length, import)
-                            | ValueSome(struct (words, length)) -> compiled.Instantiate(words, length)
-                            | ValueNone when hasCallback -> compiled.Instantiate(import)
-                            | ValueNone -> compiled.Instantiate())
+                            if compiled.IsSharedMemory && fresh then
+                                let limits = compiled.DefinedExportMemory.Value
+                                let struct (handleId, mem) = createSharedMemoryFromRegistry limits.Min (defaultArg limits.Max MaxMemoryPages)
+                                try
+                                    let callback = if hasCallback then Some import else None
+                                    let inst = compiled.Instantiate(mem, ?callback = callback, externalCallback = externalTable)
+                                    freshSharedHandleId <- handleId
+                                    inst
+                                with _ ->
+                                    (mem :> IDisposable).Dispose()
+                                    Js.Runtime.SharedBuffer.SharedBufferRegistry.release handleId
+                                    reraise()
+                            elif compiled.IsSharedMemory && memoryId > 0 then
+                                let mem = memories.[memoryId - 1]
+                                let callback = if hasCallback then Some import else None
+                                compiled.Instantiate(mem, ?callback = callback, externalCallback = externalTable)
+                            else
+                                match backing with
+                                | ValueSome(struct (words, length)) ->
+                                    let memory = if fresh then None else Some memories.[memoryId - 1]
+                                    let callback = if hasCallback then Some import else None
+                                    compiled.Instantiate(words, length, ?callback = callback, ?importedMemory = memory, externalCallback = externalTable)
+                                | ValueNone when hasCallback -> compiled.Instantiate(Some import, Some externalTable)
+                                | ValueNone -> compiled.Instantiate(None, Some externalTable))
                     with :? OutOfMemoryException -> None
                 // -3: the system refused the memory reservation (a RangeError in JS).
                 match instance with
                 | None -> -3
                 | Some instance ->
-                    instances.Add(struct (instance, hasCallback))
+                    if fresh then
+                        memories.Add instance.BorrowedMemory.Value
+                        if freshSharedHandleId > 0 then sharedHandles.[memories.Count] <- freshSharedHandleId
+                    let owner = if fresh then memories.Count else memoryId
+                    instances.Add(struct (instance, hasCallback, owner))
                     if backing.IsNone then reservedAddressSpace <- reservedAddressSpace + compiled.OwnedMemoryBytes
                     commitReservation 0L
                     instances.Count
@@ -305,31 +436,67 @@ type Realm(serial: int) =
         instances.[id - 1]
 
     member internal this.BorrowedInstance(id: int) =
-        let struct (instance, _) = this.Instance id
+        let struct (instance, _, _) = this.Instance id
         instance
 
-    member internal this.ReserveGrowth(id, deltaPages) =
-        let pages = (this.BorrowedInstance id).BorrowedGrowTarget(deltaPages)
+    member internal this.InstanceMemoryId(id: int) =
+        let struct (_, _, memoryId) = this.Instance id
+        memoryId
+
+    member internal _.ReserveGrowth(id, deltaPages) =
+        let pages = memories.[id - 1].GrowTarget(deltaPages)
         if pages >= 0 && reserve (-id) (backingCost (int64 pages * 65536L)) true then pages else -1
 
-    member internal this.ReplaceMemory(id, oldWords, oldLength, newWords, newLength) =
+    member internal _.ReplaceMemory(id, oldWords, oldLength, newWords, newLength) =
         if newLength < oldLength || oldLength < 0 || not (isPending (-id) (backingCost (int64 newLength))) then -1
         else
-            let result = (this.BorrowedInstance id).ReplaceBorrowedMemory(oldWords, oldLength, newWords, newLength)
+            let result = memories.[id - 1].Replace(oldWords, oldLength, newWords, newLength)
             if result >= 0 then commitReservation (backingCost (int64 oldLength))
             result
 
     member internal this.HasImports(id: int) =
-        let struct (_, hasImports) = this.Instance id
-        hasImports
+        let struct (instance, hasImports, _) = this.Instance id
+        hasImports || instance.HasExternalTable
+
+    member internal this.TableSet(id: int, target: int) =
+        let instance = this.BorrowedInstance id
+        if target >= -1 then instance.TableSetLocal(selectedEntry, target)
+        else instance.TableSetExternal(selectedEntry, -target - 2)
+
+    member internal this.RegisterExternalTableFunction(id: int, text: string) =
+        if disposed || id <= 0 || id > instances.Count || text.Length < 4 then -1
+        else
+            let callbackIndex = int text.[0] ||| (int text.[1] <<< 16)
+            let resKind =
+                match int text.[2] with
+                | 0 -> ValueSome ValueNone
+                | 1 -> ValueSome (ValueSome WasmEngine.Ast.I32)
+                | 2 -> ValueSome (ValueSome WasmEngine.Ast.F64)
+                | 3 -> ValueSome (ValueSome WasmEngine.Ast.I64)
+                | 4 -> ValueSome (ValueSome WasmEngine.Ast.F32)
+                | _ -> ValueNone
+            let arity = int text.[3]
+            if callbackIndex < 0 || resKind.IsNone || arity < 0 || arity > 32 || text.Length <> 4 + arity then -1
+            else
+                let mutable ok = true
+                let paramTypes = Array.zeroCreate<WasmEngine.Ast.ValType> arity
+                for i = 0 to arity - 1 do
+                    match int text.[4 + i] with
+                    | 0 -> paramTypes.[i] <- WasmEngine.Ast.I32
+                    | 1 -> paramTypes.[i] <- WasmEngine.Ast.I64
+                    | 2 -> paramTypes.[i] <- WasmEngine.Ast.F32
+                    | 3 -> paramTypes.[i] <- WasmEngine.Ast.F64
+                    | _ -> ok <- false
+                if not ok then -1
+                else (this.BorrowedInstance id).AddExternalTableFunction(paramTypes, resKind.Value, callbackIndex)
 
     member internal _.ImportCount(id: int) =
         if disposed || id <= 0 || id > modules.Count then -1
         else modules.[id - 1].ImportCount
 
-    member internal _.UsesExportedMemoryGrow(id: int) =
+    member internal _.UsesHostMemoryGrow(id: int) =
         if disposed || id <= 0 || id > modules.Count then -1
-        elif modules.[id - 1].UsesExportedMemoryGrow then 1
+        elif modules.[id - 1].UsesHostMemoryGrow then 1
         else 0
 
     member internal this.ExportSignature(id: int, index: int) =
@@ -351,10 +518,13 @@ type Realm(serial: int) =
                 match field with
                 | 0 -> namespaceName.Length
                 | 1 -> name.Length
-                | 2 -> signature.Arity * 8 + resultKindCode signature.Result
+                | 2 ->
+                    match signature with
+                    | ValueSome fn -> fn.Arity * 8 + resultKindCode fn.Result
+                    | ValueNone -> -1 // memory
                 | n when n - 3 < namespaceName.Length -> int namespaceName.[n - 3]
                 | n when n - 3 - namespaceName.Length < name.Length -> int name.[n - 3 - namespaceName.Length]
-                | n -> paramTypeCode signature (n - 3 - namespaceName.Length - name.Length)
+                | n -> paramTypeCode signature.Value (n - 3 - namespaceName.Length - name.Length)
 
     member _.ExportCount(id: int) =
         if disposed || id <= 0 || id > modules.Count then -1
@@ -384,7 +554,7 @@ type Realm(serial: int) =
         if disposed || id <= 0 || id > instances.Count || arguments.Length < 3 || arguments.Length % 2 <> 1 then -1
         else
             let fn = int arguments.[1] ||| (int arguments.[2] <<< 16)
-            let struct (instance, hasImports) = instances.[id - 1]
+            let struct (instance, hasImports, _) = instances.[id - 1]
             let signature = instance.CallableSignature fn
             let mask = signature.F64ParameterMask ||| signature.I64ParameterMask
             let wide = System.Numerics.BitOperations.PopCount(mask)
@@ -404,7 +574,7 @@ type Realm(serial: int) =
                     p <- p + 2
             let result =
                 match invocation with
-                | Importing(refresh, dispatch) when hasImports ->
+                | Importing(refresh, dispatch) when hasImports || instance.HasExternalTable ->
                     let outer = dispatchImport
                     dispatchImport <- dispatch
                     try instance.Invoke(fn, argv, refresh)
@@ -429,8 +599,12 @@ type Realm(serial: int) =
                 disposed <- true
                 for job in jobs.Values do job.Abandon()
                 jobs.Clear()
-                for struct (instance, _) in instances do (instance :> IDisposable).Dispose()
+                for struct (instance, _, _) in instances do (instance :> IDisposable).Dispose()
                 instances.Clear()
+                for mem in memories do (mem :> IDisposable).Dispose()
+                memories.Clear()
+                for h in sharedHandles.Values do Js.Runtime.SharedBuffer.SharedBufferRegistry.release h
+                sharedHandles.Clear()
                 for compiled in modules do (compiled :> IDisposable).Dispose()
                 modules.Clear()
 
@@ -569,25 +743,27 @@ let private memoryHolder serial owner =
     if header >>> 16 <> 5u || ((header >>> 8) &&& 255u) <> 0x42u
        || Marshal.ReadInt32(holderSlot addr 0) <> mkSmi (serial <<< 5) then
         invalidArg "buffer" "Incorrect Wasm memory holder"
-    let instanceId = smi (int64 (Marshal.ReadInt32(holderSlot addr 1)))
+    let memoryId = smi (int64 (Marshal.ReadInt32(holderSlot addr 1)))
     let current = smi (int64 (Marshal.ReadInt32(holderSlot addr 2)))
-    if instanceId < 0 || (current <> 3 && current <> 4) then invalidArg "buffer" "Invalid Wasm memory state"
-    struct (addr, instanceId, current)
+    if memoryId < 0 || (current <> 3 && current <> 4) then invalidArg "buffer" "Invalid Wasm memory state"
+    struct (addr, memoryId, current)
 
 let private rawBacking data =
     match bytesBlock (liveValue data) with
     | ValueSome backing -> backing
     | ValueNone -> invalidArg "buffer" "Expected a raw ArrayBuffer backing"
 
-let private borrowedBacking serial instanceId bits =
-    if int32 bits = jsUndefined then ValueNone
+let private borrowedBacking (realm: Realm) serial bits =
+    if int32 bits = jsUndefined then struct (0, ValueNone)
     else
         let buffer = liveValue (int32 bits)
         let slots = hiddenSlots buffer
         let struct (holder, id, current) = memoryHolder serial (liveValue (hidden slots Slot.wasmMemoryOwner))
-        if id <> instanceId || liveValue (Marshal.ReadInt32(holderSlot holder current)) <> buffer then
+        if liveValue (Marshal.ReadInt32(holderSlot holder current)) <> buffer then
             invalidArg "buffer" "Incorrect or stale Wasm memory"
-        ValueSome(rawBacking (hidden slots Slot.arrayBufferData))
+        match realm.TrySharedMemory id with
+        | Some sharedMem -> struct (id, ValueSome(struct (sharedMem.SharedDataPtr, int sharedMem.ByteLength)))
+        | None -> struct (id, ValueSome(rawBacking (hidden slots Slot.arrayBufferData)))
 
 // Imported instances pass a fixed dense JS array. It owns the dispatcher, its
 // exception slot, and the memory holder (not a particular, detachable buffer).
@@ -613,12 +789,14 @@ let private invokeImported (realm: Realm) (entry: CompiledFuncWithHeap) id text 
             if owner = jsUndefined then ValueNone
             else
                 let struct (holder, ownerId, current) = memoryHolder realm.Serial owner
-                if ownerId <> id then invalidArg "activation" "Incorrect Wasm memory owner"
+                if ownerId <> realm.InstanceMemoryId id then invalidArg "activation" "Incorrect Wasm memory owner"
                 let buffer = liveValue (Marshal.ReadInt32(holderSlot holder current))
                 let slots = hiddenSlots buffer
                 if liveValue (hidden slots Slot.wasmMemoryOwner) <> owner then
                     invalidArg "buffer" "Unbranded Wasm memory buffer"
-                ValueSome(rawBacking (hidden slots Slot.arrayBufferData))
+                match realm.TrySharedMemory ownerId with
+                | Some sharedMem -> ValueSome(struct (sharedMem.SharedDataPtr, int sharedMem.ByteLength))
+                | None -> ValueSome(rawBacking (hidden slots Slot.arrayBufferData))
         let dispatch index (args: int64[]) =
             let addr = activation ()
             let fn = liveValue (Marshal.ReadInt32(holderSlot addr 1))
@@ -837,7 +1015,9 @@ and private commandCore entry (op: int64) (a: int64) (b: int64) : int64 =
             match request &&& 31 with
             | 0 -> sourceCommand realm 0 (int32 a)
             | 1 -> sourceCommand realm 1 (int32 a)
-            | 2 -> int64 (realm.Instantiate(smi a, borrowedBacking realm.Serial 0 b))
+            | 2 ->
+                let struct (memoryId, backing) = borrowedBacking realm realm.Serial b
+                int64 (realm.Instantiate(smi a, memoryId, backing))
             | 3 -> int64 (realm.ExportCount(smi a))
             | 4 -> int64 (realm.ExportField(smi a, smi b))
             | 5 ->
@@ -845,7 +1025,10 @@ and private commandCore entry (op: int64) (a: int64) (b: int64) : int64 =
                 | Some text when text.Length >= 3 ->
                     let id = int text.[0]
                     if realm.HasImports id then int64 (invokeImported realm entry id text a)
-                    else int64 (realm.Invoke(id, text, borrowedBacking realm.Serial id a))
+                    else
+                        let struct (memoryId, backing) = borrowedBacking realm realm.Serial a
+                        if memoryId <> realm.InstanceMemoryId id then -1L
+                        else int64 (realm.Invoke(id, text, backing))
                 | _ -> -1L
             | 6 -> int64 (realm.ResultLane(smi a))
             | 7 -> int64 (realm.ReserveInstanceMemory(smi a))
@@ -865,7 +1048,23 @@ and private commandCore entry (op: int64) (a: int64) (b: int64) : int64 =
             | 18 -> int64 (realm.LastErrorField(smi a))
             | 19 -> int64 (realm.SelectEntry(smi a))
             | 20 -> int64 (realm.SelectedParamType(smi a, smi b))
-            | 21 -> int64 (realm.UsesExportedMemoryGrow(smi a))
+            | 21 -> int64 (realm.UsesHostMemoryGrow(smi a))
+            | 22 -> if realm.ReserveStandalone(smi a) then 1L else 0L
+            | 23 ->
+                match borrowedBacking realm realm.Serial b with
+                | struct (0, ValueSome(struct (_, length))) -> int64 (realm.CreateStandalone(length, smi a))
+                | _ -> -1L
+            | 24 -> int64 (realm.InstanceMemoryId(smi a))
+            | 25 -> int64 (realm.CreateSharedStandalone(smi a, smi b))
+            | 26 -> int64 (realm.GrowShared(smi a, smi b))
+            | 27 -> int64 (realm.SharedMemoryField(smi a, smi b))
+            | 28 -> int64 (realm.AdoptSharedMemory(smi a, smi b))
+            | 29 -> int64 ((realm.BorrowedInstance(smi a)).TableGrow(smi b))
+            | 30 -> int64 (realm.TableSet(smi a, smi b))
+            | 31 ->
+                match boundedString 36 b with
+                | Some text -> int64 (realm.RegisterExternalTableFunction(smi a, text))
+                | None -> -1L
             | _ -> -1L
         | _ -> -1L
     with
@@ -880,6 +1079,8 @@ and private commandCore entry (op: int64) (a: int64) (b: int64) : int64 =
     | WasmTrap Trap.InvalidConversion -> -10L
     | WasmTrap Trap.CallDepth -> -11L
     | ImportThrew -> -12L
+    | WasmTrap Trap.UnalignedAtomic -> -13L
+    | WasmTrap Trap.ExpectedSharedMemory -> -14L
     | _ -> -1L
 
 let private compileImportEntry jit =

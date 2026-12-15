@@ -1144,6 +1144,19 @@ let private intCompareFor (shape: ValueShape) (cmp: CmpOp) (a: HL.Expr) (b: HL.E
 
 // --- equality -----------------------------------------------------------------------------
 
+let private treeNodeShape = UnknownValue
+let private treeLeft (node: HL.Expr) = compactRecordFieldGet treeNodeShape false node 2L
+let private treeRight (node: HL.Expr) = compactRecordFieldGet treeNodeShape false node 3L
+
+// A shared subtree can be skipped only if comparing an entry to itself is a no-op.
+// In particular, floats can be NaN and a custom Equals must still be called.
+let private identityImpliesEqual shape =
+    match shape with
+    | IntValue _ | CharValue | EnumValue _ | StringValue -> true
+    | RecordValue _ | GenericRecordValue _ | UnionValue _ ->
+        not (hasCustomEquality (nominalTypeOf "equality" shape).TypeDefinition)
+    | _ -> false
+
 /// The effectful tree hook is installed alongside the ordinary emitter hook below. Keeping
 /// helper generation in the same trampoline preserves the old depth-first ID/definition order.
 let mutable private treeToListLoweringHook : LoweredExpr -> Lowering<LoweredExpr> =
@@ -1243,16 +1256,32 @@ and private eqBodyLowering (shape: ValueShape) (a: HL.Expr) (b: HL.Expr) : Lower
         | ListValue elemShape ->
             let! body = listsEqual elemShape a b
             return unlessSame body
-        | TypedSetValue elemShape ->
+        | TypedSetValue _ | TypedMapValue _ ->
+            let entry, canSkipShared =
+                match shape with
+                | TypedMapValue(k, v) -> TupleValue [ k; v ], identityImpliesEqual k && identityImpliesEqual v
+                | TypedSetValue k -> k, identityImpliesEqual k
+                | _ -> failwith "not a tree"
             let! left = treeToListLoweringHook { Expr = a; Shape = shape }
             let! right = treeToListLoweringHook { Expr = b; Shape = shape }
-            let! body = listsEqual elemShape left.Expr right.Expr
-            return unlessSame body
-        | TypedMapValue(keyShape, valueShape) ->
-            let! left = treeToListLoweringHook { Expr = a; Shape = shape }
-            let! right = treeToListLoweringHook { Expr = b; Shape = shape }
-            let! body = listsEqual (TupleValue [ keyShape; valueShape ]) left.Expr right.Expr
-            return unlessSame body
+            let! ordered = listsEqual entry left.Expr right.Expr
+            if not canSkipShared then return unlessSame ordered
+            else
+                // Equal sizes and equal left sizes put the two roots at the same
+                // in-order rank. Recurse without allocating lists, stopping at
+                // shared paths. A rotation can change ranks, not key order.
+                let node t =
+                    match shape with
+                    | TypedMapValue _ -> t
+                    | _ -> tupleSlotValue entry t 0
+                let! sameRoot = structuralEqLowering entry (node a) (node b)
+                let! sameLeft = structuralEqLowering shape (treeLeft a) (treeLeft b)
+                let! sameRight = structuralEqLowering shape (treeRight a) (treeRight b)
+                let aligned = rawSame (treeCount (treeLeft a)) (treeCount (treeLeft b))
+                return unlessSame (
+                    HL.IfRawBool(rawSame (treeCount a) (treeCount b),
+                        HL.IfRawBool(aligned, allOf [ sameLeft; sameRoot; sameRight ], ordered),
+                        intLit 0L))
         | ArrayValue elemShape ->
             let lenId = freshIdent "eq_len"
             let iId = freshIdent "eq_i"
@@ -1644,9 +1673,8 @@ let private structuralCompare shape a b = Lowering.run (structuralCompareLowerin
 // convention, so a node can be read as a (key, value) tuple and a Map's entry list is a list of
 // its nodes. A Set is a tree whose value is the int 0.
 //
-// `size` is why `count` is O(1). Add and remove copy one path. Everything that walks the elements
-// walks the sorted list `treeToList` builds, which is what comparison, hashing and enumeration
-// need anyway: two trees with equal elements can have different shapes.
+// `size` is why `count` is O(1). Add and remove copy one path. Comparison, hashing and
+// enumeration use the sorted list `treeToList` builds. Equality can walk aligned nodes directly.
 //
 // GC: slots travel as SLOT BITS (no re-boxing of a float or int64), and the backend knows such a
 // value is a reference only from its use. So no slot bits are held across a call: each function
@@ -1661,12 +1689,9 @@ let private slotBitsOf (shape: ValueShape) (record: HL.Expr) (slot: int64) =
     if aggregateSlotIsGcRoot shape then fsharpFieldGet FieldOps.FSharpPrivateImmutableFieldGet record slot
     else fsharpFieldGet FieldOps.FSharpPrivateImmutableFieldGetSmi record slot
 
-let private treeNodeShape = UnknownValue
 /// The value "shape" of a Set's tree: a raw 0, and not any type a Map could have, so a Set and a
 /// Map<_, int> over one key type do not share functions (they enumerate differently).
 let private TreeSetValueShape = EnumValue "__FSharpSetNoValue"
-let private treeLeft (node: HL.Expr) = compactRecordFieldGet treeNodeShape false node 2L
-let private treeRight (node: HL.Expr) = compactRecordFieldGet treeNodeShape false node 3L
 let private treeHeightOfNode (node: HL.Expr) = compactRecordFieldGet hashTableCountShape false node 4L
 /// The height of a tree, 0 for the empty one. `tree` is read several times: a variable.
 let private treeHeight (tree: HL.Expr) = HL.IfRawBool(rawNonZero tree, treeHeightOfNode tree, intLit 0L)

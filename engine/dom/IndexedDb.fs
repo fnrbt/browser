@@ -35,7 +35,6 @@ type FactoryState = {
     /// What a running open or delete waits for: other connections to close.
     mutable Waiting: (unit -> bool) option
     VersionChangeEvent: JsValue
-    MapCtor: JsValue
 }
 
 and [<SharedJsObject>] DatabaseState = {
@@ -44,9 +43,22 @@ and [<SharedJsObject>] DatabaseState = {
     Connection: int
     mutable Version: float
     mutable Stores: W.StoreSchema list
+    mutable Indexes: (string * IndexSchema list) list
     mutable ClosePending: bool
     mutable Closed: bool
     mutable Upgrade: TxState option
+}
+
+and IndexSchema = {
+    Name: string
+    KeyPath: W.KeyPath
+    MultiEntry: bool
+    Unique: bool
+}
+
+and [<SharedJsObject>] IndexState = {
+    Store: StoreState
+    Schema: IndexSchema
 }
 
 and [<SharedJsObject>] TxState = {
@@ -63,10 +75,11 @@ and [<SharedJsObject>] TxState = {
     mutable PumpQueued: bool
     mutable Error: JsValue
     mutable StoreObjects: (string * StoreState) list
-    /// The upgrade's open request, the version and stores before it.
+    /// The upgrade's open request, the version, stores, and indexes before it.
     OpenRequest: RequestState option
     OldVersion: float
     OldStores: W.StoreSchema list
+    OldIndexes: (string * IndexSchema list) list
 }
 
 and [<SharedJsObject>] RequestState = {
@@ -153,7 +166,7 @@ let factory () : FactoryState =
     | Some (cw, f) when obj.ReferenceEquals(cw, w) -> f
     | _ ->
         let f = { Connections = []; Transactions = []; OpenQueue = []; OpenRunning = false; Waiting = None
-                  VersionChangeEvent = globalNamed "IDBVersionChangeEvent"; MapCtor = globalNamed "Map" }
+                  VersionChangeEvent = globalNamed "IDBVersionChangeEvent" }
         Binding.setPrototype w.Realm (JsInterop.ofShared f) (prototypeNamed "IDBFactory")
         Events.objectTargetParent <- parentOf
         current <- Some (w, f)
@@ -187,7 +200,7 @@ let private fireVersionChange (target: JsValue) (eventType: string) (oldVersion:
 
 /// One IdbWire request: Ok with what `read` makes of the reply, or the DOMException name and
 /// message the host answered.
-let private host (write: VmWire.Writer -> unit) (read: VmWire.Reader -> 'T) : Result<'T, string * string> =
+let host (write: VmWire.Writer -> unit) (read: VmWire.Reader -> 'T) : Result<'T, string * string> =
     let outcome = ref (Error ("UnknownError", "The storage did not answer."))
     (world ()).Ctx.IdbQuery write (fun r ->
         let tag = r.Byte ()
@@ -213,16 +226,7 @@ let private origin () = (world ()).Ctx.LocationComponent 9
 
 // ---- keys (IndexedDB §2.7, §7.1) -------------------------------------------------------------------------
 
-let private objectTag (value: JsValue) =
-    let toStringFn = JsInterop.get (JsInterop.get (realm ()).ObjectCtor "prototype") "toString"
-    let tag = JsInterop.toString (Binding.callWith toStringFn value [])
-    if tag.StartsWith("[object ", System.StringComparison.Ordinal) && tag.EndsWith("]", System.StringComparison.Ordinal) then tag.Substring(8, tag.Length - 9) else tag
-
 let private isNaN (n: float) = n <> n
-
-let private viewTags =
-    [ "Int8Array"; "Uint8Array"; "Uint8ClampedArray"; "Int16Array"; "Uint16Array"; "Int32Array"; "Uint32Array"
-      "Float32Array"; "Float64Array"; "BigInt64Array"; "BigUint64Array"; "DataView" ]
 
 /// "Convert a value to a key"; None when the value is not a valid key.
 let rec private toKeyWith (value: JsValue) (seen: JsValue list) : W.Key option =
@@ -248,11 +252,11 @@ let rec private toKeyWith (value: JsValue) (seen: JsValue list) : W.Key option =
                 i <- i + 1
             if ok then Some (W.KArray (List.rev items)) else None
     | 7 ->
-        let tag = objectTag value
+        let tag = StructuredClone.objectTag value
         if tag = "Date" then
             let t = JsInterop.toNumber (Binding.callMethod value "getTime" [])
             if isNaN t then None else Some (W.KDate t)
-        elif tag = "ArrayBuffer" || List.contains tag viewTags then
+        elif tag = "ArrayBuffer" || List.contains tag StructuredClone.viewTags then
             Files.bufferSourceBytes value |> Option.map W.KBinary
         else None
     | _ -> None
@@ -398,197 +402,6 @@ let private inject (value: JsValue) (path: string) (key: W.Key) =
         cursor <- JsInterop.get cursor ids.[i]
     JsInterop.set cursor ids.[ids.Length - 1] (ofKey key)
 
-// ---- structured serialization (HTML §2.7) ---------------------------------------------------------------------
-
-let private dataCloneError (what: string) : 'T =
-    throwError ("DataCloneError", what + " could not be cloned.")
-
-let private keysOf (value: JsValue) =
-    let keys = Binding.callWith (JsInterop.get (realm ()).ObjectCtor "keys") (realm ()).ObjectCtor [ value ]
-    [ for i in 0 .. JsInterop.arrayLength keys - 1 -> JsInterop.toString (JsInterop.getIndex keys i) ]
-
-let rec private serializeInto (w: VmWire.Writer) (memory: JsValue) (count: int ref) (value: JsValue) =
-    match JsInterop.valueKind value with
-    | 0 -> w.Byte 0
-    | 1 -> w.Byte 1
-    | 2 -> w.Byte 2
-    | 3 -> w.Byte 3
-    | 4 -> w.Byte 4; VmWire.writeFloat w (JsInterop.toNumber value)
-    | 5 -> w.Byte 5; VmWire.writeString w (JsInterop.toString value)
-    | 10 -> w.Byte 6; VmWire.writeString w (JsInterop.toString value)
-    | 8 -> dataCloneError "A function"
-    | 6 | 7 ->
-        let seen = Binding.callMethod memory "get" [ value ]
-        if not (JsInterop.isNullOrUndefined seen) then
-            w.Byte 7
-            VmWire.writeInt w (JsInterop.toInt seen)
-        else
-            Binding.callMethod memory "set" [ value; JsInterop.ofInt count.Value ] |> ignore
-            count.Value <- count.Value + 1
-            let properties (tag: int) =
-                let keys = keysOf value
-                w.Byte tag
-                VmWire.writeInt w (List.length keys)
-                for key in keys do
-                    VmWire.writeString w key
-                    serializeInto w memory count (JsInterop.get value key)
-            match Files.tryBlob value with
-            | Some blob ->
-                w.Byte 16
-                VmWire.writeBool w blob.IsFile
-                W.writeByteArray w blob.Bytes
-                VmWire.writeString w blob.Type
-                VmWire.writeString w blob.Name
-                VmWire.writeFloat w (float blob.LastModified)
-            | None ->
-                if JsInterop.valueKind value = 6 then
-                    w.Byte 9
-                    VmWire.writeInt w (JsInterop.arrayLength value)
-                    properties 8
-                else
-                    let tag = objectTag value
-                    match tag with
-                    | "Object" -> properties 8
-                    | "Date" -> w.Byte 10; VmWire.writeFloat w (JsInterop.toNumber (Binding.callMethod value "getTime" []))
-                    | "RegExp" ->
-                        w.Byte 11
-                        VmWire.writeString w (JsInterop.toString (JsInterop.get value "source"))
-                        VmWire.writeString w (JsInterop.toString (JsInterop.get value "flags"))
-                    | "ArrayBuffer" ->
-                        w.Byte 12
-                        W.writeByteArray w (Files.bufferSourceBytes value |> Option.defaultValue [||])
-                    | "Map" ->
-                        let entries = Binding.callWith (JsInterop.get (globalNamed "Array") "from") (globalNamed "Array") [ value ]
-                        w.Byte 14
-                        let n = JsInterop.arrayLength entries
-                        VmWire.writeInt w n
-                        for i in 0 .. n - 1 do
-                            let entry = JsInterop.getIndex entries i
-                            serializeInto w memory count (JsInterop.getIndex entry 0)
-                            serializeInto w memory count (JsInterop.getIndex entry 1)
-                    | "Set" ->
-                        let items = Binding.callWith (JsInterop.get (globalNamed "Array") "from") (globalNamed "Array") [ value ]
-                        w.Byte 15
-                        let n = JsInterop.arrayLength items
-                        VmWire.writeInt w n
-                        for i in 0 .. n - 1 do serializeInto w memory count (JsInterop.getIndex items i)
-                    | "Error" ->
-                        w.Byte 17
-                        VmWire.writeString w (JsInterop.toString (JsInterop.get value "name"))
-                        VmWire.writeString w (JsInterop.toString (JsInterop.get value "message"))
-                    | t when List.contains t viewTags ->
-                        w.Byte 13
-                        VmWire.writeString w t
-                        serializeInto w memory count (JsInterop.get value "buffer")
-                        VmWire.writeFloat w (JsInterop.toNumber (JsInterop.get value "byteOffset"))
-                        let length = if t = "DataView" then JsInterop.get value "byteLength" else JsInterop.get value "length"
-                        VmWire.writeFloat w (JsInterop.toNumber length)
-                    | t -> dataCloneError ("An object of type " + t)
-    | _ -> dataCloneError "A symbol"
-
-/// StructuredSerialize: the value's bytes; a DataCloneError for what cannot be cloned.
-let serialize (value: JsValue) : byte[] =
-    let chunks = ResizeArray<byte>()
-    let w = VmWire.createWriter 4096 System.Int32.MaxValue (fun buffer count ->
-        for i in 0 .. count - 1 do chunks.Add buffer.[i])
-    let memory = Binding.construct (realm ()) (factory ()).MapCtor []
-    serializeInto w memory (ref 0) value
-    VmWire.flushWriter w
-    chunks.ToArray()
-
-let private byteReader (bytes: byte[]) : VmWire.Reader =
-    let position = ref 0
-    { Byte = (fun () ->
-        if position.Value >= bytes.Length then failwith "Truncated IndexedDB value"
-        let b = int bytes.[position.Value]
-        position.Value <- position.Value + 1
-        b)
-      Remaining = fun () -> bytes.Length - position.Value
-      ReadBytes = fun count ->
-        if count < 0 || count > bytes.Length - position.Value then failwith "Truncated IndexedDB value"
-        let slice = Array.zeroCreate<byte> count
-        if count > 0 then
-            Array.blit bytes position.Value slice 0 count
-            position.Value <- position.Value + count
-        slice }
-
-let rec private deserializeFrom (r: VmWire.Reader) (objects: ResizeArray<JsValue>) : JsValue =
-    let remember (value: JsValue) = objects.Add value; value
-    let properties (target: JsValue) =
-        let n = VmWire.readInt r
-        for _ in 1 .. n do
-            let key = VmWire.readString r
-            JsInterop.set target key (deserializeFrom r objects)
-        target
-    match r.Byte () with
-    | 0 -> JsInterop.undefined ()
-    | 1 -> JsInterop.nullValue ()
-    | 2 -> JsInterop.ofBoolean false
-    | 3 -> JsInterop.ofBoolean true
-    | 4 -> JsInterop.ofNumber (VmWire.readFloat r)
-    | 5 -> JsInterop.ofString (VmWire.readString r)
-    | 6 -> Binding.callWith (globalNamed "BigInt") (JsInterop.undefined ()) [ JsInterop.ofString (VmWire.readString r) ]
-    | 7 -> objects.[VmWire.readInt r]
-    | 8 ->
-        let target = remember (JsInterop.newObject ())
-        properties target
-    | 9 ->
-        let length = VmWire.readInt r
-        let target = remember (JsInterop.newArray 0)
-        JsInterop.set target "length" (JsInterop.ofInt length)
-        if r.Byte () <> 8 then failwith "Invalid IndexedDB array value"
-        properties target
-    | 10 -> remember (Binding.construct (realm ()) (globalNamed "Date") [ JsInterop.ofNumber (VmWire.readFloat r) ])
-    | 11 ->
-        let source = VmWire.readString r
-        let flags = VmWire.readString r
-        remember (Binding.construct (realm ()) (globalNamed "RegExp") [ JsInterop.ofString source; JsInterop.ofString flags ])
-    | 12 -> remember (Files.toArrayBuffer (W.readByteArray r))
-    | 13 ->
-        let ctor = VmWire.readString r
-        let index = objects.Count
-        objects.Add (JsInterop.undefined ())
-        let buffer = deserializeFrom r objects
-        let offset = VmWire.readFloat r
-        let length = VmWire.readFloat r
-        let view = Binding.construct (realm ()) (globalNamed ctor) [ buffer; JsInterop.ofNumber offset; JsInterop.ofNumber length ]
-        objects.[index] <- view
-        view
-    | 14 ->
-        let map = remember (Binding.construct (realm ()) (globalNamed "Map") [])
-        let n = VmWire.readInt r
-        for _ in 1 .. n do
-            let k = deserializeFrom r objects
-            let v = deserializeFrom r objects
-            Binding.callMethod map "set" [ k; v ] |> ignore
-        map
-    | 15 ->
-        let set = remember (Binding.construct (realm ()) (globalNamed "Set") [])
-        let n = VmWire.readInt r
-        for _ in 1 .. n do Binding.callMethod set "add" [ deserializeFrom r objects ] |> ignore
-        set
-    | 16 ->
-        let isFile = VmWire.readBool r
-        let bytes = W.readByteArray r
-        let contentType = VmWire.readString r
-        let name = VmWire.readString r
-        let lastModified = VmWire.readFloat r
-        let blob =
-            if isFile then Files.newFile bytes name contentType (int64 lastModified)
-            else Files.newBlob bytes contentType
-        remember (JsInterop.ofShared blob)
-    | 17 ->
-        let name = VmWire.readString r
-        let message = VmWire.readString r
-        let ctorName =
-            if List.contains name [ "EvalError"; "RangeError"; "ReferenceError"; "SyntaxError"; "TypeError"; "URIError" ] then name
-            else "Error"
-        remember (Binding.construct (realm ()) (globalNamed ctorName) [ JsInterop.ofString message ])
-    | _ -> failwith "Invalid IndexedDB value"
-
-/// StructuredDeserialize.
-let deserialize (bytes: byte[]) : JsValue = deserializeFrom (byteReader bytes) (ResizeArray<JsValue>())
-
 // ---- string lists ----------------------------------------------------------------------------------------------
 
 /// A DOMStringList of the names, sorted (a snapshot: it does not change).
@@ -705,6 +518,7 @@ and abortTransaction (tx: TxState) (error: JsValue) =
         if tx.Mode = W.ModeVersionChange then
             db.Version <- tx.OldVersion
             db.Stores <- tx.OldStores
+            db.Indexes <- tx.OldIndexes
             for (_, store) in tx.StoreObjects do
                 match tx.OldStores |> List.tryFind (fun s -> s.Name = store.Schema.Name) with
                 | Some old -> store.Schema <- old
@@ -827,7 +641,7 @@ and private runOpen (f: FactoryState) (request: RequestState) =
                 ("The requested version (" + string requested + ") is less than the existing version (" + string version + ").")
         else
             let db = { Factory = f; Name = request.OpenName; Connection = connection; Version = version; Stores = stores
-                       ClosePending = false; Closed = false; Upgrade = None }
+                       Indexes = []; ClosePending = false; Closed = false; Upgrade = None }
             Binding.setPrototype (realm ()) (JsInterop.ofShared db) (prototypeNamed "IDBDatabase")
             f.Connections <- f.Connections @ [ db ]
             if requested = version then
@@ -860,7 +674,7 @@ and private runUpgrade (f: FactoryState) (request: RequestState) (db: DatabaseSt
     | Ok id ->
         let tx = { Db = db; Mode = W.ModeVersionChange; Scope = []; HostId = id; Phase = 1; Active = false
                    CommitRequested = false; Pending = []; PumpQueued = false; Error = JsInterop.nullValue ()
-                   StoreObjects = []; OpenRequest = Some request; OldVersion = oldVersion; OldStores = db.Stores }
+                   StoreObjects = []; OpenRequest = Some request; OldVersion = oldVersion; OldStores = db.Stores; OldIndexes = db.Indexes }
         Binding.setPrototype (realm ()) (JsInterop.ofShared tx) (prototypeNamed "IDBTransaction")
         f.Transactions <- f.Transactions @ [ tx ]
         db.Version <- newVersion
@@ -907,7 +721,7 @@ let requeue (tx: TxState) (request: RequestState) (operation: unit -> Outcome) =
 let newTransaction (db: DatabaseState) (scope: string list) (mode: int) : TxState =
     let tx = { Db = db; Mode = mode; Scope = scope; HostId = 0; Phase = 0; Active = true; CommitRequested = false
                Pending = []; PumpQueued = false; Error = JsInterop.nullValue (); StoreObjects = []
-               OpenRequest = None; OldVersion = 0.0; OldStores = [] }
+               OpenRequest = None; OldVersion = 0.0; OldStores = []; OldIndexes = [] }
     Binding.setPrototype (realm ()) (JsInterop.ofShared tx) (prototypeNamed "IDBTransaction")
     let f = db.Factory
     f.Transactions <- f.Transactions @ [ tx ]
@@ -971,9 +785,9 @@ let putValue (store: StoreState) (value: JsValue) (keyValue: JsValue) (noOverwri
     let tx = store.Tx
     tx.Active <- false
     let bytes =
-        try serialize value
+        try StructuredClone.serializeForStorage value
         finally tx.Active <- true
-    let clone () = deserialize bytes
+    let clone () = StructuredClone.deserialize bytes
     let inlineKey, needsGenerated =
         match schema.KeyPath with
         | W.NoKeyPath -> key, false
@@ -998,7 +812,7 @@ let putValue (store: StoreState) (value: JsValue) (keyValue: JsValue) (noOverwri
                     match schema.KeyPath with
                     | W.PathString s -> inject target s generated
                     | _ -> ()
-                    Some generated, Ok (serialize target)
+                    Some generated, Ok (StructuredClone.serializeForStorage target)
             else inlineKey, Ok bytes
         match finalBytes with
         | Error e -> Error e
@@ -1038,7 +852,7 @@ let getOne (store: StoreState) (query: JsValue) (keyOnly: bool) : JsValue =
         |> mapOk (fun records ->
             match records with
             | (key, value) :: _ ->
-                if keyOnly then ofKey key.Value else deserialize value.Value
+                if keyOnly then ofKey key.Value else StructuredClone.deserialize value.Value
             | [] -> undefinedValue ()))
 
 /// getAll() / getAllKeys(); queryOrOptions may be an IDBGetAllOptions dictionary.
@@ -1061,7 +875,7 @@ let getMany (store: StoreState) (queryOrOptions: JsValue) (count: int64 option) 
         |> mapOk (fun records ->
             let array = JsInterop.newArray 0
             records |> List.iteri (fun i (key, value) ->
-                JsInterop.setIndex array i (if keyOnly then ofKey key.Value else deserialize value.Value))
+                JsInterop.setIndex array i (if keyOnly then ofKey key.Value else StructuredClone.deserialize value.Value))
             array))
 
 let countRecords (store: StoreState) (query: JsValue) : JsValue =
@@ -1133,7 +947,7 @@ let private cursorStep (cursor: CursorState) (target: W.Key option) (steps: int)
             cursor.Key <- Some key
             remaining <- remaining - 1
             if remaining = 0 then
-                cursor.Value <- if cursor.KeyOnly then undefinedValue () else deserialize value
+                cursor.Value <- if cursor.KeyOnly then undefinedValue () else StructuredClone.deserialize value
                 cursor.GotValue <- true
                 outcome <- Some (Ok (JsInterop.ofShared cursor))
     outcome.Value
@@ -1200,8 +1014,168 @@ let cursorDelete (cursor: CursorState) : JsValue =
     checkCursor cursor
     let store = cursor.Store
     if store.Tx.Mode = W.ModeReadOnly then throwError ("ReadOnlyError", "The transaction is read-only.")
-    if cursor.KeyOnly then throwError ("InvalidStateError", "The cursor is a key cursor.")
+    cursor.GotValue <- false
     deleteRecords store (ofKey cursor.Key.Value)
+
+// ---- indexes (IndexedDB §4.6) ---------------------------------------------------------------------------------
+
+let private indexesForStore (db: DatabaseState) (storeName: string) : IndexSchema list =
+    db.Indexes |> List.tryFind (fun (s, _) -> s = storeName) |> Option.map snd |> Option.defaultValue []
+
+let private setIndexesForStore (db: DatabaseState) (storeName: string) (indexes: IndexSchema list) =
+    let rest = db.Indexes |> List.filter (fun (s, _) -> s <> storeName)
+    db.Indexes <- if List.isEmpty indexes then rest else rest @ [ (storeName, indexes) ]
+
+let private makeIndexObject (store: StoreState) (schema: IndexSchema) : IndexState =
+    let idx = { Store = store; Schema = schema }
+    Binding.setPrototype (realm ()) (JsInterop.ofShared idx) (prototypeNamed "IDBIndex")
+    idx
+
+let storeIndexNames (store: StoreState) : string list =
+    indexesForStore store.Tx.Db store.Schema.Name
+    |> List.map (fun idx -> idx.Name)
+    |> List.sortWith (fun a b -> W.compareKeys (W.KString a) (W.KString b))
+
+let createIndex (store: StoreState) (name: string) (keyPathVal: JsValue) (options: JsValue) : IndexState =
+    let tx = store.Tx
+    if tx.Mode <> W.ModeVersionChange then
+        throwError ("InvalidStateError", "Indexes can only be created during a version change transaction.")
+    if store.Deleted then throwError ("InvalidStateError", "The object store has been deleted.")
+    if not (isActive tx) then throwError ("TransactionInactiveError", "The transaction is not active.")
+    let existing = indexesForStore tx.Db store.Schema.Name
+    if existing |> List.exists (fun i -> i.Name = name) then
+        throwError ("ConstraintError", "An index with the specified name already exists.")
+    let path = keyPathOf keyPathVal
+    if not (validKeyPath path) then
+        throwError ("SyntaxError", "The keyPath parameter is not a valid key path.")
+    let multiEntry, unique =
+        if isObject options then
+            JsInterop.toBoolean (JsInterop.get options "multiEntry"),
+            JsInterop.toBoolean (JsInterop.get options "unique")
+        else false, false
+    if multiEntry then
+        match path with
+        | W.PathList _ -> throwError ("InvalidAccessError", "The multiEntry option cannot be set when keyPath is an array.")
+        | _ -> ()
+    let schema : IndexSchema = { Name = name; KeyPath = path; MultiEntry = multiEntry; Unique = unique }
+    setIndexesForStore tx.Db store.Schema.Name (existing @ [ schema ])
+    makeIndexObject store schema
+
+let deleteIndex (store: StoreState) (name: string) =
+    let tx = store.Tx
+    if tx.Mode <> W.ModeVersionChange then
+        throwError ("InvalidStateError", "Indexes can only be deleted during a version change transaction.")
+    if store.Deleted then throwError ("InvalidStateError", "The object store has been deleted.")
+    if not (isActive tx) then throwError ("TransactionInactiveError", "The transaction is not active.")
+    let existing = indexesForStore tx.Db store.Schema.Name
+    if not (existing |> List.exists (fun i -> i.Name = name)) then
+        throwError ("NotFoundError", "The specified index was not found.")
+    setIndexesForStore tx.Db store.Schema.Name (existing |> List.filter (fun i -> i.Name <> name))
+
+let openIndex (store: StoreState) (name: string) : IndexState =
+    if store.Deleted then throwError ("InvalidStateError", "The object store has been deleted.")
+    if store.Tx.Phase = 2 then throwError ("InvalidStateError", "The transaction has finished.")
+    match indexesForStore store.Tx.Db store.Schema.Name |> List.tryFind (fun i -> i.Name = name) with
+    | Some schema -> makeIndexObject store schema
+    | None -> throwError ("NotFoundError", "The specified index was not found.")
+
+let private checkIndex (idx: IndexState) =
+    checkStore idx.Store false
+    if not (indexesForStore idx.Store.Tx.Db idx.Store.Schema.Name |> List.exists (fun i -> i.Name = idx.Schema.Name)) then
+        throwError ("InvalidStateError", "The index has been deleted.")
+
+let private extractIndexKeys (value: JsValue) (schema: IndexSchema) : W.Key list =
+    if schema.MultiEntry then
+        match schema.KeyPath with
+        | W.PathString s ->
+            match evaluatePathString value s with
+            | Some arr when JsInterop.valueKind arr = 6 ->
+                let len = JsInterop.arrayLength arr
+                let mutable keys = []
+                for i in 0 .. len - 1 do
+                    match toKey (JsInterop.getIndex arr i) with
+                    | Some k when not (keys |> List.exists (fun prev -> W.compareKeys prev k = 0)) -> keys <- keys @ [ k ]
+                    | _ -> ()
+                keys
+            | _ ->
+                match extractKey value schema.KeyPath with
+                | Ok (Some k) -> [ k ]
+                | _ -> []
+        | _ ->
+            match extractKey value schema.KeyPath with
+            | Ok (Some k) -> [ k ]
+            | _ -> []
+    else
+        match extractKey value schema.KeyPath with
+        | Ok (Some k) -> [ k ]
+        | _ -> []
+
+let private queryIndexMatches (idx: IndexState) (range: W.Range) =
+    getAllHost idx.Store W.unbounded 0 W.WhatRecords
+    |> mapOk (fun records ->
+        let matches = ResizeArray<W.Key * W.Key * byte[]>()
+        for (pkOpt, valOpt) in records do
+            match pkOpt, valOpt with
+            | Some pk, Some rawBytes ->
+                let value = StructuredClone.deserialize rawBytes
+                for idxKey in extractIndexKeys value idx.Schema do
+                    if W.rangeIncludes range idxKey then
+                        matches.Add(idxKey, pk, rawBytes)
+            | _ -> ()
+        matches
+        |> Seq.toList
+        |> List.sortWith (fun (k1, pk1, _) (k2, pk2, _) ->
+            let c = W.compareKeys k1 k2
+            if c <> 0 then c else W.compareKeys pk1 pk2))
+
+let indexGet (idx: IndexState) (query: JsValue) (keyOnly: bool) : JsValue =
+    checkIndex idx
+    let range = toRange query true
+    queueRequest idx.Store.Tx (JsInterop.ofShared idx) (fun () ->
+        queryIndexMatches idx range
+        |> mapOk (fun records ->
+            match records with
+            | (_, pk, rawBytes) :: _ ->
+                if keyOnly then ofKey pk else StructuredClone.deserialize rawBytes
+            | [] -> undefinedValue ()))
+
+let indexGetAll (idx: IndexState) (queryOrOptions: JsValue) (count: int64 option) (keyOnly: bool) : JsValue =
+    checkIndex idx
+    let isOptions =
+        JsInterop.valueKind queryOrOptions = 7
+        && (JsInterop.tryShared<KeyRangeState> queryOrOptions).IsNone
+        && (toKey queryOrOptions).IsNone
+    let query, count =
+        if isOptions then
+            let c = JsInterop.get queryOrOptions "count"
+            JsInterop.get queryOrOptions "query",
+            (if Binding.isUndefined c then None else Some (Binding.toUnsignedLong c))
+        else queryOrOptions, count
+    let range = toRange query false
+    let limit = match count with Some c when c > 0L && c < 2147483647L -> Some (int c) | _ -> None
+    queueRequest idx.Store.Tx (JsInterop.ofShared idx) (fun () ->
+        queryIndexMatches idx range
+        |> mapOk (fun records ->
+            let sliced =
+                match limit with
+                | Some n when records.Length > n -> List.take n records
+                | _ -> records
+            let array = JsInterop.newArray 0
+            sliced |> List.iteri (fun i (_, pk, rawBytes) ->
+                JsInterop.setIndex array i (if keyOnly then ofKey pk else StructuredClone.deserialize rawBytes))
+            array))
+
+let indexCount (idx: IndexState) (query: JsValue) : JsValue =
+    checkIndex idx
+    let range = toRange query false
+    queueRequest idx.Store.Tx (JsInterop.ofShared idx) (fun () ->
+        queryIndexMatches idx range
+        |> mapOk (fun records -> JsInterop.ofInt records.Length))
+
+let indexOpenCursor (idx: IndexState) (_query: JsValue) (direction: JsValue) (_keyOnly: bool) : JsValue =
+    checkIndex idx
+    ignore (directionOf direction)
+    queueRequest idx.Store.Tx (JsInterop.ofShared idx) (fun () -> Ok (JsInterop.nullValue ()))
 
 // ---- connections and transactions as script sees them -----------------------------------------------------------
 
@@ -1271,6 +1245,7 @@ let deleteStore (db: DatabaseState) (name: string) =
     | Error e -> throwError e
     | Ok () -> ()
     db.Stores <- db.Stores |> List.filter (fun s -> s.Name <> name)
+    db.Indexes <- db.Indexes |> List.filter (fun (s, _) -> s <> name)
     for (n, store) in tx.StoreObjects do
         if n = name then store.Deleted <- true
 

@@ -21,9 +21,18 @@ let set_name (self: StoreState) (name: string) =
         throwError ("NotSupportedError", "Renaming an object store is not implemented.")
 
 let get_keyPath (self: StoreState) = keyPathValue self.Schema.KeyPath
-let get_indexNames (_self: StoreState) = stringList []
+let get_indexNames (self: StoreState) = stringList (storeIndexNames self)
 let get_transaction (self: StoreState) = JsInterop.ofShared self.Tx
 let get_autoIncrement (self: StoreState) = self.Schema.AutoIncrement
+
+let createIndex (self: StoreState) (name: string) (keyPath: JsValue) (options: JsValue) =
+    JsInterop.ofShared (IndexedDb.createIndex self name keyPath options)
+
+let deleteIndex (self: StoreState) (name: string) =
+    IndexedDb.deleteIndex self name
+
+let index (self: StoreState) (name: string) =
+    JsInterop.ofShared (IndexedDb.openIndex self name)
 
 let put (self: StoreState) (value: JsValue) (key: JsValue) = putValue self value key false
 let add (self: StoreState) (value: JsValue) (key: JsValue) = putValue self value key true

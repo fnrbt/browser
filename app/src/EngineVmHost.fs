@@ -4,7 +4,10 @@
 module App.EngineVmHost
 
 open System
+open System.Buffers.Binary
 open System.Collections.Generic
+open System.IO
+open System.Threading
 open Rbt.Renderer.Types
 
 module Wire = Browser.VmWire
@@ -331,10 +334,55 @@ type QueryResponse =
       Body: ArraySegment<byte> list option }
 
 
+let mutable private localWorkerEventCount = 0
+let mutable private localWorkerWakeCallback : (unit -> unit) = ignore
+
+let setLocalWorkerWakeCallback (cb: unit -> unit) =
+    localWorkerWakeCallback <- if isNull (box cb) then ignore else cb
+
+let hasPendingLocalWorkerEvents () = Volatile.Read(&localWorkerEventCount) > 0
+
+let private pendingReceivedFds = new ThreadLocal<int[]>(fun () -> [||])
+
+let setPendingReceivedFds (fds: int[]) =
+    for fd in pendingReceivedFds.Value do
+        Js.Asm.LinuxIpc.closeFd fd
+    pendingReceivedFds.Value <- if isNull fds then [||] else fds
+
+let takePendingReceivedFds () : int[] =
+    let fds = pendingReceivedFds.Value
+    pendingReceivedFds.Value <- [||]
+    fds
+
+let clearPendingReceivedFds () =
+    for fd in pendingReceivedFds.Value do
+        Js.Asm.LinuxIpc.closeFd fd
+    pendingReceivedFds.Value <- [||]
+
+type private LocalWorkerChannel =
+    { Id: int
+      Channel: App.ShmRingTransport.ShmRingChannel
+      mutable Terminated: bool
+      mutable CleanClosed: bool }
+
+let private closeFds (fds: int[]) =
+    if not (isNull fds) then
+        for fd in fds do
+            Js.Asm.LinuxIpc.closeFd fd
+
+let private encodeStringPayload (text: string) =
+    let bytes = Array.zeroCreate<byte> (4 + text.Length * 2)
+    BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(0, 4), text.Length)
+    for i = 0 to text.Length - 1 do
+        let u = int text.[i]
+        bytes.[4 + i * 2] <- byte (u &&& 255)
+        bytes.[4 + i * 2 + 1] <- byte (u >>> 8)
+    bytes
+
 type Session(mediaServices: App.DocumentMediaServices.Session,
              ?inputs: App.EngineVmInputs.ReplayInputs, ?query: byte[] -> QueryResponse,
              ?onReady: unit -> unit, ?cancellationToken: Threading.CancellationToken,
-             ?maxResourceFetches: int, ?maxResourceBytes: int64) =
+             ?maxResourceFetches: int, ?maxResourceBytes: int64, ?documentUrl: string) =
     let images = Dictionary<int, Framebuffer>()
     let canvases = Browser.CanvasRaster.Session()
     let imageUrls = Dictionary<string, int>(StringComparer.Ordinal)
@@ -360,6 +408,144 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     let cancellationToken = defaultArg cancellationToken Threading.CancellationToken.None
     let maxResourceFetches = defaultArg maxResourceFetches Int32.MaxValue
     let maxResourceBytes = defaultArg maxResourceBytes Int64.MaxValue
+    let workers = lazy (new App.DedicatedWorker.Session(defaultArg documentUrl "", inputs, defaultArg onReady ignore, cancellationToken))
+    let localWorkersGate = obj()
+    let localWorkers = Dictionary<int, LocalWorkerChannel>()
+    let localWorkerEvents = Queue<int * byte * byte[] * int[]>()
+    let mutable localWorkerBytes = 0
+    let enqueueLocalWorkerEvent id kind (body: byte[]) (fds: int[]) =
+        let wake =
+            lock localWorkersGate (fun () ->
+                if disposed then
+                    closeFds fds
+                    false
+                elif localWorkers.ContainsKey id |> not then
+                    closeFds fds
+                    false
+                elif localWorkerEvents.Count >= 256 || body.Length > 8 * 1024 * 1024 - localWorkerBytes then
+                    closeFds fds
+                    false
+                else
+                    localWorkerEvents.Enqueue(id, kind, body, fds)
+                    localWorkerBytes <- localWorkerBytes + body.Length
+                    Interlocked.Increment(&localWorkerEventCount) |> ignore
+                    true)
+        if wake then
+            try localWorkerWakeCallback () with _ -> ()
+    member _.HasWorkerEvents = workers.IsValueCreated && workers.Value.HasEvents
+    member _.WorkerQuery(reader, writer) = workers.Value.Query(reader, writer)
+    member _.AttachLocalWorker(id: int, ringMemfd: int, docSockFd: int) =
+        let ch =
+            try App.ShmRingTransport.ShmRingChannel.Attach(ringMemfd, docSockFd, false)
+            with _ ->
+                Js.Asm.LinuxIpc.closeFd ringMemfd
+                Js.Asm.LinuxIpc.closeFd docSockFd
+                reraise()
+        let entry = { Id = id; Channel = ch; Terminated = false; CleanClosed = false }
+        let added =
+            lock localWorkersGate (fun () ->
+                if disposed then false
+                else
+                    localWorkers.[id] <- entry
+                    true)
+        if not added then
+            ch.Close()
+        else
+            let readerThread = Thread(ThreadStart(fun () ->
+                let mutable running = true
+                while running && not disposed && not entry.Terminated do
+                    try
+                        match ch.Read(250) with
+                        | Some struct (kind, body, fds) ->
+                            if kind = 3uy then entry.CleanClosed <- true
+                            enqueueLocalWorkerEvent id kind body fds
+                            if kind = 3uy then running <- false
+                        | None ->
+                            if ch.IsClosed || ch.IsPeerSocketClosed() then
+                                if not entry.CleanClosed && not entry.Terminated then
+                                    enqueueLocalWorkerEvent id 2uy (encodeStringPayload "Worker execution failed or exceeded its limit") [||]
+                                    enqueueLocalWorkerEvent id 3uy [||] [||]
+                                running <- false
+                    with _ ->
+                        if not entry.CleanClosed && not entry.Terminated then
+                            enqueueLocalWorkerEvent id 2uy (encodeStringPayload "Worker execution failed or exceeded its limit") [||]
+                            enqueueLocalWorkerEvent id 3uy [||] [||]
+                        running <- false), IsBackground = true, Name = "doc-worker-shm-reader")
+            readerThread.Start()
+    member _.LocalWorkerPostMessage(bytes: byte[]) : QueryResponse =
+        let outFds = App.DedicatedWorker.SharedFdStaging.takeOutgoingFds ()
+        try
+            if bytes.Length < 6 then
+                let err = encodeStringPayload "Invalid worker postMessage query"
+                let p = Array.zeroCreate<byte> (1 + err.Length)
+                p.[0] <- 2uy
+                Buffer.BlockCopy(err, 0, p, 1, err.Length)
+                { Payload = p; Body = None }
+            else
+                let id = BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan<byte>(bytes, 2, 4))
+                let chOpt =
+                    lock localWorkersGate (fun () ->
+                        match localWorkers.TryGetValue id with
+                        | true, entry when not entry.Terminated -> Some entry.Channel
+                        | _ -> None)
+                match chOpt with
+                | Some ch when not ch.IsClosed ->
+                    let payload = ReadOnlySpan<byte>(bytes, 6, bytes.Length - 6)
+                    if payload.Length = 0 || not (ch.Write(1uy, payload, outFds, 5000)) then
+                        if not ch.IsClosed then
+                            let err = encodeStringPayload "Worker message queue limit exceeded"
+                            let p = Array.zeroCreate<byte> (1 + err.Length)
+                            p.[0] <- 2uy
+                            Buffer.BlockCopy(err, 0, p, 1, err.Length)
+                            { Payload = p; Body = None }
+                        else { Payload = [| 9uy |]; Body = None }
+                    else { Payload = [| 9uy |]; Body = None }
+                | _ -> { Payload = [| 9uy |]; Body = None }
+        finally closeFds outFds
+    member _.TerminateLocalWorker(id: int) =
+        let entryOpt =
+            lock localWorkersGate (fun () ->
+                match localWorkers.TryGetValue id with
+                | true, entry ->
+                    entry.Terminated <- true
+                    localWorkers.Remove id |> ignore
+                    for _ = 1 to localWorkerEvents.Count do
+                        let srcId, kind, body, fds = localWorkerEvents.Dequeue()
+                        if srcId = id then
+                            localWorkerBytes <- localWorkerBytes - body.Length
+                            Interlocked.Decrement(&localWorkerEventCount) |> ignore
+                            closeFds fds
+                        else
+                            localWorkerEvents.Enqueue(srcId, kind, body, fds)
+                    Some entry
+                | false, _ -> None)
+        entryOpt |> Option.iter (fun e -> e.Channel.Close())
+    member _.LocalWorkerTakeEvent() : QueryResponse =
+        let evt =
+            lock localWorkersGate (fun () ->
+                if localWorkerEvents.Count = 0 then None
+                else
+                    let id, kind, body, fds = localWorkerEvents.Dequeue()
+                    localWorkerBytes <- localWorkerBytes - body.Length
+                    Interlocked.Decrement(&localWorkerEventCount) |> ignore
+                    if kind = 3uy then
+                        match localWorkers.TryGetValue id with
+                        | true, entry ->
+                            entry.Terminated <- true
+                            localWorkers.Remove id |> ignore
+                            entry.Channel.Close()
+                        | _ -> ()
+                    Some (id, kind, body, fds))
+        match evt with
+        | None -> { Payload = [| 9uy; 0uy |]; Body = None }
+        | Some (id, kind, body, fds) ->
+            App.DedicatedWorker.SharedFdStaging.setIncomingFds fds
+            let payload = Array.zeroCreate<byte> (6 + body.Length)
+            payload.[0] <- 9uy
+            payload.[1] <- kind
+            BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(2, 4), id)
+            if body.Length > 0 then Buffer.BlockCopy(body, 0, payload, 6, body.Length)
+            { Payload = payload; Body = None }
     member _.ValidateResourceBytes(length: int64) =
         if length > maxResourceBytes then failwith "Native resource exceeds 16 MiB"
     member _.HasReadyScriptFetches =
@@ -530,9 +716,13 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
                     match Platform.VideoDecode.tryGetFrame decoder with
                     | Some (serial, frame) ->
                         let first = resource.FrameHandle = 0
-                        if first then resource.FrameHandle <- allocateImageHandle()
                         if resource.FrameSerial <> ValueSome serial then
-                            videoFrames.[resource.FrameHandle] <- frame
+                            // Paint caches key on the handle, not the decoder's mutable state.
+                            // Already decoded display lists retain their own framebuffer reference.
+                            let handle = allocateImageHandle()
+                            videoFrames.[handle] <- frame
+                            if not first then videoFrames.TryRemove resource.FrameHandle |> ignore
+                            resource.FrameHandle <- handle
                             resource.FrameSerial <- ValueSome serial
                         width <- Platform.VideoDecode.getVideoWidth decoder
                         height <- Platform.VideoDecode.getVideoHeight decoder
@@ -616,6 +806,19 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     interface IDisposable with
         member this.Dispose() =
             disposed <- true
+            let toClose =
+                lock localWorkersGate (fun () ->
+                    let entries = localWorkers.Values |> Seq.toArray
+                    for e in entries do e.Terminated <- true
+                    localWorkers.Clear()
+                    while localWorkerEvents.Count > 0 do
+                        let _, _, body, fds = localWorkerEvents.Dequeue()
+                        localWorkerBytes <- localWorkerBytes - body.Length
+                        Interlocked.Decrement(&localWorkerEventCount) |> ignore
+                        closeFds fds
+                    entries)
+            for e in toClose do e.Channel.Close()
+            if workers.IsValueCreated then (workers.Value :> IDisposable).Dispose()
             inputs |> Option.iter (fun controller -> controller.CancelPending())
             imageUrls.Clear()
             scriptFetches.Clear()
@@ -1031,6 +1234,7 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             let height = Wire.readFloat reader
             writer.Byte 14
             Wire.writeBool writer (Browser.StyleService.evaluateMediaQuery query width height)
+        | Wire.DedicatedWorkerQuery -> owner.WorkerQuery(reader, writer)
         | tag when tag = Browser.IdbWire.QueryTag ->
             App.IndexedDbHost.execute (box owner) reader (fun emit -> emit writer)
         | tag -> failwithf "Unknown VM host query tag %d" tag
@@ -1064,12 +1268,39 @@ let private query (requestChain: int) : int =
         // A form submission only queues a window command: the queue is this process's (the document's
         // TakeWindowCommands carries it to the browser); the parent's broker has none and would drop it.
         elif bytes.Length > 0 && bytes.[0] = 23uy then executeQuery owner bytes
+        elif bytes.Length >= 2 && int bytes.[0] = Wire.DedicatedWorkerQuery && owner.Query.IsSome then
+            let remote = owner.Query.Value
+            match int bytes.[1] with
+            | 1 ->
+                App.EngineAttribution.Child.pendingQueryTag <- int bytes.[0]
+                let res = remote bytes
+                let fds = takePendingReceivedFds ()
+                if res.Payload.Length >= 5 && res.Payload.[0] = 9uy && fds.Length = 2 then
+                    let workerId = BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan<byte>(res.Payload, 1, 4))
+                    owner.AttachLocalWorker(workerId, fds.[0], fds.[1])
+                else
+                    closeFds fds
+                res
+            | 2 -> owner.LocalWorkerPostMessage(bytes)
+            | 3 ->
+                if bytes.Length = 6 then
+                    let workerId = BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan<byte>(bytes, 2, 4))
+                    owner.TerminateLocalWorker(workerId)
+                App.EngineAttribution.Child.pendingQueryTag <- int bytes.[0]
+                remote bytes
+            | 4 -> owner.LocalWorkerTakeEvent()
+            | _ ->
+                App.EngineAttribution.Child.pendingQueryTag <- int bytes.[0]
+                remote bytes
         else
             match owner.Query with
             | Some remote ->
                 App.EngineAttribution.Child.pendingQueryTag <- (if bytes.Length > 0 then int bytes.[0] else 0)
                 remote bytes
             | None -> executeQuery owner bytes
+    let response =
+        try response
+        finally clearPendingReceivedFds ()
     let bodyChain =
         match response.Body with
         | None -> 0

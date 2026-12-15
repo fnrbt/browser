@@ -14,7 +14,9 @@ Encodings.fs
 Files.fs
 Forms.fs
 Events.fs
+StructuredClone.fs
 IndexedDb.fs
+WebStorage.fs
 ChildNode.fs
 NonDocumentTypeChildNode.fs
 NonElementParentNode.fs
@@ -107,5 +109,6 @@ Generated/Websockets.g.fs
 Generated/Pointerevents.g.fs
 Generated/SVG.g.fs
 Generated/All.g.fs
+DedicatedWorker.fs
 FontLoading.fs
 Install.fs

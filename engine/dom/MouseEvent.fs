@@ -13,12 +13,10 @@ let get_relatedTarget (self: EventState) = self.RelatedTarget
 
 let private number (self: EventState) (name: string) = JsInterop.toNumber (JsInterop.get self.Fields name)
 
-let private scroll (name: string) = JsInterop.toNumber (JsInterop.get (world ()).Realm.Global name)
-
 let get_x (self: EventState) = number self "clientX"
 let get_y (self: EventState) = number self "clientY"
-let get_pageX (self: EventState) = number self "clientX" + scroll "scrollX"
-let get_pageY (self: EventState) = number self "clientY" + scroll "scrollY"
+let get_pageX (self: EventState) = number self "clientX" + fst ((world ()).Ctx.ViewportScroll ())
+let get_pageY (self: EventState) = number self "clientY" + snd ((world ()).Ctx.ViewportScroll ())
 
 /// The position relative to the target's box (its border box: the engine has no padding-edge query).
 let private offset (self: EventState) (coordinate: string) (edge: string) =

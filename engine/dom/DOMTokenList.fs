@@ -95,8 +95,32 @@ let replace (ctx: VmDom.Context) (self: CollectionState) (token: string) (newTok
         true
 
 let supports (self: CollectionState) (token: string) : bool =
-    ignore token
-    Binding.typeError<bool> ("Failed to execute 'supports' on 'DOMTokenList': The DOMTokenList associated with '" + self.Key + "' has no supported tokens.")
+    if isHtmlElement self.Root then
+        let lower = token.ToLowerInvariant()
+        match self.Key, localNameOf self.Root with
+        | "rel", "link" ->
+            match lower with
+            | "stylesheet" | "preload" | "modulepreload" | "icon" | "shortcut"
+            | "prefetch" | "preconnect" | "dns-prefetch" | "canonical" | "alternate" | "manifest" -> true
+            | _ -> false
+        | "sandbox", "iframe" ->
+            match lower with
+            | "allow-downloads" | "allow-forms" | "allow-modals" | "allow-orientation-lock"
+            | "allow-pointer-lock" | "allow-popups" | "allow-popups-to-escape-sandbox"
+            | "allow-presentation" | "allow-same-origin" | "allow-scripts"
+            | "allow-storage-access-by-user-activation" | "allow-top-navigation"
+            | "allow-top-navigation-by-user-activation" | "allow-top-navigation-to-custom-protocols" -> true
+            | _ -> false
+        | "rel", ("a" | "area" | "form") ->
+            match lower with
+            | "noopener" | "noreferrer" | "opener" | "nofollow" | "external"
+            | "help" | "license" | "next" | "prev" | "search" | "tag"
+            | "author" | "bookmark" | "privacy-policy" | "terms-of-service" -> true
+            | _ -> false
+        | _ ->
+            Binding.typeError<bool> ("Failed to execute 'supports' on 'DOMTokenList': The DOMTokenList associated with '" + self.Key + "' has no supported tokens.")
+    else
+        Binding.typeError<bool> ("Failed to execute 'supports' on 'DOMTokenList': The DOMTokenList associated with '" + self.Key + "' has no supported tokens.")
 
 let get_value (self: CollectionState) = Attributes.value self.Root self.Key |> Option.defaultValue ""
 

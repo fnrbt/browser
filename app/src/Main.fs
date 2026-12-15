@@ -406,14 +406,16 @@ let main argv =
     // seconds, most of a VM tab's open at launch.
     let keepSpare = argv.Length = 0 || argv.[0] = "--browse" || not (argv.[0].StartsWith "--")
     if keepSpare then App.EngineVm.startSpareWorker ()
-    if argv.Length > 0 && argv.[0] = "--engine-document-worker" then
+    if argv.Length > 0 && (argv.[0] = "--engine-document-worker" || argv.[0] = "--engine-script-worker") then
         if argv.Length <> 3 then
-            eprintfn "Usage: browser --engine-document-worker PIPE SESSION"
+            eprintfn "Usage: browser %s PIPE SESSION" argv.[0]
             exit 2
         // Every request enters the VM: the request loop runs on a thread that enters it directly.
         let code = ref 1
         let worker = Js.Compile.Compile.createDocumentEntryThread (fun () ->
-            code.Value <- App.EngineDocumentWorker.run argv.[1] argv.[2])
+            code.Value <-
+                if argv.[0] = "--engine-script-worker" then App.DedicatedWorker.run argv.[1] argv.[2]
+                else App.EngineDocumentWorker.run argv.[1] argv.[2])
         worker.Start()
         worker.Join()
         exit code.Value

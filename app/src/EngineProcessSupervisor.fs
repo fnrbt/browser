@@ -1,9 +1,9 @@
 module App.EngineProcessSupervisor
 
 open System
+open System.Collections.Generic
 open System.Diagnostics
 open System.IO
-open System.IO.Pipes
 open System.Reflection
 open System.Text
 open System.Threading
@@ -248,6 +248,23 @@ module ColdWasm =
 type CallTiming =
     { SendStart: int64; SendEnd: int64; Received: int64; Resumed: int64; RequestBytes: int; ResponseBytes: int }
 
+[<AllowNullLiteral>]
+type private OutgoingFdBox() =
+    member val Fds: int[] = [||] with get, set
+
+let private outgoingFdBox = AsyncLocal<OutgoingFdBox>()
+
+/// True when executing inside a remote NativeRequest dispatch from an isolated document worker.
+let isRemoteNativeCall () = not (isNull outgoingFdBox.Value)
+
+/// Attach file descriptors to be transferred via SCM_RIGHTS on the current NativeResponse.
+let attachOutgoingFds (fds: int[]) =
+    let box = outgoingFdBox.Value
+    if isNull box then invalidOp "No active remote native call context"
+    for fd in box.Fds do
+        Js.Asm.LinuxIpc.closeFd fd
+    box.Fds <- if isNull fds then [||] else fds
+
 type Worker private (process: Process, connection: Connection, nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, operationTimeout: TimeSpan, tail: LogTail, stdoutDrain: Task, stderrDrain: Task, sharedCanvas: SharedCanvasShm option) =
     let processId = process.Id
     let gate = obj()
@@ -305,8 +322,10 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
 
     let sendNative (message: Message) =
         let work = task {
+            let box = OutgoingFdBox()
             try
                 try
+                    outgoingFdBox.Value <- box
                     let handlerStart = App.EngineAttribution.now ()
                     let! kind, payload = task {
                         try
@@ -319,10 +338,17 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                             return MessageKind.Failure, boundedMessage ex
                     }
                     if not lifetime.IsCancellationRequested then
-                        connection.Send({ Kind = kind; RequestId = message.RequestId; Payload = payload })
+                        if kind = MessageKind.NativeResponse && box.Fds.Length > 0 then
+                            connection.SendWithFds({ Kind = kind; RequestId = message.RequestId; Payload = payload }, box.Fds)
+                        else
+                            connection.Send({ Kind = kind; RequestId = message.RequestId; Payload = payload })
                 with ex ->
                     if not lifetime.IsCancellationRequested then fail ex
             finally
+                outgoingFdBox.Value <- null
+                for fd in box.Fds do
+                    Js.Asm.LinuxIpc.closeFd fd
+                box.Fds <- [||]
                 lock gate (fun () -> activeNative <- activeNative - 1)
         }
         work :> Task
@@ -366,7 +392,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
         with ex ->
             if not lifetime.IsCancellationRequested then fail ex
 
-    let call (payload: byte[]) (token: CancellationToken) (isClose: bool) (timeout: TimeSpan) =
+    let call (payload: byte[]) (fds: int[]) (token: CancellationToken) (isClose: bool) (timeout: TimeSpan) =
         task {
             if isNull payload then nullArg "payload"
             if payload.Length > MaxPayloadBytes then invalidArg "payload" "Payload exceeds transport limit"
@@ -393,7 +419,9 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                         if promise.TrySetException(OperationCanceledException(deadline.Token)) then
                             terminate process)
                     let sendStart = App.EngineAttribution.now ()
-                    connection.Send({ Kind = MessageKind.Request; RequestId = id; Payload = payload })
+                    let msg = { Kind = MessageKind.Request; RequestId = id; Payload = payload }
+                    if isNull fds || fds.Length = 0 then connection.Send(msg)
+                    else connection.SendWithFds(msg, fds)
                     let sendEnd = App.EngineAttribution.now ()
                     let! response = promise.Task
                     lastCall <- { SendStart = sendStart; SendEnd = sendEnd; Received = lastReceived
@@ -414,7 +442,10 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
         receiver.Start()
 
     member _.CallAsync(payload: byte[], cancellationToken: CancellationToken) : Task<byte[]> =
-        call payload cancellationToken false operationTimeout
+        call payload [||] cancellationToken false operationTimeout
+
+    member _.CallWithFdsAsync(payload: byte[], fds: int[], cancellationToken: CancellationToken) : Task<byte[]> =
+        call payload fds cancellationToken false operationTimeout
 
     member _.CloseAsync(closePayload: byte[], timeout: TimeSpan) : Task<byte[] option> =
         task {
@@ -432,7 +463,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                         not busy, busy)
             if attempt then
                 try
-                    let! payload = call closePayload CancellationToken.None true (remaining ())
+                    let! payload = call closePayload [||] CancellationToken.None true (remaining ())
                     responsePayload <- Some payload
                     finish (Ok ())
                 with ex ->
@@ -461,13 +492,21 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
         member _.Dispose() = finish (Ok ())
 
     static member StartAsync(nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, startupTimeout: TimeSpan, operationTimeout: TimeSpan) : Task<Worker> =
+        Worker.StartCore(nativeHandler, startupTimeout, operationTimeout, false, CancellationToken.None)
+
+    /// A dedicated script has no canvas and can only publish events to its owner.
+    static member StartScriptAsync(publish: byte[] -> CancellationToken -> Task<byte[]>, token: CancellationToken) =
+        Worker.StartCore(publish, TimeSpan.FromSeconds(15.), TimeSpan.FromSeconds(15.), true, token)
+
+    static member private StartCore(nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, startupTimeout: TimeSpan,
+                                    operationTimeout: TimeSpan, script: bool, token: CancellationToken) : Task<Worker> =
         task {
             if isNull (box nativeHandler) then nullArg "nativeHandler"
             validateTimeout "startupTimeout" startupTimeout
             // BROWSER_DOCUMENT_TIMEOUT_S overrides a document operation's timeout (diagnosing a
             // page whose frame or script turn takes longer than the default).
             let operationTimeout =
-                match Environment.GetEnvironmentVariable "BROWSER_DOCUMENT_TIMEOUT_S" with
+                match (if script then null else Environment.GetEnvironmentVariable "BROWSER_DOCUMENT_TIMEOUT_S") with
                 | null | "" -> operationTimeout
                 | text ->
                     match Double.TryParse(text, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
@@ -475,11 +514,9 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                     | _ -> operationTimeout
             validateTimeout "operationTimeout" operationTimeout
             let session = Guid.NewGuid()
-            let sharedCanvas = SharedCanvasShm.Create(session)
-            let pipeName = "browser-engine-" + Guid.NewGuid().ToString("N")
-            // Synchronous throughout (Connection): no asynchronous operation puts the socket into
-            // the socket engine's non-blocking mode.
-            let pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly)
+            token.ThrowIfCancellationRequested()
+            let sharedCanvas = if script then None else SharedCanvasShm.Create(session)
+            let server = EngineProcessTransport.createServer ()
             let mutable process: Process = null
             let mutable connection: Connection option = None
             let mutable stdoutDrain: Task = Task.CompletedTask
@@ -492,12 +529,16 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 info.RedirectStandardError <- true
                 info.CreateNoWindow <- true
                 info.ArgumentList.Add(Assembly.GetExecutingAssembly().Location)
-                info.ArgumentList.Add("--engine-document-worker")
-                info.ArgumentList.Add(pipeName)
+                info.ArgumentList.Add(if script then "--engine-script-worker" else "--engine-document-worker")
+                if script then
+                    info.Environment.["DOTNET_gcServer"] <- "0"
+                    info.Environment.["DOTNET_GCHeapHardLimit"] <- "10000000"
+                info.ArgumentList.Add(server.Endpoint)
                 info.ArgumentList.Add(session.ToString())
                 process <- new Process(StartInfo = info)
                 App.EngineAttribution.StartLog.mark "parent" "worker-spawn"
                 if not (process.Start()) then invalidOp "Could not start engine worker"
+                use _cancel = token.Register(fun () -> terminate process; server.Dispose())
                 App.EngineAttribution.StartLog.mark "parent" "worker-spawned"
                 stdoutDrain <- drain process.StandardOutput.BaseStream tail
                 // Trace mode parses lines for the forwarded witnesses;
@@ -508,18 +549,17 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                        || not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable "WASM_PAGE_TRACE")) then
                         drainForwarded process.StandardError.BaseStream tail
                     else drain process.StandardError.BaseStream tail
-                // Blocking accept and first read on a pool thread; past the deadline the pipe is
-                // closed, which ends them.
+                // Blocking accept and first read on a pool thread; past the deadline the server is
+                // disposed, which ends them.
                 let accepted = Task.Run(fun () ->
-                    pipe.WaitForConnection()
-                    let transport = new Connection(pipe, session)
+                    let transport = server.AcceptConnection(session)
                     transport, transport.Receive())
                 accepted.ContinueWith(Action<Task<Connection * Message option>>(fun t ->
                     if t.IsFaulted then t.Exception |> ignore), TaskScheduler.Default) |> ignore
                 let! transport, ready = task {
                     try return! accepted.WaitAsync(startupTimeout)
                     with :? TimeoutException as ex ->
-                        try pipe.Dispose() with _ -> ()
+                        server.Dispose()
                         return raise ex
                 }
                 connection <- Some transport
@@ -533,7 +573,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 sharedCanvas |> Option.iter (fun shm -> (shm :> IDisposable).Dispose())
                 match connection with
                 | Some transport -> try (transport :> IDisposable).Dispose() with _ -> ()
-                | None -> try pipe.Dispose() with _ -> ()
+                | None -> server.Dispose()
                 if not (isNull process) then
                     terminate process
                     do! reap process
@@ -555,6 +595,86 @@ type NativeForward() =
         | None -> Task.FromException<byte[]>(InvalidOperationException("No document is attached to this worker"))
 
 type SpareWorker = { Started: Task<Worker>; Forward: NativeForward; Launched: int64 }
+
+/// Pre-warmed pool of 1-2 `--engine-script-worker` processes (DOTNET_gcServer=0,
+/// DOTNET_GCHeapHardLimit=10000000) so `new Worker(...)` skips cold CLR + snapshot startup.
+module ScriptSpare =
+    [<Literal>]
+    let private TargetCount = 2
+    let private gate = obj()
+    let mutable private wanted = false
+    let mutable private hooked = false
+    let private slots = Queue<SpareWorker>()
+
+    let private discard (spare: SpareWorker) =
+        spare.Started.ContinueWith(Action<Task<Worker>>(fun started ->
+            if started.IsCompletedSuccessfully then (started.Result :> IDisposable).Dispose()
+            elif started.IsFaulted then started.Exception |> ignore), TaskScheduler.Default) |> ignore
+
+    let private launch () =
+        let forward = NativeForward()
+        let launched = App.EngineAttribution.now ()
+        let started =
+            try Worker.StartScriptAsync(forward.Handle, CancellationToken.None)
+            with ex -> Task.FromException<Worker>(ex)
+        started.ContinueWith(Action<Task<Worker>>(fun t -> if t.IsFaulted then t.Exception |> ignore), TaskScheduler.Default) |> ignore
+        slots.Enqueue({ Started = started; Forward = forward; Launched = launched })
+
+    let private fill () =
+        while wanted && slots.Count < TargetCount do
+            launch ()
+
+    let private removeAll () =
+        let drained =
+            lock gate (fun () ->
+                wanted <- false
+                let arr = slots.ToArray()
+                slots.Clear()
+                arr)
+        for spare in drained do discard spare
+
+    let enable () =
+        lock gate (fun () ->
+            wanted <- true
+            if not hooked then
+                hooked <- true
+                AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> removeAll ())
+            fill ())
+
+    let disable () = removeAll ()
+    let isEnabled () = lock gate (fun () -> wanted)
+
+    let take () : SpareWorker option =
+        lock gate (fun () ->
+            if slots.Count = 0 then None
+            else Some (slots.Dequeue()))
+
+    let replenish () =
+        lock gate (fun () -> fill ())
+
+    let takeOrStartAsync (nativeHandler: byte[] -> CancellationToken -> Task<byte[]>) (token: CancellationToken) : Task<Worker> = task {
+        let taken = take ()
+        if isEnabled () then replenish ()
+        match taken with
+        | Some spare ->
+            try
+                let! worker = spare.Started.WaitAsync(token)
+                if worker.Completion.IsCompleted then
+                    (worker :> IDisposable).Dispose()
+                    return! Worker.StartScriptAsync(nativeHandler, token)
+                else
+                    spare.Forward.Attach nativeHandler
+                    return worker
+            with
+            | :? OperationCanceledException ->
+                discard spare
+                return raise (OperationCanceledException(token))
+            | _ ->
+                discard spare
+                return! Worker.StartScriptAsync(nativeHandler, token)
+        | None ->
+            return! Worker.StartScriptAsync(nativeHandler, token)
+    }
 
 /// One document worker started ahead of navigation. Starting a worker (process, runtime, engine
 /// image) is most of what opening a VM tab costs; a navigation takes the spare that is already
@@ -580,6 +700,7 @@ module Spare =
     let private removeAll () =
         let current = lock gate (fun () -> wanted <- false; let s = slot in slot <- None; s)
         current |> Option.iter discard
+        ScriptSpare.disable ()
     /// Start keeping a spare (now, if there is none).
     let enable () =
         lock gate (fun () ->
@@ -588,6 +709,7 @@ module Spare =
                 hooked <- true
                 AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> removeAll ())
             if slot.IsNone then launch ())
+        ScriptSpare.enable ()
     /// Stop keeping a spare and close the one there is.
     let disable () = removeAll ()
     let isEnabled () = lock gate (fun () -> wanted)

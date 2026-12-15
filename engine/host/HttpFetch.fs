@@ -514,46 +514,6 @@ let mutable proxyConfig : (string * string * int) option = None
 let desktopUserAgent =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-let private createHttpClient () =
-    let handler = new HttpClientHandler()
-    handler.MaxConnectionsPerServer <- 8
-    handler.AutomaticDecompression <-
-        Net.DecompressionMethods.GZip |||
-        Net.DecompressionMethods.Deflate |||
-        Net.DecompressionMethods.Brotli
-    match proxyConfig with
-    | Some (ptype, host, port) ->
-        let proxyUrl = sprintf "%s://%s:%d" ptype host port
-        handler.Proxy <- System.Net.WebProxy(proxyUrl)
-        handler.UseProxy <- true
-    | None ->
-        handler.UseProxy <- false
-    let c = new HttpClient(handler)
-    c.Timeout <- TimeSpan.FromSeconds(15.0)
-    c.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", desktopUserAgent) |> ignore
-    c.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9") |> ignore
-    c
-
-let private clientGate = obj()
-let mutable private currentClient : HttpClient option = None
-
-let private getHttpClient () =
-    lock clientGate (fun () ->
-        match currentClient with
-        | Some c -> c
-        | None ->
-            let c = createHttpClient()
-            currentClient <- Some c
-            c)
-
-/// Called when proxy settings change — recreates HttpClient
-let resetHttpClient () =
-    lock clientGate (fun () ->
-        match currentClient with
-        | Some c -> c.Dispose()
-        | None -> ()
-        currentClient <- None)
-
 // =============================================================================
 // Cookie jar integration
 // =============================================================================
@@ -620,7 +580,8 @@ let setDocumentCookie (url: string) (text: string) =
     | _ -> ()
 
 /// Add Cookie header to a request from the jar
-let private addCookieHeader (request: HttpRequestMessage) (url: string) =
+let private addCookieHeader (request: HttpRequestMessage) =
+    let url = request.RequestUri.AbsoluteUri
     match Environment.GetEnvironmentVariable("BROWSER_NAVIGATION_REFERER") with
     | null | "" -> ()
     | referer ->
@@ -636,11 +597,9 @@ let private addCookieHeader (request: HttpRequestMessage) (url: string) =
             request.Headers.TryAddWithoutValidation("Cookie", header) |> ignore
 
 /// Process Set-Cookie headers from a response
-let private processSetCookieHeaders (response: HttpResponseMessage) (url: string) =
-    let uri = try Some (Uri(url)) with _ -> None
-    match uri with
-    | None -> ()
-    | Some uri ->
+let private processSetCookieHeaders (response: HttpResponseMessage) =
+    if response.Headers.Contains("Set-Cookie") then
+        let uri = response.RequestMessage.RequestUri
         let domain = uri.Host
         let path = defaultCookiePath uri
         // Each response applies to the latest immutable jar; concurrent sibling fetches
@@ -660,6 +619,52 @@ let private processSetCookieHeaders (response: HttpResponseMessage) (url: string
                                 found <- true
                             | _ -> ()
                 if found then cookieJar <- Some updatedJar)
+
+// BrowserHttp invokes beforeSend on every hop, before adding cookies or contacting
+// the next server. A worker script must not follow a cross-origin redirect.
+let private scriptOrigin = HttpRequestOptionsKey<Uri>("browser.worker-origin")
+
+let private beforeSend (request: HttpRequestMessage) =
+    match request.Options.TryGetValue(scriptOrigin) with
+    | true, origin ->
+        let target = request.RequestUri
+        if target.Scheme <> origin.Scheme || target.IdnHost <> origin.IdnHost || target.Port <> origin.Port
+           || target.UserInfo <> "" then
+            raise (HttpRequestException("Blocked cross-origin worker script"))
+    | _ -> ()
+    addCookieHeader request
+
+let private createHttpClient () =
+    let proxy =
+        match proxyConfig with
+        | Some (ptype, host, port) -> WebProxy(UriBuilder(ptype, host, port).Uri) :> IWebProxy
+        | None -> null
+    let decompress = DecompressionMethods.GZip ||| DecompressionMethods.Deflate ||| DecompressionMethods.Brotli
+    let c = Platform.BrowserHttp.createClientWithCookies proxy decompress beforeSend processSetCookieHeaders
+    c.Timeout <- TimeSpan.FromSeconds(15.0)
+    c.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", desktopUserAgent) |> ignore
+    c.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9") |> ignore
+    c
+
+let private clientGate = obj()
+let mutable private currentClient : HttpClient option = None
+
+let private getHttpClient () =
+    lock clientGate (fun () ->
+        match currentClient with
+        | Some c -> c
+        | None ->
+            let c = createHttpClient()
+            currentClient <- Some c
+            c)
+
+/// Called when proxy settings change — recreates HttpClient
+let resetHttpClient () =
+    lock clientGate (fun () ->
+        match currentClient with
+        | Some c -> c.Dispose()
+        | None -> ()
+        currentClient <- None)
 
 // =============================================================================
 // Content-type tracking for recently fetched URLs
@@ -836,6 +841,7 @@ let private tryReadCachedSegmentsBounded (maxBytes: int64) (hash: string) (url: 
     | _ -> None
 
 let private cacheMissOffline url =
+    traceCache "miss" url
     invalidOp (sprintf "HTTP cache miss in BROWSER_HTTP_CACHE_MODE=%s for %s" (cacheMode()) url)
 
 let private cacheControlForResponse (response: HttpResponseMessage) =
@@ -965,6 +971,13 @@ let private requestCacheHashes (url: string) (httpMethod: string) (headers: (str
         else
             []
     distinctHashes (exact :: aliases)
+
+let private readRequestCacheHashes (url: string) (httpMethod: string) (headers: (string * string) list) (body: RequestBody option) =
+    let writeHashes = requestCacheHashes url httpMethod headers body
+    if httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) && body.IsNone then
+        distinctHashes (writeHashes @ [ hashUrl url ])
+    else
+        writeHashes
 
 let private tryReadCachedBytesFromHashes (hashes: string list) (url: string) (allowStale: bool) =
     hashes |> List.tryPick (fun hash ->
@@ -1271,7 +1284,6 @@ let private httpFetchBoundedAsync (maxBytes: int64) acceptHttpErrors (url: strin
                     return! readCachedBody entry
                 | Some entry when File.Exists(dataPath hash) ->
                     use request = new HttpRequestMessage(HttpMethod.Get, url)
-                    addCookieHeader request url
                     match entry.ETag with
                     | Some etag -> request.Headers.TryAddWithoutValidation("If-None-Match", etag) |> ignore
                     | None -> ()
@@ -1282,7 +1294,6 @@ let private httpFetchBoundedAsync (maxBytes: int64) acceptHttpErrors (url: strin
                         use! response = send request
                         if not acceptHttpErrors && response.StatusCode <> Net.HttpStatusCode.NotModified then
                             rememberEffectiveUrl url response |> ignore
-                        processSetCookieHeaders response url
                         if response.StatusCode = Net.HttpStatusCode.NotModified then
                             let effectiveUrl = rememberEffectiveUrl url response
                             let cc = cacheControlForResponse response
@@ -1310,9 +1321,7 @@ let private httpFetchBoundedAsync (maxBytes: int64) acceptHttpErrors (url: strin
                         return! readCachedBody entry
                 | _ ->
                     use request = new HttpRequestMessage(HttpMethod.Get, url)
-                    addCookieHeader request url
                     use! response = send request
-                    processSetCookieHeaders response url
                     return! readResponse response
     }
 
@@ -1453,7 +1462,6 @@ let private attachRequestBody (request: HttpRequestMessage) (headers: (string * 
 let private createRequestWithBody (url: string) (httpMethod: string) (headers: (string * string) list) (body: RequestBody option) =
     traceFetchRequestSummary url httpMethod headers body
     let request = new HttpRequestMessage(new HttpMethod(httpMethod), url)
-    addCookieHeader request url
     for (k, v) in headers do
         request.Headers.TryAddWithoutValidation(k, v) |> ignore
     attachRequestBody request headers body
@@ -1476,10 +1484,13 @@ let private fetchBytesWithRequestBody (url: string) (httpMethod: string) (header
             let forcedCacheHashes =
                 if canUseForcedRequestCache url then requestCacheHashes url httpMethod headers body
                 else []
+            let readHashes =
+                if canUseForcedRequestCache url then readRequestCacheHashes url httpMethod headers body
+                else []
             match forcedCacheHashes with
             | _ :: _ ->
                 ensureCacheDir()
-                match tryReadCachedBytesFromHashes forcedCacheHashes url true with
+                match tryReadCachedBytesFromHashes readHashes url true with
                 | Some (status, bytes, contentType) -> finish status bytes contentType
                 | None when cacheOfflineOnly() && isYoutubeStatsUrl url ->
                     traceCache "synthetic-hit" url
@@ -1489,7 +1500,6 @@ let private fetchBytesWithRequestBody (url: string) (httpMethod: string) (header
                     use request = createRequestWithBody url httpMethod headers body
                     use response = getHttpClient().Send(request)
                     rememberEffectiveUrl url response |> ignore
-                    processSetCookieHeaders response url
                     let bytes = response.Content.ReadAsByteArrayAsync().Result
                     let contentType = responseContentType response
                     let cc = cacheControlForResponse response
@@ -1502,7 +1512,6 @@ let private fetchBytesWithRequestBody (url: string) (httpMethod: string) (header
             | [] ->
                 use request = createRequestWithBody url httpMethod headers body
                 use response = getHttpClient().Send(request)
-                processSetCookieHeaders response url
                 rememberEffectiveUrl url response |> ignore
                 let bytes = response.Content.ReadAsByteArrayAsync().Result
                 let contentType = responseContentType response
@@ -1536,11 +1545,14 @@ let private fetchResponseSegmentsWithRequestBodyBounded (maxBytes: int64) (url: 
                 let forcedCacheHashes =
                     if canUseForcedRequestCache url then requestCacheHashes url httpMethod headers body
                     else []
+                let readHashes =
+                    if canUseForcedRequestCache url then readRequestCacheHashes url httpMethod headers body
+                    else []
                 cancellationToken.ThrowIfCancellationRequested()
                 match forcedCacheHashes with
                 | _ :: _ ->
                     ensureCacheDir()
-                    match tryReadCachedSegmentsFromHashes maxBytes forcedCacheHashes url true cancellationToken with
+                    match tryReadCachedSegmentsFromHashes maxBytes readHashes url true cancellationToken with
                     | Some (status, segments, contentType) -> finish status segments contentType None
                     | None when cacheOfflineOnly() && isYoutubeStatsUrl url ->
                         traceCache "synthetic-hit" url
@@ -1552,7 +1564,6 @@ let private fetchResponseSegmentsWithRequestBodyBounded (maxBytes: int64) (url: 
                         use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                         cancellationToken.ThrowIfCancellationRequested()
                         let effectiveUrl = rememberEffectiveUrl url response
-                        processSetCookieHeaders response url
                         let contentType = responseContentType response
                         ensureDeclaredLengthWithinBound url maxBytes response
                         use stream = response.Content.ReadAsStreamAsync(cancellationToken).GetAwaiter().GetResult()
@@ -1572,7 +1583,6 @@ let private fetchResponseSegmentsWithRequestBodyBounded (maxBytes: int64) (url: 
                     use request = createRequestWithBody url httpMethod headers body
                     use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                     cancellationToken.ThrowIfCancellationRequested()
-                    processSetCookieHeaders response url
                     let effectiveUrl = rememberEffectiveUrl url response
                     let contentType = responseContentType response
                     ensureDeclaredLengthWithinBound url maxBytes response
@@ -1801,9 +1811,7 @@ let private fetchByteSegmentsWithEffectiveUrlCore acceptHttpErrors (url: string)
             if cacheOfflineOnly() || httpTraceReplayEnabled() then
                 failwithf "Cannot determine final URL for cached resource %s while offline" url
             use request = new HttpRequestMessage(HttpMethod.Get, url)
-            addCookieHeader request url
             use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-            processSetCookieHeaders response url
             if not acceptHttpErrors then response.EnsureSuccessStatusCode() |> ignore
             let effective =
                 if response.IsSuccessStatusCode then rememberEffectiveUrl url response

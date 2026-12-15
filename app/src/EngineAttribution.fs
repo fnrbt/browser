@@ -107,7 +107,7 @@ module Child =
     type private Mark =
         { Id: int; At: int64; Native: float; NativeCount: int64; HostLocal: float; Allocated: int64
           /// Process-wide (all threads) CPU time in µs and minor page faults, from getrusage.
-          CpuUs: int64; MinorFaults: int64 }
+          CpuUs: int64; MinorFaults: int64; NurseryBytes: int64 }
 
     [<System.Runtime.InteropServices.DllImport("libc", SetLastError = false)>]
     extern int private getrusage(int who, nativeint usage)
@@ -151,6 +151,7 @@ module Child =
             | [| a; b |], (true, address) ->
                 Some (int a, int b, System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<WindowFn>(address))
             | _ -> None
+    let private traceNursery = not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable "JS_GC_PAUSE_LOG"))
     let mark (id: int) =
       match sampleWindow with
       | Some (openId, closeId, window) when enabled ->
@@ -162,7 +163,10 @@ module Child =
         lock gate (fun () ->
             let cpu, faults = readUsage ()
             marks.Add { Id = id; At = at; Native = nativeMs; NativeCount = nativeCount; HostLocal = hostLocalMs; Allocated = allocated
-                        CpuUs = cpu; MinorFaults = faults })
+                        CpuUs = cpu; MinorFaults = faults
+                        NurseryBytes =
+                            if traceNursery && (id = 8 || id = 2 || id = 3) then Js.Runtime.Builtins.nurseryAllocatedBytes ()
+                            else 0L })
 
     let nativeMsSoFar () = lock gate (fun () -> nativeMs)
 
@@ -267,7 +271,12 @@ module Child =
                 // VM marks are taken on the VM call's own JIT thread (Compile.runWithHeapNamedCore
                 // starts one per call), so per-segment thread allocation is meaningless; the
                 // request total below uses the worker thread's marks only.
-                result.Add(name, total - dNative - dHost, 1L, 0L)
+                // Only compare marks inside the same frame's JIT call, never across a world reset.
+                let nurseryBytes =
+                    match a.Id, b.Id with
+                    | 8, 2 | 2, 3 -> b.NurseryBytes - a.NurseryBytes
+                    | _ -> 0L
+                result.Add(name, total - dNative - dHost, 1L, nurseryBytes)
                 // Process CPU (ms, all threads) and minor page faults (Count) during the segment.
                 result.Add("detail.cpu." + name.Substring("worker.".Length), float (b.CpuUs - a.CpuUs) / 1000.0,
                            b.MinorFaults - a.MinorFaults, 0L)

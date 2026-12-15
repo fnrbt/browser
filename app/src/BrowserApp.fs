@@ -157,6 +157,43 @@ let private traceCmdStats (label: string) (cmds: Cmd list) =
 /// coordinates, file paths); set once the browser state exists.
 let mutable private fileDropHandler : float -> float -> string list -> unit = fun _ _ _ -> ()
 
+let private useGles = Environment.GetEnvironmentVariable("BROWSER_GLES") = "1"
+let private softwareGles = useGles && Environment.GetEnvironmentVariable("LIBGL_ALWAYS_SOFTWARE") = "1"
+
+module private GL =
+    [<Runtime.InteropServices.DllImport("libGLESv2.so.2")>]
+    extern nativeint glGetString(int name)
+
+/// PNG export and SHM windows require CPU pixels. Wayland direct presentation
+/// owns its own context and must never come through this readback path.
+type private FrameRenderer(gles: bool) =
+    let mutable context : (int * int * GlBackend.PersistentGlBackend) option = None
+    let raster = if gles then None else Some (Raster.create())
+    let destroy () =
+        match context with
+        | Some (_, _, gl) ->
+            context <- None
+            gl.Destroy()
+        | None -> ()
+    member _.Render(w, h, commands) =
+        match raster with
+        | Some backend -> Scene.render backend w h commands
+        | None ->
+            let gl =
+                match context with
+                | Some (width, height, gl) when width = w && height = h -> gl
+                | _ ->
+                    destroy ()
+                    let gl = GlBackend.createPersistent w h
+                    context <- Some (w, h, gl)
+                    let info name = Runtime.InteropServices.Marshal.PtrToStringAnsi(GL.glGetString name)
+                    eprintfn "[gles] %s; %s; readback %dx%d" (info 0x1F01) (info 0x1F02) w h
+                    gl
+            Scene.render gl.Backend w h commands |> ignore
+            gl.Readback()
+    interface IDisposable with
+        member _.Dispose() = destroy ()
+
 // The X11 backend creates its native window in Run, before its first render.
 // Preserve existing pixels across resize instead of clearing them to black.
 let private createX11Window title width height : IWindow =
@@ -226,6 +263,9 @@ let private createWindow (title: string) (width: int) (height: int) : IWindow =
     let waylandDisplay = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY")
     if waylandDisplay <> null && waylandDisplay <> "" then
         try
+            // Rbt.Platform 0.1.0 selects its GBM/DMA-BUF presenter with this switch.
+            if useGles then
+                Environment.SetEnvironmentVariable("VIDTERM_GL_DIRECT", if softwareGles then "0" else "1")
             let w = WaylandWindow.WaylandWindow.Create(title, width, height)
             eprintfn "[backend] Wayland (WAYLAND_DISPLAY=%s)" waylandDisplay
             waylandBackend <- true
@@ -276,6 +316,7 @@ module NavigationHistory =
 // =============================================================================
 
 type TabState = {
+    SessionStorage: App.IndexedDbHost.SessionStorage
     mutable VmDocument: App.EngineDocumentCoordinator.Coordinator option
     mutable VmGeneration: int64
     mutable VmFramePending: bool
@@ -311,6 +352,7 @@ type TabState = {
 }
 
 let private createTabState () : TabState = {
+    SessionStorage = App.IndexedDbHost.SessionStorage()
     VmDocument = None
     VmGeneration = 0L
     VmFramePending = false
@@ -866,6 +908,7 @@ let private resetPagePointer (state: BrowserState) =
 /// The VM owns the live DOM, stylesheet, and layout; the shell keeps only source
 /// bytes, opaque document ownership, and decoded display commands.
 let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (baseUrl: string) (html: string)
+        (navigationType: int)
         (fetch: (string * (Threading.CancellationToken -> Threading.Tasks.Task<int * byte[] * string option * string>)) option) =
     if isActiveTab state tab then resetPagePointer state
     tab.VmGeneration <- tab.VmGeneration + 1L
@@ -911,7 +954,7 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
         let! owner = ownerReady.Task
         match fetch with
         | None ->
-            return! App.EngineDocumentSession.Session.StartAsync(baseUrl, html, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest, ?coldWasm = coldWasm)
+            return! App.EngineDocumentSession.Session.StartInTabAsync(Some tab.SessionStorage, baseUrl, html, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest, ?coldWasm = coldWasm, navigationType = navigationType)
         | Some (methodName, fetch) ->
             let startTime = Diagnostics.Stopwatch.GetTimestamp()
             let! status, bytes, contentType, effectiveUrl = fetch owner.CancellationToken
@@ -929,7 +972,7 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
                 fetchedHtml <- vmFetchApplyRef state tab generation network bytes contentType effectiveUrl)
             match fetchedHtml with
             | Some source ->
-                return! App.EngineDocumentSession.Session.StartAsync(effectiveUrl, source, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest, ?coldWasm = coldWasm)
+                return! App.EngineDocumentSession.Session.StartInTabAsync(Some tab.SessionStorage, effectiveUrl, source, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest, ?coldWasm = coldWasm, navigationType = navigationType)
             | None -> return raise (OperationCanceledException("Document navigation replaced by a shell document"))
     }
     let onLive session =
@@ -972,7 +1015,7 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
     state.WakeDriver()
 
 let private loadDocumentContent state baseUrl html =
-    loadDocumentContentWithFetch state (getActiveTab state) baseUrl html None
+    loadDocumentContentWithFetch state (getActiveTab state) baseUrl html 0 None
 
 let private loadPdfIntoTab (state: BrowserState) (tab: TabState) (url: string) (bytes: byte[]) =
     if isActiveTab state tab then resetPagePointer state
@@ -1016,7 +1059,7 @@ let private commitVmFrame (state: BrowserState) (tab: TabState) generation
             tab.ContentScrollable <-
                 App.EngineAttribution.time "detail.ui.translate" (fun () ->
                     Browser.RenderService.translateScrollable frame.Ops)
-        tab.ContentCmds <- Browser.RenderService.resolveScroll (scrollX / zoom) (scrollY / zoom) tab.ContentScrollable
+        tab.ContentCmds <- Browser.RenderService.resolveForComposition (scrollX / zoom) (scrollY / zoom) tab.ContentScrollable
         tab.ContentHeight <- max (float height / zoom) frame.ContentHeight
         tab.ContentWidth <- max (float width / zoom) frame.ContentWidth
         if frame.Ready && state.Width = width && vmViewportHeight state = height && state.ZoomLevel = zoom then
@@ -1095,12 +1138,21 @@ let private readyVmView (state: BrowserState) (tab: TabState)
         do! owner.OnDriverAsync(fun () -> commitVmFrame state tab generation view frame)
         ready <- frame.Ready
         if not ready then
-            do! session.PumpAsync()
-            do! owner.OnDriverAsync(fun () ->
-                if tab.VmGeneration = generation then processVmWindowCommands state tab session)
-            let delayed = App.EngineAttribution.now ()
-            do! System.Threading.Tasks.Task.Delay(5)
-            App.EngineAttribution.parent.Interval("coord.ready-poll-delay", delayed, App.EngineAttribution.now ())
+            // Coalesce ready turns before paying for another layout. Keep every
+            // script checkpoint and driver handoff, and bound the burst so a
+            // busy page cannot starve image settlement or viewport updates.
+            let started = clock.ElapsedMilliseconds
+            let nextFrame = min readyFrameLimitMs (started + min 500L (max 16L (started - frameStart)))
+            let mutable pump = true
+            while pump do
+                do! session.PumpAsync()
+                do! owner.OnDriverAsync(fun () ->
+                    if tab.VmGeneration = generation then processVmWindowCommands state tab session)
+                if not session.HasPendingWork then
+                    let delayed = App.EngineAttribution.now ()
+                    do! System.Threading.Tasks.Task.Delay(5)
+                    App.EngineAttribution.parent.Interval("coord.ready-poll-delay", delayed, App.EngineAttribution.now ())
+                pump <- tab.VmGeneration = generation && clock.ElapsedMilliseconds < nextFrame && session.HasPendingWork
 }
 
 /// Queue a new document frame, or resize the shell's PDF viewer.
@@ -1518,7 +1570,7 @@ let private renderHistoryPage (state: BrowserState) : string =
     | None ->
         "<html><body style='background:#1e1e26;color:#ddd;padding:20px'><h2>Browsing History</h2><p>Storage not available.</p></body></html>"
 
-let private loadUrlIntoTab (state: BrowserState) (tab: TabState) (resolvedUrl: string) =
+let private loadUrlIntoTab (state: BrowserState) (tab: TabState) (resolvedUrl: string) navigationType =
     if resolvedUrl.StartsWith("browser://") then
         let page = resolvedUrl.Substring(10).TrimEnd('/')
         let html =
@@ -1526,12 +1578,12 @@ let private loadUrlIntoTab (state: BrowserState) (tab: TabState) (resolvedUrl: s
             | "history" -> renderHistoryPage state
             | "bookmarks" -> renderBookmarksPage state
             | _ -> sprintf "<html><body style='background:#1e1e26;color:#ddd;padding:20px'><h2>Not Found</h2><p>Unknown page: %s</p></body></html>" page
-        loadDocumentContentWithFetch state tab resolvedUrl html None
+        loadDocumentContentWithFetch state tab resolvedUrl html navigationType None
     else
         let fetch token =
             System.Threading.Tasks.Task.FromResult(
                 Browser.NetworkService.fetchDocument resolvedUrl token)
-        loadDocumentContentWithFetch state tab resolvedUrl "" (Some ("GET", fetch))
+        loadDocumentContentWithFetch state tab resolvedUrl "" navigationType (Some ("GET", fetch))
 
 do vmFetchApplyRef <- fun state tab generation network bytes contentType pageUrl ->
     if tab.VmGeneration <> generation then None
@@ -1583,7 +1635,9 @@ let private navigateTab (state: BrowserState) (tab: TabState) mode url =
     | Some targetUrl ->
         if mode <> 4 then tab.VmRedirectsRemaining <- 5
         try
-            loadUrlIntoTab state tab targetUrl
+            // Navigation Timing: classify the load by its cause, not by URL equality.
+            let navigationType = match mode with -1 | -2 -> 2 | 3 -> 1 | _ -> 0
+            loadUrlIntoTab state tab targetUrl navigationType
             if isActiveTab state tab then
                 state.Chrome.IsLoading.Value <- true
                 updateChromeState state targetUrl
@@ -1615,7 +1669,7 @@ do submitVmRef <- fun state tab url contentType body ->
                 Browser.NetworkService.fetchBytesWithBinaryBody url "POST" [ "Content-Type", contentType ]
                     (System.Text.Encoding.Latin1.GetBytes body)
             status, bytes, responseType, url)
-    loadDocumentContentWithFetch state tab url "" (Some ("POST", fetch))
+    loadDocumentContentWithFetch state tab url "" 0 (Some ("POST", fetch))
     if isActiveTab state tab then
         state.Chrome.IsLoading.Value <- true
         updateChromeState state url
@@ -2082,7 +2136,9 @@ let private pageContent (state: BrowserState) (tab: TabState) x y w h =
         | Some (_, _, zoom, sx, sy) -> zoom, sx, sy
         | None -> state.ZoomLevel, 0.0, 0.0
     let transform = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate (x - sx) (y - sy))
-    let visibleCmds = cullCommandsToViewport x y w h transform tab.ContentCmds
+    let visibleCmds =
+        cullCommandsToViewport x y w h transform tab.ContentCmds
+        |> Browser.RenderService.prepareRasterImages transform
     Group(transform, 1.0, visibleCmds)
 
 let private renderPage (state: BrowserState) x y w h =
@@ -2826,7 +2882,7 @@ module TestHelpers =
     /// Open a page in a document worker and wait until its frame is ready.
     let createDocumentTestBrowserWithUrl (width: int) (height: int) (url: string) (html: string) =
         let state = createBlankTestBrowser width height
-        loadDocumentContentWithFetch state (getActiveTab state) url html None
+        loadDocumentContentWithFetch state (getActiveTab state) url html 0 None
         settleVm state
         state
 
@@ -2834,7 +2890,7 @@ module TestHelpers =
     /// ready or not (resources may still be loading).
     let createShownTestBrowserWithUrl (width: int) (height: int) (url: string) (html: string) =
         let state = createBlankTestBrowser width height
-        loadDocumentContentWithFetch state (getActiveTab state) url html None
+        loadDocumentContentWithFetch state (getActiveTab state) url html 0 None
         showVmFrame state
         state
 
@@ -2951,15 +3007,12 @@ let run (argv: string array) longWasmTest coldWasm =
             |> Option.defaultValue "renders"
         try IO.Directory.CreateDirectory(outDir) |> ignore with _ -> ()
 
-        let width = 1920
-        let height =
-            // BROWSE_HEIGHT env override for debugging tall layouts headlessly.
-            match System.Environment.GetEnvironmentVariable("BROWSE_HEIGHT") with
-            | null | "" -> 1080
-            | s ->
-                match System.Int32.TryParse(s) with
-                | true, v when v > 0 -> v
-                | _ -> 1080
+        let viewportDimension name fallback =
+            match System.Int32.TryParse(System.Environment.GetEnvironmentVariable(name)) with
+            | true, v when v > 0 -> v
+            | _ -> fallback
+        let width = viewportDimension "BROWSE_WIDTH" 1920
+        let height = viewportDimension "BROWSE_HEIGHT" 1080
 
         // Init image decoder for browse mode (sync so images load before render)
         try Platform.ImageDecode.init ignore
@@ -2970,7 +3023,7 @@ let run (argv: string array) longWasmTest coldWasm =
         state.VmContentHeightOverride <- Some height
 
         let controlMode = argv |> Array.exists (fun a -> a = "--control")
-        let window = App.Sim.SimWindow.SimWindow(width, height)
+        use renderer = new FrameRenderer(useGles)
         use wake = new Threading.AutoResetEvent(false)
         state.WakeDriver <- fun () -> wake.Set() |> ignore
         let mutable pendingNavigate : string option = None
@@ -3016,10 +3069,9 @@ let run (argv: string array) longWasmTest coldWasm =
             let tab = getActiveTab state
             logStage "contentReady"
             let renderSw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
-            let fb = window.RenderSingle(fun w h ->
-                let cmds = viewportCommands state w h
-                traceCmdStats (sprintf "headless-%s" label) cmds
-                cmds)
+            let cmds = viewportCommands state width height
+            traceCmdStats (sprintf "headless-%s" label) cmds
+            let fb = renderer.Render(width, height, cmds)
             match renderSw with
             | Some sw -> eprintfn "[browse-timing] renderFrame.renderSingleOnly=%dms" sw.ElapsedMilliseconds
             | None -> ()
@@ -3038,9 +3090,8 @@ let run (argv: string array) longWasmTest coldWasm =
         let controlServer = new App.ControlServer.ControlServer()
         let captureScreenshot viewportOnly =
             try
-                let fb =
-                    if viewportOnly then window.RenderSingle(fun w h -> viewportCommands state w h)
-                    else window.RenderSingle(fun _ _ -> render state width height)
+                let cmds = if viewportOnly then viewportCommands state width height else render state width height
+                let fb = renderer.Render(width, height, cmds)
                 App.Sim.ImageCompare.writePngToBytes fb
             with ex ->
                 eprintfn "[browse-control screenshot] EXCEPTION: %s" (ex.ToString())
@@ -3193,7 +3244,9 @@ let run (argv: string array) longWasmTest coldWasm =
                         let delay = session.NextWakeDelayMs
                         if delay > 0 && delay <= waitSoonTimerMs then Threading.Thread.Sleep(min 25 delay)
                     | _ -> ()
-                while settleTicks < waitSettleTicks && hasSettleWork() do
+                let settleSw = System.Diagnostics.Stopwatch.StartNew()
+                let settleLimitMs = max 2000L (int64 waitMs)
+                while settleTicks < waitSettleTicks && settleSw.ElapsedMilliseconds < settleLimitMs && hasSettleWork() do
                     pumpBrowseWaitOnce()
                     settleTicks <- settleTicks + 1
                     sleepForSoonTimer()
@@ -3232,17 +3285,28 @@ let run (argv: string array) longWasmTest coldWasm =
 
             // --dump-dom <file>: the live DOM (shadow trees included) with each element's
             // computed display / visibility / opacity and its box, as indented text.
-            match argv |> Array.tryFindIndex (fun a -> a = "--dump-dom") with
-            | Some i when i + 1 < argv.Length ->
+            let dumpDom path =
                 match (getActiveTab state).VmDocument with
                 | Some owner ->
                     let dump =
                         owner.Enqueue((fun session -> session.EvaluateStringAsync (dumpScriptSource ())), ignore)
                     waitFor dump
-                    IO.File.WriteAllText(argv.[i + 1], dump.Result)
-                    printfn "Wrote DOM dump %s (%d chars)" argv.[i + 1] dump.Result.Length
+                    IO.File.WriteAllText(path, dump.Result)
+                    printfn "Wrote DOM dump %s (%d chars)" path dump.Result.Length
                 | None -> eprintfn "[dump-dom] no VM document"
-            | _ -> ()
+            let argument flag =
+                argv |> Array.tryFindIndex ((=) flag) |> Option.bind (fun i -> Array.tryItem (i + 1) argv)
+            let dumpPath = argument "--dump-dom"
+            dumpPath |> Option.iter dumpDom
+
+            // Exercise the same focus traversal and handlers as a control client.
+            match argument "--key" with
+            | Some key ->
+                pressKeyInPageAsync state key |> waitFor
+                pumpBrowseWaitOnce()
+                renderFrame "key" |> ignore
+                dumpPath |> Option.iter (fun path -> dumpDom (path + ".key"))
+            | None -> ()
 
             // Process optional scroll commands
             let mutable scrollSteps = 0
@@ -3258,6 +3322,8 @@ let run (argv: string array) longWasmTest coldWasm =
                 let maxScroll = max 0.0 (tab.ContentHeight * state.ZoomLevel - float height)
                 tab.ContentScrollY.Value <- min newOffset maxScroll
                 renderFrame (sprintf "scroll%d" step) |> ignore
+            if scrollSteps > 0 && (argument "--key").IsSome then
+                dumpPath |> Option.iter (fun path -> dumpDom (path + ".scroll"))
 
             // Process optional click commands
             let clicks =
@@ -3712,6 +3778,8 @@ let run (argv: string array) longWasmTest coldWasm =
 
     // Run
     printfn "Starting browser (%dx%d)" width height
+    let renderToShm = useGles && (not waylandBackend || softwareGles)
+    use gl = new FrameRenderer(true)
     window.Run(
         (fun ev -> drainVmCompletions state; handleInput state window ev),
         (fun w h ->
@@ -3721,12 +3789,16 @@ let run (argv: string array) longWasmTest coldWasm =
             controlServer.ProcessCommands()
             runPendingNavigate()
             if waylandBackend then contentCommit <- contentCommit + 1UL
-            match heldCapture with
-            | ValueSome commands -> commands
-            | ValueNone ->
-                let commands = render state w h
-                correlateCapture commands
-                commands))
+            let commands =
+                match heldCapture with
+                | ValueSome commands -> commands
+                | ValueNone ->
+                    let commands = render state w h
+                    correlateCapture commands
+                    commands
+            if renderToShm && w > 0 && h > 0 then
+                [Cmd.Blit(gl.Render(w, h, commands), vec2 0.0 0.0, 1.0)]
+            else commands))
 
     controlPumpRunning <- false
     try controlPumpThread.Join(100) |> ignore with _ -> ()

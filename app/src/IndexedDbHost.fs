@@ -18,6 +18,7 @@ module Wire = Browser.VmWire
 module I = Browser.IdbWire
 module L = Storage.IdbLog
 module K = Storage.StorageKey
+module Web = Storage.WebStorage
 
 /// A DOMException the reply carries: name and message.
 exception IdbError of name: string * message: string
@@ -76,8 +77,14 @@ type private Transaction = {
     mutable Ops: L.Op list
 }
 
+/// Belongs to a browsing context, not its current document. Dropped with the tab.
+type SessionStorage() =
+    let stores = Dictionary<string, Web.LocalStorage>(StringComparer.Ordinal)
+    member internal _.Stores = stores
+
 /// One document session's connections and transactions.
-type private SessionState() =
+type private SessionState(storage: SessionStorage) =
+    member _.Storage = storage
     member val Connections = Dictionary<int, Connection>()
     member val Transactions = Dictionary<int, Transaction>()
 
@@ -86,6 +93,55 @@ let private sessions = ConditionalWeakTable<obj, SessionState>()
 let private databases = Dictionary<string, L.Database>()
 let mutable private nextId = 0
 let mutable private overrideDirectory: string option = None
+
+/// Associate a newly created document with its tab before it can issue queries.
+let bindSessionStorage (owner: obj) (storage: SessionStorage) =
+    sessions.Add(owner, SessionState(storage))
+
+let private profile = lazy (Storage.StorageEngine.initWithDir (Storage.StorageEngine.baseDirectory ()))
+
+/// Serialized by the same gate as IDB. A read sees the last successful write, even
+/// if it came from a different document worker. Session data never goes to disk.
+let private webStorage (session: SessionState) op (r: Wire.Reader) (w: Wire.Writer) =
+    let transient = Wire.readBool r
+    let origin = Wire.readString r
+    if origin = "" || origin = "null" then fail "SecurityError" "Storage requires a non-opaque origin."
+    let store =
+        if transient then
+            match session.Storage.Stores.TryGetValue origin with
+            | true, s -> s
+            | _ -> Web.createLocalStorage origin
+        else Storage.StorageEngine.getLocalStorage profile.Value origin
+    let update (next: Web.LocalStorage) =
+        if not (obj.ReferenceEquals(store, next)) then
+            if next.Units > I.StorageQuota then fail "QuotaExceededError" "The storage quota was exceeded."
+            if transient then
+                if Web.localLength next = 0 then session.Storage.Stores.Remove origin |> ignore
+                else session.Storage.Stores.[origin] <- next
+            else Storage.StorageEngine.setLocalStorage profile.Value origin next
+    let writeOptional value =
+        match value with
+        | Some text -> Wire.writeBool w true; Wire.writeString w text
+        | None -> Wire.writeBool w false
+    w.Byte I.ReplyOk
+    match op with
+    | I.OpStorageGet -> writeOptional (Web.localGet store (Wire.readString r))
+    | I.OpStorageSet ->
+        let key = Wire.readString r
+        update (Web.localSet store key (Wire.readString r))
+    | I.OpStorageRemove -> update (Web.localRemove store (Wire.readString r))
+    | I.OpStorageClear -> update (Web.localClear store)
+    | I.OpStorageLength -> Wire.writeInt w (Web.localLength store)
+    | I.OpStorageKey ->
+        let index = Wire.readInt r
+        if index < 0 || index >= Web.localLength store then writeOptional None
+        else
+            let key, _ = Storage.BPlusTree.toSeq store.Tree |> Seq.item index
+            writeOptional (Some key)
+    | I.OpStorageKeys ->
+        Wire.writeInt w (Web.localLength store)
+        for key, _ in Storage.BPlusTree.toSeq store.Tree do Wire.writeString w key
+    | _ -> failwith "Unknown Web Storage operation"
 
 /// The directory of the profile's databases.
 let directory () =
@@ -353,6 +409,7 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
         for (name, version) in listed do
             Wire.writeString w name
             Wire.writeFloat w (float version)
+    | op when op >= I.OpStorageGet && op <= I.OpStorageKeys -> webStorage session op r w
     | op -> failwithf "Unknown IndexedDB operation %d" op
 
 /// Executes one IdbWire request (after the query tag) for the document session `owner`,
@@ -360,7 +417,7 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
 /// A malformed request raises (the query fails, as any malformed VM query does).
 let execute (owner: obj) (r: Wire.Reader) (write: (Wire.Writer -> unit) -> unit) =
     lock gate (fun () ->
-        let session = sessions.GetValue(owner, fun _ -> SessionState())
+        let session = sessions.GetValue(owner, fun _ -> SessionState(SessionStorage()))
         // The reply is built aside so a failure part-way through answers only the error.
         let reply = IO.MemoryStream()
         let w = Wire.createWriter 4096 Int32.MaxValue (fun buffer count -> reply.Write(buffer, 0, count))

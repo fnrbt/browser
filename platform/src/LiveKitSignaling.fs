@@ -229,7 +229,7 @@ let connectWs (url: string) (token: string) (ct: CancellationToken) : Task<Clien
     task {
         let ws = new ClientWebSocket()
         let uri = Uri($"{url}/rtc?access_token={token}&auto_subscribe=1&protocol=9")
-        do! ws.ConnectAsync(uri, ct)
+        do! Platform.BrowserHttp.connectWebSocket ws uri ct
         return ws
     }
 

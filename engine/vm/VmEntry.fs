@@ -212,7 +212,7 @@ module private DocumentRuntime =
         if baseUrl.Trim() = "" then url else WhatwgUrl.resolveOrKeep baseUrl url
 
     /// A component of the document's URL (1 href, 2 protocol, 3 host, 4 hostname, 5 port,
-    /// 6 pathname, 7 search, 8 hash, 9 origin), by the URL Standard (engine/WhatwgUrl.fs, the
+    /// 6 pathname, 7 search, 8 hash, 9 origin, 10 origin domain), by the URL Standard (engine/WhatwgUrl.fs, the
     /// parser of the URL binding), in the VM.
     let private urlComponent (url: string) part =
         match WhatwgUrl.parse url None with
@@ -227,18 +227,24 @@ module private DocumentRuntime =
             | 7 -> WhatwgUrl.getSearch r
             | 8 -> WhatwgUrl.getHash r
             | 9 -> WhatwgUrl.origin r
+            | 10 ->
+                // A blob URL can have a tuple origin despite having no hostname
+                // of its own. Opaque origins serialize as "null" and have no domain.
+                match WhatwgUrl.parse (WhatwgUrl.origin r) None with
+                | Some origin -> WhatwgUrl.getHostname origin
+                | None -> ""
             | _ -> ""
 
     let locationComponent (doc: VmDocument.Document) part =
         if part = 1 then doc.Url
-        elif part < 2 || part > 9 then ""
+        elif part < 2 || part > 10 then ""
         else
             // Cached per URL (VmDocument.updateUrl clears it).
             let parts =
                 match doc.LocationParts with
                 | Some parts -> parts
                 | None ->
-                    let parts = Array.create 8 None
+                    let parts = Array.create 9 None
                     doc.LocationParts <- Some parts
                     parts
             let slot = part - 2
@@ -899,7 +905,12 @@ module private DocumentJs =
     /// document's resolved module set (HTML "add module to resolved module set").
     let private takeResolvedModules (doc: VmDocument.Document) =
         let taken = invoke doc "takeResolvedModules" (JsInterop.get (table doc) "emptyArguments")
-        doc.ResolvedModules.AddRange(ImportMap.parseRecords (JsInterop.toString taken))
+        let chain = int (JsInterop.toNumber taken)
+        if chain > 0 then
+            let text =
+                try DocumentRuntime.utf8 chain
+                finally Native.hostBufferRelease chain |> ignore
+            doc.ResolvedModules.AddRange(ImportMap.parseRecords text)
 
     let private executePageScript (doc: VmDocument.Document) source isModule url =
         let arguments = JsInterop.newArray 3
@@ -1145,10 +1156,10 @@ module private DocumentJs =
                 | 2 -> failwith (VmWire.readString r)
                 | _ -> failwith "Unexpected form submission response")
 
-    let finishInstall doc =
+    let finishInstall doc navigationType =
         let ctx = context doc
         VmDom.finishInstall ctx (table doc)
-        Browser.DomBindings.Install.install ctx
+        Browser.DomBindings.Install.install ctx navigationType
         let attributeChanged = ctx.Factory.hooks.attributeChanged
         ctx.Factory.hooks.attributeChanged <- Some (fun node name value ->
             if name = "loop" && node.mediaResource <> 0 then ctx.MediaLoop node value.IsSome
@@ -1157,6 +1168,8 @@ module private DocumentJs =
             | None -> ())
         let world = Browser.DomBindings.Types.world ()
         Crypto.install world.Realm
+        Browser.DomBindings.DedicatedWorker.install world.Realm doc.Url
+            (fun () -> VmDocument.documentBaseUrl doc) (fun write read -> DocumentRuntime.query write read)
         Browser.DomBindings.FontLoading.install world.Realm doc
         Browser.DomBindings.Install.installSelection world.Realm doc
         if JsInterop.isCallable (JsInterop.get world.Realm.Global "ShadowRoot") then
@@ -1185,6 +1198,14 @@ module private DocumentJs =
                 let source = JsInterop.getIndex arguments 1
                 let filename = if JsInterop.valueKind source = 5 then JsInterop.toString source else ""
                 JsInterop.ofBoolean (Browser.DomBindings.Events.reportException (JsInterop.getIndex arguments 0) filename 0 0)))
+        // Fetch creates a distinct dependent signal even for a clone. Use the
+        // DOM's signal graph, not the page's replaceable AbortSignal.any.
+        JsInterop.set (table doc) "requestSignal"
+            (JsInterop.export "requestSignal" 1 (fun _ arguments ->
+                let source = JsInterop.getIndex arguments 0
+                if Browser.DomBindings.Binding.isUndefined source || JsInterop.strictEquals source (JsInterop.nullValue ()) then
+                    JsInterop.ofShared (Browser.DomBindings.Events.newSignal ())
+                else JsInterop.ofShared (Browser.DomBindings.Events.anySignal arguments)))
         // The body of a fetch / XHR request that is a Blob, FormData or URLSearchParams (the
         // runtime's fetch handles strings and buffers): [bytes (Uint8Array), Content-Type],
         // or null for any other value (Fetch "extract a body").
@@ -1211,6 +1232,51 @@ module private DocumentJs =
                                 "application/x-www-form-urlencoded;charset=UTF-8"
                         | None -> JsInterop.nullValue ()))
         JsInterop.delete (JsInterop.globalThis()) "__browserVmDomOperations" |> ignore
+        let sharedClone = JsInterop.get (JsInterop.globalThis()) "__browserSharedClone"
+        JsInterop.delete (JsInterop.globalThis()) "__browserSharedClone" |> ignore
+        if not (JsInterop.isNullOrUndefined sharedClone) then
+            let tryDupFn = JsInterop.get sharedClone "tryDup"
+            let adoptSabFn = JsInterop.get sharedClone "adoptSab"
+            let adoptWasmFn = JsInterop.get sharedClone "adoptWasmMem"
+            let ipcModeFn = JsInterop.get sharedClone "ipcMode"
+            if JsInterop.isCallable tryDupFn && JsInterop.isCallable adoptSabFn && JsInterop.isCallable adoptWasmFn then
+                let dupHook (value: JsValue) : (int * int * int64 * int64 * bool) option =
+                    let args = JsInterop.newArray 1
+                    JsInterop.setIndex args 0 value
+                    let res = JsInterop.invoke tryDupFn sharedClone args
+                    if JsInterop.isNullOrUndefined res || JsInterop.arrayLength res < 5 then None
+                    else
+                        let tag = JsInterop.toInt (JsInterop.getIndex res 0)
+                        let fdIdx = JsInterop.toInt (JsInterop.getIndex res 1)
+                        let a = int64 (JsInterop.toNumber (JsInterop.getIndex res 2))
+                        let b = int64 (JsInterop.toNumber (JsInterop.getIndex res 3))
+                        let g = JsInterop.toInt (JsInterop.getIndex res 4) <> 0
+                        Some (tag, fdIdx, a, b, g)
+                let adoptSabHook (fdIdx: int) (_byteLen: int64) (_maxByteLen: int64) (_isGrowable: bool) : JsValue =
+                    let args = JsInterop.newArray 1
+                    JsInterop.setIndex args 0 (JsInterop.ofInt fdIdx)
+                    let res = JsInterop.invoke adoptSabFn sharedClone args
+                    if JsInterop.isNullOrUndefined res then
+                        Browser.DomBindings.Binding.throwDomException<JsValue> "DataCloneError" "SharedArrayBuffer could not be cloned."
+                    else res
+                let adoptWasmHook (fdIdx: int) (initPages: int) (maxPages: int) : JsValue =
+                    let args = JsInterop.newArray 3
+                    JsInterop.setIndex args 0 (JsInterop.ofInt fdIdx)
+                    JsInterop.setIndex args 1 (JsInterop.ofInt initPages)
+                    JsInterop.setIndex args 2 (JsInterop.ofInt maxPages)
+                    let res = JsInterop.invoke adoptWasmFn sharedClone args
+                    if JsInterop.isNullOrUndefined res then
+                        Browser.DomBindings.Binding.throwDomException<JsValue> "DataCloneError" "Shared WebAssembly.Memory could not be cloned."
+                    else res
+                Browser.DomBindings.StructuredClone.registerSharedBufferHooks dupHook adoptSabHook adoptWasmHook
+            if JsInterop.isCallable ipcModeFn then
+                let callIpcMode mode =
+                    let args = JsInterop.newArray 1
+                    JsInterop.setIndex args 0 (JsInterop.ofInt mode)
+                    JsInterop.invoke ipcModeFn sharedClone args |> ignore
+                Browser.DomBindings.DedicatedWorker.registerIpcCloneScope
+                    (fun active -> callIpcMode (if active then 1 else 0))
+                    (fun active -> callIpcMode (if active then 2 else 3))
 
     let private isAutofocusCandidate (node: MutableDom.DomNode) =
         match node.kind with
@@ -1423,19 +1489,29 @@ module private DocumentJs =
         turnTrace doc "turn:lifecycle"
         lifecycleEvents doc
 
-    let checkpoint doc =
-        let requests = prepareImageRequests doc
-        if not requests.IsEmpty then settleImageRequests doc requests true
-        pollMedia doc
-        VmDocument.pollOutstandingWebFonts doc
+    let drainResourceEvents doc =
         for event in VmDocument.drainResourceEvents doc do
             let target =
                 match event.Target with
                 | Some node -> JsInterop.ofShared node
                 | None -> JsInterop.globalThis()
             lifecycle doc target event.EventType event.Bubbles
-        VmDocument.resourceCheckpoint doc
-        microtaskCheckpoint doc
+
+    let private runPhase (label: string) (f: unit -> 'T) : 'T =
+        try f ()
+        with ex -> failwith (label + ": " + ex.Message)
+
+    let checkpoint doc =
+        let requests = runPhase "checkpoint:prepareImages" (fun () -> prepareImageRequests doc)
+        if not requests.IsEmpty then runPhase "checkpoint:settleImages" (fun () -> settleImageRequests doc requests true)
+        runPhase "checkpoint:pollMedia" (fun () -> pollMedia doc)
+        runPhase "checkpoint:pollFonts" (fun () -> VmDocument.pollOutstandingWebFonts doc)
+        runPhase "checkpoint:resourceEvents" (fun () -> drainResourceEvents doc)
+        runPhase "checkpoint:resourceCheckpoint" (fun () -> VmDocument.resourceCheckpoint doc)
+        if doc.ResourceEvents.Count > 0 then
+            runPhase "checkpoint:resourceEvents2" (fun () -> drainResourceEvents doc)
+            runPhase "checkpoint:resourceCheckpoint2" (fun () -> VmDocument.resourceCheckpoint doc)
+        runPhase "checkpoint:microtasks" (fun () -> microtaskCheckpoint doc)
 
     /// An import map that failed to parse is reported like an uncaught exception of a script
     /// (HTML "register an import map": "report an exception").
@@ -1482,11 +1558,12 @@ module private DocumentJs =
 
     let turn (doc: VmDocument.Document) =
         turnTrace doc "turn:tasks"
-        invoke0 doc "runTurn"
+        runPhase "turn:runTurn" (fun () -> invoke0 doc "runTurn")
+        runPhase "turn:workers" Browser.DomBindings.DedicatedWorker.pump
         turnTrace doc "turn:resources"
         checkpoint doc
         turnTrace doc "turn:advance"
-        let more = drive doc
+        let more = runPhase "turn:drive" (fun () -> drive doc)
         turnTrace doc "turn:end"
         more
 
@@ -1761,7 +1838,7 @@ let documentMain (iterations: int) : int64 =
                 match Native.loadDocumentState<Browser.VmDocument.Document> () with
                 | None -> failwith "No VM document"
                 | Some doc ->
-                    DocumentJs.finishInstall doc
+                    DocumentJs.finishInstall doc (input.Byte())
                     let more = DocumentJs.drive doc
                     output.Byte 0
                     Browser.VmWire.writeBool output more

@@ -1,13 +1,15 @@
 (function (realm, memoryOwnerSlot) {
     'use strict';
     var modules = new WeakMap(), instances = new WeakMap(), memories = new WeakMap(), tables = new WeakMap();
-    var functionTypes = new WeakMap();
+    var functionTypes = new WeakMap(), exportedFuncMeta = new WeakMap();
     var apply = Reflect.apply, has = WeakMap.prototype.has, get = WeakMap.prototype.get, set = WeakMap.prototype.set;
     var create = Object.create, define = Object.defineProperty, preventExtensions = Object.preventExtensions;
     var fromCharCode = String.fromCharCode, ErrorObject = Error, setPrototype = Object.setPrototypeOf;
     var NativePromise = Promise;
     var asUint = BigInt.asUintN;
     var NativeArrayBuffer = ArrayBuffer, bufferPrototype = ArrayBuffer.prototype;
+    var NativeSharedArrayBuffer = typeof SharedArrayBuffer === 'function' ? SharedArrayBuffer : undefined;
+    var sharedBufferPrototype = NativeSharedArrayBuffer ? NativeSharedArrayBuffer.prototype : undefined;
     var NativeDataView = DataView;
     var readFloat32 = NativeDataView.prototype.getFloat32;
     var readFloat64 = NativeDataView.prototype.getFloat64;
@@ -109,6 +111,10 @@
             command(19, i, 0);
             var m = command(14,id,0), n = command(14,id,1);
             var group = fieldString(14,id,3,m), name = fieldString(14,id,3+m,n), meta = command(14,id,2);
+            if (meta === -1) {
+                add(i, group, name, undefined, -1);
+                continue;
+            }
             var arity = meta >>> 3, resKind = meta & 7, pTypes = [], sigKey = resKind + ':';
             var pBase = 3 + m + n;
             for (var p = 0; p < arity; p++) {
@@ -121,17 +127,79 @@
     }
     Module.imports = function (module) {
         var id = moduleHandle(module), result = [];
-        importEntries(id, command(13,id,0), function (i, group, name) {
-            result[i] = {module:group, name:name, kind:'function'};
+        importEntries(id, command(13,id,0), function (i, group, name, sigKey, resKind) {
+            result[i] = {module:group, name:name, kind:resKind === -1 ? 'memory' : 'function'};
         });
         return result;
     };
 
-    // Each exported memory and all its functions share a private five-slot array:
-    // realm, instance id, current slot (3 or 4), and two buffer slots. JS stages
-    // a fresh buffer with a barriered store; native commit only switches a Smi.
-    function Memory() { throw new TypeError('Standalone WebAssembly.Memory is not supported'); }
+    // All instances using one memory share a private five-slot array: realm,
+    // memory id, current slot (3 or 4), and two buffer slots. JS stages a fresh
+    // buffer with a barriered store; native commit only switches a Smi.
+    function newMemoryState(size) {
+        var state = [realm, 0, 3, null, null];
+        state[3] = makeBuffer(size, state);
+        return state;
+    }
+    function makeSharedBuffer(handleId, state) {
+        if (!sharedBufferPrototype) throw new RangeErrorObject('SharedArrayBuffer is unavailable');
+        var sab = create(sharedBufferPrototype);
+        if (!$js_sab_attach(sab, handleId))
+            throw new RangeErrorObject('Failed to attach SharedArrayBuffer');
+        $hidden_slot_set(sab, memoryOwnerSlot, state);
+        return sab;
+    }
+    function newSharedMemoryState(id) {
+        var state = [realm, id, 3, null, null];
+        var handleId = command(27, id, 4);
+        state[3] = makeSharedBuffer(handleId, state);
+        return state;
+    }
+    function pageCount(value) {
+        var count = +value;
+        if (!(count >= 0 && count <= 4294967295)) throw new TypeErrorObject('Invalid WebAssembly page count');
+        return count >>> 0;
+    }
+    function Memory(descriptor) {
+        if (!(this instanceof Memory) || apply(has, memories, [this]))
+            throw new TypeErrorObject('WebAssembly.Memory requires new');
+        if (descriptor === null || (typeof descriptor !== 'object' && typeof descriptor !== 'function'))
+            throw new TypeErrorObject('Expected a WebAssembly.Memory descriptor');
+        var address = descriptor.address;
+        if (address !== undefined && '' + address !== 'i32')
+            throw new TypeErrorObject('Only 32-bit WebAssembly memory is supported');
+        var initial = pageCount(descriptor.initial);
+        if (initial > 65536) throw new RangeErrorObject('Invalid initial WebAssembly memory size');
+        var maximum = descriptor.maximum;
+        if (maximum === undefined) maximum = -1;
+        else {
+            maximum = pageCount(maximum);
+            if (maximum < initial || maximum > 65536)
+                throw new RangeErrorObject('Invalid maximum WebAssembly memory size');
+        }
+        var shared = !!descriptor.shared;
+        if (shared && maximum === -1) throw new TypeErrorObject('Shared WebAssembly memory requires a maximum');
+        if (shared) {
+            var sharedId = command(25, initial, maximum);
+            if (sharedId <= 0) throw new RangeErrorObject('Cannot allocate WebAssembly memory');
+            var sharedState = newSharedMemoryState(sharedId);
+            apply(set, memories, [this, sharedState]);
+            return;
+        }
+        if (command(22, initial, 0) !== 1) throw new RangeErrorObject('Cannot allocate WebAssembly memory');
+        try {
+            var state = newMemoryState(initial * 65536);
+            var id = command(23, maximum, state[3]);
+            if (id <= 0) throw new RangeErrorObject('Cannot allocate WebAssembly memory');
+            state[1] = id;
+            apply(set, memories, [this, state]);
+        } finally {
+            command(15, 0, 0);
+        }
+    }
     var memoryPrototype = Memory.prototype;
+    if (typeof Symbol === 'function' && Symbol.toStringTag)
+        define(memoryPrototype, Symbol.toStringTag, {value: 'WebAssembly.Memory', configurable: true});
     function memoryState(memory) {
         var state = apply(get, memories, [memory]);
         if (state === undefined) throw new TypeErrorObject('Expected a WebAssembly.Memory');
@@ -149,6 +217,14 @@
         return state[state[2]];
     }, configurable: true, enumerable: true});
     function growMemory(state, count, shouldThrow) {
+        if (command(27, state[1], 1) === 1) {
+            var prevShared = count > 268435455 ? -1 : command(26, state[1], count | 0);
+            if (prevShared < 0) {
+                if (shouldThrow) throw new RangeErrorObject('Maximum WebAssembly memory size exceeded');
+                return -1;
+            }
+            return prevShared;
+        }
         // Only pass exact, positive-range Smis (or zero) through the native command.
         var pages = count > 268435455 ? -1 : command(8, state[1], count | 0);
         if (pages < 0) {
@@ -180,14 +256,11 @@
     }
     define(memoryPrototype, 'grow', {value: function grow(delta) {
         var state = memoryState(this);
-        // EnforceRange for Wasm page counts checks the number *before* truncation.
         // ToNumber can run user code, even another grow: read the buffer afterward.
-        var count = +delta;
-        if (!(count >= 0 && count <= 4294967295)) throw new TypeErrorObject('Invalid WebAssembly page count');
-        return growMemory(state, count, true);
+        return growMemory(state, pageCount(delta), true);
     }, writable: true, configurable: true, enumerable: true});
 
-    // Fixed funcref tables come only from instances. No JS mutation API is installed.
+    // Funcref tables come from instances and support get/set/grow.
     function Table() { throw new TypeErrorObject('Standalone WebAssembly.Table is not supported'); }
     var tablePrototype = Table.prototype;
     function tableState(table) {
@@ -195,47 +268,56 @@
         if (state === undefined) throw new TypeErrorObject('Expected a WebAssembly.Table');
         return state;
     }
+    function tableIndex(value, message) {
+        var offset = +value;
+        if (!(offset >= 0 && offset <= 4294967295)) throw new TypeErrorObject(message);
+        return offset >>> 0;
+    }
     define(tablePrototype, 'length', {get: function () {
         var length = command(10, tableState(this)[0], 0);
         if (length < 0) throw new RuntimeError('Could not read WebAssembly table length');
         return length;
     }, configurable: true, enumerable: true});
     define(tablePrototype, 'get', {value: function get(index) {
-        var state = tableState(this), offset = +index;
-        if (!(offset >= 0 && offset <= 4294967295)) throw new TypeErrorObject('Invalid WebAssembly table index');
-        var target = offset > 268435455 ? -7 : command(11, state[0], offset | 0);
+        var tState = tableState(this), offset = tableIndex(index, 'Invalid WebAssembly table index');
+        if (offset > 268435455) throw new RangeErrorObject('WebAssembly table index out of bounds');
+        var ext = tState[2][offset];
+        if (ext !== undefined) return ext;
+        var target = command(11, tState[0], offset | 0);
         if (target === -7) throw new RangeErrorObject('WebAssembly table index out of bounds');
         if (target < 0) throw new RuntimeError('Could not read WebAssembly table');
-        return target === 0 ? null : state[1](target - 1);
+        return target === 0 ? null : tState[1](target - 1);
+    }, writable: true, configurable: true, enumerable: true});
+    define(tablePrototype, 'set', {value: function set(index, value) {
+        var tState = tableState(this), offset = tableIndex(index, 'Invalid WebAssembly table index');
+        var meta;
+        if (value !== null) {
+            meta = apply(get, exportedFuncMeta, [value]);
+            if (meta === undefined) throw new TypeErrorObject('WebAssembly.Table.set(): Argument 1 must be null or an exported WebAssembly function');
+        }
+        tState[3](offset, value, meta);
+    }, writable: true, configurable: true, enumerable: true});
+    define(tablePrototype, 'grow', {value: function grow(delta, value) {
+        var tState = tableState(this), count = tableIndex(delta, 'Invalid WebAssembly table growth delta');
+        var fill = value === undefined ? null : value, meta;
+        if (fill !== null) {
+            meta = apply(get, exportedFuncMeta, [fill]);
+            if (meta === undefined) throw new TypeErrorObject('WebAssembly.Table.grow(): Argument 1 must be null or an exported WebAssembly function');
+        }
+        var prev = count > 268435455 ? -1 : command(29, tState[0], count | 0);
+        if (prev < 0) throw new RangeErrorObject('Maximum WebAssembly table size exceeded');
+        if (fill !== null) {
+            for (var i = 0; i < count; i++) tState[3](prev + i, fill, meta);
+        }
+        return prev;
     }, writable: true, configurable: true, enumerable: true});
 
     // Native writes only Smis to this fixed dense packet; references stay traced.
     // Copy the arguments before calling user code: a nested dispatch reuses the packet.
-    function linkImports(id, imports, count, exposed) {
-        var functions = create(null), resultKinds = create(null), paramTypes = create(null), needsFloat = false;
-        importEntries(id, count, function (i, group, name, sigKey, resKind, pTypes) {
-            var namespace = imports[group];
-            if (namespace === null || (typeof namespace !== 'object' && typeof namespace !== 'function'))
-                throw new TypeErrorObject('Expected a WebAssembly import namespace');
-            var fn = namespace[name];
-            if (typeof fn !== 'function') throw new LinkError('Expected a callable WebAssembly import');
-            var known = apply(get, functionTypes, [fn]);
-            if (known !== undefined) {
-                if (known !== sigKey) throw new LinkError('Incompatible WebAssembly function import');
-                exposed[i] = fn;
-            }
-            functions[i] = fn;
-            resultKinds[i] = resKind;
-            paramTypes[i] = pTypes;
-            if (resKind === 2 || resKind === 4) needsFloat = true;
-            for (var p = 0; p < pTypes.length; p++) {
-                if (pTypes[p] >= 2) needsFloat = true;
-            }
-        });
-        var scratch = needsFloat ? floatView() : undefined;
+    function createPacket(state, functions, resultKinds, paramTypes, extFunctions, extResultKinds, extParamTypes) {
         // Holder, dispatch, exception, import index, argc; four little-endian
         // 16-bit result lanes; then four lanes per argument (at most 32).
-        var packet = [undefined,undefined,undefined,0,0,0,0,0,0,
+        var packet = [state,undefined,undefined,0,0,0,0,0,0,
                       0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
                       0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
                       0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
@@ -255,7 +337,24 @@
                     packet[8] = 0;
                     return;
                 }
-                var args = [], pTypes = paramTypes[target];
+                var targetFn, pTypes, kind;
+                if (target <= -2) {
+                    var extIdx = -2 - target;
+                    targetFn = extFunctions[extIdx];
+                    pTypes = extParamTypes[extIdx];
+                    kind = extResultKinds[extIdx];
+                } else {
+                    targetFn = functions[target];
+                    pTypes = paramTypes[target];
+                    kind = resultKinds[target];
+                }
+                var scratch = (kind === 2 || kind === 4) ? floatView() : undefined;
+                if (scratch === undefined) {
+                    for (var s = 0; s < argc; s++) {
+                        if (pTypes[s] >= 2) { scratch = floatView(); break; }
+                    }
+                }
+                var args = [];
                 for (var i = 0; i < argc; i++) {
                     var b = 9 + 4 * i, pt = pTypes[i];
                     if (pt === 1) {
@@ -274,8 +373,7 @@
                         args[i] = packet[b] | (packet[b + 1] << 16);
                     }
                 }
-                var result = apply(functions[target], undefined, args);
-                var kind = resultKinds[target];
+                var result = apply(targetFn, undefined, args);
                 if (kind === 2) {
                     // Coercion may dispatch again. Only touch the private view
                     // after it finishes. Use the original writer, not a page override.
@@ -309,7 +407,37 @@
         return packet;
     }
 
-    function makeExport(handle, index, resKind, pTypes, state, packet) {
+    function linkImports(id, imports, count, exposed, usesHostGrow, extFunctions, extResultKinds, extParamTypes) {
+        var functions = create(null), resultKinds = create(null), paramTypes = create(null);
+        var functionIndex = 0, memory;
+        importEntries(id, count, function (ordinal, group, name, sigKey, resKind, pTypes) {
+            var namespace = imports[group];
+            if (namespace === null || (typeof namespace !== 'object' && typeof namespace !== 'function'))
+                throw new TypeErrorObject('Expected a WebAssembly import namespace');
+            var fn = namespace[name];
+            if (resKind === -1) {
+                if (!apply(has, memories, [fn])) throw new LinkError('Expected a WebAssembly.Memory import');
+                memory = fn;
+                return;
+            }
+            // Function indices are dense even when a memory intervenes.
+            var i = functionIndex++;
+            if (typeof fn !== 'function') throw new LinkError('Expected a callable WebAssembly import');
+            var known = apply(get, functionTypes, [fn]);
+            if (known !== undefined) {
+                if (known !== sigKey) throw new LinkError('Incompatible WebAssembly function import');
+                exposed[i] = fn;
+            }
+            functions[i] = fn;
+            resultKinds[i] = resKind;
+            paramTypes[i] = pTypes;
+        });
+        if (!usesHostGrow && functionIndex === 0) return {memory: memory, packet: undefined};
+        var packet = createPacket(undefined, functions, resultKinds, paramTypes, extFunctions, extResultKinds, extParamTypes);
+        return {memory: memory, packet: packet};
+    }
+
+    function makeExport(handle, index, resKind, pTypes, state, instCtx) {
         var arity = pTypes.length, needsFloat = resKind === 2 || resKind === 4;
         for (var i = 0; i < arity; i++) {
             if (pTypes[i] >= 2) needsFloat = true;
@@ -341,6 +469,7 @@
                     encoded += fromCharCode(value & 65535, value >>> 16);
                 }
             }
+            var packet = instCtx.packet;
             var low = command(5, packet !== undefined ? packet : state === undefined ? undefined : state[state[2]], encoded);
             if (low === -12) {
                 var thrown = packet[2];
@@ -358,6 +487,8 @@
             if (low === -10) throw new RuntimeError('WebAssembly invalid conversion to integer');
             // Engines report a Wasm stack overflow as a RangeError.
             if (low === -11) throw new RangeErrorObject('Maximum call stack size exceeded');
+            if (low === -13) throw new RuntimeError('Unaligned atomic memory access');
+            if (low === -14) throw new RuntimeError('Atomic wait on non-shared memory');
             if (low < 0) throw new RuntimeError('WebAssembly export failed');
             if (resKind === 1) return (command(6, 1, 0) << 16) | low;
             if (resKind === 2) {
@@ -381,23 +512,23 @@
         var id = moduleHandle(module);
         if (imports !== undefined && (imports === null || (typeof imports !== 'object' && typeof imports !== 'function')))
             throw new TypeError('Expected an imports object');
-        var count = command(13,id,0), usesExportedGrow = command(21, id, 0) === 1, packet, functions = create(null);
-        if (count > 0) {
-            if (imports === undefined) throw new TypeErrorObject('Expected a WebAssembly imports object');
-            packet = linkImports(id, imports, count, functions);
-        } else if (usesExportedGrow) {
-            packet = linkImports(id, undefined, 0, functions);
+        var count = command(13,id,0), usesHostGrow = command(21, id, 0) === 1, functions = create(null);
+        var extFunctions = [], extResultKinds = [], extParamTypes = [];
+        var instCtx = { packet: undefined }, memory, state;
+        if (count > 0 && imports === undefined) throw new TypeErrorObject('Expected a WebAssembly imports object');
+        if (count > 0 || usesHostGrow) {
+            var linked = linkImports(id, imports, count, functions, usesHostGrow, extFunctions, extResultKinds, extParamTypes);
+            instCtx.packet = linked.packet;
+            memory = linked.memory;
+            // Later import getters may have grown this memory. Only now borrow it.
+            if (memory !== undefined) state = memoryState(memory);
         }
-        var size = command(7, id, 0), buffer, memory, state;
+        var size = command(7, id, 0);
         if (size < -1) throw new RangeErrorObject('WebAssembly.Instance(): Out of memory: Cannot allocate Wasm memory for new instance');
         try {
-            if (size >= 0) {
-                state = [realm, 0, 3, null, null];
-                buffer = makeBuffer(size, state);
-                state[3] = buffer;
-                if (packet !== undefined) packet[0] = state;
-            }
-            var handle = command(2, id, buffer);
+            if (size >= 0) state = newMemoryState(size);
+            if (instCtx.packet !== undefined) instCtx.packet[0] = state;
+            var handle = command(2, id, state === undefined ? undefined : state[state[2]]);
         } finally {
             command(15, 0, 0);
         }
@@ -406,11 +537,63 @@
         if (handle === -3) throw new RangeErrorObject('WebAssembly.Instance(): Out of memory: Cannot allocate Wasm memory for new instance');
         if (handle <= 0) throw new LinkError('Could not create native WebAssembly instance');
         if (size >= 0) {
-            state[1] = handle;
+            var memId = command(24, handle, 0);
+            state[1] = memId;
+            if (command(27, memId, 1) === 1)
+                state[3] = makeSharedBuffer(command(27, memId, 4), state);
             memory = create(memoryPrototype);
             apply(set, memories, [memory, state]);
         }
         var exports = create(null), entry = create(null), table;
+        var extSlots = create(null), extCache = new WeakMap();
+        function setTableSlot(offset, value, meta) {
+            if (offset > 268435455) throw new RangeErrorObject('WebAssembly table index out of bounds');
+            if (value === null) {
+                command(19, offset | 0, 0);
+                var rc = command(30, handle, -1);
+                if (rc === -7) throw new RangeErrorObject('WebAssembly table index out of bounds');
+                if (rc < 0) throw new RuntimeError('Could not set WebAssembly table element');
+                delete extSlots[offset];
+                return;
+            }
+            if (meta.handle === handle) {
+                command(19, offset | 0, 0);
+                var rcLocal = command(30, handle, meta.index);
+                if (rcLocal === -7) throw new RangeErrorObject('WebAssembly table index out of bounds');
+                if (rcLocal < 0) throw new RuntimeError('Could not set WebAssembly table element');
+                delete extSlots[offset];
+                return;
+            }
+            var curLen = command(10, handle, 0);
+            if (curLen < 0) throw new RuntimeError('Could not read WebAssembly table length');
+            if (offset >= curLen) throw new RangeErrorObject('WebAssembly table index out of bounds');
+            var descIdx = apply(get, extCache, [value]);
+            if (descIdx === undefined) {
+                if (meta.pTypes.length > 32) throw new TypeErrorObject('External WebAssembly table function has too many parameters');
+                if (instCtx.packet === undefined) {
+                    instCtx.packet = createPacket(state, create(null), create(null), create(null), extFunctions, extResultKinds, extParamTypes);
+                }
+                var cbIdx = extFunctions.length;
+                extFunctions[cbIdx] = value;
+                extResultKinds[cbIdx] = meta.resKind;
+                extParamTypes[cbIdx] = meta.pTypes;
+                var sigStr = fromCharCode(cbIdx & 65535, cbIdx >>> 16, meta.resKind, meta.pTypes.length);
+                for (var p = 0; p < meta.pTypes.length; p++) sigStr += fromCharCode(meta.pTypes[p]);
+                descIdx = command(31, handle, sigStr);
+                if (descIdx < 0) {
+                    extFunctions.length = cbIdx;
+                    extResultKinds.length = cbIdx;
+                    extParamTypes.length = cbIdx;
+                    throw new RuntimeError('Could not register external WebAssembly table function');
+                }
+                apply(set, extCache, [value, descIdx]);
+            }
+            command(19, offset | 0, 0);
+            var rcExt = command(30, handle, -descIdx - 2);
+            if (rcExt === -7) throw new RangeErrorObject('WebAssembly table index out of bounds');
+            if (rcExt < 0) throw new RuntimeError('Could not set WebAssembly table element');
+            extSlots[offset] = value;
+        }
         // Named exports and table slots resolve through the same per-instance cache.
         function resolveFunction(index) {
             var fn = functions[index];
@@ -425,8 +608,11 @@
                     pTypes[p] = pt;
                     sigKey += pt;
                 }
-                fn = makeExport(handle, index, resKind, pTypes, state, packet);
+                fn = makeExport(handle, index, resKind, pTypes, state, instCtx);
+                define(fn, 'length', {value: arity, writable: false, enumerable: false, configurable: true});
+                define(fn, 'name', {value: '' + index, writable: false, enumerable: false, configurable: true});
                 apply(set, functionTypes, [fn, sigKey]);
+                apply(set, exportedFuncMeta, [fn, {handle: handle, index: index, sigKey: sigKey, resKind: resKind, pTypes: pTypes}]);
                 functions[index] = fn;
             }
             return fn;
@@ -437,7 +623,7 @@
             else if (index === -2) {
                 if (table === undefined) {
                     table = create(tablePrototype);
-                    apply(set, tables, [table, [handle, resolveFunction]]);
+                    apply(set, tables, [table, [handle, resolveFunction, extSlots, setTableSlot]]);
                 }
                 entry.value = table;
             } else entry.value = resolveFunction(index);
@@ -521,6 +707,20 @@
     function validate(source) {
         return sourceCommand(0, source) === 1;
     }
+    globalThis.__browserWasmShared = {
+        tryExport: function (value) {
+            var state = apply(get, memories, [value]);
+            if (!state || command(27, state[1], 1) !== 1) return null;
+            return [command(27, state[1], 4), command(27, state[1], 0), command(27, state[1], 2)];
+        },
+        adopt: function (handleId, initialPages, maxPages) {
+            var id = command(28, handleId, maxPages);
+            if (id <= 0) throw new RangeErrorObject('Failed to adopt shared WebAssembly.Memory');
+            var memory = create(memoryPrototype);
+            apply(set, memories, [memory, newSharedMemoryState(id)]);
+            return memory;
+        }
+    };
     globalThis.WebAssembly = {Module: Module, Instance: Instance, Memory: Memory, Table: Table, compile: compile, instantiate: instantiate,
         compileStreaming: compileStreaming, instantiateStreaming: instantiateStreaming, validate: validate, CompileError: CompileError, LinkError: LinkError, RuntimeError: RuntimeError};
 })

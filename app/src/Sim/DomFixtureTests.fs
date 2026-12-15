@@ -1553,6 +1553,82 @@ body { margin: 0; background: white; }
       Pixels =
         [ pixel "putImageData solid pixel" 0 0 8 8 (Color.rgba 12uy 34uy 210uy 255uy) 5 64 ] }
 
+let private fragmentTargetFixture =
+    { Name = "fragment target queries and CSS agree on the first decoded ID"
+      Url = "https://example.test/target#hello%20world"
+      Html = """<!doctype html><style>div{width:11px}div:target{width:53px}</style>
+<body><a name="hello world"></a><div id="hello world"><i></i></div><div id="hello world"></div></body>"""
+      Width = 200
+      Height = 120
+      Mode = PageScript """
+document.addEventListener('DOMContentLoaded', function () {
+    const node = document.querySelector(':target');
+    const first = document.querySelector('div');
+    if (node !== first || document.querySelectorAll(':TARGET').length !== 1) throw Error('target identity');
+    if (first.matches(':not(:target)') || first.firstChild.closest(':target') !== first) throw Error('matching');
+    document.body.setAttribute('data-width', first.getBoundingClientRect().width);
+});
+"""
+      PumpIterations = 3
+      Queries = [ query "body" |> withAttr "data-width" "53" ]
+      Pixels = [] }
+
+let private requestSignalFixture =
+    { Name = "Request signal follows abort through copies without aliasing the caller"
+      Url = "https://example.test/request"
+      Html = "<!doctype html><body></body>"
+      Width = 200
+      Height = 120
+      Mode = PageScript """
+const ctrl = new AbortController();
+const request = new Request(document.URL, {get signal() { return ctrl.signal; }});
+const cloned = request.clone(), copy = new Request(request), independent = new Request(request, {signal:null});
+if (!(request.signal instanceof AbortSignal) || request.signal === ctrl.signal ||
+    cloned.signal === request.signal || copy.signal === request.signal || request.signal.aborted) throw Error('identity');
+let calls = 0;
+cloned.signal.addEventListener('abort', () => { calls++; });
+const reason = {};
+ctrl.abort(reason);
+if (calls !== 1 || cloned.signal.reason !== reason || !copy.signal.aborted || independent.signal.aborted ||
+    request.signal.reason !== reason || request.clone().signal.reason !== reason) throw Error('propagation');
+let rejected = false;
+try { new Request(document.URL, {signal:{}}); } catch(e) { rejected = e instanceof TypeError; }
+if (rejected && !new Request(document.URL).signal.aborted) document.body.setAttribute('data-signal', 'ok');
+"""
+      PumpIterations = 0
+      Queries = [ query "body" |> withAttr "data-signal" "ok" ]
+      Pixels = [] }
+
+let private linkHrefFixture =
+    { Name = "link href reflects against the current base while document.domain follows the origin"
+      Url = "https://sub.example.test:8443/page"
+      Html = """<!doctype html><head><base href="https://assets.example.test/images/">
+<link rel="icon" type="image/svg+xml" href="icon.svg"></head><body></body>"""
+      Width = 200
+      Height = 120
+      Mode = PageScript """
+var icon = document.querySelector('link[rel="icon"]');
+document.body.setAttribute('data-domain', document.domain);
+document.body.setAttribute('data-icon', icon.href);
+icon.href = '../dark.svg';
+document.body.setAttribute('data-raw', icon.getAttribute('href'));
+document.querySelector('base').setAttribute('href', 'https://cdn.example.test/a/b/');
+document.body.setAttribute('data-resolved', icon.href);
+icon.setAttribute('href', '');
+document.body.setAttribute('data-empty', icon.href);
+icon.removeAttribute('href');
+document.body.setAttribute('data-missing', icon.href === '' ? 'yes' : 'no');
+"""
+      PumpIterations = 0
+      Queries =
+        [ query "body" |> withAttr "data-domain" "sub.example.test"
+          |> withAttr "data-icon" "https://assets.example.test/images/icon.svg"
+          |> withAttr "data-raw" "../dark.svg"
+          |> withAttr "data-resolved" "https://cdn.example.test/a/dark.svg"
+          |> withAttr "data-empty" "https://cdn.example.test/a/b/"
+          |> withAttr "data-missing" "yes" ]
+      Pixels = [] }
+
 let private thinDomSurfaceFixture =
     { Name = "document API mutation, identity and traversal"
       Html = """<html><head><style>
@@ -1946,6 +2022,153 @@ let private domCssStyleSheetFixture =
           |> withAttr "data-replace" "ok" ]
       Pixels = [] }
 
+let private adoptedSheetCascadeFixture =
+    { Name = "adoptedStyleSheets document and shadow cascade"
+      Html = """<!doctype html><style>body{margin:0}.box{width:11px;height:20px}</style>
+<body><div class="box" id="light"></div><div id="host"></div><div id="other"></div></body>"""
+      Url = "https://example.test/adopted-cascade"
+      Width = 160
+      Height = 100
+      PumpIterations = 3
+      Mode = PageScript """
+(function () {
+    function check(ok, detail) { if (!ok) throw new Error(detail); }
+    function makeRoot(id, mode) {
+        var root = document.getElementById(id).attachShadow({mode: mode});
+        root.innerHTML = '<style>.box{width:17px;height:20px}</style><div class="box"></div>';
+        return root;
+    }
+    var light = document.getElementById('light');
+    var open = makeRoot('host', 'open'), closed = makeRoot('other', 'closed');
+    var first = open.querySelector('.box'), second = closed.querySelector('.box');
+    function widths(a, b, c, step) {
+        var sizes = [light.getBoundingClientRect().width, first.getBoundingClientRect().width, second.getBoundingClientRect().width];
+        check(sizes[0] === a && sizes[1] === b && sizes[2] === c, step + ': ' + sizes.join(','));
+    }
+    var shared = new CSSStyleSheet(), local = new CSSStyleSheet();
+    shared.replaceSync('.box{width:31px}');
+    local.replaceSync('.box{width:47px}');
+    widths(11, 17, 17, 'initial');
+    document.adoptedStyleSheets = [shared, local];
+    widths(47, 17, 17, 'document order and scope');
+    check(open.adoptedStyleSheets !== closed.adoptedStyleSheets, 'distinct root lists');
+    open.adoptedStyleSheets = [local, shared, local];
+    closed.adoptedStyleSheets.push(shared);
+    widths(47, 47, 31, 'shadow order and duplicate');
+    var late = document.createElement('style');
+    late.textContent = '.box{width:23px}';
+    document.head.appendChild(late);
+    var lateShadow = document.createElement('style');
+    lateShadow.textContent = '.box{width:17px}';
+    open.appendChild(lateShadow);
+    widths(47, 47, 31, 'adopted sheets follow later style elements');
+    open.adoptedStyleSheets.pop();
+    document.adoptedStyleSheets.reverse();
+    widths(31, 31, 31, 'reordered');
+    shared.replaceSync('.box{width:53px}');
+    widths(53, 53, 53, 'replaceSync');
+    shared.insertRule('.box{width:69px}', 1);
+    widths(69, 69, 69, 'insertRule');
+    shared.deleteRule(1);
+    widths(53, 53, 53, 'deleteRule');
+    shared.disabled = true;
+    widths(47, 47, 17, 'disabled');
+    open.adoptedStyleSheets.length = 0;
+    shared.disabled = false;
+    widths(53, 17, 53, 'removed adopter');
+    var host = document.getElementById('other');
+    host.remove();
+    shared.replaceSync('.box{width:73px}');
+    document.body.appendChild(host);
+    widths(73, 17, 73, 'reattached');
+    shared.replace('.box{width:89px;background:rgb(20,150,110)}').then(function (sheet) {
+        check(sheet === shared, 'replace result');
+        widths(89, 17, 89, 'replace');
+        document.body.setAttribute('data-adopted', 'ok');
+    });
+})();
+"""
+      Queries = [ query "body" |> withAttr "data-adopted" "ok" ]
+      Pixels =
+        [ pixel "adopted document background" 0 0 88 20 (Color.rgba 20uy 150uy 110uy 255uy) 10 1400
+          pixel "adopted shadow background" 0 40 88 20 (Color.rgba 20uy 150uy 110uy 255uy) 10 1400 ] }
+
+let private adoptedSheetListFixture =
+    { Name = "adoptedStyleSheets observable list and validation"
+      Html = """<!doctype html><style id="ordinary">#target{width:10px}</style><body><div id="target"></div></body>"""
+      Url = "https://example.test/adopted-list"
+      Width = 160
+      Height = 100
+      PumpIterations = 3
+      Mode = AfterMinorGc("""
+var adoptionCheck = (function () {
+    function check(ok, detail) { if (!ok) throw new Error(detail); }
+    function rejects(fn, name) {
+        try { fn(); } catch (e) { check(e.name === name, 'expected ' + name + ', got ' + e.name); return; }
+        throw new Error('expected ' + name);
+    }
+    var list = document.adoptedStyleSheets, target = document.getElementById('target');
+    var a = new CSSStyleSheet(), b = new CSSStyleSheet();
+    a.replaceSync('#target{width:25px}');
+    b.replaceSync('#target{width:45px}');
+    function width(n, label) {
+        var w = target.getBoundingClientRect().width;
+        check(w === n, label + ': width ' + w);
+    }
+    check(Array.isArray(list) && list.length === 0, 'initial array');
+    check(list.push(a, b) === 2 && list[1] === b, 'push');
+    width(45, 'push');
+    document.adoptedStyleSheets = list;
+    check(list === document.adoptedStyleSheets && [...list][0] === a && list.length === 2, 'self assignment');
+    document.adoptedStyleSheets = new Set([b, a]);
+    check(list[0] === b && list[1] === a, 'iterable assignment');
+    width(25, 'set');
+    list.push(a);
+    var removed = list.splice(0, 3, b);
+    check(removed[1] === a && removed[2] === a && list.length === 1, 'splice');
+    width(45, 'splice');
+    list[0] = a;
+    width(25, 'index');
+    list.unshift(b);
+    check(list.shift() === b && list.length === 1, 'shift');
+    Object.defineProperty(list, '1', {value: b});
+    width(45, 'defineProperty');
+    check(!Reflect.set(list, '3', a) && !Reflect.set(list, 'length', 4), 'no holes');
+    check(!Reflect.deleteProperty(list, '0') && !Reflect.defineProperty(list, '0', {writable:false}), 'dense descriptors');
+    check(!Reflect.preventExtensions(list), 'always extensible');
+    rejects(function () { list.length = -1; }, 'RangeError');
+    rejects(function () { document.adoptedStyleSheets = [b, {}]; }, 'TypeError');
+    rejects(function () { document.adoptedStyleSheets = {0:a, length:1}; }, 'TypeError');
+    rejects(function () { list.push(null); }, 'TypeError');
+    check(list[0] === a && list[1] === b && list.length === 2, 'failed conversion preserves list');
+    check(delete list[1] && list.length === 1, 'delete last');
+    width(25, 'delete last');
+    var style = document.getElementById('ordinary'), inline = style.sheet;
+    rejects(function () { list[0] = inline; }, 'NotAllowedError');
+    rejects(function () { a.insertRule('@import "ignored.css";'); }, 'SyntaxError');
+    rejects(function () { inline.replaceSync(''); }, 'NotAllowedError');
+    inline.replace('').catch(function (e) { document.body.setAttribute('data-reject', e.name); });
+    style.remove();
+    rejects(function () { list.push(inline); }, 'NotAllowedError');
+    var foreign = document.implementation.createDocument(null, '', null);
+    rejects(function () { foreign.adoptedStyleSheets = [a]; }, 'NotAllowedError');
+    var host = document.createElement('div'), root = host.attachShadow({mode: 'open'});
+    root.adoptedStyleSheets = [a];
+    var held = root.adoptedStyleSheets;
+    foreign.adoptNode(host);
+    check(held.length === 0 && held === root.adoptedStyleSheets, 'moving host resets list');
+    rejects(function () { held.push(a); }, 'NotAllowedError');
+    return function () {
+        check(document.adoptedStyleSheets === list && list[0] === a, 'retained identity');
+        a.replaceSync('#target{width:71px}');
+        width(71, 'retained mutation');
+        document.body.setAttribute('data-list', 'ok');
+    };
+})();
+""", "adoptionCheck(); 'ok';")
+      Queries = [ query "body" |> withAttr "data-list" "ok" |> withAttr "data-reject" "NotAllowedError" ]
+      Pixels = [] }
+
 let private fixtures =
     [ fullBrowserAsyncMutationFixture
       modernQuoteDomMutationFixture
@@ -1955,9 +2178,14 @@ let private fixtures =
       modernQuoteDomComputedStyleFixture
       modernQuoteDomCanvasFixture
       modernQuoteDomImageDataFixture
+      fragmentTargetFixture
+      requestSignalFixture
+      linkHrefFixture
       thinDomSurfaceFixture
       thinDomImageDataFixture
       domCssStyleSheetFixture
+      adoptedSheetCascadeFixture
+      adoptedSheetListFixture
       domWrapperLifecycleFixture
       domClickDelegationFixture
       domCustomElementsFixture ]

@@ -45,11 +45,14 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Engine.fsproj" />
-    <ProjectReference Include="..\..\wasm\Wasm.fsproj" />
-    <ProjectReference Include="..\..\js\Js.fsproj" />
+    <PackageReference Include="Rbt.Compiler.Wasm" Version="$(RbtCompilerVersion)" Condition="'$(RbtCompilerDir)' == ''" />
+    <PackageReference Include="Rbt.Compiler.Js" Version="$(RbtCompilerVersion)" Condition="'$(RbtCompilerDir)' == ''" />
+    <ProjectReference Include="$(RbtCompilerDir)/wasm/Wasm.fsproj" Condition="'$(RbtCompilerDir)' != ''" />
+    <ProjectReference Include="$(RbtCompilerDir)/js/Js.fsproj" Condition="'$(RbtCompilerDir)' != ''" />
     <ProjectReference Include="..\..\platform\Platform.fsproj" />
     <ProjectReference Include="..\..\storage\Storage.fsproj" />
-    <PackageReference Include="Rbt.Renderer" Version="$(RbtRendererVersion)" />
+    <PackageReference Include="Rbt.Renderer" Version="$(RbtRendererVersion)" Condition="'$(RbtRendererProject)' == ''" />
+    <ProjectReference Include="$(RbtRendererProject)" Condition="'$(RbtRendererProject)' != ''" />
     <PackageReference Include="XParsec" Version="0.3.1" />
   </ItemGroup>
 </Project>

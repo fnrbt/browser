@@ -168,11 +168,8 @@ let private clearColor = Color.rgba 0uy 0uy 0uy 0uy
 let private raster width height commands =
     Scene.render (Raster.create()) width height (Cmd.Clear clearColor :: commands)
 
-let private fullRect width height = rect 0. 0. (float width) (float height)
-
 let private prior (frame: Framebuffer) =
-    let bounds = fullRect frame.W frame.H
-    Cmd.DrawImage(frame, bounds, bounds, false)
+    Cmd.Blit(frame, vec2 0. 0., 1.)
 
 // Clear is destination-out regardless of drawing state. Rasterize its (possibly transformed
 // and clipped) coverage with the same CPU renderer as the ordinary drawing operations.
@@ -365,7 +362,10 @@ type Session() =
 
     member _.Resolve(id: int) =
         match canvases.TryGetValue id with
-        | true, s -> s.Published |> Option.defaultWith (fun () -> failwithf "Canvas %d has no published bitmap" id)
+        | true, s ->
+            s.Published
+            |> Option.defaultWith (fun () -> failwithf "Canvas %d has no published bitmap" id)
+            |> Browser.RendererBackend.registerCanvasFrame
         | _ -> failwithf "Canvas %d does not belong to this document" id
 
     member _.Clear() =

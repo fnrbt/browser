@@ -92,6 +92,17 @@ let private isObject (value: JsValue) =
 let private getPrototypeOf (realm: Realm) (value: JsValue) =
     call (JsInterop.get realm.ObjectCtor "getPrototypeOf") realm.ObjectCtor [ value ]
 
+let private hasOwnKey (realm: Realm) (target: JsValue) (key: JsValue) =
+    isObject (call (JsInterop.get realm.ObjectCtor "getOwnPropertyDescriptor") realm.ObjectCtor [ target; key ])
+
+/// Sets `[Symbol.toStringTag] = name` (non-writable, non-enumerable, configurable) on
+/// `prototype` when it is an object (other than Object.prototype) without its own tag.
+let ensureToStringTag (realm: Realm) (prototype: JsValue) (name: string) =
+    if isObject prototype then
+        let objectProto = JsInterop.get realm.ObjectCtor "prototype"
+        if not (JsInterop.strictEquals prototype objectProto) && not (hasOwnKey realm prototype realm.ToStringTag) then
+            defineValueKey realm prototype realm.ToStringTag (JsInterop.ofString name) false false true
+
 /// The interface object and prototype of an interface; returns the prototype. An existing
 /// global of the name (an interface the QuoteLang surface still defines) is reused unless the
 /// realm owns the name, so prototype chains and identities the rest of that surface relies on
@@ -115,6 +126,7 @@ let defineInterface (realm: Realm) (name: string) (parent: string option) (lengt
             defineValue realm ctor "prototype" prototype false false false
             defineValue realm prototype "constructor" ctor true false true
             defineValue realm realm.Global name ctor true false true
+        ensureToStringTag realm prototype name
         prototype
     else
         let ctor = makeCtor ()
@@ -352,6 +364,20 @@ let construct (realm: Realm) (ctor: JsValue) (values: JsValue list) : JsValue =
 
 let callMethod (target: JsValue) (name: string) (values: JsValue list) : JsValue =
     call (JsInterop.get target name) target values
+
+/// WebIDL sequence conversion: read @@iterator once and visit each value in order.
+let forEachSequence value method' (visit: JsValue -> unit) =
+    if not (isObject value && JsInterop.isCallable method') then typeError<unit> "The provided value is not iterable."
+    let empty = JsInterop.newArray 0
+    let iterator = JsInterop.invoke method' value empty
+    if not (isObject iterator) then typeError<unit> "The iterator is not an object."
+    let next = JsInterop.get iterator "next"
+    let mutable done' = false
+    while not done' do
+        let result = JsInterop.invoke next iterator empty
+        if not (isObject result) then typeError<unit> "The iterator result is not an object."
+        done' <- JsInterop.toBoolean (JsInterop.get result "done")
+        if not done' then visit (JsInterop.get result "value")
 
 /// Whether a `(Node or DOMString)...` argument list contains the node.
 let nodesContain (values: JsValue list) (node: DomNode) =

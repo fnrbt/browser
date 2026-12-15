@@ -112,7 +112,7 @@ let create (interfaces: string list) (eventType: string) (fields: JsValue) : Eve
           RelatedTarget = (if Binding.isUndefined related then JsInterop.nullValue () else related)
           Phase = 0; Bubbles = flag "bubbles"; Cancelable = flag "cancelable"; Composed = flag "composed"
           StopPropagation = false; StopImmediate = false; Canceled = false; InPassiveListener = false
-          Dispatching = false; Trusted = false; TimeStamp = now (); Path = ResizeArray<PathEntry>(); Fields = fields }
+          Initialized = true; Dispatching = false; Trusted = false; TimeStamp = now (); Path = ResizeArray<PathEntry>(); Fields = fields }
     // isTrusted is [LegacyUnforgeable]: an own accessor of every event.
     Binding.applyUnforgeable (world ()).Realm interfaces (JsInterop.ofShared event)
     event
@@ -148,6 +148,7 @@ let cancel (event: EventState) =
 /// initEvent (DOM §2.2): ignored while the event is dispatched.
 let initialize (event: EventState) (eventType: string) (bubbles: bool) (cancelable: bool) =
     if not event.Dispatching then
+        event.Initialized <- true
         event.StopPropagation <- false
         event.StopImmediate <- false
         event.Canceled <- false
@@ -366,7 +367,7 @@ let private runHandler (event: EventState) (target: Target) (name: string) =
         | Some entry ->
             let callback = currentValue target entry
             if JsInterop.isCallable callback then
-                let special = name = "error" && event.Type = "error" && List.contains "ErrorEvent" event.Interfaces
+                let special = name = "error" && isWindowTarget target && List.contains "ErrorEvent" event.Interfaces
                 let arguments =
                     if special then
                         [ "message"; "filename"; "lineno"; "colno"; "error" ] |> List.map (fun f -> JsInterop.get event.Fields f)
@@ -405,6 +406,16 @@ let leaveHostTask (saved: bool * int) =
     w.HostTask <- task
     w.CallbackDepth <- depth
 
+/// WebIDL's "call a user object's operation" includes the property lookup.
+/// Protect it with the same exception boundary as the call: a throwing getter
+/// must be reported without interrupting dispatch or leaving the event in use.
+let createObjectListenerInvoker () =
+    JsInterop.export "invokeEventListener" 1 (fun callback args ->
+        let handleEvent = JsInterop.get callback "handleEvent"
+        if not (JsInterop.isCallable handleEvent) then
+            Binding.typeError<JsValue> "The listener's handleEvent is not a function."
+        else JsInterop.invoke handleEvent callback args)
+
 let private callListenerCallback (event: EventState) (target: Target) (listener: Listener) =
     if listener.Handler then runHandler event target listener.Type
     else
@@ -412,15 +423,7 @@ let private callListenerCallback (event: EventState) (target: Target) (listener:
         let eventValue = JsInterop.ofShared event
         if JsInterop.isCallable callback then
             callReporting callback event.CurrentTarget [ eventValue ] |> ignore
-        else
-            let handleEvent = JsInterop.get callback "handleEvent"
-            if JsInterop.isCallable handleEvent then callReporting handleEvent callback [ eventValue ] |> ignore
-            else
-                let w = world ()
-                let error =
-                    Binding.construct w.Realm (JsInterop.get w.Realm.Global "TypeError")
-                        [ JsInterop.ofString "The listener's handleEvent is not a function." ]
-                callReporting (JsInterop.get w.Realm.Global "reportError") w.Realm.Global [ error ] |> ignore
+        else callReporting (world ()).InvokeObjectListener callback [ eventValue ] |> ignore
 
 /// Calls a listener; window.event is the event meanwhile, unless the invocation target is in a
 /// shadow tree (DOM "inner invoke"). In a host task the listener was called with an empty
@@ -494,6 +497,94 @@ let construct (iface: string) (eventType: string) (init: JsValue) : EventState =
         | None -> JsInterop.get w.Realm.Global "Event"
     let value = Binding.construct w.Realm ctor [ JsInterop.ofString eventType; init ]
     (JsInterop.tryShared<EventState> value).Value
+
+/// Document.createEvent (DOM §4.5) accepts only the historical interface table,
+/// not every constructor exposed by the realm.
+let private legacyInterface (name: string) =
+    match name.ToLowerInvariant() with
+    | "event" | "events" | "htmlevents" | "svgevents" -> "Event"
+    | "customevent" -> "CustomEvent"
+    | "uievent" | "uievents" -> "UIEvent"
+    | "mouseevent" | "mouseevents" -> "MouseEvent"
+    | "keyboardevent" -> "KeyboardEvent"
+    | "compositionevent" -> "CompositionEvent"
+    | "focusevent" -> "FocusEvent"
+    | "dragevent" -> "DragEvent"
+    | "hashchangeevent" -> "HashChangeEvent"
+    | "messageevent" -> "MessageEvent"
+    | _ -> Binding.throwDomException<string> "NotSupportedError" ("Unsupported event interface '" + name + "'.")
+
+/// Legacy UI event initializers (UI Events and Pointer Events). Convert the
+/// arguments before writing any fields: conversion can reenter script or throw.
+let installLegacy (realm: Binding.Realm) =
+    Binding.operation1 realm (Binding.prototypeOf realm "Document") "createEvent" 1 (fun this argc name ->
+        Binding.receiver "Document" (fun node -> nodeKind node = 9) this |> ignore
+        Binding.requireArgumentCount "Document" "createEvent" 1 argc
+        let iface = legacyInterface (Binding.toDOMString name)
+        let event = construct iface "" (JsInterop.undefined ())
+        event.Initialized <- false
+        JsInterop.ofShared event)
+    for iface in [ "UIEvent"; "MouseEvent"; "KeyboardEvent"; "CompositionEvent" ] do
+        let methodName = "init" + iface
+        Binding.operation realm (Binding.prototypeOf realm iface) methodName 1 (fun this args ->
+            let event = Binding.receiverOf iface (eventOf iface) this
+            Binding.requireArguments iface methodName 1 args
+            let arg i = Binding.arg args i
+            let flag i = JsInterop.toBoolean (arg i)
+            let text i = let v = arg i in if Binding.isUndefined v then "" else Binding.toDOMString v
+            let nullable i = let v = arg i in if JsInterop.isNullOrUndefined v then JsInterop.nullValue () else v
+            let eventType = Binding.toDOMString (arg 0)
+            let bubbles = flag 1
+            let cancelable = flag 2
+            let view = nullable 3
+            if not (isWindow view) && not (isObject view && JsInterop.toBoolean (Binding.callMethod (world ()).FramePrototype "isPrototypeOf" [view])) then
+                Binding.typeError<unit> "The provided view is not a Window."
+            let start detail =
+                initialize event eventType bubbles cancelable
+                JsInterop.set event.Fields "view" view
+                JsInterop.set event.Fields "detail" (JsInterop.ofInt detail)
+            let modifiers first =
+                JsInterop.set event.Fields "ctrlKey" (JsInterop.ofBoolean (flag first))
+                JsInterop.set event.Fields "altKey" (JsInterop.ofBoolean (flag (first + 1)))
+                JsInterop.set event.Fields "shiftKey" (JsInterop.ofBoolean (flag (first + 2)))
+                JsInterop.set event.Fields "metaKey" (JsInterop.ofBoolean (flag (first + 3)))
+            match iface with
+            | "CompositionEvent" ->
+                let data = text 4
+                if not event.Dispatching then
+                    start 0
+                    JsInterop.set event.Fields "data" (JsInterop.ofString data)
+            | "KeyboardEvent" ->
+                let key = text 4
+                let location = Binding.toUnsignedLong (arg 5)
+                if not event.Dispatching then
+                    start 0
+                    JsInterop.set event.Fields "key" (JsInterop.ofString key)
+                    JsInterop.set event.Fields "location" (Binding.ofInt64 location)
+                    modifiers 6
+            | "MouseEvent" ->
+                let detail = Binding.toLong (arg 4)
+                let screenX = Binding.toLong (arg 5)
+                let screenY = Binding.toLong (arg 6)
+                let clientX = Binding.toLong (arg 7)
+                let clientY = Binding.toLong (arg 8)
+                let button = Binding.toShort (arg 13)
+                let related = nullable 14
+                if not (isNull related) && (targetOf related).IsNone then
+                    Binding.typeError<unit> "The provided relatedTarget is not an EventTarget."
+                if not event.Dispatching then
+                    start detail
+                    JsInterop.set event.Fields "screenX" (JsInterop.ofInt screenX)
+                    JsInterop.set event.Fields "screenY" (JsInterop.ofInt screenY)
+                    JsInterop.set event.Fields "clientX" (JsInterop.ofInt clientX)
+                    JsInterop.set event.Fields "clientY" (JsInterop.ofInt clientY)
+                    modifiers 9
+                    JsInterop.set event.Fields "button" (JsInterop.ofInt button)
+                    event.RelatedTarget <- related
+            | _ ->
+                let detail = Binding.toLong (arg 4)
+                if not event.Dispatching then start detail
+            JsInterop.undefined ())
 
 // ---- activation behaviour --------------------------------------------------------------------------
 
@@ -581,21 +672,20 @@ let rec dispatchWith (event: EventState) (target: Target) (targetOverride: JsVal
     if not (JsInterop.strictEquals targetValue relatedTarget) || JsInterop.strictEquals targetValue event.RelatedTarget then
         let isActivationEvent = List.contains "MouseEvent" event.Interfaces && event.Type = "click"
         if isActivationEvent && hasActivationBehaviour target then activationTarget <- Some target
-        let mutable slottable =
-            match target with
-            | NodeTarget node -> (assignedSlot node false).IsSome
-            | ObjectTarget _ -> false
-        let mutable slotInClosedTree = false
         appendToPath event target (match targetOverride with Some o -> o | None -> targetValue) relatedTarget false
         let mutable current = target
         let mutable parent = parentOf target event
         while parent.IsSome do
             let p = parent.Value
-            if slottable then
-                slottable <- false
-                match p with
-                | NodeTarget slot when isClosedShadowRoot (rootOf slot) -> slotInClosedTree <- true
-                | _ -> ()
+            // At any depth, the path leaves the physical parent chain only
+            // when following a slot assignment (not a slot's fallback content).
+            let slotInClosedTree =
+                match event.Path.[event.Path.Count - 1].Item, p with
+                | NodeTarget child, NodeTarget slot ->
+                    match child.parent with
+                    | Some actual when not (obj.ReferenceEquals(actual, slot)) -> isClosedShadowRoot (rootOf slot)
+                    | _ -> false
+                | _ -> false
             let related = retarget event.RelatedTarget p
             let rootIsAncestor =
                 match current, p with
@@ -612,7 +702,6 @@ let rec dispatchWith (event: EventState) (target: Target) (targetOverride: JsVal
                 if isActivationEvent && activationTarget.IsNone && hasActivationBehaviour p then activationTarget <- Some p
                 appendToPath event p (jsOf p) related slotInClosedTree
             if parent.IsSome then parent <- parentOf p event
-            slotInClosedTree <- false
         let preActivation =
             match activationTarget with
             | Some (NodeTarget node) -> legacyPreActivation node
@@ -982,9 +1071,9 @@ let dispatchEventCall (target: Target) (value: JsValue) : bool =
     | None ->
         Binding.typeError<bool> "Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'."
     | Some event ->
-        if event.Dispatching then
+        if event.Dispatching || not event.Initialized then
             Binding.throwDomException<bool> "InvalidStateError"
-                "Failed to execute 'dispatchEvent' on 'EventTarget': The event is already being dispatched."
+                "Failed to execute 'dispatchEvent' on 'EventTarget': The event is uninitialized or already being dispatched."
         else
             event.Trusted <- false
             dispatch event target
@@ -1056,13 +1145,13 @@ let timeoutSignal (milliseconds: int64) : TargetState =
 /// AbortSignal.any(signals): "create a dependent abort signal".
 let anySignal (signals: JsValue) : TargetState =
     let sources = ResizeArray<TargetState>()
-    let count = if JsInterop.valueKind signals = 6 then JsInterop.arrayLength signals else 0
-    if JsInterop.valueKind signals <> 6 then
-        Binding.typeError<unit> "Failed to execute 'any' on 'AbortSignal': The provided value cannot be converted to a sequence."
-    for i in 0 .. count - 1 do
-        match JsInterop.tryShared<TargetState> (JsInterop.getIndex signals i) with
+    let globalObject = (world ()).Realm.Global
+    let key = JsInterop.get (JsInterop.get globalObject "Symbol") "iterator"
+    let method' = Binding.callMethod (JsInterop.get globalObject "Reflect") "get" [ signals; key ]
+    Binding.forEachSequence signals method' (fun item ->
+        match JsInterop.tryShared<TargetState> item with
         | Some s when s.IsSignal -> sources.Add s
-        | _ -> Binding.typeError<unit> "Failed to execute 'any' on 'AbortSignal': Failed to convert value to 'AbortSignal'."
+        | _ -> Binding.typeError<unit> "Failed to execute 'any' on 'AbortSignal': Failed to convert value to 'AbortSignal'.")
     let result = newSignal ()
     let mutable abortedSource: TargetState option = None
     for s in sources do
@@ -1281,11 +1370,33 @@ let dispatchInput (node: DomNode) (details: JsValue) : bool =
 /// or error, a media event, popstate, ...). The window's load event has the document as its
 /// target (HTML "legacy target override").
 let dispatchLifecycle (target: JsValue) (eventType: string) (bubbles: bool) =
+    let w = world ()
+    let nav = w.NavigationTimingEntry
+    let hasNav = isObject nav
+    let stamp () =
+        let t = now ()
+        if t <= 0.0 then 0.1 else t
+    if hasNav && eventType = "DOMContentLoaded" then
+        let t = stamp ()
+        if JsInterop.toNumber (JsInterop.get nav "domInteractive") <= 0.0 then
+            JsInterop.set nav "domInteractive" (JsInterop.ofNumber t)
+        JsInterop.set nav "domContentLoadedEventStart" (JsInterop.ofNumber t)
+    elif hasNav && eventType = "load" && isWindow target then
+        let t = max (JsInterop.toNumber (JsInterop.get nav "domContentLoadedEventEnd")) (stamp ())
+        JsInterop.set nav "domComplete" (JsInterop.ofNumber t)
+        JsInterop.set nav "loadEventStart" (JsInterop.ofNumber t)
     let init = JsInterop.newObject ()
     JsInterop.set init "bubbles" (JsInterop.ofBoolean bubbles)
     let targetOverride =
-        if eventType = "load" && isWindow target then Some (JsInterop.ofShared (world ()).Ctx.Document) else None
+        if eventType = "load" && isWindow target then Some (JsInterop.ofShared w.Ctx.Document) else None
     fire target eventType init targetOverride |> ignore
+    if hasNav && eventType = "DOMContentLoaded" then
+        let tEnd = max (JsInterop.toNumber (JsInterop.get nav "domContentLoadedEventStart")) (stamp ())
+        JsInterop.set nav "domContentLoadedEventEnd" (JsInterop.ofNumber tEnd)
+    elif hasNav && eventType = "load" && isWindow target then
+        let tEnd = max (JsInterop.toNumber (JsInterop.get nav "loadEventStart")) (stamp ())
+        JsInterop.set nav "loadEventEnd" (JsInterop.ofNumber tEnd)
+        JsInterop.set nav "duration" (JsInterop.ofNumber tEnd)
 
 /// console.error(error); an exception it throws is dropped.
 let consoleError (error: JsValue) =

@@ -896,7 +896,7 @@ let installDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
         (Some (fun this value -> ignore (Binding.receiver "Document" Browser.DomImpl.Document.is this); Events.setHandler this "selectionchange" value))
 
 let installDocumentFragment (realm: Binding.Realm) (ctx: VmDom.Context) =
-    let target = Binding.defineInterface realm "DocumentFragment" (Some "Node") 0 (None)
+    let target = Binding.defineInterface realm "DocumentFragment" (Some "Node") 0 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.DocumentFragment.construct ctx ()))))
     ctx |> ignore
     Binding.operation1 realm target "getElementById" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "DocumentFragment" "getElementById" 1 argc

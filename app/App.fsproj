@@ -83,7 +83,9 @@
     <ProjectReference Include="../engine/Engine.fsproj" />
     <ProjectReference Include="../engine/host/Engine.Host.fsproj" />
     <!-- The F# language pack and its runtime builtins (no FCS): the VM engine runs under it. -->
-    <ProjectReference Include="../js/FSharpRuntime/Js.FSharpRuntime.fsproj" />
+    <PackageReference Include="Rbt.Compiler.FSharpRuntime" Version="$(RbtCompilerVersion)" Condition="'$(RbtCompilerDir)' == ''" />
+    <ProjectReference Include="$(RbtCompilerDir)/js/FSharpRuntime/Js.FSharpRuntime.fsproj" Condition="'$(RbtCompilerDir)' != ''" />
+    <ProjectReference Include="QuoteRuntime/Browser.QuoteRuntime.fsproj" />
   </ItemGroup>
   <!-- Runtime settings of the browser process and its document workers (both run this
        runtimeconfig). Measured on the AVIF decoder compiled in this process

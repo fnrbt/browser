@@ -154,21 +154,18 @@ type FilterFunction =
     | HueRotate of float       // degrees
 
 // Background properties
-type BackgroundSize =
-    | AutoSize
-    | Cover
-    | Contain
-    | ExplicitSize of width: float option * height: float option
-
 type BackgroundSizeComponent =
     | SizeAuto
     | SizePx of float
     | SizePercent of float
+    // The percentage basis is the background positioning area, known only at paint.
+    | SizeCalc of CssParser.CalcExpr
 
-type BackgroundSizeValue = {
-    Width: BackgroundSizeComponent
-    Height: BackgroundSizeComponent
-}
+type BackgroundSize =
+    | AutoSize
+    | Cover
+    | Contain
+    | ExplicitSize of width: BackgroundSizeComponent * height: BackgroundSizeComponent
 
 // Object-fit for images and replaced elements
 type ObjectFit = ObjFill | ObjContain | ObjCover | ObjNone | ObjScaleDown
@@ -342,8 +339,6 @@ type Style = {
     BackgroundGradients: Gradient list
     BackgroundSize: BackgroundSize option
     BackgroundSizes: BackgroundSize list         // per-layer sizes, source order
-    BackgroundSizeValue: BackgroundSizeValue option
-    BackgroundSizeValues: BackgroundSizeValue list
     BackgroundPosition: (float * float) option  // (x%, y%) — first layer, back-compat
     BackgroundPositions: (float * float) list    // per-layer positions, source order
     BackgroundPositionValue: BackgroundPositionValue option
@@ -608,8 +603,6 @@ module Style =
         BackgroundGradients = []
         BackgroundSize = None
         BackgroundSizes = []
-        BackgroundSizeValue = None
-        BackgroundSizeValues = []
         BackgroundPosition = None
         BackgroundPositions = []
         BackgroundPositionValue = None
