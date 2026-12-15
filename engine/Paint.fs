@@ -1101,6 +1101,151 @@ let rec private collectTextMaskOps (isRoot: bool) (absX: float) (absY: float) (b
             for child in box.children do
                 collectTextMaskOps false bx by child maskOps
 
+let private parseCssClipPath (text: string) (x: float) (y: float) (w: float) (h: float) (fontSize: float) : string option =
+    let s = text.Trim()
+    let lower = s.ToLowerInvariant()
+    let splitTopCommas (inner: string) =
+        let items = ResizeArray<string>()
+        let mutable start = 0
+        let mutable depth = 0
+        for i in 0 .. inner.Length - 1 do
+            let ch = inner.[i]
+            if ch = '(' then depth <- depth + 1
+            elif ch = ')' && depth > 0 then depth <- depth - 1
+            elif ch = ',' && depth = 0 then
+                items.Add(inner.Substring(start, i - start).Trim())
+                start <- i + 1
+        let tail = inner.Substring(start).Trim()
+        if tail <> "" then items.Add(tail)
+        List.ofSeq items
+    let splitWsTokens (part: string) =
+        part.Split([| ' '; '\t'; '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
+    let resolveCoord (tok: string) (origin: float) (span: float) (isRelative: bool) : float option =
+        let t = tok.Trim().ToLowerInvariant()
+        let baseOff = if isRelative then 0.0 else origin
+        if t = "left" || t = "top" then Some baseOff
+        elif t = "center" then Some (baseOff + span * 0.5)
+        elif t = "right" || t = "bottom" then Some (baseOff + span)
+        elif t.EndsWith("%") then
+            match Double.TryParse(t.Substring(0, t.Length - 1), Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+            | true, pct -> Some (baseOff + span * pct / 100.0)
+            | _ -> None
+        elif t.EndsWith("px") then
+            match Double.TryParse(t.Substring(0, t.Length - 2), Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+            | true, px -> Some (baseOff + px)
+            | _ -> None
+        elif t.EndsWith("rem") || t.EndsWith("em") then
+            let suffixLen = if t.EndsWith("rem") then 3 else 2
+            match Double.TryParse(t.Substring(0, t.Length - suffixLen), Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+            | true, em -> Some (baseOff + em * fontSize)
+            | _ -> None
+        else
+            match Double.TryParse(t, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+            | true, n -> Some (baseOff + n)
+            | _ -> None
+    let resolvePair (t0: string) (t1: string) (isRel: bool) =
+        match resolveCoord t0 x w isRel, resolveCoord t1 y h isRel with
+        | Some px, Some py -> Some (px, py)
+        | _ -> None
+    if lower.StartsWith("shape(") && s.EndsWith(")") then
+        let inner = s.Substring(6, s.Length - 7).Trim()
+        let parts = splitTopCommas inner
+        let cmds =
+            match parts with
+            | head :: rest when head.ToLowerInvariant() = "evenodd" || head.ToLowerInvariant() = "nonzero" -> rest
+            | _ -> parts
+        let sb = System.Text.StringBuilder()
+        let appendNum (v: float) = sb.Append(sprintf "%g " v) |> ignore
+        let mutable ok = not cmds.IsEmpty && w > 0.0 && h > 0.0
+        for seg in cmds do
+            if ok then
+                let toks = splitWsTokens seg
+                let tl = toks |> Array.map (fun t -> t.ToLowerInvariant())
+                if tl.Length = 0 then ()
+                elif tl.[0] = "close" then sb.Append("Z ") |> ignore
+                elif tl.[0] = "from" && toks.Length >= 3 then
+                    match resolvePair toks.[1] toks.[2] false with
+                    | Some (px, py) -> sb.Append("M ") |> ignore; appendNum px; appendNum py
+                    | None -> ok <- false
+                elif (tl.[0] = "move" || tl.[0] = "line") && toks.Length >= 4 && (tl.[1] = "to" || tl.[1] = "by") then
+                    let isRel = tl.[1] = "by"
+                    let code =
+                        if tl.[0] = "move" then (if isRel then "m " else "M ")
+                        else (if isRel then "l " else "L ")
+                    match resolvePair toks.[2] toks.[3] isRel with
+                    | Some (px, py) -> sb.Append(code) |> ignore; appendNum px; appendNum py
+                    | None -> ok <- false
+                elif tl.[0] = "hline" && toks.Length >= 3 && (tl.[1] = "to" || tl.[1] = "by") then
+                    let isRel = tl.[1] = "by"
+                    match resolveCoord toks.[2] x w isRel with
+                    | Some px -> sb.Append(if isRel then "h " else "H ") |> ignore; appendNum px
+                    | None -> ok <- false
+                elif tl.[0] = "vline" && toks.Length >= 3 && (tl.[1] = "to" || tl.[1] = "by") then
+                    let isRel = tl.[1] = "by"
+                    match resolveCoord toks.[2] y h isRel with
+                    | Some py -> sb.Append(if isRel then "v " else "V ") |> ignore; appendNum py
+                    | None -> ok <- false
+                elif tl.[0] = "curve" && toks.Length >= 7 && (tl.[1] = "to" || tl.[1] = "by") && tl.[4] = "with" then
+                    let isRel = tl.[1] = "by"
+                    let sepIdx = Array.tryFindIndex ((=) "/") tl
+                    match resolvePair toks.[2] toks.[3] isRel, resolvePair toks.[5] toks.[6] isRel with
+                    | Some (ex, ey), Some (c1x, c1y) ->
+                        match sepIdx with
+                        | Some si when si + 2 < toks.Length ->
+                            match resolvePair toks.[si + 1] toks.[si + 2] isRel with
+                            | Some (c2x, c2y) ->
+                                sb.Append(if isRel then "c " else "C ") |> ignore
+                                appendNum c1x; appendNum c1y; appendNum c2x; appendNum c2y; appendNum ex; appendNum ey
+                            | None -> ok <- false
+                        | None ->
+                            sb.Append(if isRel then "q " else "Q ") |> ignore
+                            appendNum c1x; appendNum c1y; appendNum ex; appendNum ey
+                        | _ -> ok <- false
+                    | _ -> ok <- false
+                elif tl.[0] = "smooth" && toks.Length >= 4 && (tl.[1] = "to" || tl.[1] = "by") then
+                    let isRel = tl.[1] = "by"
+                    match resolvePair toks.[2] toks.[3] isRel with
+                    | Some (ex, ey) ->
+                        if toks.Length >= 7 && tl.[4] = "with" then
+                            match resolvePair toks.[5] toks.[6] isRel with
+                            | Some (c2x, c2y) ->
+                                sb.Append(if isRel then "s " else "S ") |> ignore
+                                appendNum c2x; appendNum c2y; appendNum ex; appendNum ey
+                            | None -> ok <- false
+                        else
+                            sb.Append(if isRel then "t " else "T ") |> ignore
+                            appendNum ex; appendNum ey
+                    | None -> ok <- false
+                else
+                    ok <- false
+        let out =
+            let t = sb.ToString().Trim()
+            if t = "" || t.EndsWith("Z") then t else t + " Z"
+        if ok && out <> "" then Some out else None
+    elif lower.StartsWith("polygon(") && s.EndsWith(")") then
+        let inner = s.Substring(8, s.Length - 9).Trim()
+        let parts = splitTopCommas inner
+        let pts =
+            match parts with
+            | head :: rest when head.ToLowerInvariant() = "evenodd" || head.ToLowerInvariant() = "nonzero" -> rest
+            | _ -> parts
+        let sb = System.Text.StringBuilder()
+        let mutable ok = not pts.IsEmpty && w > 0.0 && h > 0.0
+        let mutable idx = 0
+        for p in pts do
+            if ok then
+                let toks = splitWsTokens p
+                if toks.Length >= 2 then
+                    match resolvePair toks.[0] toks.[1] false with
+                    | Some (px, py) ->
+                        sb.Append(if idx = 0 then "M " else "L ") |> ignore
+                        sb.Append(sprintf "%g %g " px py) |> ignore
+                        idx <- idx + 1
+                    | None -> ok <- false
+                else ok <- false
+        if ok && idx > 0 then Some (sb.ToString() + "Z") else None
+    else None
+
 let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (listMarkerValue: int option) (svgCtx: SvgContext) : DrawOp list =
     // Skip display:none elements entirely — layout gives them zero-size boxes
     // but without attrs, so paint code may misinterpret them (e.g. input type default)
@@ -1292,6 +1437,20 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
     match clipRect with
     | ValueSome (struct (l,t,r,b)) -> ops.Add(SaveClip(x+l, y+t, max 0.0 (r-l), max 0.0 (b-t)))
     | ValueNone -> ()
+    let mutable htmlClipPathApplied = false
+    if not svgCtx.InViewport && box.tag <> "svg" then
+        let clipVal =
+            match Map.tryFind "clip-path" box.computed with
+            | Some ((CssParser.Unresolved _ | CssParser.WithUrlBase _) as v) -> Some (Cascade.resolveVarFor "clip-path" box.computed v)
+            | other -> other
+        match clipVal with
+        | Some (CssParser.Keyword clipText) ->
+            match parseCssClipPath clipText x bgY box.width bgH style.FontSize with
+            | Some pathData ->
+                ops.Add(SaveClipPath pathData)
+                htmlClipPathApplied <- true
+            | None -> ()
+        | _ -> ()
 
     if isVisible then
 
@@ -3259,7 +3418,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             else (0.0, 0.0)
 
         // Vertical scrollbar
-        if vScroll && contentHeight > box.height then
+        if vScroll && contentHeight > box.height + 1.0 then
             let trackX = x + box.width - scrollbarWidth
             let trackY = y
             let trackHeight = box.height
@@ -3279,7 +3438,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             ops.Add(FillRect(trackX + 2.0, thumbY + 2.0, scrollbarWidth - 4.0, thumbHeight - 4.0))
 
         // Horizontal scrollbar
-        if hScroll && contentWidth > box.width then
+        if hScroll && contentWidth > box.width + 1.0 then
             let trackX = x
             let trackY = y + box.height - scrollbarWidth
             let trackWidth = box.width
@@ -3298,6 +3457,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             ops.Add(SetFillColor thumbColor)
             ops.Add(FillRect(thumbX + 2.0, trackY + 2.0, thumbWidth - 4.0, scrollbarWidth - 4.0))
 
+    if htmlClipPathApplied then ops.Add(RestoreClip)
     if clipRect.IsSome then ops.Add(RestoreClip)
 
     // Restore transforms (only if we applied them)

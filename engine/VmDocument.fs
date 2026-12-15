@@ -579,7 +579,7 @@ let private valueChanged (doc: Document) (node: DomNode) attribute =
     | ElementNode ("video", _, _, _), Some ("autoplay" | "src") -> rememberAutoplay doc node
     | ElementNode ("base", _, _, _), Some "href" ->
         if Map.containsKey node.id doc.Nodes then invalidateBase doc
-    | ElementNode ("link", _, _, _), Some ("rel" | "href" | "media" | "disabled")
+    | ElementNode ("link", _, _, _), Some ("rel" | "href" | "media" | "disabled" | "as")
     | ElementNode ("style", _, _, _), Some ("media" | "type")
     | ElementNode ("meta", _, _, _), Some ("http-equiv" | "content")
     | ElementNode ("iframe", _, _, _), Some ("src" | "srcdoc") ->
@@ -719,11 +719,23 @@ let private refreshResourcesCore (doc: Document) =
     let keys = if doc.ResourcesDirty then discoverResources doc baseUrl else doc.StyleKeys
     let keysChanged = doc.ResourcesDirty && keys <> doc.StyleKeys
     let mutable pendingResources = false
+    let mutable pendingStyles = false
+    let settleLink keyId targetId url ok =
+        match doc.SettledStyleLinks.TryGetValue keyId with
+        | true, prev when prev = url -> ()
+        | _ ->
+            doc.SettledStyleLinks.[keyId] <- url
+            match Map.tryFind targetId doc.Nodes with
+            | Some linkNode ->
+                doc.ResourceEvents.Add
+                    { Target = Some linkNode
+                      EventType = (if ok then "load" else "error")
+                      Bubbles = false }
+            | None -> ()
     if not (keysChanged || baseChanged || doc.PendingStyles) && doc.PendingFonts then
         doc.PendingFonts <- false
         registerFonts doc doc.Sheet
     if keysChanged || baseChanged || doc.PendingStyles then
-        let mutable pendingStyles = false
         let wrap media rules =
             match media with
             | Some m when m <> "" && m.ToLowerInvariant() <> "all" ->
@@ -779,18 +791,6 @@ let private refreshResourcesCore (doc: Document) =
                     if not hadPending then
                         map.[(id, source, isLink, media)] <- rules
                 Some map
-        let settleLink id url ok =
-            match doc.SettledStyleLinks.TryGetValue id with
-            | true, prev when prev = url -> ()
-            | _ ->
-                doc.SettledStyleLinks.[id] <- url
-                match Map.tryFind id doc.Nodes with
-                | Some linkNode ->
-                    doc.ResourceEvents.Add
-                        { Target = Some linkNode
-                          EventType = (if ok then "load" else "error")
-                          Bubbles = false }
-                | None -> ()
         let newEntries =
             keys |> List.map (fun ((id, source, isLink, media) as key) ->
                 let mutable entryPending = false
@@ -808,7 +808,7 @@ let private refreshResourcesCore (doc: Document) =
                     if nextBatch < candidates.Count && candidates.[nextBatch] = url then prefetchBatch ()
                     match reusableEntries with
                     | Some map when map.ContainsKey key ->
-                        settleLink id url true
+                        settleLink id id url true
                         (id, source, isLink, media, false, map.[key])
                     | _ ->
                         let linkResult = fetchEntrySheet url
@@ -817,8 +817,8 @@ let private refreshResourcesCore (doc: Document) =
                             | Ok (css, effective) -> parseSheetWith fetchEntrySheet doc.Host effective [url] css |> wrap media
                             | Error _ -> []
                         match linkResult with
-                        | Ok _ when not entryPending -> settleLink id url true
-                        | Error msg when msg <> "loading" -> settleLink id url false
+                        | Ok _ when not entryPending -> settleLink id id url true
+                        | Error msg when msg <> "loading" -> settleLink id id url false
                         | _ -> ()
                         (id, source, isLink, media, entryPending, rules)
                 else
@@ -835,7 +835,6 @@ let private refreshResourcesCore (doc: Document) =
         doc.PointerStateDependencies <- Cascade.pointerStateDependencies doc.Sheet
         doc.PendingFonts <- false
         registerFonts doc doc.Sheet
-        doc.PendingStyles <- pendingStyles
         let fullClear (clearReason: string) =
             match doc.TraceLayout with Some trace -> trace ("evict stylesheet entries=" + string doc.Cache.Count + " reason=" + clearReason) | None -> ()
             doc.CachedCascades <- None
@@ -995,6 +994,35 @@ let private refreshResourcesCore (doc: Document) =
             else fullClear "duplicate-slots"
         else fullClear (if not hadCache || doc.Cache.IsEmpty then "empty" else "base-changed")
         if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "stylesheet"
+    let mutable preloadPending = false
+    if doc.ResourcesDirty || baseChanged || doc.PendingStyles then
+        let rec pollPreloadStyles (node: DomNode) =
+            match node.kind with
+            | ElementNode ("template", _, _, _) -> ()
+            | ElementNode (tag, attrs, _, _) ->
+                if tag = "link" then
+                    let rel = Map.tryFind "rel" attrs |> Option.defaultValue ""
+                    let tokens = rel.Split([| ' '; '\t'; '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
+                    let isPreload = tokens |> Array.exists (fun p -> p.Equals("preload", System.StringComparison.OrdinalIgnoreCase))
+                    let isStylesheet = tokens |> Array.exists (fun p -> p.Equals("stylesheet", System.StringComparison.OrdinalIgnoreCase))
+                    let asVal = Map.tryFind "as" attrs |> Option.defaultValue ""
+                    if isPreload && not isStylesheet && asVal.Equals("style", System.StringComparison.OrdinalIgnoreCase) then
+                        match Map.tryFind "href" attrs with
+                        | Some href when href <> "" ->
+                            let url = doc.Host.Resolve baseUrl href
+                            match doc.SettledStyleLinks.TryGetValue (-node.id) with
+                            | true, prev when prev = url -> ()
+                            | _ ->
+                                match fetchCached doc.StyleSources doc.Host url with
+                                | Ok _ -> settleLink (-node.id) node.id url true
+                                | Error "loading" -> preloadPending <- true
+                                | Error _ -> settleLink (-node.id) node.id url false
+                        | _ -> ()
+                for child in node.children do pollPreloadStyles child
+            | _ -> ()
+        pollPreloadStyles doc.DocumentNode
+    if keysChanged || baseChanged || doc.PendingStyles || doc.ResourcesDirty then
+        doc.PendingStyles <- pendingStyles || preloadPending
     // Layout and JS share authored resource keys; switch their base before either can read them.
     if baseChanged then
         for KeyValue(_, node) in doc.Nodes do
@@ -1083,6 +1111,7 @@ let private presentationalLayoutAttrs =
           "tabindex"; "alt"; "label"; "summary"; "cite"; "for"; "min"; "max"; "step"
           "list"; "autocomplete"; "inputmode"; "enterkeyhint"; "role"; "viewbox"
           "preserveaspectratio"; "xmlns"; "xlink:href"; "d"; "x"; "y"; "x1"; "y1"
+          "as"
           "x2"; "y2"; "cx"; "cy"; "r"; "rx"; "ry"; "fx"; "fy"; "dx"; "dy"; "points"
           "transform"; "fill"; "fill-opacity"; "fill-rule"; "stroke"; "stroke-width"
           "stroke-opacity"; "stroke-linecap"; "stroke-linejoin"; "stroke-dasharray"

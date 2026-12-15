@@ -3104,7 +3104,7 @@ let private knownSupportsProperties =
         "grid-template"; "grid-template-columns"; "grid-template-rows"; "grid-template-areas"; "grid-auto-flow"; "grid-column"; "grid-row"; "gap"
         "grid-column-start"; "grid-column-end"; "grid-row-start"; "grid-row-end"
         "border"; "border-top"; "border-right"; "border-bottom"; "border-left"
-        "border-width"; "border-style"; "border-color"; "border-radius"
+        "border-width"; "border-style"; "border-color"; "border-radius"; "border-shape"
         "border-block"; "border-inline"; "border-block-start"; "border-block-end"; "border-inline-start"; "border-inline-end"
         "border-block-width"; "border-block-style"; "border-block-color"; "border-inline-width"; "border-inline-style"; "border-inline-color"
         "border-block-start-width"; "border-block-start-style"; "border-block-start-color"
@@ -3608,6 +3608,10 @@ let private supportsKnownPropertyValue prop value =
             supportsBackgroundAttachmentValue value
         | "list-style-image" | "border-image-source" ->
             supportsImageLayerValue value
+        | "border-shape" ->
+            let v = value.Trim().ToLowerInvariant()
+            v = "none" || v.StartsWith("rect(") || v.StartsWith("shape(") || v.StartsWith("polygon(")
+            || v.StartsWith("circle(") || v.StartsWith("ellipse(") || v.StartsWith("inset(")
         | "font-size" -> value = "larger" || value = "smaller" || value = "medium" || supportsLengthValue false false value
         | "line-height" -> value = "normal" || supportsLengthValue false true value
         | "opacity" | "flex-grow" | "flex-shrink" -> supportsNumberValue false value
@@ -4726,6 +4730,23 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         | None -> [decl]
     else
     match decl.Property with
+    | "overflow" ->
+        match decl.Value with
+        | Keyword raw ->
+            let parts = raw.Trim().Split([| ' '; '\t'; '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
+            let isOverflowKw (s: string) =
+                match s.ToLowerInvariant() with
+                | "visible" | "hidden" | "scroll" | "auto" | "clip" -> true
+                | _ -> false
+            if parts.Length = 1 && isOverflowKw parts.[0] then
+                let v = Keyword (parts.[0].ToLowerInvariant())
+                [ { decl with Property = "overflow-x"; Value = v }
+                  { decl with Property = "overflow-y"; Value = v } ]
+            elif parts.Length = 2 && isOverflowKw parts.[0] && isOverflowKw parts.[1] then
+                [ { decl with Property = "overflow-x"; Value = Keyword (parts.[0].ToLowerInvariant()) }
+                  { decl with Property = "overflow-y"; Value = Keyword (parts.[1].ToLowerInvariant()) } ]
+            else [decl]
+        | _ -> [decl]
     | "border-image" ->
         // Expand into source/slice/repeat longhands so the rest of the pipeline (and the
         // style cache) sees the same longhands as the explicit longhand form. Slice numbers
@@ -8582,7 +8603,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "stretch") -> Some Style.AlignContentStretch
             | _ -> None
         // gap shorthand expands to row-gap and column-gap, so read from those
-        Gap = get "row-gap" |> Option.bind parseLength |> Option.orElse (get "gap" |> Option.bind parseLength)
+        Gap = get "gap" |> Option.bind parseLength
         RowGap = get "row-gap" |> Option.bind parseLength
         ColumnGap = get "column-gap" |> Option.bind parseLength
 

@@ -12198,6 +12198,105 @@ let private testBatch25VisualAndCssParity () =
         ok, sprintf "flexMap=%b baseline=%b clipText=%b" flexMapOk baselineOk clipTextOk
     )
 
+let private testBatch26VisualAndCssParity () =
+    test "Batch 26: IE7 *prop nesting, overflow shorthand, row-gap, empty pseudo min-size+mask, inline-size containment, clip-path shape, sharp inset shadow" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+
+        // 1. IE7 *line-height hack + overflow shorthand + row-gap + empty ::before min-size & mask-image
+        let css1 = Browser.CssParser.parse """
+            .ir { *line-height: 0; }
+            .skip-links > span { position: absolute; left: -10000px; }
+            .nav { overflow-y: scroll; }
+            .nav { overflow: visible; }
+            .avatars { display: flex; row-gap: 16px; }
+            .avatar { width: 40px; height: 40px; }
+            .avatar + .avatar { margin-left: -20px; }
+            #search::before { content: ""; display: block; min-width: 16px; min-height: 16px; background-color: #111; mask-image: url(s.svg); }
+        """
+        let dom1 = Browser.HtmlParser.parse """<html><body style="margin:0"><div class="skip-links"><span id="skip">Skip</span></div><div id="nav" class="nav" style="height:20px"><div>A</div></div><div class="avatars"><div id="a1" class="avatar"></div><div id="a2" class="avatar"></div></div><button id="search" style="padding:0;border:0"></button></body></html>"""
+        let root1 = Browser.MutableDom.fromDomNode factory dom1
+        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 400.0 200.0 css1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let ie7Ok =
+            match findById "skip" box1 with
+            | Some sk -> sk.style.Position = Browser.Style.Absolute && abs (sk.x - (-10000.0)) < 1.0
+            | None -> false
+        let overflowOk =
+            match findById "nav" box1 with
+            | Some nv -> nv.style.OverflowY = Some Browser.Style.Visible
+            | None -> false
+        let mutable gapInfo = "missing"
+        let rowGapOk =
+            match findById "a1" box1, findById "a2" box1 with
+            | Some a1, Some a2 ->
+                gapInfo <- sprintf "a1x=%g,a2x=%g,mL=%g,gap=%A,cgap=%A" a1.x a2.x a2.style.BoxModel.Margin.Left a1.style.Gap a1.style.ColumnGap
+                (a1.style.Gap = Some 0.0 || a1.style.Gap.IsNone) && a1.style.ColumnGap.IsNone && abs ((a2.x - a1.x) - 20.0) < 0.5
+            | _ -> false
+        let pseudoOk =
+            match findById "search" box1 with
+            | Some s ->
+                s.children |> List.exists (fun p ->
+                    p.tag = "pseudo" && abs (p.width - 16.0) < 0.5 && abs (p.height - 16.0) < 0.5
+                    && Map.containsKey "mask-image" p.computed)
+            | None -> false
+
+        // 2. Inline-size containment + overflow-x:auto flex child stays bounded in implicit GridAuto
+        let css2 = Browser.CssParser.parse """
+            #outer { display: grid; }
+            #cont { container-type: inline-size; overflow: hidden; }
+            #rail { display: flex; flex-wrap: nowrap; overflow-x: auto; }
+            .card { flex: 0 0 auto; width: 500px; height: 20px; }
+        """
+        let dom2 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="outer"><div id="cont"><div id="rail"><div class="card">1</div><div class="card">2</div><div class="card">3</div><div class="card">4</div></div></div></div></body></html>"""
+        let root2 = Browser.MutableDom.fromDomNode factory dom2
+        let box2, _ = Browser.IncrementalLayout.layoutRoot root2 390.0 200.0 css2 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let containOk =
+            match findById "outer" box2, findById "cont" box2 with
+            | Some o, Some c -> abs (o.width - 390.0) < 1.0 && abs (c.width - 390.0) < 1.0
+            | _ -> false
+
+        // 3. HTML clip-path: shape(...) + ::before clip-path: var(--blob) inside @supports(border-shape) + shifted sharp inset DrawBoxShadow
+        let css3 = Browser.CssParser.parse """
+            #blob { width: 100px; height: 80px; background-color: #336699; clip-path: shape(from 50% 0%, curve to 100% 50% with 75% 0%, smooth to 50% 100%, line to 0% 50%, close); }
+            #pblob { position: relative; width: 100px; height: 80px; --blob: shape(from 50% 3%, curve to 65.86% 11.71% with 59.41% 2.7%, smooth to 72.37% 27.63%, smooth to 50% 3%); }
+            @supports (border-shape:rect(1px 1px 1px 1px)) {
+                #pblob::before { content: ""; position: absolute; inset: 0; background-color: #ff0000; border-shape: var(--blob); clip-path: var(--blob); }
+            }
+        """
+        let dom3 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="blob"></div><div id="pblob"></div></body></html>"""
+        let root3 = Browser.MutableDom.fromDomNode factory dom3
+        let box3, _ = Browser.IncrementalLayout.layoutRoot root3 200.0 200.0 css3 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let hasNonEmptyClipCmd ops =
+            Browser.RendererBackend.translate ops
+            |> List.exists (function Rbt.Renderer.Cmd.Clip (segs, _, _) -> not segs.IsEmpty | _ -> false)
+        let clipShapeOk =
+            let directOk =
+                match findById "blob" box3 with
+                | Some bl ->
+                    let ops = Browser.Paint.paintBox 0.0 0.0 bl
+                    let hasClip = ops |> List.exists (function Browser.DrawOp.SaveClipPath _ -> true | _ -> false)
+                    hasClip && hasNonEmptyClipCmd ops
+                | None -> false
+            let pseudoClipOk =
+                match findById "pblob" box3 with
+                | Some pb ->
+                    let ops = Browser.Paint.paintBox 0.0 0.0 pb
+                    let hasClip = ops |> List.exists (function Browser.DrawOp.SaveClipPath _ -> true | _ -> false)
+                    hasClip && hasNonEmptyClipCmd ops
+                | None -> false
+            directOk && pseudoClipOk
+        let shadowCmds =
+            Browser.RendererBackend.translate [ Browser.DrawOp.DrawBoxShadow(0.0, 0.0, 80.0, 30.0, 1.0, 1.0, 0.0, 0.0, Browser.DrawOp.Color.rgb 119uy 119uy 119uy, true, Some 4.0) ]
+        let insetShadowOk =
+            shadowCmds |> List.exists (function Rbt.Renderer.Cmd.Clip (_, _, _) -> true | _ -> false)
+
+        let ok = ie7Ok && overflowOk && rowGapOk && pseudoOk && containOk && clipShapeOk && insetShadowOk
+        ok, sprintf "ie7=%b ov=%b gap=%b(%s) ps=%b cont=%b shp=%b shd=%b"
+            ie7Ok overflowOk rowGapOk gapInfo pseudoOk containOk clipShapeOk insetShadowOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -12684,6 +12783,7 @@ let runAll () =
     testBatch23VisualAndCssParity()
     testBatch24VisualAndCssParity()
     testBatch25VisualAndCssParity()
+    testBatch26VisualAndCssParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

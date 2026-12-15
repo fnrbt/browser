@@ -3279,7 +3279,35 @@ let runDomEvents () =
                             eprintfn "FAIL engine-vm shadow-tab: expected host|sbtn|true|true|sbtn, got %s" active
                             false
                     finally sDoc.Dispose()
-            if title = "ok" && linkFailures.IsEmpty && dynamicStylesheetEventsOk && webAnimationsOk && dclMicrotaskOk && batch7AsyncOk && autofocusPortOk && shadowTabOk then
+            let preloadStylesheetOk =
+                let directory = System.IO.Directory.CreateTempSubdirectory("browser-vm-preload-css-")
+                try
+                    System.IO.File.WriteAllText(System.IO.Path.Combine(directory.FullName, "pre.css"), "#pbox { width: 91px; height: 12px; }")
+                    let html = """<!doctype html><html><head><title>waiting</title><link id="pl" rel="preload" as="style" href="pre.css" onload="this.onload=null;this.rel='stylesheet'"></head><body><div id="pbox"></div><script>
+                        function checkPreload() {
+                            var w = Math.round(document.getElementById('pbox').getBoundingClientRect().width);
+                            if (w === 91) document.title = 'preload:' + w + ':' + document.getElementById('pl').rel;
+                        }
+                        window.addEventListener('load', function () { setTimeout(checkPreload, 20); });
+                    </script></body></html>"""
+                    let url = System.Uri(System.IO.Path.Combine(directory.FullName, "index.html")).AbsoluteUri
+                    match App.EngineVm.tryOpenDocument(url, html) with
+                    | Error why -> eprintfn "FAIL engine-vm preload stylesheet: %s" why; false
+                    | Ok pDoc ->
+                        try
+                            let sw = System.Diagnostics.Stopwatch.StartNew()
+                            let mutable title2 = "waiting"
+                            while title2 = "waiting" && sw.ElapsedMilliseconds < 4000L do
+                                pDoc.Pump()
+                                title2 <- (pDoc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                                if title2 = "waiting" then System.Threading.Thread.Sleep 1
+                            if title2 = "preload:91:stylesheet" then true
+                            else
+                                eprintfn "FAIL engine-vm preload stylesheet: expected preload:91:stylesheet, got %s" title2
+                                false
+                        finally pDoc.Dispose()
+                finally directory.Delete(true)
+            if title = "ok" && linkFailures.IsEmpty && dynamicStylesheetEventsOk && webAnimationsOk && dclMicrotaskOk && batch7AsyncOk && autofocusPortOk && shadowTabOk && preloadStylesheetOk then
                 printfn "PASS engine-vm dom events"
                 true
             else

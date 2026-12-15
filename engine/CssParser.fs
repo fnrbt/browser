@@ -4602,17 +4602,39 @@ and private parseRuleBodyWithNesting state : Declaration list * StyleSheetItem l
             if d.Property <> "" then decls.Add(d)
     (List.ofSeq decls, List.ofSeq nested)
 
+and private hasOpenBraceBeforeDeclEnd (state: ParserState<Token>) : bool =
+    let savedPos = state.Pos
+    let mutable parenDepth = 0
+    let mutable bracketDepth = 0
+    let mutable found = false
+    let mutable doneScan = false
+    while not doneScan && not (cssParserAtEnd state) do
+        match cssAdvanceToken state with
+        | TEof -> doneScan <- true
+        | TLParen -> parenDepth <- parenDepth + 1
+        | TRParen when parenDepth > 0 -> parenDepth <- parenDepth - 1
+        | TLBracket -> bracketDepth <- bracketDepth + 1
+        | TRBracket when bracketDepth > 0 -> bracketDepth <- bracketDepth - 1
+        | TLBrace when parenDepth = 0 && bracketDepth = 0 ->
+            found <- true
+            doneScan <- true
+        | (TSemi | TRBrace) when parenDepth = 0 && bracketDepth = 0 ->
+            doneScan <- true
+        | _ -> ()
+    state.Pos <- savedPos
+    found
+
 /// Decide if the current token starts a nested selector rather than a
 /// declaration. Declarations begin with an ident followed by `:` (the
 /// property/value colon). Nested selectors begin with `:`, `.`, `#`,
 /// `[`, `&`, `*`, or an ident followed by something other than `:`.
 and private looksLikeNestedSelector state tok =
     match tok with
-    | TColon -> true     // :where(...), :is(...), :hover, etc.
-    | TDot -> true       // .child
-    | THash (_, true) -> true    // #id
-    | TStar -> true      // *
-    | TIdent "&" -> true // & nesting marker
+    | TColon -> hasOpenBraceBeforeDeclEnd state     // :where(...), :is(...), :hover, etc.
+    | TDot -> hasOpenBraceBeforeDeclEnd state       // .child
+    | THash (_, true) -> hasOpenBraceBeforeDeclEnd state    // #id
+    | TStar -> hasOpenBraceBeforeDeclEnd state      // * (must not swallow IE7 *prop: val;)
+    | TIdent "&" -> hasOpenBraceBeforeDeclEnd state // & nesting marker
     | TIdent _ ->
         // Look ahead one (skipping whitespace) to see if it's a `:` (decl)
         // or `{` / space-before-token (selector). For now, treat plain

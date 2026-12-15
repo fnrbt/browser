@@ -820,16 +820,22 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
         // Radii larger than half the box are clamped, as CSS does when they overlap. Blurred or
         // shifted inset shadows stay with the renderer.
         | DrawBoxShadow(x, y, w, h, offsetX, offsetY, blur, spread, color, true, radius)
-            when blur <= 0.0 && offsetX = 0.0 && offsetY = 0.0 && spread > 0.0 ->
+            when blur <= 0.0 ->
             let c = applyOpacity state.Opacity (toColor color)
             let clampR (r: float) (bw: float) (bh: float) = max 0.0 (min r (min bw bh / 2.0))
             let r = radius |> Option.defaultValue 0.0
             let outer = gradientFillPath x y w h (Some (clampR r w h))
             let iw, ih = w - 2.0 * spread, h - 2.0 * spread
-            let ring =
-                if iw <= 0.0 || ih <= 0.0 then outer
-                else outer @ gradientFillPath (x + spread) (y + spread) iw ih (Some (clampR (max 0.0 (r - spread)) iw ih))
-            emit (Rbt.Renderer.Cmd.FillPath(ring, R.Solid c, R.EvenOdd))
+            if iw <= 0.0 || ih <= 0.0 then
+                emit (Rbt.Renderer.Cmd.FillPath(outer, R.Solid c, R.NonZero))
+            elif offsetX = 0.0 && offsetY = 0.0 && spread > 0.0 then
+                let ring = outer @ gradientFillPath (x + spread) (y + spread) iw ih (Some (clampR (max 0.0 (r - spread)) iw ih))
+                emit (Rbt.Renderer.Cmd.FillPath(ring, R.Solid c, R.EvenOdd))
+            else
+                let inner = gradientFillPath (x + spread + offsetX) (y + spread + offsetY) iw ih (Some (clampR (max 0.0 (r - spread)) iw ih))
+                let pad = abs offsetX + abs offsetY + abs spread + 4.0
+                let big = rectPath (x - pad) (y - pad) (w + 2.0 * pad) (h + 2.0 * pad)
+                emit (Rbt.Renderer.Cmd.Clip(outer, R.NonZero, [ Rbt.Renderer.Cmd.FillPath(big @ inner, R.Solid c, R.EvenOdd) ]))
 
         | DrawBoxShadow(x, y, w, h, offsetX, offsetY, blur, spread, color, inset, radius) ->
             let c = toColor color

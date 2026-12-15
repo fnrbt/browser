@@ -1354,9 +1354,14 @@ let private pseudoIsVisible (style: Style.Style) : bool =
 /// containing block, not the size available when cascading the pseudo-element.
 let private pseudoPositionComputed position (computed: Map<string, Value>) : Map<string, Value> =
     let mutable kept = Map.empty
-    for property in [ "top"; "right"; "bottom"; "left" ] do
+    for property in [ "top"; "right"; "bottom"; "left"; "mask"; "mask-image"; "-webkit-mask"; "-webkit-mask-image"; "clip-path" ] do
         match Map.tryFind property computed with
-        | Some value -> kept <- Map.add property value kept
+        | Some value ->
+            let resolved =
+                match value with
+                | CssParser.Unresolved _ | CssParser.WithUrlBase _ -> Cascade.resolveVarFor property computed value
+                | _ -> value
+            kept <- Map.add property resolved kept
         | None -> ()
     match position with
     | Absolute | Fixed ->
@@ -1373,7 +1378,19 @@ let createPseudoElementBox (pseudoStyle: Style.Style) (computed: Map<string, Val
         None
     else
         let lines, textWidth, textHeight =
-            if isEmpty then [], pseudoStyle.Width |> Option.defaultValue 0.0, pseudoStyle.Height |> Option.defaultValue 0.0
+            if isEmpty then
+                let bm = pseudoStyle.BoxModel
+                let hEdges = bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width
+                let vEdges = bm.Padding.Top + bm.Padding.Bottom + bm.Border.Top.Width + bm.Border.Bottom.Width
+                let toBorderW v = if bm.BoxSizing = ContentBox then v + hEdges else v
+                let toBorderH v = if bm.BoxSizing = ContentBox then v + vEdges else v
+                let rawW = pseudoStyle.Width |> Option.map toBorderW |> Option.defaultValue hEdges
+                let minW = bm.MinWidth |> Option.map toBorderW |> Option.defaultValue 0.0
+                let maxW = bm.MaxWidth |> Option.map toBorderW |> Option.defaultValue Double.MaxValue
+                let rawH = pseudoStyle.Height |> Option.map toBorderH |> Option.defaultValue vEdges
+                let minH = bm.MinHeight |> Option.map toBorderH |> Option.defaultValue 0.0
+                let maxH = bm.MaxHeight |> Option.map toBorderH |> Option.defaultValue Double.MaxValue
+                [], max minW (min maxW rawW), max minH (min maxH rawH)
             else preparedTextLines pseudoStyle text availWidth
         Some {
             nodeId = nodeId
@@ -2638,6 +2655,18 @@ let rec private minContentInlineSize (selectors: LayoutSelectors option) (ctx: U
         | _ -> computeMinContentInlineSize selectors ctx b
     | _ -> computeMinContentInlineSize selectors ctx b
 
+and private hasInlineSizeContainment (b: MLayoutBox) : bool =
+    match b.style.ContainerType with
+    | Some ct when ct = "inline-size" || ct = "size" -> true
+    | _ ->
+        match Map.tryFind "contain" b.computed with
+        | Some (Keyword s) ->
+            s.Split([| ' '; '\t'; '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
+            |> Array.exists (fun t ->
+                let lt = t.ToLowerInvariant()
+                lt = "size" || lt = "inline-size" || lt = "strict")
+        | _ -> false
+
 and private computeMinContentInlineSize selectors (ctx: Units.Context) (b: MLayoutBox) : float =
     if b.tag = "text" then
         match b.text with
@@ -2647,6 +2676,7 @@ and private computeMinContentInlineSize selectors (ctx: Units.Context) (b: MLayo
             words |> Array.fold (fun acc w -> max acc (Browser.TextMetrics.measureTextForStyle b.style w)) 0.0
         | None -> 0.0
     elif isReplacedTag b.tag then b.width
+    elif hasInlineSizeContainment b then flexMainEdges true b
     else
         let flexRow =
             (b.style.Display = Flex || b.style.Display = InlineFlex)
@@ -2672,14 +2702,23 @@ and private computeMinContentInlineSize selectors (ctx: Units.Context) (b: MLayo
                     if relativeWidth.IsSome then replacedWidth
                     else c.style.Width |> Option.map (flexBorderBox true c)
                 let contribution =
+                    let isScrollContainer =
+                        c.style.OverflowX |> Option.exists (fun o -> o <> Visible && o <> Clip)
                     if flexRow then
-                        let content = replacedWidth |> Option.defaultWith (fun () -> minContentInlineSize selectors ctx c)
+                        let content =
+                            match replacedWidth with
+                            | Some w -> w
+                            | None when isScrollContainer && bm.MinWidth.IsNone && preferred.IsNone -> flexMainEdges true c
+                            | None -> minContentInlineSize selectors ctx c
                         let natural = max content (preferred |> Option.defaultValue 0.0)
                         let basis = intrinsicFlexBasis true c (preferred |> Option.defaultValue natural)
                         flexContribution (c.style.FlexGrow |> Option.defaultValue 0.0)
                             (c.style.FlexShrink |> Option.defaultValue 1.0) basis natural
                     else
-                        match preferred with Some w -> w | None -> minContentInlineSize selectors ctx c
+                        match preferred with
+                        | Some w -> w
+                        | None when grid && isScrollContainer && bm.MinWidth.IsNone -> flexMainEdges true c
+                        | None -> minContentInlineSize selectors ctx c
                 let maxWidth =
                     if replaced then intrinsicWidthAtZero ctx c "max-width" |> Option.orElse bm.MaxWidth
                     elif (intrinsicWidthAtZero ctx c "max-width").IsSome then None
@@ -4882,6 +4921,7 @@ let rec private layoutNodeInContext canonical projection
                                     | None when c.tag = "text" ->
                                         c.text |> Option.map (Browser.TextMetrics.measureTextForStyle c.style) |> Option.defaultValue 0.0
                                     | None when isReplacedTag c.tag -> c.width
+                                    | None when hasInlineSizeContainment c -> edges
                                     | None ->
                                         let children = c.children
                                         let content =
