@@ -2610,6 +2610,36 @@ let runDomBindings () =
                     var b1 = f.bind(obj, 10);
                     return b0(4, 6) + '|' + b1(5);
                 });
+                t('negative smi setter return', '-1|-42|-134217728', function () {
+                    var o = { _v: 0, set x(v) { this._v = v; return 999; } };
+                    var p = {};
+                    return [(o.x = -1), (p.a = -42), (o.x = -134217728)].join('|');
+                });
+                t('block-scoped class decl', '2', function () {
+                    'use strict';
+                    var r = 0;
+                    if (true) { class C { a() { return 1; } } r += new C().a(); }
+                    if (true) { class C { a() { return 2; } } r = new C().a(); }
+                    return String(r);
+                });
+                t('regex Pattern_Syntax', 'true|true|false', function () {
+                    return [/\p{Pattern_Syntax}/u.test('!'), /\p{Pat_Syn}/u.test('='), /\p{Pattern_Syntax}/u.test('a')].join('|');
+                });
+                t('HTMLElement innerText and matchMedia', 'hi|not all|false||true', function () {
+                    var d = document.createElement('div');
+                    d.innerText = 'hi';
+                    var m1 = window.matchMedia({});
+                    var m2 = window.matchMedia('');
+                    return [d.innerText, m1.media, m1.matches, m2.media, m2.matches].join('|');
+                });
+                t('intl numberformat 1e12 and compact', '1,000,000,000,000|1 trillion|53M|1.5M', function () {
+                    return [
+                        new Intl.NumberFormat('en-US').format(1e12),
+                        new Intl.NumberFormat('en-US', { notation: 'compact', compactDisplay: 'long', maximumFractionDigits: 1 }).format(1e12),
+                        new Intl.NumberFormat('en-US', { notation: 'compact' }).format(53000000),
+                        new Intl.NumberFormat('en-US', { notation: 'compact' }).format(1500000)
+                    ].join('|');
+                });
                 document.title = failures.length ? failures.join(' || ') : 'ok';
             });
         });
@@ -3187,7 +3217,7 @@ let runDomEvents () =
                             false
                     finally asyncDoc.Dispose()
             let autofocusPortOk =
-                let html = """<!doctype html><html><head><title>waiting</title></head><body><input id="hid" type="hidden" autofocus><button disabled autofocus>x</button><input id="af" autofocus><script>
+                let html = """<!doctype html><html><head><title>waiting</title></head><body><input id="hid" type="hidden" autofocus><button disabled autofocus>x</button><input id="dispnone" autofocus style="display:none"><input id="af" autofocus><script>
                     window.addEventListener('DOMContentLoaded', function () {
                         var c1 = new MessageChannel(), c2 = new MessageChannel();
                         var out = [document.activeElement ? document.activeElement.id : 'none'];
@@ -3219,7 +3249,32 @@ let runDomEvents () =
                             eprintfn "FAIL engine-vm autofocus+port: expected %s, got %s" expected title2
                             false
                     finally apDoc.Dispose()
-            if title = "ok" && linkFailures.IsEmpty && dynamicStylesheetEventsOk && webAnimationsOk && dclMicrotaskOk && batch7AsyncOk && autofocusPortOk then
+            let shadowTabOk =
+                let html = """<!doctype html><html><head><title>tab</title></head><body><div id="host"></div><script>
+                    var h = document.getElementById('host');
+                    var sr = h.attachShadow({ mode: 'open' });
+                    var b = document.createElement('button');
+                    b.id = 'sbtn';
+                    b.textContent = 'Go';
+                    b.addEventListener('focus', function () { window.__shadowFocusId = b.id; });
+                    sr.appendChild(b);
+                </script></body></html>"""
+                match App.EngineVm.tryOpenDocument("https://example.invalid/shadow-tab", html) with
+                | Error why -> eprintfn "FAIL engine-vm shadow-tab: %s" why; false
+                | Ok sDoc ->
+                    try
+                        sDoc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                        sDoc.Input(Browser.VmWire.KeyDown("Tab", false, false)) |> ignore
+                        sDoc.Pump()
+                        sDoc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                        let active =
+                            sDoc.EvaluateString("document.activeElement.id + '|' + String(window.__shadowFocusId)")
+                        if active = "host|sbtn" then true
+                        else
+                            eprintfn "FAIL engine-vm shadow-tab: expected host|sbtn, got %s" active
+                            false
+                    finally sDoc.Dispose()
+            if title = "ok" && linkFailures.IsEmpty && dynamicStylesheetEventsOk && webAnimationsOk && dclMicrotaskOk && batch7AsyncOk && autofocusPortOk && shadowTabOk then
                 printfn "PASS engine-vm dom events"
                 true
             else

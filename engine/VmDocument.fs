@@ -2460,6 +2460,31 @@ let private inertUnder (top: MutableDom.DomNode option) (node: MutableDom.DomNod
         not (within node)
     | None -> false
 
+let isElementRenderedVisible (doc: Document) (node: DomNode) : bool =
+    refreshResources doc
+    if not (connected doc node) || inertUnder (modalTop doc) node then false
+    else
+        useUserAgentOrigin ()
+        let indexed = Cascade.indexStylesheetWithOriginsReused doc.Sheet Cascade.documentUaRuleCount Cascade.documentUserRuleCount
+        let rec loop (isTarget: bool) (curOpt: DomNode option) =
+            match curOpt with
+            | None -> true
+            | Some cur ->
+                match cur.kind with
+                | ElementNode (_, attrs, _, _) ->
+                    if Map.containsKey "hidden" attrs || Map.containsKey "inert" attrs then false
+                    else
+                        let comp = styleForRead doc indexed false cur
+                        if Map.tryFind "display" comp = Some (CssParser.Keyword "none") then false
+                        elif isTarget then
+                            match Map.tryFind "visibility" comp with
+                            | Some (CssParser.Keyword "hidden") | Some (CssParser.Keyword "collapse") -> false
+                            | _ -> loop false cur.parent
+                        else
+                            loop false cur.parent
+                | _ -> loop false cur.parent
+        loop true (Some node)
+
 let stackingFor (doc: Document) root =
     match doc.PaintOrder with
     | Some (previous, plan) when obj.ReferenceEquals(previous, root) -> plan
@@ -3109,6 +3134,7 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
         handled <- not allowDefault
         doc.CopyBlocked <- ctrl && key.Equals("c", System.StringComparison.OrdinalIgnoreCase) && not allowDefault
         if allowDefault && key = "Tab" && not ctrl then
+            let seen = System.Collections.Generic.HashSet<int>()
             let rec collect (node: MutableDom.DomNode) =
                 match Map.tryFind node.id doc.Cache with
                 | None -> []
@@ -3116,7 +3142,13 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
                 | Some entry ->
                     let visibility = entry.box.style.Visibility
                     let visible = visibility <> Some Style.VisibilityHidden && visibility <> Some Style.VisibilityCollapse
-                    (if visible && focusable node && not (inertUnder top node) then [node] else []) @ (node.children |> List.collect collect)
+                    let own = if visible && focusable node && not (inertUnder top node) && seen.Add node.id then [node] else []
+                    let shadow =
+                        match node.shadowRoot with
+                        | Some sr -> sr.children |> List.collect collect
+                        | None -> []
+                    let light = node.children |> List.collect collect
+                    own @ shadow @ light
             let nodes =
                 collect doc.Root
                 |> List.mapi (fun i node ->

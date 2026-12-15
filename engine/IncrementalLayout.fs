@@ -3792,6 +3792,28 @@ let rec private layoutNodeInContext canonical projection
                         cache <- writes
                         relaid
                     | ValueNone -> { item with height = height }
+            let relayoutItemAtWidth (item: MLayoutBox) (widthReference: float option) (availableWidth: float) (height: float) : MLayoutBox =
+                let bm = item.style.BoxModel
+                let lower = flexBorderBox true item (bm.MinWidth |> Option.defaultValue 0.0)
+                let upper = bm.MaxWidth |> Option.map (flexBorderBox true item) |> Option.defaultValue Double.MaxValue
+                let targetWidth = max lower (min upper availableWidth)
+                if targetWidth = item.width then item
+                else
+                    match itemRelayout stats styleCache item.nodeId with
+                    | ValueSome relayout ->
+                        let width =
+                            match widthReference with
+                            | Some _ -> targetWidth
+                            | None -> targetWidth + bm.Margin.Left + bm.Margin.Right
+                        let relaid, writes = relayout widthReference width (ValueSome height) cache
+                        cache <- writes
+                        if relaid.width = targetWidth then relaid else { relaid with width = targetWidth }
+                    | ValueNone ->
+                        let resized =
+                            match item.textPaint with
+                            | MeasuredText _ -> withTextWidth item targetWidth
+                            | _ -> item
+                        { resized with width = targetWidth }
 
             let rec isTableInternalChildOrWrapper (child: MLayoutBox) =
                 match child.style.Display with
@@ -4595,16 +4617,17 @@ let rec private layoutNodeInContext canonical projection
                                     { stretched with x = mainPos + xOffset; y = crossPos + crossOffset + crossMarginStart + yOffset
                                                      width = mainSize }
                                 else
-                                    let stretchedWidth =
-                                        match align with
-                                        | AlignStretch when not crossLeadAuto && not crossTrailAuto && childBox.style.Width.IsNone -> lineCrossSize - childCrossMargin
-                                        | _ -> childBox.width
-                                    let resized =
-                                        match childBox.textPaint with
-                                        | MeasuredText _ -> withTextWidth childBox stretchedWidth
-                                        | _ -> childBox
-                                    { resized with x = crossPos + crossOffset + crossMarginStart + xOffset; y = mainPos + yOffset
-                                                   width = stretchedWidth; height = mainSize }
+                                    if align = AlignStretch && not crossLeadAuto && not crossTrailAuto && childBox.style.Width.IsNone then
+                                        let stretched = relayoutItemAtWidth childBox rowWidthReference (lineCrossSize - childCrossMargin) mainSize
+                                        { stretched with x = crossPos + crossOffset + crossMarginStart + xOffset; y = mainPos + yOffset
+                                                         height = mainSize }
+                                    else
+                                        let resized =
+                                            match childBox.textPaint with
+                                            | MeasuredText _ -> withTextWidth childBox childBox.width
+                                            | _ -> childBox
+                                        { resized with x = crossPos + crossOffset + crossMarginStart + xOffset; y = mainPos + yOffset
+                                                       width = childBox.width; height = mainSize }
 
                             positionedItems.Add(finalBox)
                             mainPos <- mainPos + mainSize + mainMarginEnd + mainItemSpacing
@@ -7096,7 +7119,7 @@ let rec private layoutNodeInContext canonical projection
                                 match parseAttrFloat "width" with
                                 | Some w -> w
                                 | None ->
-                                    let natural =
+                                    let natural, hasExplicitSize =
                                         match attrs.TryFind "src" with
                                         | Some url ->
                                             // the natural size of an image chosen at density d is natural / d
@@ -7107,20 +7130,24 @@ let rec private layoutNodeInContext canonical projection
                                                     | (true, d) when d > 0.0 -> d
                                                     | _ -> 1.0
                                                 | None -> 1.0
-                                            let size = ResourceStore.imageSizeForLayout url node
+                                            let size, hasExplicit = ResourceStore.imageSizeAndExplicitForLayout url node
                                             // Not arrived yet: lay the image out again when it does.
                                             if size.IsNone && ResourceStore.needsIntrinsicDirtyRetry node then
                                                 recordImageAwaitingSize node url
-                                            size
-                                            |> Option.map (fun (nw, nh) ->
-                                                if density = 1.0 then (nw, nh)
-                                                else (int (System.Math.Round(float nw / density)), int (System.Math.Round(float nh / density))))
-                                        | _ -> None
+                                            let scaled =
+                                                size
+                                                |> Option.map (fun (nw, nh) ->
+                                                    if density = 1.0 then (nw, nh)
+                                                    else (int (System.Math.Round(float nw / density)), int (System.Math.Round(float nh / density))))
+                                            scaled, hasExplicit
+                                        | _ -> None, false
                                     let givenHeight =
                                         style.Height |> Option.map contentHeightFromCss |> Option.orElseWith (fun () -> parseAttrFloat "height")
-                                    match natural, givenHeight with
-                                    | Some (nw, nh), Some h when nw > 0 && nh > 0 -> h * float nw / float nh
-                                    | Some (nw, _), None when nw > 0 -> float nw
+                                    match natural, hasExplicitSize, givenHeight with
+                                    | Some (nw, nh), _, Some h when nw > 0 && nh > 0 -> h * float nw / float nh
+                                    | Some (nw, _), true, None when nw > 0 -> float nw
+                                    | Some (nw, nh), false, None when nw > 0 && nh > 0 ->
+                                        if ownWidth < 50000.0 then ownWidth else 300.0
                                     | _ -> 300.0
                             attrWidth + padding.Left + padding.Right + borderH
                 elif tag = "math" then

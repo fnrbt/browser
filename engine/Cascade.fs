@@ -3116,7 +3116,7 @@ let private knownSupportsProperties =
         "padding-inline"; "padding-block"; "padding-inline-start"; "padding-inline-end"; "padding-block-start"; "padding-block-end"
         "inset"; "inset-inline"; "inset-block"; "inset-inline-start"; "inset-inline-end"; "inset-block-start"; "inset-block-end"
         "border-start-start-radius"; "border-start-end-radius"; "border-end-start-radius"; "border-end-end-radius"
-        "box-shadow"; "text-shadow"; "transform"; "transition"; "animation"
+        "box-shadow"; "text-shadow"; "transform"; "translate"; "rotate"; "scale"; "transition"; "animation"
         "animation-timeline"; "animation-range"; "scroll-timeline"; "view-timeline"
         "scroll-timeline-name"; "scroll-timeline-axis"; "view-timeline-name"; "view-timeline-axis"
         "filter"; "backdrop-filter"; "mix-blend-mode"; "visibility"; "cursor"; "pointer-events"
@@ -3155,7 +3155,7 @@ let private allShorthandLonghands =
         "border-collapse"; "border-spacing"; "table-layout"; "caption-side"; "empty-cells"; "vertical-align"
         "column-count"; "column-width"; "column-gap"; "column-rule-width"; "column-rule-style"; "column-rule-color"
         "object-fit"; "object-position"; "aspect-ratio"; "filter"; "backdrop-filter"; "mix-blend-mode"
-        "transform"; "transform-origin"; "transition"; "animation-name"; "animation-duration"
+        "transform"; "translate"; "rotate"; "scale"; "transform-origin"; "transition"; "animation-name"; "animation-duration"
         "animation-timing-function"; "animation-delay"; "animation-iteration-count"; "animation-direction"
         "animation-fill-mode"; "animation-play-state"; "animation-timeline"; "animation-range"
         "scroll-timeline-name"; "scroll-timeline-axis"; "view-timeline-name"; "view-timeline-axis"
@@ -6497,6 +6497,9 @@ let applyPresentationalAttributes (elem: Element) (style: Map<string, Value>) : 
             s <- Map.add "border-left-style" (Keyword "solid") s
         | _ -> ()
     | None -> ()
+    // HTML §6.12 / §15.3.1: [popover]:not(:popover-open) { display: none }
+    if attr "popover" |> Option.isSome && attr " popover-open" |> Option.isNone then
+        s <- Map.add "display" (Keyword "none") s
     s
 
 let private isRegisteredCustomValueValid (ctx: Units.Context) (syntax: string) (value: Value) =
@@ -7022,6 +7025,8 @@ let private computeStyleFromLayer (ctx: Units.Context) (registrations: Map<strin
         style <-
             match value with
             | Keyword "inherit" -> inheritValue prop style
+            | CurrentColor when prop = "color" -> inheritValue prop style
+            | Keyword s when prop = "color" && s.Equals("currentcolor", System.StringComparison.OrdinalIgnoreCase) -> inheritValue prop style
             | Keyword "initial" -> initialValue prop style
             | Keyword "unset" ->
                 if Set.contains prop inheritedProperties || (prop.StartsWith("--") && Map.tryFind prop registrations |> Option.map (fun r -> r.Inherits) |> Option.defaultValue false) then inheritValue prop style
@@ -7455,10 +7460,21 @@ let private resolveFontSizePx (ctx: Units.Context) (value: Value option) : float
     match value with
     | Some (Keyword "larger") -> ctx.FontSize * 1.2
     | Some (Keyword "smaller") -> ctx.FontSize / 1.2
+    | Some (Keyword s) ->
+        match s.ToLowerInvariant() with
+        | "xx-small" -> 9.0
+        | "x-small" -> 10.0
+        | "small" -> 13.0
+        | "medium" -> 16.0
+        | "large" -> 18.0
+        | "x-large" -> 24.0
+        | "xx-large" -> 32.0
+        | "xxx-large" -> 48.0
+        | _ ->
+            let v = parseLengthString s |> Option.defaultValue (Keyword s)
+            Units.resolveWithPercentageBase (Some ctx.FontSize) ctx v
+            |> Option.defaultValue ctx.FontSize |> max 0.0
     | Some v ->
-        let v = match v with
-                | Keyword s -> parseLengthString s |> Option.defaultValue v
-                | other -> other
         Units.resolveWithPercentageBase (Some ctx.FontSize) ctx v
         |> Option.defaultValue ctx.FontSize |> max 0.0
     | None -> ctx.FontSize
@@ -8833,106 +8849,168 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
 
         Transform =
-            match get "transform" with
-            | Some (Keyword "none") -> None
-            | Some (Keyword transformText) ->
-                // A <transform-list> (CSS Transforms 1 §13, 2 §12): each function node of the
-                // value's component tree. An unknown function or a bad argument makes the whole
-                // value invalid.
-                let px (cv: ComponentValue) = CssParser.componentLength cv |> Option.bind (Units.resolve ctx)
-                // A translation; a percentage is of the element's own box, resolved at layout.
-                let translation (x: ComponentValue option) (y: ComponentValue option) : Style.TransformFunction list option =
-                    let axis (cv: ComponentValue option) =
-                        match cv with
-                        | None -> Some (0.0, 0.0, false)
-                        | Some cv ->
-                            match CssParser.componentLength cv with
-                            | Some (Length (percent, "%")) -> Some (percent, 0.0, true)
-                            | Some length -> Units.resolve ctx length |> Option.map (fun v -> (0.0, v, false))
-                            | None -> None
-                    match axis x, axis y with
-                    | Some (xp, xv, xIsPercent), Some (yp, yv, yIsPercent) ->
-                        if xIsPercent || yIsPercent then
-                            if xv = 0.0 && yv = 0.0 then Some [ Style.TranslatePercent(xp, yp) ]
-                            else Some [ Style.TranslatePercent(xp, yp); Style.Translate(xv, yv) ]
-                        else Some [ Style.Translate(xv, yv) ]
-                    | _ -> None
-                let single f v = f v |> Option.map (fun t -> [ t ])
-                let numbers (args: ComponentValue list list) =
-                    let values = args |> List.choose (fun arg -> match arg with [ cv ] -> CssParser.componentNumber cv | _ -> None)
-                    if values.Length = args.Length then Some (List.toArray values) else None
-                let transformFunction (name: string) (args: ComponentValue list list) : Style.TransformFunction list option =
-                    match name, args with
-                    | "translate", [ [ x ] ] | "translatex", [ [ x ] ] -> translation (Some x) None
-                    | "translate", [ [ x ]; [ y ] ] -> translation (Some x) (Some y)
-                    | "translatey", [ [ y ] ] -> translation None (Some y)
-                    | "translatez", [ [ z ] ] -> px z |> Option.map (fun z -> [ Style.Translate3d(0.0, 0.0, z) ])
-                    | "translate3d", [ [ x ]; [ y ]; [ z ] ] ->
-                        match px z with
+            let px (cv: ComponentValue) = CssParser.componentLength cv |> Option.bind (Units.resolve ctx)
+            // A translation; a percentage is of the element's own box, resolved at layout.
+            let translation (x: ComponentValue option) (y: ComponentValue option) : Style.TransformFunction list option =
+                let axis (cv: ComponentValue option) =
+                    match cv with
+                    | None -> Some (0.0, 0.0, false)
+                    | Some cv ->
+                        match CssParser.componentLength cv with
+                        | Some (Length (percent, "%")) -> Some (percent, 0.0, true)
+                        | Some length -> Units.resolve ctx length |> Option.map (fun v -> (0.0, v, false))
                         | None -> None
-                        | Some z ->
-                            match translation (Some x) (Some y) with
-                            | Some [ Style.Translate(x, y) ] -> Some [ Style.Translate3d(x, y, z) ]
-                            | Some fs when z = 0.0 -> Some fs
-                            | Some fs -> Some (fs @ [ Style.Translate3d(0.0, 0.0, z) ])
-                            | None -> None
-                    | ("rotate" | "rotatez"), [ [ a ] ] -> single (CssParser.componentAngleDegrees >> Option.map Style.Rotate) a
-                    // A rotation out of the plane has no 2D effect we draw; it is still a transform.
-                    | ("rotatex" | "rotatey"), [ [ a ] ] ->
-                        CssParser.componentAngleDegrees a |> Option.map (fun _ -> [ Style.Rotate 0.0 ])
-                    | "rotate3d", [ [ x ]; [ y ]; [ z ]; [ a ] ] ->
+                match axis x, axis y with
+                | Some (xp, xv, xIsPercent), Some (yp, yv, yIsPercent) ->
+                    if xIsPercent || yIsPercent then
+                        if xv = 0.0 && yv = 0.0 then Some [ Style.TranslatePercent(xp, yp) ]
+                        else Some [ Style.TranslatePercent(xp, yp); Style.Translate(xv, yv) ]
+                    else Some [ Style.Translate(xv, yv) ]
+                | _ -> None
+            let single f v = f v |> Option.map (fun t -> [ t ])
+            let nonSpaceComponents (v: Value) =
+                CssParser.componentsOfText (valueToString v)
+                |> List.filter (function CvWhitespace -> false | _ -> true)
+            let translateOps =
+                match get "translate" with
+                | None | Some (Keyword "none") -> []
+                | Some v ->
+                    match nonSpaceComponents v with
+                    | [ x ] -> translation (Some x) None |> Option.defaultValue []
+                    | [ x; y ] -> translation (Some x) (Some y) |> Option.defaultValue []
+                    | [ x; y; z ] ->
+                        match px z, translation (Some x) (Some y) with
+                        | Some z, Some [ Style.Translate(tx, ty) ] -> [ Style.Translate3d(tx, ty, z) ]
+                        | Some z, Some fs when z = 0.0 -> fs
+                        | Some z, Some fs -> fs @ [ Style.Translate3d(0.0, 0.0, z) ]
+                        | _ -> []
+                    | _ -> []
+            let rotateOps =
+                match get "rotate" with
+                | None | Some (Keyword "none") -> []
+                | Some v ->
+                    let angleAxis axis deg =
+                        match axis with
+                        | "x" | "y" -> [ Style.Rotate 0.0 ]
+                        | "z" -> [ Style.Rotate deg ]
+                        | _ -> []
+                    match nonSpaceComponents v with
+                    | [ a ] -> single (CssParser.componentAngleDegrees >> Option.map Style.Rotate) a |> Option.defaultValue []
+                    | [ CvIdent axis; a ] ->
+                        CssParser.componentAngleDegrees a
+                        |> Option.map (angleAxis (axis.ToLowerInvariant()))
+                        |> Option.defaultValue []
+                    | [ a; CvIdent axis ] ->
+                        CssParser.componentAngleDegrees a
+                        |> Option.map (angleAxis (axis.ToLowerInvariant()))
+                        |> Option.defaultValue []
+                    | [ x; y; z; a ] ->
                         match CssParser.componentNumber x, CssParser.componentNumber y, CssParser.componentNumber z,
                               CssParser.componentAngleDegrees a with
                         | Some x, Some y, Some z, Some deg ->
-                            if x = 0.0 && y = 0.0 && z <> 0.0 then Some [ Style.Rotate(if z > 0.0 then deg else -deg) ]
-                            else Some [ Style.Rotate 0.0 ]
-                        | _ -> None
-                    | "scale", [ [ s ] ] ->
-                        CssParser.componentNumberOrFraction s |> Option.map (fun s -> [ Style.Scale(s, s) ])
-                    | "scale", [ [ x ]; [ y ] ] ->
+                            if x = 0.0 && y = 0.0 && z <> 0.0 then [ Style.Rotate(if z > 0.0 then deg else -deg) ]
+                            else [ Style.Rotate 0.0 ]
+                        | _ -> []
+                    | _ -> []
+            let scaleOps =
+                match get "scale" with
+                | None | Some (Keyword "none") -> []
+                | Some v ->
+                    match nonSpaceComponents v with
+                    | [ s ] -> CssParser.componentNumberOrFraction s |> Option.map (fun s -> [ Style.Scale(s, s) ]) |> Option.defaultValue []
+                    | [ x; y ] ->
                         match CssParser.componentNumberOrFraction x, CssParser.componentNumberOrFraction y with
-                        | Some x, Some y -> Some [ Style.Scale(x, y) ]
+                        | Some x, Some y -> [ Style.Scale(x, y) ]
+                        | _ -> []
+                    | [ x; y; z ] ->
+                        match CssParser.componentNumberOrFraction x, CssParser.componentNumberOrFraction y, CssParser.componentNumberOrFraction z with
+                        | Some x, Some y, Some z -> [ Style.Scale3d(x, y, z) ]
+                        | _ -> []
+                    | _ -> []
+            let transformOps =
+                match get "transform" with
+                | Some (Keyword "none") | None -> []
+                | Some (Keyword transformText) ->
+                    // A <transform-list> (CSS Transforms 1 §13, 2 §12): each function node of the
+                    // value's component tree. An unknown function or a bad argument makes the whole
+                    // value invalid.
+                    let numbers (args: ComponentValue list list) =
+                        let values = args |> List.choose (fun arg -> match arg with [ cv ] -> CssParser.componentNumber cv | _ -> None)
+                        if values.Length = args.Length then Some (List.toArray values) else None
+                    let transformFunction (name: string) (args: ComponentValue list list) : Style.TransformFunction list option =
+                        match name, args with
+                        | "translate", [ [ x ] ] | "translatex", [ [ x ] ] -> translation (Some x) None
+                        | "translate", [ [ x ]; [ y ] ] -> translation (Some x) (Some y)
+                        | "translatey", [ [ y ] ] -> translation None (Some y)
+                        | "translatez", [ [ z ] ] -> px z |> Option.map (fun z -> [ Style.Translate3d(0.0, 0.0, z) ])
+                        | "translate3d", [ [ x ]; [ y ]; [ z ] ] ->
+                            match px z with
+                            | None -> None
+                            | Some z ->
+                                match translation (Some x) (Some y) with
+                                | Some [ Style.Translate(x, y) ] -> Some [ Style.Translate3d(x, y, z) ]
+                                | Some fs when z = 0.0 -> Some fs
+                                | Some fs -> Some (fs @ [ Style.Translate3d(0.0, 0.0, z) ])
+                                | None -> None
+                        | ("rotate" | "rotatez"), [ [ a ] ] -> single (CssParser.componentAngleDegrees >> Option.map Style.Rotate) a
+                        // A rotation out of the plane has no 2D effect we draw; it is still a transform.
+                        | ("rotatex" | "rotatey"), [ [ a ] ] ->
+                            CssParser.componentAngleDegrees a |> Option.map (fun _ -> [ Style.Rotate 0.0 ])
+                        | "rotate3d", [ [ x ]; [ y ]; [ z ]; [ a ] ] ->
+                            match CssParser.componentNumber x, CssParser.componentNumber y, CssParser.componentNumber z,
+                                  CssParser.componentAngleDegrees a with
+                            | Some x, Some y, Some z, Some deg ->
+                                if x = 0.0 && y = 0.0 && z <> 0.0 then Some [ Style.Rotate(if z > 0.0 then deg else -deg) ]
+                                else Some [ Style.Rotate 0.0 ]
+                            | _ -> None
+                        | "scale", [ [ s ] ] ->
+                            CssParser.componentNumberOrFraction s |> Option.map (fun s -> [ Style.Scale(s, s) ])
+                        | "scale", [ [ x ]; [ y ] ] ->
+                            match CssParser.componentNumberOrFraction x, CssParser.componentNumberOrFraction y with
+                            | Some x, Some y -> Some [ Style.Scale(x, y) ]
+                            | _ -> None
+                        | "scalex", [ [ x ] ] -> CssParser.componentNumberOrFraction x |> Option.map (fun x -> [ Style.Scale(x, 1.0) ])
+                        | "scaley", [ [ y ] ] -> CssParser.componentNumberOrFraction y |> Option.map (fun y -> [ Style.Scale(1.0, y) ])
+                        | "scalez", [ [ z ] ] -> CssParser.componentNumberOrFraction z |> Option.map (fun z -> [ Style.Scale3d(1.0, 1.0, z) ])
+                        | "scale3d", [ [ x ]; [ y ]; [ z ] ] ->
+                            match CssParser.componentNumberOrFraction x, CssParser.componentNumberOrFraction y,
+                                  CssParser.componentNumberOrFraction z with
+                            | Some x, Some y, Some z -> Some [ Style.Scale3d(x, y, z) ]
+                            | _ -> None
+                        | "skew", [ [ x ] ] | "skewx", [ [ x ] ] ->
+                            CssParser.componentAngleDegrees x |> Option.map (fun x -> [ Style.Skew(x, 0.0) ])
+                        | "skew", [ [ x ]; [ y ] ] ->
+                            match CssParser.componentAngleDegrees x, CssParser.componentAngleDegrees y with
+                            | Some x, Some y -> Some [ Style.Skew(x, y) ]
+                            | _ -> None
+                        | "skewy", [ [ y ] ] -> CssParser.componentAngleDegrees y |> Option.map (fun y -> [ Style.Skew(0.0, y) ])
+                        | "perspective", [ [ CvIdent "none" ] ] -> Some []
+                        | "perspective", [ [ d ] ] -> px d |> Option.map (fun d -> [ Style.Perspective d ])
+                        | "matrix", _ ->
+                            match numbers args with
+                            | Some m when m.Length = 6 -> Some [ Style.Matrix(m.[0], m.[1], m.[2], m.[3], m.[4], m.[5]) ]
+                            | _ -> None
+                        // Its 2D part: a b c d e f are m11 m12 m21 m22 m41 m42.
+                        | "matrix3d", _ ->
+                            match numbers args with
+                            | Some m when m.Length = 16 -> Some [ Style.Matrix(m.[0], m.[1], m.[4], m.[5], m.[12], m.[13]) ]
+                            | _ -> None
                         | _ -> None
-                    | "scalex", [ [ x ] ] -> CssParser.componentNumberOrFraction x |> Option.map (fun x -> [ Style.Scale(x, 1.0) ])
-                    | "scaley", [ [ y ] ] -> CssParser.componentNumberOrFraction y |> Option.map (fun y -> [ Style.Scale(1.0, y) ])
-                    | "scalez", [ [ z ] ] -> CssParser.componentNumberOrFraction z |> Option.map (fun z -> [ Style.Scale3d(1.0, 1.0, z) ])
-                    | "scale3d", [ [ x ]; [ y ]; [ z ] ] ->
-                        match CssParser.componentNumberOrFraction x, CssParser.componentNumberOrFraction y,
-                              CssParser.componentNumberOrFraction z with
-                        | Some x, Some y, Some z -> Some [ Style.Scale3d(x, y, z) ]
+                    let rec functions (cvs: ComponentValue list) (acc: Style.TransformFunction list) =
+                        match cvs with
+                        | [] -> Some acc
+                        | CvWhitespace :: rest -> functions rest acc
+                        | CvFunction (name, args) :: rest ->
+                            match transformFunction name (CssParser.functionArguments args) with
+                            | Some fs -> functions rest (acc @ fs)
+                            | None -> None
                         | _ -> None
-                    | "skew", [ [ x ] ] | "skewx", [ [ x ] ] ->
-                        CssParser.componentAngleDegrees x |> Option.map (fun x -> [ Style.Skew(x, 0.0) ])
-                    | "skew", [ [ x ]; [ y ] ] ->
-                        match CssParser.componentAngleDegrees x, CssParser.componentAngleDegrees y with
-                        | Some x, Some y -> Some [ Style.Skew(x, y) ]
-                        | _ -> None
-                    | "skewy", [ [ y ] ] -> CssParser.componentAngleDegrees y |> Option.map (fun y -> [ Style.Skew(0.0, y) ])
-                    | "perspective", [ [ CvIdent "none" ] ] -> Some []
-                    | "perspective", [ [ d ] ] -> px d |> Option.map (fun d -> [ Style.Perspective d ])
-                    | "matrix", _ ->
-                        match numbers args with
-                        | Some m when m.Length = 6 -> Some [ Style.Matrix(m.[0], m.[1], m.[2], m.[3], m.[4], m.[5]) ]
-                        | _ -> None
-                    // Its 2D part: a b c d e f are m11 m12 m21 m22 m41 m42.
-                    | "matrix3d", _ ->
-                        match numbers args with
-                        | Some m when m.Length = 16 -> Some [ Style.Matrix(m.[0], m.[1], m.[4], m.[5], m.[12], m.[13]) ]
-                        | _ -> None
-                    | _ -> None
-                let rec functions (cvs: ComponentValue list) (acc: Style.TransformFunction list) =
-                    match cvs with
-                    | [] -> Some acc
-                    | CvWhitespace :: rest -> functions rest acc
-                    | CvFunction (name, args) :: rest ->
-                        match transformFunction name (CssParser.functionArguments args) with
-                        | Some fs -> functions rest (acc @ fs)
-                        | None -> None
-                    | _ -> None
-                match functions (CssParser.componentsOfText transformText) [] with
-                | Some [] | None -> None
-                | Some fs -> Some fs
-            | _ -> None
+                    match functions (CssParser.componentsOfText transformText) [] with
+                    | Some [] | None -> []
+                    | Some fs -> fs
+                | _ -> []
+            let combinedTransforms = translateOps @ rotateOps @ scaleOps @ transformOps
+            if combinedTransforms.IsEmpty then None else Some combinedTransforms
 
         TransformOrigin =
             let center = Style.OriginPercent 50.0
@@ -9378,19 +9456,28 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
 /// element's custom properties into the shorthand's text and expand it. A value that is invalid
 /// after substitution makes the longhand unset (inherited, or its initial value).
 let private resolveComputedPaint (parentComputed: Map<string, Value>) (computed: Map<string, Value>) : Map<string, Value> =
+    let isCurrentColor = function
+        | CurrentColor -> true
+        | Keyword s -> s.Equals("currentcolor", System.StringComparison.OrdinalIgnoreCase)
+        | _ -> false
     let computedPaint prop style =
+        let inheritedColor () =
+            Map.tryFind prop parentComputed |> Option.defaultValue initialValues.[prop]
         let substitute v =
             let value =
                 match tryResolveValue (CssParser.normalizeComponents prop) None style v with
                 | None | Some (Keyword "inherit") | Some (Keyword "unset") ->
-                    Map.tryFind prop parentComputed |> Option.defaultValue initialValues.[prop]
+                    inheritedColor ()
                 | Some (Keyword "initial") -> initialValues.[prop]
+                | Some resolved when prop = "color" && isCurrentColor resolved ->
+                    inheritedColor ()
                 | Some resolved -> resolved
             Map.add prop value style
         match Map.tryFind prop style with
         | Some ((WithUrlBase _ | Unresolved _) as v) -> substitute v
+        | Some v when prop = "color" && isCurrentColor v -> Map.add prop (inheritedColor ()) style
         | _ -> style
-    computed |> computedPaint "fill" |> computedPaint "stroke"
+    computed |> computedPaint "color" |> computedPaint "fill" |> computedPaint "stroke"
 
 let resolvePendingShorthands (parentComputed: Map<string, Value>) (computed: Map<string, Value>) : Map<string, Value> =
     // A child inherits the computed paint, not a var() that can be rebound by
@@ -10014,7 +10101,8 @@ let private elemHasPresentationalAttr (tagName: string) (elem: Element) : bool =
                 let hit =
                     match name.ToLowerInvariant() with
                     | "align" | "bgcolor" | "border" | "cellpadding"
-                    | "cellspacing" | "height" | "valign" | "width" -> true
+                    | "cellspacing" | "height" | "popover" | " popover-open"
+                    | "valign" | "width" -> true
                     | "type" -> checkOlLiType
                     | _ -> false
                 if hit then true else loop rest

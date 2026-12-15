@@ -55,6 +55,8 @@ type DocumentState =
 
 type Store = {
     Images: Dictionary<string, ImageState>
+    /// Whether an SVG image had explicit px dimensions (true) vs viewBox-only ratio (false).
+    ImagesExplicitSvgSize: Dictionary<string, bool>
     /// Absolute URL used when each image request was sent to the host.
     ImageUrls: Dictionary<string, string>
     Documents: Dictionary<string, DocumentState>
@@ -79,14 +81,14 @@ type Store = {
 }
 
 let create () : Store =
-    { Images = Dictionary(); ImageUrls = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
+    { Images = Dictionary(); ImagesExplicitSvgSize = Dictionary(); ImageUrls = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
       Canvases = CanvasBacking.create (); VideoSizes = Dictionary()
       PendingIntrinsicSizes = HashSet(); IntrinsicPaths = Dictionary(); IntrinsicUnknown = HashSet()
       Offline = None; Base = "" }
 
 /// A store in which every image and iframe fails with `reason`, and nothing is pending.
 let offline (reason: string) : Store =
-    { Images = Dictionary(); ImageUrls = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
+    { Images = Dictionary(); ImagesExplicitSvgSize = Dictionary(); ImageUrls = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
       Canvases = CanvasBacking.create (); VideoSizes = Dictionary()
       PendingIntrinsicSizes = HashSet(); IntrinsicPaths = Dictionary(); IntrinsicUnknown = HashSet()
       Offline = Some reason; Base = "" }
@@ -125,6 +127,7 @@ let installed () : Store = current
 /// Forget every image and document (a new replay recording, a different base URL).
 let clear (store: Store) =
     store.Images.Clear()
+    store.ImagesExplicitSvgSize.Clear()
     store.ImageUrls.Clear()
     store.Documents.Clear()
     store.PendingIntrinsicSizes.Clear()
@@ -217,9 +220,9 @@ let private svgRootAttributes (text: string) : (string * string) list option =
 /// An SVG's intrinsic pixel size from its root <svg> tag: the width and height attributes when
 /// both are unit-less or px, otherwise the viewBox extent. An <img src="*.svg"> derives its auto
 /// dimension from it.
-let svgIntrinsicSize (svgText: string) : (int * int) option =
+let svgIntrinsicSizeAndExplicit (svgText: string) : (int * int) option * bool =
     match svgRootAttributes svgText with
-    | None -> None
+    | None -> None, false
     | Some attrs ->
         let find name = attrs |> List.tryPick (fun (k, v) -> if k = name then Some v else None)
         let px name =
@@ -228,13 +231,27 @@ let svgIntrinsicSize (svgText: string) : (int * int) option =
                 match System.Double.TryParse(v.Trim().Replace("px", "")) with
                 | true, n when n > 0.0 -> Some n
                 | _ -> None)
-        match px "width", px "height" with
-        | Some w, Some h -> Some (int (round w), int (round h))
-        | _ ->
+        let viewBox () =
             find "viewbox"
             |> Option.bind Svg.parseViewBox
-            |> Option.bind (fun vb ->
-                if vb.Width > 0.0 && vb.Height > 0.0 then Some (int (round vb.Width), int (round vb.Height)) else None)
+            |> Option.bind (fun vb -> if vb.Width > 0.0 && vb.Height > 0.0 then Some vb else None)
+        match px "width", px "height" with
+        | Some w, Some h -> Some (int (round w), int (round h)), true
+        | Some w, None ->
+            match viewBox () with
+            | Some vb -> Some (int (round w), max 1 (int (round (w * vb.Height / vb.Width)))), true
+            | None -> None, false
+        | None, Some h ->
+            match viewBox () with
+            | Some vb -> Some (max 1 (int (round (h * vb.Width / vb.Height))), int (round h)), true
+            | None -> None, false
+        | None, None ->
+            match viewBox () with
+            | Some vb -> Some (int (round vb.Width), int (round vb.Height)), false
+            | None -> None, false
+
+let svgIntrinsicSize (svgText: string) : (int * int) option =
+    fst (svgIntrinsicSizeAndExplicit svgText)
 
 /// Whether a response the host could not decode is an SVG document: by its content type, or, when
 /// that says nothing, by its first markup.
@@ -298,15 +315,23 @@ let private noteIntrinsicSizeRead (url: string) (node: MutableDom.DomNode) =
 
 /// The intrinsic size that a replaced element's layout requested. Unlike paint and retry,
 /// this lookup records that a pending response may change the box's dimensions.
-let imageSizeForLayout (url: string) (node: MutableDom.DomNode) : (int * int) option =
+let imageSizeAndExplicitForLayout (url: string) (node: MutableDom.DomNode) : (int * int) option * bool =
     match image url with
-    | ImageReady bitmap -> Some (bitmap.W, bitmap.H)
-    | SvgReady (_, size) -> size
+    | ImageReady bitmap -> Some (bitmap.W, bitmap.H), true
+    | SvgReady (_, size) ->
+        let hasExplicit =
+            match current.ImagesExplicitSvgSize.TryGetValue url with
+            | true, v -> v
+            | _ -> false
+        size, hasExplicit
     | ImagePending ->
         current.PendingIntrinsicSizes.Add url |> ignore
         noteIntrinsicSizeRead url node
-        None
-    | ImageFailed _ -> None
+        None, false
+    | ImageFailed _ -> None, false
+
+let imageSizeForLayout (url: string) (node: MutableDom.DomNode) : (int * int) option =
+    fst (imageSizeAndExplicitForLayout url node)
 
 /// A pending image's completion must invalidate layout if sizing read its unknown dimensions.
 /// Delivery removes the dependency even when no VM document asks this question.
@@ -353,7 +378,10 @@ let deliverImage (store: Store) (url: string) (completion: ImageCompletion) =
         match completion with
         | Decoded bitmap -> ImageReady bitmap
         | Undecoded (contentType, text) ->
-            if isSvgResponse contentType text then SvgReady ({ State = Markup text }, svgIntrinsicSize text)
+            if isSvgResponse contentType text then
+                let size, hasExplicit = svgIntrinsicSizeAndExplicit text
+                store.ImagesExplicitSvgSize.[url] <- hasExplicit
+                SvgReady ({ State = Markup text }, size)
             else ImageFailed "undecodable image"
         | LoadFailed reason -> ImageFailed reason
     store.Images.[url] <- state

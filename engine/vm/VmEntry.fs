@@ -873,9 +873,10 @@ module private DocumentJs =
             (match related with Some other -> JsInterop.ofShared other | None -> JsInterop.nullValue ())
         details
 
+    let private focusEvent node related eventType bubbles cancelable =
+        Browser.DomBindings.Events.dispatchInput node (inputEventDetails related eventType bubbles cancelable)
+
     let context (doc: VmDocument.Document) : VmDom.Context =
-        let focusEvent node related eventType bubbles cancelable =
-            Browser.DomBindings.Events.dispatchInput node (inputEventDetails related eventType bubbles cancelable)
         { Document = doc.DocumentNode
           Factory = doc.Factory
           CurrentScript = fun () -> doc.CurrentScript
@@ -1059,11 +1060,42 @@ module private DocumentJs =
                         | None -> JsInterop.nullValue ()))
         JsInterop.delete (JsInterop.globalThis()) "__browserVmDomOperations" |> ignore
 
+    let private isAutofocusCandidate (node: MutableDom.DomNode) =
+        match node.kind with
+        | MutableDom.ElementNode (tag, attrs, _, _) when Map.containsKey "autofocus" attrs ->
+            if Browser.DomBindings.Forms.isDisabled node then false
+            elif tag = "input" then
+                (Map.tryFind "type" attrs |> Option.defaultValue "" |> fun t -> t.ToLowerInvariant()) <> "hidden"
+            elif tag = "textarea" || tag = "select" || tag = "button" then true
+            elif tag = "a" && Map.containsKey "href" attrs then true
+            else
+                match Map.tryFind "tabindex" attrs with
+                | Some v -> match System.Int32.TryParse v with true, _ -> true | _ -> false
+                | None -> false
+        | _ -> false
+
+    let rec private findAndFocusAutofocus (doc: VmDocument.Document) (node: MutableDom.DomNode) =
+        if doc.Focused.IsNone then
+            if isAutofocusCandidate node && VmDocument.isElementRenderedVisible doc node then
+                VmDocument.setProgrammaticFocus doc focusEvent node true
+            if doc.Focused.IsNone then
+                for child in node.children do
+                    if doc.Focused.IsNone then
+                        findAndFocusAutofocus doc child
+
+    let private applyAutofocus (doc: VmDocument.Document) =
+        if doc.Focused.IsNone then
+            let saved = Browser.DomBindings.Events.enterHostTask ()
+            try findAndFocusAutofocus doc doc.DocumentNode
+            finally Browser.DomBindings.Events.leaveHostTask saved
+
     let lifecycleEvents (doc: VmDocument.Document) =
         let currentScript = doc.CurrentScript
         doc.CurrentScript <- None
         try
             for event in VmDocument.drainLifecycleEvents doc do
+                if event.EventType = "DOMContentLoaded" then
+                    applyAutofocus doc
                 let target =
                     match event.Target with
                     | Some node -> JsInterop.ofShared node

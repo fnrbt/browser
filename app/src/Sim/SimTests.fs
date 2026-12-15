@@ -12043,6 +12043,96 @@ let private testBatch23VisualAndCssParity () =
             isEscapedOk spanGridOk inputOk lazySizesOk flexSingleLineOk centerWhiteOk logicalBorderOk textDecoOk videoNoFallbackOk
     )
 
+let private testBatch24VisualAndCssParity () =
+    test "Batch 24: popover hide, translate/rotate/scale, currentColor, font-size keywords, column-flex relayout, viewBox img" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+
+        // 1. [popover]:not(:popover-open) hides, open or explicit display shows
+        let rec findNodeById idVal (n: Browser.MutableDom.DomNode) =
+            if Browser.MutableDom.getAttribute n "id" = Some idVal then Some n
+            else n.children |> List.tryPick (findNodeById idVal)
+        let css1 = Browser.CssParser.parse """#p3 { display: block; }"""
+        let dom1 = Browser.HtmlParser.parse """<html><body><div id="p1" popover>hidden</div><div id="p2" popover>shown</div><div id="p3" popover>explicit</div></body></html>"""
+        let root1 = Browser.MutableDom.fromDomNode factory dom1
+        match findNodeById "p2" root1 with
+        | Some n -> Browser.MutableDom.setAttribute n " popover-open" ""
+        | None -> ()
+        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 400.0 200.0 css1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let popoverOk =
+            (match findById "p1" box1 with Some b -> b.style.Display = Browser.Style.DisplayNone | None -> true)
+            && (match findById "p2" box1 with Some b -> b.style.Display = Browser.Style.Block | None -> false)
+            && (match findById "p3" box1 with Some b -> b.style.Display = Browser.Style.Block | None -> false)
+
+        // 2. Transforms L2: translate / rotate / scale + currentColor + font-size keywords
+        let css2 = Browser.CssParser.parse """
+            html { font-size: 10px; }
+            #t { translate: 10px -50%; rotate: 45deg; scale: 2 1.5; }
+            #parent { color: rgb(255, 0, 0); }
+            #cc { color: currentColor; font-size: medium; }
+            #sm { font-size: small; }
+            #lg { font-size: large; }
+        """
+        let dom2 = Browser.HtmlParser.parse """<html><body><div id="t"></div><div id="parent"><div id="cc">x</div><div id="sm">s</div><div id="lg">l</div></div></body></html>"""
+        let root2 = Browser.MutableDom.fromDomNode factory dom2
+        let box2, _ = Browser.IncrementalLayout.layoutRoot root2 400.0 200.0 css2 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let transformOk =
+            match findById "t" box2 with
+            | Some t ->
+                match t.style.Transform with
+                | Some [ Browser.Style.TranslatePercent (0.0, -50.0); Browser.Style.Translate (10.0, 0.0); Browser.Style.Rotate deg; Browser.Style.Scale (2.0, 1.5) ] ->
+                    abs (deg - 45.0) < 0.01
+                | _ -> false
+            | None -> false
+        let currentColorOk =
+            match findById "cc" box2 with
+            | Some cc -> cc.style.Color = { R = 255uy; G = 0uy; B = 0uy; A = 255uy } && abs (cc.style.FontSize - 16.0) < 0.01
+            | None -> false
+        let fontKwOk =
+            (match findById "sm" box2 with Some s -> abs (s.style.FontSize - 13.0) < 0.01 | None -> false)
+            && (match findById "lg" box2 with Some l -> abs (l.style.FontSize - 18.0) < 0.01 | None -> false)
+
+        // 3. Column-flex cross-axis stretch relayouts child containers
+        let css3 = Browser.CssParser.parse """
+            #col { display: flex; flex-direction: column; width: 300px; }
+            #child { height: 20px; }
+            #half { width: 50%; height: 10px; }
+        """
+        let dom3 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="col"><div id="child"><div id="half"></div></div></div></body></html>"""
+        let root3 = Browser.MutableDom.fromDomNode factory dom3
+        let box3, _ = Browser.IncrementalLayout.layoutRoot root3 400.0 200.0 css3 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let colFlexOk =
+            match findById "half" box3 with
+            | Some h -> abs (h.width - 150.0) < 0.5
+            | None -> false
+
+        // 4. SVG <img> with viewBox only uses ratio against ownWidth; explicit width/height uses intrinsic px
+        let store = Browser.ResourceStore.create()
+        Browser.ResourceStore.deliverImage store "https://example.invalid/vb.svg" (Browser.ResourceStore.Undecoded ("image/svg+xml", "<svg viewBox=\"0 0 100 50\"></svg>"))
+        Browser.ResourceStore.deliverImage store "https://example.invalid/ex.svg" (Browser.ResourceStore.Undecoded ("image/svg+xml", "<svg width=\"24\" height=\"24\" viewBox=\"0 0 100 100\"></svg>"))
+        let prevStore = Browser.ResourceStore.installed()
+        let svgImgOk =
+            try
+                Browser.ResourceStore.install store
+                let css4 = Browser.CssParser.parse """#wrap { width: 60px; }"""
+                let dom4 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="wrap"><img id="vb" src="https://example.invalid/vb.svg"><img id="ex" src="https://example.invalid/ex.svg"></div></body></html>"""
+                let root4 = Browser.MutableDom.fromDomNode factory dom4
+                let box4, _ = Browser.IncrementalLayout.layoutRoot root4 400.0 200.0 css4 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                match findById "vb" box4, findById "ex" box4 with
+                | Some vb, Some ex ->
+                    abs (vb.width - 60.0) < 0.5 && abs (vb.height - 30.0) < 0.5
+                    && abs (ex.width - 24.0) < 0.5 && abs (ex.height - 24.0) < 0.5
+                | _ -> false
+            finally
+                Browser.ResourceStore.install prevStore
+
+        let ok = popoverOk && transformOk && currentColorOk && fontKwOk && colFlexOk && svgImgOk
+        ok, sprintf "pop=%b xform=%b cc=%b fkw=%b col=%b svgImg=%b"
+            popoverOk transformOk currentColorOk fontKwOk colFlexOk svgImgOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -12527,6 +12617,7 @@ let runAll () =
     testFlexColumnCrossAxisAutoMarginAndAbsCenter()
     testBatch22VisualAndCssParity()
     testBatch23VisualAndCssParity()
+    testBatch24VisualAndCssParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
