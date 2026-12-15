@@ -2590,6 +2590,19 @@ let runDomBindings () =
                     s.style = 'color: red';
                     return s.style.color;
                 });
+                t('track and media textTracks', '1|showing|true|0|hidden|ok', function () {
+                    var v = document.createElement('video');
+                    var tr = document.createElement('track');
+                    tr.kind = 'captions'; tr.srclang = 'en'; tr.default = true;
+                    v.appendChild(tr);
+                    var list = v.textTracks;
+                    var mode0 = list[0].mode;
+                    list[0].mode = 'hidden';
+                    return [list.length, mode0, list[0] === tr.track, tr.readyState, list[0].mode, typeof tr.track.addCue === 'function' ? 'ok' : 'no'].join('|');
+                });
+                t('intl datetimeformat en-CA', '2026-12-12', function () {
+                    return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date('2026-12-13T02:50:00Z'));
+                });
                 t('bind fast and slow', '42:10|42:15', function () {
                     var obj = { v: 42 };
                     var f = function (a, b) { return this.v + ':' + (a + b); };

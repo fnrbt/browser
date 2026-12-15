@@ -3105,6 +3105,12 @@ let private knownSupportsProperties =
         "grid-column-start"; "grid-column-end"; "grid-row-start"; "grid-row-end"
         "border"; "border-top"; "border-right"; "border-bottom"; "border-left"
         "border-width"; "border-style"; "border-color"; "border-radius"
+        "border-block"; "border-inline"; "border-block-start"; "border-block-end"; "border-inline-start"; "border-inline-end"
+        "border-block-width"; "border-block-style"; "border-block-color"; "border-inline-width"; "border-inline-style"; "border-inline-color"
+        "border-block-start-width"; "border-block-start-style"; "border-block-start-color"
+        "border-block-end-width"; "border-block-end-style"; "border-block-end-color"
+        "border-inline-start-width"; "border-inline-start-style"; "border-inline-start-color"
+        "border-inline-end-width"; "border-inline-end-style"; "border-inline-end-color"
         "border-top-left-radius"; "border-top-right-radius"; "border-bottom-right-radius"; "border-bottom-left-radius"
         "margin-inline"; "margin-block"; "margin-inline-start"; "margin-inline-end"; "margin-block-start"; "margin-block-end"
         "padding-inline"; "padding-block"; "padding-inline-start"; "padding-inline-end"; "padding-block-start"; "padding-block-end"
@@ -3541,6 +3547,7 @@ let private supportsKnownPropertyValue prop value =
         | "display" -> Set.contains value supportedDisplayValues
         | "color" | "background-color" | "outline-color" | "caret-color" | "accent-color"
         | "text-decoration-color" | "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color"
+        | "border-block-start-color" | "border-block-end-color" | "border-inline-start-color" | "border-inline-end-color"
         | "column-rule-color" -> supportsColorValue value
         | "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
         | "flex-basis" | "column-width" ->
@@ -3558,19 +3565,21 @@ let private supportsKnownPropertyValue prop value =
         | "padding-inline-start" | "padding-inline-end" | "padding-block-start" | "padding-block-end"
         | "gap" | "row-gap" | "column-gap" | "outline-width"
         | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
+        | "border-block-start-width" | "border-block-end-width" | "border-inline-start-width" | "border-inline-end-width"
         | "column-rule-width" | "overflow-clip-margin" ->
             value = "normal" || value = "thin" || value = "medium" || value = "thick" || supportsLengthValue false false value
         | "margin" -> supportsLengthList 1 4 true true false value
         | "padding" -> supportsLengthList 1 4 false false false value
         | "margin-inline" | "margin-block" | "inset-inline" | "inset-block" -> supportsLengthList 1 2 true true false value
         | "padding-inline" | "padding-block" -> supportsLengthList 1 2 false false false value
-        | "border-width" -> supportsTokenList 1 4 supportsBorderWidthValue value
-        | "border-style" -> supportsTokenList 1 4 supportsBorderStyleValue value
-        | "border-color" -> supportsTokenList 1 4 supportsColorValue value
+        | "border-width" | "border-inline-width" | "border-block-width" -> supportsTokenList 1 4 supportsBorderWidthValue value
+        | "border-style" | "border-inline-style" | "border-block-style" -> supportsTokenList 1 4 supportsBorderStyleValue value
+        | "border-color" | "border-inline-color" | "border-block-color" -> supportsTokenList 1 4 supportsColorValue value
         | "border-radius" | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-right-radius" | "border-bottom-left-radius"
         | "border-start-start-radius" | "border-start-end-radius" | "border-end-start-radius" | "border-end-end-radius" ->
             supportsBorderRadiusShorthand value
-        | "border" | "border-top" | "border-right" | "border-bottom" | "border-left" ->
+        | "border" | "border-top" | "border-right" | "border-bottom" | "border-left"
+        | "border-block" | "border-inline" | "border-block-start" | "border-block-end" | "border-inline-start" | "border-inline-end" ->
             supportsBorderSideShorthand value
         | "outline" ->
             supportsBorderSideShorthand value
@@ -4669,6 +4678,20 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         | "border-right" -> Some ["border-right-width"; "border-right-style"; "border-right-color"]
         | "border-bottom" -> Some ["border-bottom-width"; "border-bottom-style"; "border-bottom-color"]
         | "border-left" -> Some ["border-left-width"; "border-left-style"; "border-left-color"]
+        | "border-block-start" | "border-block-end" | "border-inline-start" | "border-inline-end" ->
+            Some [decl.Property + "-width"; decl.Property + "-style"; decl.Property + "-color"]
+        | "border-inline" | "border-block" ->
+            Some [decl.Property + "-start-width"; decl.Property + "-start-style"; decl.Property + "-start-color"
+                  decl.Property + "-end-width"; decl.Property + "-end-style"; decl.Property + "-end-color"]
+        | "border-inline-width" | "border-block-width" ->
+            let p = decl.Property.Replace("-width", "")
+            Some [p + "-start-width"; p + "-end-width"]
+        | "border-inline-style" | "border-block-style" ->
+            let p = decl.Property.Replace("-style", "")
+            Some [p + "-start-style"; p + "-end-style"]
+        | "border-inline-color" | "border-block-color" ->
+            let p = decl.Property.Replace("-color", "")
+            Some [p + "-start-color"; p + "-end-color"]
         | "font" -> Some ["font-style"; "font-variant"; "font-weight"; "font-size"; "line-height"; "font-family"]
         | "background" -> Some ["background-color"; "background-image"; "background-position"; "background-size";
                                "background-repeat"; "background-origin"; "background-clip"; "background-attachment"]
@@ -5194,7 +5217,29 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             { decl with Property = "align-content" }
             { decl with Property = "justify-content" }
         ]
-    | "border" | "border-top" | "border-bottom" | "border-left" | "border-right" ->
+    | "border-inline" | "border-block" ->
+        (expandShorthand { decl with Property = decl.Property + "-start" })
+        @ (expandShorthand { decl with Property = decl.Property + "-end" })
+    | "border-inline-width" | "border-inline-style" | "border-inline-color"
+    | "border-block-width" | "border-block-style" | "border-block-color" ->
+        let suffix =
+            if decl.Property.EndsWith("-width") then "width"
+            elif decl.Property.EndsWith("-style") then "style"
+            else "color"
+        let axisPrefix = decl.Property.Substring(0, decl.Property.Length - suffix.Length - 1)
+        let firstVal, secondVal =
+            match decl.Value with
+            | Keyword s ->
+                let parts = s.Split([|' '; '\t'|], System.StringSplitOptions.RemoveEmptyEntries)
+                if parts.Length >= 2 then (CssParser.parseValue parts.[0], CssParser.parseValue parts.[1])
+                else (decl.Value, decl.Value)
+            | _ -> (decl.Value, decl.Value)
+        [
+            { decl with Property = axisPrefix + "-start-" + suffix; Value = firstVal }
+            { decl with Property = axisPrefix + "-end-" + suffix; Value = secondVal }
+        ]
+    | "border" | "border-top" | "border-bottom" | "border-left" | "border-right"
+    | "border-block-start" | "border-block-end" | "border-inline-start" | "border-inline-end" ->
         // border: 2px solid red expands to border-width, border-style, border-color
         // border-top: 5px solid #333 expands to border-top-width, border-top-style, border-top-color
         let parseLengthFromString (s: string) : Value option =
@@ -5617,8 +5662,21 @@ let private varShorthandLonghands (prop: string) : string list option =
     let sides (suffix: string) = [ "border-top-" + suffix; "border-right-" + suffix; "border-bottom-" + suffix; "border-left-" + suffix ]
     match prop with
     | "border" -> Some (sides "width" @ sides "style" @ sides "color")
-    | "border-top" | "border-right" | "border-bottom" | "border-left" ->
+    | "border-top" | "border-right" | "border-bottom" | "border-left"
+    | "border-block-start" | "border-block-end" | "border-inline-start" | "border-inline-end" ->
         Some [ prop + "-width"; prop + "-style"; prop + "-color" ]
+    | "border-inline" | "border-block" ->
+        Some [ prop + "-start-width"; prop + "-start-style"; prop + "-start-color"
+               prop + "-end-width"; prop + "-end-style"; prop + "-end-color" ]
+    | "border-inline-width" | "border-block-width" ->
+        let axisPrefix = prop.Substring(0, prop.Length - 6)
+        Some [ axisPrefix + "-start-width"; axisPrefix + "-end-width" ]
+    | "border-inline-style" | "border-block-style" ->
+        let axisPrefix = prop.Substring(0, prop.Length - 6)
+        Some [ axisPrefix + "-start-style"; axisPrefix + "-end-style" ]
+    | "border-inline-color" | "border-block-color" ->
+        let axisPrefix = prop.Substring(0, prop.Length - 6)
+        Some [ axisPrefix + "-start-color"; axisPrefix + "-end-color" ]
     | "border-width" -> Some (sides "width")
     | "border-style" -> Some (sides "style")
     | "border-color" -> Some (sides "color")
@@ -5840,6 +5898,18 @@ let private physicalLogicalProperty rtl (property: string) =
       | "inset-inline-end" -> endSide
       | "inset-block-start" -> "top"
       | "inset-block-end" -> "bottom"
+      | "border-inline-start-width" -> "border-" + startSide + "-width"
+      | "border-inline-start-style" -> "border-" + startSide + "-style"
+      | "border-inline-start-color" -> "border-" + startSide + "-color"
+      | "border-inline-end-width" -> "border-" + endSide + "-width"
+      | "border-inline-end-style" -> "border-" + endSide + "-style"
+      | "border-inline-end-color" -> "border-" + endSide + "-color"
+      | "border-block-start-width" -> "border-top-width"
+      | "border-block-start-style" -> "border-top-style"
+      | "border-block-start-color" -> "border-top-color"
+      | "border-block-end-width" -> "border-bottom-width"
+      | "border-block-end-style" -> "border-bottom-style"
+      | "border-block-end-color" -> "border-bottom-color"
       | "border-start-start-radius" -> "border-top-" + startSide + "-radius"
       | "border-start-end-radius" -> "border-top-" + endSide + "-radius"
       | "border-end-start-radius" -> "border-bottom-" + startSide + "-radius"
@@ -5861,7 +5931,8 @@ let private cascadeWinners hasLogical (expanded: MatchedDecl list) =
                 let right = physicalLogicalProperty true d.Property
                 let isBoxSide =
                     left.StartsWith("margin-") || left.StartsWith("padding-")
-                    || (left.StartsWith("border-") && left.Contains("-radius"))
+                    || left.StartsWith("border-top-") || left.StartsWith("border-right-")
+                    || left.StartsWith("border-bottom-") || left.StartsWith("border-left-")
                     || left = "left" || left = "right" || left = "top" || left = "bottom"
                 if isBoxSide then
                     [{ d with Property = logicalCascadePrefix + "ltr:" + left }
@@ -5954,6 +6025,10 @@ let inheritedProperties = Set.ofList (svgPaintProperties @ [
     "word-break"
     "overflow-wrap"
     "text-decoration"
+    "text-decoration-line"
+    "text-decoration-style"
+    "text-decoration-color"
+    "text-decoration-thickness"
     "text-transform"
     "letter-spacing"
     "word-spacing"
@@ -7692,6 +7767,13 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 let g = System.Convert.ToByte(hex.Substring(1, 1) + hex.Substring(1, 1), 16)
                 let b = System.Convert.ToByte(hex.Substring(2, 1) + hex.Substring(2, 1), 16)
                 Some (DrawOp.Color.rgb r g b)
+            | 4 ->
+                // #RGBA -> #RRGGBBAA
+                let r = System.Convert.ToByte(hex.Substring(0, 1) + hex.Substring(0, 1), 16)
+                let g = System.Convert.ToByte(hex.Substring(1, 1) + hex.Substring(1, 1), 16)
+                let b = System.Convert.ToByte(hex.Substring(2, 1) + hex.Substring(2, 1), 16)
+                let a = System.Convert.ToByte(hex.Substring(3, 1) + hex.Substring(3, 1), 16)
+                Some (DrawOp.Color.rgba r g b a)
             | 6 ->
                 // #RRGGBB
                 let r = System.Convert.ToByte(hex.Substring(0, 2), 16)
@@ -7716,7 +7798,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             else Some (DrawOp.Color.rgba r g b a)
         | Keyword kw ->
             if kw = "transparent" then None
-            elif kw.StartsWith("#") then parseHexColor kw
+            elif kw.StartsWith("#") then
+                parseHexColor kw |> Option.bind (fun c -> if c.A = 0uy then None else Some c)
             else
                 // Check named colors
                 match Map.tryFind kw CssParser.namedColors with
@@ -8390,8 +8473,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             // Parse text-decoration-color
             let decoColor =
                 match get "text-decoration-color" with
-                | Some (Color (r, g, b, a)) -> Some (DrawOp.Color.rgba r g b a)
                 | Some CurrentColor -> Some textColor
+                | Some v -> parseColor v
                 | _ -> None
 
             // Parse text-decoration-thickness

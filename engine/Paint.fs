@@ -2389,21 +2389,35 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                     | _ -> None
                 | None -> None
             if isTextLike then
-                // Draw input border
-                let bw = formBorderWidth 1.0
-                let bc = formBorderColor (Color.rgb 169uy 169uy 169uy)
-                ops.Add(SetStrokeColor bc)
-                ops.Add(SetLineWidth bw)
-                match getCornerRadii style with
-                | Some (tl, _, _, _) -> ops.Add(StrokeRoundRect(x, y, box.width, box.height, tl))
-                | None -> ops.Add(StrokeRect(x, y, box.width, box.height))
-                // Background
-                let bg = formBg Color.white
-                ops.Add(SetFillColor bg)
-                let inset = max 1.0 bw
-                match getCornerRadii style with
-                | Some (tl, _, _, _) -> ops.Add(FillRoundRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset, max 0.0 (tl - inset)))
-                | None -> ops.Add(FillRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset))
+                // Draw input border when non-zero, or fallback border when border-style was not declared
+                let hasDeclaredBorderStyle =
+                    Map.containsKey "border-top-style" box.computed
+                    || Map.containsKey "border-right-style" box.computed
+                    || Map.containsKey "border-bottom-style" box.computed
+                    || Map.containsKey "border-left-style" box.computed
+                let bw = formBorderWidth (if hasDeclaredBorderStyle then 0.0 else 1.0)
+                if bw > 0.0 then
+                    let bc = formBorderColor (Color.rgb 169uy 169uy 169uy)
+                    ops.Add(SetStrokeColor bc)
+                    ops.Add(SetLineWidth bw)
+                    match getCornerRadii style with
+                    | Some (tl, _, _, _) -> ops.Add(StrokeRoundRect(x, y, box.width, box.height, tl))
+                    | None -> ops.Add(StrokeRect(x, y, box.width, box.height))
+                // Background: paint fallback white only if background-color was not declared
+                let bgOpt =
+                    match style.BackgroundColor with
+                    | Some bg -> Some bg
+                    | None ->
+                        if Map.containsKey "background-color" box.computed then None
+                        else Some Color.white
+                match bgOpt with
+                | Some bg ->
+                    ops.Add(SetFillColor bg)
+                    let inset = if bw > 0.0 then max 1.0 bw else 0.0
+                    match getCornerRadii style with
+                    | Some (tl, _, _, _) -> ops.Add(FillRoundRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset, max 0.0 (tl - inset)))
+                    | None -> ops.Add(FillRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset))
+                | None -> ()
                 // Get value (from formValues or from attribute)
                 let value =
                     match Map.tryFind box.nodeId formValues with
@@ -2425,14 +2439,19 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 let textColor =
                     if value.Length > 0 then style.Color
                     else style.PlaceholderColor |> Option.defaultValue (Color.rgb 169uy 169uy 169uy)
-                let textX = x + 4.0
+                let padLeft = style.BoxModel.Padding.Left
+                let padRight = style.BoxModel.Padding.Right
+                let insetBorder = if bw > 0.0 then bw else 0.0
+                let textX = x + insetBorder + (if padLeft > 0.0 then padLeft else 4.0)
                 let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
                 let fontWeight = fontWeightToInt style.FontWeight
                 let fontItalic = fontStyleToItalic style.FontStyle
                 let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily
                 ops.Add(SetFillColor textColor)
                 // Clip text to input bounds
-                ops.Add(SaveClip(x + 2.0, y, box.width - 4.0, box.height))
+                let clipL = x + insetBorder
+                let clipW = max 0.0 (box.width - 2.0 * insetBorder - padRight)
+                ops.Add(SaveClip(clipL, y, clipW, box.height))
                 emitShapedText ops (displayOrder style displayText) textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
                 ops.Add(RestoreClip)
                 // Draw caret if focused

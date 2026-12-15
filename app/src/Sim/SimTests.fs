@@ -11931,6 +11931,118 @@ let private testBatch22VisualAndCssParity () =
             gridOk zOk (not (hasFill maskOps)) (not (hasFill zeroOps)) fontOk avifOk opacityMulOk nestedRed heroBlueOk
     )
 
+let private testBatch23VisualAndCssParity () =
+    test "Batch 23: :is() escaped class, grid spanning cols, input transparent/padding, sizes auto, flex single-line height, outer box-shadow cutout, logical borders, text-decoration-* inherit, video fallback" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+
+        // 1. Escaped class inside :is()
+        let css1 = Browser.CssParser.parse """.dusk .dusk\:bg-gray-700, :is(.dusk .dusk\:text-gray-100) { color: rgb(233, 234, 237); background-color: rgb(35, 36, 40); }"""
+        let dom1 = Browser.HtmlParser.parse """<html><body class="dusk"><div id="target" class="dusk:text-gray-100">hi</div></body></html>"""
+        let root1 = Browser.MutableDom.fromDomNode factory dom1
+        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 400.0 200.0 css1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let isEscapedOk =
+            match findById "target" box1 with
+            | Some b -> b.style.BackgroundColor = Some { R = 35uy; G = 36uy; B = 40uy; A = 255uy } && b.style.Color = { R = 233uy; G = 234uy; B = 237uy; A = 255uy }
+            | None -> false
+
+        // 2. Grid spanning columns with grid-template-areas + auto tracks (IKEA bento)
+        let css2 = Browser.CssParser.parse """
+            #g { display: grid; width: 400px; grid-template-areas: "a a b c"; gap: 0px; }
+            #a { grid-area: a; height: 20px; }
+            #b { grid-area: b; height: 20px; }
+            #c { grid-area: c; height: 20px; }
+        """
+        let dom2 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="g"><div id="a"><div style="width:180px;height:10px"></div></div><div id="b"><div style="width:80px;height:10px"></div></div><div id="c"><div style="width:80px;height:10px"></div></div></div></body></html>"""
+        let root2 = Browser.MutableDom.fromDomNode factory dom2
+        let box2, _ = Browser.IncrementalLayout.layoutRoot root2 400.0 200.0 css2 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let spanGridOk =
+            match findById "a" box2, findById "b" box2, findById "c" box2 with
+            | Some a, Some b, Some c -> a.width >= 180.0 && b.width <= 120.0 && c.width <= 120.0
+            | _ -> false
+
+        // 3. Text <input> border: none, background-color: #0000, padding-left: 48px
+        let css3 = Browser.CssParser.parse """#q { width: 200px; height: 40px; border: none; background-color: #0000; padding-inline-start: 48px; }"""
+        let dom3 = Browser.HtmlParser.parse """<html><body style="margin:0"><input id="q" type="search" placeholder="Search"></body></html>"""
+        let root3 = Browser.MutableDom.fromDomNode factory dom3
+        let box3, _ = Browser.IncrementalLayout.layoutRoot root3 400.0 200.0 css3 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let inputOk =
+            match findById "q" box3 with
+            | Some q ->
+                let ops3 = Browser.Paint.paint { q with x = 0.0; y = 0.0 }
+                let hasStroke = ops3 |> List.exists (function Browser.DrawOp.StrokeRect _ | Browser.DrawOp.StrokeRoundRect _ -> true | _ -> false)
+                let hasWhiteFill = ops3 |> List.exists (function Browser.DrawOp.FillRect _ | Browser.DrawOp.FillRoundRect _ -> true | _ -> false)
+                let textMovedRight =
+                    ops3 |> List.exists (function
+                        | Browser.DrawOp.FillText (_, tx, _) -> tx >= 48.0
+                        | Browser.DrawOp.DrawGlyphs (_, positions, _, _, _, _, _) when positions.Length > 0 -> fst positions.[0] >= 48.0
+                        | _ -> false)
+                not hasStroke && not hasWhiteFill && textMovedRight
+            | None -> false
+
+        // 4. sizes="auto" on loading="lazy"
+        let lazyEnv : Browser.ImageSource.Environment =
+            { ViewportWidth = 390.0; ViewportHeight = 844.0; DevicePixelRatio = 1.0; MediaMatches = (fun m -> m.Contains("384px")) }
+        let lazyImg = Map.ofList [ "loading", "lazy"; "sizes", "auto, (max-width: 384px) 100vw, 384px"; "srcset", "small.jpg 384w, large.jpg 768w" ]
+        let lazySizesOk = Browser.ImageSource.selectSource lazyEnv lazyImg [] = Some "large.jpg"
+
+        // 5. Single-line flex row with definite height < child height
+        let css5 = Browser.CssParser.parse """#nav { display: flex; flex-wrap: nowrap; align-items: center; height: 40px; } #logo { width: 50px; height: 65px; }"""
+        let dom5 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="nav"><div id="logo"></div></div></body></html>"""
+        let root5 = Browser.MutableDom.fromDomNode factory dom5
+        let box5, _ = Browser.IncrementalLayout.layoutRoot root5 400.0 200.0 css5 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let flexSingleLineOk =
+            match findById "logo" box5 with
+            | Some l -> abs (l.y - (-12.5)) < 0.5
+            | None -> false
+
+        // 6. Outer box-shadow cutout leaves transparent center clear
+        let win = App.Sim.SimWindow.SimWindow(60, 60)
+        let shadowRaster =
+            win.RenderSingle(fun _ _ ->
+                Browser.RendererBackend.translate [
+                    Browser.DrawOp.SetFillColor { R = 255uy; G = 255uy; B = 255uy; A = 255uy }
+                    Browser.DrawOp.FillRect (0.0, 0.0, 60.0, 60.0)
+                    Browser.DrawOp.DrawBoxShadow (10.0, 10.0, 40.0, 40.0, 0.0, 2.0, 3.0, 0.0, { R = 0uy; G = 0uy; B = 0uy; A = 200uy }, false, None)
+                ])
+        let centerWhiteOk = ImageCompare.pixelMatches shadowRaster 30 30 (Rbt.Renderer.Types.Color.rgb 255uy 255uy 255uy) 5
+
+        // 7 & 8. Logical borders + text-decoration-* inheritance & color
+        let css7 = Browser.CssParser.parse """
+            #b { border-inline-start: 2px solid red; border-block-start: 3px solid blue; }
+            #lnk { text-decoration-line: underline; text-decoration-color: #ff7a18; text-decoration-thickness: 3px; }
+        """
+        let dom7 = Browser.HtmlParser.parse """<html><body><div id="b">x</div><a id="lnk">click</a></body></html>"""
+        let root7 = Browser.MutableDom.fromDomNode factory dom7
+        let box7, _ = Browser.IncrementalLayout.layoutRoot root7 400.0 200.0 css7 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let logicalBorderOk =
+            match findById "b" box7 with
+            | Some b -> b.style.BoxModel.Border.Left.Width = 2.0 && b.style.BoxModel.Border.Top.Width = 3.0
+            | None -> false
+        let textDecoOk =
+            let rec findText (b: Browser.IncrementalLayout.MLayoutBox) =
+                if b.tag = "text" && b.text = Some "click" then Some b
+                else b.children |> List.tryPick findText
+            match findText box7 with
+            | Some t -> t.style.TextDecoration.Line = Browser.Style.Underline && t.style.TextDecoration.Color = Some { R = 255uy; G = 122uy; B = 24uy; A = 255uy }
+            | None -> false
+
+        // 9. <video> fallback children suppressed in layout
+        let dom9 = Browser.HtmlParser.parse """<html><body><video id="v">fallback text<track kind="captions" default></video></body></html>"""
+        let root9 = Browser.MutableDom.fromDomNode factory dom9
+        let box9, _ = Browser.IncrementalLayout.layoutRoot root9 400.0 200.0 (Browser.CssParser.parse "") Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let videoNoFallbackOk =
+            match findById "v" box9 with
+            | Some v -> v.children.IsEmpty
+            | None -> false
+
+        let ok = isEscapedOk && spanGridOk && inputOk && lazySizesOk && flexSingleLineOk && centerWhiteOk && logicalBorderOk && textDecoOk && videoNoFallbackOk
+        ok, sprintf "isEsc=%b spanGrid=%b input=%b lazy=%b flex=%b shadow=%b logB=%b deco=%b vid=%b"
+            isEscapedOk spanGridOk inputOk lazySizesOk flexSingleLineOk centerWhiteOk logicalBorderOk textDecoOk videoNoFallbackOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -12414,6 +12526,7 @@ let runAll () =
     testContentUnsetIsNone()
     testFlexColumnCrossAxisAutoMarginAndAbsCenter()
     testBatch22VisualAndCssParity()
+    testBatch23VisualAndCssParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

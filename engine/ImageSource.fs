@@ -332,23 +332,35 @@ module ImageSource =
         else (e.Substring(0, lastWs).Trim(), e.Substring(lastWs + 1).Trim())
 
     /// The source size value in CSS pixels: the first entry whose media condition matches (or
-    /// has none) and whose length is valid; 100vw when none does.
-    let sourceSize (env: Environment) (sizes: string option) : float =
+    /// has none) and whose length is valid; 100vw when none does. For loading="lazy" images, a
+    /// leading "auto" keyword selects the concrete fallback width (100vw).
+    let sourceSizeForLoading (env: Environment) (isLazy: bool) (sizes: string option) : float =
         let fallback = env.ViewportWidth
         match sizes with
         | None -> fallback
         | Some text ->
-            let mutable result : float option = None
-            for entry in splitTopLevelCommas text do
-                if result.IsNone && entry.Trim().Length > 0 then
-                    let (cond, value) = splitSizeEntry entry
-                    if cond = "" || env.MediaMatches cond then
-                        match evalLength env value with
-                        | Some v when v >= 0.0 -> result <- Some v
-                        | _ -> ()
-            match result with
-            | Some v -> v
-            | None -> fallback
+            let entries = splitTopLevelCommas text |> List.filter (fun s -> s.Trim().Length > 0)
+            let lazyAuto =
+                isLazy &&
+                match entries with
+                | first :: _ -> first.Trim().ToLowerInvariant() = "auto"
+                | [] -> false
+            if lazyAuto then fallback
+            else
+                let mutable result : float option = None
+                for entry in entries do
+                    if result.IsNone then
+                        let (cond, value) = splitSizeEntry entry
+                        if cond = "" || env.MediaMatches cond then
+                            match evalLength env value with
+                            | Some v when v >= 0.0 -> result <- Some v
+                            | _ -> ()
+                match result with
+                | Some v -> v
+                | None -> fallback
+
+    let sourceSize (env: Environment) (sizes: string option) : float =
+        sourceSizeForLoading env false sizes
 
     // ---- selection ------------------------------------------------------------------------
 
@@ -367,7 +379,7 @@ module ImageSource =
 
     /// The candidate for a device pixel ratio: the first of the lowest density that is at least
     /// the ratio, else the highest density. Width descriptors become densities by the source size.
-    let pickCandidate (env: Environment) (sizes: string option) (candidates: Candidate list) : Candidate option =
+    let private pickCandidateWithLoading (env: Environment) (isLazy: bool) (sizes: string option) (candidates: Candidate list) : Candidate option =
         let hasWidth = candidates |> List.exists (fun c -> match c.Descriptor with Width _ -> true | _ -> false)
         let usable =
             if hasWidth then
@@ -376,7 +388,7 @@ module ImageSource =
         match usable with
         | [] -> None
         | _ ->
-            let size = sourceSize env sizes
+            let size = sourceSizeForLoading env isLazy sizes
             let density (c: Candidate) =
                 match c.Descriptor with
                 | Density d -> d
@@ -388,19 +400,29 @@ module ImageSource =
             | Some c -> Some c
             | None -> Some (List.head (List.rev ordered))
 
-    /// The pixel density of a chosen candidate (a width descriptor over the source size); the
-    /// image's intrinsic size in CSS pixels is its natural size divided by it.
-    let candidateDensity (env: Environment) (sizes: string option) (c: Candidate) : float =
+    let pickCandidate (env: Environment) (sizes: string option) (candidates: Candidate list) : Candidate option =
+        pickCandidateWithLoading env false sizes candidates
+
+    let private candidateDensityWithLoading (env: Environment) (isLazy: bool) (sizes: string option) (c: Candidate) : float =
         match c.Descriptor with
         | Density d -> if d > 0.0 then d else 1.0
         | Width w ->
-            let size = sourceSize env sizes
+            let size = sourceSizeForLoading env isLazy sizes
             if size > 0.0 then float w / size else 1.0
+
+    /// The pixel density of a chosen candidate (a width descriptor over the source size); the
+    /// image's intrinsic size in CSS pixels is its natural size divided by it.
+    let candidateDensity (env: Environment) (sizes: string option) (c: Candidate) : float =
+        candidateDensityWithLoading env false sizes c
 
     /// The URL an `<img>` shows, with the density of the chosen candidate. `img` is its attribute map, `sources` the attribute maps of the
     /// `<source>` elements before it in its `<picture>` parent (empty when it has none).
     let selectSourceWithDensity (env: Environment) (img: Map<string, string>) (sources: Map<string, string> list) : (string * float) option =
         let get (m: Map<string, string>) (k: string) = Map.tryFind k m
+        let isLazy =
+            match get img "loading" with
+            | Some v -> v.Trim().ToLowerInvariant() = "lazy"
+            | None -> false
         let fromSource (src: Map<string, string>) : (string * float) option =
             match get src "srcset" with
             | None -> None
@@ -415,8 +437,12 @@ module ImageSource =
                     | _ -> true
                 if not mediaOk || not typeOk then None
                 else
-                    match pickCandidate env (get src "sizes") (parseSrcset ss) with
-                    | Some c -> Some (c.Url, candidateDensity env (get src "sizes") c)
+                    let effectiveSizes =
+                        match get src "sizes" with
+                        | Some _ as s -> s
+                        | None -> get img "sizes"
+                    match pickCandidateWithLoading env isLazy effectiveSizes (parseSrcset ss) with
+                    | Some c -> Some (c.Url, candidateDensityWithLoading env isLazy effectiveSizes c)
                     | None -> None
         match sources |> List.tryPick fromSource with
         | Some url -> Some url
@@ -434,8 +460,8 @@ module ImageSource =
                 match srcAttr with
                 | Some s when not hasWidth -> parsed @ [ { Url = s; Descriptor = Density 1.0 } ]
                 | _ -> parsed
-            match pickCandidate env (get img "sizes") candidates with
-            | Some c -> Some (c.Url, candidateDensity env (get img "sizes") c)
+            match pickCandidateWithLoading env isLazy (get img "sizes") candidates with
+            | Some c -> Some (c.Url, candidateDensityWithLoading env isLazy (get img "sizes") c)
             | None ->
                 match srcAttr with
                 | Some u -> Some (u, 1.0)

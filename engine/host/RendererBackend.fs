@@ -830,7 +830,15 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
         | DrawBoxShadow(x, y, w, h, offsetX, offsetY, blur, spread, color, inset, radius) ->
             let c = toColor color
             let cr = radius |> Option.map (fun r -> r * 1.0<R.px>)
-            emit (Rbt.Renderer.Cmd.BoxShadow(R.rect x y w h, offsetX, offsetY, int blur, spread * 1.0<R.px>, c, inset, cr))
+            let shadowCmd = Rbt.Renderer.Cmd.BoxShadow(R.rect x y w h, offsetX, offsetY, int blur, spread * 1.0<R.px>, c, inset, cr)
+            if not inset && w > 0.0 && h > 0.0 then
+                let clampR (r: float) (bw: float) (bh: float) = max 0.0 (min r (min bw bh / 2.0))
+                let pad = abs offsetX + abs offsetY + max 0.0 blur * 3.0 + max 0.0 spread + 8.0
+                let outer = rectPath (x - pad) (y - pad) (w + 2.0 * pad) (h + 2.0 * pad)
+                let inner = gradientFillPath x y w h (radius |> Option.map (fun r -> clampR r w h))
+                emit (Rbt.Renderer.Cmd.Clip(outer @ inner, R.EvenOdd, [ shadowCmd ]))
+            else
+                emit shadowCmd
 
         | DrawTextShadow(text, x, y, offsetX, offsetY, blur, color) ->
             let font = getFont()

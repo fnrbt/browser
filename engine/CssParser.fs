@@ -154,6 +154,7 @@ type PseudoClass =
     | Root                             // :root - matches root element (html)
     | Checked                          // :checked - matches checked checkboxes/radios
     | Modal                            // :modal - an element in the top layer (a modal dialog)
+    | PopoverOpen                     // :popover-open - a popover element that is showing
     | Defined                          // :defined - not an undefined / failed custom element
     | Indeterminate                    // :indeterminate - matches indeterminate checkboxes/radios/progress
     | Target                           // :target - matches element with ID matching URL fragment
@@ -1929,324 +1930,54 @@ let rec parseColorValue (s: string) : (byte * byte * byte * byte) option =
     else
         Map.tryFind s namedColors
 
-/// Parse linear-gradient direction
-let parseGradientDirection (s: string) : float =
-    match s.Trim().ToLowerInvariant() with
-    | "to top" -> 0.0
-    | "to right" -> 90.0
-    | "to bottom" -> 180.0
-    | "to left" -> 270.0
-    | "to top right" | "to right top" -> 45.0
-    | "to bottom right" | "to right bottom" -> 135.0
-    | "to bottom left" | "to left bottom" -> 225.0
-    | "to top left" | "to left top" -> 315.0
-    | angle ->
-        // <angle> in any unit (deg/grad/rad/turn); default to bottom (180deg) if not an angle.
-        match parseAngleDegrees angle with
-        | Some v -> v
-        | None -> 180.0
-
-/// Split a string on commas at paren depth 0 (so commas inside rgb() etc. are preserved)
-let private splitTopLevelCommas (s: string) =
-    let parts = ResizeArray<string>()
-    let mutable depth = 0
-    let mutable start = 0
-    let mutable i = 0
-    while i < s.Length do
-        match s.[i] with
-        | '(' -> depth <- depth + 1
-        | ')' -> depth <- max 0 (depth - 1)
-        | ',' when depth = 0 ->
-            parts.Add(s.Substring(start, i - start).Trim())
-            start <- i + 1
-        | _ -> ()
-        i <- i + 1
-    parts.Add(s.Substring(start).Trim())
-    parts |> Seq.toArray
-
-/// Split a single gradient color-stop into (colorString, positionString).
-/// Handles functional colors like "rgb(17, 16, 11)" whose internal spaces/commas
-/// must not be mistaken for the color/position boundary.
-let private splitStopColorPos (part: string) : string * string =
-    let part = part.Trim()
-    if part.Length = 0 then ("", "")
-    elif part.[0] = '#' || not (part.Contains("(")) then
-        // Hex or named color, optionally followed by a position token.
-        match part.IndexOf(' ') with
-        | -1 -> (part, "")
-        | sp -> (part.Substring(0, sp).Trim(), part.Substring(sp + 1).Trim())
+/// Parse linear-gradient direction, stripping CSS Images 4 `in <colorspace> [<hue> hue]` interpolation method.
+let private stripColorInterpolation (s: string) : string * bool =
+    let lower = s.Trim().ToLowerInvariant()
+    if lower.StartsWith("in ") then
+        let words = lower.Split([| ' '; '\t' |], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList
+        let rem =
+            match words with
+            | "in" :: _ :: hDir :: "hue" :: tail
+                when hDir = "shorter" || hDir = "longer" || hDir = "increasing" || hDir = "decreasing" -> tail
+            | "in" :: _ :: tail -> tail
+            | _ -> []
+        (String.concat " " rem, true)
     else
-        // Functional color: the color spans up to its matching close paren.
-        let mutable depth = 0
-        let mutable i = 0
-        let mutable endParen = -1
-        while i < part.Length && endParen < 0 do
-            if part.[i] = '(' then depth <- depth + 1
-            elif part.[i] = ')' then
-                depth <- depth - 1
-                if depth = 0 then endParen <- i
-            i <- i + 1
-        if endParen < 0 then (part, "")
-        else (part.Substring(0, endParen + 1).Trim(), part.Substring(endParen + 1).Trim())
+        let sp = lower.IndexOf(" in ")
+        let tab = lower.IndexOf("\tin ")
+        let idx =
+            match sp >= 0, tab >= 0 with
+            | true, true -> min sp tab
+            | true, false -> sp
+            | false, true -> tab
+            | false, false -> -1
+        if idx >= 0 then (lower.Substring(0, idx).Trim(), true)
+        else (lower, false)
 
-/// Parse gradient color stops from content string
-let private lengthTokenToPx (tok: string) : float option =
-    let t = tok.Trim().ToLowerInvariant()
-    let tryNum (unit: string) (perUnit: float) =
-        match System.Double.TryParse(t.Substring(0, t.Length - unit.Length), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-        | (true, v) -> Some (v * perUnit)
+let rec private evalLinearCalcStop (expr: CalcExpr) : (float * float) option =
+    let pxPerUnit (unit: string) =
+        match unit.ToLowerInvariant() with
+        | "px" -> Some 1.0
+        | "rem" | "em" -> Some 16.0
         | _ -> None
-    if t.EndsWith("rem") then tryNum "rem" 16.0
-    elif t.EndsWith("em") then tryNum "em" 16.0
-    elif t.EndsWith("px") then tryNum "px" 1.0
-    else None
-
-let private percentTokenToFraction (tok: string) : float option =
-    let t = tok.Trim()
-    if t.EndsWith("%") then
-        match System.Double.TryParse(t.TrimEnd('%').Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-        | (true, v) -> Some (v / 100.0)
+    match expr with
+    | CalcLength (v, "%") -> Some (v / 100.0, 0.0)
+    | CalcLength (v, unit) -> pxPerUnit unit |> Option.map (fun k -> (0.0, v * k))
+    | CalcNum 0.0 -> Some (0.0, 0.0)
+    | CalcAdd (a, b) ->
+        match evalLinearCalcStop a, evalLinearCalcStop b with
+        | Some (pa, lena), Some (pb, lenb) -> Some (pa + pb, lena + lenb)
         | _ -> None
-    else None
-
-let parseGradientStops (content: string) : GradientStop list =
-    let parts = splitTopLevelCommas content
-    let stops = ResizeArray<GradientStop>()
-    for part in parts do
-        let trimmed = part.Trim()
-        let (colorStr, posStr) = splitStopColorPos part
-        if colorStr.Length > 0 then
-            match parseColorValue colorStr with
-            | Some (r, g, b, a) ->
-                let color = (r, g, b, a)
-                // posStr may carry one or two position tokens. Two is the
-                // double-position shorthand ("red 10% 30%" ≡ "red 10%, red 30%").
-                // A token is a percentage (→ Position fraction) or a length
-                // (px/em/rem → PositionPx, resolved at paint).
-                let posTokens =
-                    posStr.Split([| ' '; '\t' |], System.StringSplitOptions.RemoveEmptyEntries)
-                if posTokens.Length = 0 then
-                    stops.Add({ Color = color; Position = None; PositionPx = None; InterpolationHint = None })
-                else
-                    for tok in posTokens do
-                        let tl = tok.Trim().ToLowerInvariant()
-                        let isAngle = tl.EndsWith("deg") || tl.EndsWith("grad") || tl.EndsWith("rad") || tl.EndsWith("turn")
-                        let stop =
-                            match percentTokenToFraction tok with
-                            | Some f -> { Color = color; Position = Some f; PositionPx = None; InterpolationHint = None }
-                            | None ->
-                                if isAngle then
-                                    // Conic-gradient angular stop: a fraction of a full 360° turn.
-                                    match parseAngleDegrees tok with
-                                    | Some d -> { Color = color; Position = Some (d / 360.0); PositionPx = None; InterpolationHint = None }
-                                    | None -> { Color = color; Position = None; PositionPx = None; InterpolationHint = None }
-                                else
-                                    match lengthTokenToPx tok with
-                                    | Some px -> { Color = color; Position = None; PositionPx = Some px; InterpolationHint = None }
-                                    | None -> { Color = color; Position = None; PositionPx = None; InterpolationHint = None }
-                        stops.Add(stop)
-            | None ->
-                match percentTokenToFraction trimmed with
-                | Some hint when stops.Count > 0 ->
-                    let prev = stops.[stops.Count - 1]
-                    stops.[stops.Count - 1] <- { prev with InterpolationHint = Some hint }
-                | _ -> ()
-    stops |> Seq.toList
-
-/// Parse a linear-gradient() or repeating-linear-gradient() value
-let parseLinearGradient (s: string) (repeating: bool) : GradientValue option =
-    // Format: linear-gradient(direction, color1, color2, ...)
-    // or: linear-gradient(color1, color2, ...) with default direction
-    let prefix = if repeating then "repeating-linear-gradient(" else "linear-gradient("
-    let inner = s.Substring(prefix.Length, s.Length - prefix.Length - 1).Trim()
-    let parts = splitTopLevelCommas inner |> Array.toList
-    match parts with
-    | [] -> None
-    | first :: rest ->
-        // Check if first part is a direction or a color
-        let firstLower = first.Trim().ToLowerInvariant()
-        let looksLikeAngle =
-            firstLower.EndsWith("deg") || firstLower.EndsWith("grad")
-            || firstLower.EndsWith("rad") || firstLower.EndsWith("turn")
-        let (angle, colorParts) =
-            if first.StartsWith("to ") || looksLikeAngle then
-                (parseGradientDirection first, rest)
-            else
-                (180.0, parts)  // default direction is "to bottom" = 180deg
-        let stops = parseGradientStops (String.concat ", " colorParts)
-        if stops.Length >= 2 then
-            Some (LinearGradientValue (angle, stops, repeating))
-        else None
-
-/// Convert a CSS length token (px/rem/em) to px. rem/em use a 16px base.
-/// Map a single position keyword to a percentage (x: left/center/right, y: top/center/bottom).
-let private positionKeywordPct (kw: string) : float option =
-    match kw.Trim().ToLowerInvariant() with
-    | "left" | "top" -> Some 0.0
-    | "center" -> Some 50.0
-    | "right" | "bottom" -> Some 100.0
-    | s when s.EndsWith("%") ->
-        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-        | (true, v) -> Some v
+    | CalcSub (a, b) ->
+        match evalLinearCalcStop a, evalLinearCalcStop b with
+        | Some (pa, lena), Some (pb, lenb) -> Some (pa - pb, lena - lenb)
         | _ -> None
+    | CalcMul (a, CalcNum s) | CalcMul (CalcNum s, a) ->
+        evalLinearCalcStop a |> Option.map (fun (p, l) -> (p * s, l * s))
+    | CalcDiv (a, CalcNum s) when s <> 0.0 ->
+        evalLinearCalcStop a |> Option.map (fun (p, l) -> (p / s, l / s))
     | _ -> None
 
-/// Parse a radial-gradient() or repeating-radial-gradient() value.
-/// Format: radial-gradient([<shape>|<size>|at <position>]?, color-stop1, color-stop2, ...)
-let parseRadialGradient (s: string) (repeating: bool) : GradientValue option =
-    let prefix = if repeating then "repeating-radial-gradient(" else "radial-gradient("
-    let inner = s.Substring(prefix.Length, s.Length - prefix.Length - 1).Trim()
-    let parts = splitTopLevelCommas inner |> Array.toList
-    // The first part is the config (shape/size/position) only if it has no parseable color.
-    let (configPart, stopParts) =
-        match parts with
-        | first :: rest ->
-            let firstWord = (first.Split(' ') |> Array.filter (fun w -> w.Length > 0) |> Array.tryHead) |> Option.defaultValue ""
-            match parseColorValue firstWord with
-            | Some _ -> ("", parts)        // first part is a color stop, no config
-            | None -> (first, rest)
-        | [] -> ("", parts)
-
-    // Defaults
-    let mutable isCircle = false
-    let mutable atX = 50.0
-    let mutable atY = 50.0
-    let mutable sizeKeyword = "farthest-corner"
-    let mutable explicitRadiusPx : float option = None
-
-    if configPart.Length > 0 then
-        let cfg = configPart.Trim()
-        // Split off the "at <position>" clause if present.
-        let (shapeSize, posStr) =
-            let idx = cfg.ToLowerInvariant().IndexOf(" at ")
-            if cfg.ToLowerInvariant().StartsWith("at ") then ("", cfg.Substring(3))
-            elif idx >= 0 then (cfg.Substring(0, idx), cfg.Substring(idx + 4))
-            else (cfg, "")
-        // Shape / size keywords / explicit length radius
-        for tok in shapeSize.Split(' ') |> Array.filter (fun w -> w.Length > 0) do
-            match tok.ToLowerInvariant() with
-            | "circle" -> isCircle <- true
-            | "ellipse" -> ()
-            | "closest-side" | "closest-corner" | "farthest-side" | "farthest-corner" ->
-                sizeKeyword <- tok.ToLowerInvariant()
-            | _ ->
-                match lengthTokenToPx tok with
-                | Some px -> explicitRadiusPx <- Some px
-                | None -> ()
-        // Position
-        if posStr.Length > 0 then
-            let posTokens = posStr.Split(' ') |> Array.filter (fun w -> w.Length > 0)
-            if posTokens.Length >= 1 then
-                match positionKeywordPct posTokens.[0] with Some v -> atX <- v | None -> ()
-            if posTokens.Length >= 2 then
-                match positionKeywordPct posTokens.[1] with Some v -> atY <- v | None -> ()
-
-    // Parse color stops. A stop may carry a length position (e.g. "transparent 34rem")
-    // which percentage-based parseGradientStops drops; recover it as an explicit radius.
-    let stops = parseGradientStops (String.concat ", " stopParts)
-    let stopLengthPx (part: string) = lengthTokenToPx (snd (splitStopColorPos part))
-    let lengthStopPxs = stopParts |> List.choose stopLengthPx
-    let radiusPx =
-        match explicitRadiusPx with
-        | Some _ -> explicitRadiusPx
-        | None -> match lengthStopPxs with [] -> None | xs -> Some (List.max xs)
-
-    // When a length stop defines the extent, re-map stops with length positions to
-    // fractions of that radius so the gradient renders over [0, radiusPx].
-    let stops =
-        match radiusPx, explicitRadiusPx with
-        | Some r, None when r > 0.0 ->
-            let stopArr = List.toArray stops
-            stopParts
-            |> List.mapi (fun i part ->
-                let basePos = if i < stopArr.Length then stopArr.[i].Position else None
-                let pos =
-                    match stopLengthPx part with
-                    | Some px -> Some (px / r)
-                    | None -> basePos
-                let color = if i < stopArr.Length then stopArr.[i].Color else (0uy,0uy,0uy,0uy)
-                let hint = if i < stopArr.Length then stopArr.[i].InterpolationHint else None
-                { Color = color; Position = pos; PositionPx = None; InterpolationHint = hint })
-        | _ -> stops
-
-    if stops.Length >= 2 then
-        Some (RadialGradientValue (isCircle, atX, atY, sizeKeyword, radiusPx, stops, repeating))
-    else None
-
-/// Parse a conic-gradient() or repeating-conic-gradient() value
-/// Format: conic-gradient(from <angle> at <position>, color-stop1, color-stop2, ...)
-let parseConicGradient (s: string) (repeating: bool) : GradientValue option =
-    let prefix = if repeating then "repeating-conic-gradient(" else "conic-gradient("
-    let inner = s.Substring(prefix.Length, s.Length - prefix.Length - 1).Trim()
-
-    // Parse optional "from <angle>" and "at <position>"
-    let mutable fromAngle = 0.0
-    let mutable atX = 50.0  // Default center
-    let mutable atY = 50.0
-
-    // Split on first comma to separate config from color stops
-    let parts = inner.Split([|','|], 2)
-    let (configPart, stopsPart) =
-        if parts.Length = 2 then
-            let firstPart = parts.[0].Trim().ToLowerInvariant()
-            // Check if first part contains position/angle keywords
-            if firstPart.StartsWith("from ") || firstPart.StartsWith("at ") || firstPart.Contains(" at ") then
-                (firstPart, parts.[1])
-            else
-                ("", inner)
-        else
-            ("", inner)
-
-    // Parse config part
-    if configPart.Length > 0 then
-        // Parse "from <angle>"
-        if configPart.Contains("from ") then
-            let fromIdx = configPart.IndexOf("from ")
-            let afterFrom = configPart.Substring(fromIdx + 5).Trim()
-            // Find the angle value (ends at "at" or end of string)
-            let angleEnd = afterFrom.IndexOf(" at ")
-            let angleStr = if angleEnd > 0 then afterFrom.Substring(0, angleEnd) else afterFrom
-            match parseAngleDegrees angleStr with
-            | Some v -> fromAngle <- v
-            | None -> ()
-
-        // Parse "at <position>"
-        if configPart.Contains(" at ") then
-            let atIdx = configPart.IndexOf(" at ")
-            let posStr = configPart.Substring(atIdx + 4).Trim()
-            let posParts = posStr.Split(' ') |> Array.filter (fun s -> s.Length > 0)
-            if posParts.Length >= 1 then
-                // Parse X position
-                let xStr = posParts.[0]
-                match xStr with
-                | "left" -> atX <- 0.0
-                | "center" -> atX <- 50.0
-                | "right" -> atX <- 100.0
-                | _ when xStr.EndsWith("%") ->
-                    match System.Double.TryParse(xStr.Replace("%", ""), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-                    | (true, v) -> atX <- v
-                    | _ -> ()
-                | _ -> ()
-            if posParts.Length >= 2 then
-                // Parse Y position
-                let yStr = posParts.[1]
-                match yStr with
-                | "top" -> atY <- 0.0
-                | "center" -> atY <- 50.0
-                | "bottom" -> atY <- 100.0
-                | _ when yStr.EndsWith("%") ->
-                    match System.Double.TryParse(yStr.Replace("%", ""), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-                    | (true, v) -> atY <- v
-                    | _ -> ()
-                | _ -> ()
-
-    let stops = parseGradientStops stopsPart
-    if stops.Length >= 2 then
-        Some (ConicGradientValue (fromAngle, atX, atY, stops, repeating))
-    else None
-
-/// Parse a calc/min/max/clamp expression with shared parser
-/// Supports: calc(100% - 20px), min(10px, 50%), max(100px, 10vw), clamp(10px, 50%, 100px)
 let private parseMathExpr (inner: string) : CalcExpr option =
     // Simple recursive descent parser for calc expressions
     // Grammar: expr = term (('+' | '-') term)*
@@ -2546,6 +2277,344 @@ let private parseMathExpr (inner: string) : CalcExpr option =
         skipWhitespace ()
         if pos = len then Some expr else None
     | None -> None
+
+let parseGradientDirection (s: string) : float =
+    match fst (stripColorInterpolation s) with
+    | "to top" -> 0.0
+    | "to right" -> 90.0
+    | "to bottom" -> 180.0
+    | "to left" -> 270.0
+    | "to top right" | "to right top" -> 45.0
+    | "to bottom right" | "to right bottom" -> 135.0
+    | "to bottom left" | "to left bottom" -> 225.0
+    | "to top left" | "to left top" -> 315.0
+    | angle ->
+        // <angle> in any unit (deg/grad/rad/turn); default to bottom (180deg) if not an angle.
+        match parseAngleDegrees angle with
+        | Some v -> v
+        | None -> 180.0
+
+/// Split a string on commas at paren depth 0 (so commas inside rgb() etc. are preserved)
+let private splitTopLevelCommas (s: string) =
+    let parts = ResizeArray<string>()
+    let mutable depth = 0
+    let mutable start = 0
+    let mutable i = 0
+    while i < s.Length do
+        match s.[i] with
+        | '(' -> depth <- depth + 1
+        | ')' -> depth <- max 0 (depth - 1)
+        | ',' when depth = 0 ->
+            parts.Add(s.Substring(start, i - start).Trim())
+            start <- i + 1
+        | _ -> ()
+        i <- i + 1
+    parts.Add(s.Substring(start).Trim())
+    parts |> Seq.toArray
+
+/// Split a string on whitespace at paren depth 0 (preserving spaces inside calc(...) etc.)
+let private splitTopLevelWhitespace (s: string) =
+    let parts = ResizeArray<string>()
+    let mutable depth = 0
+    let mutable start = -1
+    for i = 0 to s.Length - 1 do
+        let c = s.[i]
+        if c = '(' then
+            if start < 0 then start <- i
+            depth <- depth + 1
+        elif c = ')' then
+            if start < 0 then start <- i
+            depth <- max 0 (depth - 1)
+        elif depth = 0 && (c = ' ' || c = '\t') then
+            if start >= 0 then
+                parts.Add(s.Substring(start, i - start))
+                start <- -1
+        else
+            if start < 0 then start <- i
+    if start >= 0 then
+        parts.Add(s.Substring(start))
+    parts |> Seq.toArray
+
+/// Split a single gradient color-stop into (colorString, positionString).
+/// Handles functional colors like "rgb(17, 16, 11)" and functional positions like "red calc(100% - 20px)"
+/// by splitting at the first top-level whitespace (paren depth 0).
+let private splitStopColorPos (part: string) : string * string =
+    let part = part.Trim()
+    if part.Length = 0 then ("", "")
+    else
+        let mutable depth = 0
+        let mutable i = 0
+        let mutable splitAt = -1
+        while i < part.Length && splitAt < 0 do
+            let c = part.[i]
+            if c = '(' then depth <- depth + 1
+            elif c = ')' then depth <- max 0 (depth - 1)
+            elif depth = 0 && (c = ' ' || c = '\t') then splitAt <- i
+            i <- i + 1
+        if splitAt < 0 then (part, "")
+        else (part.Substring(0, splitAt).Trim(), part.Substring(splitAt + 1).Trim())
+
+/// Parse gradient color stops from content string
+let private lengthTokenToPx (tok: string) : float option =
+    let t = tok.Trim().ToLowerInvariant()
+    let tryNum (unit: string) (perUnit: float) =
+        match System.Double.TryParse(t.Substring(0, t.Length - unit.Length), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, v) -> Some (v * perUnit)
+        | _ -> None
+    if t.EndsWith("rem") then tryNum "rem" 16.0
+    elif t.EndsWith("em") then tryNum "em" 16.0
+    elif t.EndsWith("px") then tryNum "px" 1.0
+    else None
+
+let private percentTokenToFraction (tok: string) : float option =
+    let t = tok.Trim()
+    if t.EndsWith("%") then
+        match System.Double.TryParse(t.TrimEnd('%').Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, v) -> Some (v / 100.0)
+        | _ -> None
+    else None
+
+let parseGradientStops (content: string) : GradientStop list =
+    let parts = splitTopLevelCommas content
+    let stops = ResizeArray<GradientStop>()
+    for part in parts do
+        let trimmed = part.Trim()
+        let (colorStr, posStr) = splitStopColorPos part
+        if colorStr.Length > 0 then
+            match parseColorValue colorStr with
+            | Some (r, g, b, a) ->
+                let color = (r, g, b, a)
+                // posStr may carry one or two position tokens. Two is the
+                // double-position shorthand ("red 10% 30%" ≡ "red 10%, red 30%").
+                // A token is a percentage (→ Position fraction), a length
+                // (px/em/rem → PositionPx, resolved at paint), or a linear calc(a% ± b px/rem/em).
+                let posTokens = splitTopLevelWhitespace posStr
+                if posTokens.Length = 0 then
+                    stops.Add({ Color = color; Position = None; PositionPx = None; InterpolationHint = None })
+                else
+                    for tok in posTokens do
+                        let t = tok.Trim()
+                        let tl = t.ToLowerInvariant()
+                        let isAngle = tl.EndsWith("deg") || tl.EndsWith("grad") || tl.EndsWith("rad") || tl.EndsWith("turn")
+                        let stop =
+                            match percentTokenToFraction t with
+                            | Some f -> { Color = color; Position = Some f; PositionPx = None; InterpolationHint = None }
+                            | None ->
+                                if isAngle then
+                                    // Conic-gradient angular stop: a fraction of a full 360° turn.
+                                    match parseAngleDegrees t with
+                                    | Some d -> { Color = color; Position = Some (d / 360.0); PositionPx = None; InterpolationHint = None }
+                                    | None -> { Color = color; Position = None; PositionPx = None; InterpolationHint = None }
+                                elif tl.StartsWith("calc(") && tl.EndsWith(")") then
+                                    match parseMathExpr (t.Substring(5, t.Length - 6)) |> Option.bind evalLinearCalcStop with
+                                    | Some (pctFrac, pxOffset) ->
+                                        let posPx = if pxOffset = 0.0 then None else Some pxOffset
+                                        { Color = color; Position = Some pctFrac; PositionPx = posPx; InterpolationHint = None }
+                                    | None -> { Color = color; Position = None; PositionPx = None; InterpolationHint = None }
+                                else
+                                    match lengthTokenToPx t with
+                                    | Some px -> { Color = color; Position = None; PositionPx = Some px; InterpolationHint = None }
+                                    | None -> { Color = color; Position = None; PositionPx = None; InterpolationHint = None }
+                        stops.Add(stop)
+            | None ->
+                match percentTokenToFraction trimmed with
+                | Some hint when stops.Count > 0 ->
+                    let prev = stops.[stops.Count - 1]
+                    stops.[stops.Count - 1] <- { prev with InterpolationHint = Some hint }
+                | _ -> ()
+    stops |> Seq.toList
+
+/// Parse a linear-gradient() or repeating-linear-gradient() value
+let parseLinearGradient (s: string) (repeating: bool) : GradientValue option =
+    // Format: linear-gradient(direction, color1, color2, ...)
+    // or: linear-gradient(color1, color2, ...) with default direction
+    let prefix = if repeating then "repeating-linear-gradient(" else "linear-gradient("
+    let inner = s.Substring(prefix.Length, s.Length - prefix.Length - 1).Trim()
+    let parts = splitTopLevelCommas inner |> Array.toList
+    match parts with
+    | [] -> None
+    | first :: rest ->
+        // Check if first part is a direction (and/or color interpolation method) or a color
+        let (dirStr, hasInterp) = stripColorInterpolation first
+        let looksLikeAngle =
+            dirStr.EndsWith("deg") || dirStr.EndsWith("grad")
+            || dirStr.EndsWith("rad") || dirStr.EndsWith("turn")
+        let (angle, colorParts) =
+            if dirStr.StartsWith("to ") || looksLikeAngle || (hasInterp && (dirStr = "" || parseAngleDegrees dirStr |> Option.isSome)) then
+                (parseGradientDirection first, rest)
+            else
+                (180.0, parts)  // default direction is "to bottom" = 180deg
+        let stops = parseGradientStops (String.concat ", " colorParts)
+        if stops.Length >= 2 then
+            Some (LinearGradientValue (angle, stops, repeating))
+        else None
+
+/// Convert a CSS length token (px/rem/em) to px. rem/em use a 16px base.
+/// Map a single position keyword to a percentage (x: left/center/right, y: top/center/bottom).
+let private positionKeywordPct (kw: string) : float option =
+    match kw.Trim().ToLowerInvariant() with
+    | "left" | "top" -> Some 0.0
+    | "center" -> Some 50.0
+    | "right" | "bottom" -> Some 100.0
+    | s when s.EndsWith("%") ->
+        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, v) -> Some v
+        | _ -> None
+    | _ -> None
+
+/// Parse a radial-gradient() or repeating-radial-gradient() value.
+/// Format: radial-gradient([<shape>|<size>|at <position>]?, color-stop1, color-stop2, ...)
+let parseRadialGradient (s: string) (repeating: bool) : GradientValue option =
+    let prefix = if repeating then "repeating-radial-gradient(" else "radial-gradient("
+    let inner = s.Substring(prefix.Length, s.Length - prefix.Length - 1).Trim()
+    let parts = splitTopLevelCommas inner |> Array.toList
+    // The first part is the config (shape/size/position) only if it has no parseable color.
+    let (configPart, stopParts) =
+        match parts with
+        | first :: rest ->
+            let firstWord = (first.Split(' ') |> Array.filter (fun w -> w.Length > 0) |> Array.tryHead) |> Option.defaultValue ""
+            match parseColorValue firstWord with
+            | Some _ -> ("", parts)        // first part is a color stop, no config
+            | None -> (first, rest)
+        | [] -> ("", parts)
+
+    // Defaults
+    let mutable isCircle = false
+    let mutable atX = 50.0
+    let mutable atY = 50.0
+    let mutable sizeKeyword = "farthest-corner"
+    let mutable explicitRadiusPx : float option = None
+
+    if configPart.Length > 0 then
+        let cfg = configPart.Trim()
+        // Split off the "at <position>" clause if present.
+        let (shapeSize, posStr) =
+            let idx = cfg.ToLowerInvariant().IndexOf(" at ")
+            if cfg.ToLowerInvariant().StartsWith("at ") then ("", cfg.Substring(3))
+            elif idx >= 0 then (cfg.Substring(0, idx), cfg.Substring(idx + 4))
+            else (cfg, "")
+        // Shape / size keywords / explicit length radius
+        for tok in shapeSize.Split(' ') |> Array.filter (fun w -> w.Length > 0) do
+            match tok.ToLowerInvariant() with
+            | "circle" -> isCircle <- true
+            | "ellipse" -> ()
+            | "closest-side" | "closest-corner" | "farthest-side" | "farthest-corner" ->
+                sizeKeyword <- tok.ToLowerInvariant()
+            | _ ->
+                match lengthTokenToPx tok with
+                | Some px -> explicitRadiusPx <- Some px
+                | None -> ()
+        // Position
+        if posStr.Length > 0 then
+            let posTokens = posStr.Split(' ') |> Array.filter (fun w -> w.Length > 0)
+            if posTokens.Length >= 1 then
+                match positionKeywordPct posTokens.[0] with Some v -> atX <- v | None -> ()
+            if posTokens.Length >= 2 then
+                match positionKeywordPct posTokens.[1] with Some v -> atY <- v | None -> ()
+
+    // Parse color stops. A stop may carry a length position (e.g. "transparent 34rem")
+    // which percentage-based parseGradientStops drops; recover it as an explicit radius.
+    let stops = parseGradientStops (String.concat ", " stopParts)
+    let stopLengthPx (part: string) = lengthTokenToPx (snd (splitStopColorPos part))
+    let lengthStopPxs = stopParts |> List.choose stopLengthPx
+    let radiusPx =
+        match explicitRadiusPx with
+        | Some _ -> explicitRadiusPx
+        | None -> match lengthStopPxs with [] -> None | xs -> Some (List.max xs)
+
+    // When a length stop defines the extent, re-map stops with length positions to
+    // fractions of that radius so the gradient renders over [0, radiusPx].
+    let stops =
+        match radiusPx, explicitRadiusPx with
+        | Some r, None when r > 0.0 ->
+            let stopArr = List.toArray stops
+            stopParts
+            |> List.mapi (fun i part ->
+                let basePos = if i < stopArr.Length then stopArr.[i].Position else None
+                let pos =
+                    match stopLengthPx part with
+                    | Some px -> Some (px / r)
+                    | None -> basePos
+                let color = if i < stopArr.Length then stopArr.[i].Color else (0uy,0uy,0uy,0uy)
+                let hint = if i < stopArr.Length then stopArr.[i].InterpolationHint else None
+                { Color = color; Position = pos; PositionPx = None; InterpolationHint = hint })
+        | _ -> stops
+
+    if stops.Length >= 2 then
+        Some (RadialGradientValue (isCircle, atX, atY, sizeKeyword, radiusPx, stops, repeating))
+    else None
+
+/// Parse a conic-gradient() or repeating-conic-gradient() value
+/// Format: conic-gradient(from <angle> at <position>, color-stop1, color-stop2, ...)
+let parseConicGradient (s: string) (repeating: bool) : GradientValue option =
+    let prefix = if repeating then "repeating-conic-gradient(" else "conic-gradient("
+    let inner = s.Substring(prefix.Length, s.Length - prefix.Length - 1).Trim()
+
+    // Parse optional "from <angle>" and "at <position>"
+    let mutable fromAngle = 0.0
+    let mutable atX = 50.0  // Default center
+    let mutable atY = 50.0
+
+    // Split on first comma to separate config from color stops
+    let parts = inner.Split([|','|], 2)
+    let (configPart, stopsPart) =
+        if parts.Length = 2 then
+            let firstPart = parts.[0].Trim().ToLowerInvariant()
+            // Check if first part contains position/angle keywords
+            if firstPart.StartsWith("from ") || firstPart.StartsWith("at ") || firstPart.Contains(" at ") then
+                (firstPart, parts.[1])
+            else
+                ("", inner)
+        else
+            ("", inner)
+
+    // Parse config part
+    if configPart.Length > 0 then
+        // Parse "from <angle>"
+        if configPart.Contains("from ") then
+            let fromIdx = configPart.IndexOf("from ")
+            let afterFrom = configPart.Substring(fromIdx + 5).Trim()
+            // Find the angle value (ends at "at" or end of string)
+            let angleEnd = afterFrom.IndexOf(" at ")
+            let angleStr = if angleEnd > 0 then afterFrom.Substring(0, angleEnd) else afterFrom
+            match parseAngleDegrees angleStr with
+            | Some v -> fromAngle <- v
+            | None -> ()
+
+        // Parse "at <position>"
+        if configPart.Contains(" at ") then
+            let atIdx = configPart.IndexOf(" at ")
+            let posStr = configPart.Substring(atIdx + 4).Trim()
+            let posParts = posStr.Split(' ') |> Array.filter (fun s -> s.Length > 0)
+            if posParts.Length >= 1 then
+                // Parse X position
+                let xStr = posParts.[0]
+                match xStr with
+                | "left" -> atX <- 0.0
+                | "center" -> atX <- 50.0
+                | "right" -> atX <- 100.0
+                | _ when xStr.EndsWith("%") ->
+                    match System.Double.TryParse(xStr.Replace("%", ""), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    | (true, v) -> atX <- v
+                    | _ -> ()
+                | _ -> ()
+            if posParts.Length >= 2 then
+                // Parse Y position
+                let yStr = posParts.[1]
+                match yStr with
+                | "top" -> atY <- 0.0
+                | "center" -> atY <- 50.0
+                | "bottom" -> atY <- 100.0
+                | _ when yStr.EndsWith("%") ->
+                    match System.Double.TryParse(yStr.Replace("%", ""), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    | (true, v) -> atY <- v
+                    | _ -> ()
+                | _ -> ()
+
+    let stops = parseGradientStops stopsPart
+    if stops.Length >= 2 then
+        Some (ConicGradientValue (fromAngle, atX, atY, stops, repeating))
+    else None
 
 /// Parse a calc() expression
 /// Supports: calc(100% - 20px), calc(50% + 10px), calc(2 * 10px), etc.
@@ -3393,24 +3462,45 @@ let private tryAngleFromComponentValues values =
     | _ ->
         None
 
+let private stripColorInterpolationComponents (cvs: ComponentValue list) : ComponentValue list * bool =
+    let isInIdent = function CvIdent w when w.ToLowerInvariant() = "in" -> true | _ -> false
+    let skipInterpClause (rest: ComponentValue list) =
+        match rest with
+        | CvIdent _ :: CvIdent hDir :: CvIdent hue :: tail
+            when (let hd = hDir.ToLowerInvariant() in hd = "shorter" || hd = "longer" || hd = "increasing" || hd = "decreasing")
+                 && hue.ToLowerInvariant() = "hue" -> tail
+        | CvIdent _ :: tail -> tail
+        | _ -> rest
+    match cvs with
+    | first :: rest when isInIdent first ->
+        skipInterpClause rest, true
+    | _ ->
+        match List.tryFindIndex isInIdent cvs with
+        | Some idx -> List.take idx cvs, true
+        | None -> cvs, false
+
 let private tryLinearDirectionFromComponents values =
-    match tryAngleFromComponentValues values with
+    let stripped, hasInterp = stripColorInterpolationComponents (nonWhitespaceComponents values)
+    match tryAngleFromComponentValues stripped with
     | Some angle ->
         Some angle
     | None ->
         let words =
-            nonWhitespaceComponents values
+            stripped
             |> List.choose (function CvIdent word -> Some (word.ToLowerInvariant()) | _ -> None)
-        match words with
-        | ["to"; "top"] -> Some 0.0
-        | ["to"; "right"] -> Some 90.0
-        | ["to"; "bottom"] -> Some 180.0
-        | ["to"; "left"] -> Some 270.0
-        | ["to"; "top"; "right"] | ["to"; "right"; "top"] -> Some 45.0
-        | ["to"; "bottom"; "right"] | ["to"; "right"; "bottom"] -> Some 135.0
-        | ["to"; "bottom"; "left"] | ["to"; "left"; "bottom"] -> Some 225.0
-        | ["to"; "top"; "left"] | ["to"; "left"; "top"] -> Some 315.0
-        | _ -> None
+        if List.length words <> stripped.Length then None
+        else
+            match words with
+            | [] when hasInterp -> Some 180.0
+            | ["to"; "top"] -> Some 0.0
+            | ["to"; "right"] -> Some 90.0
+            | ["to"; "bottom"] -> Some 180.0
+            | ["to"; "left"] -> Some 270.0
+            | ["to"; "top"; "right"] | ["to"; "right"; "top"] -> Some 45.0
+            | ["to"; "bottom"; "right"] | ["to"; "right"; "bottom"] -> Some 135.0
+            | ["to"; "bottom"; "left"] | ["to"; "left"; "bottom"] -> Some 225.0
+            | ["to"; "top"; "left"] | ["to"; "left"; "top"] -> Some 315.0
+            | _ -> None
 
 let private lengthPxFromComponent value =
     match value with
@@ -3426,6 +3516,12 @@ let private tryGradientStopPositionFromComponent allowAngle value =
     match value with
     | CvPercentage (pct, _) ->
         Some (Some (pct / 100.0), None)
+    | CvFunction (fnName, args) ->
+        match parseMathFunctionComponents fnName args |> Option.bind evalLinearCalcStop with
+        | Some (pctFrac, pxOffset) ->
+            let posPx = if pxOffset = 0.0 then None else Some pxOffset
+            Some (Some pctFrac, posPx)
+        | None -> None
     | _ ->
         match lengthPxFromComponent value with
         | Some px ->
@@ -3935,6 +4031,7 @@ and private parsePseudoClass (name: string) =
     | "disabled" -> Disabled
     | "placeholder-shown" -> PlaceholderShown
     | "modal" -> Modal
+    | "popover-open" -> PopoverOpen
     | "defined" -> Defined
     | "read-only" -> ReadOnly
     | "read-write" -> ReadWrite
@@ -4055,10 +4152,29 @@ and private parseNthPseudoClass state name =
         | _ -> NthChild pattern
     | _ -> failwith (sprintf "Expected '(' after :%s" name)
 
+and private escapeCssIdent (s: string) =
+    let sb = System.Text.StringBuilder(s.Length)
+    for i in 0 .. s.Length - 1 do
+        let c = s.[i]
+        let code = int c
+        let isAlpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let isDigit = c >= '0' && c <= '9'
+        let needsEscape =
+            if code >= 0x80 || isAlpha || c = '-' || c = '_' then false
+            elif isDigit then i = 0 || (i = 1 && s.[0] = '-')
+            else true
+        if not needsEscape then
+            sb.Append(c) |> ignore
+        elif isDigit then
+            sb.Append('\\').Append('3').Append(c).Append(' ') |> ignore
+        else
+            sb.Append('\\').Append(c) |> ignore
+    sb.ToString()
+
 and private selectorTokenText = function
-    | TIdent s -> s
+    | TIdent s -> escapeCssIdent s
     | TUrl (source, _) -> source
-    | THash (s, _) -> "#" + s
+    | THash (s, _) -> "#" + escapeCssIdent s
     | TNumber (_, raw) -> raw
     | TDot -> "."
     | TStar -> "*"

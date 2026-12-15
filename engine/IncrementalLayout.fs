@@ -3682,8 +3682,8 @@ let rec private layoutNodeInContext canonical projection
             let mutable cache = cache
             let childBoxes = ResizeArray<MLayoutBox>()
             let nodeChildren =
-                // Canvas fallback remains in the DOM but has no layout or hit-test boxes.
-                if tag = "canvas" && node.namespaceKind = Dom.HTML then []
+                // Canvas, video, and audio fallback content remains in the DOM without layout boxes.
+                if (tag = "canvas" || tag = "video" || tag = "audio") && node.namespaceKind = Dom.HTML then []
                 else MutableDom.effectiveChildren node
             let totalChildren = nodeChildren.Length
 
@@ -4403,6 +4403,8 @@ let rec private layoutNodeInContext canonical projection
                     // its widest line once its centred items were fit-content.
                     let laidOutLines =
                         match laidOutLines with
+                        | [ (items, _) ] when flexWrap = NoWrap && isRow && style.Height.IsSome ->
+                            [ (items, contentBoxHeight style.Height.Value) ]
                         | [ (items, _) ] when flexWrap = NoWrap && not isRow && childAvailWidth < 50000.0 ->
                             [ (items, childAvailWidth) ]
                         | _ -> laidOutLines
@@ -4868,6 +4870,33 @@ let rec private layoutNodeInContext canonical projection
                                         | _ -> max (fixedOf minT) (fixedOf maxT)
                                     | _ -> baseOf t
                                 let sizes = tracks |> Array.mapi (fun i t -> max (baseOf t) (trackMinimum i t))
+                                // Spanning items (CSS Grid §11.5): increase intrinsic track minimums if needed.
+                                let intrinsicTrackMask =
+                                    tracks |> Array.map (function
+                                        | Style.GridAuto | Style.GridFr _ | Style.GridMinContent
+                                        | Style.GridMinMax (Style.GridAuto, _) | Style.GridMinMax (Style.GridMinContent, _) -> true
+                                        | _ -> false)
+                                let minContentOnlyMask =
+                                    tracks |> Array.map (function
+                                        | Style.GridMinContent | Style.GridMinMax (Style.GridMinContent, _) -> true
+                                        | _ -> false)
+                                let spanningItems =
+                                    [ for i in 0 .. childList.Count - 1 do
+                                        let start, span, _, _ = gridPositions.[i]
+                                        if span > 1 then yield (span, start, childList.[i]) ]
+                                    |> List.sortBy (fun (span, _, _) -> span)
+                                for (span, start, item) in spanningItems do
+                                    let endIdx = min (tracks.Length - 1) (start + span - 1)
+                                    let intrinsicIndices =
+                                        [ for idx in start .. endIdx do if intrinsicTrackMask.[idx] then yield idx ]
+                                    if not intrinsicIndices.IsEmpty then
+                                        let mutable current = colGap * float (max 0 (endIdx - start))
+                                        for idx in start .. endIdx do current <- current + sizes.[idx]
+                                        let allMinContent = intrinsicIndices |> List.forall (fun idx -> minContentOnlyMask.[idx])
+                                        let needed = if allMinContent then outerMinContent item else outerMinimum item
+                                        if needed > current + 0.01 then
+                                            let extra = (needed - current) / float intrinsicIndices.Length
+                                            for idx in intrinsicIndices do sizes.[idx] <- sizes.[idx] + extra
                                 let space = childAvailWidth - colGapsTotal'
                                 // If there is just one growable track and it stretches, its final
                                 // width is the remainder, regardless of its max-content limit.
@@ -4879,6 +4908,18 @@ let rec private layoutNodeInContext canonical projection
                                 let free = space - Array.sum sizes
                                 if free > 0.01 && not loneStretch then
                                     let limits = tracks |> Array.mapi (fun i t -> if autoMaximum t then max sizes.[i] (contentMaximum i) else limitOf t)
+                                    for (span, start, item) in spanningItems do
+                                        let endIdx = min (tracks.Length - 1) (start + span - 1)
+                                        let growIndices =
+                                            [ for idx in start .. endIdx do if autoMaximum tracks.[idx] then yield idx ]
+                                        if not growIndices.IsEmpty then
+                                            let mutable currentLimit = colGap * float (max 0 (endIdx - start))
+                                            for idx in start .. endIdx do currentLimit <- currentLimit + limits.[idx]
+                                            let m = item.style.BoxModel.Margin
+                                            let itemMax = maxContent item + m.Left + m.Right
+                                            if itemMax > currentLimit + 0.01 then
+                                                let extra = (itemMax - currentLimit) / float growIndices.Length
+                                                for idx in growIndices do limits.[idx] <- limits.[idx] + extra
                                     growGridTracks sizes limits free
                                 distributeGridFr tracks sizes space
                                 // Auto maximums stretch equally with any remaining space, but
