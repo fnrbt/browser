@@ -372,11 +372,206 @@ let parseFragment (ctx: Context) (owner: DomNode) (html: string) =
             markScriptsInert node
             node))
 
-let private parseDocument (ctx: Context) (html: string) =
+let private decodeXmlEntities (text: string) : string =
+    if not (text.Contains("&")) then text
+    else
+        let sb = System.Text.StringBuilder()
+        let mutable i = 0
+        while i < text.Length do
+            if text.[i] = '&' then
+                let semi = text.IndexOf(';', i + 1)
+                if semi > i + 1 && semi - i <= 12 then
+                    let ent = text.Substring(i + 1, semi - i - 1)
+                    let mutable decoded = -1
+                    let appendCodePoint (cp: int) =
+                        if cp <= 0xFFFF then sb.Append(char cp) |> ignore
+                        else
+                            let u = cp - 0x10000
+                            sb.Append(char (0xD800 + (u >>> 10))) |> ignore
+                            sb.Append(char (0xDC00 + (u &&& 0x3FF))) |> ignore
+                    if ent = "lt" then sb.Append('<') |> ignore; i <- semi + 1
+                    elif ent = "gt" then sb.Append('>') |> ignore; i <- semi + 1
+                    elif ent = "amp" then sb.Append('&') |> ignore; i <- semi + 1
+                    elif ent = "quot" then sb.Append('"') |> ignore; i <- semi + 1
+                    elif ent = "apos" then sb.Append('\'') |> ignore; i <- semi + 1
+                    elif ent.StartsWith("#x") || ent.StartsWith("#X") then
+                        let mutable v = 0
+                        let mutable ok = ent.Length > 2
+                        for k = 2 to ent.Length - 1 do
+                            let c = ent.[k]
+                            let d =
+                                if c >= '0' && c <= '9' then int c - int '0'
+                                elif c >= 'a' && c <= 'f' then 10 + int c - int 'a'
+                                elif c >= 'A' && c <= 'F' then 10 + int c - int 'A'
+                                else -1
+                            if d < 0 then ok <- false
+                            elif v <= 0x10FFFF then v <- v * 16 + d
+                        if ok && v > 0 && v <= 0x10FFFF then decoded <- v
+                        if decoded >= 0 then
+                            appendCodePoint decoded
+                            i <- semi + 1
+                        else
+                            sb.Append('&') |> ignore
+                            i <- i + 1
+                    elif ent.StartsWith("#") then
+                        let mutable v = 0
+                        let mutable ok = ent.Length > 1
+                        for k = 1 to ent.Length - 1 do
+                            let c = ent.[k]
+                            if c >= '0' && c <= '9' then
+                                if v <= 0x10FFFF then v <- v * 10 + (int c - int '0')
+                            else ok <- false
+                        if ok && v > 0 && v <= 0x10FFFF then decoded <- v
+                        if decoded >= 0 then
+                            appendCodePoint decoded
+                            i <- semi + 1
+                        else
+                            sb.Append('&') |> ignore
+                            i <- i + 1
+                    else
+                        sb.Append('&') |> ignore
+                        i <- i + 1
+                else
+                    sb.Append('&') |> ignore
+                    i <- i + 1
+            else
+                sb.Append(text.[i]) |> ignore
+                i <- i + 1
+        sb.ToString()
+
+let private parseXmlNodes (defaultNs: Dom.Namespace) (xml: string) : Dom.Node list =
+    let len = xml.Length
+    let mutable i = if len > 0 && xml.[0] = '\uFEFF' then 1 else 0
+    let isWs (c: char) = c = ' ' || c = '\t' || c = '\r' || c = '\n'
+    let skipWs () =
+        while i < len && isWs xml.[i] do i <- i + 1
+    let startsWithAt (prefix: string) =
+        if i + prefix.Length > len then false
+        else
+            let mutable matched = true
+            let mutable k = 0
+            while matched && k < prefix.Length do
+                let a = xml.[i + k]
+                let b = prefix.[k]
+                let la = if a >= 'A' && a <= 'Z' then char (int a + 32) else a
+                let lb = if b >= 'A' && b <= 'Z' then char (int b + 32) else b
+                if la <> lb then matched <- false
+                k <- k + 1
+            matched
+    let isNameChar (c: char) =
+        not (isWs c) && c <> '>' && c <> '/' && c <> '=' && c <> '<'
+    let readName () =
+        let start = i
+        while i < len && isNameChar xml.[i] do i <- i + 1
+        xml.Substring(start, i - start)
+    let readAttrs () =
+        let attrs = ResizeArray<string * string>()
+        let mutable stop = false
+        while i < len && not stop do
+            skipWs ()
+            if i >= len || xml.[i] = '>' || startsWithAt "/>" then
+                stop <- true
+            else
+                let name = readName ()
+                if name.Length = 0 then
+                    i <- i + 1
+                else
+                    skipWs ()
+                    let value =
+                        if i < len && xml.[i] = '=' then
+                            i <- i + 1
+                            skipWs ()
+                            if i < len && (xml.[i] = '"' || xml.[i] = '\'') then
+                                let quote = xml.[i]
+                                i <- i + 1
+                                let vStart = i
+                                while i < len && xml.[i] <> quote do i <- i + 1
+                                let raw = xml.Substring(vStart, i - vStart)
+                                if i < len then i <- i + 1
+                                decodeXmlEntities raw
+                            else
+                                let vStart = i
+                                while i < len && not (isWs xml.[i]) && xml.[i] <> '>' && not (startsWithAt "/>") do i <- i + 1
+                                decodeXmlEntities (xml.Substring(vStart, i - vStart))
+                        else ""
+                    attrs.Add(name, value)
+        attrs |> List.ofSeq
+    let rec parseChildren (stopTag: string option) (parentNs: Dom.Namespace) (acc: ResizeArray<Dom.Node>) =
+        let mutable doneChildren = false
+        while i < len && not doneChildren do
+            if xml.[i] = '<' then
+                if startsWithAt "<!--" then
+                    let endIdx = xml.IndexOf("-->", i + 4, System.StringComparison.Ordinal)
+                    let text = if endIdx >= 0 then xml.Substring(i + 4, endIdx - i - 4) else xml.Substring(i + 4)
+                    acc.Add(Dom.Comment text)
+                    i <- if endIdx >= 0 then endIdx + 3 else len
+                elif startsWithAt "<![CDATA[" then
+                    let endIdx = xml.IndexOf("]]>", i + 9, System.StringComparison.Ordinal)
+                    let text = if endIdx >= 0 then xml.Substring(i + 9, endIdx - i - 9) else xml.Substring(i + 9)
+                    acc.Add(Dom.Text text)
+                    i <- if endIdx >= 0 then endIdx + 3 else len
+                elif startsWithAt "<?" then
+                    let endIdx = xml.IndexOf("?>", i + 2, System.StringComparison.Ordinal)
+                    i <- if endIdx >= 0 then endIdx + 2 else len
+                elif startsWithAt "<!" then
+                    let endIdx = xml.IndexOf('>', i + 2)
+                    i <- if endIdx >= 0 then endIdx + 1 else len
+                elif i + 1 < len && xml.[i + 1] = '/' then
+                    let closeStart = i
+                    i <- i + 2
+                    let closeName = readName ()
+                    let gt = xml.IndexOf('>', i)
+                    i <- if gt >= 0 then gt + 1 else len
+                    match stopTag with
+                    | Some t when t = closeName -> doneChildren <- true
+                    | Some _ -> ()
+                    | None -> ignore closeStart
+                else
+                    i <- i + 1
+                    let tag = readName ()
+                    if tag.Length = 0 then
+                        i <- min len (i + 1)
+                    else
+                        let attrs = readAttrs ()
+                        let selfClosing = startsWithAt "/>"
+                        if selfClosing then i <- i + 2
+                        elif i < len && xml.[i] = '>' then i <- i + 1
+                        let elemNs =
+                            match attrs |> List.tryFind (fun (k, _) -> k = "xmlns") with
+                            | Some (_, nsVal) when nsVal = "http://www.w3.org/2000/svg" -> Dom.SVG
+                            | Some (_, nsVal) when nsVal = "http://www.w3.org/1998/Math/MathML" -> Dom.MathML
+                            | Some (_, nsVal) when nsVal = "http://www.w3.org/1999/xhtml" -> Dom.HTML
+                            | _ -> parentNs
+                        let children = ResizeArray<Dom.Node>()
+                        if not selfClosing then
+                            parseChildren (Some tag) elemNs children
+                        acc.Add(Dom.Element (tag, elemNs, attrs, children |> List.ofSeq))
+            else
+                let tStart = i
+                while i < len && xml.[i] <> '<' do i <- i + 1
+                let raw = xml.Substring(tStart, i - tStart)
+                let decoded = decodeXmlEntities raw
+                if stopTag.IsSome then
+                    acc.Add(Dom.Text decoded)
+                elif decoded.Trim().Length > 0 then
+                    acc.Add(Dom.Text decoded)
+    let rootNodes = ResizeArray<Dom.Node>()
+    parseChildren None defaultNs rootNodes
+    rootNodes |> List.ofSeq
+
+let private parseDocument (ctx: Context) (html: string) (mimeType: string) =
     // DOMParser owns a distinct, inert document; never graft its nodes into the live document.
     let parsed = MutableDom.createDocument ctx.Factory
+    let lowerMime = mimeType.Trim().ToLowerInvariant()
+    let trees =
+        if lowerMime = "application/xml" || lowerMime = "text/xml" || lowerMime = "application/xhtml+xml" then
+            parseXmlNodes Dom.HTML html
+        elif lowerMime = "image/svg+xml" then
+            parseXmlNodes Dom.SVG html
+        else
+            HtmlParser.parseInertHtmlDocument html
     withOwner ctx parsed (fun () ->
-        for tree in HtmlParser.parseInertHtmlDocument html do
+        for tree in trees do
             let child = MutableDom.fromDomNode ctx.Factory tree
             markScriptsInert child
             MutableDom.appendChild parsed child
@@ -760,7 +955,13 @@ let createOperations (ctx: Context) : JsValue =
         let doc = document ctx args 0
         if obj.ReferenceEquals(doc, ctx.Document) then jsOptional (ctx.CurrentScript ())
         else JsInterop.nullValue ())
-    add "parseHtml" 2 (fun args -> let _ = document ctx args 0 in jsNode (parseDocument ctx (str args 1)))
+    add "parseHtml" 3 (fun args ->
+        let _ = document ctx args 0
+        let mimeArg = arg args 2
+        let mimeType =
+            if JsInterop.isNullOrUndefined mimeArg then "text/html"
+            else JsInterop.toString mimeArg
+        jsNode (parseDocument ctx (str args 1) mimeType))
     add "readyState" 1 (fun args ->
         let doc = document ctx args 0
         JsInterop.ofString (if obj.ReferenceEquals(doc, ctx.Document) then ctx.ReadyState () else "complete"))

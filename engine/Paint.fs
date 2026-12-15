@@ -1062,18 +1062,122 @@ let private isHtmlBooleanAttrPresent (name: string) (attrs: Map<string, string>)
 let private clipWidthStack = System.Collections.Generic.Stack<float>()
 
 /// Paint a layout box at absolute canvas coordinates with optional parent context
-/// mask-image / -webkit-mask-image / mask with a url() image layer.
-let private hasImageMask (box: MLayoutBox) =
-    let isUrl prop (v: CssParser.Value) =
-        let resolved =
-            match v with
-            | CssParser.Unresolved _ | CssParser.WithUrlBase _ -> Cascade.resolveVarFor prop box.computed v
-            | _ -> v
-        match resolved with
-        | CssParser.Keyword s -> s.TrimStart().ToLowerInvariant().StartsWith("url(")
-        | _ -> false
-    [ "mask-image"; "-webkit-mask-image"; "mask"; "-webkit-mask" ]
-    |> List.exists (fun prop -> match Map.tryFind prop box.computed with Some v -> isUrl prop v | None -> false)
+let private resolveMaskUrl (box: MLayoutBox) : string option =
+    let maskVal prop =
+        match Map.tryFind prop box.computed with
+        | Some ((CssParser.Unresolved _ | CssParser.WithUrlBase _) as v) -> Some (Cascade.resolveVarFor prop box.computed v)
+        | other -> other
+    let urlOf prop =
+        match maskVal prop with
+        | Some (CssParser.Keyword s) ->
+            let t = s.TrimStart()
+            if t.Equals("none", StringComparison.OrdinalIgnoreCase) then None
+            else CssParser.CssScan.firstUrlArgument t
+        | _ -> None
+    urlOf "mask-image"
+    |> Option.orElseWith (fun () -> urlOf "-webkit-mask-image")
+    |> Option.orElseWith (fun () -> urlOf "mask")
+    |> Option.orElseWith (fun () -> urlOf "-webkit-mask")
+
+let private buildImageMaskOps (box: MLayoutBox) (style: Style.Style) (imgState: Browser.ResourceStore.ImageState) (x: float) (y: float) (w: float) (h: float) : DrawOp list =
+    if w <= 0.0 || h <= 0.0 then [] else
+    let maskVal prop =
+        match Map.tryFind prop box.computed with
+        | Some ((CssParser.Unresolved _ | CssParser.WithUrlBase _) as v) -> Some (Cascade.resolveVarFor prop box.computed v)
+        | other -> other
+    let parseMaskAxis (tok: CssParser.Value) =
+        match tok with
+        | CssParser.Keyword kw when kw.Equals("auto", StringComparison.OrdinalIgnoreCase) -> Some Style.SizeAuto
+        | CssParser.Length (v, "%") -> Some (Style.SizePercent v)
+        | CssParser.Length (v, "em") -> Some (Style.SizePx (v * style.FontSize))
+        | CssParser.Length (v, "rem") -> Some (Style.SizePx (v * 16.0))
+        | CssParser.Length (v, _) -> Some (Style.SizePx v)
+        | CssParser.Calc _ ->
+            match Units.resolveWithPercentageBase None Units.Context.defaults tok with
+            | Some px -> Some (Style.SizePx px)
+            | None -> None
+        | _ -> None
+    let parseMaskSize = function
+        | Some (CssParser.Keyword s) ->
+            let t = s.Trim().ToLowerInvariant()
+            if t = "cover" then Some Style.Cover
+            elif t = "contain" then Some Style.Contain
+            elif t = "auto" then Some Style.AutoSize
+            else
+                let parts = t.Split([| ' '; '\t' |], StringSplitOptions.RemoveEmptyEntries)
+                if parts.Length = 1 then
+                    parseMaskAxis (CssParser.parseValue parts.[0]) |> Option.map (fun mw -> Style.ExplicitSize (mw, Style.SizeAuto))
+                elif parts.Length >= 2 then
+                    match parseMaskAxis (CssParser.parseValue parts.[0]), parseMaskAxis (CssParser.parseValue parts.[1]) with
+                    | Some mw, Some mh -> Some (Style.ExplicitSize (mw, mh))
+                    | _ -> None
+                else None
+        | Some (CssParser.Length _ as v) ->
+            parseMaskAxis v |> Option.map (fun mw -> Style.ExplicitSize (mw, Style.SizeAuto))
+        | _ -> None
+    let maskSize =
+        parseMaskSize (maskVal "mask-size")
+        |> Option.orElseWith (fun () -> parseMaskSize (maskVal "-webkit-mask-size"))
+    let parseMaskPos = function
+        | Some (CssParser.Keyword s) -> Cascade.parseBackgroundPositionValues s |> List.tryHead
+        | Some (CssParser.Length (v, "%")) -> Some { Style.X = { Style.Percent = v; Style.Offset = 0.0 }; Style.Y = { Style.Percent = 50.0; Style.Offset = 0.0 } }
+        | Some (CssParser.Length (v, _)) -> Some { Style.X = { Style.Percent = 0.0; Style.Offset = v }; Style.Y = { Style.Percent = 50.0; Style.Offset = 0.0 } }
+        | _ -> None
+    let maskPosValue =
+        parseMaskPos (maskVal "mask-position")
+        |> Option.orElseWith (fun () -> parseMaskPos (maskVal "-webkit-mask-position"))
+        |> Option.orElseWith (fun () ->
+            match maskVal "mask" |> Option.orElseWith (fun () -> maskVal "-webkit-mask") with
+            | Some (CssParser.Keyword s) when s.ToLowerInvariant().Contains("center") ->
+                Cascade.parseBackgroundPositionValues "center" |> List.tryHead
+            | _ -> None)
+    let parseRepeat = function
+        | Some (CssParser.Keyword s) ->
+            let low = s.ToLowerInvariant()
+            if low.Contains("no-repeat") then Some Style.NoRepeat
+            elif low.Contains("repeat-x") then Some Style.RepeatX
+            elif low.Contains("repeat-y") then Some Style.RepeatY
+            elif low.Contains("repeat") then Some Style.Repeat
+            else None
+        | _ -> None
+    let maskRepeat =
+        parseRepeat (maskVal "mask-repeat")
+        |> Option.orElseWith (fun () -> parseRepeat (maskVal "-webkit-mask-repeat"))
+        |> Option.orElseWith (fun () -> parseRepeat (maskVal "mask"))
+        |> Option.orElseWith (fun () -> parseRepeat (maskVal "-webkit-mask"))
+    let maskOps = ResizeArray<DrawOp>()
+    let placeTiles imgW imgH drawTile =
+        let (finalW, finalH) = calculateBackgroundSize maskSize w h imgW imgH
+        if finalW > 0.0 && finalH > 0.0 then
+            let (posX, posY) =
+                match maskPosValue with
+                | Some _ -> calculateBackgroundPositionValue maskPosValue x y w h finalW finalH
+                | None -> (x, y)
+            let tiles = planBackgroundTiles maskRepeat x y w h posX posY finalW finalH
+            let mutable drawn = 0
+            for tileY in tiles.Ys do
+                for tileX in tiles.Xs do
+                    if drawn < 64 then
+                        drawn <- drawn + 1
+                        drawTile tileX tileY tiles.TileWidth tiles.TileHeight
+    match imgState with
+    | Browser.ResourceStore.SvgReady (source, Some (iw, ih)) when iw > 0 && ih > 0 ->
+        placeTiles (float iw) (float ih) (fun tx ty tw th -> maskOps.AddRange(renderSvgSource source tx ty tw th))
+    | Browser.ResourceStore.SvgReady (source, _) ->
+        let (finalW, finalH) =
+            match maskSize with
+            | Some (Style.ExplicitSize _) -> calculateBackgroundSize maskSize w h w h
+            | _ -> (w, h)
+        if finalW > 0.0 && finalH > 0.0 then
+            let (posX, posY) =
+                match maskPosValue with
+                | Some _ -> calculateBackgroundPositionValue maskPosValue x y w h finalW finalH
+                | None -> (x, y)
+            maskOps.AddRange(renderSvgSource source posX posY finalW finalH)
+    | Browser.ResourceStore.ImageReady bitmap when bitmap.W > 0 && bitmap.H > 0 ->
+        placeTiles (float bitmap.W) (float bitmap.H) (fun tx ty tw th -> maskOps.Add(DrawImage(tx, ty, tw, th, bitmap)))
+    | _ -> ()
+    maskOps |> List.ofSeq
 
 let mutable private rootPropagatesBodyOverflow = false
 
@@ -1304,11 +1408,8 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
     // Skip display:none elements entirely — layout gives them zero-size boxes
     // but without attrs, so paint code may misinterpret them (e.g. input type default)
     if box.style.Display = Style.DisplayNone then [] else
-    // An element masked by an image (mask-image: url(...)) shows only where the image is opaque.
-    // Masks are not drawn yet, so it draws nothing rather than a solid box: Wikipedia's icons are
-    // a background colour under an SVG mask and came out as black squares. A gradient mask (a
-    // fade at an edge) is ignored and the content drawn.
-    if hasImageMask box then [] else
+    let maskImageState = resolveMaskUrl box |> Option.map Browser.ResourceStore.image
+    if (match maskImageState with Some (Browser.ResourceStore.ImagePending | Browser.ResourceStore.ImageFailed _) -> true | _ -> false) then [] else
     // Skip SVG metadata elements and their entire subtree (e.g. <metadata>, <dc:format>, <rdf:RDF>)
     if box.tag = "metadata" || box.tag.Contains(":") then [] else
 
@@ -1505,6 +1606,14 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 htmlClipPathApplied <- true
             | None -> ()
         | _ -> ()
+    let mutable imageMaskApplied = false
+    match maskImageState with
+    | Some imgState ->
+        let maskOps = buildImageMaskOps box style imgState x bgY box.width bgH
+        if not maskOps.IsEmpty then
+            ops.Add(SaveMask maskOps)
+            imageMaskApplied <- true
+    | None -> ()
 
     if isVisible then
 
@@ -3555,6 +3664,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             ops.Add(SetFillColor thumbColor)
             ops.Add(FillRect(thumbX + 2.0, trackY + 2.0, thumbWidth - 4.0, scrollbarWidth - 4.0))
 
+    if imageMaskApplied then ops.Add(RestoreClip)
     if htmlClipPathApplied then ops.Add(RestoreClip)
     if clipRect.IsSome then ops.Add(RestoreClip)
 

@@ -3410,7 +3410,7 @@ let private splitSupportsTopLevelCommas (value: string) =
 /// Parse a (possibly multi-layer, comma-separated) background-position into per-layer
 /// typed positions. Percent is applied to the remaining positioning area
 /// (origin-size - image-size); Offset is an extra pixel displacement from that anchor.
-let private parseBackgroundPositionValues (posStr: string) : Style.BackgroundPositionValue list =
+let internal parseBackgroundPositionValues (posStr: string) : Style.BackgroundPositionValue list =
     let axis pct off : Style.BackgroundPositionAxis = { Percent = pct; Offset = off }
     let pos x y : Style.BackgroundPositionValue = { X = x; Y = y }
     let parsePct (s: string) =
@@ -4700,6 +4700,7 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             Some [decl.Property + "-start"; decl.Property + "-end"]
         | "inset" -> Some ["top"; "right"; "bottom"; "left"]
         | "grid-column" | "grid-row" -> Some [decl.Property + "-start"; decl.Property + "-end"]
+        | "grid-area" -> Some ["grid-row-start"; "grid-column-start"; "grid-row-end"; "grid-column-end"; "grid-area"]
         | "grid-template" -> Some ["grid-template-rows"; "grid-template-columns"; "grid-template-areas"]
         | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius"
         | "border-start-start-radius" | "border-start-end-radius" | "border-end-start-radius" | "border-end-end-radius" ->
@@ -5131,6 +5132,37 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                 [ { decl with Property = decl.Property + "-start"; Value = Keyword a }
                   { decl with Property = decl.Property + "-end"; Value = Keyword b } ]
             | _ -> []
+        | None -> []
+    | "grid-area" ->
+        // <grid-line> [ / <grid-line> ]{0,3} per CSS Grid §8.4.
+        let text =
+            match decl.Value with
+            | Keyword v -> Some v
+            | Length (n, "") when floor n = n -> Some (string (int64 n))
+            | _ -> None
+        let isCustomIdent (a: string) =
+            a <> "auto" && a.Length > 0 && not (System.Char.IsDigit a.[0]) && a.[0] <> '-' && a.[0] <> '+' && not (a.StartsWith "span")
+        match text with
+        | Some "none" -> [decl]
+        | Some t ->
+            let parts = t.Split('/') |> Array.map (fun part -> part.Trim())
+            if parts.Length = 1 && isCustomIdent parts.[0] then
+                [ { decl with Property = "grid-area"; Value = Keyword parts.[0] } ]
+            else
+                let emit4 rs cs re ce =
+                    [ { decl with Property = "grid-row-start"; Value = Keyword rs }
+                      { decl with Property = "grid-column-start"; Value = Keyword cs }
+                      { decl with Property = "grid-row-end"; Value = Keyword re }
+                      { decl with Property = "grid-column-end"; Value = Keyword ce }
+                      { decl with Property = "grid-area"; Value = Keyword "none" } ]
+                match parts with
+                | [| a |] -> emit4 a "auto" "auto" "auto"
+                | [| a; b |] ->
+                    emit4 a b (if isCustomIdent a then a else "auto") (if isCustomIdent b then b else "auto")
+                | [| a; b; c |] ->
+                    emit4 a b c (if isCustomIdent b then b else "auto")
+                | [| a; b; c; d |] -> emit4 a b c d
+                | _ -> []
         | None -> []
     | "inset" ->
         // inset: 1 to 4 values for top, right, bottom, left (as margin).
@@ -5768,6 +5800,7 @@ let private varShorthandLonghands (prop: string) : string list option =
         Some [prop + "-start"; prop + "-end"]
     | "inset" -> Some [ "top"; "right"; "bottom"; "left" ]
     | "grid-column" | "grid-row" -> Some [ prop + "-start"; prop + "-end" ]
+    | "grid-area" -> Some [ "grid-row-start"; "grid-column-start"; "grid-row-end"; "grid-column-end"; "grid-area" ]
     | "grid-template" -> Some [ "grid-template-rows"; "grid-template-columns"; "grid-template-areas" ]
     | "gap" -> Some [ "row-gap"; "column-gap" ]
     | "flex" -> Some [ "flex-grow"; "flex-shrink"; "flex-basis" ]
@@ -7668,7 +7701,7 @@ let private gridTemplateAreasValue value =
 
 let private gridAreaValue value =
     match value with
-    | Some (Keyword s) when s <> "auto" -> Some s
+    | Some (Keyword s) when s <> "auto" && s <> "none" -> Some s
     | _ -> None
 
 let private contentValue value =

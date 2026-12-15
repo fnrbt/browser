@@ -2712,9 +2712,11 @@ and private hasInlineSizeContainment (b: MLayoutBox) : bool =
 and private computeMinContentInlineSize selectors (ctx: Units.Context) (b: MLayoutBox) : float =
     if b.tag = "text" then
         match b.text with
-        | Some text when b.style.WhiteSpace = Some "nowrap" -> Browser.TextMetrics.measureTextForStyle b.style text
+        | Some text when b.style.WhiteSpace = Some "nowrap" ->
+            Browser.TextMetrics.measureTextForStyle b.style (TextLayout.applyTextTransform text b.style.TextTransform)
         | Some text ->
-            let words = text.Split([| ' '; '\t'; '\n'; '\r' |], System.StringSplitOptions.RemoveEmptyEntries)
+            let transformed = TextLayout.applyTextTransform text b.style.TextTransform
+            let words = transformed.Split([| ' '; '\t'; '\n'; '\r' |], System.StringSplitOptions.RemoveEmptyEntries)
             words |> Array.fold (fun acc w -> max acc (Browser.TextMetrics.measureTextForStyle b.style w)) 0.0
         | None -> 0.0
     elif isReplacedTag b.tag then b.width
@@ -3426,8 +3428,16 @@ let rec private layoutNodeInContext canonical projection
         // only the outer box in the positioning pass leaves flex/grid tracks laid
         // out at the shrink-to-fit measuring width and an indefinite height.
         let cascadedStyle =
-            match cascadedStyle.Position, ctx.PositionedContainingSize with
-            | Absolute, ValueSome (width, height) ->
+            let stretchBasis =
+                match cascadedStyle.Position, ctx.PositionedContainingSize with
+                | Fixed, _ ->
+                    let vw = if ctx.ViewportWidth > 0.0 then Some ctx.ViewportWidth else None
+                    let vh = if ctx.ViewportHeight > 0.0 then Some ctx.ViewportHeight else None
+                    ValueSome (vw, vh)
+                | Absolute, basis -> basis
+                | _ -> ValueNone
+            match stretchBasis with
+            | ValueSome (width, height) ->
                 let bm = cascadedStyle.BoxModel
                 let stretch basis start finish margins edges =
                     match basis, start, finish with
@@ -5020,7 +5030,9 @@ let rec private layoutNodeInContext canonical projection
                                     | Some w -> if bm.BoxSizing = ContentBox then w + edges else w
                                     | None when c.tag = "text" && c.textPaint = PositionedText -> c.width
                                     | None when c.tag = "text" ->
-                                        c.text |> Option.map (Browser.TextMetrics.measureTextForStyle c.style) |> Option.defaultValue 0.0
+                                        c.text
+                                        |> Option.map (fun text -> Browser.TextMetrics.measureTextForStyle c.style (TextLayout.applyTextTransform text c.style.TextTransform))
+                                        |> Option.defaultValue 0.0
                                     | None when isReplacedTag c.tag -> c.width
                                     | None when hasInlineSizeContainment c -> edges
                                     | None ->
@@ -7366,40 +7378,49 @@ let rec private layoutNodeInContext canonical projection
                             // natural ratio (HTML, replaced elements). 300px is only for an image
                             // whose size is not known yet: docs.python.org's 16x16 SVG logo was
                             // drawn 300px wide.
+                            let natural, hasExplicitSize =
+                                match attrs.TryFind "src" with
+                                | Some url ->
+                                    // the natural size of an image chosen at density d is natural / d
+                                    let density =
+                                        match attrs.TryFind ImageSource.densityAttr with
+                                        | Some t ->
+                                            match System.Double.TryParse(t) with
+                                            | (true, d) when d > 0.0 -> d
+                                            | _ -> 1.0
+                                        | None -> 1.0
+                                    let size, hasExplicit = ResourceStore.imageSizeAndExplicitForLayout url node
+                                    // Not arrived yet: lay the image out again when it does.
+                                    if size.IsNone && ResourceStore.needsIntrinsicDirtyRetry node then
+                                        recordImageAwaitingSize node url
+                                    let scaled =
+                                        size
+                                        |> Option.map (fun (nw, nh) ->
+                                            if density = 1.0 then (nw, nh)
+                                            else (int (System.Math.Round(float nw / density)), int (System.Math.Round(float nh / density))))
+                                    scaled, hasExplicit
+                                | _ -> None, false
+                            let givenHeight =
+                                style.Height |> Option.map contentHeightFromCss |> Option.orElseWith (fun () -> parseAttrFloat "height")
                             let attrWidth =
-                                match parseAttrFloat "width" with
-                                | Some w -> w
-                                | None ->
-                                    let natural, hasExplicitSize =
-                                        match attrs.TryFind "src" with
-                                        | Some url ->
-                                            // the natural size of an image chosen at density d is natural / d
-                                            let density =
-                                                match attrs.TryFind ImageSource.densityAttr with
-                                                | Some t ->
-                                                    match System.Double.TryParse(t) with
-                                                    | (true, d) when d > 0.0 -> d
-                                                    | _ -> 1.0
-                                                | None -> 1.0
-                                            let size, hasExplicit = ResourceStore.imageSizeAndExplicitForLayout url node
-                                            // Not arrived yet: lay the image out again when it does.
-                                            if size.IsNone && ResourceStore.needsIntrinsicDirtyRetry node then
-                                                recordImageAwaitingSize node url
-                                            let scaled =
-                                                size
-                                                |> Option.map (fun (nw, nh) ->
-                                                    if density = 1.0 then (nw, nh)
-                                                    else (int (System.Math.Round(float nw / density)), int (System.Math.Round(float nh / density))))
-                                            scaled, hasExplicit
-                                        | _ -> None, false
-                                    let givenHeight =
-                                        style.Height |> Option.map contentHeightFromCss |> Option.orElseWith (fun () -> parseAttrFloat "height")
-                                    match natural, hasExplicitSize, givenHeight with
-                                    | Some (nw, nh), _, Some h when nw > 0 && nh > 0 -> h * float nw / float nh
-                                    | Some (nw, _), true, None when nw > 0 -> float nw
-                                    | Some (nw, nh), false, None when nw > 0 && nh > 0 ->
-                                        if ownWidth < 50000.0 then ownWidth else 300.0
-                                    | _ -> 300.0
+                                match style.Height, givenHeight with
+                                | Some _, Some h ->
+                                    match natural with
+                                    | Some (nw, nh) when nw > 0 && nh > 0 -> h * float nw / float nh
+                                    | _ ->
+                                        match parseAttrFloat "width", parseAttrFloat "height" with
+                                        | Some aw, Some ah when aw > 0.0 && ah > 0.0 -> h * aw / ah
+                                        | _ -> parseAttrFloat "width" |> Option.defaultValue 300.0
+                                | _ ->
+                                    match parseAttrFloat "width" with
+                                    | Some w -> w
+                                    | None ->
+                                        match natural, hasExplicitSize, givenHeight with
+                                        | Some (nw, nh), _, Some h when nw > 0 && nh > 0 -> h * float nw / float nh
+                                        | Some (nw, _), true, None when nw > 0 -> float nw
+                                        | Some (nw, nh), false, None when nw > 0 && nh > 0 ->
+                                            if ownWidth < 50000.0 then ownWidth else 300.0
+                                        | _ -> 300.0
                             attrWidth + padding.Left + padding.Right + borderH
                 elif tag = "math" then
                     match style.Width with

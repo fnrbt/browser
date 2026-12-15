@@ -12618,6 +12618,83 @@ let private testBatch29VisualAndLayoutParity () =
             flexCalcOk gradOk animOk figOrderOk tblOk inputOk svgFillOk jxlMimeOk gradSizeOk stopFixupOk
     )
 
+let private testBatch30CompatParity () =
+    test "Batch 30: text-transform intrinsic width, img width:auto+height, fixed inset ContainingHeight, grid-area shorthand, mask-image SaveMask" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml vw vh cssText htmlText =
+            let css = Browser.CssParser.parse cssText
+            let dom = Browser.HtmlParser.parse htmlText
+            let ctx = { Browser.Units.Context.defaults with ViewportWidth = vw; ViewportHeight = vh }
+            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) vw vh css ctx Map.empty (Browser.IncrementalLayout.createStats())
+            box
+
+        // 1. text-transform: uppercase widens min-content nowrap flex item
+        let boxT = layoutHtml 400.0 300.0 "body { margin: 0; } .row { display: flex; } .up { white-space: nowrap; text-transform: uppercase; } .norm { white-space: nowrap; }" """<html><body><div class="row"><p id="norm" class="norm">popular pages</p></div><div class="row"><p id="up" class="up">popular pages</p></div></body></html>"""
+        let transformWidthOk =
+            match findById "norm" boxT, findById "up" boxT with
+            | Some n, Some u -> u.width > n.width + 5.0
+            | _ -> false
+
+        // 2. <img width="114" height="114" style="width:auto;height:30px"> lays out at 30x30
+        let boxImg = layoutHtml 400.0 300.0 "body { margin: 0; } .logo { width: auto; height: 30px; }" """<html><body><img id="logo" class="logo" width="114" height="114"></body></html>"""
+        let imgRatioOk =
+            match findById "logo" boxImg with
+            | Some im -> abs (im.width - 30.0) < 0.5 && abs (im.height - 30.0) < 0.5
+            | None -> false
+
+        // 3. position: fixed; inset: 0; resolves child top: 50% against viewport height
+        let boxFixed = layoutHtml 800.0 600.0 "body { margin: 0; } #ov { position: fixed; inset: 0; } #dlg { position: relative; top: 50%; height: 40px; }" """<html><body><div id="ov"><div id="dlg"></div></div></body></html>"""
+        let fixedInsetOk =
+            match findById "ov" boxFixed, findById "dlg" boxFixed with
+            | Some ov, Some dlg -> abs (ov.height - 600.0) < 0.5 && abs (dlg.y - 300.0) < 0.5
+            | _ -> false
+
+        // 4. grid-area numeric slash expansion + named grid-area preservation
+        let cssGrid = Browser.CssParser.parse """
+            body { margin: 0; }
+            #gnum { display: grid; width: 200px; grid-template-columns: 100px 100px; grid-auto-rows: 20px; }
+            #ga { grid-area: 2/1; }
+            #gb { grid-area: 1/2/3; }
+            #gnamed { display: grid; width: 200px; grid-template-areas: "a b"; grid-template-columns: 100px 100px; grid-auto-rows: 25px; }
+            #gc { grid-area: b; }
+        """
+        let domGrid = Browser.HtmlParser.parse """<html><body><div id="gnum"><div id="ga">A</div><div id="gb">B</div></div><div id="gnamed"><div id="gc">C</div></div></body></html>"""
+        let boxGrid, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory domGrid) 400.0 300.0 cssGrid Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let gridDiag, gridAreaOk =
+            match findById "ga" boxGrid, findById "gb" boxGrid, findById "gc" boxGrid with
+            | Some a, Some b, Some c ->
+                let ok =
+                    abs a.x < 0.5 && abs (a.y - 20.0) < 0.5
+                    && abs (b.x - 100.0) < 0.5 && abs (b.height - 40.0) < 0.5
+                    && abs (c.x - 100.0) < 0.5
+                sprintf "a=(%.1f,%.1f,%.1f) b=(%.1f,%.1f,%.1f) c=(%.1f,%.1f)" a.x a.y a.height b.x b.y b.height c.x c.y, ok
+            | _ -> "missing", false
+
+        // 5. mask-image: url(...) paints box wrapped in SaveMask ... RestoreClip
+        let maskSvg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16'/></svg>"
+        let maskUrl = "data:image/svg+xml;base64," + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(maskSvg))
+        let savedStore = Browser.ResourceStore.installed ()
+        let store = Browser.ResourceStore.create ()
+        Browser.ResourceStore.deliverImage store maskUrl (Browser.ResourceStore.Undecoded ("image/svg+xml", maskSvg))
+        Browser.ResourceStore.install store
+        let maskOps =
+            try
+                let boxMask = layoutHtml 200.0 200.0 "body { margin: 0; }" (sprintf """<html><body><span id="ico" style="display:inline-block;width:16px;height:16px;background-color:rgb(10,20,30);mask-image:url(%s);mask-size:100%% 100%%"></span></body></html>""" maskUrl)
+                Browser.Paint.paintBox 0.0 0.0 boxMask
+            finally
+                Browser.ResourceStore.install savedStore
+        let hasSaveMask = maskOps |> List.exists (function Browser.DrawOp.SaveMask _ -> true | _ -> false)
+        let hasFillBg = maskOps |> List.exists (function Browser.DrawOp.SetFillColor c -> c.R = 10uy && c.G = 20uy && c.B = 30uy | _ -> false)
+        let maskOk = hasSaveMask && hasFillBg
+
+        let ok = transformWidthOk && imgRatioOk && fixedInsetOk && gridAreaOk && maskOk
+        ok, sprintf "xformW=%b imgRatio=%b fixedInset=%b gridArea=%b(%s) mask=%b(sm=%b,bg=%b)"
+            transformWidthOk imgRatioOk fixedInsetOk gridAreaOk gridDiag maskOk hasSaveMask hasFillBg
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -13108,6 +13185,7 @@ let runAll () =
     testBatch27VisualAndCssParity()
     testBatch28LayoutAndAnimParity()
     testBatch29VisualAndLayoutParity()
+    testBatch30CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

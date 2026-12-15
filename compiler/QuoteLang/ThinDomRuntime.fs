@@ -2589,8 +2589,11 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                     JsHeap.call1 (JsHeap.get head (JsHeap.nameLiteral "appendChild")) head created |> ignore
         JsHeap.undefined()
 
-    let domParserParseFromString (_thisArg: JsHeap.Value) (html: JsHeap.Value) (_mimeType: JsHeap.Value) =
-        vmCall2 (JsHeap.nameLiteral "parseHtml") (JsHeap.get vmOperations (JsHeap.nameLiteral "document")) (JsHeap.toString html)
+    let domParserParseFromString (_thisArg: JsHeap.Value) (html: JsHeap.Value) (mimeType: JsHeap.Value) =
+        let mime =
+            if JsHeap.kind mimeType = JsHeap.ValueKind.undefined then JsHeap.stringLiteral "text/html"
+            else JsHeap.toString mimeType
+        vmCall3 (JsHeap.nameLiteral "parseHtml") (JsHeap.get vmOperations (JsHeap.nameLiteral "document")) (JsHeap.toString html) mime
 
     let implementationCreateHTMLDocument (_thisArg: JsHeap.Value) (_title: JsHeap.Value) =
         vmCall2 (JsHeap.nameLiteral "parseHtml") (JsHeap.get vmOperations (JsHeap.nameLiteral "document"))

@@ -2697,6 +2697,15 @@ let runDomBindings () =
                         JSON.parse('-268435457')
                     ].join('|');
                 });
+                t('DOMParser XML MIME and Number precision/toLocaleString', 'feed|1|Hi|1.84|95,030', function () {
+                    var xmlDoc = new DOMParser().parseFromString('<feed><entry><title>Hi</title><link href="x"/></entry></feed>', 'application/xml');
+                    var rootTag = xmlDoc.documentElement ? xmlDoc.documentElement.tagName.toLowerCase() : '';
+                    var entries = xmlDoc.querySelectorAll(':root > entry');
+                    var title = entries.length ? entries[0].querySelector('title').textContent : '';
+                    var pf = parseFloat((1.84).toFixed(2)).toString();
+                    var ls = (95030).toLocaleString('en-US');
+                    return [rootTag, entries.length, title, pf, ls].join('|');
+                });
                 document.title = failures.length ? failures.join(' || ') : 'ok';
             });
         });
