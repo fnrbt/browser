@@ -12695,6 +12695,152 @@ let private testBatch30CompatParity () =
             transformWidthOk imgRatioOk fixedInsetOk gridAreaOk gridDiag maskOk hasSaveMask hasFillBg
     )
 
+let private testBatch31CompatParity () =
+    test "Batch 31: grid span+fr gutters, nested table-cell wrapper + % col, min-width:fit-content, empty var(), 4-side border shorthands, inline-block replaced baseline, centered text-indent & text-decoration" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml vw vh cssText htmlText =
+            let css = Browser.CssParser.parse cssText
+            let dom = Browser.HtmlParser.parse htmlText
+            let ctx = { Browser.Units.Context.defaults with ViewportWidth = vw; ViewportHeight = vh }
+            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) vw vh css ctx Map.empty (Browser.IncrementalLayout.createStats())
+            box
+
+        // 1. Grid span crossing 1fr outer gutters and bounded inner tracks stays within 390px viewport
+        let css1 = """
+            body { margin: 0; }
+            .outer { display: grid; grid-template-columns: repeat(14, 1fr); }
+            #hero { display: grid; grid-column: span 14 / span 14; grid-template-columns: 1fr repeat(12, minmax(0, 80px)) 1fr; column-gap: 16px; }
+            #h2 { grid-column: span 12 / span 12; grid-column-start: 2; }
+            #wide { grid-column: span 14 / span 14; }
+        """
+        let html1 = """<html><body><div class="outer"><div id="hero"><h2 id="h2">Research and data to make progress against the world's largest problems.</h2><div id="wide">Links</div></div></div></body></html>"""
+        let box1 = layoutHtml 390.0 600.0 css1 html1
+        let gridFrDiag, gridFrOk =
+            match findById "hero" box1, findById "h2" box1 with
+            | Some hero, Some h2 ->
+                sprintf "hero=(%.1f,%.1f) h2=(%.1f,%.1f)" hero.x hero.width h2.x h2.width,
+                hero.width <= 390.5 && h2.x >= 0.0 && h2.width <= 390.5
+            | _ -> "missing", false
+
+        // 2. Nested block wrapper around table-cell + table % column stays on 1 row within 100% width
+        let css2 = """
+            body { margin: 0; }
+            #wrapOuter { width: 358px; }
+            #tbl { display: table; width: 100%; border-collapse: collapse; }
+            .blk { display: block; }
+            #inpCell { display: table-cell; width: 100%; height: 50px; min-width: 0; box-sizing: border-box; }
+            #subCell { display: table-cell; width: 1%; vertical-align: top; }
+            #btn { width: 50px; height: 50px; border: 0; padding: 0; display: block; }
+        """
+        let html2 = """<html><body><div id="wrapOuter"><div id="tbl"><div class="blk"><div class="blk"><input id="inpCell" type="search"></div></div><div id="subCell"><button id="btn">Go</button></div></div></div></body></html>"""
+        let box2 = layoutHtml 390.0 300.0 css2 html2
+        let tblDiag, tblOk =
+            match findById "tbl" box2, findById "inpCell" box2, findById "subCell" box2 with
+            | Some t, Some inp, Some sub ->
+                sprintf "t=%.1fx%.1f inp=(%.1f,%.1f,%.1f) sub=(%.1f,%.1f,%.1f)" t.width t.height inp.x inp.y inp.width sub.x sub.y sub.width,
+                abs (inp.y - sub.y) < 1.0 && t.height < 60.0 && t.width <= 359.0 && (sub.x + sub.width) <= 359.0 && inp.width > 250.0
+            | _ -> "missing", false
+
+        // 3. min-width: fit-content overrides max-width: calc(100% - 32px)
+        let css3 = """
+            body { margin: 0; }
+            #p3 { width: 358px; }
+            #fc { display: grid; grid-template-columns: 1fr; width: 100%; max-width: calc(100% - 32px); min-width: fit-content; }
+        """
+        let box3 = layoutHtml 390.0 300.0 css3 """<html><body><div id="p3"><div id="fc"><div>Content inside grid item</div></div></div></body></html>"""
+        let fitDiag, fitOk =
+            match findById "fc" box3 with
+            | Some fc -> sprintf "fc.w=%.1f" fc.width, abs (fc.width - 358.0) < 1.0
+            | None -> "missing", false
+
+        // 4. Empty var() becomes IACVT and inherits parent font-family
+        let css4 = """
+            body { font-family: "Inter", sans-serif; }
+            .btn { --bs-btn-font-family: ; font-family: var(--bs-btn-font-family); display: inline-block; }
+        """
+        let box4 = layoutHtml 300.0 200.0 css4 """<html><body><a id="b4" class="btn">Read</a></body></html>"""
+        let varEmptyOk =
+            match findById "b4" box4 with
+            | Some b -> b.style.FontFamily = ["Inter"; "sans-serif"]
+            | None -> false
+
+        // 5. border-width / border-style / border-color multi-value shorthands including glued minified tokens
+        let css5 = """
+            #b5 {
+                font-size: 20px;
+                color: rgb(10, 20, 30);
+                border-width: .3em.3em 0;
+                border-style: solid solid none;
+                border-color: currentcolor transparent;
+            }
+        """
+        let box5 = layoutHtml 300.0 200.0 css5 """<html><body><div id="b5"></div></body></html>"""
+        let borderDiag, borderOk =
+            match findById "b5" box5 with
+            | Some b ->
+                let br = b.style.BoxModel.Border
+                let cTop = br.Top.Color
+                let cRight = br.Right.Color
+                sprintf "w=(%.1f,%.1f,%.1f,%.1f) bStyle=%A cTop=%A cRight=%A" br.Top.Width br.Right.Width br.Bottom.Width br.Left.Width br.Bottom.Style cTop cRight,
+                abs (br.Top.Width - 6.0) < 0.1
+                && abs (br.Right.Width - 6.0) < 0.1
+                && abs br.Bottom.Width < 0.1
+                && abs (br.Left.Width - 6.0) < 0.1
+                && br.Top.Style = Browser.BoxModel.Solid
+                && br.Bottom.Style = Browser.BoxModel.NoBorder
+                && cTop.R = 10uy && cTop.G = 20uy && cTop.B = 30uy && cTop.A = 255uy
+                && cRight.A = 0uy
+            | None -> "missing", false
+
+        // 6. inline-block containing only replaced <svg> uses svg bottom as baseline (no extra strut descent)
+        let css6 = """
+            body { margin: 0; font-size: 16px; line-height: 1.5; }
+            #wrap6 { background: #000; }
+            #tog6 { display: inline-block; height: 61px; padding: 20px; border: 0; margin: 0; overflow: visible; box-sizing: border-box; vertical-align: baseline; }
+            #tog6 svg { display: block; }
+        """
+        let box6 = layoutHtml 390.0 200.0 css6 """<html><body><div id="wrap6"><button id="tog6"><svg width="21" height="20"></svg></button></div></body></html>"""
+        let svgBaseDiag, svgBaseOk =
+            match findById "wrap6" box6 with
+            | Some w -> sprintf "wrap6.h=%.1f" w.height, w.height <= 61.5
+            | None -> "missing", false
+
+        // 7a. text-indent applies to centered PositionedText button
+        // 7b. ancestor text-decoration-line does not propagate into inline-block or its descendants
+        let css7 = """
+            body { margin: 0; }
+            #sb7 { width: 50px; height: 50px; text-align: center; text-indent: -5000px; overflow: hidden; border: 0; padding: 0; }
+            #lnk7 { text-decoration: underline; }
+            #ib7 { display: inline-block; }
+        """
+        let box7 = layoutHtml 390.0 200.0 css7 """<html><body><button id="sb7">Search GOV.UK</button><div id="lnk7">Link<span id="ib7"><span id="ib7_in">Icon</span></span></div></body></html>"""
+        let ops7 = Browser.Paint.paintBox 0.0 0.0 box7
+        let drawTextMinX =
+            ops7 |> List.fold (fun acc op ->
+                match op with
+                | Browser.DrawOp.DrawGlyphs (_, positions, _, _, _, _, _) ->
+                    positions |> Array.fold (fun a (px, _) -> min a px) acc
+                | Browser.DrawOp.FillText (_, x, _) -> min acc x
+                | _ -> acc) 9999.0
+        let indentOk = drawTextMinX < -1000.0
+        let decoStopOk =
+            match findById "lnk7" box7, findById "ib7" box7 with
+            | Some lnk, Some ib ->
+                let innerNoDeco =
+                    ib.children |> List.forall (fun c -> c.style.TextDecoration.Line = Browser.Style.NoDecoration)
+                lnk.style.TextDecoration.Line = Browser.Style.Underline
+                && ib.style.TextDecoration.Line = Browser.Style.NoDecoration
+                && innerNoDeco
+            | _ -> false
+
+        let ok = gridFrOk && tblOk && fitOk && varEmptyOk && borderOk && svgBaseOk && indentOk && decoStopOk
+        ok, sprintf "gridFr=%b(%s) tbl=%b(%s) fit=%b(%s) varEmpty=%b border=%b(%s) svgBase=%b(%s) indent=%b(minX=%.1f) decoStop=%b"
+            gridFrOk gridFrDiag tblOk tblDiag fitOk fitDiag varEmptyOk borderOk borderDiag svgBaseOk svgBaseDiag indentOk drawTextMinX decoStopOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -13186,6 +13332,7 @@ let runAll () =
     testBatch28LayoutAndAnimParity()
     testBatch29VisualAndLayoutParity()
     testBatch30CompatParity()
+    testBatch31CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

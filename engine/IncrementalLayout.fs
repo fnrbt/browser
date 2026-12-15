@@ -843,7 +843,7 @@ let private anonymousTableCellsFromCellOnlyWrapper (wrapper: MLayoutBox) =
             || containsRowLike child)
 
     let rec collect (box: MLayoutBox) =
-        if box.style.Display = DisplayNone || box.tag = "comment" || isWhitespaceOnly box then
+        if box.style.Display = DisplayNone || box.style.Position = Absolute || box.style.Position = Fixed || box.tag = "comment" || isWhitespaceOnly box then
             Some []
         else
             match box.style.Display with
@@ -872,7 +872,7 @@ let private anonymousTableCellsFromCellOnlyWrapper (wrapper: MLayoutBox) =
 
 let private anonymousTableColumnsFromColumnOnlyWrapper (wrapper: MLayoutBox) =
     let rec collect (box: MLayoutBox) =
-        if box.style.Display = DisplayNone || box.tag = "comment" || isWhitespaceOnly box then
+        if box.style.Display = DisplayNone || box.style.Position = Absolute || box.style.Position = Fixed || box.tag = "comment" || isWhitespaceOnly box then
             Some []
         else
             match box.style.Display with
@@ -925,7 +925,7 @@ let private tableColumnsFromChildOrDescendantWrapper (child: MLayoutBox) =
 
 let private anonymousTableCaptionsFromCaptionOnlyWrapper (wrapper: MLayoutBox) =
     let rec collect (box: MLayoutBox) =
-        if box.style.Display = DisplayNone || box.tag = "comment" || isWhitespaceOnly box then
+        if box.style.Display = DisplayNone || box.style.Position = Absolute || box.style.Position = Fixed || box.tag = "comment" || isWhitespaceOnly box then
             Some []
         else
             match box.style.Display with
@@ -1675,23 +1675,24 @@ let buildLineBoxesWithFloatsAndLast
                 child.style.Display = InlineBlock
                 && child.style.OverflowY.IsSome
                 && child.style.OverflowY <> Some Visible
-            let innerText =
-                if child.tag = "text" || overflowHidesBaseline then None
+            let innerBaseline =
+                if child.tag = "text" || overflowHidesBaseline || isReplacedTag child.tag then None
                 else
-                    let rec findFirstText (accY: float) (box: MLayoutBox) =
+                    let rec findBaseline (isRootChild: bool) (accY: float) (box: MLayoutBox) =
                         if box.style.Display = DisplayNone || box.style.Position = Absolute || box.style.Position = Fixed then None
-                        elif box.tag = "text" && not (isWhitespaceOnlyBox box) then Some (accY, box)
-                        elif box.tag = "pseudo" && (box.text |> Option.exists (fun t -> t <> "")) then Some (accY, box)
-                        else box.children |> List.tryPick (fun c -> findFirstText (accY + c.y) c)
-                    findFirstText 0.0 child
+                        elif box.tag = "text" && not (isWhitespaceOnlyBox box) then Some (accY + textBaseline box.style)
+                        elif box.tag = "pseudo" && (box.text |> Option.exists (fun t -> t <> "")) then Some (accY + textBaseline box.style)
+                        elif not isRootChild && isReplacedTag box.tag then Some (accY + box.height + box.style.BoxModel.Margin.Bottom)
+                        else box.children |> List.tryPick (fun c -> findBaseline false (accY + c.y) c)
+                    findBaseline true 0.0 child
             // A box carrying its own text directly (e.g. ::before/::after pseudo
             // boxes, tag="pseudo") aligns on the text baseline like a text node.
             let hasOwnText = child.tag <> "text" && not overflowHidesBaseline && (child.text |> Option.exists (fun t -> t <> ""))
-            let isAtomic = child.tag <> "text" && (isReplacedTag child.tag || (innerText.IsNone && not hasOwnText))
+            let isAtomic = child.tag <> "text" && (isReplacedTag child.tag || (innerBaseline.IsNone && not hasOwnText))
             let childBaseline =
                 if child.tag = "text" then textBaseline child.style
                 elif isAtomic then childHeight  // bottom margin edge rests on the baseline
-                else match innerText with Some (textY, textNode) -> textY + textBaseline textNode.style | None -> textBaseline child.style
+                else match innerBaseline with Some b -> b | None -> textBaseline child.style
             // How far this child extends above and below the line's baseline.
             let (baseAbove, baseBelow) =
                 if isAtomic then (childHeight, 0.0)  // baseline/top/bottom: rests on the baseline
@@ -3744,12 +3745,21 @@ let rec private layoutNodeInContext canonical projection
                 let clamped =
                     match style.BoxModel.MaxWidth with
                     | Some _ when assignedWidthReference.IsSome || shrinkChildLimit.IsSome -> raw
+                    | Some _ when style.MinWidthKeyword = Some Style.FitContent || style.MinWidthKeyword = Some Style.MaxContent -> raw
                     | Some maxW ->
                         let maxContent =
                             match style.BoxModel.BoxSizing with
                             | ContentBox -> maxW
                             | BorderBox -> maxW - padding.Left - padding.Right - borderH
-                        min raw maxContent
+                        let c = min raw maxContent
+                        match style.BoxModel.MinWidth with
+                        | Some minW ->
+                            let minContent =
+                                match style.BoxModel.BoxSizing with
+                                | ContentBox -> minW
+                                | BorderBox -> minW - padding.Left - padding.Right - borderH
+                            max c minContent
+                        | None -> c
                     | None -> raw
                 max 0.0 clamped
 
@@ -5068,11 +5078,17 @@ let rec private layoutNodeInContext canonical projection
                                         | _ -> max (fixedOf minT) (fixedOf maxT)
                                     | _ -> baseOf t
                                 let sizes = tracks |> Array.mapi (fun i t -> max (baseOf t) (trackMinimum i t))
-                                // Spanning items (CSS Grid §11.5): increase intrinsic track minimums if needed.
-                                let intrinsicTrackMask =
+                                // Spanning items (CSS Grid 2 §11.5.1): Steps 3 & 4.
+                                // Distinguish non-flex intrinsic tracks from flexible (`fr`) tracks so a
+                                // span crossing both bounded non-flex tracks (e.g. `minmax(0, 80px)`) and
+                                // `1fr` gutters accounts for the non-flex tracks' growth limits before
+                                // inflating the `fr` tracks.
+                                let flexTrackMask =
+                                    tracks |> Array.map (fun t -> trackFr t > 0.0)
+                                let nonFlexIntrinsicMask =
                                     tracks |> Array.map (function
-                                        | Style.GridAuto | Style.GridFr _ | Style.GridMinContent
-                                        | Style.GridMinMax (Style.GridAuto, _) | Style.GridMinMax (Style.GridMinContent, _) -> true
+                                        | Style.GridAuto | Style.GridMinContent -> true
+                                        | Style.GridMinMax ((Style.GridAuto | Style.GridMinContent), maxT) -> trackFr maxT = 0.0
                                         | _ -> false)
                                 let minContentOnlyMask =
                                     tracks |> Array.map (function
@@ -5085,16 +5101,31 @@ let rec private layoutNodeInContext canonical projection
                                     |> List.sortBy (fun (span, _, _) -> span)
                                 for (span, start, item) in spanningItems do
                                     let endIdx = min (tracks.Length - 1) (start + span - 1)
-                                    let intrinsicIndices =
-                                        [ for idx in start .. endIdx do if intrinsicTrackMask.[idx] then yield idx ]
-                                    if not intrinsicIndices.IsEmpty then
-                                        let mutable current = colGap * float (max 0 (endIdx - start))
-                                        for idx in start .. endIdx do current <- current + sizes.[idx]
-                                        let allMinContent = intrinsicIndices |> List.forall (fun idx -> minContentOnlyMask.[idx])
-                                        let needed = if allMinContent then outerMinContent item else outerMinimum item
-                                        if needed > current + 0.01 then
-                                            let extra = (needed - current) / float intrinsicIndices.Length
-                                            for idx in intrinsicIndices do sizes.[idx] <- sizes.[idx] + extra
+                                    let flexIndices =
+                                        [ for idx in start .. endIdx do if flexTrackMask.[idx] then yield idx ]
+                                    if flexIndices.IsEmpty then
+                                        let intrinsicIndices =
+                                            [ for idx in start .. endIdx do if nonFlexIntrinsicMask.[idx] then yield idx ]
+                                        if not intrinsicIndices.IsEmpty then
+                                            let mutable current = colGap * float (max 0 (endIdx - start))
+                                            for idx in start .. endIdx do current <- current + sizes.[idx]
+                                            let allMinContent = intrinsicIndices |> List.forall (fun idx -> minContentOnlyMask.[idx])
+                                            let needed = if allMinContent then outerMinContent item else outerMinimum item
+                                            if needed > current + 0.01 then
+                                                let extra = (needed - current) / float intrinsicIndices.Length
+                                                for idx in intrinsicIndices do sizes.[idx] <- sizes.[idx] + extra
+                                    else
+                                        let mutable spannedCapacity = colGap * float (max 0 (endIdx - start))
+                                        for idx in start .. endIdx do
+                                            if flexTrackMask.[idx] then spannedCapacity <- spannedCapacity + sizes.[idx]
+                                            else spannedCapacity <- spannedCapacity + max sizes.[idx] (limitOf tracks.[idx])
+                                        let needed = outerMinimum item
+                                        if needed > spannedCapacity + 0.01 then
+                                            let totalFlex = flexIndices |> List.sumBy (fun idx -> trackFr tracks.[idx])
+                                            if totalFlex > 0.0 then
+                                                let extra = needed - spannedCapacity
+                                                for idx in flexIndices do
+                                                    sizes.[idx] <- sizes.[idx] + extra * (trackFr tracks.[idx] / totalFlex)
                                 let space = childAvailWidth - colGapsTotal'
                                 // If there is just one growable track and it stretches, its final
                                 // width is the remainder, regardless of its max-content limit.
@@ -5704,13 +5735,28 @@ let rec private layoutNodeInContext canonical projection
                                 if words.Length = 0 then 0.0
                                 else words |> Array.map (fun w -> fst (measureText box.style w 999999.0)) |> Array.max
                             | None ->
-                                if isBlock && box.style.Width.IsNone && not (isReplacedElement box.tag) then 0.0
+                                if (specifiedWidthPercent box).IsSome then
+                                    let bm = box.style.BoxModel
+                                    let minW = bm.MinWidth |> Option.defaultValue 0.0
+                                    match bm.BoxSizing with
+                                    | BoxModel.BorderBox -> minW
+                                    | BoxModel.ContentBox -> minW + bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width
+                                elif isBlock && box.style.Width.IsNone && not (isReplacedElement box.tag) then 0.0
                                 else box.width
                         | children ->
                             let pad = box.style.BoxModel.Padding
                             let childMax = children |> List.map cellMinContentWidth |> List.fold max 0.0
-                            if isBlock then childMax + pad.Left + pad.Right
-                            else min box.width (childMax + pad.Left + pad.Right)
+                            let ownW =
+                                match absoluteStyleWidth box with
+                                | Some w ->
+                                    let bm = box.style.BoxModel
+                                    match bm.BoxSizing with
+                                    | BoxModel.BorderBox -> w
+                                    | BoxModel.ContentBox -> w + bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width
+                                | None -> 0.0
+                            let minContent = childMax + pad.Left + pad.Right
+                            if isBlock then max minContent ownW
+                            else min box.width (max minContent ownW)
 
                     let isCollapsedSpace (box: MLayoutBox) =
                         box.tag = "text" && box.width = 0.0
@@ -6058,11 +6104,6 @@ let rec private layoutNodeInContext canonical projection
                                     | _ -> ()
                                 | _ -> ()
                             pct |> Option.map (fun p -> max 0.0 availableForCols * p / 100.0))
-                    let colMinWidths =
-                        Array.init numCols (fun i ->
-                            match percentColumnWidths.[i] with
-                            | Some w -> max colMinWidths.[i] w
-                            | None -> colMinWidths.[i])
                     let columnWidths =
                         Array.init numCols (fun i ->
                             match percentColumnWidths.[i] with
@@ -6838,18 +6879,25 @@ let rec private layoutNodeInContext canonical projection
                                         flushTableCellRun ()
                                         for row in rows do currentTableRowRun.Add(row)
                                 elif canSynthesizeAnonymousTableWrapper child then
-                                    let rows = rowsFromRowGroup child
-                                    if rows.IsEmpty then
-                                        flushInlineRun ()
-                                        flushTableCellRun ()
-                                        flushTableRowRun ()
-                                        flushRunInsAsBlocks ()
-                                        groups.Add(Choice2Of4 child)
-                                    else
+                                    match anonymousTableCellsFromCellOnlyWrapper child with
+                                    | Some cells when not cells.IsEmpty ->
                                         flushRunInsAsBlocks ()
                                         flushInlineRun ()
-                                        flushTableCellRun ()
-                                        for row in rows do currentTableRowRun.Add(row)
+                                        flushTableRowRunPreservingColumnHints ()
+                                        for cell in cells do currentTableCellRun.Add(cell)
+                                    | _ ->
+                                        let rows = rowsFromRowGroup child
+                                        if rows.IsEmpty then
+                                            flushInlineRun ()
+                                            flushTableCellRun ()
+                                            flushRunInsAsBlocks ()
+                                            flushTableRowRun ()
+                                            groups.Add(Choice2Of4 child)
+                                        else
+                                            flushRunInsAsBlocks ()
+                                            flushInlineRun ()
+                                            flushTableCellRun ()
+                                            for row in rows do currentTableRowRun.Add(row)
                                 elif child.style.Display = RunIn then
                                     flushInlineRun ()
                                     flushTableCellRun ()
@@ -7487,20 +7535,25 @@ let rec private layoutNodeInContext canonical projection
 
             // Apply min/max width constraints
             let width =
+                let availBox = if availWidth < 50000.0 then max 0.0 (availWidth - margin.Left - margin.Right) else contentWidth
                 let minW =
-                    match style.BoxModel.MinWidth with
-                    | Some w ->
+                    match style.BoxModel.MinWidth, style.MinWidthKeyword with
+                    | Some w, _ ->
                         match style.BoxModel.BoxSizing with
                         | ContentBox -> w + padding.Left + padding.Right + borderH
                         | BorderBox -> w
-                    | None -> 0.0
+                    | None, Some Style.MaxContent -> contentWidth
+                    | None, Some (Style.FitContent | Style.MinContent) -> min contentWidth availBox
+                    | None, None -> 0.0
                 let maxW =
-                    match style.BoxModel.MaxWidth with
-                    | Some w ->
+                    match style.BoxModel.MaxWidth, style.MaxWidthKeyword with
+                    | Some w, _ ->
                         match style.BoxModel.BoxSizing with
                         | ContentBox -> w + padding.Left + padding.Right + borderH
                         | BorderBox -> w
-                    | None -> System.Double.MaxValue
+                    | None, Some Style.MaxContent -> contentWidth
+                    | None, Some (Style.FitContent | Style.MinContent) -> min contentWidth availBox
+                    | None, None -> System.Double.MaxValue
                 // max(minW, min(maxW, w)) — min-width wins when min > max (CSS 2.1 §10.4)
                 rawWidth |> min maxW |> max minW
 

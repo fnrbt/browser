@@ -5420,28 +5420,31 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         | None -> results.Add({ decl with Property = colorProp; Value = Keyword "initial" })
 
         results |> List.ofSeq
-    | "border-width" ->
-        // Expand to all four sides
-        [
-            { decl with Property = "border-top-width" }
-            { decl with Property = "border-right-width" }
-            { decl with Property = "border-bottom-width" }
-            { decl with Property = "border-left-width" }
-        ]
-    | "border-style" ->
-        [
-            { decl with Property = "border-top-style" }
-            { decl with Property = "border-right-style" }
-            { decl with Property = "border-bottom-style" }
-            { decl with Property = "border-left-style" }
-        ]
-    | "border-color" ->
-        [
-            { decl with Property = "border-top-color" }
-            { decl with Property = "border-right-color" }
-            { decl with Property = "border-bottom-color" }
-            { decl with Property = "border-left-color" }
-        ]
+    | "border-width" | "border-style" | "border-color" ->
+        let suffix =
+            match decl.Property with
+            | "border-width" -> "-width"
+            | "border-style" -> "-style"
+            | _ -> "-color"
+        let expandFourSide t r b l =
+            [ { decl with Property = "border-top" + suffix; Value = t }
+              { decl with Property = "border-right" + suffix; Value = r }
+              { decl with Property = "border-bottom" + suffix; Value = b }
+              { decl with Property = "border-left" + suffix; Value = l } ]
+        let vals =
+            match decl.Value with
+            | Keyword s ->
+                CssParser.componentsOfText s
+                |> List.choose (function
+                    | CssParser.CvWhitespace -> None
+                    | cv -> Some (CssParser.parseValueFromComponents [cv]))
+            | v -> [v]
+        match vals with
+        | [a] -> expandFourSide a a a a
+        | [a; b] -> expandFourSide a b a b
+        | [a; b; c] -> expandFourSide a b c b
+        | [a; b; c; d] -> expandFourSide a b c d
+        | _ -> []
     | "border-radius" ->
         // border-radius shorthand: 1-4 values per axis, mapped to corners (TL, TR, BR, BL).
         // The elliptical "<h-radii> / <v-radii>" form emits the vertical radii as `-y` longhands.
@@ -6896,6 +6899,8 @@ let private recordDerivedInheritedLayer
         syncProp "line-height"
         syncProp "fill"
         syncProp "stroke"
+        syncProp "text-decoration-line"
+        syncProp "text-decoration"
         let readsBox = parentLayerReadsLayoutBoxContext layer
         let readsViewport = layerReadsViewportUnits layer
         lock inheritedLayerCache (fun () ->
@@ -7076,21 +7081,25 @@ let rec private substituteTokens (computed: Map<string, Value>) (seen: Set<strin
 /// A value with its var() / light-dark() substituted, its url()s resolved against the sheet that
 /// declared it, its keywords normalized by `normalize`, and parsed. None when invalid at
 /// computed-value time.
-let rec private tryResolveValueWithSeen (seen: Set<string>) (normalize: ComponentValue list -> ComponentValue list) (baseUrl: string option) (computed: Map<string, Value>) (v: Value) : Value option =
+let rec private tryResolveValueWithOptions (allowEmpty: bool) (seen: Set<string>) (normalize: ComponentValue list -> ComponentValue list) (baseUrl: string option) (computed: Map<string, Value>) (v: Value) : Value option =
     match v with
-    | WithUrlBase (baseUrl, value) -> tryResolveValueWithSeen seen normalize (Some baseUrl) computed value
+    | WithUrlBase (baseUrl, value) -> tryResolveValueWithOptions allowEmpty seen normalize (Some baseUrl) computed value
     | Unresolved tokens ->
-        substituteTokens computed seen (Some (isDarkScheme computed)) tokens
-        |> Option.map (fun tokens ->
-            let tokens =
-                match baseUrl with
-                | Some baseUrl -> CssParser.rebaseUrls (WhatwgUrl.resolveOrKeep baseUrl) tokens
-                | None -> tokens
-            CssParser.parseValueFromComponents (normalize tokens))
+        match substituteTokens computed seen (Some (isDarkScheme computed)) tokens with
+        | None -> None
+        | Some tokens ->
+            let trimmed = CssParser.trimComponentWhitespace tokens
+            if not allowEmpty && trimmed.IsEmpty then None
+            else
+                let tokens =
+                    match baseUrl with
+                    | Some baseUrl -> CssParser.rebaseUrls (WhatwgUrl.resolveOrKeep baseUrl) trimmed
+                    | None -> trimmed
+                Some (CssParser.parseValueFromComponents (normalize tokens))
     | other -> Some other
 
 let private tryResolveValue (normalize: ComponentValue list -> ComponentValue list) (baseUrl: string option) (computed: Map<string, Value>) (v: Value) : Value option =
-    tryResolveValueWithSeen Set.empty normalize baseUrl computed v
+    tryResolveValueWithOptions false Set.empty normalize baseUrl computed v
 
 /// Apply inheritance and initial values
 let private computeStyleFromLayer (ctx: Units.Context) (registrations: Map<string, CustomPropertyRegistration>) (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (layer: Map<string, Value>) (tagName: string) (elem: Element option) : Map<string, Value> =
@@ -7190,7 +7199,7 @@ let private computeStyleFromLayer (ctx: Units.Context) (registrations: Map<strin
                     | Some reg, Some value when isUnresolvedValue value = wantUnresolved ->
                         let resolvedOpt =
                             if wantUnresolved then
-                                tryResolveValueWithSeen (Set.singleton name) id None style (toResolvableValue value)
+                                tryResolveValueWithOptions true (Set.singleton name) id None style (toResolvableValue value)
                             else
                                 Some value
                         let isValid, finalValue =
@@ -7217,13 +7226,42 @@ let private computeStyleFromLayer (ctx: Units.Context) (registrations: Map<strin
         if not (prop.StartsWith("--", System.StringComparison.Ordinal)) then
             match Map.tryFind prop style with
             | Some ((Unresolved _ | WithUrlBase (_, Unresolved _)) as value) ->
-                match tryResolveValueWithSeen Set.empty (CssParser.normalizeComponents prop) None style value with
+                match tryResolveValueWithOptions false Set.empty (CssParser.normalizeComponents prop) None style value with
                 | None ->
                     style <-
                         if Set.contains prop inheritedProperties then inheritValue prop style
                         else initialValue prop style
                 | Some _ -> ()
             | _ -> ()
+
+    // Ancestor text decorations do NOT propagate into atomic inline-level, floated, or
+    // out-of-flow descendants (CSS Text Decoration 3 §3). Reset inherited text-decoration
+    // unless explicitly declared on the element itself.
+    if not (Map.containsKey "text-decoration-line" cascaded || Map.containsKey "text-decoration" cascaded) then
+        let resolvedKw prop =
+            match Map.tryFind prop style with
+            | Some ((Unresolved _ | WithUrlBase _) as v) ->
+                match tryResolveValueWithOptions false Set.empty (CssParser.normalizeComponents prop) None style v with
+                | Some (Keyword s) -> Some s
+                | _ -> None
+            | Some (Keyword s) -> Some s
+            | _ -> None
+        let blocksTextDecorationPropagation =
+            match resolvedKw "display" with
+            | Some ("inline-block" | "inline-flex" | "inline-grid" | "inline-table"
+                   | "inline flow-root" | "inline flex" | "inline grid" | "inline table") -> true
+            | _ ->
+                match resolvedKw "position" with
+                | Some ("absolute" | "fixed") -> true
+                | _ ->
+                    match resolvedKw "float" with
+                    | Some ("left" | "right") -> true
+                    | _ -> false
+        if blocksTextDecorationPropagation then
+            style <-
+                style
+                |> Map.add "text-decoration-line" (Keyword "none")
+                |> Map.add "text-decoration" (Keyword "none")
 
     // Resolve relative font-weight keywords (bolder/lighter) against the parent's
     // computed weight (CSS Fonts §2.2.1 bucketed mapping). Store the resolved absolute
@@ -8301,22 +8339,19 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     let radiusPercentages =
         if tlp = noPercentage && trp = noPercentage && brp = noPercentage && blp = noPercentage then None
         else Some (struct (tlp, trp, brp, blp))
+    let parseWidthKeyword = function
+        | Some (Keyword "min-content") -> Some Style.MinContent
+        | Some (Keyword "max-content") -> Some Style.MaxContent
+        | Some (Keyword "fit-content") -> Some Style.FitContent
+        | _ -> None
     {
         Display = display
         Width = width |> Option.bind parseLength
-        WidthKeyword =
-            match width with
-            | Some (Keyword "min-content") -> Some Style.MinContent
-            | Some (Keyword "max-content") -> Some Style.MaxContent
-            | Some (Keyword "fit-content") -> Some Style.FitContent
-            | _ -> None
+        WidthKeyword = parseWidthKeyword width
+        MinWidthKeyword = parseWidthKeyword (get "min-width")
+        MaxWidthKeyword = parseWidthKeyword (get "max-width")
         Height = height |> Option.bind parseHeightLength
-        HeightKeyword =
-            match height with
-            | Some (Keyword "min-content") -> Some Style.MinContent
-            | Some (Keyword "max-content") -> Some Style.MaxContent
-            | Some (Keyword "fit-content") -> Some Style.FitContent
-            | _ -> None
+        HeightKeyword = parseWidthKeyword height
         BoxModel = boxModel
         Color = textColor
         BackgroundColor = get "background-color" |> Option.bind (parseColorWithCurrent textColor)
@@ -8570,7 +8605,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     |> Array.map (fun s -> s.Trim().Trim('"').Trim('\''))  // Remove quotes and whitespace
                     |> Array.filter (fun s -> s.Length > 0)
                     |> Array.toList
-                families
+                if families.IsEmpty then ["sans-serif"] else families
             | _ -> ["sans-serif"]
         FontWeight =
             match get "font-weight" with

@@ -1228,10 +1228,7 @@ let rec private collectTextMaskOps (isRoot: bool) (absX: float) (absY: float) (b
                         if not (box.width = 0.0 && box.height = 0.0) &&
                            (whiteSpace <> TextLayout.PreLine && whiteSpace <> TextLayout.PreWrap ||
                             not (transformedText |> Seq.forall (fun c -> c = ' ' || c = '\t' || c = '\r'))) then
-                            let fragmentX =
-                                match style.TextAlign with
-                                | Some "center" | Some "right" -> bx
-                                | _ -> bx + textIndent
+                            let fragmentX = bx + textIndent
                             let lineHeight = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
                             if lineHeight >= 0.0 then
                                 ensureHeader ()
@@ -2466,10 +2463,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 if not (box.width = 0.0 && box.height = 0.0) &&
                    (whiteSpace <> TextLayout.PreLine && whiteSpace <> TextLayout.PreWrap ||
                     not (transformedText |> Seq.forall (fun c -> c = ' ' || c = '\t' || c = '\r'))) then
-                    let fragmentX =
-                        match style.TextAlign with
-                        | Some "center" | Some "right" -> x
-                        | _ -> x + textIndent
+                    let fragmentX = x + textIndent
                     // A retained inline run may have its container's aggregate
                     // height; its single paint line uses the style's line height.
                     let lineHeight = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)

@@ -320,6 +320,8 @@ type Style = {
     Display: Display
     Width: float option
     WidthKeyword: IntrinsicSize option   // width: min/max/fit-content (when set, Width is None)
+    MinWidthKeyword: IntrinsicSize option
+    MaxWidthKeyword: IntrinsicSize option
     Height: float option
     HeightKeyword: IntrinsicSize option  // height: min/max/fit-content (when set, Height is None)
     BoxModel: BoxModel.BoxModel
@@ -587,6 +589,8 @@ module Style =
         Display = Block
         Width = None
         WidthKeyword = None
+        MinWidthKeyword = None
+        MaxWidthKeyword = None
         Height = None
         HeightKeyword = None
         BoxModel = BoxModel.BoxModel.defaults
