@@ -11712,6 +11712,57 @@ let private testQueryCssEscapesAndPopoverOpen () =
         sprintf "p1=%b p2=%b p3=%b m1=%b m2=%b m3=%b m4=%b m5=%b" p1 p2 p3 m1 m2 m3 m4 m5
     )
 
+let private testQueryNthAndStrictParsing () =
+    test "Query: An+B nth-child/nth-of-type and strict invalid selector rejection" (fun () ->
+        let html = """<html><body>
+            <div id="wrap">
+                <div class="a">1</div>
+                <div class="b">2</div>
+                <span class="s">s1</span>
+                <div class="a">3</div>
+                <div class="b" tabindex="0" type="TEXT"><i class="x"></i></div>
+                <span class="s">s2</span>
+                <div class="a">4</div>
+            </div>
+        </body></html>"""
+        let doc = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) (Browser.HtmlParser.parse html)
+        let ids sel =
+            Browser.Query.querySelectorAll doc sel
+            |> List.map (fun n -> Browser.MutableDom.getAttribute n "class" |> Option.defaultValue "")
+        let qMapMissing = Browser.Query.querySelectorAll doc "div > div:nth-child(2n+1) > .duet--article--map-card"
+        let qNthOdd = ids "#wrap > div:nth-child(2n+1)"
+        let qNthSub = ids "#wrap > div:nth-child(2n-1)"
+        let qNthNeg = ids "#wrap > :nth-child(-n+2)"
+        let qNthOfType = ids "#wrap > div:nth-of-type(3n+1)"
+        let qLastChild = ids "#wrap > :nth-last-child(2)"
+        let qLastOfType = ids "#wrap > span:nth-last-of-type(2)"
+        let qIs = ids "#wrap > :is(.s, [tabindex=0])"
+        let qHas = ids "#wrap > div:has(> .x)"
+        let qPseudoEl = Browser.Query.querySelectorAll doc "div::before"
+        let qAttrCi = ids "[type=\"text\" i]"
+        let inv1 = Browser.Query.parseList "div >"
+        let inv2 = Browser.Query.parseList "div :unknown-fn(1)"
+        let inv3 = Browser.Query.parseList "div, "
+        let ok =
+            List.isEmpty qMapMissing
+            && qNthOdd = ["a"; "b"; "a"]
+            && qNthSub = ["a"; "b"; "a"]
+            && qNthNeg = ["a"; "b"]
+            && qNthOfType = ["a"; "b"]
+            && qLastChild = ["s"]
+            && qLastOfType = ["s"]
+            && qIs = ["s"; "b"; "s"]
+            && qHas = ["b"]
+            && List.isEmpty qPseudoEl
+            && qAttrCi = ["b"]
+            && List.isEmpty inv1
+            && List.isEmpty inv2
+            && List.isEmpty inv3
+        ok,
+        sprintf "map=%d odd=%A sub=%A neg=%A type=%A lc=%A lt=%A is=%A has=%A pe=%d ci=%A inv=%d,%d,%d"
+            qMapMissing.Length qNthOdd qNthSub qNthNeg qNthOfType qLastChild qLastOfType qIs qHas qPseudoEl.Length qAttrCi inv1.Length inv2.Length inv3.Length
+    )
+
 let private testRegisteredPropertyVarAndCalcSurvival () =
     test "@property: var() and calc() survive computed-value validation and serialize" (fun () ->
         let html = """<html><head><style>
@@ -12290,6 +12341,7 @@ let runAll () =
     testDataAttributeCamelCase()
     testMatchMediaEvaluatesQuery()
     testQueryCssEscapesAndPopoverOpen()
+    testQueryNthAndStrictParsing()
     testRegisteredPropertyVarAndCalcSurvival()
     testLineHeightCalcUnitless()
     testLinearGradientColorSpaceAndCalcStop()
