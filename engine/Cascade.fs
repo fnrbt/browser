@@ -307,10 +307,12 @@ type SiblingDependency = {
     SourceAttrs: string list
     SourceUsesDefined: bool
     SourceUsesState: bool
+    SourceChained: bool
     Target: Selector
     Adjacent: bool
     ReadsChildren: bool
     InvalidatesDescendants: bool
+    ChainsToSibling: bool
 }
 
 let private analyzeSiblingSource (sel: Selector) : string list * bool * bool =
@@ -337,7 +339,7 @@ let private analyzeSiblingSource (sel: Selector) : string list * bool * bool =
             usesState <- true
             for _, inner in rels do walkHasInner inner
         | CssParser.Hover | CssParser.Focus | CssParser.FocusWithin | CssParser.Active
-        | CssParser.FocusVisible | CssParser.Indeterminate | CssParser.Modal | CssParser.Empty
+        | CssParser.FocusVisible | CssParser.Indeterminate | CssParser.Modal | CssParser.PopoverOpen | CssParser.Empty
         | CssParser.FirstChild | CssParser.LastChild | CssParser.OnlyChild
         | CssParser.FirstOfType | CssParser.LastOfType | CssParser.OnlyOfType
         | CssParser.NthChild _ | CssParser.NthLastChild _ | CssParser.NthOfType _ | CssParser.NthLastOfType _
@@ -402,8 +404,29 @@ let rec private localSubject selector =
     | WithPseudoClass (baseSel, _) | WithPseudoElement (baseSel, _) -> localSubject baseSel
     | simple -> simple
 
+let rec private selectorHasSiblingCombinator (sel: Selector) : bool =
+    match sel with
+    | Combined (left, combinator, right) ->
+        combinator = AdjacentSibling
+        || combinator = GeneralSibling
+        || selectorHasSiblingCombinator left
+        || selectorHasSiblingCombinator right
+    | Compound (left, right) -> selectorHasSiblingCombinator left || selectorHasSiblingCombinator right
+    | WithPseudoClass (baseSel, Is branches)
+    | WithPseudoClass (baseSel, Where branches)
+    | WithPseudoClass (baseSel, Not branches) ->
+        selectorHasSiblingCombinator baseSel || List.exists selectorHasSiblingCombinator branches
+    | WithPseudoClass (baseSel, Has rels) ->
+        selectorHasSiblingCombinator baseSel
+        || (rels |> List.exists (fun (c, s) ->
+            c = Some AdjacentSibling || c = Some GeneralSibling || selectorHasSiblingCombinator s))
+    | WithPseudoClass (baseSel, _)
+    | WithPseudoElement (baseSel, _)
+    | WithAttribute (baseSel, _, _, _) -> selectorHasSiblingCombinator baseSel
+    | _ -> false
+
 let private siblingDependenciesCache =
-    System.Collections.Generic.Dictionary<obj, SiblingDependency list * (Selector * bool) list>(HashIdentity.Reference)
+    System.Collections.Generic.Dictionary<obj, SiblingDependency list * (Selector * bool * bool) list>(HashIdentity.Reference)
 
 let private structuralDependencies (stylesheet: StyleSheet) =
     lock siblingDependenciesCache (fun () ->
@@ -411,41 +434,52 @@ let private structuralDependencies (stylesheet: StyleSheet) =
         | true, deps -> deps
         | _ ->
             let found = ResizeArray<SiblingDependency>()
-            let positions = ResizeArray<Selector * bool>()
-            let rec collect (inAncestor: bool) selector =
+            let positions = ResizeArray<Selector * bool * bool>()
+            let rec collect (inAncestor: bool) (inSibling: bool) selector =
                 match selector with
                 | Combined (left, combinator, right) ->
-                    if combinator = AdjacentSibling || combinator = GeneralSibling then
+                    let isSib = combinator = AdjacentSibling || combinator = GeneralSibling
+                    if isSib then
                         let parent = match left with Combined (p, Child, _) -> localSubject p | _ -> Universal
                         let sourceAttrs, sourceUsesDefined, sourceUsesState = analyzeSiblingSource left
-                        found.Add { Parent = parent; Source = localSubject left; SourceTag = siblingSourceTag left; SourceAttrs = sourceAttrs; SourceUsesDefined = sourceUsesDefined; SourceUsesState = sourceUsesState; Target = localSubject right; Adjacent = combinator = AdjacentSibling; ReadsChildren = readsEmpty left; InvalidatesDescendants = inAncestor }
+                        found.Add
+                            { Parent = parent
+                              Source = localSubject left
+                              SourceTag = siblingSourceTag left
+                              SourceAttrs = sourceAttrs
+                              SourceUsesDefined = sourceUsesDefined
+                              SourceUsesState = sourceUsesState
+                              SourceChained = selectorHasSiblingCombinator left
+                              Target = localSubject right
+                              Adjacent = combinator = AdjacentSibling
+                              ReadsChildren = readsEmpty left
+                              InvalidatesDescendants = inAncestor
+                              ChainsToSibling = inSibling }
                     let leftInAncestor =
-                        inAncestor
-                        || combinator = Child
-                        || combinator = Descendant
-                        || combinator = AdjacentSibling
-                        || combinator = GeneralSibling
-                    collect leftInAncestor left
-                    collect inAncestor right
-                | Compound (left, right) -> collect inAncestor left; collect inAncestor right
+                        inAncestor || combinator = Child || combinator = Descendant
+                    let leftInSibling =
+                        inSibling || isSib
+                    collect leftInAncestor leftInSibling left
+                    collect inAncestor inSibling right
+                | Compound (left, right) -> collect inAncestor inSibling left; collect inAncestor inSibling right
                 | WithPseudoClass (baseSel, Is branches)
                 | WithPseudoClass (baseSel, Where branches)
                 | WithPseudoClass (baseSel, Not branches) ->
-                    collect inAncestor baseSel
-                    List.iter (collect inAncestor) branches
+                    collect inAncestor inSibling baseSel
+                    List.iter (collect inAncestor inSibling) branches
                 | WithPseudoClass (baseSel, ((FirstChild | LastChild | OnlyChild | FirstOfType | LastOfType | OnlyOfType
                                              | NthChild _ | NthLastChild _ | NthOfType _ | NthLastOfType _) as p)) ->
-                    positions.Add(WithPseudoClass(localSubject baseSel, p), inAncestor)
-                    collect inAncestor baseSel
+                    positions.Add(WithPseudoClass(localSubject baseSel, p), inAncestor, inSibling)
+                    collect inAncestor inSibling baseSel
                 | WithPseudoClass (baseSel, Has rels) ->
-                    collect inAncestor baseSel
-                    for _, sel in rels do collect true sel
+                    collect inAncestor inSibling baseSel
+                    for _, sel in rels do collect true false sel
                 | WithPseudoClass (baseSel, _) | WithPseudoElement (baseSel, _)
-                | WithAttribute (baseSel, _, _, _) -> collect inAncestor baseSel
+                | WithAttribute (baseSel, _, _, _) -> collect inAncestor inSibling baseSel
                 | _ -> ()
             let rec visit item =
                 match item with
-                | NormalRule r -> List.iter (collect false) r.Selectors
+                | NormalRule r -> List.iter (collect false false) r.Selectors
                 | MediaRule r -> List.iter visit r.Items
                 | SupportsRule r -> List.iter visit r.Items
                 | LayerRule r -> List.iter visit r.Items
@@ -459,7 +493,7 @@ let private structuralDependencies (stylesheet: StyleSheet) =
 
 let stylesheetSiblingDependencies stylesheet = fst (structuralDependencies stylesheet)
 let positionalSelectorsWithScope stylesheet = snd (structuralDependencies stylesheet)
-let positionalSelectors stylesheet = snd (structuralDependencies stylesheet) |> List.map fst
+let positionalSelectors stylesheet = snd (structuralDependencies stylesheet) |> List.map (fun (s, _, _) -> s)
 
 let stylesheetUsesSiblingSelectors stylesheet = not (stylesheetSiblingDependencies stylesheet).IsEmpty
 
@@ -485,9 +519,9 @@ type HasAnchor = {
     /// The anchor's own selector (before `:has(...)`) so incremental invalidation can
     /// check local compound requirements (e.g. `[rpl][avatar]`, `[rpl]:is(.full-snoo-*)`).
     AnchorSelector: CssParser.Selector
-    /// When Some tags, the :has() can only flip if an element with one of these
-    /// lower-cased tag names is mutated, inserted, or removed.
-    InnerTags: string list option
+    /// When Some keys, the :has() can only flip if an element matching one of these
+    /// anchor keys (id/class/tag/attr) is mutated, inserted, or removed.
+    InnerKeys: HasAnchorKey list option
     /// True when any top-level relative selector inside :has() uses + or ~, so a later
     /// sibling mutation can flip this anchor.
     SiblingRelative: bool
@@ -518,6 +552,8 @@ let rec private specificAnchorKey (selector: CssParser.Selector) : HasAnchorKey 
     | CssParser.Attribute (name, _, _) -> Some (AnchorAttr (name.ToLowerInvariant()))
     | CssParser.WithAttribute (inner, name, _, _) ->
         pick (specificAnchorKey inner) (Some (AnchorAttr (name.ToLowerInvariant())))
+    | CssParser.WithPseudoClass (inner, (CssParser.Is [single] | CssParser.Where [single])) ->
+        pick (specificAnchorKey inner) (specificAnchorKey single)
     | CssParser.WithPseudoClass (inner, _)
     | CssParser.WithPseudoElement (inner, _) -> specificAnchorKey inner
     | CssParser.Compound (left, right) -> pick (specificAnchorKey right) (specificAnchorKey left)
@@ -538,66 +574,84 @@ let rec private dependsOnlyOnSelf (sel: CssParser.Selector) : bool =
          | CssParser.Checked | CssParser.Disabled | CssParser.Enabled
          | CssParser.ReadOnly | CssParser.ReadWrite | CssParser.Required | CssParser.Optional
          | CssParser.PlaceholderShown | CssParser.Link | CssParser.Visited | CssParser.AnyLink
-         | CssParser.Target | CssParser.Modal | CssParser.Defined | CssParser.Indeterminate
+         | CssParser.Target | CssParser.Modal | CssParser.PopoverOpen | CssParser.Defined | CssParser.Indeterminate
          | CssParser.Root | CssParser.Scope | CssParser.Lang _ -> true
          | CssParser.Not xs | CssParser.Is xs | CssParser.Where xs ->
              List.forall dependsOnlyOnSelf xs
          | _ -> false)
     | _ -> false
 
-let rec private mandatoryTag (sel: CssParser.Selector) : string option =
+let rec private mandatoryInnerKey (sel: CssParser.Selector) : HasAnchorKey option =
+    let pick (a: HasAnchorKey option) (b: HasAnchorKey option) =
+        match a, b with
+        | Some ka, Some kb -> Some (if anchorKeyRank ka >= anchorKeyRank kb then ka else kb)
+        | Some ka, None -> Some ka
+        | None, Some kb -> Some kb
+        | None, None -> None
     match sel with
-    | CssParser.Element tag -> Some (tag.ToLowerInvariant())
-    | CssParser.WithAttribute (s, _, _, _)
-    | CssParser.WithPseudoClass (s, _)
-    | CssParser.WithPseudoElement (s, _) -> mandatoryTag s
-    | CssParser.Compound (a, b) ->
-        match mandatoryTag b with
-        | Some _ as t -> t
-        | None -> mandatoryTag a
+    | CssParser.Id id -> Some (AnchorId id)
+    | CssParser.Class cls -> Some (AnchorClass cls)
+    | CssParser.Element tag -> Some (AnchorTag (tag.ToLowerInvariant()))
+    | CssParser.Attribute (name, _, _) -> Some (AnchorAttr (name.ToLowerInvariant()))
+    | CssParser.WithAttribute (inner, name, _, _) ->
+        pick (mandatoryInnerKey inner) (Some (AnchorAttr (name.ToLowerInvariant())))
+    | CssParser.WithPseudoClass (inner, (CssParser.Is [single] | CssParser.Where [single])) ->
+        pick (mandatoryInnerKey inner) (mandatoryInnerKey single)
+    | CssParser.WithPseudoClass (inner, _)
+    | CssParser.WithPseudoElement (inner, _) -> mandatoryInnerKey inner
+    | CssParser.Compound (left, right) -> pick (mandatoryInnerKey right) (mandatoryInnerKey left)
     | _ -> None
 
-let rec private selectorTags (sel: CssParser.Selector) : string list option =
+let rec private selectorInnerKeys (sel: CssParser.Selector) : HasAnchorKey list option =
+    let combineAll (branches: CssParser.Selector list) =
+        let rec loop acc items =
+            match items with
+            | [] -> Some (List.distinct acc)
+            | b :: rest ->
+                match selectorInnerKeys b with
+                | Some keys -> loop (acc @ keys) rest
+                | None -> None
+        loop [] branches
     match sel with
     | CssParser.Combined (left, combinator, right) ->
         if combinator = CssParser.AdjacentSibling then None
         else
-            match selectorTags left, selectorTags right with
-            | Some lt, Some rt -> Some (lt @ rt)
+            match selectorInnerKeys left, selectorInnerKeys right with
+            | Some lk, Some rk -> Some (lk @ rk)
             | _ -> None
+    | CssParser.WithPseudoClass (CssParser.Universal, (CssParser.Is branches | CssParser.Where branches))
+        when not branches.IsEmpty && dependsOnlyOnSelf sel ->
+        combineAll branches
     | _ ->
         if dependsOnlyOnSelf sel then
-            match mandatoryTag sel with
-            | Some tag -> Some [tag]
+            match mandatoryInnerKey sel with
+            | Some key -> Some [key]
             | None -> None
         else None
 
-let private hasInnerTags (rels: (CssParser.Combinator option * CssParser.Selector) list) : string list option =
+let private hasInnerKeys (rels: (CssParser.Combinator option * CssParser.Selector) list) : HasAnchorKey list option =
     let rec loop acc items =
         match items with
         | [] -> Some (List.distinct acc)
         | (comb, sel) :: rest ->
             if comb = Some CssParser.AdjacentSibling then None
             else
-                match selectorTags sel with
-                | Some tags -> loop (acc @ tags) rest
+                match selectorInnerKeys sel with
+                | Some keys -> loop (acc @ keys) rest
                 | None -> None
     loop [] rels
 
-let private nestedHasInnerTags (inners: CssParser.Selector list) : string list option =
-    let rec loop acc items =
-        match items with
-        | [] -> Some (List.distinct acc)
-        | inner :: rest ->
-            if not (selectorUsesHas inner) then loop acc rest
-            else
-                match inner with
-                | CssParser.WithPseudoClass (baseSel, CssParser.Has rels) when not (selectorUsesHas baseSel) ->
-                    match hasInnerTags rels with
-                    | Some tags -> loop (acc @ tags) rest
-                    | None -> None
-                | _ -> None
-    loop [] inners
+/// Attaches a compound base selector (the element outside `:is()`/`:where()`/`:not()`)
+/// onto a branch selector when flattening nested `:has()` anchors.
+let rec private attachAnchorBase (baseSel: CssParser.Selector) (sel: CssParser.Selector) =
+    match baseSel, sel with
+    | CssParser.Universal, _ -> sel
+    | _, CssParser.Universal -> baseSel
+    | _, CssParser.WithPseudoClass (b, p) -> CssParser.WithPseudoClass (attachAnchorBase baseSel b, p)
+    | _, CssParser.WithPseudoElement (b, p) -> CssParser.WithPseudoElement (attachAnchorBase baseSel b, p)
+    | _, CssParser.WithAttribute (b, n, op, v) -> CssParser.WithAttribute (attachAnchorBase baseSel b, n, op, v)
+    | _, CssParser.Compound (l, r) -> CssParser.Compound (attachAnchorBase baseSel l, r)
+    | _ -> CssParser.Compound (baseSel, sel)
 
 /// The anchors of the :has() in a selector, or None when one can be any element.
 /// `parentKey`: the key of the compound a `>` puts before this one, if any.
@@ -609,33 +663,53 @@ let rec private hasAnchorsOf (inAncestor: bool) (parentKey: HasAnchorKey option)
     let hasSiblingCombinator (rels: (CssParser.Combinator option * CssParser.Selector) list) =
         rels |> List.exists (fun (c, _) ->
             c = Some CssParser.AdjacentSibling || c = Some CssParser.GeneralSibling)
-    // The element `anchor` describes holds a :has(): its own key, or the parent's for `*`.
-    let anchorFor (anchor: CssParser.Selector) (innerTags: string list option) (siblingRelative: bool) =
-        match specificAnchorKey anchor, parentKey with
-        | Some key, _ ->
-            Some [ { Key = key; ParentKey = parentKey; AncestorKey = ancestorKey; AnchorSelector = anchor; InnerTags = innerTags; SiblingRelative = siblingRelative; InvalidatesDescendants = inAncestor } ]
-        | None, Some parent ->
-            Some [ { Key = AnchorUniversal; ParentKey = Some parent; AncestorKey = ancestorKey; AnchorSelector = anchor; InnerTags = innerTags; SiblingRelative = siblingRelative; InvalidatesDescendants = inAncestor } ]
-        | None, None -> None
+    // The element `anchor` describes holds a :has(): its own key, the parent's for `> *`,
+    // the ancestor's for `anc *`, or innerKeys as a broad key filter when unscoped.
+    let anchorFor (anchor: CssParser.Selector) (innerKeys: HasAnchorKey list option) (siblingRelative: bool) =
+        match specificAnchorKey anchor, parentKey, ancestorKey with
+        | Some key, _, _ ->
+            Some [ { Key = key; ParentKey = parentKey; AncestorKey = ancestorKey; AnchorSelector = anchor; InnerKeys = innerKeys; SiblingRelative = siblingRelative; InvalidatesDescendants = inAncestor } ]
+        | None, Some parent, _ ->
+            Some [ { Key = AnchorUniversal; ParentKey = Some parent; AncestorKey = ancestorKey; AnchorSelector = anchor; InnerKeys = innerKeys; SiblingRelative = siblingRelative; InvalidatesDescendants = inAncestor } ]
+        | None, None, Some anc ->
+            Some [ { Key = AnchorUniversal; ParentKey = None; AncestorKey = Some anc; AnchorSelector = anchor; InnerKeys = innerKeys; SiblingRelative = siblingRelative; InvalidatesDescendants = inAncestor } ]
+        | None, None, None ->
+            match innerKeys with
+            | Some _ ->
+                Some [ { Key = AnchorUniversal; ParentKey = None; AncestorKey = None; AnchorSelector = anchor; InnerKeys = innerKeys; SiblingRelative = siblingRelative; InvalidatesDescendants = inAncestor } ]
+            | None -> None
     match selector with
     | CssParser.WithPseudoClass (anchor, CssParser.Has rels) ->
-        both (anchorFor anchor (hasInnerTags rels) (hasSiblingCombinator rels)) (hasAnchorsOf inAncestor parentKey ancestorKey anchor)
+        both (anchorFor anchor (hasInnerKeys rels) (hasSiblingCombinator rels)) (hasAnchorsOf inAncestor parentKey ancestorKey anchor)
     | CssParser.WithPseudoClass (anchor, CssParser.Is inners)
     | CssParser.WithPseudoClass (anchor, CssParser.Where inners)
     | CssParser.WithPseudoClass (anchor, CssParser.Not inners) ->
         let rest = hasAnchorsOf inAncestor parentKey ancestorKey anchor
         if not (inners |> List.exists selectorUsesHas) then rest
-        // :not(:has(..)) and the like apply to this same element: it is the anchor. A :has() behind
-        // a combinator inside the list could be anywhere.
-        elif inners |> List.exists (fun inner -> match inner with CssParser.Combined _ -> selectorUsesHas inner | _ -> false) then None
         else
-            let siblingRelative =
-                inners |> List.exists (fun inner ->
-                    selectorUsesHas inner &&
-                    match inner with
-                    | CssParser.WithPseudoClass (_, CssParser.Has rels) -> hasSiblingCombinator rels
-                    | _ -> true)
-            both (anchorFor anchor (nestedHasInnerTags inners) siblingRelative) rest
+            let rec collect (acc: HasAnchor list option) items =
+                match acc, items with
+                | None, _ -> None
+                | _, [] -> acc
+                | _, inner :: more ->
+                    if not (selectorUsesHas inner) then collect acc more
+                    else
+                        let innerAnchors =
+                            match inner with
+                            | CssParser.Combined (left, combinator, right) ->
+                                let leftInAncestor = inAncestor || combinator = CssParser.Child || combinator = CssParser.Descendant
+                                let leftAnchors = hasAnchorsOf leftInAncestor None None left
+                                let rightAnchors =
+                                    if selectorUsesHas right then
+                                        let rp = if combinator = CssParser.Child then specificAnchorKey left else None
+                                        let ra = if combinator = CssParser.Descendant then specificAnchorKey left else None
+                                        hasAnchorsOf inAncestor rp ra (attachAnchorBase anchor right)
+                                    else Some []
+                                both leftAnchors rightAnchors
+                            | _ ->
+                                hasAnchorsOf inAncestor parentKey ancestorKey (attachAnchorBase anchor inner)
+                        collect (both acc innerAnchors) more
+            collect rest inners
     | CssParser.WithPseudoClass (inner, _)
     | CssParser.WithPseudoElement (inner, _)
     | CssParser.WithAttribute (inner, _, _, _) -> hasAnchorsOf inAncestor parentKey ancestorKey inner
@@ -643,7 +717,8 @@ let rec private hasAnchorsOf (inAncestor: bool) (parentKey: HasAnchorKey option)
     | CssParser.Combined (left, combinator, right) ->
         let rightParent = if combinator = CssParser.Child then specificAnchorKey left else None
         let rightAncestor = if combinator = CssParser.Descendant then specificAnchorKey left else None
-        both (hasAnchorsOf true None None left) (hasAnchorsOf inAncestor rightParent rightAncestor right)
+        let leftInAncestor = inAncestor || combinator = CssParser.Child || combinator = CssParser.Descendant
+        both (hasAnchorsOf leftInAncestor None None left) (hasAnchorsOf inAncestor rightParent rightAncestor right)
     | _ -> Some []
 
 let private hasAnchorsCache =
@@ -1005,9 +1080,11 @@ let analyzeDeltaRules (deltaRules: StyleSheet) : Result<(HasAnchorKey * Selector
             | CssParser.MediaRule rule -> List.iter visit rule.Items
             | CssParser.SupportsRule rule -> List.iter visit rule.Items
             | CssParser.ContainerRule rule -> List.iter visit rule.Items
-            | CssParser.LayerRule rule -> List.iter visit rule.Items
+            // First mention fixes layer precedence across the whole sheet. Adding,
+            // editing or dropping even an empty block can flip unchanged rules.
+            | CssParser.LayerRule _ | CssParser.LayerStatement _ -> unsafeReason <- Some "layer-order"
             | CssParser.ScopeRule rule -> List.iter visit rule.Items
-            | CssParser.KeyframesRule _ | CssParser.FontFaceRule _ | CssParser.LayerStatement _ -> ()
+            | CssParser.KeyframesRule _ | CssParser.FontFaceRule _ -> ()
             | _ -> unsafeReason <- Some "at-rule"
     List.iter visit deltaRules
     match unsafeReason with
@@ -1635,6 +1712,8 @@ let private fastValueHash (v: Value) : int =
     | Keyword s -> hash s
     | Color (r, g, b, a) -> (int r <<< 24) ||| (int g <<< 16) ||| (int b <<< 8) ||| int a
     | CurrentColor -> 17
+    | Unresolved [] -> 31
+    | Unresolved (t :: rest) -> (hash t * 397) ^^^ rest.Length
     | _ -> hash v
 
 /// Style cache for sharing identical Style records
@@ -1732,65 +1811,8 @@ type InputCache =
 
 let private internStyleHash (ctx: Units.Context) (computed: Map<string, Value>) : int =
     let mutable h = System.HashCode.Combine(computed.Count, contextHash ctx)
-    let mix (prop: string) =
-        match Map.tryFind prop computed with
-        | Some v -> h <- System.HashCode.Combine(h, fastValueHash v)
-        | None -> ()
-    mix "display"
-    mix "position"
-    mix "color"
-    mix "font-family"
-    mix "font-size"
-    mix "font-weight"
-    mix "width"
-    mix "height"
-    mix "min-width"
-    mix "max-width"
-    mix "min-height"
-    mix "max-height"
-    mix "margin-top"
-    mix "margin-right"
-    mix "margin-bottom"
-    mix "margin-left"
-    mix "padding-top"
-    mix "padding-right"
-    mix "padding-bottom"
-    mix "padding-left"
-    mix "background-color"
-    mix "flex-direction"
-    mix "flex-wrap"
-    mix "flex-grow"
-    mix "flex-shrink"
-    mix "flex-basis"
-    mix "gap"
-    mix "align-items"
-    mix "justify-content"
-    mix "border-top-width"
-    mix "border-right-width"
-    mix "border-bottom-width"
-    mix "border-left-width"
-    mix "border-radius"
-    mix "box-sizing"
-    mix "box-shadow"
-    mix "overflow-x"
-    mix "overflow-y"
-    mix "opacity"
-    mix "line-height"
-    mix "text-align"
-    mix "text-decoration"
-    mix "white-space"
-    mix "vertical-align"
-    mix "visibility"
-    mix "z-index"
-    mix "transform"
-    mix "top"
-    mix "right"
-    mix "bottom"
-    mix "left"
-    mix "grid-template-columns"
-    mix "grid-template-rows"
-    mix "grid-column"
-    mix "grid-row"
+    for KeyValue(prop, value) in computed do
+        h <- ((h * 397) ^^^ hash prop) * 397 ^^^ fastValueHash value
     h
 
 [<CustomEquality; NoComparison>]
@@ -2196,6 +2218,12 @@ let private matchesChecked (elem: Element) =
         (inputType = "checkbox" || inputType = "radio") && state "checked"
     else false
 
+let private effectiveChildCount (elem: Element) : int =
+    if Dom.Node.children elem |> List.exists (function
+        | Dom.Comment _ -> false
+        | Dom.Text s -> not (System.String.IsNullOrWhiteSpace s)
+        | _ -> true) then 1 else 0
+
 let private isShadowHost (elem: Element) (matchCtx: MatchContext option) =
     match matchCtx with
     | Some { ShadowHost = Some host } -> obj.ReferenceEquals(host, elem)
@@ -2225,6 +2253,8 @@ let matchesSimpleSelectorCtx (elem: Element) (interactiveState: MutableDom.Inter
             match interactiveState with Some state -> state.IsActive | None -> false
         | CssParser.Checked -> matchesChecked elem
         | CssParser.Modal -> htmlAttr " modal" elem |> Option.isSome
+        | CssParser.PopoverOpen -> htmlAttr " popover-open" elem |> Option.isSome
+        | CssParser.Target -> htmlAttr " target" elem |> Option.isSome
         | CssParser.Defined -> htmlAttr " undefined" elem |> Option.isNone
         | CssParser.Disabled ->
             htmlAttr "disabled" elem |> Option.isSome
@@ -2399,7 +2429,7 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                                   PrecedingSiblings = children |> List.take idx |> List.rev
                                   FollowingSiblings = if idx + 1 < children.Length then children |> List.skip (idx + 1) else []
                                   SiblingCtx = childSiblingCtx
-                                  ChildCount = Dom.Node.children child |> List.length
+                                  ChildCount = effectiveChildCount child
                                   IsRoot = false
                                   HasFocusedDescendant = false
                                   ShadowHost = parentMatchCtx.ShadowHost
@@ -2582,16 +2612,14 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 tag = "a" && hasHref
             | CssParser.Checked -> matchesChecked elem
             | CssParser.Modal -> htmlAttr " modal" elem |> Option.isSome
+            | CssParser.PopoverOpen -> htmlAttr " popover-open" elem |> Option.isSome
             | CssParser.Defined -> htmlAttr " undefined" elem |> Option.isNone
             | CssParser.Indeterminate ->
                 // :indeterminate matches indeterminate checkboxes, radios without a selected option, or progress without value
                 let tag = Dom.Node.tagName elem
                 let hasIndeterminate = htmlAttr "indeterminate" elem |> Option.isSome
                 (tag = "input" || tag = "progress") && hasIndeterminate
-            | CssParser.Target ->
-                // :target matches element with ID matching URL fragment
-                // For now, always false since we don't track URL fragments
-                false
+            | CssParser.Target -> htmlAttr " target" elem |> Option.isSome
             | CssParser.FocusVisible ->
                 // :focus-visible matches focused elements when focus should be visible (keyboard nav)
                 // For now, treat same as :focus since we don't track input method
@@ -2701,11 +2729,7 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                         { ctx with
                             PrecedingSiblings = olderSiblings
                             FollowingSiblings = followingForSibling
-                            ChildCount =
-                                if Dom.Node.children sib |> List.exists (function
-                                    | Dom.Comment _ -> false
-                                    | Dom.Text s -> not (System.String.IsNullOrWhiteSpace s)
-                                    | _ -> true) then 1 else 0
+                            ChildCount = effectiveChildCount sib
                             SiblingCtx = Some sibCtx }
                     Some sibCtx, Some matchCtx
                 let matchesParent selector =
@@ -2866,11 +2890,13 @@ let defaultMediaEnvironment = {
 }
 
 let mutable private currentMediaEnvironment = defaultMediaEnvironment
+let mutable private mediaEnvironmentVersion = 0
 
 let getMediaEnvironment () = currentMediaEnvironment
 
 let setMediaEnvironment env =
     currentMediaEnvironment <- env
+    mediaEnvironmentVersion <- mediaEnvironmentVersion + 1
 
 /// Simple media query evaluator
 let evaluateMediaQueryWithEnvironment (env: MediaEnvironment) (query: string) (viewportWidth: float) (viewportHeight: float) : bool =
@@ -3601,14 +3627,45 @@ let rec evaluateSupportsCondition (condition: string) : bool =
         else
             false  // Can't parse, don't match
 
-/// Parse a container query condition like "(min-width: 500px)" or "(width > 500px)"
-/// Note: the CSS parser tokenizes queries, so "500px" may appear as "500 px" with spaces
-let private parseContainerCondition (cond: string) (containerWidth: float) (containerHeight: float) : bool =
+/// Pre-parsed @container condition and query for zero-allocation evaluation per element.
+[<Literal>]
+let private ContainerOpInvalid = -1
+[<Literal>]
+let private ContainerOpMinWidth = 0
+[<Literal>]
+let private ContainerOpMaxWidth = 1
+[<Literal>]
+let private ContainerOpMinHeight = 2
+[<Literal>]
+let private ContainerOpMaxHeight = 3
+[<Literal>]
+let private ContainerOpWidthGe = 4
+[<Literal>]
+let private ContainerOpWidthLe = 5
+[<Literal>]
+let private ContainerOpWidthGt = 6
+[<Literal>]
+let private ContainerOpWidthLt = 7
+[<Literal>]
+let private ContainerOpWidthEq = 8
+[<Literal>]
+let private ContainerOpHeightGe = 9
+[<Literal>]
+let private ContainerOpHeightLe = 10
+[<Literal>]
+let private ContainerOpHeightGt = 11
+[<Literal>]
+let private ContainerOpHeightLt = 12
+[<Literal>]
+let private ContainerOpHeightEq = 13
+
+type private ParsedContainerCond = { Op: int; Value: float }
+type private ParsedContainerQuery = { NameFilter: string option; Conds: ParsedContainerCond[] }
+
+let private parseSingleContainerCondition (cond: string) : ParsedContainerCond =
     let c = cond.Trim().TrimStart('(').TrimEnd(')').Trim()
     // Normalize tokenized values: "500 px" → "500px", "1.5 em" → "1.5em", "16 rem" → "16rem"
     let c = CssScan.collapseUnitSpacing c
-    // Parse "min-width: Npx", "max-width: Npx", "width > N", "width < N", "width >= N", "width <= N"
-    // Also min-height/max-height/height
     let parseLength (s: string) =
         let s = s.Trim().TrimEnd(')')
         if s.EndsWith("px") then
@@ -3623,82 +3680,103 @@ let private parseContainerCondition (cond: string) (containerWidth: float) (cont
             match System.Double.TryParse(s.Trim()) with
             | true, v -> Some v
             | _ -> None
-
+    let make op = function Some v -> { Op = op; Value = v } | None -> { Op = ContainerOpInvalid; Value = 0.0 }
     let cl = c.ToLowerInvariant()
     if cl.StartsWith("min-width") then
-        match parseLength (cl.Substring(cl.IndexOf(':') + 1)) with
-        | Some v -> containerWidth >= v
-        | None -> false
+        make ContainerOpMinWidth (parseLength (cl.Substring(cl.IndexOf(':') + 1)))
     elif cl.StartsWith("max-width") then
-        match parseLength (cl.Substring(cl.IndexOf(':') + 1)) with
-        | Some v -> containerWidth <= v
-        | None -> false
+        make ContainerOpMaxWidth (parseLength (cl.Substring(cl.IndexOf(':') + 1)))
     elif cl.StartsWith("min-height") then
-        match parseLength (cl.Substring(cl.IndexOf(':') + 1)) with
-        | Some v -> containerHeight >= v
-        | None -> false
+        make ContainerOpMinHeight (parseLength (cl.Substring(cl.IndexOf(':') + 1)))
     elif cl.StartsWith("max-height") then
-        match parseLength (cl.Substring(cl.IndexOf(':') + 1)) with
-        | Some v -> containerHeight <= v
-        | None -> false
+        make ContainerOpMaxHeight (parseLength (cl.Substring(cl.IndexOf(':') + 1)))
     elif cl.StartsWith("width") then
         let rest = cl.Substring(5).Trim()
-        if rest.StartsWith(">=") then
-            match parseLength (rest.Substring(2)) with Some v -> containerWidth >= v | None -> false
-        elif rest.StartsWith("<=") then
-            match parseLength (rest.Substring(2)) with Some v -> containerWidth <= v | None -> false
-        elif rest.StartsWith(">") then
-            match parseLength (rest.Substring(1)) with Some v -> containerWidth > v | None -> false
-        elif rest.StartsWith("<") then
-            match parseLength (rest.Substring(1)) with Some v -> containerWidth < v | None -> false
-        elif rest.StartsWith(":") then
-            match parseLength (rest.Substring(1)) with Some v -> abs(containerWidth - v) < 0.5 | None -> false
-        else false
+        if rest.StartsWith(">=") then make ContainerOpWidthGe (parseLength (rest.Substring(2)))
+        elif rest.StartsWith("<=") then make ContainerOpWidthLe (parseLength (rest.Substring(2)))
+        elif rest.StartsWith(">") then make ContainerOpWidthGt (parseLength (rest.Substring(1)))
+        elif rest.StartsWith("<") then make ContainerOpWidthLt (parseLength (rest.Substring(1)))
+        elif rest.StartsWith(":") then make ContainerOpWidthEq (parseLength (rest.Substring(1)))
+        else { Op = ContainerOpInvalid; Value = 0.0 }
     elif cl.StartsWith("height") then
         let rest = cl.Substring(6).Trim()
-        if rest.StartsWith(">=") then
-            match parseLength (rest.Substring(2)) with Some v -> containerHeight >= v | None -> false
-        elif rest.StartsWith("<=") then
-            match parseLength (rest.Substring(2)) with Some v -> containerHeight <= v | None -> false
-        elif rest.StartsWith(">") then
-            match parseLength (rest.Substring(1)) with Some v -> containerHeight > v | None -> false
-        elif rest.StartsWith("<") then
-            match parseLength (rest.Substring(1)) with Some v -> containerHeight < v | None -> false
-        elif rest.StartsWith(":") then
-            match parseLength (rest.Substring(1)) with Some v -> abs(containerHeight - v) < 0.5 | None -> false
-        else false
-    else false
+        if rest.StartsWith(">=") then make ContainerOpHeightGe (parseLength (rest.Substring(2)))
+        elif rest.StartsWith("<=") then make ContainerOpHeightLe (parseLength (rest.Substring(2)))
+        elif rest.StartsWith(">") then make ContainerOpHeightGt (parseLength (rest.Substring(1)))
+        elif rest.StartsWith("<") then make ContainerOpHeightLt (parseLength (rest.Substring(1)))
+        elif rest.StartsWith(":") then make ContainerOpHeightEq (parseLength (rest.Substring(1)))
+        else { Op = ContainerOpInvalid; Value = 0.0 }
+    else { Op = ContainerOpInvalid; Value = 0.0 }
+
+let private parsedContainerQueryCache =
+    System.Collections.Generic.Dictionary<string, ParsedContainerQuery>(System.StringComparer.Ordinal)
+
+let private parseContainerQueryOnce (query: string) : ParsedContainerQuery =
+    lock parsedContainerQueryCache (fun () ->
+        match parsedContainerQueryCache.TryGetValue query with
+        | true, parsed -> parsed
+        | _ ->
+            let q = query.Trim()
+            let (nameFilter, condPart) =
+                let parenIdx = q.IndexOf('(')
+                if parenIdx <= 0 then (None, q)
+                else
+                    let before = q.Substring(0, parenIdx).Trim()
+                    if before.Length > 0 then (Some before, q.Substring(parenIdx))
+                    else (None, q)
+            let conds =
+                if condPart.Contains(") and (") then
+                    condPart.Split(") and (", System.StringSplitOptions.RemoveEmptyEntries)
+                    |> Array.map parseSingleContainerCondition
+                else
+                    [| parseSingleContainerCondition condPart |]
+            let parsed = { NameFilter = nameFilter; Conds = conds }
+            if parsedContainerQueryCache.Count >= 512 then parsedContainerQueryCache.Clear()
+            parsedContainerQueryCache.[query] <- parsed
+            parsed)
+
+let private evalParsedContainerCond (c: ParsedContainerCond) (w: float) (h: float) : bool =
+    match c.Op with
+    | ContainerOpMinWidth -> w >= c.Value
+    | ContainerOpMaxWidth -> w <= c.Value
+    | ContainerOpMinHeight -> h >= c.Value
+    | ContainerOpMaxHeight -> h <= c.Value
+    | ContainerOpWidthGe -> w >= c.Value
+    | ContainerOpWidthLe -> w <= c.Value
+    | ContainerOpWidthGt -> w > c.Value
+    | ContainerOpWidthLt -> w < c.Value
+    | ContainerOpWidthEq -> abs (w - c.Value) < 0.5
+    | ContainerOpHeightGe -> h >= c.Value
+    | ContainerOpHeightLe -> h <= c.Value
+    | ContainerOpHeightGt -> h > c.Value
+    | ContainerOpHeightLt -> h < c.Value
+    | ContainerOpHeightEq -> abs (h - c.Value) < 0.5
+    | _ -> false
+
+let private evaluateParsedContainerQuery (pq: ParsedContainerQuery) (containers: ContainerInfo list) : bool =
+    let container =
+        match pq.NameFilter with
+        | Some name ->
+            let rec find = function
+                | [] -> None
+                | (c: ContainerInfo) :: rest -> if c.Name = Some name then Some c else find rest
+            find containers
+        | None ->
+            match containers with c :: _ -> Some c | [] -> None
+    match container with
+    | None -> false
+    | Some c ->
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < pq.Conds.Length do
+            if not (evalParsedContainerCond pq.Conds.[i] c.Width c.Height) then ok <- false
+            i <- i + 1
+        ok
 
 /// Evaluate a container query against the nearest matching container
 let evaluateContainerQuery (query: string) (containers: ContainerInfo list) : bool =
-    // Query format: "[name] (condition) [and (condition)]..."
-    // Parse optional name and conditions
-    let q = query.Trim()
-    let (nameFilter, condPart) =
-        let parenIdx = q.IndexOf('(')
-        if parenIdx <= 0 then (None, q)
-        else
-            let before = q.Substring(0, parenIdx).Trim()
-            if before.Length > 0 then (Some before, q.Substring(parenIdx))
-            else (None, q)
-
-    // Find matching container
-    let container =
-        match nameFilter with
-        | Some name ->
-            containers |> List.tryFind (fun c -> c.Name = Some name)
-        | None ->
-            containers |> List.tryHead  // nearest container ancestor (first in list)
-
-    match container with
-    | None -> false  // no matching container, don't apply rules
-    | Some c ->
-        // Split on " and " to handle multiple conditions
-        if condPart.Contains(") and (") then
-            condPart.Split(") and (", System.StringSplitOptions.RemoveEmptyEntries)
-            |> Array.forall (fun part -> parseContainerCondition part c.Width c.Height)
-        else
-            parseContainerCondition condPart c.Width c.Height
+    if containers.IsEmpty then false
+    else evaluateParsedContainerQuery (parseContainerQueryOnce query) containers
 
 /// Recursively flatten StyleSheetItems into Rules, evaluating @media queries
 let rec flattenRules (viewportWidth: float) (viewportHeight: float) (items: StyleSheetItem list) : Rule list =
@@ -3944,32 +4022,31 @@ type private GroupedRuleIndex = {
     PseudoPositions: int[]
 }
 
-/// The walk of collectLayeredIndexedDecls without an element: the same media and supports
-/// evaluation, the same layer numbering and order bases, recording each rule it would try.
-let private buildGroupedRuleIndex
+let private emptyGroupedRuleIndex : GroupedRuleIndex =
+    {
+        Rules = [||]
+        ById = Map.empty
+        ByClass = Map.empty
+        ByTag = Map.empty
+        ByAttr = Map.empty
+        ByRoot = []
+        Universal = []
+        ElemById = System.Collections.Generic.Dictionary<string, IndexedArm[]>(System.StringComparer.Ordinal)
+        ElemByClass = System.Collections.Generic.Dictionary<string, IndexedArm[]>(System.StringComparer.Ordinal)
+        ElemByTag = System.Collections.Generic.Dictionary<string, IndexedArm[]>(System.StringComparer.Ordinal)
+        ElemByAttr = System.Collections.Generic.Dictionary<string, IndexedArm[]>(System.StringComparer.Ordinal)
+        ElemByRoot = [||]
+        ElemUniversal = [||]
+        ElemScrollbarRules = [||]
+        PseudoPositions = [||]
+    }
+
+let private buildGroupedRuleIndexFromRules
     (scrollbarMap: System.Collections.Generic.Dictionary<obj, (Selector * Selector) list * (int * Declaration) list>)
-    (viewportWidth: float)
-    (viewportHeight: float)
-    (itemOrderStride: int)
-    (ruleOrderStride: int)
-    (uaCount: int)
-    (userCount: int)
-    (indexedItems: IndexedStyleSheetItem list)
+    (rules: GroupedRule[])
     : GroupedRuleIndex =
-    let reached = ResizeArray<GroupedRule>()
-    collectLayeredIndexedDecls
-        viewportWidth viewportHeight itemOrderStride ruleOrderStride uaCount userCount
-        (fun origin orderBase rule ->
-            reached.Add { Rule = rule; Origin = origin; OrderBase = orderBase; LayerOrder = None }
-            [ { Property = ""; Value = Keyword ""; Specificity = Specificity.zero; Order = reached.Count - 1
-                Important = false; LayerOrder = -1; Origin = origin } ])
-        indexedItems
-    |> List.iter (fun marker ->
-        // collectLayeredIndexedDecls stamps the layer of the group on each declaration it returns.
-        if marker.LayerOrder >= 0 then
-            let i = marker.Order
-            reached.[i] <- { reached.[i] with LayerOrder = Some marker.LayerOrder })
-    let rules = reached.ToArray()
+    if rules.Length = 0 then emptyGroupedRuleIndex
+    else
     let mutable byId = Map.empty
     let mutable byClass = Map.empty
     let mutable byTag = Map.empty
@@ -4062,6 +4139,33 @@ let private buildGroupedRuleIndex
         PseudoPositions = pseudoPositions.ToArray()
     }
 
+/// The walk of collectLayeredIndexedDecls without an element: the same media and supports
+/// evaluation, the same layer numbering and order bases, recording each rule it would try.
+let private buildGroupedRuleIndex
+    (scrollbarMap: System.Collections.Generic.Dictionary<obj, (Selector * Selector) list * (int * Declaration) list>)
+    (viewportWidth: float)
+    (viewportHeight: float)
+    (itemOrderStride: int)
+    (ruleOrderStride: int)
+    (uaCount: int)
+    (userCount: int)
+    (indexedItems: IndexedStyleSheetItem list)
+    : GroupedRuleIndex =
+    let reached = ResizeArray<GroupedRule>()
+    collectLayeredIndexedDecls
+        viewportWidth viewportHeight itemOrderStride ruleOrderStride uaCount userCount
+        (fun origin orderBase rule ->
+            reached.Add { Rule = rule; Origin = origin; OrderBase = orderBase; LayerOrder = None }
+            [ { Property = ""; Value = Keyword ""; Specificity = Specificity.zero; Order = reached.Count - 1
+                Important = false; LayerOrder = -1; Origin = origin } ])
+        indexedItems
+    |> List.iter (fun marker ->
+        // collectLayeredIndexedDecls stamps the layer of the group on each declaration it returns.
+        if marker.LayerOrder >= 0 then
+            let i = marker.Order
+            reached.[i] <- { reached.[i] with LayerOrder = Some marker.LayerOrder })
+    buildGroupedRuleIndexFromRules scrollbarMap (reached.ToArray())
+
 let private groupedRuleIndexCache =
     System.Collections.Generic.Dictionary<obj, (float * float * MediaEnvironment * int * int) * GroupedRuleIndex>(HashIdentity.Reference)
 
@@ -4080,6 +4184,95 @@ let private groupedRuleIndexFor (indexed: IndexedStylesheet) (viewportWidth: flo
                 groupedRuleIndexCache.Clear()
             groupedRuleIndexCache.[box indexed] <- (key, index)
             index)
+
+type private PreparedContainerRule = {
+    ItemIndex: int
+    Query: ParsedContainerQuery
+    Items: CssParser.StyleSheetItem list
+}
+
+type private ContainerIndexEntry = {
+    Prepared: PreparedContainerRule[]
+    mutable ViewportKey: float * float * MediaEnvironment * int * int
+    mutable LastContainers: ContainerInfo list
+    mutable LastIndex: GroupedRuleIndex
+    ByMask: System.Collections.Generic.Dictionary<string, GroupedRuleIndex>
+}
+
+let private containerRuleIndexCache =
+    System.Collections.Generic.Dictionary<obj, ContainerIndexEntry>(HashIdentity.Reference)
+
+/// Key-indexed index of matching @container rules for this stylesheet, viewport/media, and container stack.
+let private containerRuleIndexFor (indexed: IndexedStylesheet) (viewportWidth: float) (viewportHeight: float) (containers: ContainerInfo list) itemOrderStride ruleOrderStride : GroupedRuleIndex =
+    if containers.IsEmpty || indexed.ContainerRules.IsEmpty then emptyGroupedRuleIndex
+    else
+    let vpKey = (viewportWidth, viewportHeight, currentMediaEnvironment, itemOrderStride, ruleOrderStride)
+    let entry =
+        lock containerRuleIndexCache (fun () ->
+            match containerRuleIndexCache.TryGetValue (box indexed) with
+            | true, existing -> existing
+            | _ ->
+                let prep = ResizeArray<PreparedContainerRule>()
+                for item in indexed.ContainerRules do
+                    match item.Item with
+                    | CssParser.ContainerRule cr ->
+                        prep.Add { ItemIndex = item.ItemIndex; Query = parseContainerQueryOnce cr.Query; Items = cr.Items }
+                    | _ -> ()
+                let created = {
+                    Prepared = prep.ToArray()
+                    ViewportKey = vpKey
+                    LastContainers = []
+                    LastIndex = emptyGroupedRuleIndex
+                    ByMask = System.Collections.Generic.Dictionary<string, GroupedRuleIndex>(System.StringComparer.Ordinal)
+                }
+                if containerRuleIndexCache.Count >= 64 then containerRuleIndexCache.Clear()
+                containerRuleIndexCache.[box indexed] <- created
+                created)
+    if entry.Prepared.Length = 0 then emptyGroupedRuleIndex
+    else
+    lock entry (fun () ->
+        if entry.ViewportKey = vpKey && obj.ReferenceEquals(entry.LastContainers, containers) then
+            entry.LastIndex
+        else
+            if entry.ViewportKey <> vpKey then
+                entry.ByMask.Clear()
+                entry.ViewportKey <- vpKey
+                entry.LastContainers <- []
+            let matchedIndices = ResizeArray<int>()
+            for i = 0 to entry.Prepared.Length - 1 do
+                if evaluateParsedContainerQuery entry.Prepared.[i].Query containers then
+                    matchedIndices.Add i
+            if matchedIndices.Count = 0 then
+                entry.LastContainers <- containers
+                entry.LastIndex <- emptyGroupedRuleIndex
+                emptyGroupedRuleIndex
+            else
+                let sb = System.Text.StringBuilder(matchedIndices.Count * 3)
+                for j = 0 to matchedIndices.Count - 1 do
+                    if j > 0 then sb.Append(',') |> ignore
+                    sb.Append(matchedIndices.[j]) |> ignore
+                let maskKey = sb.ToString()
+                let idx =
+                    match entry.ByMask.TryGetValue maskKey with
+                    | true, cached -> cached
+                    | _ ->
+                        let rules = ResizeArray<GroupedRule>()
+                        for j = 0 to matchedIndices.Count - 1 do
+                            let p = entry.Prepared.[matchedIndices.[j]]
+                            let origin = originForRuleIndex indexed.UaRuleCount indexed.UserRuleCount p.ItemIndex
+                            let nested = flattenRules viewportWidth viewportHeight p.Items
+                            let mutable nestedIdx = 0
+                            for rule in nested do
+                                let orderBase = p.ItemIndex * itemOrderStride + nestedIdx * ruleOrderStride
+                                nestedIdx <- nestedIdx + 1
+                                rules.Add { Rule = rule; Origin = origin; OrderBase = orderBase; LayerOrder = None }
+                        let built = buildGroupedRuleIndexFromRules indexed.ScrollbarRules (rules.ToArray())
+                        if entry.ByMask.Count >= 128 then entry.ByMask.Clear()
+                        entry.ByMask.[maskKey] <- built
+                        built
+                entry.LastContainers <- containers
+                entry.LastIndex <- idx
+                idx)
 
 /// What collectLayeredIndexedDecls returns for an element with this id, classes, tag, attrs, and isRoot,
 /// trying only the grouped rules whose key selector it can match, in the same order.
@@ -4261,32 +4454,41 @@ let private matchElementArmsIndexedUsing trace (indexed: IndexedStylesheet) (ele
     if indexed.ElemUniversal.Length > 0 then
         evalArms "flat" indexed.ElemUniversal
 
+    // Grouped & container helper (identical key-bucketed lookup)
+    let evalGroupBuckets (source: string) (idx: GroupedRuleIndex) =
+        if idx.Rules.Length > 0 then
+            match elemId with
+            | Some id ->
+                match idx.ElemById.TryGetValue id with
+                | true, arms -> evalArms source arms
+                | _ -> ()
+            | None -> ()
+            match elemClassStr with
+            | Some cls when cls <> "" ->
+                for c in classTokens cls do
+                    match idx.ElemByClass.TryGetValue c with
+                    | true, arms -> evalArms source arms
+                    | _ -> ()
+            | _ -> ()
+            match idx.ElemByTag.TryGetValue elemTag with
+            | true, arms -> evalArms source arms
+            | _ -> ()
+            for attrName, _ in elemAttrs do
+                match idx.ElemByAttr.TryGetValue (attrName.ToLowerInvariant()) with
+                | true, arms -> evalArms source arms
+                | _ -> ()
+            if isRoot && idx.ElemByRoot.Length > 0 then
+                evalArms source idx.ElemByRoot
+            if idx.ElemUniversal.Length > 0 then
+                evalArms source idx.ElemUniversal
+
     // Grouped rules (@media / @supports / @layer)
     let grouped = groupedRuleIndexFor indexed viewportWidth viewportHeight itemOrderStride ruleOrderStride
-    match elemId with
-    | Some id ->
-        match grouped.ElemById.TryGetValue id with
-        | true, arms -> evalArms "group" arms
-        | _ -> ()
-    | None -> ()
-    match elemClassStr with
-    | Some cls when cls <> "" ->
-        for c in classTokens cls do
-            match grouped.ElemByClass.TryGetValue c with
-            | true, arms -> evalArms "group" arms
-            | _ -> ()
-    | _ -> ()
-    match grouped.ElemByTag.TryGetValue elemTag with
-    | true, arms -> evalArms "group" arms
-    | _ -> ()
-    for attrName, _ in elemAttrs do
-        match grouped.ElemByAttr.TryGetValue (attrName.ToLowerInvariant()) with
-        | true, arms -> evalArms "group" arms
-        | _ -> ()
-    if isRoot && grouped.ElemByRoot.Length > 0 then
-        evalArms "group" grouped.ElemByRoot
-    if grouped.ElemUniversal.Length > 0 then
-        evalArms "group" grouped.ElemUniversal
+    evalGroupBuckets "group" grouped
+
+    // Container rules (cached & key-indexed per container stack)
+    let containerIdx = containerRuleIndexFor indexed viewportWidth viewportHeight containers itemOrderStride ruleOrderStride
+    evalGroupBuckets "container" containerIdx
 
     // ::-webkit-scrollbar rules (only when sheet has any)
     if indexed.ScrollbarRules.Count > 0 then
@@ -4298,38 +4500,17 @@ let private matchElementArmsIndexedUsing trace (indexed: IndexedStylesheet) (ele
                 for d in scrollbarDeclarations origin (ir.RuleIndex * itemOrderStride) -1 predicate scrollbar do
                     out.Add d
             | _ -> ()
-        for i = 0 to grouped.ElemScrollbarRules.Length - 1 do
-            let g = grouped.ElemScrollbarRules.[i]
-            match indexed.ScrollbarRules.TryGetValue(box g.Rule) with
-            | true, scrollbar ->
-                let layerOrder = Option.defaultValue -1 g.LayerOrder
-                for d in scrollbarDeclarations g.Origin g.OrderBase layerOrder predicate scrollbar do
-                    out.Add d
-            | _ -> ()
-
-    // Process container rules (evaluated against ancestor container context)
-    if not containers.IsEmpty then
-        for indexedItem in indexed.ContainerRules do
-            match indexedItem.Item with
-            | CssParser.ContainerRule cr ->
-                if evaluateContainerQuery cr.Query containers then
-                    let nested = flattenRules viewportWidth viewportHeight cr.Items
-                    let mutable nestedIdx = 0
-                    for rule in nested do
-                        let origin = originForRuleIndex uaCount userCount indexedItem.ItemIndex
-                        let orderBase = indexedItem.ItemIndex * itemOrderStride + nestedIdx * ruleOrderStride
-                        nestedIdx <- nestedIdx + 1
-                        let matched = rule.Selectors |> List.tryFind predicate
-                        match matched with
-                        | Some sel -> appendDecl origin orderBase -1 (specificity sel) rule
-                        | None -> ()
-                        if indexed.ScrollbarRules.Count > 0 then
-                            match indexed.ScrollbarRules.TryGetValue(box rule) with
-                            | true, scrollbar ->
-                                for d in scrollbarDeclarations origin orderBase -1 predicate scrollbar do
-                                    out.Add d
-                            | _ -> ()
-            | _ -> ()
+        let addGroupedScrollbars (sbRules: GroupedRule[]) =
+            for i = 0 to sbRules.Length - 1 do
+                let g = sbRules.[i]
+                match indexed.ScrollbarRules.TryGetValue(box g.Rule) with
+                | true, scrollbar ->
+                    let layerOrder = Option.defaultValue -1 g.LayerOrder
+                    for d in scrollbarDeclarations g.Origin g.OrderBase layerOrder predicate scrollbar do
+                        out.Add d
+                | _ -> ()
+        addGroupedScrollbars grouped.ElemScrollbarRules
+        addGroupedScrollbars containerIdx.ElemScrollbarRules
 
     List.ofSeq out
 
@@ -4430,21 +4611,12 @@ let private matchRulesIndexedUsing trace declarations (universal: IndexedRule li
             collectRuleDecls "flat" (originForRuleIndex uaCount userCount ir.RuleIndex) (ir.RuleIndex * itemOrderStride) -1 ir.Rule)
         |> Seq.toList
 
-    // Process container rules (evaluated against ancestor container context)
+    // Process container rules (cached & key-indexed per container stack)
+    let containerIdx = containerRuleIndexFor indexed viewportWidth viewportHeight containers itemOrderStride ruleOrderStride
     let containerDecls =
-        if containers.IsEmpty then []
+        if containerIdx.Rules.Length = 0 then []
         else
-            indexed.ContainerRules
-            |> List.collect (fun indexedItem ->
-                match indexedItem.Item with
-                | CssParser.ContainerRule cr ->
-                    if evaluateContainerQuery cr.Query containers then
-                        flattenRules viewportWidth viewportHeight cr.Items
-                        |> List.mapi (fun nestedIdx rule -> indexedItem.ItemIndex, indexedItem.ItemIndex * itemOrderStride + nestedIdx * ruleOrderStride, rule)
-                    else []
-                | _ -> [])
-            |> List.collect (fun (itemIndex, orderBase, rule) ->
-                collectRuleDecls "container" (originForRuleIndex uaCount userCount itemIndex) orderBase -1 rule)
+            collectGroupedDeclsIndexed containerIdx elemId elemClasses elemTag elemAttrs isRoot (collectRuleDecls "container")
 
     normalDecls @ groupedDecls @ containerDecls
 
@@ -5284,78 +5456,57 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         // word-wrap is a legacy alias for overflow-wrap
         [{ decl with Property = "overflow-wrap" }]
     | "font" ->
-        // font shorthand: [style] [variant] [weight] [size]/[line-height] [family]
-        // e.g., "font: italic bold 16px/1.5 sans-serif" or "font: 14px Arial"
-        // Note: CSS tokenizer may produce "16px / 1.5FontName" (no space before font name)
+        // The slash is a CSS delimiter even without surrounding whitespace.
+        // Token boundaries also keep units, quoted families and calc() intact.
         match decl.Value with
         | Keyword value ->
             let results = ResizeArray<MatchedDecl>()
-            let parts = value.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList
-
-            let isNumericWeight (s: string) =
-                match System.Int32.TryParse(s) with
-                | (true, w) -> w >= 100 && w <= 900
+            let add prop v = results.Add({ decl with Property = prop; Value = v })
+            let rec skipSpace tokens =
+                match tokens with
+                | CvWhitespace :: rest -> skipSpace rest
+                | _ -> tokens
+            let family tokens =
+                match skipSpace tokens with
+                | [] -> false
+                | names ->
+                    add "font-family" (Keyword (serializeComponentValues names))
+                    true
+            let sizeAndFamily size rest =
+                add "font-size" (parseValueFromComponents [size])
+                match skipSpace rest with
+                | CvDelim "/" :: tail ->
+                    match skipSpace tail with
+                    | height :: names ->
+                        add "line-height" (parseValueFromComponents [height])
+                        family names
+                    | [] -> false
+                | names -> family names
+            let rec parseFontParts tokens =
+                match skipSpace tokens with
+                | CvIdent word :: rest ->
+                    match word.ToLowerInvariant() with
+                    | "normal" -> parseFontParts rest
+                    | "italic" | "oblique" ->
+                        add "font-style" (Keyword (word.ToLowerInvariant()))
+                        parseFontParts rest
+                    | "bold" | "bolder" | "lighter" ->
+                        add "font-weight" (Keyword (word.ToLowerInvariant()))
+                        parseFontParts rest
+                    | "small-caps" ->
+                        add "font-variant" (Keyword "small-caps")
+                        parseFontParts rest
+                    | "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large"
+                    | "xx-large" | "xxx-large" | "smaller" | "larger" ->
+                        sizeAndFamily (CvIdent (word.ToLowerInvariant())) rest
+                    | _ -> false
+                | CvNumber (weight, raw) :: rest when weight >= 1.0 && weight <= 1000.0 ->
+                    add "font-weight" (Keyword raw)
+                    parseFontParts rest
+                | ((CvDimension _ | CvPercentage _ | CvFunction _ | CvNumber (0.0, _)) as size) :: rest ->
+                    sizeAndFamily size rest
                 | _ -> false
-
-            // Extract leading number from a string like "1.5Georgia," -> ("1.5", "Georgia,")
-            let extractNumber (s: string) =
-                let mutable i = 0
-                while i < s.Length && (System.Char.IsDigit(s.[i]) || s.[i] = '.') do
-                    i <- i + 1
-                if i > 0 then
-                    (s.Substring(0, i), s.Substring(i))
-                else
-                    ("", s)
-
-            let rec parseFontParts (remaining: string list) =
-                match remaining with
-                | [] -> ()
-                | part :: rest ->
-                    let partLower = part.ToLower()
-                    // Check for font-style
-                    if List.contains partLower ["italic"; "oblique"] then
-                        results.Add({ decl with Property = "font-style"; Value = Keyword partLower })
-                        parseFontParts rest
-                    // Check for font-weight
-                    elif List.contains partLower ["bold"; "bolder"; "lighter"] then
-                        results.Add({ decl with Property = "font-weight"; Value = Keyword partLower })
-                        parseFontParts rest
-                    elif isNumericWeight part then
-                        results.Add({ decl with Property = "font-weight"; Value = Keyword part })
-                        parseFontParts rest
-                    // Check for size (starts with digit or .)
-                    elif partLower.Length > 0 && (System.Char.IsDigit(partLower.[0]) || partLower.[0] = '.') then
-                        results.Add({ decl with Property = "font-size"; Value = CssParser.parseValue part })
-                        // Check if next part is "/" followed by line-height (CSS tokenizer adds spaces)
-                        match rest with
-                        | "/" :: lineHeightPart :: familyRest ->
-                            // lineHeightPart may be "1.5" or "1.5FontName," (no space)
-                            // Extract the numeric part for line-height
-                            let (lhNum, lhRemainder) = extractNumber lineHeightPart
-                            if lhNum.Length > 0 then
-                                results.Add({ decl with Property = "line-height"; Value = CssParser.parseValue lhNum })
-                            // Build font-family from remainder + rest
-                            let familyParts =
-                                if lhRemainder.Length > 0 then lhRemainder :: familyRest
-                                else familyRest
-                            if not familyParts.IsEmpty then
-                                let family = String.concat " " familyParts
-                                results.Add({ decl with Property = "font-family"; Value = Keyword family })
-                        | _ ->
-                            // No line-height, rest is font-family
-                            if not rest.IsEmpty then
-                                let family = String.concat " " rest
-                                results.Add({ decl with Property = "font-family"; Value = Keyword family })
-                    // Skip "normal" (can be style, variant, or weight - default anyway)
-                    elif partLower = "normal" then
-                        parseFontParts rest
-                    // Otherwise assume it's start of font-family
-                    else
-                        let family = String.concat " " (part :: rest)
-                        results.Add({ decl with Property = "font-family"; Value = Keyword family })
-
-            parseFontParts parts
-            if results.Count > 0 then List.ofSeq results else [decl]
+            if parseFontParts (componentsOfText value) then List.ofSeq results else [decl]
         | _ -> [decl]
     | _ -> [decl]
 
@@ -6250,8 +6401,9 @@ let private normalizeRegisteredCustomValue (syntax: string) (value: Value) =
 let private registeredCustomFallback (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) name =
     match Map.tryFind name registrations with
     | Some reg when reg.Inherits ->
-        Map.tryFind name parentStyle |> Option.orElse reg.InitialValue
-    | Some reg -> reg.InitialValue
+        Map.tryFind name parentStyle
+        |> Option.orElse (reg.InitialValue |> Option.map (normalizeRegisteredCustomValue reg.Syntax))
+    | Some reg -> reg.InitialValue |> Option.map (normalizeRegisteredCustomValue reg.Syntax)
     | None -> None
 
 /// The base shared by every tag under this parent. Start with the persistent initial map
@@ -6265,8 +6417,10 @@ let private initialAndInheritedFromInitial (registrations: Map<string, CustomPro
     // Registered properties inherit only if requested; otherwise they start at initial-value.
     for KeyValue(name, reg) in registrations do
         match Map.tryFind name parentStyle, reg.InitialValue with
-        | Some pv, _ when reg.Inherits -> layer <- Map.add name pv layer
-        | _, Some iv -> layer <- Map.add name iv layer
+        | Some pv, _ when reg.Inherits ->
+            layer <- Map.add name (normalizeRegisteredCustomValue reg.Syntax pv) layer
+        | _, Some iv ->
+            layer <- Map.add name (normalizeRegisteredCustomValue reg.Syntax iv) layer
         | _ -> ()
     layer
 
@@ -6283,8 +6437,10 @@ let private initialAndInherited (registrations: Map<string, CustomPropertyRegist
     let mutable initialSeen = 0
     for KeyValue(prop, value) in parentStyle do
         if prop.StartsWith("--") then
-            // An unregistered custom property inherits; a registered one is set below.
-            if Map.containsKey prop registrations then layer <- Map.remove prop layer
+            // Inheriting registered custom properties stay as-is; non-inheriting ones reset below.
+            match Map.tryFind prop registrations with
+            | Some reg when not reg.Inherits -> layer <- Map.remove prop layer
+            | _ -> ()
         elif Set.contains prop inheritedProperties then
             if Map.containsKey prop initialValues then initialSeen <- initialSeen + 1
         else
@@ -6295,10 +6451,15 @@ let private initialAndInherited (registrations: Map<string, CustomPropertyRegist
             | None -> layer <- Map.remove prop layer
     if initialSeen <> initialValues.Count then initialAndInheritedFromInitial registrations parentStyle else
     for KeyValue(name, reg) in registrations do
-        match Map.tryFind name parentStyle, reg.InitialValue with
-        | Some pv, _ when reg.Inherits -> layer <- Map.add name pv layer
-        | _, Some iv -> layer <- Map.add name iv layer
-        | _ -> ()
+        if reg.Inherits then
+            if not (Map.containsKey name parentStyle) then
+                match reg.InitialValue with
+                | Some iv -> layer <- Map.add name (normalizeRegisteredCustomValue reg.Syntax iv) layer
+                | None -> ()
+        else
+            match reg.InitialValue with
+            | Some iv -> layer <- Map.add name (normalizeRegisteredCustomValue reg.Syntax iv) layer
+            | None -> ()
     layer
 
 let private uaDefaultsByTag = System.Collections.Generic.Dictionary<string, Map<string, Value>>()
@@ -6452,9 +6613,6 @@ let private recordDerivedInheritedLayer
                 | _ -> syncProp prop
             elif Set.contains prop inheritedProperties then
                 syncProp prop
-        if not registrations.IsEmpty then
-            for KeyValue(name, reg) in registrations do
-                if reg.Inherits then syncProp name
         syncProp "font-size"
         syncProp "line-height"
         syncProp "fill"
@@ -6467,9 +6625,8 @@ let private recordDerivedInheritedLayer
 
 /// The computed style an element starts from: initial values, under its tag's UA defaults,
 /// under what it inherits from `parentStyle`. Same precedence as adding them in that order.
-let private inheritedBase (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) (isHtml: bool) (tagName: string) : Map<string, Value> =
+let private inheritedBase (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) (layer: Map<string, Value>) (isHtml: bool) (tagName: string) : Map<string, Value> =
     let key = uaDefaultsKey isHtml tagName
-    let layer = inheritedLayerOf registrations parentStyle
     let baseKey = if parentStyle.Count >= initialValues.Count then box layer else box parentStyle
     let checkMissingInParent = parentStyle.Count < initialValues.Count
     lock inheritedBaseCache (fun () ->
@@ -6494,120 +6651,58 @@ let private inheritedBase (registrations: Map<string, CustomPropertyRegistration
             byTag.[key] <- b
             b)
 
-/// Apply inheritance and initial values
-let computeStyleWithRegistrations (ctx: Units.Context) (registrations: Map<string, CustomPropertyRegistration>) (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (tagName: string) (elem: Element option) : Map<string, Value> =
-    // Initial values, under the UA defaults of the tag (by namespace), under what the element inherits.
-    let mutable style = inheritedBase registrations parentStyle (hasHtmlUaDefaults elem) tagName
+let private formatCalcNumber (n: float) : string =
+    if System.Double.IsNaN n then "nan"
+    elif System.Double.IsInfinity n then (if n > 0.0 then "infinity" else "-infinity")
+    else sprintf "%g" n
 
-    // Apply presentational HTML attributes (lower priority than CSS)
-    match elem with
-    | Some e -> style <- applyPresentationalAttributes e style
-    | None -> ()
-
-    // Resolve a property to the inherited (parent) value, falling back to its initial.
-    let inheritValue prop s =
-        match Map.tryFind prop parentStyle with
-        | Some pv -> Map.add prop pv s
-        | None ->
-            match Map.tryFind prop initialValues with
-            | Some iv -> Map.add prop iv s
-            | None ->
-                match registeredCustomFallback registrations parentStyle prop with
-                | Some fallback -> Map.add prop fallback s
-                | None -> Map.remove prop s
-    // Reset a property to its initial value (or drop it if we have no initial recorded).
-    let initialValue prop s =
-        match Map.tryFind prop initialValues with
-        | Some iv -> Map.add prop iv s
-        | None ->
-            match Map.tryFind prop registrations with
-            | Some reg ->
-                match reg.InitialValue with
-                | Some iv -> Map.add prop iv s
-                | None -> Map.remove prop s
-            | None -> Map.remove prop s
-
-    let direction =
-        match Map.tryFind "direction" cascaded with
-        | Some (Keyword "rtl") -> "rtl"
-        | Some (Keyword "ltr") | Some (Keyword "initial") -> "ltr"
-        | _ ->
-            match Map.tryFind "direction" parentStyle with
-            | Some (Keyword "rtl") -> "rtl"
-            | _ -> "ltr"
-    let selectedPrefix = logicalCascadePrefix + direction + ":"
-    let cascaded =
-        cascaded |> Map.fold (fun acc prop value ->
-            if prop.StartsWith(selectedPrefix) then
-                Map.remove prop acc |> Map.add (prop.Substring(selectedPrefix.Length)) value
-            elif prop.StartsWith(logicalCascadePrefix) then Map.remove prop acc
-            else acc) cascaded
-
-    // Apply cascaded values (highest priority), resolving CSS-wide keywords (CSS Cascade §7.3).
-    // 'revert'/'revert-layer' are approximated by keeping the pre-author value (UA defaults +
-    // inheritance) already in `style`, since author rules are the only origin we cascade here.
-    for KeyValue(prop, value) in cascaded do
-        style <-
-            match value with
-            | Keyword "inherit" -> inheritValue prop style
-            | Keyword "initial" -> initialValue prop style
-            | Keyword "unset" ->
-                if Set.contains prop inheritedProperties || (prop.StartsWith("--") && Map.tryFind prop registrations |> Option.map (fun r -> r.Inherits) |> Option.defaultValue false) then inheritValue prop style
-                else initialValue prop style
-            | Keyword "revert" | Keyword "revert-layer" -> style
-            // A universal rule commonly redeclares the same custom properties on every
-            // descendant. Keep their inherited map paths when the declaration already won
-            // on the parent; a different token stream still replaces the inherited value.
-            | _ when prop.StartsWith("--", System.StringComparison.Ordinal) ->
-                match Map.tryFind prop style with
-                | Some inherited when obj.ReferenceEquals(inherited, value) -> style
-                | _ -> Map.add prop value style
-            | _ -> Map.add prop value style
-
-    // Registered custom properties are invalid at computed-value time if their
-    // assigned token stream does not match the descriptor syntax. Fall back to
-    // the inherited value (when registered as inheriting) or initial-value.
-    for KeyValue(name, reg) in registrations do
-        match Map.tryFind name style with
-        | Some value ->
-            let normalized = normalizeRegisteredCustomValue reg.Syntax value
-            if isRegisteredCustomValueValid ctx reg.Syntax normalized then
-                style <- Map.add name normalized style
-            else
-                match registeredCustomFallback registrations parentStyle name with
-                | Some fallback -> style <- Map.add name fallback style
-                | None -> style <- Map.remove name style
-        | _ ->
-            match registeredCustomFallback registrations parentStyle name with
-            | Some fallback -> style <- Map.add name fallback style
-            | None -> style <- Map.remove name style
-
-    // Resolve relative font-weight keywords (bolder/lighter) against the parent's
-    // computed weight (CSS Fonts §2.2.1 bucketed mapping). Store the resolved absolute
-    // number so it propagates correctly to descendants down the inheritance chain.
-    let weightNumber (v: Value option) =
-        match v with
-        | Some (Keyword "bold") -> 700
-        | Some (Keyword "normal") -> 400
-        | Some (Length (w, _)) -> int w
-        | Some (Keyword s) -> (match System.Int32.TryParse s with | true, n -> n | _ -> 400)
-        | _ -> 400
-    match Map.tryFind "font-weight" style with
-    | Some (Keyword "bolder") ->
-        let pw = weightNumber (Map.tryFind "font-weight" parentStyle)
-        let r = if pw < 400 then 400 elif pw < 600 then 700 else 900
-        style <- Map.add "font-weight" (Length (float r, "")) style
-    | Some (Keyword "lighter") ->
-        let pw = weightNumber (Map.tryFind "font-weight" parentStyle)
-        let r = if pw < 600 then 100 elif pw < 800 then 400 else 700
-        style <- Map.add "font-weight" (Length (float r, "")) style
-    | _ -> ()
-
-    style
-
-/// Apply inheritance and initial values
-let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (tagName: string) (elem: Element option) : Map<string, Value> =
-    computeStyleWithRegistrations Units.Context.defaults Map.empty cascaded parentStyle tagName elem
+let rec private calcExprToString (expr: CalcExpr) : string =
+    let wrapIfAddSub e =
+        match e with
+        | CalcAdd _ | CalcSub _ -> "(" + calcExprToString e + ")"
+        | _ -> calcExprToString e
+    let wrapIfBinOp e =
+        match e with
+        | CalcAdd _ | CalcSub _ | CalcMul _ | CalcDiv _ -> "(" + calcExprToString e + ")"
+        | _ -> calcExprToString e
+    match expr with
+    | CalcNum n -> formatCalcNumber n
+    | CalcLength (n, u) -> formatCalcNumber n + u
+    | CalcAdd (a, b) -> calcExprToString a + " + " + calcExprToString b
+    | CalcSub (a, b) -> calcExprToString a + " - " + wrapIfAddSub b
+    | CalcMul (a, b) -> wrapIfAddSub a + " * " + wrapIfAddSub b
+    | CalcDiv (a, b) -> wrapIfAddSub a + " / " + wrapIfBinOp b
+    | CalcMin args -> "min(" + (args |> List.map calcExprToString |> String.concat ", ") + ")"
+    | CalcMax args -> "max(" + (args |> List.map calcExprToString |> String.concat ", ") + ")"
+    | CalcClamp (lo, v, hi) -> sprintf "clamp(%s, %s, %s)" (calcExprToString lo) (calcExprToString v) (calcExprToString hi)
+    | CalcUnary (fn, arg) ->
+        let fnName =
+            match fn with
+            | CalcAbs -> "abs" | CalcSign -> "sign" | CalcSin -> "sin"
+            | CalcCos -> "cos" | CalcTan -> "tan" | CalcAsin -> "asin"
+            | CalcAcos -> "acos" | CalcAtan -> "atan" | CalcSqrt -> "sqrt"
+            | CalcExp -> "exp" | CalcLog -> "log"
+        fnName + "(" + calcExprToString arg + ")"
+    | CalcBinary (fn, a, b) ->
+        let fnName =
+            match fn with
+            | CalcPow -> "pow" | CalcMod -> "mod" | CalcRem -> "rem"
+            | CalcLogBase -> "log" | CalcAtan2 -> "atan2"
+        sprintf "%s(%s, %s)" fnName (calcExprToString a) (calcExprToString b)
+    | CalcVariadic (fn, args) ->
+        let fnName = match fn with CalcHypot -> "hypot"
+        fnName + "(" + (args |> List.map calcExprToString |> String.concat ", ") + ")"
+    | CalcRound (strategy, value, step) ->
+        let stratStr =
+            match strategy with
+            | RoundNearest -> "nearest"
+            | RoundUp -> "up"
+            | RoundDown -> "down"
+            | RoundToZero -> "to-zero"
+        match step with
+        | Some s -> sprintf "round(%s, %s, %s)" stratStr (calcExprToString value) (calcExprToString s)
+        | None when strategy = RoundNearest -> sprintf "round(%s)" (calcExprToString value)
+        | None -> sprintf "round(%s, %s)" stratStr (calcExprToString value)
 
 /// Convert a CSS Value to its string representation for var() substitution
 let rec valueToString (v: Value) : string =
@@ -6615,6 +6710,7 @@ let rec valueToString (v: Value) : string =
     | Keyword s -> s
     | CurrentColor -> "currentcolor"
     | Length (n, u) -> sprintf "%g%s" n u
+    | Calc expr -> "calc(" + calcExprToString expr + ")"
     | Color (r, g, b, a) -> if a < 255uy then sprintf "rgba(%d, %d, %d, %g)" r g b (float a / 255.0) else sprintf "rgb(%d, %d, %d)" r g b
     // A custom property from a style attribute is stored parsed: `--c: var(--d)` is Var, and it
     // substitutes as the reference it is, so the chain goes on (it was "unset": GitHub's frame
@@ -6693,11 +6789,11 @@ let rec private substituteTokens (computed: Map<string, Value>) (seen: Set<strin
 /// A value with its var() / light-dark() substituted, its url()s resolved against the sheet that
 /// declared it, its keywords normalized by `normalize`, and parsed. None when invalid at
 /// computed-value time.
-let rec private tryResolveValue (normalize: ComponentValue list -> ComponentValue list) (baseUrl: string option) (computed: Map<string, Value>) (v: Value) : Value option =
+let rec private tryResolveValueWithSeen (seen: Set<string>) (normalize: ComponentValue list -> ComponentValue list) (baseUrl: string option) (computed: Map<string, Value>) (v: Value) : Value option =
     match v with
-    | WithUrlBase (baseUrl, value) -> tryResolveValue normalize (Some baseUrl) computed value
+    | WithUrlBase (baseUrl, value) -> tryResolveValueWithSeen seen normalize (Some baseUrl) computed value
     | Unresolved tokens ->
-        substituteTokens computed Set.empty (Some (isDarkScheme computed)) tokens
+        substituteTokens computed seen (Some (isDarkScheme computed)) tokens
         |> Option.map (fun tokens ->
             let tokens =
                 match baseUrl with
@@ -6705,6 +6801,156 @@ let rec private tryResolveValue (normalize: ComponentValue list -> ComponentValu
                 | None -> tokens
             CssParser.parseValueFromComponents (normalize tokens))
     | other -> Some other
+
+let private tryResolveValue (normalize: ComponentValue list -> ComponentValue list) (baseUrl: string option) (computed: Map<string, Value>) (v: Value) : Value option =
+    tryResolveValueWithSeen Set.empty normalize baseUrl computed v
+
+/// Apply inheritance and initial values
+let private computeStyleFromLayer (ctx: Units.Context) (registrations: Map<string, CustomPropertyRegistration>) (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (layer: Map<string, Value>) (tagName: string) (elem: Element option) : Map<string, Value> =
+    // Initial values, under the UA defaults of the tag (by namespace), under what the element inherits.
+    let mutable style = inheritedBase registrations parentStyle layer (hasHtmlUaDefaults elem) tagName
+
+    // Apply presentational HTML attributes (lower priority than CSS)
+    match elem with
+    | Some e -> style <- applyPresentationalAttributes e style
+    | None -> ()
+
+    // Resolve a property to the inherited (parent) value, falling back to its initial.
+    let inheritValue prop s =
+        match Map.tryFind prop parentStyle with
+        | Some pv -> Map.add prop pv s
+        | None ->
+            match Map.tryFind prop initialValues with
+            | Some iv -> Map.add prop iv s
+            | None ->
+                match registeredCustomFallback registrations parentStyle prop with
+                | Some fallback -> Map.add prop fallback s
+                | None -> Map.remove prop s
+    // Reset a property to its initial value (or drop it if we have no initial recorded).
+    let initialValue prop s =
+        match Map.tryFind prop initialValues with
+        | Some iv -> Map.add prop iv s
+        | None ->
+            match Map.tryFind prop registrations with
+            | Some reg ->
+                match reg.InitialValue with
+                | Some iv -> Map.add prop iv s
+                | None -> Map.remove prop s
+            | None -> Map.remove prop s
+
+    let direction =
+        match Map.tryFind "direction" cascaded with
+        | Some (Keyword "rtl") -> "rtl"
+        | Some (Keyword "ltr") | Some (Keyword "initial") -> "ltr"
+        | _ ->
+            match Map.tryFind "direction" parentStyle with
+            | Some (Keyword "rtl") -> "rtl"
+            | _ -> "ltr"
+    let selectedPrefix = logicalCascadePrefix + direction + ":"
+    let cascaded =
+        cascaded |> Map.fold (fun acc prop value ->
+            if prop.StartsWith(selectedPrefix) then
+                Map.remove prop acc |> Map.add (prop.Substring(selectedPrefix.Length)) value
+            elif prop.StartsWith(logicalCascadePrefix) then Map.remove prop acc
+            else acc) cascaded
+
+    // Apply cascaded values (highest priority), resolving CSS-wide keywords (CSS Cascade §7.3).
+    // 'revert'/'revert-layer' are approximated by keeping the pre-author value (UA defaults +
+    // inheritance) already in `style`, since author rules are the only origin we cascade here.
+    for KeyValue(prop, value) in cascaded do
+        style <-
+            match value with
+            | Keyword "inherit" -> inheritValue prop style
+            | Keyword "initial" -> initialValue prop style
+            | Keyword "unset" ->
+                if Set.contains prop inheritedProperties || (prop.StartsWith("--") && Map.tryFind prop registrations |> Option.map (fun r -> r.Inherits) |> Option.defaultValue false) then inheritValue prop style
+                else initialValue prop style
+            | Keyword "revert" | Keyword "revert-layer" -> style
+            // A universal rule commonly redeclares the same custom properties on every
+            // descendant. Keep their inherited map paths when the declaration already won
+            // on the parent; a different token stream still replaces the inherited value.
+            | _ when prop.StartsWith("--", System.StringComparison.Ordinal) ->
+                match Map.tryFind prop style with
+                | Some inherited when obj.ReferenceEquals(inherited, value) -> style
+                | _ -> Map.add prop value style
+            | _ -> Map.add prop value style
+
+    // Registered custom properties are invalid at computed-value time if their
+    // assigned token stream does not match the descriptor syntax. Fall back to
+    // the inherited value (when registered as inheriting) or initial-value.
+    if not registrations.IsEmpty then
+        let hasSubstText (s: string) =
+            s.IndexOf("var(", System.StringComparison.OrdinalIgnoreCase) >= 0
+            || s.IndexOf("light-dark(", System.StringComparison.OrdinalIgnoreCase) >= 0
+        let isUnresolvedValue = function
+            | Unresolved _ | WithUrlBase (_, Unresolved _) -> true
+            | Keyword s -> hasSubstText s
+            | WithUrlBase (_, Keyword s) -> hasSubstText s
+            | _ -> false
+        let toResolvableValue = function
+            | Keyword s when hasSubstText s ->
+                Unresolved (CssParser.tokenize s |> CssParser.parseComponentValues)
+            | WithUrlBase (baseUrl, Keyword s) when hasSubstText s ->
+                WithUrlBase (baseUrl, Unresolved (CssParser.tokenize s |> CssParser.parseComponentValues))
+            | v -> v
+        let validatePass wantUnresolved =
+            for KeyValue(name, _) in cascaded do
+                if name.StartsWith("--", System.StringComparison.Ordinal) then
+                    match Map.tryFind name registrations, Map.tryFind name style with
+                    | Some reg, Some value when isUnresolvedValue value = wantUnresolved ->
+                        let resolvedOpt =
+                            if wantUnresolved then
+                                tryResolveValueWithSeen (Set.singleton name) id None style (toResolvableValue value)
+                            else
+                                Some value
+                        let isValid, finalValue =
+                            match resolvedOpt with
+                            | Some resolved ->
+                                let normalized = normalizeRegisteredCustomValue reg.Syntax resolved
+                                isRegisteredCustomValueValid ctx reg.Syntax normalized, normalized
+                            | None -> false, value
+                        if isValid then
+                            if not (obj.ReferenceEquals(finalValue, value)) && finalValue <> value then
+                                style <- Map.add name finalValue style
+                        else
+                            match registeredCustomFallback registrations parentStyle name with
+                            | Some fallback ->
+                                if not (obj.ReferenceEquals(fallback, value)) && fallback <> value then
+                                    style <- Map.add name fallback style
+                            | None -> style <- Map.remove name style
+                    | _ -> ()
+        validatePass false
+        validatePass true
+
+    // Resolve relative font-weight keywords (bolder/lighter) against the parent's
+    // computed weight (CSS Fonts §2.2.1 bucketed mapping). Store the resolved absolute
+    // number so it propagates correctly to descendants down the inheritance chain.
+    let weightNumber (v: Value option) =
+        match v with
+        | Some (Keyword "bold") -> 700
+        | Some (Keyword "normal") -> 400
+        | Some (Length (w, _)) -> int w
+        | Some (Keyword s) -> (match System.Int32.TryParse s with | true, n -> n | _ -> 400)
+        | _ -> 400
+    match Map.tryFind "font-weight" style with
+    | Some (Keyword "bolder") ->
+        let pw = weightNumber (Map.tryFind "font-weight" parentStyle)
+        let r = if pw < 400 then 400 elif pw < 600 then 700 else 900
+        style <- Map.add "font-weight" (Length (float r, "")) style
+    | Some (Keyword "lighter") ->
+        let pw = weightNumber (Map.tryFind "font-weight" parentStyle)
+        let r = if pw < 600 then 100 elif pw < 800 then 400 else 700
+        style <- Map.add "font-weight" (Length (float r, "")) style
+    | _ -> ()
+
+    style
+
+/// Apply inheritance and initial values
+let computeStyleWithRegistrations ctx registrations cascaded parentStyle tagName elem =
+    computeStyleFromLayer ctx registrations cascaded parentStyle (inheritedLayerOf registrations parentStyle) tagName elem
+
+let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (tagName: string) (elem: Element option) : Map<string, Value> =
+    computeStyleWithRegistrations Units.Context.defaults Map.empty cascaded parentStyle tagName elem
 
 /// A value with var() substituted (keywords as the custom property wrote them).
 let resolveVar (computed: Map<string, Value>) (v: Value) : Value =
@@ -6771,7 +7017,11 @@ let rec private parseGridTrack (t: string) : Style.GridTrackSize =
         | (true, v) -> Style.GridPercent v
         | _ -> Style.GridAuto
     else
-        Style.GridAuto
+        // Unitless zero is a fixed length, including inside minmax() and repeat().
+        // An auto minimum would reserve room for the item's unbreakable content.
+        match System.Double.TryParse(t, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+        | true, 0.0 -> Style.GridPx 0.0
+        | _ -> Style.GridAuto
 
 let private gridWhitespace c =
     c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\u000C'
@@ -7146,6 +7396,7 @@ let private contentValue value =
         | "normal" -> Some Style.ContentNormal
         | "open-quote" -> Some Style.ContentOpenQuote
         | "close-quote" -> Some Style.ContentCloseQuote
+        | "unset" | "initial" | "inherit" | "revert" | "revert-layer" -> None
         | _ when s.StartsWith("\"") && s.EndsWith("\"") ->
             Some (Style.ContentString (s.Substring(1, s.Length - 2)))
         | _ when s.StartsWith("'") && s.EndsWith("'") ->
@@ -7601,31 +7852,38 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         MaxHeight = maxHeight
     }
 
-    let parseBackgroundSizeComponent (s: string) =
-        let s = s.Trim()
-        if s = "auto" then Some Style.SizeAuto
-        elif s.EndsWith("%") then
-            match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-            | true, pct -> Some (Style.SizePercent pct)
-            | _ -> None
-        else
-            match parseLength (Keyword s) with
-            | Some px -> Some (Style.SizePx px)
-            | None -> None
-
-    let parseBackgroundSizeValue (p: string) : Style.BackgroundSizeValue option =
-        match p.Trim() with
-        | "cover" | "contain" -> None
-        | "auto" -> Some { Width = Style.SizeAuto; Height = Style.SizeAuto }
-        | s ->
-            let toks = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
-            if toks.Length >= 2 then
-                match parseBackgroundSizeComponent toks.[0], parseBackgroundSizeComponent toks.[1] with
-                | Some w, Some h -> Some { Width = w; Height = h }
+    let parseBackgroundSizeComponent value =
+        match value with
+        | Keyword "auto" -> Some Style.SizeAuto
+        | Length (pct, "%") -> Some (Style.SizePercent pct)
+        | Length _ -> Units.resolve selfCtx value |> Option.map Style.SizePx
+        | Calc expr ->
+            match Units.deferCalcPercentage selfCtx expr with
+            | Some deferred -> Some (Style.SizeCalc deferred)
+            | None ->
+                match Units.evalCalcTyped selfCtx expr with
+                | Some (px, Units.CalcLengthPercentageValue) -> Some (Style.SizePx (max 0.0 px))
                 | _ -> None
-            elif toks.Length = 1 then
-                parseBackgroundSizeComponent toks.[0] |> Option.map (fun w -> { Width = w; Height = Style.SizeAuto })
-            else None
+        | _ -> None
+
+    let singleBackgroundSize value =
+        parseBackgroundSizeComponent value
+        |> Option.map (fun width -> Style.ExplicitSize(width, Style.SizeAuto))
+
+    let parseBackgroundSize (layer: string) =
+        match layer.Trim() with
+        | "cover" -> Some Style.Cover
+        | "contain" -> Some Style.Contain
+        | "auto" -> Some Style.AutoSize
+        | text ->
+            match splitTopLevelWhitespace text with
+            | [width] -> singleBackgroundSize (CssParser.parseValue width)
+            | [width; height] ->
+                let componentOf token = parseBackgroundSizeComponent (CssParser.parseValue token)
+                match componentOf width, componentOf height with
+                | Some w, Some h -> Some (Style.ExplicitSize(w, h))
+                | _ -> None
+            | _ -> None
 
     let parseBackgroundBoxKeyword (s: string) : Style.BackgroundClip option =
         match s.Trim() with
@@ -7639,7 +7897,14 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     let backgroundValue = match image with Some _ -> image | None -> get "background"
     let urls = match image with Some (Keyword s) -> extractAllUrls s | _ -> []
     let borderImage, borderSource = get "border-image", get "border-image-source"
-    let bgSize, bgRepeat = get "background-size", get "background-repeat"
+    let bgRepeat = get "background-repeat"
+    // Keep keywords and explicit sizes in the same list so layer indices stay aligned.
+    let backgroundSizes =
+        match get "background-size" with
+        | Some (Keyword "auto") -> [Style.AutoSize]
+        | Some (Keyword s) -> splitTopLevelCommas s |> List.choose parseBackgroundSize
+        | Some value -> singleBackgroundSize value |> Option.toList
+        | None -> []
     let positionValues =
         match get "background-position" with
         | Some (Keyword s) -> parseBackgroundPositionValues s
@@ -7896,57 +8161,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Gradients gs) -> gs |> List.map convertLayer
             | Some (Gradient g) -> [convertLayer g]
             | _ -> []
-        BackgroundSize =
-            match bgSize with
-            | Some (Keyword "cover") -> Some Style.Cover
-            | Some (Keyword "contain") -> Some Style.Contain
-            | Some (Keyword "auto") -> Some Style.AutoSize
-            | Some (Keyword sizeStr) ->
-                // Parse "100px 200px" or "50% auto"
-                let parts = sizeStr.Split(' ')
-                if parts.Length >= 2 then
-                    let w = parseLength (Keyword parts.[0])
-                    let h = parseLength (Keyword parts.[1])
-                    Some (Style.ExplicitSize(w, h))
-                else
-                    // Single value like "10px" as keyword string
-                    let w = parseLength (Keyword sizeStr)
-                    match w with
-                    | Some _ -> Some (Style.ExplicitSize(w, None))
-                    | None -> None
-            | Some (Length _ as len) ->
-                // Single length value e.g. background-size: 10px
-                let w = parseLength len
-                match w with
-                | Some _ -> Some (Style.ExplicitSize(w, None))
-                | None -> None
-            | _ -> None
-        BackgroundSizes =
-            // Per-layer sizes (comma-separated). Size values contain no commas, so a plain split is safe.
-            let parseOneSize (p: string) : Style.BackgroundSize option =
-                match p.Trim() with
-                | "cover" -> Some Style.Cover
-                | "contain" -> Some Style.Contain
-                | "auto" -> Some Style.AutoSize
-                | s ->
-                    let toks = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
-                    if toks.Length >= 2 then Some (Style.ExplicitSize(parseLength (Keyword toks.[0]), parseLength (Keyword toks.[1])))
-                    elif toks.Length = 1 then (match parseLength (Keyword toks.[0]) with Some _ as w -> Some (Style.ExplicitSize(w, None)) | None -> None)
-                    else None
-            match bgSize with
-            | Some (Keyword s) -> s.Split(',') |> Array.choose parseOneSize |> Array.toList
-            | _ -> []
-        BackgroundSizeValues =
-            match bgSize with
-            | Some (Keyword s) -> s.Split(',') |> Array.choose parseBackgroundSizeValue |> Array.toList
-            | Some (Length (n, u)) ->
-                parseBackgroundSizeValue (sprintf "%g%s" n u) |> Option.toList
-            | _ -> []
-        BackgroundSizeValue =
-            match bgSize with
-            | Some (Keyword s) -> s.Split(',') |> Array.tryHead |> Option.bind parseBackgroundSizeValue
-            | Some (Length (n, u)) -> parseBackgroundSizeValue (sprintf "%g%s" n u)
-            | _ -> None
+        BackgroundSize = List.tryHead backgroundSizes
+        BackgroundSizes = backgroundSizes
         BackgroundRepeats =
             let parseOneRepeat (p: string) : Style.BackgroundRepeat option =
                 match p.Trim() with
@@ -9078,12 +9294,19 @@ let canonicalizeLineHeight (ctx: Units.Context) (computed: Map<string, Value>) :
     | None -> computed
     | Some raw ->
         let lh = match raw with
+                 | Unresolved _ | WithUrlBase _ -> resolveVarFor "line-height" computed raw
                  | Keyword s -> CssParser.parseValue s
                  | other -> other
         match lh with
         | Keyword _ -> computed                 // normal / unrecognized — keep
         | Length (_, "") -> computed            // unitless factor — keep
         | Length (_, "px") -> computed          // already absolute
+        | Calc expr ->
+            let fs = resolveFontSizePx ctx (Map.tryFind "font-size" computed |> Option.map (resolveVar computed))
+            match Units.evalCalcTypedWithPercentageBase (Some fs) { ctx with FontSize = fs } expr with
+            | Some (v, Units.CalcNumberValue) -> Map.add "line-height" (Length (v, "")) computed
+            | Some (px, Units.CalcLengthPercentageValue) -> Map.add "line-height" (Length (px, "px")) computed
+            | _ -> computed
         | _ ->
             // Element's own font-size (em in font-size is vs parent = ctx.FontSize).
             let fs = resolveFontSizePx ctx (Map.tryFind "font-size" computed |> Option.map (resolveVar computed))
@@ -9215,16 +9438,42 @@ type private PseudoElementIndex = {
     ByAttr: System.Collections.Generic.Dictionary<string, PseudoCandidateRule[]>
     ByRoot: PseudoCandidateRule[]
     Universal: PseudoCandidateRule[]
+    HasContentUniversal: bool
+    HasContentAttr: bool
+    HasContentRoot: bool
+    HasByAttr: bool
 }
 
 let private pseudoElementIndexCache =
     System.Collections.Generic.Dictionary<obj, ((CssParser.PseudoElement * float * float * MediaEnvironment) * PseudoElementIndex) list>(HashIdentity.Reference)
 
+let mutable private pseudoBeforeL1 : (obj * float * float * int * PseudoElementIndex) option = None
+let mutable private pseudoAfterL1 : (obj * float * float * int * PseudoElementIndex) option = None
+
 /// Pre-filtered index of ONLY the rules touching `pseudoElem` (top-level and grouped alike),
 /// plus a subject index restricted to rules that declare `content`.
 let private pseudoElementIndexFor (indexed: IndexedStylesheet) (pseudoElem: CssParser.PseudoElement) (viewportWidth: float) (viewportHeight: float) =
+    let envVer = mediaEnvironmentVersion
+    let l1Hit =
+        match pseudoElem with
+        | CssParser.Before ->
+            match pseudoBeforeL1 with
+            | Some (idxObj, vw, vh, ev, pIdx)
+                when obj.ReferenceEquals(idxObj, box indexed) && vw = viewportWidth && vh = viewportHeight && ev = envVer ->
+                Some pIdx
+            | _ -> None
+        | CssParser.After ->
+            match pseudoAfterL1 with
+            | Some (idxObj, vw, vh, ev, pIdx)
+                when obj.ReferenceEquals(idxObj, box indexed) && vw = viewportWidth && vh = viewportHeight && ev = envVer ->
+                Some pIdx
+            | _ -> None
+        | _ -> None
+    match l1Hit with
+    | Some pIdx -> pIdx
+    | None ->
     let key = (pseudoElem, viewportWidth, viewportHeight, currentMediaEnvironment)
-    lock pseudoElementIndexCache (fun () ->
+    let index = lock pseudoElementIndexCache (fun () ->
         let built =
             match pseudoElementIndexCache.TryGetValue (box indexed) with
             | true, built -> built
@@ -9295,8 +9544,16 @@ let private pseudoElementIndexFor (indexed: IndexedStylesheet) (pseudoElem: CssP
                 let g = grouped.Rules.[grouped.PseudoPositions.[i]]
                 visitRule g.OrderBase (Option.defaultValue -1 g.LayerOrder) g.Rule
             let contentSubjects = System.Collections.Generic.Dictionary<SelectorKey, CssParser.Selector[]>()
+            let mutable hasContentUniversal = false
+            let mutable hasContentAttr = false
+            let mutable hasContentRoot = false
             for KeyValue(sk, ra) in contentByKey do
                 contentSubjects.[sk] <- ra.ToArray()
+                match sk with
+                | UniversalKey -> hasContentUniversal <- true
+                | AttrKey _ -> hasContentAttr <- true
+                | RootKey -> hasContentRoot <- true
+                | _ -> ()
             let index = {
                 ContentSubjects = contentSubjects
                 ById = toDict byIdRa
@@ -9305,11 +9562,20 @@ let private pseudoElementIndexFor (indexed: IndexedStylesheet) (pseudoElem: CssP
                 ByAttr = toDict byAttrRa
                 ByRoot = byRootRa.ToArray()
                 Universal = universalRa.ToArray()
+                HasContentUniversal = hasContentUniversal
+                HasContentAttr = hasContentAttr
+                HasContentRoot = hasContentRoot
+                HasByAttr = byAttrRa.Count > 0
             }
             if pseudoElementIndexCache.Count >= 64 && not (pseudoElementIndexCache.ContainsKey(box indexed)) then
                 pseudoElementIndexCache.Clear()
             pseudoElementIndexCache.[box indexed] <- (key, index) :: List.truncate 7 built
             index)
+    match pseudoElem with
+    | CssParser.Before -> pseudoBeforeL1 <- Some (box indexed, viewportWidth, viewportHeight, envVer, index)
+    | CssParser.After -> pseudoAfterL1 <- Some (box indexed, viewportWidth, viewportHeight, envVer, index)
+    | _ -> ()
+    index
 
 /// The style of an element's ::backdrop (CSS Position 4 §2.1: the box under an element in the
 /// top layer). Unlike ::before and ::after it needs no `content`, and it inherits from nothing
@@ -9352,7 +9618,16 @@ let private pseudoElementDeclsIndexed (requireContent: bool) (ctx: Units.Context
         | _ -> []
     let elemId = htmlAttr "id" elem
     let elemClassStr = htmlAttr "class" elem
-    let elemTag = (Dom.Node.tagName elem).ToLowerInvariant()
+    let classes =
+        match elemClassStr with
+        | Some cls when cls <> "" -> classTokens cls
+        | _ -> [||]
+    let rawTag = Dom.Node.tagName elem
+    let mutable tagUpper = false
+    for i = 0 to rawTag.Length - 1 do
+        let c = rawTag.[i]
+        if c >= 'A' && c <= 'Z' then tagUpper <- true
+    let elemTag = if tagUpper then rawTag.ToLowerInvariant() else rawTag
     let isRoot = elemTag = "html"
     let hasContentForKey sk =
         match pIdx.ContentSubjects.TryGetValue sk with
@@ -9366,15 +9641,13 @@ let private pseudoElementDeclsIndexed (requireContent: bool) (ctx: Units.Context
         | _ -> false
     let canHaveContent =
         not requireContent ||
-        (not (pIdx.ContentSubjects.Count = 0) &&
-         (hasContentForKey UniversalKey
+        (pIdx.ContentSubjects.Count > 0 &&
+         ((pIdx.HasContentUniversal && hasContentForKey UniversalKey)
           || hasContentForKey (TagKey elemTag)
-          || (isRoot && hasContentForKey RootKey)
+          || (isRoot && pIdx.HasContentRoot && hasContentForKey RootKey)
           || (match elemId with Some id -> hasContentForKey (IdKey id) | None -> false)
-          || (match elemClassStr with
-              | Some cls when cls <> "" -> classTokens cls |> Array.exists (fun c -> hasContentForKey (ClassKey c))
-              | _ -> false)
-          || (elemAttrs |> List.exists (fun (k, _) -> hasContentForKey (AttrKey (k.ToLowerInvariant()))))))
+          || (classes.Length > 0 && (classes |> Array.exists (fun c -> hasContentForKey (ClassKey c))))
+          || (pIdx.HasContentAttr && (elemAttrs |> List.exists (fun (k, _) -> hasContentForKey (AttrKey (k.ToLowerInvariant())))))))
     if not canHaveContent then None else
     let seenOrders = System.Collections.Generic.HashSet<int>()
     let out = ResizeArray<MatchedDecl>()
@@ -9398,20 +9671,19 @@ let private pseudoElementDeclsIndexed (requireContent: bool) (ctx: Units.Context
         | true, bucket -> evalBucket bucket
         | _ -> ()
     | None -> ()
-    match elemClassStr with
-    | Some cls when cls <> "" ->
-        for c in classTokens cls do
-            match pIdx.ByClass.TryGetValue c with
+    if classes.Length > 0 then
+        for i = 0 to classes.Length - 1 do
+            match pIdx.ByClass.TryGetValue classes.[i] with
             | true, bucket -> evalBucket bucket
             | _ -> ()
-    | _ -> ()
     match pIdx.ByTag.TryGetValue elemTag with
     | true, bucket -> evalBucket bucket
     | _ -> ()
-    for attrName, _ in elemAttrs do
-        match pIdx.ByAttr.TryGetValue (attrName.ToLowerInvariant()) with
-        | true, bucket -> evalBucket bucket
-        | _ -> ()
+    if pIdx.HasByAttr then
+        for attrName, _ in elemAttrs do
+            match pIdx.ByAttr.TryGetValue (attrName.ToLowerInvariant()) with
+            | true, bucket -> evalBucket bucket
+            | _ -> ()
     if isRoot && pIdx.ByRoot.Length > 0 then
         evalBucket pIdx.ByRoot
     if pIdx.Universal.Length > 0 then
@@ -9420,16 +9692,77 @@ let private pseudoElementDeclsIndexed (requireContent: bool) (ctx: Units.Context
     elif out.Count = 0 then None
     else Some (List.ofSeq out)
 
+type private PseudoStyleCacheEntry = {
+    Indexed: obj
+    Pseudo: CssParser.PseudoElement
+    ParentMap: Map<string, Value>
+    UsesFullParent: bool
+    Ctx: Units.Context
+    Decls: MatchedDecl list
+    Result: (Style.Style * Map<string, Value>) option
+}
+
+let private pseudoStyleCache =
+    System.Collections.Generic.Dictionary<int, PseudoStyleCacheEntry list>()
+
 let computePseudoElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) (matchesSubject: Selector -> bool) : (Style.Style * Map<string, Value>) option =
     match pseudoElementDeclsIndexed true ctx indexed elem pseudoElem matchesSubject with
     | None -> None
     | Some pseudoDecls ->
-        let cascaded = cascadeExpanded pseudoDecls
-        let computed = computeStyle cascaded parentComputed "span" None |> resolvePendingShorthands parentComputed
-        let style = valueToStyle ctx computed
-        match style.Content with
-        | Some Style.ContentNone | None -> None
-        | Some _ -> Some (style, computed)
+        let usesFullParent =
+            pseudoDecls |> List.exists (fun d ->
+                match d.Value with
+                | Keyword "inherit" | Keyword "unset" | Keyword "revert" -> true
+                | _ -> false)
+        let parentKey =
+            if usesFullParent then parentComputed
+            else inheritedLayerOf indexed.CustomProperties parentComputed
+        let firstOrder = match pseudoDecls with d :: _ -> d.Order | [] -> 0
+        let h =
+            ((((((System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(box indexed) * 397)
+                 ^^^ hash pseudoElem) * 397)
+               ^^^ System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(box parentKey)) * 397)
+             ^^^ (pseudoDecls.Length * 131 + firstOrder)) * 397
+            ^^^ contextHash ctx
+        let cached =
+            lock pseudoStyleCache (fun () ->
+                match pseudoStyleCache.TryGetValue h with
+                | true, entries ->
+                    entries
+                    |> List.tryFind (fun e ->
+                        obj.ReferenceEquals(e.Indexed, box indexed)
+                        && e.Pseudo = pseudoElem
+                        && e.UsesFullParent = usesFullParent
+                        && obj.ReferenceEquals(e.ParentMap, parentKey)
+                        && e.Ctx = ctx
+                        && e.Decls = pseudoDecls)
+                    |> Option.map (fun e -> e.Result)
+                | _ -> None)
+        match cached with
+        | Some res -> res
+        | None ->
+            let cascaded = cascadeExpanded pseudoDecls
+            let computed = computeStyle cascaded parentComputed "span" None |> resolvePendingShorthands parentComputed
+            let style = valueToStyle ctx computed
+            let res =
+                match style.Content with
+                | Some Style.ContentNone | None -> None
+                | Some _ -> Some (style, computed)
+            let entry = {
+                Indexed = box indexed
+                Pseudo = pseudoElem
+                ParentMap = parentKey
+                UsesFullParent = usesFullParent
+                Ctx = ctx
+                Decls = pseudoDecls
+                Result = res
+            }
+            lock pseudoStyleCache (fun () ->
+                if pseudoStyleCache.Count >= 2048 && not (pseudoStyleCache.ContainsKey h) then
+                    pseudoStyleCache.Clear()
+                let existing = match pseudoStyleCache.TryGetValue h with true, l -> l | _ -> []
+                pseudoStyleCache.[h] <- entry :: List.truncate 7 existing)
+            res
 
 /// The color ::placeholder rules give an input's or textarea's placeholder (CSS Pseudo 4 §4.2;
 /// it inherits from the element), or None when no rule declares one.
@@ -9536,8 +9869,7 @@ let resolveCascadedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (ele
         if not hasPresentational then
             ch <- ((ch * 397) ^^^ hash prop) * 397 ^^^ fastValueHash value
     let parentLayer, parentReadsBox, parentReadsViewport =
-        if parentComputed.IsEmpty then (parentComputed, false, false)
-        else inheritedLayerInfo indexed.CustomProperties parentComputed
+        inheritedLayerInfo indexed.CustomProperties parentComputed
     let needsFullParent = readsNonInherited
     let keyParent = if needsFullParent then parentComputed else parentLayer
     let readsBoxContext = readsBoxContext || hasPresentational || needsFullParent || parentReadsBox
@@ -9555,7 +9887,7 @@ let resolveCascadedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (ele
                 QueryContainerHeight = if readsBoxContext then ctx.QueryContainerHeight else None }
     let computeShared () =
         let computed =
-            computeStyleWithRegistrations effectiveCtx indexed.CustomProperties cascaded parentComputed tagName (Some elem)
+            computeStyleFromLayer effectiveCtx indexed.CustomProperties cascaded parentComputed parentLayer tagName (Some elem)
             |> resolvePendingShorthandsFor cascaded parentComputed |> canonicalizeFontSize effectiveCtx |> canonicalizeLineHeight effectiveCtx
         let (shared, style) = internComputedStyle cache effectiveCtx computed
         if not hasPresentational && not hasPending && not parentComputed.IsEmpty then

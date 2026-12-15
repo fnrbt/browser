@@ -107,7 +107,7 @@ type ScrollbarProbeState = private {
 type Document = {
     Host: Host
     mutable Url: string
-    /// Native Location components 2..9 for this exact Url. Allocated on first use.
+    /// Location components 2..10 for this exact Url. Allocated on first use.
     mutable LocationParts: string option array option
     /// A fragment link changed Url during input: the window gets popstate and hashchange.
     mutable HashChanged: bool
@@ -140,6 +140,8 @@ type Document = {
     mutable StyleCacheSheet: CssParser.StyleSheet option
     mutable CachedCascades: (CssParser.StyleSheet * float * float * Cascade.MediaEnvironment * int * Dictionary<int, Map<string, CssParser.Value>>) option
     TextPrepCache: IncrementalLayout.TextPreparationCache
+    FlexMeasurements: Dictionary<int, IncrementalLayout.FlexMeasurement>
+    FlexFinalMemo: Dictionary<int, IncrementalLayout.FlexFinalEntry list>
     /// Full-width probe preceding the last classic-scrollbar pass, paired with the
     /// published narrow cache. Never resurrect a probe after external cache eviction.
     mutable ScrollbarProbe: ScrollbarProbeState option
@@ -198,6 +200,7 @@ type Document = {
     /// resolves them and hands the entries back after each module script).
     ResolvedModules: ResizeArray<ImportMap.ResolvedRecord>
     StyleSources: Dictionary<string, Result<string * string, string>>
+    SettledStyleLinks: Dictionary<int, string>
     IframeDescendants: Dictionary<string, Map<string, Result<ResourceStore.IframeDocument, string>>>
     /// The keys of the web font faces registered (Cascade.WebFontLoad.Key).
     RegisteredFonts: HashSet<string>
@@ -221,6 +224,8 @@ type Document = {
 let private clearLayoutCache (doc: Document) =
     doc.Cache <- Map.empty
     doc.CacheContents <- Map.empty
+    doc.FlexMeasurements.Clear()
+    doc.FlexFinalMemo.Clear()
     doc.ScrollbarProbe <- None
     doc.SelectiveImageUnsafe <- false
 
@@ -228,6 +233,8 @@ let private evictNode (doc: Document) id =
     let published = doc.Cache
     doc.Cache <- Map.remove id published
     doc.CacheContents <- Map.remove id doc.CacheContents
+    doc.FlexMeasurements.Remove id |> ignore
+    doc.FlexFinalMemo.Remove id |> ignore
     // Evict the same node at both widths, without discarding the probe's valid siblings.
     match doc.ScrollbarProbe with
     | Some state when obj.ReferenceEquals(state.Published, published) ->
@@ -520,6 +527,34 @@ let invalidateLayout (doc: Document) (node: DomNode) =
         doc.LastStyleRead <- None
         doc.Layout <- None
 
+let private setFragmentTarget (doc: Document) (target: DomNode option) =
+    let hooks = doc.Factory.hooks
+    let previous = hooks.fragmentTarget
+    if not (obj.ReferenceEquals(previous, target)) then
+        hooks.fragmentTarget <- target
+        hooks.selectorStateVersion <- hooks.selectorStateVersion + 1
+        let changed node =
+            MutableDom.markDirty node
+            invalidateLayout doc node
+        Option.iter changed previous
+        Option.iter changed target
+
+/// HTML's indicated element: prefer the first matching ID to a named anchor.
+let private fragmentTarget (doc: Document) (fragment: string) =
+    let rec anchor (node: DomNode) name =
+        match node.kind with
+        | ElementNode ("a", attrs, _, _) when node.namespaceKind = Dom.HTML && Map.tryFind "name" attrs = Some name -> Some node
+        | _ -> node.children |> List.tryPick (fun child -> anchor child name)
+    let find name =
+        match MutableDom.getElementById doc.DocumentNode name with
+        | Some node -> Some node
+        | None -> anchor doc.DocumentNode name
+    if fragment = "" then None
+    else
+        match find fragment with
+        | None when fragment.Contains("%") -> find (WhatwgUrl.percentDecode fragment)
+        | result -> result
+
 let private pictureChanged doc (parent: DomNode) =
     match parent.kind with
     | ElementNode ("picture", _, _, _) ->
@@ -588,6 +623,7 @@ let private childrenChanged (doc: Document) (parent: DomNode) added removed =
             let rec membership adding (node: DomNode) =
                 if adding then doc.Nodes <- Map.add node.id node doc.Nodes
                 else
+                    if MutableDom.isFragmentTarget node then setFragmentTarget doc None
                     doc.Nodes <- Map.remove node.id doc.Nodes
                     evictNode doc node.id
                     if not doc.Cache.IsEmpty || doc.ScrollbarProbe.IsSome then
@@ -597,7 +633,10 @@ let private childrenChanged (doc: Document) (parent: DomNode) added removed =
                 | ElementNode (tag, _, _, _) ->
                     match tag with
                     | "base" -> invalidateBase doc
-                    | "title" | "style" | "link" | "meta" | "iframe" -> doc.ResourcesDirty <- true
+                    | "title" | "style" | "meta" | "iframe" -> doc.ResourcesDirty <- true
+                    | "link" ->
+                        doc.ResourcesDirty <- true
+                        if not adding then doc.SettledStyleLinks.Remove node.id |> ignore
                     | "img" when adding -> rememberImage doc node
                     | "video" when adding && node.mediaResource = 0 -> rememberAutoplay doc node
                     | _ -> ()
@@ -662,6 +701,12 @@ let private discoverResources (doc: Document) baseUrl =
             for child in node.children do walk child
         | _ -> ()
     walk doc.DocumentNode
+    // Each occurrence is a separate cascade slot, even when a sheet is repeated.
+    // Node IDs are positive; negative positions cannot alias a link or style.
+    let mutable position = 0
+    for text, media in MutableDom.adoptedStyleSources doc.DocumentNode do
+        position <- position - 1
+        styles.Add(position, text, false, media)
     doc.Title <- title |> Option.defaultValue ""
     doc.Refresh <- refresh |> Option.map (fun (delay, target) -> delay, doc.Host.Resolve baseUrl target)
     doc.FrameSources <- List.ofSeq frames
@@ -733,6 +778,18 @@ let private refreshResourcesCore (doc: Document) =
                     if not hadPending then
                         map.[(id, source, isLink, media)] <- rules
                 Some map
+        let settleLink id url ok =
+            match doc.SettledStyleLinks.TryGetValue id with
+            | true, prev when prev = url -> ()
+            | _ ->
+                doc.SettledStyleLinks.[id] <- url
+                match Map.tryFind id doc.Nodes with
+                | Some linkNode ->
+                    doc.ResourceEvents.Add
+                        { Target = Some linkNode
+                          EventType = (if ok then "load" else "error")
+                          Bubbles = false }
+                | None -> ()
         let newEntries =
             keys |> List.map (fun ((id, source, isLink, media) as key) ->
                 let mutable entryPending = false
@@ -750,12 +807,18 @@ let private refreshResourcesCore (doc: Document) =
                     if nextBatch < candidates.Count && candidates.[nextBatch] = url then prefetchBatch ()
                     match reusableEntries with
                     | Some map when map.ContainsKey key ->
+                        settleLink id url true
                         (id, source, isLink, media, false, map.[key])
                     | _ ->
+                        let linkResult = fetchEntrySheet url
                         let rules =
-                            match fetchEntrySheet url with
+                            match linkResult with
                             | Ok (css, effective) -> parseSheetWith fetchEntrySheet doc.Host effective [url] css |> wrap media
                             | Error _ -> []
+                        match linkResult with
+                        | Ok _ when not entryPending -> settleLink id url true
+                        | Error msg when msg <> "loading" -> settleLink id url false
+                        | _ -> ()
                         (id, source, isLink, media, entryPending, rules)
                 else
                     match reusableEntries with
@@ -780,6 +843,8 @@ let private refreshResourcesCore (doc: Document) =
         let rebindDocCaches () =
             let prevPublished = doc.Cache
             doc.Cache <- IncrementalLayout.rebindCacheSheet oldSheet newSheet prevPublished
+            doc.FlexMeasurements.Clear()
+            doc.FlexFinalMemo.Clear()
             match doc.ScrollbarProbe with
             | Some state when obj.ReferenceEquals(state.Published, prevPublished) ->
                 let probeCache' = IncrementalLayout.rebindCacheSheet oldSheet newSheet state.ProbeCache
@@ -897,23 +962,24 @@ let private refreshResourcesCore (doc: Document) =
                         | Ok (selfSubjects, subtreeSubjects) ->
                             let selfNodes = ResizeArray<DomNode>()
                             let subtreeNodes = ResizeArray<DomNode>()
+                            let affectedLimit = max 1500 (doc.Nodes.Count * 2 / 3)
                             let mutable totalAffected = 0
                             let rec countSubtree (n: DomNode) =
-                                if totalAffected <= 1500 then
+                                if totalAffected <= affectedLimit then
                                     totalAffected <- totalAffected + 1
                                     for c in n.children do countSubtree c
                             let checkSelf = not selfSubjects.IsEmpty
                             let checkSubtree = not subtreeSubjects.IsEmpty
                             if checkSelf || checkSubtree then
                                 for KeyValue(_, node) in doc.Nodes do
-                                    if totalAffected <= 1500 then
+                                    if totalAffected <= affectedLimit then
                                         if checkSubtree && IncrementalLayout.nodeMatchesDeltaSubjects subtreeSubjects node then
                                             subtreeNodes.Add node
                                             countSubtree node
                                         elif checkSelf && IncrementalLayout.nodeMatchesDeltaSubjects selfSubjects node then
                                             selfNodes.Add node
                                             totalAffected <- totalAffected + 1
-                            if totalAffected <= 1500 then
+                            if totalAffected <= affectedLimit then
                                 for node in selfNodes do MutableDom.markDirtyWith MutableDom.DirtySelfOnly node
                                 for node in subtreeNodes do MutableDom.markDirtyWith MutableDom.DirtyFull node
                                 rebindDocCaches ()
@@ -1072,6 +1138,8 @@ let create (host: Host) url html : Result<Document, string> =
         CurrentScript = None; ReadyState = "loading"
         Cache = Map.empty; CacheContents = Map.empty; StyleCache = None; StyleCacheSheet = None; CachedCascades = None
         TextPrepCache = IncrementalLayout.createTextPreparationCache ()
+        FlexMeasurements = Dictionary()
+        FlexFinalMemo = Dictionary()
         LayoutPass = 0; LastScale = 0.0
         ScrollbarProbe = None
         LastScrollbarWidth = 0.0
@@ -1091,7 +1159,7 @@ let create (host: Host) url html : Result<Document, string> =
         Nodes = Map.ofList [document.id, document]; BaseUrl = url; BaseDirty = false
         ParserFinished = false; BlockingScript = None; RunningScript = None
         AsyncScripts = ResizeArray(); DeferredScripts = ResizeArray(); DynamicScripts = ResizeArray()
-        SeenScripts = HashSet(); ScriptStates = Dictionary(); ScriptSources = Dictionary(); StyleSources = Dictionary()
+        SeenScripts = HashSet(); ScriptStates = Dictionary(); ScriptSources = Dictionary(); StyleSources = Dictionary(); SettledStyleLinks = Dictionary()
         ImportMap = ImportMap.empty; ImportMapErrors = ResizeArray(); ResolvedModules = ResizeArray()
         IframeDescendants = Dictionary(); RegisteredFonts = HashSet()
         StyleKeys = []; StyleEntries = []; FrameSources = []; LifecycleEvents = ResizeArray(); ResourceEvents = ResizeArray()
@@ -1236,7 +1304,10 @@ let invalidateIntrinsicImageLayout (doc: Document) (ids: HashSet<int>) : bool =
         match doc.TraceLayout with Some trace -> trace ("evict image ids=" + string ids.Count) | None -> ()
         let published = doc.Cache
         let mutable nextCache = published
-        for id in ids do nextCache <- Map.remove id nextCache
+        for id in ids do
+            nextCache <- Map.remove id nextCache
+            doc.FlexMeasurements.Remove id |> ignore
+            doc.FlexFinalMemo.Remove id |> ignore
         doc.Cache <- nextCache
         match doc.ScrollbarProbe with
         | Some state when obj.ReferenceEquals(state.Published, published) ->
@@ -1335,6 +1406,8 @@ let private handleParserStep (doc: Document) step =
     | HtmlParser.Complete ->
         doc.ParserFinished <- true
         doc.Parser <- None
+        let hash = doc.Url.IndexOf('#')
+        if hash >= 0 then setFragmentTarget doc (fragmentTarget doc (doc.Url.Substring(hash + 1)))
         changeReadyState doc "interactive"
     | HtmlParser.PausedScript script ->
         doc.SeenScripts.Add script.Node.id |> ignore
@@ -1452,6 +1525,11 @@ let private layoutForCore reason (doc: Document) width height =
     useUserAgentOrigin ()
     try
         let mediaEnv = Cascade.getMediaEnvironment ()
+        match doc.CachedCascades with
+        | Some (_, _, _, env, _, _) when env <> mediaEnv ->
+            doc.FlexMeasurements.Clear()
+            doc.FlexFinalMemo.Clear()
+        | _ -> ()
         let cachedCascadesDict =
             if doc.Root.dirty || doc.Root.subtreeDirty then
                 Dictionary<int, Map<string, CssParser.Value>>()
@@ -1462,7 +1540,7 @@ let private layoutForCore reason (doc: Document) width height =
                          && w = width && h = height && env = mediaEnv
                          && ver = doc.InvalidationVersion -> dict
                 | _ -> Dictionary<int, Map<string, CssParser.Value>>()
-        let selectors = IncrementalLayout.layoutSelectorsWithCascades cachedCascadesDict
+        let selectors = IncrementalLayout.layoutSelectorsWithFlexCaches cachedCascadesDict doc.FlexMeasurements doc.FlexFinalMemo
         let wideEvaluations =
             if doc.ProfileSelectors && reason = "frame" then
                 doc.ProfileSelectors <- false
@@ -2014,120 +2092,205 @@ let documentScrollSize (doc: Document) : float * float =
     max w doc.ViewWidth, max h doc.ViewHeight
 
 /// Resolve styles along the target's ancestry without constructing boxes. Selector
-/// projections are shared within this read, not retained across DOM mutations.
-/// Styles computed by reads after a layout for nodes the layout has no box for (display:none
-/// subtrees, unslotted light children), by node id. Valid while the layout cache, the selector
-/// state and the media environment are the ones it was filled under: the layout cache is a new
-/// map after every layout, and a DOM change makes layout not current (no read uses this then).
-let mutable private readStyleMemo : (obj * int * obj * Dictionary<int, Map<string, CssParser.Value>>) option = None
+/// projections and per-node cascade steps are shared across reads while the layout cache,
+/// stylesheet, invalidation version, selector state, media environment, and viewport match;
+/// a DOM change increments InvalidationVersion and clears layout currency, so no read uses
+/// stale entries.
+type private ReadStyleStep =
+    { Computed: Map<string, CssParser.Value>
+      HasContainer: bool
+      Next: (Units.Context * Dom.Node list * (Cascade.SiblingContext option * Dom.Node list * Dom.Node list) list * bool) option }
 
-let private readStylesFor (doc: Document) =
+type private ReadStyleMemo =
+    { Doc: obj
+      Cache: obj
+      Sheet: obj
+      InvalidationVersion: int
+      SelectorVersion: int
+      Media: obj
+      Width: float
+      Height: float
+      Quirks: int
+      Deep: bool
+      Projections: Dictionary<int, Dom.Node>
+      Steps: Dictionary<int, ReadStyleStep> }
+
+let mutable private readStyleMemo : ReadStyleMemo option = None
+
+let private readStylesFor (doc: Document) (deep: bool) =
     let state = doc.Factory.hooks.selectorStateVersion
     let media = Cascade.getMediaEnvironment ()
     match readStyleMemo with
-    | Some (cache, s, m, memo) when obj.ReferenceEquals(cache, doc.Cache) && s = state && obj.ReferenceEquals(m, media) -> memo
+    | Some m when obj.ReferenceEquals(m.Doc, doc)
+                  && obj.ReferenceEquals(m.Cache, doc.Cache)
+                  && obj.ReferenceEquals(m.Sheet, doc.Sheet)
+                  && m.InvalidationVersion = doc.InvalidationVersion
+                  && m.SelectorVersion = state
+                  && obj.ReferenceEquals(m.Media, media)
+                  && m.Width = doc.ViewWidth
+                  && m.Height = doc.ViewHeight
+                  && m.Quirks = doc.QuirksMode
+                  && m.Deep = deep -> m
     | _ ->
-        let memo = Dictionary<int, Map<string, CssParser.Value>>()
-        readStyleMemo <- Some (box doc.Cache, state, box media, memo)
+        let memo =
+            { Doc = box doc
+              Cache = box doc.Cache
+              Sheet = box doc.Sheet
+              InvalidationVersion = doc.InvalidationVersion
+              SelectorVersion = state
+              Media = box media
+              Width = doc.ViewWidth
+              Height = doc.ViewHeight
+              Quirks = doc.QuirksMode
+              Deep = deep
+              Projections = Dictionary<int, Dom.Node>()
+              Steps = Dictionary<int, ReadStyleStep>() }
+        readStyleMemo <- Some memo
         memo
 
 let private styleForReadChecked (doc: Document) (indexed: Cascade.IndexedStylesheet) layoutCurrent (target: DomNode) : Map<string, CssParser.Value> * bool =
-    let memo = if layoutCurrent then Some (readStylesFor doc) else None
     let deep = Cascade.stylesheetUsesHas doc.Sheet || Cascade.siblingReadsChildren doc.Sheet
-    let projections = Dictionary<int, Dom.Node>()
-    let rec project (node: DomNode) =
-        match projections.TryGetValue node.id with
-        | true, elem -> elem
-        | _ ->
-            let elem =
-                match node.kind with
-                | TextNode text -> Dom.Text text
-                | CommentNode text -> Dom.Comment text
-                | ElementNode (tag, attrs, _, _) ->
-                    let children = if deep then MutableDom.effectiveChildren node |> List.map project else []
-                    Dom.Element (tag, node.namespaceKind, Map.toList (MutableDom.selectorAttrs node attrs), children)
-            projections.[node.id] <- elem
-            elem
-    let tag (node: DomNode) =
-        match node.kind with ElementNode (name, _, _, _) -> Some name | _ -> None
-    let siblings (node: DomNode) =
-        match node.parent with
-        | None -> None, [], []
-        | Some parent ->
-            let all = MutableDom.effectiveChildren parent
-            let rec split preceding remaining =
-                match remaining with
-                | [] -> None
-                | sibling :: following when obj.ReferenceEquals(sibling, node) -> Some (preceding, following)
-                | sibling :: following -> split (sibling :: preceding) following
-            match split [] all with
+    let memo = if layoutCurrent then Some (readStylesFor doc deep) else None
+    let cachedTarget =
+        match memo with
+        | Some m ->
+            match m.Steps.TryGetValue target.id with
+            | true, step -> Some step
+            | _ -> None
+        | None -> None
+    match cachedTarget with
+    | Some step ->
+        match doc.TraceLayout with
+        | Some trace -> trace ("style-read-path node=" + traceNode target + " cascades=0")
+        | None -> ()
+        step.Computed, step.HasContainer
+    | None ->
+        let projections =
+            match memo with
+            | Some m -> m.Projections
+            | None -> Dictionary<int, Dom.Node>()
+        let rec project (node: DomNode) =
+            match projections.TryGetValue node.id with
+            | true, elem -> elem
+            | _ ->
+                let elem =
+                    match node.kind with
+                    | TextNode text -> Dom.Text text
+                    | CommentNode text -> Dom.Comment text
+                    | ElementNode (tag, attrs, _, _) ->
+                        let children = if deep then MutableDom.effectiveChildren node |> List.map project else []
+                        Dom.Element (tag, node.namespaceKind, Map.toList (MutableDom.selectorAttrs node attrs), children)
+                projections.[node.id] <- elem
+                elem
+        let tag (node: DomNode) =
+            match node.kind with ElementNode (name, _, _, _) -> Some name | _ -> None
+        let siblings (node: DomNode) =
+            match node.parent with
             | None -> None, [], []
-            | Some (preceding, following) ->
-                let elements = all |> List.filter (fun sibling -> (tag sibling).IsSome)
-                let before = preceding |> List.filter (fun sibling -> (tag sibling).IsSome)
-                let typeName = tag node |> Option.defaultValue ""
-                let ofType nodes = nodes |> List.filter (fun sibling -> tag sibling = Some typeName) |> List.length
-                let position: Cascade.SiblingContext =
-                    { Index = before.Length; TotalSiblings = elements.Length
-                      TypeIndex = ofType before; TypeCount = ofType elements; TagName = typeName }
-                Some position, preceding, following
-    let rec ancestors (node: DomNode) =
-        match node.parent with
-        | Some parent when not (obj.ReferenceEquals(parent, doc.DocumentNode)) -> parent :: ancestors parent
-        | _ -> []
-    let rec compute parentComputed (ctx: Units.Context) lineage ancestorPositions hasContainer nodes =
-        match nodes with
-        | [] -> parentComputed, hasContainer
-        | node :: rest ->
-            let elem = project node
-            let sibling, preceding, following =
-                if obj.ReferenceEquals(node, doc.Root) then None, [], [] else siblings node
-            let context: Cascade.MatchContext =
-                { Ancestors = lineage
-                  AncestorSiblingCtxs = ancestorPositions
-                  PrecedingSiblings = preceding |> List.map project
-                  FollowingSiblings = following |> List.map project
-                  SiblingCtx = sibling
-                  ChildCount = MutableDom.effectiveChildren node |> List.filter (fun n ->
-                      match n.kind with
-                      | CommentNode _ -> false
-                      | TextNode text -> not (System.String.IsNullOrWhiteSpace text)
-                      | _ -> true) |> List.length
-                  IsRoot = obj.ReferenceEquals(node, doc.Root)
-                  HasFocusedDescendant = node.focusedDescendants <> 0
-                  ShadowHost =
-                    match MutableDom.shadowRootOf node with
-                    | Some root -> root.parent |> Option.map project
-                    | None -> None
-                  AncestorBloom = ValueNone }
-            let cachedBox = if layoutCurrent then Map.tryFind node.id doc.Cache else None
-            let computed =
-                match cachedBox with
-                | Some entry -> entry.box.computed
-                | None ->
-                    match memo with
-                    | Some m when m.ContainsKey node.id -> m.[node.id]
+            | Some parent ->
+                let all = MutableDom.effectiveChildren parent
+                let rec split preceding remaining =
+                    match remaining with
+                    | [] -> None
+                    | sibling :: following when obj.ReferenceEquals(sibling, node) -> Some (preceding, following)
+                    | sibling :: following -> split (sibling :: preceding) following
+                match split [] all with
+                | None -> None, [], []
+                | Some (preceding, following) ->
+                    let elements = all |> List.filter (fun sibling -> (tag sibling).IsSome)
+                    let before = preceding |> List.filter (fun sibling -> (tag sibling).IsSome)
+                    let typeName = tag node |> Option.defaultValue ""
+                    let ofType nodes = nodes |> List.filter (fun sibling -> tag sibling = Some typeName) |> List.length
+                    let position: Cascade.SiblingContext =
+                        { Index = before.Length; TotalSiblings = elements.Length
+                          TypeIndex = ofType before; TypeCount = ofType elements; TagName = typeName }
+                    Some position, preceding, following
+        let hasElementChild (node: DomNode) =
+            MutableDom.effectiveChildren node
+            |> List.exists (fun child -> match child.kind with ElementNode _ -> true | _ -> false)
+        let rec collectUncomputed (node: DomNode) acc =
+            if obj.ReferenceEquals(node, doc.DocumentNode) then
+                None, acc
+            else
+                match memo with
+                | Some m ->
+                    match m.Steps.TryGetValue node.id with
+                    | true, { Computed = parentComputed; Next = Some (nextCtx, nextLineage, nextAncestorPositions, nextContainer) } ->
+                        Some (parentComputed, nextCtx, nextLineage, nextAncestorPositions, nextContainer), acc
                     | _ ->
-                        let computed = Cascade.computeElementStyleIndexed ctx indexed elem parentComputed (Some node.interactiveState) sibling (Some context) []
-                        match memo with Some m -> m.[node.id] <- computed | None -> ()
-                        computed
-            if rest.IsEmpty then computed, hasContainer else
-            let style = Cascade.valueToStyle ctx computed
-            let lh = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
-            let next = { ctx with FontSize = style.FontSize; LineHeight = lh }
-            let next = if obj.ReferenceEquals(node, doc.Root) then { next with RootFontSize = style.FontSize; RootLineHeight = lh } else next
-            let nextContainer = hasContainer || (style.ContainerType.IsSome && style.ContainerType.Value <> "normal")
-            compute computed next (elem :: lineage) ((sibling, context.PrecedingSiblings, context.FollowingSiblings) :: ancestorPositions) nextContainer rest
-    let ctx = { Units.Context.defaults with ViewportWidth = doc.ViewWidth; ViewportHeight = doc.ViewHeight; QuirksMode = doc.QuirksMode }
-    let path = List.rev (target :: ancestors target)
-    match doc.TraceLayout with
-    | Some trace ->
-        let cascades =
-            if layoutCurrent then path |> List.sumBy (fun n -> if Map.containsKey n.id doc.Cache then 0 else 1)
-            else path.Length
-        trace ("style-read-path node=" + traceNode target + " cascades=" + string cascades)
-    | None -> ()
-    compute Map.empty ctx [] [] false path
+                        match node.parent with
+                        | Some parent -> collectUncomputed parent (node :: acc)
+                        | None -> None, node :: acc
+                | None ->
+                    match node.parent with
+                    | Some parent -> collectUncomputed parent (node :: acc)
+                    | None -> None, node :: acc
+        let rec compute parentComputed (ctx: Units.Context) lineage ancestorPositions hasContainer nodes =
+            match nodes with
+            | [] -> parentComputed, hasContainer
+            | node :: rest ->
+                let elem = project node
+                let sibling, preceding, following =
+                    if obj.ReferenceEquals(node, doc.Root) then None, [], [] else siblings node
+                let context: Cascade.MatchContext =
+                    { Ancestors = lineage
+                      AncestorSiblingCtxs = ancestorPositions
+                      PrecedingSiblings = preceding |> List.map project
+                      FollowingSiblings = following |> List.map project
+                      SiblingCtx = sibling
+                      ChildCount = MutableDom.effectiveChildren node |> List.filter (fun n ->
+                          match n.kind with
+                          | CommentNode _ -> false
+                          | TextNode text -> not (System.String.IsNullOrWhiteSpace text)
+                          | _ -> true) |> List.length
+                      IsRoot = obj.ReferenceEquals(node, doc.Root)
+                      HasFocusedDescendant = node.focusedDescendants <> 0
+                      ShadowHost =
+                        match MutableDom.shadowRootOf node with
+                        | Some root -> root.parent |> Option.map project
+                        | None -> None
+                      AncestorBloom = ValueNone }
+                let cachedBox = if layoutCurrent then Map.tryFind node.id doc.Cache else None
+                let computed, cachedStyle =
+                    match cachedBox with
+                    | Some entry -> entry.box.computed, Some entry.box.style
+                    | None ->
+                        Cascade.computeElementStyleIndexed ctx indexed elem parentComputed (Some node.interactiveState) sibling (Some context) [], None
+                let needNext = not rest.IsEmpty || (memo.IsSome && hasElementChild node)
+                let nextOpt =
+                    if not needNext then None
+                    else
+                        let style =
+                            match cachedStyle with
+                            | Some s -> s
+                            | None -> Cascade.valueToStyle ctx computed
+                        let lh = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
+                        let next = { ctx with FontSize = style.FontSize; LineHeight = lh }
+                        let next = if obj.ReferenceEquals(node, doc.Root) then { next with RootFontSize = style.FontSize; RootLineHeight = lh } else next
+                        let nextContainer = hasContainer || (style.ContainerType.IsSome && style.ContainerType.Value <> "normal")
+                        Some (next, elem :: lineage, (sibling, context.PrecedingSiblings, context.FollowingSiblings) :: ancestorPositions, nextContainer)
+                match memo with
+                | Some m -> m.Steps.[node.id] <- { Computed = computed; HasContainer = hasContainer; Next = nextOpt }
+                | None -> ()
+                match rest, nextOpt with
+                | [], _ -> computed, hasContainer
+                | _, Some (nextCtx, nextLineage, nextAncestorPositions, nextContainer) ->
+                    compute computed nextCtx nextLineage nextAncestorPositions nextContainer rest
+                | _, None -> computed, hasContainer
+        let baseCtx = { Units.Context.defaults with ViewportWidth = doc.ViewWidth; ViewportHeight = doc.ViewHeight; QuirksMode = doc.QuirksMode }
+        let startState, path = collectUncomputed target []
+        match doc.TraceLayout with
+        | Some trace ->
+            let cascades =
+                if layoutCurrent then path |> List.sumBy (fun n -> if Map.containsKey n.id doc.Cache then 0 else 1)
+                else path.Length
+            trace ("style-read-path node=" + traceNode target + " cascades=" + string cascades)
+        | None -> ()
+        match startState with
+        | Some (parentComputed, nextCtx, nextLineage, nextAncestorPositions, nextContainer) ->
+            compute parentComputed nextCtx nextLineage nextAncestorPositions nextContainer path
+        | None ->
+            compute Map.empty baseCtx [] [] false path
 
 let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) layoutCurrent (target: DomNode) =
     fst (styleForReadChecked doc indexed layoutCurrent target)
@@ -2635,14 +2798,11 @@ let private setActive (doc: Document) node =
     changePointerChain doc MutableDom.updateActive (snd doc.PointerStateDependencies) doc.Active node
     doc.Active <- node
 
-let private fragmentPosition (doc: Document) fragment =
+let private fragmentPosition (doc: Document) (target: DomNode) =
     let mutable found = None
     let rec walk ax ay (box: IncrementalLayout.MLayoutBox) =
         let x, y = ax + box.x, ay + box.y
-        if found.IsNone && box.nodeId > 0 then
-            match Map.tryFind box.nodeId doc.Nodes with
-            | Some node when MutableDom.getAttribute node "id" = Some fragment || MutableDom.getAttribute node "name" = Some fragment -> found <- Some y
-            | _ -> ()
+        if found.IsNone && box.nodeId = target.id then found <- Some y
         for child in box.children do walk x y child
     match doc.Layout with Some root -> walk 0.0 0.0 root | None -> ()
     found
@@ -2653,7 +2813,9 @@ let followHyperlink (doc: Document) (node: DomNode option) : string option * flo
     let url = href node
     if url = "" then None, None
     elif url.StartsWith("#") then
-        let scroll = if url.Length = 1 then Some 0.0 else fragmentPosition doc (url.Substring(1))
+        let target = fragmentTarget doc (url.Substring(1))
+        let scroll = if url.Length = 1 then Some 0.0 else Option.bind (fragmentPosition doc) target
+        setFragmentTarget doc target
         // Same-document navigation: the URL takes the new fragment (hash routers
         // such as TodoMVC's read location.hash on hashchange).
         let hashAt = doc.Url.IndexOf('#')

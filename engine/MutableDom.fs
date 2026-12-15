@@ -12,6 +12,8 @@ let [<Literal>] DirtyDefined = 8
 let [<Literal>] DirtyInlineStyle = 16
 let [<Literal>] DirtyAttr = 32
 let [<Literal>] DirtySelfOnly = 64
+let [<Literal>] DirtyHas = 128
+let [<Literal>] DirtySiblingChain = 256
 
 /// Event listener registration
 type EventListener = {
@@ -64,12 +66,20 @@ type MutationHooks = {
     /// None for character data, Some name for an attribute.
     mutable valueChanged: (DomNode -> string option -> unit) option
     mutable stylesheetChanged: (DomNode -> unit) option
-    /// Only worlds that have handed a style sheet to script need to detach sheets on removal.
-    mutable activeInlineSheets: int
+    /// Inline sheet owners and shadow roots listening for constructed sheet changes.
+    mutable activeStyleOwners: int
     /// Selector inputs that can change without an attribute or child-list mutation.
     mutable selectorStateVersion: int
-    /// Lower-cased element tags inserted or removed since the last finished viewport layout.
+    /// The element indicated by fragment navigation, not by history.pushState.
+    mutable fragmentTarget: DomNode option
+    /// Lower-cased element tags inserted, removed, or mutated since the last finished viewport layout.
     splicedTags: System.Collections.Generic.HashSet<string>
+    /// Element ids inserted, removed, or overwritten since the last finished viewport layout.
+    splicedIds: System.Collections.Generic.HashSet<string>
+    /// Element class tokens inserted, removed, or overwritten since the last finished viewport layout.
+    splicedClasses: System.Collections.Generic.HashSet<string>
+    /// Lower-cased attribute names inserted, removed, or mutated since the last finished viewport layout.
+    splicedAttrs: System.Collections.Generic.HashSet<string>
     /// Document-level predicate deciding whether an attribute write affects layout/style.
     mutable attrAffectsLayout: (DomNode -> string -> bool) option
     /// Attribute names, :defined, and style-attr reads introduced by :host-context() selectors in shadow trees.
@@ -113,6 +123,7 @@ and [<Browser.SharedJsObject>] DomNode = {
     mutable ceState: int
     mutable shadowStyles: obj option
     mutable inlineSheet: InlineCssSheet option
+    mutable adoptedSheets: AdoptedSheets option
     mutable templateContent: DomNode option
     /// On a document: its associated inert template document (HTML "appropriate template
     /// contents owner document"), made when its first template is. On that inert document:
@@ -158,10 +169,24 @@ with
 
 and [<Browser.SharedJsObject>] InlineCssSheet = {
     mutable Owner: DomNode option
+    /// A detached style element's sheet has no owner, but is still not constructed.
+    ConstructorDocument: DomNode option
+    Media: string option
+    mutable Adopters: Map<NodeId, DomNode>
     Rules: ResizeArray<InlineCssRule>
     mutable RuleList: Browser.JsValue option
     mutable Text: string option
     mutable Disabled: bool
+}
+
+/// The proxy and its real Array target are stable across attribute assignments. Only
+/// documents and shadow roots that use adoptedStyleSheets allocate this record.
+and [<Browser.SharedJsObject>] AdoptedSheets = {
+    Root: DomNode
+    Sheets: ResizeArray<InlineCssSheet>
+    Target: Browser.JsValue
+    mutable Proxy: Browser.JsValue
+    mutable Observing: bool
 }
 
 and [<Browser.SharedJsObject>] InlineCssRule = {
@@ -260,6 +285,49 @@ let private markSplice (node: DomNode) =
     match node.shadowRoot with Some root -> markSlotsSubtreeDirty root | None -> ()
     bubbleUp node
 
+let private isNonEmptyText (node: DomNode) =
+    match node.kind with
+    | TextNode t -> not (System.String.IsNullOrWhiteSpace t)
+    | _ -> false
+
+let private isCommentNode (node: DomNode) =
+    match node.kind with
+    | CommentNode _ -> true
+    | _ -> false
+
+let private hasSignificantChild (parent: DomNode) =
+    if parent.elementChildCount > 0 then true
+    else
+        let mutable cur = parent.firstChild
+        let mutable found = false
+        while not found && cur.IsSome do
+            if isNonEmptyText cur.Value then found <- true
+            cur <- cur.Value.nextSibling
+        found
+
+let private hasOtherSignificantChild (parent: DomNode) (excluded: DomNode) =
+    if parent.elementChildCount > 0 then true
+    else
+        let mutable cur = parent.firstChild
+        let mutable found = false
+        while not found && cur.IsSome do
+            if not (obj.ReferenceEquals(cur.Value, excluded)) && isNonEmptyText cur.Value then
+                found <- true
+            cur <- cur.Value.nextSibling
+        found
+
+/// Dirty a parent for non-selector child changes (e.g., text edits/splices that cannot
+/// flip :empty or sibling indices), preserving any pending beforeSplice from earlier
+/// element splices in the same turn.
+let private markNonSelectorChildDirty (parent: DomNode) =
+    if parent.beforeSplice.IsSome then
+        parent.dirty <- true
+        parent.subtreeDirty <- true
+        match parent.shadowRoot with Some root -> markSlotsSubtreeDirty root | None -> ()
+        bubbleUp parent
+    else
+        markDirtyWith DirtySelfOnly parent
+
 /// Clear dirty flags after layout (only visits dirty subtrees)
 let rec clearFlags (node: DomNode) =
     node.beforeSplice <- None
@@ -287,8 +355,12 @@ type NodeFactory = {
 let createFactory () =
     { nextId = 1; ownerDocument = None; created = None
       hooks = { record = None; attributeChanged = None; childrenChanged = None; valueChanged = None
-                stylesheetChanged = None; activeInlineSheets = 0; selectorStateVersion = 0
+                stylesheetChanged = None; activeStyleOwners = 0; selectorStateVersion = 0
+                fragmentTarget = None
                 splicedTags = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+                splicedIds = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+                splicedClasses = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+                splicedAttrs = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
                 attrAffectsLayout = None
                 hostContextAttrs = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
                 hostContextUsesDefined = false
@@ -362,6 +434,7 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       ceState = 0
       shadowStyles = None
       inlineSheet = None
+      adoptedSheets = None
       templateContent = None
       templateOwner = None
       xmlDocument = false
@@ -408,6 +481,7 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           ceState = 0
           shadowStyles = None
           inlineSheet = None
+          adoptedSheets = None
           templateContent = None
           templateOwner = None
           xmlDocument = false
@@ -507,6 +581,7 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       ceState = 0
       shadowStyles = None
       inlineSheet = None
+      adoptedSheets = None
       templateContent = None
       templateOwner = None
       xmlDocument = false
@@ -570,6 +645,7 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                ceState = 0
                shadowStyles = None
                inlineSheet = None
+               adoptedSheets = None
                templateContent = None
                templateOwner = None
                xmlDocument = false
@@ -655,21 +731,37 @@ let effectiveChildren (node: DomNode) =
 
 let attachInlineSheet (node: DomNode) (sheet: InlineCssSheet) =
     node.inlineSheet <- Some sheet
-    node.hooks.activeInlineSheets <- node.hooks.activeInlineSheets + 1
+    node.hooks.activeStyleOwners <- node.hooks.activeStyleOwners + 1
 
 let private detachInlineSheet (node: DomNode) =
     match node.inlineSheet with
     | Some sheet ->
         sheet.Owner <- None
         node.inlineSheet <- None
-        node.hooks.activeInlineSheets <- node.hooks.activeInlineSheets - 1
+        node.hooks.activeStyleOwners <- node.hooks.activeStyleOwners - 1
     | None -> ()
 
-let rec private detachInlineSheets (node: DomNode) =
+/// Subscribe when the renderer first reads the list, not on adoption. A component
+/// can adopt while detached, and a long-lived shared sheet must not retain old hosts.
+let private stopObservingSheets (state: AdoptedSheets) =
+    if state.Observing then
+        let root = state.Root
+        for sheet in state.Sheets do
+            sheet.Adopters <- Map.remove root.id sheet.Adopters
+        state.Observing <- false
+        if nodeKind root <> 9 then root.hooks.activeStyleOwners <- root.hooks.activeStyleOwners - 1
+
+let rec private detachSheets (node: DomNode) =
     detachInlineSheet node
-    for child in node.children do detachInlineSheets child
+    for child in node.children do detachSheets child
     match node.shadowRoot with
-    | Some root -> detachInlineSheets root
+    | Some root ->
+        match root.adoptedSheets with
+        | Some state when state.Observing ->
+            stopObservingSheets state
+            root.shadowStyles <- None
+        | _ -> ()
+        detachSheets root
     | None -> ()
 
 let private clearShadowSheetCache (node: DomNode) =
@@ -687,14 +779,33 @@ let private resetInlineSheet (node: DomNode) =
         clearShadowSheetCache node
     | _ -> ()
 
+let private invalidateSheetRoot (root: DomNode) =
+    // The host is the layout parent, including for :host and ::slotted. A style
+    // read can repopulate shadowStyles before layout, so also dirty the host.
+    match root.parent with
+    | Some host ->
+        root.shadowStyles <- None
+        markDirty host
+    | None -> () // Document sheets participate in the ordinary stylesheet delta.
+    match root.hooks.stylesheetChanged with Some changed -> changed root | None -> ()
+
+/// Call before changing the backing list. Repeated edits before layout cost no
+/// additional subscription work, and duplicate entries only subscribe once.
+let changingAdoptedSheets (state: AdoptedSheets) =
+    stopObservingSheets state
+    invalidateSheetRoot state.Root
+
 /// CSSOM mutations change the cascade, not DOM text or MutationObserver records.
 let inlineSheetChanged (sheet: InlineCssSheet) =
     match sheet.Owner with
     | Some node ->
-        markDirty node
-        clearShadowSheetCache node
-        match node.hooks.stylesheetChanged with Some changed -> changed node | None -> ()
-    | None -> ()
+        match shadowRootOf node with
+        | Some root -> invalidateSheetRoot root
+        | None ->
+            markDirty node
+            match node.hooks.stylesheetChanged with Some changed -> changed node | None -> ()
+    | None ->
+        for KeyValue(_, root) in sheet.Adopters do invalidateSheetRoot root
 
 let private valueChanged (node: DomNode) attribute =
     match node.hooks.valueChanged with Some changed -> changed node attribute | None -> ()
@@ -706,8 +817,8 @@ let private notify (node: DomNode) kind attr oldValue added removed prev next =
 
 let private notifyChildren (parent: DomNode) added removed prev next =
     resetInlineSheet parent
-    if parent.hooks.activeInlineSheets > 0 then
-        for child in removed do detachInlineSheets child
+    if parent.hooks.activeStyleOwners > 0 then
+        for child in removed do detachSheets child
     match parent.hooks.childrenChanged with Some changed -> changed parent added removed | None -> ()
     notify parent "childList" None None added removed prev next
 
@@ -718,16 +829,22 @@ let private link (previous: DomNode option) (next: DomNode option) =
 let setCharacterData (node: DomNode) (text: string) =
     match node.kind with
     | TextNode previous ->
-        node.kind <- TextNode text
-        match node.parent with Some parent -> resetInlineSheet parent | None -> ()
-        markDirty node
-        valueChanged node None
-        if node.hooks.record.IsSome then
-            notify node "characterData" None (Some previous) [] [] None None
+        if previous = text then
+            if node.hooks.record.IsSome then
+                notify node "characterData" None (Some previous) [] [] None None
+        else
+            node.kind <- TextNode text
+            match node.parent with Some parent -> resetInlineSheet parent | None -> ()
+            let emptyChanged =
+                System.String.IsNullOrEmpty previous <> System.String.IsNullOrEmpty text
+                || System.String.IsNullOrWhiteSpace previous <> System.String.IsNullOrWhiteSpace text
+            if emptyChanged then markDirty node
+            else markDirtyWith DirtySelfOnly node
+            valueChanged node None
+            if node.hooks.record.IsSome then
+                notify node "characterData" None (Some previous) [] [] None None
     | CommentNode previous ->
         node.kind <- CommentNode text
-        markDirty node
-        valueChanged node None
         if node.hooks.record.IsSome then
             notify node "characterData" None (Some previous) [] [] None None
     | _ -> ()
@@ -746,6 +863,19 @@ let private syncControlAttribute (node: DomNode) (key: string) (present: bool) =
             c.Selected <- present
             node.hooks.selectorStateVersion <- node.hooks.selectorStateVersion + 1
     | None -> ()
+
+let private recordClassTokens (target: System.Collections.Generic.HashSet<string>) (classes: string) =
+    if not (System.String.IsNullOrEmpty classes) then
+        let mutable i = 0
+        let len = classes.Length
+        while i < len do
+            while i < len && (let c = classes.[i] in c = ' ' || c = '\t' || c = '\r' || c = '\n' || c = '\u000C') do
+                i <- i + 1
+            let start = i
+            while i < len && (let c = classes.[i] in c <> ' ' && c <> '\t' && c <> '\r' && c <> '\n' && c <> '\u000C') do
+                i <- i + 1
+            if i > start then
+                target.Add(classes.Substring(start, i - start)) |> ignore
 
 let setAttribute (node: DomNode) (key: string) (value: string) =
     match node.kind with
@@ -768,6 +898,11 @@ let setAttribute (node: DomNode) (key: string) (value: string) =
             node.kind <- ElementNode (tag, Map.add key value attrs, nextStyles, listeners)
             if previous.IsNone then
                 node.attrOrder <- (node.attrOrder |> List.filter (fun n -> n <> key)) @ [key]
+            node.hooks.splicedAttrs.Add(key.ToLowerInvariant()) |> ignore
+            if key.Equals("id", System.StringComparison.OrdinalIgnoreCase) then
+                match previous with Some p -> node.hooks.splicedIds.Add p |> ignore | None -> ()
+            elif key.Equals("class", System.StringComparison.OrdinalIgnoreCase) then
+                match previous with Some p -> recordClassTokens node.hooks.splicedClasses p | None -> ()
         if key = "type" then resetInlineSheet node
         elif key = "media" && tag = "style" then clearShadowSheetCache node
         syncControlAttribute node key true
@@ -798,6 +933,11 @@ let removeAttribute (node: DomNode) (key: string) =
                 if key.Equals("style", System.StringComparison.OrdinalIgnoreCase) then Map.empty else styles
             node.kind <- ElementNode (tag, Map.remove key attrs, nextStyles, listeners)
             node.attrOrder <- node.attrOrder |> List.filter (fun n -> n <> key)
+            node.hooks.splicedAttrs.Add(key.ToLowerInvariant()) |> ignore
+            if key.Equals("id", System.StringComparison.OrdinalIgnoreCase) then
+                node.hooks.splicedIds.Add previous |> ignore
+            elif key.Equals("class", System.StringComparison.OrdinalIgnoreCase) then
+                recordClassTokens node.hooks.splicedClasses previous
             if key = "type" then resetInlineSheet node
             elif key = "media" && tag = "style" then clearShadowSheetCache node
             syncControlAttribute node key false
@@ -833,6 +973,7 @@ let setStyle (node: DomNode) (prop: string) (value: string) =
             let previous = Map.tryFind "style" attrs
             if previous <> Some styleText then
                 node.kind <- ElementNode (tag, Map.add "style" styleText attrs, mergedStyles, listeners)
+                node.hooks.splicedAttrs.Add "style" |> ignore
                 markDirtyWith DirtyInlineStyle node
                 valueChanged node (Some "style")
             if node.hooks.record.IsSome then
@@ -889,11 +1030,17 @@ let private isAncestor (ancestor: DomNode) (node: DomNode) =
         current <- n.parent
     found
 
-let rec private recordSubtreeTags (tags: System.Collections.Generic.HashSet<string>) (node: DomNode) =
+let rec private recordSubtreeHasKeys (hooks: MutationHooks) (node: DomNode) =
     match node.kind with
-    | ElementNode (tag, _, _, _) when nodeKind node = 1 ->
-        tags.Add(tag.ToLowerInvariant()) |> ignore
-        for c in node.children do recordSubtreeTags tags c
+    | ElementNode (tag, attrs, _, _) when nodeKind node = 1 ->
+        hooks.splicedTags.Add(tag.ToLowerInvariant()) |> ignore
+        for KeyValue(k, v) in attrs do
+            hooks.splicedAttrs.Add(k.ToLowerInvariant()) |> ignore
+            if k.Equals("id", System.StringComparison.OrdinalIgnoreCase) then
+                hooks.splicedIds.Add v |> ignore
+            elif k.Equals("class", System.StringComparison.OrdinalIgnoreCase) then
+                recordClassTokens hooks.splicedClasses v
+        for c in node.children do recordSubtreeHasKeys hooks c
     | _ -> ()
 
 let private isShadowRootNode (node: DomNode) =
@@ -910,8 +1057,15 @@ let removeChild (parent: DomNode) (child: DomNode) =
     if not (isChildOf parent child) then
         invalidArg "child" "Node is not a child of this parent"
     let prev, next = child.previousSibling, child.nextSibling
-    recordSubtreeTags parent.hooks.splicedTags child
-    markSplice parent
+    if isCommentNode child then
+        ()
+    elif nodeKind child = 1 then
+        recordSubtreeHasKeys parent.hooks child
+        markSplice parent
+    else
+        let flipsEmpty = isNonEmptyText child && not (hasOtherSignificantChild parent child)
+        if flipsEmpty then markSplice parent
+        else markNonSelectorChildDirty parent
     link prev next
     child.previousSibling <- None
     child.nextSibling <- None
@@ -945,11 +1099,18 @@ let insertBeforeOption (parent: DomNode) (child: DomNode) (reference: DomNode op
             | Some oldParent -> removeChild oldParent node
             | None -> ()
         if not toInsert.IsEmpty then
-            for node in toInsert do recordSubtreeTags parent.hooks.splicedTags node
+            let hasElement = toInsert |> List.exists (fun n -> nodeKind n = 1)
+            let commentOnly = toInsert |> List.forall isCommentNode
+            let affectsSelectors =
+                hasElement || (not commentOnly && not (hasSignificantChild parent) && List.exists isNonEmptyText toInsert)
+            if hasElement then
+                for node in toInsert do
+                    if nodeKind node = 1 then recordSubtreeHasKeys parent.hooks node
             let previousSibling =
                 match reference with Some next -> next.previousSibling | None -> parent.lastChild
             let nextSibling = reference
-            markSplice parent
+            if affectsSelectors then markSplice parent
+            elif not commentOnly then markNonSelectorChildDirty parent
             parent.childSnapshot <- []
             if isShadowRootNode parent && List.exists isStyleElementNode toInsert then
                 parent.shadowStyles <- None
@@ -965,7 +1126,8 @@ let insertBeforeOption (parent: DomNode) (child: DomNode) (reference: DomNode op
                 if parent.shadowRoot.IsNone then
                     let count = focusedCount node
                     if count <> 0 then adjustFocusedDescendants parent count
-                markDirty node
+                if nodeKind node = 1 then markDirty node
+                elif not (isCommentNode node) then markDirtyWith DirtySelfOnly node
             link previous nextSibling
             if nextSibling.IsNone then parent.lastChild <- previous
             notifyChildren parent toInsert [] previousSibling nextSibling
@@ -984,7 +1146,7 @@ let replaceChild (parent: DomNode) (newChild: DomNode) (oldChild: DomNode) =
 let clearChildren (node: DomNode) =
     let removed = node.children
     if not removed.IsEmpty then
-        for child in removed do recordSubtreeTags node.hooks.splicedTags child
+        for child in removed do recordSubtreeHasKeys node.hooks child
         markSplice node
         for child in removed do
             child.parent <- None
@@ -1432,8 +1594,14 @@ let notDefined (node: DomNode) =
         | _ -> false
     | _ -> false
 
+let isFragmentTarget (node: DomNode) =
+    match node.hooks.fragmentTarget with
+    | Some target -> obj.ReferenceEquals(target, node)
+    | None -> false
+
 let selectorAttrs (node: DomNode) (attrs: Map<string, string>) =
     let attrs = if node.topLayer <> 0 then Map.add " modal" "1" attrs else attrs
+    let attrs = if isFragmentTarget node then Map.add " target" "1" attrs else attrs
     let attrs = if notDefined node then Map.add " undefined" "1" attrs else attrs
     if isHtmlControl node "input" then Map.add " checked" (if isChecked node then "1" else "0") attrs
     elif isHtmlControl node "option" then Map.add " checked" (if isSelected node then "1" else "0") attrs
@@ -1560,19 +1728,38 @@ let styleElementSource (node: DomNode) =
         match child.kind with TextNode text -> text | _ -> ""
     | _ -> node.children |> List.choose (fun child -> match child.kind with TextNode text -> Some text | _ -> None) |> String.concat ""
 
+let private sheetText (sheet: InlineCssSheet) =
+    if sheet.Disabled then None
+    else
+        match sheet.Text with
+        | Some text -> Some text
+        | None ->
+            let text = sheet.Rules |> Seq.map (fun rule -> rule.Source) |> String.concat "\n"
+            sheet.Text <- Some text
+            sheet.Text
+
 let inlineStyleText (node: DomNode) =
     if not (isCssStyleElement node) then None
     else
         match node.inlineSheet with
         | None -> Some (styleElementSource node)
-        | Some sheet when sheet.Disabled -> None
-        | Some sheet ->
-            match sheet.Text with
-            | Some text -> Some text
-            | None ->
-                let text = sheet.Rules |> Seq.map (fun rule -> rule.Source) |> String.concat "\n"
-                sheet.Text <- Some text
-                sheet.Text
+        | Some sheet -> sheetText sheet
+
+/// In cascade order, after the tree's ordinary style sheets. Subscribe to empty
+/// and disabled sheets too: insertRule and re-enabling them affect the cascade.
+let adoptedStyleSources (root: DomNode) =
+    match root.adoptedSheets with
+    | Some state when state.Sheets.Count > 0 ->
+        if not state.Observing then
+            for sheet in state.Sheets do
+                sheet.Adopters <- Map.add root.id root sheet.Adopters
+            state.Observing <- true
+            if nodeKind root <> 9 then root.hooks.activeStyleOwners <- root.hooks.activeStyleOwners + 1
+        [ for sheet in state.Sheets do
+            match sheetText sheet with
+            | Some text when text <> "" -> yield text, sheet.Media
+            | _ -> () ]
+    | _ -> []
 
 /// Get next sibling of a node
 let getNextSibling (node: DomNode) : DomNode option =
@@ -1633,6 +1820,12 @@ let rec cloneNode (factory: NodeFactory) (node: DomNode) (deep: bool) : DomNode 
 /// step 3.1); a template's content goes to `owner`'s template contents owner document (the
 /// template's adopting steps, HTML §4.12.3).
 let rec adoptInto (f: NodeFactory) (owner: DomNode) (node: DomNode) =
+    match node.adoptedSheets with
+    | Some state when state.Sheets.Count > 0 && not (node.ownerDocument |> Option.exists (fun d -> obj.ReferenceEquals(d, owner))) ->
+        changingAdoptedSheets state
+        state.Sheets.Clear()
+        Browser.JsInterop.set state.Target "length" (Browser.JsInterop.ofInt 0)
+    | _ -> ()
     node.ownerDocument <- Some owner
     for child in node.children do adoptInto f owner child
     match node.shadowRoot with Some shadow -> adoptInto f owner shadow | None -> ()
