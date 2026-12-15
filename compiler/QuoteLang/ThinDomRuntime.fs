@@ -44,6 +44,7 @@ type ThinIntersectionObserverBrand = ThinIntersectionObserverBrand
 type ThinIntersectionObserverEntryBrand = ThinIntersectionObserverEntryBrand
 type ThinNodeFilterBrand = ThinNodeFilterBrand
 type ThinTreeWalkerBrand = ThinTreeWalkerBrand
+type ThinNodeIteratorBrand = ThinNodeIteratorBrand
 type ThinLocationBrand = ThinLocationBrand
 type ThinHistoryBrand = ThinHistoryBrand
 type ThinScreenBrand = ThinScreenBrand
@@ -4412,12 +4413,113 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         |> JsObjectDef.defineData (JsHeap.nameLiteral "whatToShow") (JsHeap.int mask)
         |> JsObjectDef.value
 
+    let preorderNextNode (node: JsHeap.Value) (root: JsHeap.Value) =
+        let first = childAtValue node 0L
+        if isObjectLike first then first
+        else
+            let mutable next = if node = root then JsHeap.null_() else nextSiblingGetter node
+            let mutable ancestor = node
+            while not (isObjectLike next) && isObjectLike ancestor && ancestor <> root do
+                ancestor <- parentNodeGetter ancestor
+                if isObjectLike ancestor && ancestor <> root then next <- nextSiblingGetter ancestor
+                else next <- JsHeap.null_()
+            next
+
+    let preorderPrevNode (node: JsHeap.Value) (root: JsHeap.Value) =
+        if node = root then JsHeap.null_()
+        else
+            let mutable prev = previousSiblingGetter node
+            if isObjectLike prev then
+                let mutable count = childCountValue prev
+                while count > 0L do
+                    prev <- childAtValue prev (count - 1L)
+                    count <- if isObjectLike prev then childCountValue prev else 0L
+                prev
+            else
+                let parent = parentNodeGetter node
+                if isObjectLike parent then parent else JsHeap.null_()
+
+    let iteratorFilterAccept (thisArg: JsHeap.Value) (node: JsHeap.Value) =
+        if not (walkerAccept thisArg node) then false
+        else
+            let filter = JsHeap.get thisArg (JsHeap.nameLiteral "filter")
+            if JsHeap.kind filter = JsHeap.ValueKind.function_ then
+                JsHeap.intValue (JsHeap.call1 filter (JsHeap.undefined()) node) = 1L
+            elif isObjectLike filter then
+                let acceptFn = JsHeap.get filter (JsHeap.nameLiteral "acceptNode")
+                if JsHeap.kind acceptFn = JsHeap.ValueKind.function_ then
+                    JsHeap.intValue (JsHeap.call1 acceptFn filter node) = 1L
+                else true
+            else true
+
+    let nodeIteratorNextNode (thisArg: JsHeap.Value) =
+        let root = JsHeap.get thisArg (JsHeap.nameLiteral "root")
+        let refNode = JsHeap.get thisArg (JsHeap.nameLiteral "referenceNode")
+        let before = JsHeap.get thisArg (JsHeap.nameLiteral "pointerBeforeReferenceNode") = JsHeap.bool true
+        let mutable candidate = if before then refNode else preorderNextNode refNode root
+        let mutable result = JsHeap.null_()
+        let mutable guard = 0L
+        while isObjectLike candidate && not (isObjectLike result) && guard < 1000000L do
+            guard <- guard + 1L
+            if iteratorFilterAccept thisArg candidate then
+                JsHeap.set thisArg (JsHeap.nameLiteral "referenceNode") candidate |> ignore
+                JsHeap.set thisArg (JsHeap.nameLiteral "pointerBeforeReferenceNode") (JsHeap.bool false) |> ignore
+                result <- candidate
+            else
+                candidate <- preorderNextNode candidate root
+        result
+
+    let nodeIteratorPreviousNode (thisArg: JsHeap.Value) =
+        let root = JsHeap.get thisArg (JsHeap.nameLiteral "root")
+        let refNode = JsHeap.get thisArg (JsHeap.nameLiteral "referenceNode")
+        let before = JsHeap.get thisArg (JsHeap.nameLiteral "pointerBeforeReferenceNode") = JsHeap.bool true
+        let mutable candidate = if not before then refNode else preorderPrevNode refNode root
+        let mutable result = JsHeap.null_()
+        let mutable guard = 0L
+        while isObjectLike candidate && not (isObjectLike result) && guard < 1000000L do
+            guard <- guard + 1L
+            if iteratorFilterAccept thisArg candidate then
+                JsHeap.set thisArg (JsHeap.nameLiteral "referenceNode") candidate |> ignore
+                JsHeap.set thisArg (JsHeap.nameLiteral "pointerBeforeReferenceNode") (JsHeap.bool true) |> ignore
+                result <- candidate
+            else
+                candidate <- preorderPrevNode candidate root
+        result
+
+    let nodeIteratorDetach (_thisArg: JsHeap.Value) = JsHeap.undefined()
+
+    let thinNodeIteratorCtor (thisArg: JsHeap.Value) = thisArg
+    let nodeIteratorClass =
+        JsClass.defineClass<ThinNodeIteratorBrand, _> (JsHeap.nameLiteral "NodeIterator") thinNodeIteratorCtor objectPrototype
+    let nodeIteratorProtoValue = nodeIteratorClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    JsObjectDef.ofValue<ThinNodeIteratorBrand> nodeIteratorProtoValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "nextNode") (JsHeap.nameLiteral "NodeIterator.nextNode") nodeIteratorNextNode
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "previousNode") (JsHeap.nameLiteral "NodeIterator.previousNode") nodeIteratorPreviousNode
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "detach") (JsHeap.nameLiteral "NodeIterator.detach") nodeIteratorDetach
+    |> JsObjectDef.value
+    |> ignore
+
+    let documentCreateNodeIterator (_thisArg: JsHeap.Value) (root: JsHeap.Value) (whatToShow: JsHeap.Value) (filter: JsHeap.Value) =
+        let mask =
+            if JsHeap.kind whatToShow = JsHeap.ValueKind.number then JsHeap.intValue whatToShow else -1L
+        let normFilter =
+            if isObjectLike filter || JsHeap.kind filter = JsHeap.ValueKind.function_ then filter else JsHeap.null_()
+        JsObjectDef.ofValue<ThinNodeIteratorBrand> (JsHeap.newObjectWithPrototype nodeIteratorProtoValue)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "root") root
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "referenceNode") root
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "pointerBeforeReferenceNode") (JsHeap.bool true)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "whatToShow") (JsHeap.int mask)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "filter") normFilter
+        |> JsObjectDef.value
+
     JsObjectDef.ofValue<ThinDocumentBrand> documentObj
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createTreeWalker") (JsHeap.nameLiteral "Document.createTreeWalker") documentCreateTreeWalker
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createNodeIterator") (JsHeap.nameLiteral "Document.createNodeIterator") documentCreateNodeIterator
     |> JsObjectDef.value
     |> ignore
     JsObjectDef.ofValue<ThinDocumentBrand> documentProtoValue
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createTreeWalker") (JsHeap.nameLiteral "Document.createTreeWalker") documentCreateTreeWalker
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createNodeIterator") (JsHeap.nameLiteral "Document.createNodeIterator") documentCreateNodeIterator
     |> JsObjectDef.value
     |> ignore
 
@@ -4992,10 +5094,80 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
         else
             let ctor, rejectFn = promiseMethod (JsHeap.nameLiteral "reject")
             JsHeap.call1 rejectFn ctor (imageEncodingError ())
+    let parseAttrNonNegInt (strVal: JsHeap.Value) =
+        if JsHeap.kind strVal <> JsHeap.ValueKind.string then -1L
+        else
+            let len = JsHeap.stringLength strVal
+            let mutable i = 0L
+            while i < len && (let c = JsHeap.stringCharCodeAt strVal i in c = 32L || c = 9L || c = 10L || c = 13L) do
+                i <- i + 1L
+            if i < len && JsHeap.stringCharCodeAt strVal i = 43L then i <- i + 1L
+            let mutable digits = 0L
+            let mutable acc = 0L
+            while i < len && (let c = JsHeap.stringCharCodeAt strVal i in c >= 48L && c <= 57L) do
+                digits <- digits + 1L
+                if acc < 1000000000L then
+                    acc <- acc * 10L + (JsHeap.stringCharCodeAt strVal i - 48L)
+                i <- i + 1L
+            if digits > 0L then acc else -1L
+    let isUsableValue (v: JsHeap.Value) =
+        let k = JsHeap.kind v
+        k <> JsHeap.ValueKind.undefined && k <> JsHeap.ValueKind.null_
+    let imageDimensionGetter (attrName: JsHeap.Name) (attrLiteral: JsHeap.Value) (isWidth: bool) (thisArg: JsHeap.Value) =
+        let mutable resolved = -1L
+        let parent = JsHeap.get thisArg (JsHeap.nameLiteral "parentNode")
+        if JsHeap.kind parent = JsHeap.ValueKind.object then
+            let layoutOp = JsHeap.get vmOperations (JsHeap.nameLiteral "layout")
+            if JsHeap.kind layoutOp = JsHeap.ValueKind.function_ then
+                let r = JsHeap.call1 layoutOp vmOperations thisArg
+                if JsHeap.kind r = JsHeap.ValueKind.object then
+                    let dv = JsHeap.get r attrName
+                    if isUsableValue dv then
+                        let bits = JsHeap.float64Bits dv
+                        if (bits &&& 9218868437227405312L) <> 9218868437227405312L && Float.cmp bits (Float.fromInt 0L) = 1L then
+                            resolved <- Float.toInt (Float.add bits (Float.div (Float.fromInt 1L) (Float.fromInt 2L)))
+        if resolved >= 0L then JsHeap.int resolved
+        else
+            let getAttr = JsHeap.get thisArg (JsHeap.nameLiteral "getAttribute")
+            let rawAttr =
+                if JsHeap.kind getAttr = JsHeap.ValueKind.function_ then
+                    JsHeap.call1 getAttr thisArg attrLiteral
+                else JsHeap.null_()
+            let attrVal = parseAttrNonNegInt rawAttr
+            if attrVal >= 0L then JsHeap.int attrVal
+            else
+                let state = imageStateOf thisArg
+                if (state >>> 40) = 2L then
+                    if isWidth then JsHeap.int ((state >>> 20) &&& 1048575L)
+                    else JsHeap.int (state &&& 1048575L)
+                else JsHeap.int 0L
+    let imageDimensionSetter (attrLiteral: JsHeap.Value) (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        let n =
+            if not (isUsableValue value) then 0L
+            else
+                let bits = JsHeap.float64Bits value
+                if (bits &&& 9218868437227405312L) = 9218868437227405312L || Float.cmp bits (Float.fromInt 0L) <= 0L then 0L
+                else Float.toInt bits
+        let setAttr = JsHeap.get thisArg (JsHeap.nameLiteral "setAttribute")
+        if JsHeap.kind setAttr = JsHeap.ValueKind.function_ then
+            JsHeap.call2 setAttr thisArg attrLiteral (JsHeap.toString (JsHeap.int n)) |> ignore
+        JsHeap.undefined()
+    let imageWidthGetter (thisArg: JsHeap.Value) = imageDimensionGetter (JsHeap.nameLiteral "width") (JsHeap.stringLiteral "width") true thisArg
+    let imageWidthSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) = imageDimensionSetter (JsHeap.stringLiteral "width") thisArg value
+    let imageHeightGetter (thisArg: JsHeap.Value) = imageDimensionGetter (JsHeap.nameLiteral "height") (JsHeap.stringLiteral "height") false thisArg
+    let imageHeightSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) = imageDimensionSetter (JsHeap.stringLiteral "height") thisArg value
     JsObjectDef.ofValue<ThinHTMLElementBrand> protoImage
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "complete") (JsHeap.functionValue imageComplete (JsHeap.nameLiteral "HTMLImageElement.complete.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "naturalWidth") (JsHeap.functionValue imageNaturalWidth (JsHeap.nameLiteral "HTMLImageElement.naturalWidth.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "naturalHeight") (JsHeap.functionValue imageNaturalHeight (JsHeap.nameLiteral "HTMLImageElement.naturalHeight.get")) true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "width")
+        (JsHeap.functionValue imageWidthGetter (JsHeap.nameLiteral "HTMLImageElement.width.get"))
+        (JsHeap.functionValue imageWidthSetter (JsHeap.nameLiteral "HTMLImageElement.width.set"))
+        true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "height")
+        (JsHeap.functionValue imageHeightGetter (JsHeap.nameLiteral "HTMLImageElement.height.get"))
+        (JsHeap.functionValue imageHeightSetter (JsHeap.nameLiteral "HTMLImageElement.height.set"))
+        true true
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "decode") (JsHeap.nameLiteral "HTMLImageElement.decode") imageDecode
     |> JsObjectDef.value
     |> ignore

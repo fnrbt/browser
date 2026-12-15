@@ -68,11 +68,13 @@ module Specificity =
 type IndexedRule = {
     Rule: CssParser.Rule
     RuleIndex: int
+    OrderSlot: int
 }
 
 type IndexedStyleSheetItem = {
     Item: CssParser.StyleSheetItem
     ItemIndex: int
+    OrderSlot: int
 }
 
 type CascadeOrigin =
@@ -1237,13 +1239,24 @@ let private buildStylesheetIndex (prepareRule: CssParser.Rule -> MatchedDecl lis
         | CssParser.ContainerRule cr -> List.iter prepareItem cr.Items
         | _ -> ()
 
+    let mutable ruleIndex = 0
+    let mutable orderSlot = 0
+    let rec countNestedRules (item: CssParser.StyleSheetItem) =
+        match item with
+        | CssParser.NormalRule _ -> 1
+        | CssParser.MediaRule mr -> mr.Items |> List.sumBy countNestedRules
+        | CssParser.SupportsRule sr -> sr.Items |> List.sumBy countNestedRules
+        | CssParser.LayerRule lr -> lr.Items |> List.sumBy countNestedRules
+        | CssParser.ContainerRule cr -> cr.Items |> List.sumBy countNestedRules
+        | _ -> 0
+    let ruleOrderStride = 1000
     for cssRule in stylesheet do
         prepareItem cssRule
         match cssRule with
         | CssParser.NormalRule rule ->
-            let indexedRule = { Rule = rule; RuleIndex = ruleIndex }
+            let indexedRule = { Rule = rule; RuleIndex = ruleIndex; OrderSlot = orderSlot }
             let origin = originForRuleIndex uaRuleCount userRuleCount ruleIndex
-            let orderBase = ruleIndex * itemOrderStride
+            let orderBase = orderSlot * ruleOrderStride
             let hasScrollbar = scrollbarRules.ContainsKey(box rule)
             if hasScrollbar then elemScrollbarRules.Add indexedRule
             // These arms have no keyed bucket. Every ordinary element matches with
@@ -1300,29 +1313,36 @@ let private buildStylesheetIndex (prepareRule: CssParser.Rule -> MatchedDecl lis
                 armIdx <- armIdx + 1
             if hasPseudo then pseudoRules.Add indexedRule
             ruleIndex <- ruleIndex + 1
+            orderSlot <- orderSlot + 1
         | CssParser.MediaRule _ as mr ->
-            mediaRules <- { Item = mr; ItemIndex = ruleIndex } :: mediaRules
+            mediaRules <- { Item = mr; ItemIndex = ruleIndex; OrderSlot = orderSlot } :: mediaRules
             ruleIndex <- ruleIndex + 1
+            orderSlot <- orderSlot + max 1 (countNestedRules cssRule)
         | CssParser.ContainerRule _ as cr ->
-            containerRules <- { Item = cr; ItemIndex = ruleIndex } :: containerRules
+            containerRules <- { Item = cr; ItemIndex = ruleIndex; OrderSlot = orderSlot } :: containerRules
             ruleIndex <- ruleIndex + 1
+            orderSlot <- orderSlot + max 1 (countNestedRules cssRule)
         | CssParser.SupportsRule _ as item ->
             // These can expand to normal rules, but may require runtime feature/query
             // evaluation. Keep them as a source-ordered fallback bucket.
-            otherRules <- { Item = item; ItemIndex = ruleIndex } :: otherRules
+            otherRules <- { Item = item; ItemIndex = ruleIndex; OrderSlot = orderSlot } :: otherRules
             ruleIndex <- ruleIndex + 1
+            orderSlot <- orderSlot + max 1 (countNestedRules cssRule)
         | CssParser.LayerRule _ as item ->
             // These can expand to normal rules, but may require runtime feature/query
             // evaluation. Keep them as a source-ordered fallback bucket.
-            otherRules <- { Item = item; ItemIndex = ruleIndex } :: otherRules
+            otherRules <- { Item = item; ItemIndex = ruleIndex; OrderSlot = orderSlot } :: otherRules
             ruleIndex <- ruleIndex + 1
+            orderSlot <- orderSlot + max 1 (countNestedRules cssRule)
         | CssParser.LayerStatement _ as item ->
             // Statement-form @layer a, b, c; carries no decls but pre-declares layer
             // order; keep it in source position so computeLayerOrders can register names.
-            otherRules <- { Item = item; ItemIndex = ruleIndex } :: otherRules
+            otherRules <- { Item = item; ItemIndex = ruleIndex; OrderSlot = orderSlot } :: otherRules
             ruleIndex <- ruleIndex + 1
+            orderSlot <- orderSlot + 1
         | _ ->
             ruleIndex <- ruleIndex + 1
+            orderSlot <- orderSlot + 1
 
     {
         ById = toRevMap byId
@@ -3969,20 +3989,20 @@ let private collectLayeredIndexedDecls
         | None ->
             decls |> List.iter results.Add
 
-    let rec collectItems origin itemIndex activeLayer activeLayerName nestedIdx items =
+    let rec collectItems origin orderSlot activeLayer activeLayerName nestedIdx items =
         let mutable nextNestedIdx = nestedIdx
         for item in items do
             match item with
             | CssParser.NormalRule rule ->
-                let orderBase = itemIndex * itemOrderStride + nextNestedIdx * ruleOrderStride
+                let orderBase = (orderSlot + nextNestedIdx) * ruleOrderStride
                 collectRuleDecls origin orderBase rule |> addDecls activeLayer
                 nextNestedIdx <- nextNestedIdx + 1
             | CssParser.MediaRule mediaRule ->
                 if evaluateMediaQuery mediaRule.Query viewportWidth viewportHeight then
-                    nextNestedIdx <- collectItems origin itemIndex activeLayer activeLayerName nextNestedIdx mediaRule.Items
+                    nextNestedIdx <- collectItems origin orderSlot activeLayer activeLayerName nextNestedIdx mediaRule.Items
             | CssParser.SupportsRule sr ->
                 if evaluateSupportsCondition sr.Condition then
-                    nextNestedIdx <- collectItems origin itemIndex activeLayer activeLayerName nextNestedIdx sr.Items
+                    nextNestedIdx <- collectItems origin orderSlot activeLayer activeLayerName nextNestedIdx sr.Items
             | CssParser.LayerRule lr ->
                 let layerName =
                     match lr.Name with
@@ -3995,7 +4015,7 @@ let private collectLayeredIndexedDecls
                     match layerName with
                     | Some n -> registerName n
                     | None -> registerAnonymous ()
-                nextNestedIdx <- collectItems origin itemIndex (Some layerOrder) layerName nextNestedIdx lr.Items
+                nextNestedIdx <- collectItems origin orderSlot (Some layerOrder) layerName nextNestedIdx lr.Items
             | CssParser.LayerStatement names ->
                 for n in names do
                     let qualified =
@@ -4006,6 +4026,7 @@ let private collectLayeredIndexedDecls
             | _ -> ()
         nextNestedIdx
 
+    ignore itemOrderStride
     indexedItems
     |> List.sortBy (fun indexedItem -> indexedItem.ItemIndex)
     |> List.iter (fun indexedItem ->
@@ -4014,7 +4035,7 @@ let private collectLayeredIndexedDecls
         | CssParser.LayerStatement names ->
             for n in names do registerName n |> ignore
         | _ ->
-            collectItems origin indexedItem.ItemIndex None None 0 [indexedItem.Item] |> ignore)
+            collectItems origin indexedItem.OrderSlot None None 0 [indexedItem.Item] |> ignore)
     results |> Seq.toList
 
 /// A rule inside @media / @supports / @layer, as collectLayeredIndexedDecls would reach it in one
@@ -4211,6 +4232,7 @@ let private groupedRuleIndexFor (indexed: IndexedStylesheet) (viewportWidth: flo
 
 type private PreparedContainerRule = {
     ItemIndex: int
+    OrderSlot: int
     Query: ParsedContainerQuery
     Items: CssParser.StyleSheetItem list
 }
@@ -4240,7 +4262,7 @@ let private containerRuleIndexFor (indexed: IndexedStylesheet) (viewportWidth: f
                 for item in indexed.ContainerRules do
                     match item.Item with
                     | CssParser.ContainerRule cr ->
-                        prep.Add { ItemIndex = item.ItemIndex; Query = parseContainerQueryOnce cr.Query; Items = cr.Items }
+                        prep.Add { ItemIndex = item.ItemIndex; OrderSlot = item.OrderSlot; Query = parseContainerQueryOnce cr.Query; Items = cr.Items }
                     | _ -> ()
                 let created = {
                     Prepared = prep.ToArray()
@@ -4287,7 +4309,7 @@ let private containerRuleIndexFor (indexed: IndexedStylesheet) (viewportWidth: f
                             let nested = flattenRules viewportWidth viewportHeight p.Items
                             let mutable nestedIdx = 0
                             for rule in nested do
-                                let orderBase = p.ItemIndex * itemOrderStride + nestedIdx * ruleOrderStride
+                                let orderBase = (p.OrderSlot + nestedIdx) * ruleOrderStride
                                 nestedIdx <- nestedIdx + 1
                                 rules.Add { Rule = rule; Origin = origin; OrderBase = orderBase; LayerOrder = None }
                         let built = buildGroupedRuleIndexFromRules indexed.ScrollbarRules (rules.ToArray())
@@ -4521,7 +4543,7 @@ let private matchElementArmsIndexedUsing trace (indexed: IndexedStylesheet) (ele
             match indexed.ScrollbarRules.TryGetValue(box ir.Rule) with
             | true, scrollbar ->
                 let origin = originForRuleIndex uaCount userCount ir.RuleIndex
-                for d in scrollbarDeclarations origin (ir.RuleIndex * itemOrderStride) -1 predicate scrollbar do
+                for d in scrollbarDeclarations origin (ir.OrderSlot * ruleOrderStride) -1 predicate scrollbar do
                     out.Add d
             | _ -> ()
         let addGroupedScrollbars (sbRules: GroupedRule[]) =
@@ -4632,7 +4654,7 @@ let private matchRulesIndexedUsing trace declarations (universal: IndexedRule li
     let normalDecls =
         candidates
         |> Seq.collect (fun ir ->
-            collectRuleDecls "flat" (originForRuleIndex uaCount userCount ir.RuleIndex) (ir.RuleIndex * itemOrderStride) -1 ir.Rule)
+            collectRuleDecls "flat" (originForRuleIndex uaCount userCount ir.RuleIndex) (ir.OrderSlot * ruleOrderStride) -1 ir.Rule)
         |> Seq.toList
 
     // Process container rules (cached & key-indexed per container stack)
@@ -6977,6 +6999,14 @@ let rec private substituteTokens (computed: Map<string, Value>) (seen: Set<strin
                 let light, dark = splitAtComma args
                 let chosen = if lightDark.Value then dark |> Option.defaultValue [] else light
                 put (substituteTokens computed seen lightDark chosen)
+            | CvFunction ("env", args) ->
+                let nameTokens, fallback = splitAtComma args
+                let fromFallback () = fallback |> Option.bind (substituteTokens computed seen lightDark)
+                let name = nameTokens |> List.tryPick (fun t -> match t with CvIdent n -> Some n | _ -> None)
+                match name with
+                | Some n when n = "safe-area-inset-top" || n = "safe-area-inset-right" || n = "safe-area-inset-bottom" || n = "safe-area-inset-left" ->
+                    put (Some [CvDimension (0.0, "0", "px")])
+                | _ -> put (fromFallback ())
             | CvFunction (name, args) ->
                 put (substituteTokens computed seen lightDark args |> Option.map (fun args -> [CvFunction (name, args)]))
             | CvBlock (opener, inner) ->
@@ -7082,6 +7112,7 @@ let private computeStyleFromLayer (ctx: Units.Context) (registrations: Map<strin
         let hasSubstText (s: string) =
             s.IndexOf("var(", System.StringComparison.OrdinalIgnoreCase) >= 0
             || s.IndexOf("light-dark(", System.StringComparison.OrdinalIgnoreCase) >= 0
+            || s.IndexOf("env(", System.StringComparison.OrdinalIgnoreCase) >= 0
         let isUnresolvedValue = function
             | Unresolved _ | WithUrlBase (_, Unresolved _) -> true
             | Keyword s -> hasSubstText s
@@ -7121,6 +7152,19 @@ let private computeStyleFromLayer (ctx: Units.Context) (registrations: Map<strin
                     | _ -> ()
         validatePass false
         validatePass true
+
+    // Non-custom properties whose substitution failed at computed-value time revert to inherited/initial.
+    for KeyValue(prop, _) in cascaded do
+        if not (prop.StartsWith("--", System.StringComparison.Ordinal)) then
+            match Map.tryFind prop style with
+            | Some ((Unresolved _ | WithUrlBase (_, Unresolved _)) as value) ->
+                match tryResolveValueWithSeen Set.empty (CssParser.normalizeComponents prop) None style value with
+                | None ->
+                    style <-
+                        if Set.contains prop inheritedProperties then inheritValue prop style
+                        else initialValue prop style
+                | Some _ -> ()
+            | _ -> ()
 
     // Resolve relative font-weight keywords (bolder/lighter) against the parent's
     // computed weight (CSS Fonts §2.2.1 bucketed mapping). Store the resolved absolute
@@ -7508,6 +7552,8 @@ let private resolveFontSizePx (ctx: Units.Context) (value: Value option) : float
             let v = parseLengthString s |> Option.defaultValue (Keyword s)
             Units.resolveWithPercentageBase (Some ctx.FontSize) ctx v
             |> Option.defaultValue ctx.FontSize |> max 0.0
+    | Some (Length (v, "")) when v <> 0.0 && ctx.QuirksMode = 0 ->
+        ctx.FontSize
     | Some v ->
         Units.resolveWithPercentageBase (Some ctx.FontSize) ctx v
         |> Option.defaultValue ctx.FontSize |> max 0.0
@@ -7863,6 +7909,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     let parseColorWithCurrent (textColor: DrawOp.Color) (value: Value) =
         match value with
         | CurrentColor -> Some textColor
+        | Keyword s when s.Equals("currentcolor", System.StringComparison.OrdinalIgnoreCase) -> Some textColor
         | other -> parseColor other
 
     let display =
@@ -8213,7 +8260,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
         BoxModel = boxModel
         Color = textColor
-        BackgroundColor = get "background-color" |> Option.bind parseColor
+        BackgroundColor = get "background-color" |> Option.bind (parseColorWithCurrent textColor)
         BackgroundImages = urls
         BackgroundLayers =
             let convertStop (s: GradientStop) : Style.GradientColorStop =
@@ -8457,7 +8504,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         FontFamily =
             let rawValue = get "font-family"
             match rawValue with
-            | Some (Keyword f) ->
+            | Some (Keyword f) when not (f.Equals("unset", System.StringComparison.OrdinalIgnoreCase)) ->
                 // Parse comma-separated fallback chain: "Helvetica, Arial, sans-serif"
                 let families =
                     f.Split(',')
@@ -8471,6 +8518,10 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "bold") -> Style.Bold
             | Some (Keyword "normal") -> Style.Normal
             | Some (Length (w, _)) when w >= 100.0 && w <= 900.0 -> Style.Weight (int w)
+            | Some (Calc expr) ->
+                match Units.evalCalcTyped ctx expr with
+                | Some (w, Units.CalcNumberValue) when w >= 1.0 -> Style.Weight (int (round (max 1.0 (min 1000.0 w))))
+                | _ -> Style.Normal
             | _ -> Style.Normal
         FontStyle =
             match get "font-style" with
@@ -8881,6 +8932,10 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         Opacity =
             match get "opacity" with
             | Some (Length (v, _)) -> Some (max 0.0 (min 1.0 v))
+            | Some (Calc expr) ->
+                match Units.evalCalcTyped ctx expr with
+                | Some (v, Units.CalcNumberValue) -> Some (max 0.0 (min 1.0 v))
+                | _ -> None
             | Some (Keyword s) ->
                 match System.Double.TryParse(s) with
                 | (true, v) -> Some (max 0.0 (min 1.0 v))
@@ -8896,6 +8951,20 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
 
         Transform =
             let px (cv: ComponentValue) = CssParser.componentLength cv |> Option.bind (Units.resolve ctx)
+            let scaleNum (cv: ComponentValue) =
+                match CssParser.componentNumberOrFraction cv with
+                | Some v -> Some v
+                | None ->
+                    match cv with
+                    | CvFunction _ ->
+                        match CssParser.parseValueFromComponents [ cv ] with
+                        | Calc expr ->
+                            match Units.evalCalcTyped ctx expr with
+                            | Some (v, Units.CalcNumberValue) -> Some v
+                            | _ -> None
+                        | Length (v, "%") -> Some (v / 100.0)
+                        | _ -> None
+                    | _ -> None
             // A translation; a percentage is of the element's own box, resolved at layout.
             let translation (x: ComponentValue option) (y: ComponentValue option) : Style.TransformFunction list option =
                 let axis (cv: ComponentValue option) =
@@ -8963,13 +9032,13 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | None | Some (Keyword "none") -> []
                 | Some v ->
                     match nonSpaceComponents v with
-                    | [ s ] -> CssParser.componentNumberOrFraction s |> Option.map (fun s -> [ Style.Scale(s, s) ]) |> Option.defaultValue []
+                    | [ s ] -> scaleNum s |> Option.map (fun s -> [ Style.Scale(s, s) ]) |> Option.defaultValue []
                     | [ x; y ] ->
-                        match CssParser.componentNumberOrFraction x, CssParser.componentNumberOrFraction y with
+                        match scaleNum x, scaleNum y with
                         | Some x, Some y -> [ Style.Scale(x, y) ]
                         | _ -> []
                     | [ x; y; z ] ->
-                        match CssParser.componentNumberOrFraction x, CssParser.componentNumberOrFraction y, CssParser.componentNumberOrFraction z with
+                        match scaleNum x, scaleNum y, scaleNum z with
                         | Some x, Some y, Some z -> [ Style.Scale3d(x, y, z) ]
                         | _ -> []
                     | _ -> []
@@ -9010,17 +9079,16 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                                 else Some [ Style.Rotate 0.0 ]
                             | _ -> None
                         | "scale", [ [ s ] ] ->
-                            CssParser.componentNumberOrFraction s |> Option.map (fun s -> [ Style.Scale(s, s) ])
+                            scaleNum s |> Option.map (fun s -> [ Style.Scale(s, s) ])
                         | "scale", [ [ x ]; [ y ] ] ->
-                            match CssParser.componentNumberOrFraction x, CssParser.componentNumberOrFraction y with
+                            match scaleNum x, scaleNum y with
                             | Some x, Some y -> Some [ Style.Scale(x, y) ]
                             | _ -> None
-                        | "scalex", [ [ x ] ] -> CssParser.componentNumberOrFraction x |> Option.map (fun x -> [ Style.Scale(x, 1.0) ])
-                        | "scaley", [ [ y ] ] -> CssParser.componentNumberOrFraction y |> Option.map (fun y -> [ Style.Scale(1.0, y) ])
-                        | "scalez", [ [ z ] ] -> CssParser.componentNumberOrFraction z |> Option.map (fun z -> [ Style.Scale3d(1.0, 1.0, z) ])
+                        | "scalex", [ [ x ] ] -> scaleNum x |> Option.map (fun x -> [ Style.Scale(x, 1.0) ])
+                        | "scaley", [ [ y ] ] -> scaleNum y |> Option.map (fun y -> [ Style.Scale(1.0, y) ])
+                        | "scalez", [ [ z ] ] -> scaleNum z |> Option.map (fun z -> [ Style.Scale3d(1.0, 1.0, z) ])
                         | "scale3d", [ [ x ]; [ y ]; [ z ] ] ->
-                            match CssParser.componentNumberOrFraction x, CssParser.componentNumberOrFraction y,
-                                  CssParser.componentNumberOrFraction z with
+                            match scaleNum x, scaleNum y, scaleNum z with
                             | Some x, Some y, Some z -> Some [ Style.Scale3d(x, y, z) ]
                             | _ -> None
                         | "skew", [ [ x ] ] | "skewx", [ [ x ] ] ->
@@ -9849,7 +9917,7 @@ let private pseudoElementIndexFor (indexed: IndexedStylesheet) (pseudoElem: CssP
                                 | UniversalKey -> universalRa.Add cand
             for i = 0 to indexed.PseudoRules.Length - 1 do
                 let ir = indexed.PseudoRules.[i]
-                visitRule (ir.RuleIndex * itemOrderStride) -1 ir.Rule
+                visitRule (ir.OrderSlot * ruleOrderStride) -1 ir.Rule
             for i = 0 to grouped.PseudoPositions.Length - 1 do
                 let g = grouped.Rules.[grouped.PseudoPositions.[i]]
                 visitRule g.OrderBase (Option.defaultValue -1 g.LayerOrder) g.Rule

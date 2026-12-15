@@ -240,7 +240,8 @@ module Resize =
     let private observer value = Binding.receiverOf "ResizeObserver" JsInterop.tryShared<ResizeObserverState> value
     let private entry value = Binding.receiverOf "ResizeObserverEntry" JsInterop.tryShared<ResizeObserverEntryState> value
     let private size value = Binding.receiverOf "ResizeObserverSize" JsInterop.tryShared<ResizeObserverSizeState> value
-    let private rect value = (Binding.receiverOf "DOMRectReadOnly" JsInterop.tryShared<DomRectReadOnlyState> value).Rect
+    let private rectState value = Binding.receiverOf "DOMRectReadOnly" JsInterop.tryShared<DomRectReadOnlyState> value
+    let private rect value = (rectState value).Rect
 
     let private removeTarget (self: ResizeObserverState) (node: DomNode) =
         self.Targets <- self.Targets |> List.filter (fun target -> not (obj.ReferenceEquals(target.Node, node)))
@@ -286,6 +287,31 @@ module Resize =
             let init = Binding.dictionary "DOMRectReadOnly" input
             let read name = number (Binding.dictionaryValue init name)
             create (read "x") (read "y") (read "width") (read "height"))
+        let createMutable x y width height =
+            let value = JsInterop.ofShared ({ Rect = { x = x; y = y; width = width; height = height } }: DomRectReadOnlyState)
+            Binding.setPrototype realm value (Binding.prototypeOf realm "DOMRect")
+            value
+        let rectProto =
+            Binding.defineInterface realm "DOMRect" (Some "DOMRectReadOnly") 0
+                (Some (fun this args ->
+                    createMutable (number (Binding.arg args 0)) (number (Binding.arg args 1))
+                        (number (Binding.arg args 2)) (number (Binding.arg args 3))
+                    |> Binding.constructed realm this))
+        let mutableMembers: (string * (DamageTracker.Rect -> float) * (DamageTracker.Rect -> float -> DamageTracker.Rect)) list =
+            [ "x", (fun b -> b.x), (fun b v -> { b with x = v })
+              "y", (fun b -> b.y), (fun b v -> { b with y = v })
+              "width", (fun b -> b.width), (fun b v -> { b with width = v })
+              "height", (fun b -> b.height), (fun b v -> { b with height = v }) ]
+        for name, read, write in mutableMembers do
+            Binding.attribute realm rectProto name
+                (fun self -> JsInterop.ofNumber (read (rect self)))
+                (Some (fun self v ->
+                    let st = rectState self
+                    st.Rect <- write st.Rect (JsInterop.toNumber v)))
+        Binding.operation1 realm (JsInterop.get rectProto "constructor") "fromRect" 0 (fun _ _ input ->
+            let init = Binding.dictionary "DOMRect" input
+            let read name = number (Binding.dictionaryValue init name)
+            createMutable (read "x") (read "y") (read "width") (read "height"))
 
     let install (realm: Binding.Realm) =
         // The rendering update must retry skipped observations without blocking the

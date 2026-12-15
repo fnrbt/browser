@@ -12297,6 +12297,127 @@ let private testBatch26VisualAndCssParity () =
             ie7Ok overflowOk rowGapOk gapInfo pseudoOk containOk clipShapeOk insetShadowOk
     )
 
+let private testBatch27VisualAndCssParity () =
+    test "Batch 27: @starting-style/@layer, multi-gradient+axis, @media stride, currentColor/env/calc/unitless/var-unset, mask-var, svg use color, grad opacity+len, body overflow, pseudo height" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+
+        // 1. @starting-style inside @layer + multi-layer gradient + radial axis + >120 rules in @media + cascade properties + non-empty pseudo height
+        let paddingRules =
+            [ for i in 0 .. 125 -> sprintf ".b27p%d { color: #111; }" i ]
+            |> String.concat "\n"
+        let css1 = Browser.CssParser.parse (sprintf """
+            @layer components, utilities;
+            @layer components {
+                @starting-style { .ly { opacity: 0; } }
+                .ly { color: rgb(255, 0, 0); }
+            }
+            @layer utilities {
+                .ly { color: rgb(0, 128, 0); }
+            }
+            @media screen {
+                %s
+                #ord { color: rgb(255, 0, 0); }
+            }
+            @media screen {
+                #ord { color: rgb(0, 0, 255); }
+            }
+            body { font-family: TestSans; font-size: 20px; }
+            #prop {
+                color: rgb(12, 34, 56);
+                background-color: currentColor;
+                font-size: .813;
+                font-weight: clamp(400, 700, 700);
+                opacity: calc(0 * 1);
+                transform: scale(calc(0 * 1));
+                position: fixed;
+                bottom: env(safe-area-inset-bottom, 10px);
+                padding-bottom: env(safe-area-max-inset-bottom, 36px);
+                font-family: var(--missing-ff);
+            }
+            #nav::after { content: "Menu"; display: block; height: 0; }
+            #msk { width: 20px; height: 20px; background-color: rgb(200, 10, 10); --m: url(icon.svg); mask-image: var(--m); }
+        """ paddingRules)
+        let dom1 = Browser.HtmlParser.parse """<html><body><div id="ly" class="ly">L</div><div id="ord">O</div><h1 id="prop">P</h1><div id="nav"></div><div id="msk"></div></body></html>"""
+        let root1 = Browser.MutableDom.fromDomNode factory dom1
+        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 800.0 600.0 css1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let layerOk =
+            match findById "ly" box1 with
+            | Some b -> b.style.Color = Browser.DrawOp.Color.rgb 0uy 128uy 0uy
+            | None -> false
+        let mediaStrideOk =
+            match findById "ord" box1 with
+            | Some b -> b.style.Color = Browser.DrawOp.Color.rgb 0uy 0uy 255uy
+            | None -> false
+        let propsOk =
+            match findById "prop" box1 with
+            | Some b ->
+                let st = b.style
+                st.BackgroundColor = Some (Browser.DrawOp.Color.rgb 12uy 34uy 56uy)
+                && abs (st.FontSize - 20.0) < 0.01
+                && st.FontWeight = Browser.Style.Weight 700
+                && st.Opacity = Some 0.0
+                && st.Transform = Some [ Browser.Style.Scale(0.0, 0.0) ]
+                && st.Bottom = Some 0.0
+                && abs (st.BoxModel.Padding.Bottom - 36.0) < 0.01
+                && st.FontFamily = [ "TestSans" ]
+            | None -> false
+        let pseudoHeightOk =
+            match findById "nav" box1 with
+            | Some n -> n.children |> List.exists (fun p -> p.tag = "pseudo" && abs p.height < 0.5)
+            | None -> false
+        let maskVarOk =
+            match findById "msk" box1 with
+            | Some m ->
+                let ops = Browser.Paint.paintBox 0.0 0.0 m
+                not (ops |> List.exists (function Browser.DrawOp.FillRect _ -> true | _ -> false))
+            | None -> false
+
+        // 2. Multi-layer gradient + radial axis position
+        let multiGradOk =
+            match Browser.CssParser.parseValue "linear-gradient(180deg, #fff, #000), radial-gradient(ellipse at top right, #f00, transparent)" with
+            | Browser.CssParser.Gradients [ _; Browser.CssParser.RadialGradientValue (_, atX, atY, _, _, _, _) ] ->
+                abs (atX - 100.0) < 0.01 && abs atY < 0.01
+            | _ -> false
+
+        // 3. RendererBackend gradient opacity + CSS gradient-line half-length
+        let gradCmds =
+            Browser.RendererBackend.translate [
+                Browser.DrawOp.Save
+                Browser.DrawOp.SetOpacity 0.5
+                Browser.DrawOp.FillLinearGradient(0.0, 0.0, 200.0, 100.0, 0.0,
+                    [ (0.0, Browser.DrawOp.Color.rgb 255uy 0uy 0uy); (1.0, Browser.DrawOp.Color.rgb 0uy 0uy 255uy) ], None, false)
+                Browser.DrawOp.Restore
+            ]
+        let gradRenderOk =
+            gradCmds |> List.exists (function
+                | Rbt.Renderer.Cmd.FillPath (_, Rbt.Renderer.Types.LinearGradient (p0, p1, s0 :: _, _), _) ->
+                    s0.StopColor.A <= 130uy && s0.StopColor.A >= 125uy && abs ((float p0.Y - float p1.Y) - 100.0) < 0.5
+                | _ -> false)
+
+        // 4. SVG <use> propagates currentColor to <symbol> + <body> overflow propagation
+        let cssSvg = Browser.CssParser.parse """
+            body { margin: 0; overflow-y: scroll; }
+            #tall { height: 1000px; }
+        """
+        let domSvg = Browser.HtmlParser.parse """<html><body><svg width="20" height="20"><defs><symbol id="ic" viewBox="0 0 10 10"><path d="M0 0h10v10z" fill="currentColor"/></symbol></defs><use href="#ic" color="rgb(255, 255, 255)" width="10" height="10"/></svg><div id="tall"></div></body></html>"""
+        let rootSvg = Browser.MutableDom.fromDomNode factory domSvg
+        let boxSvg, _ = Browser.IncrementalLayout.layoutRoot rootSvg 200.0 150.0 cssSvg Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let opsSvg = Browser.Paint.paintBox 0.0 0.0 boxSvg
+        let svgUseColorOk =
+            opsSvg |> List.exists (function Browser.DrawOp.SetFillColor c -> c.R = 255uy && c.G = 255uy && c.B = 255uy | _ -> false)
+        let bodyOverflowOk =
+            let _, sh = Browser.IncrementalLayout.scrollContentSize boxSvg
+            let hasBodyClip = opsSvg |> List.exists (function Browser.DrawOp.SaveClip (_, _, cw, ch) -> abs (cw - 200.0) < 20.0 && abs (ch - 150.0) < 1.0 | _ -> false)
+            sh >= 1000.0 && not hasBodyClip
+
+        let ok = layerOk && mediaStrideOk && propsOk && pseudoHeightOk && maskVarOk && multiGradOk && gradRenderOk && svgUseColorOk && bodyOverflowOk
+        ok, sprintf "layer=%b stride=%b props=%b ph=%b mask=%b mgrad=%b grend=%b usec=%b bodyov=%b"
+            layerOk mediaStrideOk propsOk pseudoHeightOk maskVarOk multiGradOk gradRenderOk svgUseColorOk bodyOverflowOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -12784,6 +12905,7 @@ let runAll () =
     testBatch24VisualAndCssParity()
     testBatch25VisualAndCssParity()
     testBatch26VisualAndCssParity()
+    testBatch27VisualAndCssParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

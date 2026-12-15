@@ -548,6 +548,7 @@ type SvgContext = {
     Defs: Svg.SvgDefs
     UseScope: SvgUseScope option
     ActiveUses: string list
+    CurrentColor: Color option
     PatternContents: Map<string, MLayoutBox list>  // pattern children by id
     ViewportW: float  // current SVG viewport width (for <use> default sizing)
     ViewportH: float
@@ -558,6 +559,7 @@ let emptySvgCtx = {
     Defs = Svg.SvgDefs.empty
     UseScope = None
     ActiveUses = []
+    CurrentColor = None
     PatternContents = Map.empty
     ViewportW = 0.0
     ViewportH = 0.0
@@ -569,11 +571,13 @@ let private svgOpacity box name =
     | Some (CssParser.Length (n, "")) -> max 0. (min 1. n)
     | _ -> 1.
 
-let private svgColor (box: MLayoutBox) value opacity =
+let private svgColor (svgCtx: SvgContext) (box: MLayoutBox) value opacity =
     let c =
         match value with
         | CssParser.Color (r,g,b,a) -> Color.rgba r g b a
-        | CssParser.CurrentColor -> box.style.Color
+        | CssParser.CurrentColor ->
+            if box.attrs.ContainsKey "color" then box.style.Color
+            else svgCtx.CurrentColor |> Option.defaultValue box.style.Color
         | _ -> Color.black
     if opacity = 1. then c else { c with A = byte (float c.A * opacity) }
 
@@ -584,10 +588,10 @@ let private isNoPaint = function
     | CssParser.Keyword s -> s.Equals("none", StringComparison.OrdinalIgnoreCase)
     | _ -> false
 
-let private beginFill (ops: ResizeArray<DrawOp>) box =
+let private beginFill (ops: ResizeArray<DrawOp>) (svgCtx: SvgContext) box =
     let fill = shapeFill box
     if isNoPaint fill then false else
-    ops.Add(SetFillColor (svgColor box fill (svgOpacity box "fill-opacity")))
+    ops.Add(SetFillColor (svgColor svgCtx box fill (svgOpacity box "fill-opacity")))
     true
 
 let private beginStroke (ops: ResizeArray<DrawOp>) box (ctx: SvgContext) =
@@ -604,7 +608,7 @@ let private beginStroke (ops: ResizeArray<DrawOp>) box (ctx: SvgContext) =
             | _ -> fallback
         let width = length "stroke-width" 1.
         if width <= 0. then false else
-        ops.Add(SetStrokeColor (svgColor box stroke (svgOpacity box "stroke-opacity")))
+        ops.Add(SetStrokeColor (svgColor ctx box stroke (svgOpacity box "stroke-opacity")))
         ops.Add(SetLineWidth width)
         match svgProperty box "stroke-linecap" with
         | Some (CssParser.Keyword cap) -> ops.Add(SetStrokeCap cap)
@@ -1016,12 +1020,18 @@ let private clipWidthStack = System.Collections.Generic.Stack<float>()
 /// Paint a layout box at absolute canvas coordinates with optional parent context
 /// mask-image / -webkit-mask-image / mask with a url() image layer.
 let private hasImageMask (box: MLayoutBox) =
-    let isUrl (v: CssParser.Value) =
-        match v with
+    let isUrl prop (v: CssParser.Value) =
+        let resolved =
+            match v with
+            | CssParser.Unresolved _ | CssParser.WithUrlBase _ -> Cascade.resolveVarFor prop box.computed v
+            | _ -> v
+        match resolved with
         | CssParser.Keyword s -> s.TrimStart().ToLowerInvariant().StartsWith("url(")
         | _ -> false
     [ "mask-image"; "-webkit-mask-image"; "mask"; "-webkit-mask" ]
-    |> List.exists (fun prop -> match Map.tryFind prop box.computed with Some v -> isUrl v | None -> false)
+    |> List.exists (fun prop -> match Map.tryFind prop box.computed with Some v -> isUrl prop v | None -> false)
+
+let mutable private rootPropagatesBodyOverflow = false
 
 /// Top-layer boxes met while painting the tree, which are painted after it (with what painting
 /// them needs: their absolute origin, parent tag, index and SVG context).
@@ -2448,7 +2458,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 match box.attrs.TryFind "points" with
                 | Some s ->
                     let points = Svg.Geometry.points s
-                    if beginFill ops box then ops.Add(FillPolygon points)
+                    if beginFill ops svgCtx box then ops.Add(FillPolygon points)
                     if beginStroke ops box svgCtx then
                         if tag = "polygon" then ops.Add(StrokePolygon points)
                         else ops.Add(StrokePolyline points)
@@ -2456,7 +2466,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             | _ ->
                 match Svg.Geometry.shape tag box.attrs svgCtx.ViewportW svgCtx.ViewportH style.FontSize 0. with
                 | Some (Svg.Geometry.Oval (cx,cy,rx,ry)) ->
-                    if beginFill ops box then
+                    if beginFill ops svgCtx box then
                         ops.Add(if tag = "circle" then FillCircle(cx,cy,rx) else FillEllipse(cx,cy,rx,ry))
                     if beginStroke ops box svgCtx then
                         ops.Add(if tag = "circle" then StrokeCircle(cx,cy,rx) else StrokeEllipse(cx,cy,rx,ry))
@@ -2464,11 +2474,11 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                     if rx > 0. && ry > 0. && rx <> ry then
                         let r = rx,ry
                         let path = roundedRectPathDataXY left top w h r r r r
-                        if beginFill ops box then ops.Add(FillPath(path, DrawOp.NonZero))
+                        if beginFill ops svgCtx box then ops.Add(FillPath(path, DrawOp.NonZero))
                         if beginStroke ops box svgCtx then ops.Add(StrokePath path)
                     else
                         let r = min rx ry
-                        if beginFill ops box then
+                        if beginFill ops svgCtx box then
                             ops.Add(if r > 0. then FillRoundRect(left,top,w,h,r) else FillRect(left,top,w,h))
                         if beginStroke ops box svgCtx then
                             ops.Add(if r > 0. then StrokeRoundRect(left,top,w,h,r) else StrokeRect(left,top,w,h))
@@ -2544,7 +2554,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                                 ops.Add(FillPath (pathData, fillRule))
                     | None ->
                         // Regular solid color fill
-                        ops.Add(SetFillColor (svgColor box fill fillOpacity))
+                        ops.Add(SetFillColor (svgColor svgCtx box fill fillOpacity))
                         ops.Add(FillPath (pathData, fillRule))
                 if beginStroke ops box svgCtx then ops.Add(StrokePath pathData)
                 if hasClipPath then ops.Add(RestoreClip)
@@ -2563,7 +2573,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 box.children
                 |> List.tryPick (fun c -> c.text)
                 |> Option.defaultValue ""
-            if textContent.Length > 0 && beginFill ops box then
+            if textContent.Length > 0 && beginFill ops svgCtx box then
                 emitShapedText ops textContent (x + tx) (y + ty) fontFamily fontSize 400 false 0.0
 
         // SVG <use> element - references another element by id
@@ -2579,7 +2589,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                     | Some t -> for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
                     | None -> ()
                     ops.Add(Translate(ux, uy))
-                    let instance = { svgCtx with ActiveUses = refId :: svgCtx.ActiveUses }
+                    let instance = { svgCtx with ActiveUses = refId :: svgCtx.ActiveUses; CurrentColor = Some style.Color }
                     match target.tag with
                     | "symbol" ->
                         // A symbol supplies a viewport, but is not itself painted.
@@ -3182,8 +3192,11 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
     let hasOverflowClip =
         style.OverflowX = Some Style.Clip || style.OverflowY = Some Style.Clip
 
+    let isPropagatedBody =
+        rootPropagatesBodyOverflow && box.tag = "body" && parentTag = Some "html"
+
     let shouldClip =
-        not appliedSvgViewportClip && not (box.tag = "html" && parentTag.IsNone) &&
+        not appliedSvgViewportClip && not (box.tag = "html" && parentTag.IsNone) && not isPropagatedBody &&
         match style.OverflowX, style.OverflowY with
         | Some Style.Hidden, _ | _, Some Style.Hidden
         | Some Style.Scroll, _ | _, Some Style.Scroll
@@ -3243,7 +3256,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
     // Overflow hidden, auto and scroll establish a scroll container even at
     // offset zero; clip does not. The root scrollport is the viewport.
     let isStickyScrollContainer =
-        box.tag <> "html" &&
+        box.tag <> "html" && not isPropagatedBody &&
         (match style.OverflowX, style.OverflowY with
          | Some Style.Hidden, _ | _, Some Style.Hidden
          | Some Style.Scroll, _ | _, Some Style.Scroll
@@ -3405,7 +3418,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
     let scrollbarWidth = style.ScrollbarWidth
     let hScroll = Style.userScrollable style.OverflowX
     let vScroll = Style.userScrollable style.OverflowY
-    if scrollbarWidth > 0.0 && (hScroll || vScroll) && box.tag <> "html" && not box.children.IsEmpty then
+    if scrollbarWidth > 0.0 && (hScroll || vScroll) && box.tag <> "html" && not isPropagatedBody && not box.children.IsEmpty then
         let contentWidth, contentHeight = scrollContentSize box
         let scrollbarMinThumb = 20.0  // Minimum thumb size
         let thumbColor, trackColor =
@@ -3484,6 +3497,12 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
 /// Paint a layout box at absolute canvas coordinates (public API).
 /// Share document-wide SVG references across inline viewports.
 let private paintBoxUsing (stacking: StackingPlan) (absX: float) (absY: float) (box: MLayoutBox) : DrawOp list =
+    let prevPropagates = rootPropagatesBodyOverflow
+    rootPropagatesBodyOverflow <-
+        box.tag = "html"
+        && (box.style.OverflowX |> Option.defaultValue Style.Visible) = Style.Visible
+        && (box.style.OverflowY |> Option.defaultValue Style.Visible) = Style.Visible
+    try
     stickyScrollCtx.Clear()
     stickyContainingBlockCtx.Clear()
     stickyScrollCtx.Push((viewportPaintContext.ScrollX, viewportPaintContext.ScrollY,
@@ -3522,6 +3541,8 @@ let private paintBoxUsing (stacking: StackingPlan) (absX: float) (absY: float) (
             | _ -> ()
         deferredTopLayer.Clear()
         List.ofSeq layered
+    finally
+        rootPropagatesBodyOverflow <- prevPropagates
 
 let paintBox (absX: float) (absY: float) (box: MLayoutBox) : DrawOp list =
     paintBoxUsing (stackingPlan box) absX absY box

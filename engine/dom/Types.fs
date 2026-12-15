@@ -83,7 +83,7 @@ type ResizeObserverEntryState = {
 type ResizeObserverSizeState = { Inline: float; Block: float }
 
 [<SharedJsObject>]
-type DomRectReadOnlyState = { Rect: DamageTracker.Rect }
+type DomRectReadOnlyState = { mutable Rect: DamageTracker.Rect }
 
 /// A MutationObserver (DOM §4.3.1). `Sequence` orders the observers as they were created.
 [<SharedJsObject>]

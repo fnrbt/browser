@@ -3189,12 +3189,21 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
             if not nodes.IsEmpty then
                 let index = nodes |> List.tryFindIndex (fun n -> sameNode (Some n) doc.Focused)
                 let count = List.length nodes
-                let next =
+                let leaving =
+                    top.IsNone &&
                     match index with
-                    | None -> if shift then count - 1 else 0
-                    | Some i -> if shift then (i + count - 1) % count else (i + 1) % count
-                changed (setFocus doc dispatch (Some (List.item next nodes)))
-                handled <- true
+                    | Some i -> (not shift && i = count - 1) || (shift && i = 0)
+                    | None -> false
+                if leaving then
+                    changed (setFocus doc dispatch None)
+                    handled <- true
+                else
+                    let next =
+                        match index with
+                        | None -> if shift then count - 1 else 0
+                        | Some i -> if shift then (i + count - 1) % count else (i + 1) % count
+                    changed (setFocus doc dispatch (Some (List.item next nodes)))
+                    handled <- true
         elif allowDefault && (doc.Focused |> Option.exists isTextInput) then
             let node = doc.Focused.Value
             if ctrl && key.Equals("a", System.StringComparison.OrdinalIgnoreCase) then

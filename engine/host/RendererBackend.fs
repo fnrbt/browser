@@ -117,8 +117,8 @@ let private applyOpacity (opacity: float) (c: R.Color) : R.Color =
     if opacity >= 1.0 then c
     else R.Color.rgba c.R c.G c.B (byte (float c.A * opacity))
 
-let private toGradientStops (stops: (float * DrawOp.Color) list) : R.GradientStop list =
-    stops |> List.map (fun (offset, c) -> { R.Offset = offset; R.StopColor = toColor c })
+let private toGradientStops (opacity: float) (stops: (float * DrawOp.Color) list) : R.GradientStop list =
+    stops |> List.map (fun (offset, c) -> { R.Offset = offset; R.StopColor = applyOpacity opacity (toColor c) })
 
 // ============================================================================
 // SVG path cache
@@ -232,11 +232,12 @@ let private gradientFillPath x y w h (radius: float option) : R.PathSeg list =
 
 let private linearGradientEndpoints (x: float) (y: float) (w: float) (h: float) (angle: float) =
     let radians = (angle - 90.0) * System.Math.PI / 180.0
+    let cssRad = angle * System.Math.PI / 180.0
     let cx = x + w / 2.0
     let cy = y + h / 2.0
-    let diagonal = sqrt (w * w + h * h) / 2.0
-    let p0 = R.vec2 (cx - diagonal * cos radians) (cy - diagonal * sin radians)
-    let p1 = R.vec2 (cx + diagonal * cos radians) (cy + diagonal * sin radians)
+    let halfLen = (abs (w * sin cssRad) + abs (h * cos cssRad)) / 2.0
+    let p0 = R.vec2 (cx - halfLen * cos radians) (cy - halfLen * sin radians)
+    let p1 = R.vec2 (cx + halfLen * cos radians) (cy + halfLen * sin radians)
     (p0, p1)
 
 // ============================================================================
@@ -739,20 +740,20 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
         | FillPathWithLinearGradient(pathData, fillRule, x1, y1, x2, y2, stops, repeating) ->
             let segs = parseSvgPath pathData
             let spread = if repeating then R.Repeat else R.Pad
-            let paint = R.LinearGradient(R.vec2 x1 y1, R.vec2 x2 y2, toGradientStops stops, spread)
+            let paint = R.LinearGradient(R.vec2 x1 y1, R.vec2 x2 y2, toGradientStops state.Opacity stops, spread)
             emit (Rbt.Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
 
         | FillPathWithRadialGradient(pathData, fillRule, cx, cy, r, fx, fy, stops, repeating) ->
             let segs = parseSvgPath pathData
             let spread = if repeating then R.Repeat else R.Pad
-            let paint = R.FocalRadialGradient(R.vec2 cx cy, r * 1.0<R.px>, R.vec2 fx fy, toGradientStops stops, spread)
+            let paint = R.FocalRadialGradient(R.vec2 cx cy, r * 1.0<R.px>, R.vec2 fx fy, toGradientStops state.Opacity stops, spread)
             emit (Rbt.Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
 
         | FillPathWithConicGradient(pathData, fillRule, fromAngle, cx, cy, stops, repeating) ->
             let segs = parseSvgPath pathData
             let startAngle = (fromAngle - 90.0) * System.Math.PI / 180.0
             let spread = if repeating then R.Repeat else R.Pad
-            let paint = R.ConicGradient(R.vec2 cx cy, startAngle, toGradientStops stops, spread)
+            let paint = R.ConicGradient(R.vec2 cx cy, startAngle, toGradientStops state.Opacity stops, spread)
             emit (Rbt.Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
 
         | DrawOp.StrokePath pathData ->
@@ -838,7 +839,7 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
                 emit (Rbt.Renderer.Cmd.Clip(outer, R.NonZero, [ Rbt.Renderer.Cmd.FillPath(big @ inner, R.Solid c, R.EvenOdd) ]))
 
         | DrawBoxShadow(x, y, w, h, offsetX, offsetY, blur, spread, color, inset, radius) ->
-            let c = toColor color
+            let c = applyOpacity state.Opacity (toColor color)
             let cr = radius |> Option.map (fun r -> r * 1.0<R.px>)
             let shadowCmd = Rbt.Renderer.Cmd.BoxShadow(R.rect x y w h, offsetX, offsetY, int blur, spread * 1.0<R.px>, c, inset, cr)
             if not inset && w > 0.0 && h > 0.0 then
@@ -852,7 +853,7 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
 
         | DrawTextShadow(text, x, y, offsetX, offsetY, blur, color) ->
             let font = getFont()
-            let c = toColor color
+            let c = applyOpacity state.Opacity (toColor color)
             let runs = Rbt.Renderer.Text.layout font state.FontSize text
             emit (Rbt.Renderer.Cmd.Filtered(
                 [R.DropShadow(offsetX, offsetY, int blur, c)],
@@ -861,14 +862,14 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
         | DrawTextShadowGlyphs(glyphIds, positions, face, fontSize, weight, _italic, offsetX, offsetY, blur, color) ->
           match instanceGlyphPath face weight fontSize glyphIds positions with
           | Some path ->
-            let c = toColor color
+            let c = applyOpacity state.Opacity (toColor color)
             emit (Rbt.Renderer.Cmd.Filtered(
                 [R.DropShadow(offsetX, offsetY, int blur, c)],
                 [Rbt.Renderer.Cmd.FillPath(path, R.Solid c, R.NonZero)]))
           | None ->
             // The glyph ids are the face's: drawn with it (it used to be the default face).
             let font = Browser.FontCache.fontData face |> Option.defaultWith getFont
-            let c = toColor color
+            let c = applyOpacity state.Opacity (toColor color)
             let glyphs =
                 [| for i in 0 .. glyphIds.Length - 1 do
                     let (gx, gy) = positions.[i]
@@ -887,19 +888,19 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
         | FillLinearGradient(x, y, w, h, angle, stops, radius, repeating) ->
             let (p0, p1) = linearGradientEndpoints x y w h angle
             let spread = if repeating then R.Repeat else R.Pad
-            let paint = R.LinearGradient(p0, p1, toGradientStops stops, spread)
+            let paint = R.LinearGradient(p0, p1, toGradientStops state.Opacity stops, spread)
             emit (Rbt.Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
 
         | FillRadialGradient(x, y, w, h, cx, cy, r, stops, radius, repeating) ->
             let spread = if repeating then R.Repeat else R.Pad
-            let paint = R.RadialGradient(R.vec2 cx cy, (max 0.0 r) * 1.0<R.px>, toGradientStops stops, spread)
+            let paint = R.RadialGradient(R.vec2 cx cy, (max 0.0 r) * 1.0<R.px>, toGradientStops state.Opacity stops, spread)
             emit (Rbt.Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
 
         | FillConicGradient(x, y, w, h, fromAngle, atXPct, atYPct, stops, radius, _repeating) ->
             let cx = x + w * (atXPct / 100.0)
             let cy = y + h * (atYPct / 100.0)
             let startAngle = (fromAngle - 90.0) * System.Math.PI / 180.0
-            let paint = R.ConicGradient(R.vec2 cx cy, startAngle, toGradientStops stops, R.Pad)
+            let paint = R.ConicGradient(R.vec2 cx cy, startAngle, toGradientStops state.Opacity stops, R.Pad)
             emit (Rbt.Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
 
         | SaveLayerWithFilters(_x, _y, _w, _h, filters) ->

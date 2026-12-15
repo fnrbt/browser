@@ -1397,7 +1397,7 @@ let rec serializeComponentValues (cvs: ComponentValue list) : string =
 let rec hasSubstitution (cvs: ComponentValue list) =
     cvs |> List.exists (fun cv ->
         match cv with
-        | CvFunction (("var" | "light-dark"), _) -> true
+        | CvFunction (("var" | "light-dark" | "env"), _) -> true
         | CvFunction (_, args) -> hasSubstitution args
         | CvBlock (_, inner) -> hasSubstitution inner
         | _ -> false)
@@ -2507,10 +2507,27 @@ let parseRadialGradient (s: string) (repeating: bool) : GradientValue option =
         // Position
         if posStr.Length > 0 then
             let posTokens = posStr.Split(' ') |> Array.filter (fun w -> w.Length > 0)
-            if posTokens.Length >= 1 then
-                match positionKeywordPct posTokens.[0] with Some v -> atX <- v | None -> ()
-            if posTokens.Length >= 2 then
-                match positionKeywordPct posTokens.[1] with Some v -> atY <- v | None -> ()
+            let mutable hasX = false
+            let mutable hasY = false
+            let mutable firstOther : float option = None
+            let mutable secondOther : float option = None
+            for tok in posTokens do
+                let tl = tok.ToLowerInvariant()
+                if tl = "left" then atX <- 0.0; hasX <- true
+                elif tl = "right" then atX <- 100.0; hasX <- true
+                elif tl = "top" then atY <- 0.0; hasY <- true
+                elif tl = "bottom" then atY <- 100.0; hasY <- true
+                else
+                    match positionKeywordPct tok with
+                    | Some v ->
+                        if firstOther.IsNone then firstOther <- Some v
+                        elif secondOther.IsNone then secondOther <- Some v
+                    | None -> ()
+            let assignAxis v =
+                if not hasX then atX <- v; hasX <- true
+                elif not hasY then atY <- v; hasY <- true
+            firstOther |> Option.iter assignAxis
+            secondOther |> Option.iter assignAxis
 
     // Parse color stops. A stop may carry a length position (e.g. "transparent 34rem")
     // which percentage-based parseGradientStops drops; recover it as an explicit radius.
@@ -3169,11 +3186,24 @@ let private parseMathFunctionValue (s: string) (sLower: string) =
 
 /// True if a value token is one of the CSS gradient functions.
 let isGradientFn (p: string) : bool =
-    let pl = p.Trim().ToLowerInvariant()
-    (pl.StartsWith("linear-gradient(") || pl.StartsWith("repeating-linear-gradient(") ||
-     pl.StartsWith("radial-gradient(") || pl.StartsWith("repeating-radial-gradient(") ||
-     pl.StartsWith("conic-gradient(") || pl.StartsWith("repeating-conic-gradient(")) &&
-    p.Trim().EndsWith(")")
+    let trimmed = p.Trim()
+    let pl = trimmed.ToLowerInvariant()
+    let hasPrefix =
+        pl.StartsWith("linear-gradient(") || pl.StartsWith("repeating-linear-gradient(") ||
+        pl.StartsWith("radial-gradient(") || pl.StartsWith("repeating-radial-gradient(") ||
+        pl.StartsWith("conic-gradient(") || pl.StartsWith("repeating-conic-gradient(")
+    if not hasPrefix || not (trimmed.EndsWith(")")) then false
+    else
+        let openIdx = trimmed.IndexOf('(')
+        let mutable depth = 0
+        let mutable singleCall = openIdx >= 0
+        for i in max 0 openIdx .. trimmed.Length - 1 do
+            let ch = trimmed.[i]
+            if ch = '(' then depth <- depth + 1
+            elif ch = ')' then
+                depth <- depth - 1
+                if depth = 0 && i < trimmed.Length - 1 then singleCall <- false
+        singleCall && depth = 0
 
 /// Parse a single gradient-function layer into a GradientValue.
 let parseGradientLayer (p: string) : GradientValue option =
@@ -4784,11 +4814,9 @@ and private skipUntil state endTok =
             loop (depth + 1)
         | tok when cssTokenEquals tok endTok && depth = 0 ->
             cssAdvanceToken state |> ignore
-        | ((TRBrace | TRParen | TRBracket) as tok) when depth > 0 ->
+        | ((TRBrace | TRParen | TRBracket)) when depth > 0 ->
             cssAdvanceToken state |> ignore
-            let nextDepth = depth - 1
-            if not (cssTokenEquals tok endTok && nextDepth = 0) then
-                loop nextDepth
+            loop (depth - 1)
         | _ ->
             cssAdvanceToken state |> ignore
             loop depth

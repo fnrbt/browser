@@ -394,16 +394,21 @@ let stackingPlan (root: MLayoutBox) : StackingPlan =
 
 let scrollContentSize (box: MLayoutBox) =
     let mutable width, height = box.width, box.height
-    let rec includeChildren ax ay propagateX propagateY (children: MLayoutBox list) =
+    let rootPropagatesBody =
+        box.tag = "html"
+        && (box.style.OverflowX |> Option.defaultValue Visible) = Visible
+        && (box.style.OverflowY |> Option.defaultValue Visible) = Visible
+    let rec includeChildren isRootLevel ax ay propagateX propagateY (children: MLayoutBox list) =
         for child in children do
             if child.style.Position <> Fixed then
                 let x, y = ax + child.x, ay + child.y
                 if propagateX then width <- max width (x + child.width)
                 if propagateY then height <- max height (y + child.height)
-                let visibleX = propagateX && (child.style.OverflowX |> Option.defaultValue Visible) = Visible
-                let visibleY = propagateY && (child.style.OverflowY |> Option.defaultValue Visible) = Visible
-                if visibleX || visibleY then includeChildren x y visibleX visibleY child.children
-    includeChildren 0.0 0.0 true true box.children
+                let propagateBody = isRootLevel && rootPropagatesBody && child.tag = "body"
+                let visibleX = propagateX && (propagateBody || (child.style.OverflowX |> Option.defaultValue Visible) = Visible)
+                let visibleY = propagateY && (propagateBody || (child.style.OverflowY |> Option.defaultValue Visible) = Visible)
+                if visibleX || visibleY then includeChildren false x y visibleX visibleY child.children
+    includeChildren true 0.0 0.0 true true box.children
     width, height
 
 /// Width assignments to standalone text must reflow its prepared lines here,
@@ -1377,21 +1382,24 @@ let createPseudoElementBox (pseudoStyle: Style.Style) (computed: Map<string, Val
     if isEmpty && not (pseudoIsVisible pseudoStyle) then
         None
     else
-        let lines, textWidth, textHeight =
-            if isEmpty then
-                let bm = pseudoStyle.BoxModel
-                let hEdges = bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width
-                let vEdges = bm.Padding.Top + bm.Padding.Bottom + bm.Border.Top.Width + bm.Border.Bottom.Width
-                let toBorderW v = if bm.BoxSizing = ContentBox then v + hEdges else v
-                let toBorderH v = if bm.BoxSizing = ContentBox then v + vEdges else v
-                let rawW = pseudoStyle.Width |> Option.map toBorderW |> Option.defaultValue hEdges
-                let minW = bm.MinWidth |> Option.map toBorderW |> Option.defaultValue 0.0
-                let maxW = bm.MaxWidth |> Option.map toBorderW |> Option.defaultValue Double.MaxValue
-                let rawH = pseudoStyle.Height |> Option.map toBorderH |> Option.defaultValue vEdges
-                let minH = bm.MinHeight |> Option.map toBorderH |> Option.defaultValue 0.0
-                let maxH = bm.MaxHeight |> Option.map toBorderH |> Option.defaultValue Double.MaxValue
-                [], max minW (min maxW rawW), max minH (min maxH rawH)
+        let lines, rawTextWidth, rawTextHeight =
+            if isEmpty then [], 0.0, 0.0
             else preparedTextLines pseudoStyle text availWidth
+        let bm = pseudoStyle.BoxModel
+        let hEdges = bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width
+        let vEdges = bm.Padding.Top + bm.Padding.Bottom + bm.Border.Top.Width + bm.Border.Bottom.Width
+        let toBorderW v = if bm.BoxSizing = ContentBox then v + hEdges else v
+        let toBorderH v = if bm.BoxSizing = ContentBox then v + vEdges else v
+        let autoW = if isEmpty then hEdges else rawTextWidth
+        let autoH = if isEmpty then vEdges else rawTextHeight
+        let rawW = pseudoStyle.Width |> Option.map toBorderW |> Option.defaultValue autoW
+        let minW = bm.MinWidth |> Option.map toBorderW |> Option.defaultValue 0.0
+        let maxW = bm.MaxWidth |> Option.map toBorderW |> Option.defaultValue Double.MaxValue
+        let rawH = pseudoStyle.Height |> Option.map toBorderH |> Option.defaultValue autoH
+        let minH = bm.MinHeight |> Option.map toBorderH |> Option.defaultValue 0.0
+        let maxH = bm.MaxHeight |> Option.map toBorderH |> Option.defaultValue Double.MaxValue
+        let textWidth = max minW (min maxW rawW)
+        let textHeight = max minH (min maxH rawH)
         Some {
             nodeId = nodeId
             tag = "pseudo"

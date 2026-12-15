@@ -2625,6 +2625,31 @@ let runDomBindings () =
                 t('regex Pattern_Syntax', 'true|true|false', function () {
                     return [/\p{Pattern_Syntax}/u.test('!'), /\p{Pat_Syn}/u.test('='), /\p{Pattern_Syntax}/u.test('a')].join('|');
                 });
+                t('DOMRect mutable and static', 'true|1|2|3|4|10|20|30|40|10|40|60|20|5|6|7|8', function () {
+                    var r = new DOMRect(1, 2, 3, 4);
+                    var isRo = r instanceof DOMRectReadOnly;
+                    var init = [r.x, r.y, r.width, r.height].join('|');
+                    r.x = 10; r.y = 20; r.width = 30; r.height = 40;
+                    var f = DOMRect.fromRect({ x: 5, y: 6, width: 7, height: 8 });
+                    return [isRo, init, r.x, r.y, r.width, r.height, r.left, r.right, r.bottom, r.top, f.x, f.y, f.width, f.height].join('|');
+                });
+                t('NodeIterator SHOW_COMMENT and Array toSorted/toReversed', 'c1|c2|c2|c1|1,2,3|3,1,2|3,2,1|1,2,3', function () {
+                    var box = document.createElement('div');
+                    box.appendChild(document.createComment('c1'));
+                    var span = document.createElement('span');
+                    span.appendChild(document.createComment('c2'));
+                    box.appendChild(span);
+                    var it = document.createNodeIterator(box, NodeFilter.SHOW_COMMENT);
+                    var n1 = it.nextNode().data, n2 = it.nextNode().data, p1 = it.previousNode().data, p2 = it.previousNode().data;
+                    var a = [3, 1, 2], s = a.toSorted(), b = [1, 2, 3], rev = b.toReversed();
+                    return [n1, n2, p1, p2, s.join(','), a.join(','), rev.join(','), b.join(',')].join('|');
+                });
+                t('HTMLImageElement width and height attrs', '0|0|45|19|45|19', function () {
+                    var im = new Image();
+                    var z = [im.width, im.height];
+                    im.width = 45; im.height = 19;
+                    return z.concat([im.width, im.height, im.getAttribute('width'), im.getAttribute('height')]).join('|');
+                });
                 t('HTMLElement innerText and matchMedia', 'hi|not all|false||true', function () {
                     var d = document.createElement('div');
                     d.innerText = 'hi';
@@ -3307,7 +3332,24 @@ let runDomEvents () =
                                 false
                         finally pDoc.Dispose()
                 finally directory.Delete(true)
-            if title = "ok" && linkFailures.IsEmpty && dynamicStylesheetEventsOk && webAnimationsOk && dclMicrotaskOk && batch7AsyncOk && autofocusPortOk && shadowTabOk && preloadStylesheetOk then
+            let nonModalTabOutOk =
+                let html = """<!doctype html><html><body><button id="b1">1</button><button id="b2">2</button></body></html>"""
+                match App.EngineVm.tryOpenDocument("https://example.invalid/tabout.html", html) with
+                | Error why -> eprintfn "FAIL engine-vm tabout: %s" why; false
+                | Ok tDoc ->
+                    try
+                        tDoc.EvaluateString("document.getElementById('b2').focus();") |> ignore
+                        tDoc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                        tDoc.Input(Browser.VmWire.KeyDown("Tab", false, false)) |> ignore
+                        tDoc.Pump()
+                        tDoc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                        let tag = tDoc.EvaluateString("document.activeElement.tagName")
+                        if tag = "BODY" then true
+                        else
+                            eprintfn "FAIL engine-vm non-modal tabout: expected BODY, got %s" tag
+                            false
+                    finally tDoc.Dispose()
+            if title = "ok" && linkFailures.IsEmpty && dynamicStylesheetEventsOk && webAnimationsOk && dclMicrotaskOk && batch7AsyncOk && autofocusPortOk && shadowTabOk && preloadStylesheetOk && nonModalTabOutOk then
                 printfn "PASS engine-vm dom events"
                 true
             else
