@@ -645,6 +645,10 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
                 if m = R.Matrix3x2.identity then fill else Rbt.Renderer.Cmd.Group(m, 1., [fill]))
             push (MaskGroup (mask, unionBounds, copyState state, cmds))
 
+        | SaveMask maskOps ->
+            let maskCmds = translate maskOps
+            push (MaskGroup (maskCmds, None, copyState state, cmds))
+
         | DrawOp.FillRect(x, y, w, h) ->
             let color = applyOpacity state.Opacity state.FillColor
             emit (Rbt.Renderer.Cmd.FillRect(R.rect x y w h, color))

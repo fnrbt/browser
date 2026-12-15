@@ -199,6 +199,8 @@ let private getBackgroundBoundsForClip (clip: Style.BackgroundClip) (x: float) (
         let bw = width - border.Left.Width - border.Right.Width - padding.Left - padding.Right
         let bh = height - border.Top.Width - border.Bottom.Width - padding.Top - padding.Bottom
         (bx, by, bw, bh)
+    | Style.ClipText ->
+        (x, y, width, height)
 
 let getBackgroundBounds (x: float) (y: float) (width: float) (height: float) (style: Style.Style) : (float * float * float * float) =
     let clip = style.BackgroundClip |> Option.defaultValue Style.ClipBorderBox
@@ -219,6 +221,8 @@ let private getBackgroundOriginBoundsForOrigin (origin: Style.BackgroundClip) (x
         (x + border.Left.Width + padding.Left, y + border.Top.Width + padding.Top,
          width - border.Left.Width - border.Right.Width - padding.Left - padding.Right,
          height - border.Top.Width - border.Bottom.Width - padding.Top - padding.Bottom)
+    | Style.ClipText ->
+        (x, y, width, height)
 
 let getBackgroundOriginBounds (x: float) (y: float) (width: float) (height: float) (style: Style.Style) : (float * float * float * float) =
     let origin = style.BackgroundOrigin |> Option.defaultValue Style.ClipPaddingBox
@@ -1024,6 +1028,79 @@ let private hasImageMask (box: MLayoutBox) =
 let private deferredTopLayer =
     System.Collections.Generic.Dictionary<int, float * float * MLayoutBox * string * int * SvgContext>()
 
+let rec private collectTextMaskOps (isRoot: bool) (absX: float) (absY: float) (box: MLayoutBox) (maskOps: ResizeArray<DrawOp>) =
+    if box.style.Display = Style.DisplayNone then ()
+    elif not isRoot && (box.style.Position = Style.Absolute || box.style.Position = Style.Fixed) then ()
+    elif box.tag = "metadata" || box.tag.Contains(":") then ()
+    else
+        let style =
+            if box.nodeId > 0 then
+                match Map.tryFind box.nodeId styleOverrides with
+                | Some s -> s
+                | None -> box.style
+            else box.style
+        if (style.Opacity |> Option.exists (fun o -> o <= 0.0)) then ()
+        else
+            let bx = if isRoot then absX else absX + box.x
+            let by = if isRoot then absY else absY + box.y
+            let isVis =
+                match style.Visibility with
+                | Some Style.VisibilityHidden | Some Style.VisibilityCollapse -> false
+                | _ -> true
+            if isVis then
+                match box.tag, box.text with
+                | ("text" | "pseudo"), Some text when text <> "" ->
+                    let whiteSpace = TextLayout.parseWhiteSpace style.WhiteSpace
+                    let textAlign = TextLayout.parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
+                    let transformedText = TextLayout.applyTextTransform text style.TextTransform
+                    let letterSpacing = style.LetterSpacing |> Option.defaultValue 0.0
+                    let textIndent = style.TextIndent |> Option.defaultValue 0.0
+                    let textMetrics = Browser.TextMetrics.metricsForStyle style
+                    let fw = fontWeightToInt style.FontWeight
+                    let fi = fontStyleToItalic style.FontStyle
+                    let fontHeight = textMetrics.Ascender + abs textMetrics.Descender
+                    let mutable headerWritten = false
+                    let ensureHeader () =
+                        if not headerWritten then
+                            headerWritten <- true
+                            maskOps.Add(SetFillColor Color.white)
+                            maskOps.Add(SetFont(style.FontFamily, style.FontSize, fw, fi))
+                    match box.textPaint with
+                    | PositionedText ->
+                        if not (box.width = 0.0 && box.height = 0.0) &&
+                           (whiteSpace <> TextLayout.PreLine && whiteSpace <> TextLayout.PreWrap ||
+                            not (transformedText |> Seq.forall (fun c -> c = ' ' || c = '\t' || c = '\r'))) then
+                            let fragmentX =
+                                match style.TextAlign with
+                                | Some "center" | Some "right" -> bx
+                                | _ -> bx + textIndent
+                            let lineHeight = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
+                            if lineHeight >= 0.0 then
+                                ensureHeader ()
+                                let baselineY = by + (lineHeight - fontHeight) / 2.0 + textMetrics.Ascender
+                                emitShapedText maskOps transformedText fragmentX baselineY style.FontFamily style.FontSize fw fi letterSpacing
+                    | MeasuredText (lines, _) ->
+                        for line in lines do
+                            if line.Height >= 0.0 then
+                                let lineX =
+                                    match line.Words with
+                                    | (_, offset) :: _ -> bx + offset + (if by = absY then textIndent else 0.0)
+                                    | [] -> bx + (if by = absY then textIndent else 0.0)
+                                let justify = textAlign = TextLayout.Justify && line.Words.Length > 1
+                                let baselineY = by + line.Y + (line.Height - fontHeight) / 2.0 + textMetrics.Ascender
+                                if justify then
+                                    ensureHeader ()
+                                    let firstOffset = match line.Words with (_, offset) :: _ -> offset | [] -> 0.0
+                                    for (word, wordX) in line.Words do
+                                        emitShapedText maskOps word.Text (lineX + wordX - firstOffset) baselineY style.FontFamily style.FontSize fw fi letterSpacing
+                                elif line.Text.Length > 0 then
+                                    ensureHeader ()
+                                    emitShapedText maskOps line.Text lineX baselineY style.FontFamily style.FontSize fw fi letterSpacing
+                    | NoText -> ()
+                | _ -> ()
+            for child in box.children do
+                collectTextMaskOps false bx by child maskOps
+
 let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (listMarkerValue: int option) (svgCtx: SvgContext) : DrawOp list =
     // Skip display:none elements entirely — layout gives them zero-size boxes
     // but without attrs, so paint code may misinterpret them (e.g. input type default)
@@ -1235,12 +1312,33 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
         // Background, painted bottom-up: color, then url image, then gradient layers.
         // CSS paints the first-listed background layer on top, so gradient layers are
         // emitted in reverse source order, all above any background-color/image.
+        let layerClipFor i =
+            match style.BackgroundClips with
+            | [] -> style.BackgroundClip |> Option.defaultValue Style.ClipBorderBox
+            | cs -> List.item (i % List.length cs) cs
+        let hasClipText =
+            style.BackgroundClip = Some Style.ClipText || List.exists ((=) Style.ClipText) style.BackgroundClips
+        let textMaskOps =
+            if hasClipText then
+                let maskBuf = ResizeArray<DrawOp>()
+                collectTextMaskOps true x y box maskBuf
+                List.ofSeq maskBuf
+            else []
         // Background-color layer (bottom-most)
         (match style.BackgroundColor with
          | Some bg ->
-            let (bx, by, bw, bh) = getBackgroundBounds x bgY box.width bgH style
-            ops.Add(SetFillColor bg)
-            ops.Add(fillRectWithRadius bx by bw bh style)
+            let colorClip = style.BackgroundClip |> Option.defaultValue Style.ClipBorderBox
+            if colorClip = Style.ClipText then
+                if not textMaskOps.IsEmpty then
+                    let (bx, by, bw, bh) = getBackgroundBoundsForClip Style.ClipBorderBox x bgY box.width bgH style
+                    ops.Add(SaveMask textMaskOps)
+                    ops.Add(SetFillColor bg)
+                    ops.Add(fillRectWithRadius bx by bw bh style)
+                    ops.Add(RestoreClip)
+            else
+                let (bx, by, bw, bh) = getBackgroundBounds x bgY box.width bgH style
+                ops.Add(SetFillColor bg)
+                ops.Add(fillRectWithRadius bx by bw bh style)
          | None -> ())
         // Background-image (url) layers, painted bottom-up so the first-listed layer is on top.
         let bgImageLayers =
@@ -1264,10 +1362,6 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             match style.BackgroundRepeats with
             | [] -> style.BackgroundRepeat
             | rs -> List.tryItem (i % List.length rs) rs
-        let layerClipFor i =
-            match style.BackgroundClips with
-            | [] -> style.BackgroundClip |> Option.defaultValue Style.ClipBorderBox
-            | cs -> List.item (i % List.length cs) cs
         let layerOriginFor i =
             match style.BackgroundOrigins with
             | [] -> style.BackgroundOrigin |> Option.defaultValue Style.ClipPaddingBox
@@ -1374,9 +1468,15 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 let colorStops = resolveGradientColorStops None stops
                 ops.Add(FillConicGradient(x, bgY, box.width, bgH, fromAngle, atX, atY, colorStops, bgRadius, repeating))
         let withBackgroundLayerClip layerIdx paintLayer =
-            let didClip = saveBackgroundLayerClip (layerClipFor layerIdx) ops x bgY box.width bgH style
-            paintLayer()
-            if didClip then ops.Add(RestoreClip)
+            if layerClipFor layerIdx = Style.ClipText then
+                if not textMaskOps.IsEmpty then
+                    ops.Add(SaveMask textMaskOps)
+                    paintLayer()
+                    ops.Add(RestoreClip)
+            else
+                let didClip = saveBackgroundLayerClip (layerClipFor layerIdx) ops x bgY box.width bgH style
+                paintLayer()
+                if didClip then ops.Add(RestoreClip)
         match style.BackgroundLayers with
         | _ :: _ as layers ->
             for (layerIdx, layer) in List.rev (List.mapi (fun i layer -> (i, layer)) layers) do
@@ -2941,7 +3041,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             match clipBox with
             | Style.ClipBorderBox ->
                 (x, y, box.width, box.height)
-            | Style.ClipPaddingBox ->
+            | Style.ClipPaddingBox | Style.ClipText ->
                 (x + border.Left.Width,
                  y + border.Top.Width,
                  max 0.0 (box.width - border.Left.Width - border.Right.Width),

@@ -57,6 +57,9 @@ type PseudoClass =
     | Optional
     | ReadOnly
     | ReadWrite
+    | Focus
+    | FocusVisible
+    | FocusWithin
     | NeverMatch                         // ::pseudo-element or inactive interaction state
 
 and SimpleSelector =
@@ -436,7 +439,10 @@ and private parsePseudoInner (tokens: Token list) : (SimpleSelector * Token list
         | "optional" -> Some (Pseudo Optional, rest)
         | "read-only" -> Some (Pseudo ReadOnly, rest)
         | "read-write" -> Some (Pseudo ReadWrite, rest)
-        | "hover" | "active" | "visited" | "focus" | "focus-visible" | "focus-within"
+        | "focus" -> Some (Pseudo Focus, rest)
+        | "focus-visible" -> Some (Pseudo FocusVisible, rest)
+        | "focus-within" -> Some (Pseudo FocusWithin, rest)
+        | "hover" | "active" | "visited"
         | "placeholder-shown" | "indeterminate" | "valid" | "invalid" | "default"
         | "in-range" | "out-of-range" | "autofill" | "fullscreen" | "picture-in-picture"
         | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted" ->
@@ -835,6 +841,8 @@ let rec private matchesPseudo (scope: DomNode option) (node: DomNode) (pseudo: P
             (lt = "input" || lt = "textarea") && (getAttr node "readonly" |> Option.isNone && getAttr node "disabled" |> Option.isNone)
         | None -> false
 
+    | Focus | FocusVisible -> node.interactiveState.IsFocused
+    | FocusWithin -> node.interactiveState.IsFocused || node.focusedDescendants <> 0
     | NeverMatch -> false
 
     | Modal -> node.topLayer <> 0

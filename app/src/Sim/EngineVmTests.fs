@@ -2640,6 +2640,11 @@ let runDomBindings () =
                         new Intl.NumberFormat('en-US', { notation: 'compact' }).format(1500000)
                     ].join('|');
                 });
+                t('jquery large html regex match', 'true|9011', function () {
+                    var html = '<div>' + 'a'.repeat(9000) + '</div>\n';
+                    var m = /^(?:\s*(<[\w\W]+>)[^>]*|#([\w-]+))$/.exec(html);
+                    return [!!m, m ? m[1].length : 0].join('|');
+                });
                 document.title = failures.length ? failures.join(' || ') : 'ok';
             });
         });
@@ -3268,10 +3273,10 @@ let runDomEvents () =
                         sDoc.Pump()
                         sDoc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
                         let active =
-                            sDoc.EvaluateString("document.activeElement.id + '|' + String(window.__shadowFocusId)")
-                        if active = "host|sbtn" then true
+                            sDoc.EvaluateString("document.activeElement.id + '|' + document.getElementById('host').shadowRoot.activeElement.id + '|' + String(document.getElementById('host').shadowRoot.getElementById('sbtn').matches(':focus')) + '|' + String(document.getElementById('host').matches(':focus-within')) + '|' + String(window.__shadowFocusId)")
+                        if active = "host|sbtn|true|true|sbtn" then true
                         else
-                            eprintfn "FAIL engine-vm shadow-tab: expected host|sbtn, got %s" active
+                            eprintfn "FAIL engine-vm shadow-tab: expected host|sbtn|true|true|sbtn, got %s" active
                             false
                     finally sDoc.Dispose()
             if title = "ok" && linkFailures.IsEmpty && dynamicStylesheetEventsOk && webAnimationsOk && dclMicrotaskOk && batch7AsyncOk && autofocusPortOk && shadowTabOk then

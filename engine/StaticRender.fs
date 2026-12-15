@@ -138,6 +138,7 @@ let rec private opLines (indent: string) (op: DrawOp) : string list =
             let a,b,c,d,e,f = p.Matrix
             join [quote p.PathData; fillRule p.Rule; px a; px b; px c; px d; px e; px f]
         line ("SaveClipPathUnion" :: List.map figure paths)
+    | SaveMask ops -> line [ "SaveMask"; string ops.Length ]
     | RestoreClip -> line [ "RestoreClip" ]
     | FillRect(x, y, w, h) -> line [ "FillRect"; px x; px y; px w; px h ]
     | StrokeRect(x, y, w, h) -> line [ "StrokeRect"; px x; px y; px w; px h ]

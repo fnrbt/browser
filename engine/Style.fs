@@ -195,6 +195,7 @@ type BackgroundClip =
     | ClipBorderBox     // Background extends to outer edge of border (default)
     | ClipPaddingBox    // Background extends to outer edge of padding
     | ClipContentBox    // Background is clipped to content box
+    | ClipText          // Background is clipped to foreground text glyphs
 
 type BackgroundAttachment =
     | AttachScroll      // Background scrolls with content (default)

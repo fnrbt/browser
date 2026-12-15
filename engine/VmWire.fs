@@ -513,6 +513,8 @@ let rec private writeOp (writer: Writer) imageHandle op =
         | Some (cbX, cbY, cbW, cbH) ->
             writeBool writer true; f cbX; f cbY; f cbW; f cbH
         f portX; f portY; f portW; f portH
+    | SaveMask ops ->
+        tag 54; writeList writer (writeOp writer imageHandle) ops
 
 let rec private readOp reader resolveImage depth =
     let f () = readFloat reader
@@ -603,6 +605,9 @@ let rec private readOp reader resolveImage depth =
         let portW = f ()
         let portH = f ()
         TranslateViewportSticky(baseX, baseY, boxW, boxH, left, right, top, bottom, cb, portX, portY, portW, portH)
+    | 54 ->
+        if depth >= 128 then failwith "Wire mask nesting limit exceeded"
+        SaveMask (readList reader 1 (fun () -> readOp reader resolveImage (depth + 1)))
     | _ -> failwith "Invalid draw operation tag"
 
 let writeDrawOps (writer: Writer) (imageHandle: obj -> int) (ops: DrawOp list) =

@@ -69,7 +69,7 @@ let private permitsChildHit x y boxX boxY (box: MLayoutBox) =
         let struct (left, top, right, bottom) =
             match clipBox with
             | Browser.Style.ClipBorderBox -> struct (0.0, 0.0, 0.0, 0.0)
-            | Browser.Style.ClipPaddingBox -> struct (border.Left.Width, border.Top.Width, border.Right.Width, border.Bottom.Width)
+            | Browser.Style.ClipPaddingBox | Browser.Style.ClipText -> struct (border.Left.Width, border.Top.Width, border.Right.Width, border.Bottom.Width)
             | Browser.Style.ClipContentBox ->
                 struct (border.Left.Width + padding.Left, border.Top.Width + padding.Top,
                         border.Right.Width + padding.Right, border.Bottom.Width + padding.Bottom)

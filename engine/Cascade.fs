@@ -3096,7 +3096,7 @@ let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: f
 let private knownSupportsProperties =
     Set.ofList [
         "display"; "color"; "background-color"; "background"; "background-image"; "background-position"; "background-size"
-        "background-repeat"; "background-origin"; "background-clip"; "background-attachment"; "width"; "height"; "margin"; "padding"
+        "background-repeat"; "background-origin"; "background-clip"; "-webkit-background-clip"; "background-attachment"; "width"; "height"; "margin"; "padding"
         "font-size"; "font-family"; "font-weight"; "font-style"; "line-height"; "text-align"
         "position"; "top"; "right"; "bottom"; "left"; "z-index"; "overflow"; "scrollbar-gutter"; "scrollbar-width"; "scrollbar-color"; "opacity"
         "flex"; "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"
@@ -3120,7 +3120,7 @@ let private knownSupportsProperties =
         "animation-timeline"; "animation-range"; "scroll-timeline"; "view-timeline"
         "scroll-timeline-name"; "scroll-timeline-axis"; "view-timeline-name"; "view-timeline-axis"
         "filter"; "backdrop-filter"; "mix-blend-mode"; "visibility"; "cursor"; "pointer-events"
-        "white-space"; "word-break"; "overflow-wrap"; "text-overflow"; "text-transform"; "text-decoration"
+        "white-space"; "word-break"; "overflow-wrap"; "text-overflow"; "text-transform"; "text-decoration"; "-webkit-text-fill-color"
         "letter-spacing"; "word-spacing"; "box-sizing"; "min-width"; "max-width"; "min-height"; "max-height"
         "float"; "clear"; "object-fit"; "aspect-ratio"; "outline"; "outline-width"; "outline-style"; "outline-color"; "outline-offset"; "list-style"; "list-style-image"; "content"; "border-image-source"
         "border-collapse"; "table-layout"; "vertical-align"; "column-count"; "column-width"
@@ -3516,6 +3516,15 @@ let private supportsBackgroundBoxValue (value: string) =
     not layers.IsEmpty
     && layers |> List.forall isSupported
 
+let private supportsBackgroundClipValue (value: string) =
+    let layers = splitSupportsTopLevelCommas value
+    let isSupported (layer: string) =
+        match layer.Trim().ToLowerInvariant() with
+        | "border-box" | "padding-box" | "content-box" | "text" -> true
+        | _ -> false
+    not layers.IsEmpty
+    && layers |> List.forall isSupported
+
 let private supportsBackgroundAttachmentValue (value: string) =
     match value.Trim() with
     | "scroll" | "fixed" | "local" -> true
@@ -3591,8 +3600,10 @@ let private supportsKnownPropertyValue prop value =
             supportsBackgroundSizeValue value
         | "background-repeat" ->
             supportsBackgroundRepeatValue value
-        | "background-origin" | "background-clip" ->
+        | "background-origin" ->
             supportsBackgroundBoxValue value
+        | "background-clip" | "-webkit-background-clip" ->
+            supportsBackgroundClipValue value
         | "background-attachment" ->
             supportsBackgroundAttachmentValue value
         | "list-style-image" | "border-image-source" ->
@@ -5638,6 +5649,7 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                       { decl with Property = "grid-template-areas"; Value = Keyword "none" } ]
                 | _ -> [decl]
         | _ -> [decl]
+    | "-webkit-background-clip" -> [ { decl with Property = "background-clip" } ]
     | _ -> [decl]
 
 /// Leaf shorthands whose per-component expansion may leave longhands unspecified.
@@ -6013,6 +6025,7 @@ let cascade (decls: MatchedDecl list) : Map<string, Value> =
 /// Properties that inherit from parent
 let inheritedProperties = Set.ofList (svgPaintProperties @ [
     "color"
+    "-webkit-text-fill-color"
     "font-family"
     "font-size"
     "font-weight"
@@ -7936,10 +7949,17 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     let resolvedColor = get "color"
     // parseColor reads a zero-alpha color (the parser turns transparent into one) as "no colour";
     // text in it is invisible, not black.
-    let textColor =
+    let baseTextColor =
         match resolvedColor with
         | Some (Color (r, g, b, 0uy)) -> DrawOp.Color.rgba r g b 0uy
         | _ -> resolvedColor |> Option.bind parseColor |> Option.defaultValue DrawOp.Color.black
+    let textColor =
+        match get "-webkit-text-fill-color" with
+        | Some (Color (r, g, b, 0uy)) -> DrawOp.Color.rgba r g b 0uy
+        | Some CurrentColor -> baseTextColor
+        | Some (Keyword s) when s.Equals("currentcolor", System.StringComparison.OrdinalIgnoreCase) -> baseTextColor
+        | Some v -> parseColor v |> Option.defaultValue baseTextColor
+        | None -> baseTextColor
 
     // The layers of a <shadow> list (box-shadow, text-shadow), read from the value's component
     // tree: per comma-separated layer, `inset`, its lengths in px and its color (currentcolor
@@ -8076,6 +8096,11 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | "padding-box" -> Some Style.ClipPaddingBox
         | "content-box" -> Some Style.ClipContentBox
         | _ -> None
+
+    let parseBackgroundClipKeyword (s: string) : Style.BackgroundClip option =
+        match s.Trim().ToLowerInvariant() with
+        | "text" -> Some Style.ClipText
+        | _ -> parseBackgroundBoxKeyword s
 
     let width, height = get "width", get "height"
     let image = get "background-image"
@@ -8376,11 +8401,11 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
         BackgroundClip =
             match get "background-clip" with
-            | Some (Keyword s) -> splitTopLevelCommas s |> List.tryHead |> Option.bind parseBackgroundBoxKeyword
+            | Some (Keyword s) -> splitTopLevelCommas s |> List.tryHead |> Option.bind parseBackgroundClipKeyword
             | _ -> None
         BackgroundClips =
             match get "background-clip" with
-            | Some (Keyword s) -> splitTopLevelCommas s |> List.choose parseBackgroundBoxKeyword
+            | Some (Keyword s) -> splitTopLevelCommas s |> List.choose parseBackgroundClipKeyword
             | _ -> []
         BackgroundOrigin =
             match get "background-origin" with

@@ -2598,7 +2598,7 @@ let private hit (doc: Document) vx vy =
             let left, top, right, bottom =
                 match clipBox with
                 | Style.ClipBorderBox -> 0.0, 0.0, 0.0, 0.0
-                | Style.ClipPaddingBox -> border.Left.Width, border.Top.Width, border.Right.Width, border.Bottom.Width
+                | Style.ClipPaddingBox | Style.ClipText -> border.Left.Width, border.Top.Width, border.Right.Width, border.Bottom.Width
                 | Style.ClipContentBox -> border.Left.Width + padding.Left, border.Top.Width + padding.Top, border.Right.Width + padding.Right, border.Bottom.Width + padding.Bottom
             let inClip = px >= x + left - margin && px < x + box.width - right + margin
                          && py >= y + top - margin && py < y + box.height - bottom + margin

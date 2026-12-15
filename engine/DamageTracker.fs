@@ -159,7 +159,7 @@ let rec paintClipped (box: MLayoutBox) (dirtyRects: Rect list) (absX: float) (ab
                 match clipBox with
                 | Style.ClipBorderBox ->
                     (x, y, box.width, box.height)
-                | Style.ClipPaddingBox ->
+                | Style.ClipPaddingBox | Style.ClipText ->
                     (x + border.Left.Width,
                      y + border.Top.Width,
                      max 0.0 (box.width - border.Left.Width - border.Right.Width),

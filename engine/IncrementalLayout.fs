@@ -1213,7 +1213,7 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
 /// that appear between block elements - they don't affect formatting context)
 let hasOnlyInlineChildren (children: MLayoutBox list) : bool =
     let significant = children |> List.filter (fun c ->
-        not (isWhitespaceOnly c) && c.style.Display <> DisplayNone)
+        c.tag <> "comment" && not (isWhitespaceOnly c) && c.style.Display <> DisplayNone)
     significant.IsEmpty || significant |> List.forall isInlineLevel
 
 /// Check if a style establishes a new Block Formatting Context (BFC)
@@ -1601,21 +1601,38 @@ let buildLineBoxesWithFloatsAndLast
             // <a>) aligns by its inner text baseline so it sits with the surrounding
             // text. img/svg are display:inline, so distinguish on tag + text content,
             // not on Display alone.
+            let isWhitespaceOnlyBox (b: MLayoutBox) =
+                match b.text with
+                | None -> true
+                | Some t ->
+                    let mutable i = 0
+                    let mutable allWs = true
+                    while i < t.Length && allWs do
+                        let ch = t.[i]
+                        if ch <> ' ' && ch <> '\t' && ch <> '\n' && ch <> '\r' then allWs <- false
+                        i <- i + 1
+                    allWs
+            let overflowHidesBaseline =
+                child.style.Display = InlineBlock
+                && child.style.OverflowY.IsSome
+                && child.style.OverflowY <> Some Visible
             let innerText =
-                if child.tag = "text" then None
+                if child.tag = "text" || overflowHidesBaseline then None
                 else
-                    let rec findFirstText (box: MLayoutBox) =
-                        if box.tag = "text" then Some box
-                        else box.children |> List.tryPick findFirstText
-                    findFirstText child
+                    let rec findFirstText (accY: float) (box: MLayoutBox) =
+                        if box.style.Display = DisplayNone || box.style.Position = Absolute || box.style.Position = Fixed then None
+                        elif box.tag = "text" && not (isWhitespaceOnlyBox box) then Some (accY, box)
+                        elif box.tag = "pseudo" && (box.text |> Option.exists (fun t -> t <> "")) then Some (accY, box)
+                        else box.children |> List.tryPick (fun c -> findFirstText (accY + c.y) c)
+                    findFirstText 0.0 child
             // A box carrying its own text directly (e.g. ::before/::after pseudo
             // boxes, tag="pseudo") aligns on the text baseline like a text node.
-            let hasOwnText = child.tag <> "text" && (child.text |> Option.exists (fun t -> t <> ""))
+            let hasOwnText = child.tag <> "text" && not overflowHidesBaseline && (child.text |> Option.exists (fun t -> t <> ""))
             let isAtomic = child.tag <> "text" && (isReplacedTag child.tag || (innerText.IsNone && not hasOwnText))
             let childBaseline =
                 if child.tag = "text" then textBaseline child.style
                 elif isAtomic then childHeight  // bottom margin edge rests on the baseline
-                else match innerText with Some textNode -> textBaseline textNode.style | None -> textBaseline child.style
+                else match innerText with Some (textY, textNode) -> textY + textBaseline textNode.style | None -> textBaseline child.style
             // How far this child extends above and below the line's baseline.
             let (baseAbove, baseBelow) =
                 if isAtomic then (childHeight, 0.0)  // baseline/top/bottom: rests on the baseline
@@ -3797,7 +3814,7 @@ let rec private layoutNodeInContext canonical projection
                 let lower = flexBorderBox true item (bm.MinWidth |> Option.defaultValue 0.0)
                 let upper = bm.MaxWidth |> Option.map (flexBorderBox true item) |> Option.defaultValue Double.MaxValue
                 let targetWidth = max lower (min upper availableWidth)
-                if targetWidth = item.width then item
+                if abs (targetWidth - item.width) < 0.01 && abs (height - item.height) < 0.01 then item
                 else
                     match itemRelayout stats styleCache item.nodeId with
                     | ValueSome relayout ->
@@ -4622,12 +4639,17 @@ let rec private layoutNodeInContext canonical projection
                                         { stretched with x = crossPos + crossOffset + crossMarginStart + xOffset; y = mainPos + yOffset
                                                          height = mainSize }
                                     else
+                                        let resized0 =
+                                            if abs (mainSize - childBox.height) > 0.01 then
+                                                relayoutItemAtHeight childBox rowWidthReference mainSize
+                                            else
+                                                childBox
                                         let resized =
-                                            match childBox.textPaint with
-                                            | MeasuredText _ -> withTextWidth childBox childBox.width
-                                            | _ -> childBox
+                                            match resized0.textPaint with
+                                            | MeasuredText _ -> withTextWidth resized0 resized0.width
+                                            | _ -> resized0
                                         { resized with x = crossPos + crossOffset + crossMarginStart + xOffset; y = mainPos + yOffset
-                                                       width = childBox.width; height = mainSize }
+                                                       width = resized.width; height = mainSize }
 
                             positionedItems.Add(finalBox)
                             mainPos <- mainPos + mainSize + mainMarginEnd + mainItemSpacing

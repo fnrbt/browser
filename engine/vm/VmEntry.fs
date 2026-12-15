@@ -1015,6 +1015,14 @@ module private DocumentJs =
         Crypto.install world.Realm
         Browser.DomBindings.FontLoading.install world.Realm doc
         Browser.DomBindings.Install.installSelection world.Realm doc
+        if JsInterop.isCallable (JsInterop.get world.Realm.Global "ShadowRoot") then
+            let shadowRoot (this: JsValue) =
+                match JsInterop.tryShared<MutableDom.DomNode> this with
+                | Some node when Browser.DomBindings.Types.isShadowRoot node -> node
+                | _ -> Browser.DomBindings.Binding.typeError<MutableDom.DomNode> "Illegal invocation"
+            Browser.DomBindings.Binding.attribute world.Realm (JsInterop.get (JsInterop.get world.Realm.Global "ShadowRoot") "prototype") "activeElement"
+                (fun this -> Browser.DomBindings.Binding.ofNodeOption (Browser.DomImpl.Document.get_shadowRootActiveElement ctx (shadowRoot this)))
+                None
         world.MicrotaskCheckpoint <- fun () -> invoke0 doc "drainMicrotasks"
         world.FollowHyperlink <- followHyperlink doc
         world.SubmitForm <- submitForm doc

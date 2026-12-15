@@ -12133,6 +12133,71 @@ let private testBatch24VisualAndCssParity () =
             popoverOk transformOk currentColorOk fontKwOk colFlexOk svgImgOk
     )
 
+let private testBatch25VisualAndCssParity () =
+    test "Batch 25: nested flex-col height, inline-flex baseline alignment, background-clip:text" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+
+        // 1. Nested h-100 flex-column -> #content flex-grow:1 flex-column -> #map flex-grow:1
+        let css1 = Browser.CssParser.parse """
+            html, body { height: 100%; margin: 0; }
+            body { display: flex; flex-direction: column; }
+            #hdr { height: 55px; }
+            #content { display: flex; flex-direction: column; flex-grow: 1; overflow: hidden; }
+            #map { flex-grow: 1; }
+        """
+        let dom1 = Browser.HtmlParser.parse """<html><body><div id="hdr">H</div><div id="content"><div id="map"></div></div></body></html>"""
+        let root1 = Browser.MutableDom.fromDomNode factory dom1
+        let box1, _ = Browser.IncrementalLayout.layoutRoot root1 1280.0 720.0 css1 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let flexMapOk =
+            match findById "content" box1, findById "map" box1 with
+            | Some c, Some m -> abs (c.height - 665.0) < 1.0 && abs (m.height - 665.0) < 1.0
+            | _ -> false
+
+        // 2. Inline-flex buttons with ::after text vs wrapped label align on same baseline
+        let css2 = Browser.CssParser.parse """
+            #bar { height: 50px; overflow: hidden; font-size: 13px; }
+            .btn { display: inline-flex; height: 50px; align-items: center; vertical-align: baseline; }
+            #b1 .lbl { display: none; }
+            #b1::after { content: "web"; }
+        """
+        let dom2 = Browser.HtmlParser.parse """<html><body style="margin:0"><div id="bar"><a id="b1" class="btn"><span class="lbl">web</span></a><a id="b2" class="btn"><span class="lbl">texts</span></a></div></body></html>"""
+        let root2 = Browser.MutableDom.fromDomNode factory dom2
+        let box2, _ = Browser.IncrementalLayout.layoutRoot root2 800.0 200.0 css2 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let baselineOk =
+            match findById "b1" box2, findById "b2" box2 with
+            | Some b1, Some b2 -> abs (b1.y - b2.y) < 1.0
+            | _ -> false
+
+        // 3. -webkit-background-clip: text + -webkit-text-fill-color: transparent
+        let css3 = Browser.CssParser.parse """
+            #grad {
+                display: inline-block;
+                font-size: 24px;
+                background-image: linear-gradient(to right, #0066ff, #00cc99);
+                -webkit-background-clip: text;
+                -webkit-text-fill-color: transparent;
+            }
+        """
+        let dom3 = Browser.HtmlParser.parse """<html><body><span id="grad">Bluesky</span></body></html>"""
+        let root3 = Browser.MutableDom.fromDomNode factory dom3
+        let box3, _ = Browser.IncrementalLayout.layoutRoot root3 400.0 200.0 css3 Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+        let clipTextOk =
+            match findById "grad" box3 with
+            | Some g ->
+                let styleOk = g.style.BackgroundClip = Some Browser.Style.ClipText && g.style.Color.A = 0uy
+                let ops = Browser.Paint.paintBox 0.0 0.0 g
+                let hasMask = ops |> List.exists (function Browser.DrawOp.SaveMask m -> not m.IsEmpty | _ -> false)
+                let _rendered = Browser.RendererBackend.translate ops
+                styleOk && hasMask
+            | None -> false
+
+        let ok = flexMapOk && baselineOk && clipTextOk
+        ok, sprintf "flexMap=%b baseline=%b clipText=%b" flexMapOk baselineOk clipTextOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -12618,6 +12683,7 @@ let runAll () =
     testBatch22VisualAndCssParity()
     testBatch23VisualAndCssParity()
     testBatch24VisualAndCssParity()
+    testBatch25VisualAndCssParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
