@@ -13670,6 +13670,110 @@ let private testBatch38CompatParity () =
             floatOk floatDiag flexMaxOk flexMaxDiag wrapOk wrapDiag maskOk maskDiag selOk selDiag
     )
 
+let private testBatch39CompatParity () =
+    test "Batch 39: nth-child of selector, abspos min-content, inherited anim visibility, blurred inset shadow, woff fragment, oklch color-mix, ellipse gradient" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText vpW vpH =
+            let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
+            Browser.IncrementalLayout.layoutRoot
+                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                vpW vpH sheet
+                { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                Map.empty (Browser.IncrementalLayout.createStats())
+            |> fst
+
+        // 1. :nth-child(1 of .card--event) + strict An+B (w3c.org header spacing)
+        let boxNth =
+            layoutHtml
+                """body { margin: 0; } div { height: 10px; } :nth-child(1 of .card--event) { margin-block-start: 40px; } :nth-child(1not) { margin-top: 70px; }"""
+                """<html><body id="b39"><div id="lead39"></div><div id="ev1" class="card--event"></div><div id="ev2" class="card--event"></div></body></html>"""
+                390.0 300.0
+        let nthOk, nthDiag =
+            match findById "b39" boxNth, findById "lead39" boxNth, findById "ev1" boxNth, findById "ev2" boxNth with
+            | Some b, Some l, Some e1, Some e2 ->
+                abs b.y < 0.5 && abs l.y < 0.5 && abs (e1.y - 50.0) < 0.5 && abs (e2.y - 60.0) < 0.5,
+                sprintf "b.y=%.1f l.y=%.1f e1.y=%.1f e2.y=%.1f" b.y l.y e1.y e2.y
+            | _ -> false, "missing"
+
+        // 2. Abspos shrink-to-fit keeps min-content replaced width (stripe/390 mobile wave)
+        let boxAbs =
+            layoutHtml
+                """body { margin: 0; } #wave39 { position: absolute; left: 50%; transform: translate(-50%, 0); } #wave39 img { width: 624px; height: 40px; }"""
+                """<html><body><div id="wave39"><picture><img width="624" height="40" /></picture></div></body></html>"""
+                390.0 200.0
+        let absOk, absDiag =
+            match findById "wave39" boxAbs with
+            | Some w -> abs (w.width - 624.0) < 1.0, sprintf "w=%.1f" w.width
+            | None -> false, "missing"
+
+        // 3. Inherited animation visibility override propagates from host to descendant box & text (angular/390)
+        let domVis = Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse """<html><body><div id="host39" style="visibility:hidden"><div id="card39" style="width:80px;height:20px;background:rgb(220,30,30)"></div></div></body></html>""")
+        let sheetVis = Browser.CssParser.parse Browser.UserAgentCss.css
+        let boxVis =
+            Browser.IncrementalLayout.layoutRoot domVis 200.0 100.0 sheetVis
+                { Browser.Units.Context.defaults with ViewportWidth = 200.0; ViewportHeight = 100.0 }
+                Map.empty (Browser.IncrementalLayout.createStats()) |> fst
+        let hostNode = Browser.MutableDom.getElementById domVis "host39" |> Option.get
+        let hostBox = findById "host39" boxVis |> Option.get
+        Browser.Paint.setStyleOverrides (Map.add hostNode.id { hostBox.style with Visibility = Some Browser.Style.VisibilityVisible } Map.empty)
+        let opsVis =
+            try Browser.Paint.paint boxVis
+            finally Browser.Paint.setStyleOverrides Map.empty
+        let backendVis = Rbt.Renderer.Raster.create ()
+        backendVis.Init 100 40
+        backendVis.Submit (Clear (Color.rgba 255uy 255uy 255uy 255uy) :: Browser.RendererBackend.translate opsVis)
+        let fbVis = backendVis.Finish()
+        let pVis = fbVis.Px.Span.[10 * fbVis.W + 20]
+        let visOk = Pixel.r pVis > 200uy && Pixel.g pVis < 60uy && Pixel.b pVis < 60uy
+        let visDiag = sprintf "rgb=(%d,%d,%d)" (Pixel.r pVis) (Pixel.g pVis) (Pixel.b pVis)
+
+        // 4. Blurred inset box-shadow leaves box center bright (#1e2933) while darkening border edges (python/1280)
+        let boxShadow =
+            layoutHtml
+                """body { margin: 0; } #code39 { width: 200px; height: 200px; background: #1e2933; box-shadow: inset 0 0 30px rgba(0, 0, 0, 0.6); }"""
+                """<html><body><div id="code39"></div></body></html>"""
+                200.0 200.0
+        let opsShadow = Browser.Paint.paint boxShadow
+        let backendShadow = Rbt.Renderer.Raster.create ()
+        backendShadow.Init 200 200
+        backendShadow.Submit (Clear (Color.rgba 255uy 255uy 255uy 255uy) :: Browser.RendererBackend.translate opsShadow)
+        let fbShadow = backendShadow.Finish()
+        let pCenter = fbShadow.Px.Span.[100 * fbShadow.W + 100]
+        let pEdge = fbShadow.Px.Span.[100 * fbShadow.W + 2]
+        let shadowOk = Pixel.b pCenter >= 45uy && Pixel.b pEdge <= 38uy
+        let shadowDiag = sprintf "center=(%d,%d,%d) edge=(%d,%d,%d)"
+                            (Pixel.r pCenter) (Pixel.g pCenter) (Pixel.b pCenter)
+                            (Pixel.r pEdge) (Pixel.g pEdge) (Pixel.b pEdge)
+
+        // 5. Elliptical radial-gradient + @font-face #fragment + oklch color-mix (bootstrap/390, python)
+        let boxEll =
+            layoutHtml
+                """body { margin: 0; background: #fff; } #grad39 { width: 100px; height: 400px; background-image: radial-gradient(ellipse at top left, rgb(0, 120, 255), transparent 50%); }"""
+                """<html><body><div id="grad39"></div></body></html>"""
+                100.0 400.0
+        let opsEll = Browser.Paint.paint boxEll
+        let backendEll = Rbt.Renderer.Raster.create ()
+        backendEll.Init 100 400
+        backendEll.Submit (Clear (Color.rgba 255uy 255uy 255uy 255uy) :: Browser.RendererBackend.translate opsEll)
+        let fbEll = backendEll.Finish()
+        let pRight = fbEll.Px.Span.[20 * fbEll.W + 85]   // rx = 141px -> 50% at 70px -> faded out (white)
+        let pDown = fbEll.Px.Span.[140 * fbEll.W + 10]   // ry = 565px -> 50% at 282px -> still clearly blue!
+        let ellOk = Pixel.r pRight > 235uy && Pixel.r pDown < 200uy
+        let fontFragOk = Browser.Cascade.fontUrlPriority "font.woff" < Browser.Cascade.fontUrlPriority "font.svg#id"
+        let oklchOk =
+            match Browser.CssParser.parseColorValue "color-mix(in oklch, black 64%, oklch(60% 0.02 245))" with
+            | Some (r, _, _, _) -> r < 35uy
+            | None -> false
+        let ellDiag = sprintf "rightR=%d downR=%d font=%b oklch=%b" (Pixel.r pRight) (Pixel.r pDown) fontFragOk oklchOk
+
+        nthOk && absOk && visOk && shadowOk && ellOk && fontFragOk && oklchOk,
+        sprintf "nth=%b(%s) abs=%b(%s) vis=%b(%s) shadow=%b(%s) ell=%b(%s)"
+            nthOk nthDiag absOk absDiag visOk visDiag shadowOk shadowDiag (ellOk && fontFragOk && oklchOk) ellDiag
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -14169,6 +14273,7 @@ let runAll () =
     testBatch36CompatParity()
     testBatch37CompatParity()
     testBatch38CompatParity()
+    testBatch39CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

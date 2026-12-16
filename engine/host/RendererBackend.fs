@@ -929,13 +929,9 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
                 getReducedImage (Browser.ImageHandles.framebufferOf fb) srcRect dstRect (currentLinearTransform scopes)
             emitImage (Rbt.Renderer.Cmd.DrawImage(outFb, outSrc, outDst, smooth))
 
-        // A sharp, unshifted inset shadow (inset 0 0 0 Npx: a stroke drawn inside the box) is a ring:
-        // the box minus the box shrunk by the spread, filled even-odd (react.dev's secondary button,
-        // box-shadow: inset 0 0 0 1px on a border-radius: 9999px pill, was drawn as a filled square).
-        // Radii larger than half the box are clamped, as CSS does when they overlap. Blurred or
-        // shifted inset shadows stay with the renderer.
-        | DrawBoxShadow(x, y, w, h, offsetX, offsetY, blur, spread, color, true, radius)
-            when blur <= 0.0 ->
+        // A sharp, unshifted inset shadow (inset 0 0 0 Npx) is an even-odd ring; shifted or
+        // blurred inset shadows blur the inverted inner frame clipped to the outer padding box.
+        | DrawBoxShadow(x, y, w, h, offsetX, offsetY, blur, spread, color, true, radius) ->
             let c = applyOpacity state.Opacity (toColor color)
             let clampR (r: float) (bw: float) (bh: float) = max 0.0 (min r (min bw bh / 2.0))
             let r = radius |> Option.defaultValue 0.0
@@ -943,14 +939,32 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
             let iw, ih = w - 2.0 * spread, h - 2.0 * spread
             if iw <= 0.0 || ih <= 0.0 then
                 emit (Rbt.Renderer.Cmd.FillPath(outer, R.Solid c, R.NonZero))
-            elif offsetX = 0.0 && offsetY = 0.0 && spread > 0.0 then
+            elif blur <= 0.0 && offsetX = 0.0 && offsetY = 0.0 && spread > 0.0 then
                 let ring = outer @ gradientFillPath (x + spread) (y + spread) iw ih (Some (clampR (max 0.0 (r - spread)) iw ih))
                 emit (Rbt.Renderer.Cmd.FillPath(ring, R.Solid c, R.EvenOdd))
-            else
+            elif blur <= 0.0 then
                 let inner = gradientFillPath (x + spread + offsetX) (y + spread + offsetY) iw ih (Some (clampR (max 0.0 (r - spread)) iw ih))
                 let pad = abs offsetX + abs offsetY + abs spread + 4.0
                 let big = rectPath (x - pad) (y - pad) (w + 2.0 * pad) (h + 2.0 * pad)
                 emit (Rbt.Renderer.Cmd.Clip(outer, R.NonZero, [ Rbt.Renderer.Cmd.FillPath(big @ inner, R.Solid c, R.EvenOdd) ]))
+            elif w > 0.0 && h > 0.0 then
+                let rBlur = max 1 (int (System.Math.Round(blur * 0.5)))
+                let pad = max 4 (int (ceil (abs offsetX + abs offsetY + float rBlur * 3.0 + abs spread + 4.0)))
+                let bw = max 1 (int (ceil w))
+                let bh = max 1 (int (ceil h))
+                let sw = bw + 2 * pad
+                let sh = bh + 2 * pad
+                let inner = gradientFillPath (float pad + spread + offsetX) (float pad + spread + offsetY) iw ih (Some (clampR (max 0.0 (r - spread)) iw ih))
+                let frame = rectPath 0.0 0.0 (float sw) (float sh) @ inner
+                let backend = Rbt.Renderer.Raster.create ()
+                backend.Init sw sh
+                backend.Submit
+                    [ Rbt.Renderer.Cmd.Clear (R.Color.rgba 0uy 0uy 0uy 0uy)
+                      Rbt.Renderer.Cmd.Filtered([ R.Blur rBlur ], [ Rbt.Renderer.Cmd.FillPath(frame, R.Solid c, R.EvenOdd) ]) ]
+                let shadowFb = backend.Finish()
+                emit (Rbt.Renderer.Cmd.Clip(outer, R.NonZero, [
+                    Rbt.Renderer.Cmd.DrawImage(shadowFb, R.rect (float pad) (float pad) w h, R.rect x y w h, false)
+                ]))
 
         | DrawBoxShadow(x, y, w, h, offsetX, offsetY, blur, spread, color, inset, radius) ->
             let c = applyOpacity state.Opacity (toColor color)
@@ -1005,10 +1019,47 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
             let paint = R.LinearGradient(p0, p1, toGradientStops state.Opacity stops, spread)
             emit (Rbt.Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
 
-        | FillRadialGradient(x, y, w, h, cx, cy, r, stops, radius, repeating) ->
+        | FillRadialGradient(x, y, w, h, cx, cy, rx, ry, stops, radius, repeating) ->
             let spread = if repeating then R.Repeat else R.Pad
-            let paint = R.RadialGradient(R.vec2 cx cy, (max 0.0 r) * 1.0<R.px>, toGradientStops state.Opacity stops, spread)
-            emit (Rbt.Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
+            let clipPath = gradientFillPath x y w h radius
+            if rx > 0.0 && ry > 0.0 && abs (rx - ry) >= 0.01 && w > 0.0 && h > 0.0 then
+                let gw = min 256 (max 2 (int (ceil w)))
+                let gh = min 256 (max 2 (int (ceil h)))
+                let gStops = toGradientStops state.Opacity stops |> List.sortBy (fun s -> s.Offset) |> List.toArray
+                let pixels = Array.zeroCreate<uint32> (gw * gh)
+                let invRx = 1.0 / rx
+                let invRy = 1.0 / ry
+                let sampleEll (t: float) =
+                    let t = if repeating then t - floor t else max 0.0 (min 1.0 t)
+                    if gStops.Length = 0 then 0u
+                    elif gStops.Length = 1 || t <= gStops.[0].Offset then R.Pixel.fromColorPremul gStops.[0].StopColor
+                    elif t >= gStops.[gStops.Length - 1].Offset then R.Pixel.fromColorPremul gStops.[gStops.Length - 1].StopColor
+                    else
+                        let mutable idx = 0
+                        while idx + 1 < gStops.Length - 1 && t > gStops.[idx + 1].Offset do idx <- idx + 1
+                        let a = gStops.[idx]
+                        let b = gStops.[idx + 1]
+                        let f = if b.Offset = a.Offset then 0.0 else (t - a.Offset) / (b.Offset - a.Offset)
+                        let a0 = float a.StopColor.A / 255.0
+                        let a1 = float b.StopColor.A / 255.0
+                        let alpha = a0 + (a1 - a0) * f
+                        let pr = (float a.StopColor.R * a0) + (float b.StopColor.R * a1 - float a.StopColor.R * a0) * f
+                        let pg = (float a.StopColor.G * a0) + (float b.StopColor.G * a1 - float a.StopColor.G * a0) * f
+                        let pb = (float a.StopColor.B * a0) + (float b.StopColor.B * a1 - float a.StopColor.B * a0) * f
+                        R.Pixel.pack (byte (max 0.0 (min 255.0 (round pb)))) (byte (max 0.0 (min 255.0 (round pg)))) (byte (max 0.0 (min 255.0 (round pr)))) (byte (max 0.0 (min 255.0 (round (alpha * 255.0)))))
+                for py = 0 to gh - 1 do
+                    let gy = (y + (float py + 0.5) / float gh * h - cy) * invRy
+                    let row = py * gw
+                    for px = 0 to gw - 1 do
+                        let gx = (x + (float px + 0.5) / float gw * w - cx) * invRx
+                        pixels.[row + px] <- sampleEll (sqrt (gx * gx + gy * gy))
+                let gradFb = R.Framebuffer.ofArray pixels gw gh
+                emit (Rbt.Renderer.Cmd.Clip(clipPath, R.NonZero, [
+                    Rbt.Renderer.Cmd.DrawImage(gradFb, R.rect 0.0 0.0 (float gw) (float gh), R.rect x y w h, true)
+                ]))
+            else
+                let paint = R.RadialGradient(R.vec2 cx cy, (max 0.0 rx) * 1.0<R.px>, toGradientStops state.Opacity stops, spread)
+                emit (Rbt.Renderer.Cmd.FillPath(clipPath, paint, R.NonZero))
 
         | FillConicGradient(x, y, w, h, fromAngle, atXPct, atYPct, stops, radius, _repeating) ->
             let cx = x + w * (atXPct / 100.0)

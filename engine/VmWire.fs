@@ -497,8 +497,8 @@ let rec private writeOp (writer: Writer) imageHandle op =
         tag 43; writeGlyphData writer ids positions face size weight italic; f ox; f oy; f blur; writeColor writer color
     | FillLinearGradient(x, y, w, h, angle, stops, radius, repeating) ->
         tag 44; f x; f y; f w; f h; f angle; writeStops writer stops; writeRadius writer radius; writeBool writer repeating
-    | FillRadialGradient(x, y, w, h, cx, cy, r, stops, radius, repeating) ->
-        tag 45; f x; f y; f w; f h; f cx; f cy; f r; writeStops writer stops; writeRadius writer radius; writeBool writer repeating
+    | FillRadialGradient(x, y, w, h, cx, cy, rx, ry, stops, radius, repeating) ->
+        tag 45; f x; f y; f w; f h; f cx; f cy; f rx; f ry; writeStops writer stops; writeRadius writer radius; writeBool writer repeating
     | FillConicGradient(x, y, w, h, angle, atX, atY, stops, radius, repeating) ->
         tag 46; f x; f y; f w; f h; f angle; f atX; f atY; writeStops writer stops; writeRadius writer radius; writeBool writer repeating
     | SaveLayerWithFilters(x, y, w, h, filters) ->
@@ -590,7 +590,7 @@ let rec private readOp reader resolveImage depth =
         let ids, positions, face, size, weight, italic = glyphs ()
         DrawTextShadowGlyphs(ids, positions, face, size, weight, italic, f (), f (), f (), color ())
     | 44 -> FillLinearGradient(f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
-    | 45 -> FillRadialGradient(f (), f (), f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
+    | 45 -> FillRadialGradient(f (), f (), f (), f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
     | 46 -> FillConicGradient(f (), f (), f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
     | 47 -> SaveLayerWithFilters(f (), f (), f (), f (), readList reader 9 (fun () -> readFilter reader))
     | 48 -> SaveLayerWithBlur(f ())

@@ -336,10 +336,10 @@ let rec execute (ctx: Context) (op: DrawOp) =
         | _ ->
             ctx.Ctx.fillRect(x, y, w, h)
 
-    | FillRadialGradient (x, y, w, h, cx, cy, r, stops, radius, _repeating) ->
-        // cx/cy/r give the gradient geometry; radius is the box border-radius for clipping.
+    | FillRadialGradient (x, y, w, h, cx, cy, rx, ry, stops, radius, _repeating) ->
+        // cx/cy/rx/ry give the gradient geometry; radius is the box border-radius for clipping.
         // Note: Canvas API doesn't support repeating gradients natively
-        let gradient = ctx.Ctx.createRadialGradient(cx, cy, 0.0, cx, cy, max 0.0 r)
+        let gradient = ctx.Ctx.createRadialGradient(cx, cy, 0.0, cx, cy, max 0.0 (max rx ry))
         for (pos, color) in stops do
             gradient.addColorStop(pos, colorToCss color)
 
