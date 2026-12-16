@@ -1775,6 +1775,24 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
                     else Browser.DomImpl.Element.removeAttribute ctx node attrName))
         | _ -> ()
 
+    match tryProto "HTMLElement" with
+    | Some htmlProto when not (hasOwnProp htmlProto "hidden") ->
+        Binding.attribute realm htmlProto "hidden"
+            (fun this ->
+                let node = Binding.receiver "HTMLElement" isHtmlElement this
+                match Browser.DomImpl.Element.getAttribute node "hidden" with
+                | Some v when v.Equals("until-found", System.StringComparison.OrdinalIgnoreCase) -> JsInterop.ofString "until-found"
+                | Some _ -> JsInterop.ofBoolean true
+                | None -> JsInterop.ofBoolean false)
+            (Some (fun this v ->
+                let node = Binding.receiver "HTMLElement" isHtmlElement this
+                if JsInterop.valueKind v = 5 && (Binding.toDOMString v).Equals("until-found", System.StringComparison.OrdinalIgnoreCase) then
+                    Browser.DomImpl.Element.setAttribute ctx node "hidden" (JsInterop.ofString "until-found")
+                elif JsInterop.toBoolean v then
+                    Browser.DomImpl.Element.setAttribute ctx node "hidden" (JsInterop.ofString "")
+                else
+                    Browser.DomImpl.Element.removeAttribute ctx node "hidden"))
+    | _ -> ()
     reflectUrl "HTMLBaseElement" "href" "href" false
     reflectString "HTMLBaseElement" "target" "target"
     reflectString "HTMLMetaElement" "name" "name"

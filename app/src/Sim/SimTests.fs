@@ -13576,6 +13576,100 @@ let private testBatch37CompatParity () =
             patMaskOk patMaskDiag pyOk pyDiag flexColOk flexColDiag logOk logDiag inputOk inputDiag stfOk stfDiag
     )
 
+let private testBatch38CompatParity () =
+    test "Batch 38: float drop margin-top, flex max-width shrink, flex-wrap epsilon, SVG mask <text>, <select> size" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText vpW =
+            let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
+            Browser.IncrementalLayout.layoutRoot
+                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                vpW 720.0 sheet
+                { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = 720.0 }
+                Map.empty (Browser.IncrementalLayout.createStats())
+            |> fst
+
+        // 1. Float drop preserves margin-top (weather.gov .cms-content / .USMap)
+        let boxFloat =
+            layoutHtml
+                """body { margin: 0; } .f { float: left; width: 100%; height: 20px; } #f2 { margin: 15px 0; } #f3 { margin-top: 10px; }"""
+                """<html><body><div id="f1" class="f"></div><div id="f2" class="f"></div><div id="f3" class="f"></div></body></html>"""
+                800.0
+        let floatOk, floatDiag =
+            match findById "f2" boxFloat, findById "f3" boxFloat with
+            | Some f2, Some f3 -> abs (f2.y - 35.0) < 0.5 && abs (f3.y - 80.0) < 0.5, sprintf "f2.y=%.1f f3.y=%.1f" f2.y f3.y
+            | _ -> false, "missing"
+
+        // 2. Flex-row item with max-inline-size shrinks to fit content (w3c.org #lang-nav)
+        let boxFlexMax =
+            layoutHtml
+                """body { margin: 0; } ul { display: flex; flex-wrap: wrap; list-style: none; padding: 0; margin: 0; } li { max-inline-size: 41.25rem; } a { display: block; padding: 4px; }"""
+                """<html><body><ul><li id="li1"><a href="#">Japanese</a></li><li id="li2"><a href="#">Chinese</a></li></ul></body></html>"""
+                390.0
+        let flexMaxOk, flexMaxDiag =
+            match findById "li1" boxFlexMax, findById "li2" boxFlexMax with
+            | Some l1, Some l2 -> l1.width < 150.0 && abs (l1.y - l2.y) < 1.0, sprintf "l1=(%.1f,%.1f w=%.1f) l2=(%.1f,%.1f)" l1.x l1.y l1.width l2.x l2.y
+            | _ -> false, "missing"
+
+        // 3. Flex-wrap inside shrink-to-fit container stays single-line (bootstrap navbar)
+        let boxFlexWrap =
+            layoutHtml
+                """body { margin: 0; } .outer { display: flex; align-items: center; } .nav { display: flex; flex-wrap: wrap; gap: 4px; padding: 0; margin: 0; list-style: none; } .link { display: block; padding: 8px 11.3px; }"""
+                """<html><body><div class="outer"><ul class="nav"><li><a class="link">Docs</a></li><li><a class="link">Examples</a></li><li><a class="link">Icons</a></li><li><a id="lastnav" class="link">Blog</a></li></ul></div></body></html>"""
+                1280.0
+        let wrapOk, wrapDiag =
+            match findById "lastnav" boxFlexWrap with
+            | Some ln -> ln.y < 20.0, sprintf "last.y=%.1f" ln.y
+            | None -> false, "missing"
+
+        // 4. SVG <text> inside <mask> punches cutout to reveal orange backdrop behind white masked rect (stripe.com Sign in)
+        let boxMask =
+            layoutHtml
+                """body { margin: 0; } .btn { position: relative; width: 100px; height: 40px; background: rgb(255, 110, 0); } svg { width: 100%; height: 100%; display: block; }"""
+                """<html><body><div class="btn"><svg width="100" height="40" viewBox="0 0 100 40"><defs><mask id="m"><rect x="0" y="0" width="100%" height="100%" fill="white"/><text x="50%" y="50%" dominant-baseline="central" text-anchor="middle" font-size="24" font-weight="700" fill="black">II</text></mask></defs><rect x="0" y="0" width="100%" height="100%" fill="white" mask="url(#m)"/></svg></div></body></html>"""
+                200.0
+        let opsMask = Browser.Paint.paint boxMask
+        let backend = Rbt.Renderer.Raster.create ()
+        backend.Init 100 40
+        backend.Submit (Clear (Color.rgba 0uy 0uy 0uy 0uy) :: Browser.RendererBackend.translate opsMask)
+        let fb = backend.Finish()
+        let mutable whiteCorner = false
+        let mutable orangeCutoutCount = 0
+        let mutable topLeftOrangeCount = 0
+        let cCorner = fb.Px.Span.[5 * fb.W + 5]
+        if Pixel.r cCorner > 240uy && Pixel.g cCorner > 240uy && Pixel.b cCorner > 240uy then whiteCorner <- true
+        for py in 2 .. 12 do
+            for px in 2 .. 20 do
+                let c = fb.Px.Span.[py * fb.W + px]
+                if Pixel.r c > 220uy && Pixel.g c < 180uy && Pixel.b c < 80uy then
+                    topLeftOrangeCount <- topLeftOrangeCount + 1
+        for py in 12 .. 28 do
+            for px in 42 .. 58 do
+                let c = fb.Px.Span.[py * fb.W + px]
+                // Cutout reveals orange (high R, medium G, low B) vs opaque white (all > 240)
+                if Pixel.r c > 220uy && Pixel.g c < 180uy && Pixel.b c < 80uy then
+                    orangeCutoutCount <- orangeCutoutCount + 1
+        let maskOk = whiteCorner && orangeCutoutCount > 5 && topLeftOrangeCount = 0
+        let maskDiag = sprintf "corner=%b orangeCutout=%d topLeftOrange=%d" whiteCorner orangeCutoutCount topLeftOrangeCount
+
+        // 5. <select> intrinsic size reflects option text width and line-height height (rust-lang.org)
+        let boxSelect =
+            layoutHtml
+                """body { margin: 0; font-size: 16px; }"""
+                """<html><body><select id="sel38"><option>English (en-US)</option></select></body></html>"""
+                390.0
+        let selOk, selDiag =
+            match findById "sel38" boxSelect with
+            | Some s -> s.width > 60.0 && s.width < 160.0 && s.height <= 24.0, sprintf "size=%.1fx%.1f" s.width s.height
+            | None -> false, "missing"
+
+        floatOk && flexMaxOk && wrapOk && maskOk && selOk,
+        sprintf "float=%b(%s) flexMax=%b(%s) wrap=%b(%s) mask=%b(%s) sel=%b(%s)"
+            floatOk floatDiag flexMaxOk flexMaxDiag wrapOk wrapDiag maskOk maskDiag selOk selDiag
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -14074,6 +14168,7 @@ let runAll () =
     testBatch35CompatParity()
     testBatch36CompatParity()
     testBatch37CompatParity()
+    testBatch38CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

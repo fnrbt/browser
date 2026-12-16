@@ -1567,6 +1567,12 @@ let runWasmThreadsWorkers () =
         assert('Element.checkVisibility detached', divEl.checkVisibility() === false);
         document.documentElement.appendChild(divEl);
         assert('Element.checkVisibility connected', divEl.checkVisibility() === true);
+        divEl.setAttribute('hidden', '');
+        assert('HTMLElement.hidden getter true', divEl.hidden === true && divEl.checkVisibility() === false);
+        divEl.hidden = false;
+        assert('HTMLElement.hidden setter false', divEl.hidden === false && !divEl.hasAttribute('hidden') && divEl.checkVisibility() === true);
+        divEl.hidden = 'until-found';
+        assert('HTMLElement.hidden until-found', divEl.hidden === 'until-found' && divEl.getAttribute('hidden') === 'until-found');
         divEl.remove();
 
         var workerCode = [
