@@ -31,6 +31,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     let pendingNetwork = Queue<App.BrowserDomBridge.NetworkRecord>()
     let mutable refresh: (float * string) option = None
     let mutable wake = -1
+    let mutable finiteAnimRemainingMs = 0
     let mutable pending = false
     let mutable stats: P.Stats = { ManagedAllocatedBytes = 0L; MinorCollections = 0L; FullCollections = 0L }
     let mutable closed = 0
@@ -101,6 +102,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         return! call request (fun result ->
             let frame = App.EngineVm.decodeFrameWithCache scrollX scrollY lastOps result broker.ResolveImage
             lastOps <- frame.Ops
+            lock gate (fun () -> finiteAnimRemainingMs <- frame.FiniteAnimationRemainingMs)
             frame)
     }
     member _.InputAsync(input: W.InputEvent) : Task<W.InputResult> = task {
@@ -123,6 +125,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
                 frame |> Option.map (fun bytes ->
                     let decoded = App.EngineVm.decodeFrameWithCache scrollX scrollY lastOps bytes broker.ResolveImage
                     lastOps <- decoded.Ops
+                    lock gate (fun () -> finiteAnimRemainingMs <- decoded.FiniteAnimationRemainingMs)
                     decoded))
     }
     /// A turn and the frame at this view after it, in one call.
@@ -133,6 +136,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         return! call request (fun result ->
             let frame = App.EngineVm.decodeFrameWithCache scrollX scrollY lastOps result broker.ResolveImage
             lastOps <- frame.Ops
+            lock gate (fun () -> finiteAnimRemainingMs <- frame.FiniteAnimationRemainingMs)
             frame)
     }
     member _.PumpAsync() : Task = (task {
@@ -160,6 +164,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         result)
     member _.Refresh = lock gate (fun () -> refresh)
     member _.NextWakeDelayMs = lock gate (fun () -> wake)
+    member _.FiniteAnimationRemainingMs = lock gate (fun () -> finiteAnimRemainingMs)
     member _.HasPendingWork = lock gate (fun () -> pending) || broker.HasPendingWork
     member _.HasVideoFrame = broker.HasVideoFrame
     member _.Stats = lock gate (fun () -> stats)

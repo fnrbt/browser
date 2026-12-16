@@ -596,7 +596,9 @@ let breakIntoLines (items: BreakItem<'p> list)
             lineBottomAligned <- 0.0
             prevNoWrap <- false
             currentBreakSuffix <- None
-    for item in items do
+    let itemArr = Array.ofList items
+    for idx = 0 to itemArr.Length - 1 do
+        let item = itemArr.[idx]
         if item.IsOutOfFlow then
             currentLine <- (item.Payload, currentX) :: currentLine
         elif item.IsSignal then
@@ -617,17 +619,44 @@ let breakIntoLines (items: BreakItem<'p> list)
         else
             let interElementSpace = if currentX > 0.0 then max pendingSpace item.LeadingSpace else 0.0
             let totalChildWidth = item.Width + item.MarginLeft + item.MarginRight + interElementSpace
+            // When entering a contiguous white-space: pre/nowrap run after a wrappable boundary,
+            // measure the entire unbreakable run ahead so the whole run moves to the next line together.
+            let runWidth =
+                if item.NoWrap && not prevNoWrap then
+                    let mutable w = totalChildWidth
+                    let mutable nextPending = item.TrailingSpace
+                    let mutable j = idx + 1
+                    let mutable scanning = true
+                    while scanning && j < itemArr.Length do
+                        let nxt = itemArr.[j]
+                        if nxt.IsOutOfFlow then
+                            j <- j + 1
+                        elif nxt.IsSignal then
+                            if nxt.NoWrap then
+                                nextPending <- max nextPending nxt.LeadingSpace
+                                j <- j + 1
+                            else scanning <- false
+                        elif nxt.IsBr || not nxt.NoWrap then
+                            scanning <- false
+                        else
+                            let sp = max nextPending nxt.LeadingSpace
+                            w <- w + sp + nxt.MarginLeft + nxt.Width + nxt.MarginRight
+                            nextPending <- nxt.TrailingSpace
+                            j <- j + 1
+                    w
+                else totalChildWidth
             let (availW0, _) = widthAt currentY (currentLineHeight ())
             // A line fits up to 1/64px over: widths are sums of measured floats, and a box sized to
             // its max-content (react.dev's "API Reference": 30.26 + 3.6805 + 84.745) hands its text
             // that width back minus padding, a few ulps short, which broke the line. Browsers lay
             // out in 1/64px units and never see the difference.
-            if currentX > 0.0 && not (prevNoWrap && item.NoWrap) && currentX + totalChildWidth > availW0 + lineFitTolerance then
+            if currentX > 0.0 && not (prevNoWrap && item.NoWrap) && currentX + runWidth > availW0 + lineFitTolerance then
                 applyBreakSuffix ()
                 finishLine ()
             // Too wide even for an empty line beside floats: drop below the shortest float.
+            let dropNeed = if item.NoWrap && not prevNoWrap then runWidth else totalChildWidth
             let mutable attempts = 0
-            while currentX = 0.0 && (fst (widthAt currentY (currentLineHeight ())) + lineFitTolerance < totalChildWidth) && attempts < 10 do
+            while currentX = 0.0 && (fst (widthAt currentY (currentLineHeight ())) + lineFitTolerance < dropNeed) && attempts < 10 do
                 match dropBelow currentY with
                 | None -> attempts <- 10
                 | Some y -> currentY <- y; attempts <- attempts + 1

@@ -70,7 +70,7 @@ dd { display: block; margin-left: 40px; }
 /* Inline elements */
 a, span, strong, b, em, i, u, s, strike, del, small, sub, sup, code, kbd, samp,
 abbr, cite, dfn, mark, q, time, var, label, font, big, tt, nobr, bdo, bdi, data,
-wbr, ruby, rt, rp, output, meter, progress, map, area, ins { display: inline; }
+wbr, ruby, rt, rp, output, meter, progress, map, ins { display: inline; }
 strong, b { font-weight: bold; }
 em, i { font-style: italic; }
 u { text-decoration: underline; }
@@ -127,7 +127,7 @@ input[type="hidden" i] { display: none; }
 meter, progress { display: inline-block; width: 10em; height: 1em; vertical-align: middle; box-sizing: border-box; }
 
 /* Hidden elements */
-head, title, meta, link, style, script, source, track, param,
+head, title, meta, link, style, script, source, track, param, area,
 template, base, datalist, noframes, rp { display: none; }
 /* The global hidden="" attribute removes the element from rendering. */
 [hidden] { display: none; }

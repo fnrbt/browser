@@ -2798,7 +2798,8 @@ let private setFocus (doc: Document) (dispatch: DomNode -> DomNode option -> str
 
 let setProgrammaticFocus (doc: Document) dispatch (node: DomNode) focus =
     if focus then
-        if connected doc node && not (inertUnder (modalTop doc) node) && (getAttribute node "disabled").IsNone &&
+        if connected doc node && not (inertUnder (modalTop doc) node) && isElementRenderedVisible doc node &&
+           (getAttribute node "disabled").IsNone &&
            (focusable node ||
             (getAttribute node "tabindex" |> Option.exists (fun value ->
                 match System.Int32.TryParse value with true, _ -> true | _ -> false))) then

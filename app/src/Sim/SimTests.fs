@@ -13027,19 +13027,111 @@ let private testBatch33CompatParity () =
             </body></html>"""
         let box4 = layoutHtml 390.0 400.0 css4 html4
         let inlineFlexDiag, inlineFlexOk =
-            match findById "pre4" box4, findById "nw4" box4, findById "mixed4" box4, findById "svg4" box4 with
-            | Some pre, Some nw, Some mx, Some svg ->
+            match findById "pre4" box4, findById "nw4" box4, findById "mixed4" box4, findById "btn4" box4, findById "svg4" box4 with
+            | Some pre, Some nw, Some mx, Some btn, Some svg ->
                 let preSingleLine = pre.height < 26.0
                 let nwSingleLine = nw.height < 26.0
                 let mixedWrapped = mx.height >= 36.0
-                let coalesced = svg.x >= 45.0 && svg.x < 85.0
-                sprintf "preH=%.1f nwH=%.1f mxH=%.1f svgX=%.1f" pre.height nw.height mx.height svg.x,
+                let mergedText = btn.children |> List.tryPick (fun c -> if c.tag = "text" then c.text else None)
+                let coalesced = svg.x >= 45.0 && svg.x < 85.0 && mergedText = Some "v4.3"
+                sprintf "preH=%.1f nwH=%.1f mxH=%.1f svgX=%.1f btnText=%A" pre.height nw.height mx.height svg.x mergedText,
                 preSingleLine && nwSingleLine && mixedWrapped && coalesced
             | _ -> "missing", false
 
         let ok = sbOk && marginOk && tableOk && inlineFlexOk
         ok, sprintf "scrollbar=%b(%s) margin=%b(%s) table=%b(%s) inlineFlex=%b(%s)"
             sbOk sbDiag marginOk marginDiag tableOk tableDiag inlineFlexOk inlineFlexDiag
+    )
+
+let private testBatch34CompatParity () =
+    test "Batch 34: atomic nowrap run-width lookahead moves icon+text together onto next line, area display:none and float shrink-to-fit wrap" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText =
+            let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
+            Browser.IncrementalLayout.layoutRoot
+                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                1280.0 720.0 sheet
+                { Browser.Units.Context.defaults with ViewportWidth = 1280.0; ViewportHeight = 720.0 }
+                Map.empty (Browser.IncrementalLayout.createStats())
+            |> fst
+        let css1 = """
+            body { margin: 0; font-size: 14px; line-height: 20px; }
+            #p34 { width: 170px; margin: 0; }
+            #nwLink34 { white-space: nowrap; }
+            #ico34 { display: inline-block; width: 16px; height: 12px; }
+        """
+        let html1 =
+            """<html><body>
+                <p id="p34">out of certain uses via the <a id="nwLink34"><span id="ico34"></span> Your Privacy Choices</a> link here.</p>
+            </body></html>"""
+        let box1 = layoutHtml css1 html1
+        let nwDiag, nwOk =
+            match findById "p34" box1, findById "ico34" box1 with
+            | Some p, Some ico ->
+                // "out of certain uses via the " wraps before the whole nowrap <a>, so #ico34 starts on line 2 near x = 0.
+                let movedTogether = ico.x < 10.0 && ico.y >= p.y + 18.0
+                sprintf "p.y=%.1f ico=(%.1f,%.1f)" p.y ico.x ico.y, movedTogether
+            | _ -> "missing", false
+
+        let css2 = """
+            body { margin: 0; }
+            #wrap34 { width: 300px; }
+            #flt34 { float: left; }
+            #us34 { display: inline-block; width: 240px; height: 100px; }
+            #ak34 { display: inline-block; width: 80px; height: 40px; position: relative; top: -40px; }
+        """
+        let html2 =
+            """<html><body><div id="wrap34"><div id="flt34"><div id="us34"></div><map><area id="area34" href="#"></map><div id="ak34"></div></div></div></body></html>"""
+        let box2 = layoutHtml css2 html2
+        let fltDiag, fltOk =
+            match findById "flt34" box2, findById "ak34" box2, findById "area34" box2 with
+            | Some flt, Some ak, areaOpt ->
+                let areaHidden = match areaOpt with Some a -> a.style.Display = Browser.Style.DisplayNone | None -> true
+                // Wrapped to line 2 (y=100) then offset top:-40 -> y=60, flt width capped <= 300
+                sprintf "flt.w=%.1f ak=(%.1f,%.1f) areaHidden=%b" flt.width ak.x ak.y areaHidden,
+                flt.width <= 300.5 && ak.x < 10.0 && ak.y >= 55.0 && areaHidden
+            | _ -> "missing", false
+
+        let css3 = """
+            body { margin: 0; }
+            #fixed34 { position: fixed; left: 24px; bottom: 24px; max-width: 500px; overflow-x: hidden; overflow-y: auto; }
+            #inner34 { width: 100%; max-width: 100%; margin: 0 auto; height: 40px; }
+            #wideChild34 { width: 650px; height: 40px; }
+        """
+        let box3 = layoutHtml css3 """<html><body><div id="fixed34"><div id="inner34"><div id="wideChild34"></div></div></div></body></html>"""
+        let fixDiag, fixOk =
+            match findById "inner34" box3 with
+            | Some inner ->
+                sprintf "inner=(x=%.1f,w=%.1f)" inner.x inner.width,
+                inner.x < 1.0 && inner.width <= 500.5 && inner.width >= 499.0
+            | None -> "missing", false
+
+        let focDiag, focOk =
+            let htmlFoc = """<html><body><div style="display:none"><input id="hid34"></div><input id="vis34"></body></html>"""
+            match Browser.VmDocument.create dummyVmHost "https://example.invalid/" htmlFoc with
+            | Error err -> err, false
+            | Ok doc ->
+                let mutable steps = 0
+                while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                    steps <- steps + 1
+                let rec findDomId id (n: Browser.MutableDom.DomNode) =
+                    match n.kind with
+                    | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                    | _ -> n.children |> List.tryPick (findDomId id)
+                match findDomId "hid34" doc.Root, findDomId "vis34" doc.Root with
+                | Some hid, Some vis ->
+                    let noopDispatch _ _ _ _ _ = false
+                    Browser.VmDocument.setProgrammaticFocus doc noopDispatch hid true
+                    let stayedNone = doc.Focused.IsNone
+                    Browser.VmDocument.setProgrammaticFocus doc noopDispatch vis true
+                    let focusedVis = match doc.Focused with Some f -> f.id = vis.id | None -> false
+                    sprintf "stayedNone=%b focusedVis=%b" stayedNone focusedVis, stayedNone && focusedVis
+                | _ -> "missing", false
+
+        nwOk && fltOk && fixOk && focOk, sprintf "nw=%b(%s) flt=%b(%s) fix=%b(%s) foc=%b(%s)" nwOk nwDiag fltOk fltDiag fixOk fixDiag focOk focDiag
     )
 
 let runAll () =
@@ -13536,6 +13628,7 @@ let runAll () =
     testBatch31CompatParity()
     testBatch32CompatParity()
     testBatch33CompatParity()
+    testBatch34CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

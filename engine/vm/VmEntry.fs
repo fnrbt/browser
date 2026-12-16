@@ -559,7 +559,7 @@ module private DocumentRuntime =
         (totalW: float)
         (totalH: float)
         (scrollX: float)
-        (scrollY: float) : Map<MutableDom.NodeId, Style.Style> * bool =
+        (scrollY: float) : Map<MutableDom.NodeId, Style.Style> * bool * float =
         let sheetChanged =
             match lastKeyframesSheet with
             | Some prev -> not (obj.ReferenceEquals(prev, doc.Sheet))
@@ -567,7 +567,7 @@ module private DocumentRuntime =
         if sheetChanged then
             lastKeyframesSheet <- Some doc.Sheet
             lastKeyframes <- Cascade.extractKeyframes doc.Sheet
-        if lastKeyframes.IsEmpty then Map.empty, false
+        if lastKeyframes.IsEmpty then Map.empty, false, 0.0
         else
             let now = perfNowMs ()
             let htmlBox, _ = canvasBox root
@@ -581,6 +581,7 @@ module private DocumentRuntime =
                   ViewportH = height }
             let mutable overrides = Map.empty
             let mutable hasDynamic = false
+            let mutable finiteAnimRemainingMs = 0.0
             let rec walk absX absY (box: IncrementalLayout.MLayoutBox) =
                 if box.style.Display <> Style.DisplayNone then
                     let ax = absX + box.x
@@ -656,7 +657,15 @@ module private DocumentRuntime =
                                     let stillRunning =
                                         match spec.IterationCount with
                                         | None -> spec.Duration > 0.0
-                                        | Some count -> now - startTime < spec.Duration * count + spec.Delay
+                                        | Some count ->
+                                            let totalDur = spec.Duration * count + spec.Delay
+                                            let elapsed = now - startTime
+                                            if spec.Duration > 0.0 && elapsed < totalDur then
+                                                if totalDur <= 2000.0 then
+                                                    let rem = totalDur - elapsed
+                                                    if rem > finiteAnimRemainingMs then finiteAnimRemainingMs <- rem
+                                                true
+                                            else false
                                     if stillRunning then hasDynamic <- true
                                 | _ ->
                                     hasDynamic <- true
@@ -672,7 +681,7 @@ module private DocumentRuntime =
                     for child in box.children do
                         walk ax ay child
             walk 0.0 0.0 root
-            overrides, hasDynamic
+            overrides, hasDynamic, finiteAnimRemainingMs
 
     let layoutForFrame (doc: VmDocument.Document) =
         // Resize callbacks can change the title or stylesheet before this frame
@@ -711,7 +720,7 @@ module private DocumentRuntime =
         match unchangedHit with
         | Some (cw, ch, bg) ->
             mark 3
-            cw, ch, bg, [], true
+            cw, ch, bg, [], true, 0
         | None ->
             let html, body = canvasBox root
             // CSS 2.1 §14.2: a root with no background (a transparent colour is none) takes the
@@ -738,7 +747,7 @@ module private DocumentRuntime =
                 | None -> []
             let w, h = extent root
             let totalW, totalH = max width w, max height h
-            let animOverrides, hasDynamicAnim = buildCssAnimationOverrides doc root width height totalW totalH scrollX scrollY
+            let animOverrides, hasDynamicAnim, finiteAnimRemainingMs = buildCssAnimationOverrides doc root width height totalW totalH scrollX scrollY
             // The persistent selection and DOM live in the traced document root.
             // Paint's legacy globals are borrowed only for this synchronous call.
             let oldSelection = Browser.Selection.currentSelection
@@ -786,7 +795,8 @@ module private DocumentRuntime =
             else
                 lastFramePaint <- None
             mark 3
-            totalW, totalH, background, ops, false
+            let animRemInt = if finiteAnimRemainingMs > 0.0 then int (ceil finiteAnimRemainingMs) else 0
+            totalW, totalH, background, ops, false, animRemInt
 
     let mutable unreadyFrames = 0
 
@@ -1783,7 +1793,7 @@ let documentMain (iterations: int) : int64 =
                     DocumentRuntime.install doc.Resources doc.Fonts
                     let requests = DocumentJs.prepareImageRequests doc
                     DocumentJs.settleImageRequests doc requests false
-                    let w, h, color, ops, opsUnchanged = DocumentRuntime.frame doc
+                    let w, h, color, ops, opsUnchanged, finiteAnimRemainingMs = DocumentRuntime.frame doc
                     DocumentJs.sampleIntersections doc
                     let ready =
                         doc.ReadyState = "complete" && doc.PendingImages.IsEmpty && doc.ResourceEvents.Count = 0
@@ -1816,6 +1826,7 @@ let documentMain (iterations: int) : int64 =
                         output.Byte (int track.R); output.Byte (int track.G); output.Byte (int track.B); output.Byte (int track.A)
                     | None -> ()
                     Browser.VmWire.writeBool output ready
+                    Browser.VmWire.writeInt output finiteAnimRemainingMs
                     Browser.VmWire.writeBool output opsUnchanged
                     if not opsUnchanged then
                         Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops

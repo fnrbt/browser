@@ -3709,10 +3709,13 @@ let rec private layoutNodeInContext canonical projection
             // Absolute/fixed elements without explicit width use shrink-to-fit sizing
             let margin = style.BoxModel.Margin
             // An absolutely positioned block of auto width with a max-width (a modal dialog, a
-            // tooltip) is shrink-to-fit: its children are measured with no width limit
-            // (max-content), and laid out again at the max-width only when they are wider
-            // (see after the children). Measuring them at the max-width made every such box as
-            // wide as its max-width.
+            // tooltip) or a floated auto-width block (CSS 2.1 §10.3.5) is shrink-to-fit: its
+            // children are measured at max-content first, then laid out again at the limit only
+            // when they exceed it.
+            let hasAbsShrinkLimit =
+                match style.Width, style.Position, style.BoxModel.MaxWidth with
+                | None, (Absolute | Fixed), Some _ when style.Display = Block -> true
+                | _ -> false
             let shrinkChildLimit =
                 match style.Width, style.Position, style.BoxModel.MaxWidth with
                 | None, (Absolute | Fixed), Some maxW when style.Display = Block ->
@@ -3748,7 +3751,7 @@ let rec private layoutNodeInContext canonical projection
                 // width, which must not flow negative available space to children.
                 let clamped =
                     match style.BoxModel.MaxWidth with
-                    | Some _ when assignedWidthReference.IsSome || shrinkChildLimit.IsSome -> raw
+                    | Some _ when assignedWidthReference.IsSome || hasAbsShrinkLimit -> raw
                     | Some _ when style.MinWidthKeyword = Some Style.FitContent || style.MinWidthKeyword = Some Style.MaxContent -> raw
                     | Some maxW ->
                         let maxContent =
@@ -3771,6 +3774,12 @@ let rec private layoutNodeInContext canonical projection
             // This allows flex items to size to their content, then flex algorithm distributes space
             let scrollbarGutterReserve = min ownWidth (reservedScrollbarGutterWidth (tag = "html") style)
             let ownWidthForChildren = max 0.0 (ownWidth - scrollbarGutterReserve)
+            let shrinkChildLimit =
+                match shrinkChildLimit with
+                | Some _ -> shrinkChildLimit
+                | None when style.Float <> FloatNone && style.Width.IsNone && ownWidthForChildren < 50000.0 ->
+                    Some ownWidthForChildren
+                | None -> None
             let isFlexRow =
                 (style.Display = Flex || style.Display = InlineFlex) &&
                 (match style.FlexDirection with Some Column | Some ColumnReverse -> false | _ -> true)
@@ -3943,12 +3952,14 @@ let rec private layoutNodeInContext canonical projection
             let absRelayoutAt =
                 System.Collections.Generic.Dictionary<int, Units.Context -> LayoutCache -> MLayoutBox * LayoutCache>()
             let itemRelayout (callStats: LayoutStats) (callStyleCache: Cascade.StyleCache option) (nodeId: NodeId) : LayoutChildAtSize voption =
-                match relayoutChildAt.TryGetValue nodeId with
-                | true, direct -> ValueSome direct
-                | _ ->
-                    match Map.tryFind nodeId contentsChildRelayout with
-                    | Some entry -> ValueSome (entry.Relayout callStats callStyleCache)
-                    | None -> ValueNone
+                if nodeId <= 0 then ValueNone
+                else
+                    match relayoutChildAt.TryGetValue nodeId with
+                    | true, direct -> ValueSome direct
+                    | _ ->
+                        match Map.tryFind nodeId contentsChildRelayout with
+                        | Some entry -> ValueSome (entry.Relayout callStats callStyleCache)
+                        | None -> ValueNone
             let relayoutItemAtHeight (item: MLayoutBox) (widthReference: float option) (availableHeight: float) : MLayoutBox =
                 let bm = item.style.BoxModel
                 let lower = flexBorderBox false item (bm.MinHeight |> Option.defaultValue 0.0)
@@ -4061,7 +4072,7 @@ let rec private layoutNodeInContext canonical projection
                     else layoutAt None childAvailWidth ValueNone cache
                 cache <- newCache
                 childBoxes.Add(childBox)
-                relayoutChildAt.[childBox.nodeId] <- layoutAt
+                if childBox.nodeId > 0 then relayoutChildAt.[childBox.nodeId] <- layoutAt
                 if nodeStopsPositionedCB && (positionedWidth.IsNone || positionedHeight.IsNone) && childBox.style.Position = Absolute then
                     absRelayoutAt.[childBox.nodeId] <- (fun updatedCtx c -> layoutChildWithCtx updatedCtx stats styleCache None childAvailWidth ValueNone c)
                 if style.Display = Contents then
@@ -4079,27 +4090,41 @@ let rec private layoutNodeInContext canonical projection
                 prevSiblings <- childElem :: prevSiblings
                 if isElement then elementIdx <- elementIdx + 1
 
-            // A shrink-to-fit box with a max-width (shrinkChildLimit) measured its children
-            // with no limit: wider than the max-width, they are laid out again at it.
-            let childAvailWidth =
+            // A shrink-to-fit box with an available width limit (abspos max-width or float
+            // containing width) measured its children with no limit: wider than the limit, they
+            // are laid out again at it so inline runs wrap and blocks constrain cleanly.
+            let ownWidth, childAvailWidth =
                 match shrinkChildLimit with
                 | Some limit when childAvailWidth >= 50000.0 && not isFlexRow ->
                     let mutable measured = 0.0
+                    let mutable inlineSum = 0.0
+                    let flushInlineSum () =
+                        if inlineSum > 0.0 then
+                            measured <- max measured inlineSum
+                            inlineSum <- 0.0
                     for b in childBoxes do
-                        if b.style.Position <> Absolute && b.style.Position <> Fixed && b.style.Display <> DisplayNone then
+                        if b.style.Position = Absolute || b.style.Position = Fixed
+                           || b.style.Display = DisplayNone || b.tag = "comment" then
+                            ()
+                        elif isInlineLevel b && b.style.Float = FloatNone then
+                            inlineSum <- inlineSum + b.width + b.style.BoxModel.Margin.Left + b.style.BoxModel.Margin.Right
+                        else
+                            flushInlineSum ()
                             measured <- max measured (b.width + b.style.BoxModel.Margin.Left + b.style.BoxModel.Margin.Right)
+                    flushInlineSum ()
                     if measured > limit + 0.5 then
                         for i in 0 .. childBoxes.Count - 1 do
                             let b = childBoxes.[i]
-                            match relayoutChildAt.TryGetValue b.nodeId with
-                            | true, relayout ->
-                                let relaid, newCache = relayout None limit ValueNone cache
-                                cache <- newCache
-                                childBoxes.[i] <- relaid
-                            | _ -> ()
-                        limit
-                    else childAvailWidth
-                | _ -> childAvailWidth
+                            if b.nodeId > 0 then
+                                match relayoutChildAt.TryGetValue b.nodeId with
+                                | true, relayout ->
+                                    let relaid, newCache = relayout None limit ValueNone cache
+                                    cache <- newCache
+                                    childBoxes.[i] <- relaid
+                                | _ -> ()
+                        (limit, limit)
+                    else (ownWidth, childAvailWidth)
+                | _ -> (ownWidth, childAvailWidth)
 
             // Generate ::before and ::after pseudo-elements if they have content
             let pseudoStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
@@ -4261,7 +4286,9 @@ let rec private layoutNodeInContext canonical projection
                             for (_, b) in textRun do
                                 sb.Append(b.text |> Option.defaultValue "") |> ignore
                             let (firstIdx, firstBox) = textRun.[0]
-                            let merged = { firstBox with text = Some (sb.ToString()) }
+                            // Clear nodeId so itemRelayout treats the synthetic merged box as anonymous
+                            // and preserves the concatenated text rather than re-laying out the first DOM node alone.
+                            let merged = { firstBox with nodeId = 0; text = Some (sb.ToString()) }
                             if not (isWhitespaceOnly merged) then
                                 coalescedIndexed.Add((firstIdx, remeasureTextBox merged childAvailWidth))
                         textRun.Clear()
@@ -7197,11 +7224,11 @@ let rec private layoutNodeInContext canonical projection
                                 let hasExplicitWidth = childBox.style.Width.IsSome || childBox.style.BoxModel.MaxWidth.IsSome
                                 let xPos =
                                     if childBox.style.BoxModel.MarginLeftAuto && childBox.style.BoxModel.MarginRightAuto &&
-                                       hasExplicitWidth && childBox.width < ownWidth then
+                                       hasExplicitWidth && ownWidth < 50000.0 && childBox.width < ownWidth then
                                         // Center the element
                                         inset.Left + (ownWidth - childBox.width) / 2.0 + xOffset
                                     elif childBox.style.BoxModel.MarginLeftAuto && not childBox.style.BoxModel.MarginRightAuto &&
-                                         hasExplicitWidth && childBox.width < ownWidth then
+                                         hasExplicitWidth && ownWidth < 50000.0 && childBox.width < ownWidth then
                                         // margin-left: auto pushes element to the right
                                         inset.Left + (ownWidth - childBox.width - childMargin.Right) + xOffset
                                     else

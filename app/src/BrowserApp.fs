@@ -1246,8 +1246,15 @@ let private drainVmCompletions (state: BrowserState) =
             match vmSession tab with
             | Some session when measurementInputs.IsNone ->
                 let now = Environment.TickCount64
-                if tab.VmWakeAt = Int64.MaxValue && session.NextWakeDelayMs >= 0 then
-                    let delay = session.NextWakeDelayMs
+                let nextDelay =
+                    let timerDelay = session.NextWakeDelayMs
+                    let animRem = session.FiniteAnimationRemainingMs
+                    if animRem > 0 then
+                        let animDelay = min 16 animRem
+                        if timerDelay >= 0 then min timerDelay animDelay else animDelay
+                    else timerDelay
+                if tab.VmWakeAt = Int64.MaxValue && nextDelay >= 0 then
+                    let delay = nextDelay
                     tab.VmWakeAt <- now + int64 delay
                     let timer =
                         match tab.VmWakeTimer with
@@ -3244,12 +3251,30 @@ let run (argv: string array) longWasmTest coldWasm =
                         let delay = session.NextWakeDelayMs
                         if delay > 0 && delay <= waitSoonTimerMs then Threading.Thread.Sleep(min 25 delay)
                     | _ -> ()
+                let hasActiveWork () =
+                    match vmSession (getActiveTab state) with
+                    | Some session -> session.HasPendingWork
+                    | None -> false
                 let settleSw = System.Diagnostics.Stopwatch.StartNew()
-                let settleLimitMs = max 2000L (int64 waitMs)
-                while settleTicks < waitSettleTicks && settleSw.ElapsedMilliseconds < settleLimitMs && hasSettleWork() do
+                let idleSettleLimitMs = max 2000L (int64 waitMs)
+                let activeSettleLimitMs = max 10000L (int64 waitMs)
+                while settleTicks < waitSettleTicks
+                      && ((hasActiveWork() && settleSw.ElapsedMilliseconds < activeSettleLimitMs)
+                          || (not (hasActiveWork()) && settleSw.ElapsedMilliseconds < idleSettleLimitMs && hasSettleWork())) do
                     pumpBrowseWaitOnce()
                     settleTicks <- settleTicks + 1
                     sleepForSoonTimer()
+                let finiteAnimRemainingMs () =
+                    match vmSession (getActiveTab state) with
+                    | Some session -> session.FiniteAnimationRemainingMs
+                    | None -> 0
+                let animSw = System.Diagnostics.Stopwatch.StartNew()
+                let mutable animRem = finiteAnimRemainingMs ()
+                while animRem > 0 && animSw.ElapsedMilliseconds < 2000L do
+                    Threading.Thread.Sleep(min 50 (max 16 animRem))
+                    (getActiveTab state).VmFrameCurrent <- false
+                    ensureVmFrameAsync state width height |> waitFor
+                    animRem <- finiteAnimRemainingMs ()
             logStage "wait"
             if traceBrowseTiming then
                 for b in App.EngineAttribution.parent.Take() |> Array.sortByDescending (fun b -> b.Ms) do
@@ -3378,38 +3403,63 @@ let run (argv: string array) longWasmTest coldWasm =
             eprintfn "FAIL: %s" e
             1
 
-    // Static rendering oracle (no page scripts): --render file1.html file2.html ...
+    // Static rendering oracle (no page scripts): --render [--out dir] file1.html file2.html ...
     elif argv.Length > 1 && argv.[0] = "--render" then
         // Init image decoder for render mode (sync so images load before render)
         try Platform.ImageDecode.init ignore
         with ex -> eprintfn "[image-decode] init failed: %s" ex.Message
         Browser.ImageService.setSyncMode true
 
-        for i = 1 to argv.Length - 1 do
+        let viewportDimension name fallback =
+            match System.Int32.TryParse(System.Environment.GetEnvironmentVariable(name)) with
+            | true, v when v > 0 -> v
+            | _ -> fallback
+        let renderW = viewportDimension "BROWSE_WIDTH" 1920
+        let renderH = viewportDimension "BROWSE_HEIGHT" 1080
+        let waitMs =
+            match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("RENDER_WAIT_MS")) with
+            | true, v when v >= 0 -> v
+            | _ -> 2000
+
+        let outDir =
+            argv |> Array.tryFindIndex (fun a -> a = "--out")
+            |> Option.bind (fun i -> if i + 1 < argv.Length then Some argv.[i + 1] else None)
+        match outDir with
+        | Some dir -> try System.IO.Directory.CreateDirectory(dir) |> ignore with _ -> ()
+        | None -> ()
+
+        let mutable i = 1
+        while i < argv.Length do
             let arg = argv.[i]
-            let isHttp = Browser.UrlService.isHttpUrl arg
-            let name =
-                if isHttp then
-                    try System.Uri(arg).Host with _ -> "page"
-                else System.IO.Path.GetFileNameWithoutExtension(arg)
-            let outPath = sprintf "/tmp/browser-%s.png" name
-            try
-                let baseUrl, html =
+            if arg = "--out" then
+                i <- i + 2
+            else
+                i <- i + 1
+                let isHttp = Browser.UrlService.isHttpUrl arg
+                let name =
                     if isHttp then
-                        arg, Browser.NetworkService.fetchString arg
-                    else
-                        let fullPath = System.IO.Path.GetFullPath(arg)
-                        System.Uri(fullPath).AbsoluteUri, System.IO.File.ReadAllText(fullPath)
-                // First pass: triggers async image decodes
-                App.Sim.SimRunner.renderOnceWithBase html 1920 1080 baseUrl |> ignore
-                // Wait for decodes to complete
-                Threading.Thread.Sleep(2000)
-                // Second pass: images are now in cache
-                let fb = App.Sim.SimRunner.renderOnceWithBase html 1920 1080 baseUrl
-                App.Sim.ImageCompare.writePng outPath fb
-                printfn "Wrote %s (%dx%d)" outPath 1920 1080
-            with ex ->
-                eprintfn "Error rendering %s: %s" arg ex.Message
+                        try System.Uri(arg).Host with _ -> "page"
+                    else System.IO.Path.GetFileNameWithoutExtension(arg)
+                let outPath =
+                    match outDir with
+                    | Some dir -> System.IO.Path.Combine(dir, sprintf "render-%s.png" name)
+                    | None -> sprintf "/tmp/browser-%s.png" name
+                try
+                    let baseUrl, html =
+                        if isHttp then
+                            arg, Browser.NetworkService.fetchString arg
+                        else
+                            let fullPath = System.IO.Path.GetFullPath(arg)
+                            System.Uri(fullPath).AbsoluteUri, System.IO.File.ReadAllText(fullPath)
+                    // First pass: triggers async image decodes
+                    App.Sim.SimRunner.renderOnceWithBase html renderW renderH baseUrl |> ignore
+                    if waitMs > 0 then Threading.Thread.Sleep(waitMs)
+                    // Second pass: images are now in cache
+                    let fb = App.Sim.SimRunner.renderOnceWithBase html renderW renderH baseUrl
+                    App.Sim.ImageCompare.writePng outPath fb
+                    printfn "Wrote %s (%dx%d)" outPath renderW renderH
+                with ex ->
+                    eprintfn "Error rendering %s: %s" arg ex.Message
         0
 
     // Run JS file with baseline JIT: --baseline-run <file.js>

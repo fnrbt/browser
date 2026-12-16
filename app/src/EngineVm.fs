@@ -145,7 +145,8 @@ type Frame =
       Background: Browser.DrawOp.Color
       ScrollbarWidth: float
       ScrollbarColor: (Browser.DrawOp.Color * Browser.DrawOp.Color) option
-      Ready: bool }
+      Ready: bool
+      FiniteAnimationRemainingMs: int }
 
 let private readEnvelope (bytes: byte[]) (readSuccess: Browser.VmWire.Reader -> 'T) : Result<'T, bool * string> =
     let mutable position = 0
@@ -187,13 +188,15 @@ let decodeFrameWithCache (scrollX: float) (scrollY: float) (previousOps: Browser
                 Some (readColor (), readColor ())
             else None
         let ready = Browser.VmWire.readBool r
+        let finiteAnimRemainingMs = Browser.VmWire.readInt r
         let opsUnchanged = Browser.VmWire.readBool r
         let ops =
             if opsUnchanged then previousOps
             else Browser.VmWire.readDrawOps r resolveImage
         { Ops = ops; OpsUnchanged = opsUnchanged; ScrollX = scrollX; ScrollY = scrollY
           ContentWidth = w; ContentHeight = h
-          Title = title; Background = color; ScrollbarWidth = scrollbarWidth; ScrollbarColor = scrollbarColor; Ready = ready }) with
+          Title = title; Background = color; ScrollbarWidth = scrollbarWidth; ScrollbarColor = scrollbarColor; Ready = ready
+          FiniteAnimationRemainingMs = finiteAnimRemainingMs }) with
     | Ok frame -> frame
     | Error (_, why) -> failwithf "VM document tick failed: %s" why
 
