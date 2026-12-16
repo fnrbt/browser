@@ -381,6 +381,17 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             App.EngineAttribution.StartLog.mark "vm" "entry-start"
             let jit = Js.Program.ensureJitInitialized()
             App.EngineAttribution.StartLog.mark "vm" "jit-initialized"
+            if Environment.GetEnvironmentVariable("BROWSER_HTTP_CACHE_MODE") = "offline" then
+                match Int64.TryParse(Environment.GetEnvironmentVariable("BROWSER_REPLAY_DATE_MS") |> Option.ofObj |> Option.defaultValue "") with
+                | true, replayBaseMs when replayBaseMs >= 0L ->
+                    let baseTicks = System.Diagnostics.Stopwatch.GetTimestamp()
+                    Js.Compile.Compile.registerManagedPrimitiveI64ResultBuiltin0 jit "runtime_host_date_now_ms"
+                        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+                            let elapsedMs =
+                                (System.Diagnostics.Stopwatch.GetTimestamp() - baseTicks) * 1000L
+                                / System.Diagnostics.Stopwatch.Frequency
+                            replayBaseMs + elapsedMs))
+                | _ -> ()
             let loaded =
                 Js.Program.tryGetLoadedRuntimeThunkAddresses()
                 |> Option.defaultWith (fun () -> failwith "Validated engine image has no runtime bindings")

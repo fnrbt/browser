@@ -824,6 +824,7 @@ type SvgMask = {
     Height: float
     MaskUnits: string  // "userSpaceOnUse" or "objectBoundingBox"
     MaskContentUnits: string  // "userSpaceOnUse" or "objectBoundingBox"
+    MaskType: string  // "luminance" or "alpha"
 }
 
 /// Pattern definition
@@ -918,7 +919,38 @@ module Filter =
 module Mask =
     /// Parse a mask element
     let parse (attrs: Map<string, string>) : SvgMask =
-        let getF key def = attrs.TryFind key |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue def
+        let getF key def =
+            match attrs.TryFind key with
+            | Some s ->
+                let t = s.Trim()
+                if t.EndsWith("%") then
+                    match System.Double.TryParse(t.Substring(0, t.Length - 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    | true, v -> v / 100.0
+                    | _ -> def
+                else
+                    match System.Double.TryParse(t, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    | true, v -> v
+                    | _ -> def
+            | None -> def
+        let hasAlphaMaskTypeStyle (s: string) =
+            s.Split(';')
+            |> Array.exists (fun decl ->
+                let colon = decl.IndexOf(':')
+                if colon <= 0 then false
+                else
+                    let prop = decl.Substring(0, colon).Trim()
+                    let rawVal = decl.Substring(colon + 1).Trim()
+                    let bang = rawVal.IndexOf('!')
+                    let value = if bang >= 0 then rawVal.Substring(0, bang).Trim() else rawVal
+                    prop.Equals("mask-type", System.StringComparison.OrdinalIgnoreCase)
+                    && value.Equals("alpha", System.StringComparison.OrdinalIgnoreCase))
+        let maskType =
+            match attrs.TryFind "mask-type" with
+            | Some t when t.Trim().Equals("alpha", System.StringComparison.OrdinalIgnoreCase) -> "alpha"
+            | _ ->
+                match attrs.TryFind "style" with
+                | Some s when hasAlphaMaskTypeStyle s -> "alpha"
+                | _ -> "luminance"
         {
             X = getF "x" -0.1
             Y = getF "y" -0.1
@@ -926,6 +958,7 @@ module Mask =
             Height = getF "height" 1.2
             MaskUnits = attrs.TryFind "maskUnits" |> Option.defaultValue "objectBoundingBox"
             MaskContentUnits = attrs.TryFind "maskContentUnits" |> Option.defaultValue "userSpaceOnUse"
+            MaskType = maskType
         }
 
 module Pattern =

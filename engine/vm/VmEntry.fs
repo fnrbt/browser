@@ -350,6 +350,17 @@ module private DocumentRuntime =
             | 2 -> failwith (failure r)
             | _ -> failwith "Invalid entropy response")
 
+    let decompress (format: string) (data: byte[]) : Result<byte[], string> =
+        query (fun w ->
+            w.Byte DecompressQuery
+            writeString w format
+            writeInt w data.Length
+            writeBytesDirect w data) (fun r ->
+            match r.Byte () with
+            | 10 -> Ok (chainBytes (readInt r))
+            | 2 -> Error (failure r)
+            | _ -> Error "Invalid decompress response")
+
     /// A web font: the host fetches `url` and answers with its bytes and its handle for them,
     /// or that the download has not ended yet.
     let fontFace url : VmDocument.FontAnswer =
@@ -892,6 +903,49 @@ module private Crypto =
                 uuid.Append(hex.[b &&& 15]) |> ignore
             JsInterop.ofString (uuid.ToString()))
 
+module private Compression =
+    open Browser
+    open Browser.DomBindings
+
+    let install (realm: Binding.Realm) =
+        Binding.defineInterface realm "DecompressionStream" None 1 (Some (fun this args ->
+            let thisObj = Binding.constructed realm this this
+            Binding.requireArgumentCount "DecompressionStream" "constructor" 1 (JsInterop.ofInt (JsInterop.arrayLength args))
+            let fmt = JsInterop.toString (JsInterop.getIndex args 0)
+            if fmt <> "gzip" && fmt <> "deflate" && fmt <> "deflate-raw" then
+                Binding.typeError<JsValue> (sprintf "Unsupported compression format: %s" fmt)
+            else
+                let chunks = System.Collections.Generic.List<byte[]>()
+                let transformer = JsInterop.newObject ()
+                JsInterop.set transformer "transform"
+                    (JsInterop.export2 "transform" 2 (fun _ _ chunk _ctrl ->
+                        match Files.bufferSourceBytes chunk with
+                        | Some bs ->
+                            if bs.Length > 0 then chunks.Add(bs)
+                            JsInterop.undefined ()
+                        | None -> Binding.typeError<JsValue> "Chunk must be an ArrayBuffer or ArrayBufferView"))
+                JsInterop.set transformer "flush"
+                    (JsInterop.export1 "flush" 1 (fun _ _ ctrl ->
+                        let mutable total = 0
+                        for c in chunks do total <- total + c.Length
+                        let combined = Array.zeroCreate<byte> total
+                        let mutable offset = 0
+                        for c in chunks do
+                            Array.blit c 0 combined offset c.Length
+                            offset <- offset + c.Length
+                        chunks.Clear()
+                        match DocumentRuntime.decompress fmt combined with
+                        | Ok outBytes ->
+                            if outBytes.Length > 0 then
+                                Binding.callMethod ctrl "enqueue" [ Files.toUint8Array outBytes ] |> ignore
+                            JsInterop.undefined ()
+                        | Error msg -> Binding.typeError<JsValue> msg))
+                let ts = Binding.construct realm (JsInterop.get realm.Global "TransformStream") [ transformer ]
+                JsInterop.set thisObj "readable" (JsInterop.get ts "readable")
+                JsInterop.set thisObj "writable" (JsInterop.get ts "writable")
+                thisObj))
+        |> ignore
+
 module private DocumentJs =
     let private table (doc: VmDocument.Document) =
         match doc.Operations with
@@ -1181,6 +1235,7 @@ module private DocumentJs =
             | None -> ())
         let world = Browser.DomBindings.Types.world ()
         Crypto.install world.Realm
+        Compression.install world.Realm
         Browser.DomBindings.DedicatedWorker.install world.Realm doc.Url
             (fun () -> VmDocument.documentBaseUrl doc) (fun write read -> DocumentRuntime.query write read)
         Browser.DomBindings.FontLoading.install world.Realm doc

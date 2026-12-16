@@ -134,6 +134,8 @@ type Store = {
     mutable ShapedCount: int
     /// Font resolutions, direct-mapped by family list, weight and style (`resolution`).
     Resolutions: FontResolution[]
+    /// Cached `'0'` glyph advance / fontSize ratio, stamped with `Generation`.
+    ChRatioCache: Dictionary<string, int * float>
 }
 
 /// A system face: normal or bold. CSS font matching takes a weight of 600 or more to the
@@ -190,7 +192,8 @@ let private emptyStore (offline: bool) : Store =
       WebFontKeys = HashSet(); WebFontChains = Dictionary(); WebFontRanks = Dictionary(); WebFontFaces = Dictionary()
       SheetFontHandles = HashSet(); ScriptFontHandles = Dictionary()
       WebFontApplied = HashSet(); Generation = 0; Shaped = Dictionary(); ShapedCount = 0
-      Resolutions = Array.create resolutionSlots noResolution }
+      Resolutions = Array.create resolutionSlots noResolution
+      ChRatioCache = Dictionary() }
 
 /// A store for a host with fonts, its catalog pending.
 let create () : Store =
@@ -532,7 +535,11 @@ let private resolveFontUncached (store: Store) (families: string list) (weight: 
             match web with
             | Some (face, faceWeight, key) ->
                 store.WebFontApplied.Add(family.ToLowerInvariant()) |> ignore
-                Some (face, weight >= 600 && faceWeight < 600), key
+                let hasVarWeight =
+                    match face.Weight with
+                    | Some axis -> axis.Axes |> Array.exists (fun a -> a.Tag = "wght" && a.MaxValue >= float (min weight 600))
+                    | None -> false
+                Some (face, (not hasVarWeight) && weight >= 600 && faceWeight < 600), key
             | None ->
                 let lower = family.ToLowerInvariant()
                 let resolved =
@@ -889,6 +896,32 @@ let measureTextForStyle (style: Browser.Style.Style) (text: string) : float =
             match fontChain store style.FontFamily w i with
             | [] -> fast ()
             | chain -> totalAdvance (layoutWithFallback store chain style.FontSize (drawWeight w synthetic) text)
+
+/// CSS `ch` unit ratio (advance of `'0'` divided by font size) for the resolved font chain.
+let chRatioForFont (families: string list) (fontSize: float) (weight: Browser.Style.FontWeight) (fontStyle: Browser.Style.FontStyle) : float =
+    if fontSize <= 0.0 then 0.5
+    else
+        let store = current
+        let w = styleWeight weight
+        let i = styleItalic fontStyle
+        let key = sprintf "%s|%d|%d|%b" (String.concat "," families) (int (round (fontSize * 16.0))) w i
+        match store.ChRatioCache.TryGetValue key with
+        | true, (gen, ratio) when gen = store.Generation -> ratio
+        | _ ->
+            let synthetic =
+                resolveFont store families w i |> Option.map snd |> Option.defaultValue false
+            let faces =
+                if store.WebFontKeys.Count > 0 then fontChain store families w i
+                else resolveFont store families w i |> Option.map (fst >> List.singleton) |> Option.defaultValue []
+            let ratio =
+                match faces |> List.tryFind (fun f -> hasGlyph f 0x30) with
+                | Some face ->
+                    let adv = totalAdvance (layoutFace store face fontSize (drawWeight w synthetic) "0")
+                    if adv > 0.0 then adv / fontSize else 0.5
+                | None -> 0.5
+            if store.ChRatioCache.Count >= 4096 then store.ChRatioCache.Clear()
+            store.ChRatioCache.[key] <- (store.Generation, ratio)
+            ratio
 
 /// Ascender and descender in pixels (descender negative).
 let metricsForStyle (style: Browser.Style.Style) : float * float =

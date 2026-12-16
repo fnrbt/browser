@@ -107,10 +107,12 @@ type DrawOp =
     | SaveLayerWithFilters of x: float * y: float * w: float * h: float * filters: Filter list
     // SVG-specific operations
     | SaveLayerWithBlur of blurRadius: float  // feGaussianBlur
+    | SaveBlendMode of mode: string
     | FillPathWithPattern of pathData: string * fillRule: FillRule * patternOps: DrawOp list * patternWidth: float * patternHeight: float
     | RestoreLayer
     | SaveClipPathUnion of ClipFigure list
     | SaveMask of maskOps: DrawOp list
+    | SaveMaskLuminance of maskOps: DrawOp list
     /// Scroll-independent markers resolved on the host from viewport ScrollX/ScrollY.
     | TranslateViewportFixed
     | TranslateViewportSticky of baseX: float * baseY: float * boxW: float * boxH: float * left: float option * right: float option * top: float option * bottom: float option * cb: (float * float * float * float) option * portX: float * portY: float * portW: float * portH: float

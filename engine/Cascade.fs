@@ -1518,7 +1518,11 @@ let extractFontFaces (stylesheet: CssParser.StyleSheet) : FontFaceDescriptor lis
                 let toNum (tok: string) =
                     match tok.Trim() with
                     | "bold" -> Some 700 | "normal" -> Some 400
-                    | s -> match System.Int32.TryParse s with (true, w) -> Some w | _ -> None
+                    | s ->
+                        match System.Double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                        | true, w when not (System.Double.IsNaN w || System.Double.IsInfinity w) ->
+                            Some (int (round (max 1.0 (min 1000.0 w))))
+                        | _ -> None
                 match get "font-weight" with
                 | Some s ->
                     let parts = s.Trim().Split([| ' ' |], System.StringSplitOptions.RemoveEmptyEntries)
@@ -1722,6 +1726,10 @@ let private contextHash (c: Units.Context) =
     h <- (h * 397) ^^^ c.QuirksMode
     h <- (h * 397) ^^^ fOpt c.QueryContainerWidth
     h <- (h * 397) ^^^ fOpt c.QueryContainerHeight
+    h <- (h * 397) ^^^ fHash c.ChRatio
+    h <- (h * 397) ^^^ fHash c.ExRatio
+    h <- (h * 397) ^^^ fHash c.CapRatio
+    h <- (h * 397) ^^^ fHash c.IcRatio
     match c.PositionedContainingSize with
     | ValueNone -> h
     | ValueSome (w, ht) -> (((h * 397) ^^^ fOpt w) * 397) ^^^ fOpt ht
@@ -2871,7 +2879,7 @@ let private svgPaintProperties =
       "stroke-linecap"; "stroke-linejoin"; "stroke-miterlimit"; "stroke-dasharray"; "stroke-dashoffset" ]
 
 let private svgPresentationProperties =
-    Set.ofList (["color"; "opacity"; "visibility"; "pointer-events"; "font-size"; "font-family"; "clip-path"; "filter"] @ svgPaintProperties)
+    Set.ofList (["color"; "opacity"; "visibility"; "pointer-events"; "font-size"; "font-family"; "font-weight"; "font-style"; "text-anchor"; "dominant-baseline"; "clip-path"; "mask"; "mask-type"; "filter"] @ svgPaintProperties)
 
 
 /// Get inline style declarations from element
@@ -3139,7 +3147,7 @@ let private knownSupportsProperties =
         "box-shadow"; "text-shadow"; "transform"; "translate"; "rotate"; "scale"; "transition"; "animation"
         "animation-timeline"; "animation-range"; "scroll-timeline"; "view-timeline"
         "scroll-timeline-name"; "scroll-timeline-axis"; "view-timeline-name"; "view-timeline-axis"
-        "filter"; "backdrop-filter"; "mix-blend-mode"; "visibility"; "cursor"; "pointer-events"
+        "filter"; "backdrop-filter"; "mix-blend-mode"; "mask"; "mask-image"; "-webkit-mask"; "-webkit-mask-image"; "mask-composite"; "-webkit-mask-composite"; "visibility"; "cursor"; "pointer-events"
         "white-space"; "word-break"; "overflow-wrap"; "text-overflow"; "text-transform"; "text-decoration"; "-webkit-text-fill-color"
         "letter-spacing"; "word-spacing"; "box-sizing"; "min-width"; "max-width"; "min-height"; "max-height"
         "float"; "clear"; "object-fit"; "aspect-ratio"; "outline"; "outline-width"; "outline-style"; "outline-color"; "outline-offset"; "list-style"; "list-style-image"; "content"; "border-image-source"
@@ -7894,6 +7902,54 @@ let private animationValue (get: string -> Value option) : Style.Animation list 
         }]
     | _ -> None
 
+let convertGradientLayer (g: GradientValue) : Style.Gradient =
+    let convertStop (s: GradientStop) : Style.GradientColorStop =
+        let (r, g, b, a) = s.Color
+        { Color = DrawOp.Color.rgba r g b a; Position = s.Position; PositionPx = s.PositionPx; InterpolationHint = s.InterpolationHint }
+    let sizeOfKeyword = function
+        | "closest-side" -> Style.ClosestSide
+        | "closest-corner" -> Style.ClosestCorner
+        | "farthest-side" -> Style.FarthestSide
+        | _ -> Style.FarthestCorner
+    match g with
+    | LinearGradientValue (angle, stops, repeating) ->
+        Style.LinearGradient (Style.Angle angle, stops |> List.map convertStop, repeating)
+    | RadialGradientValue (isCircle, atX, atY, sizeKw, radiusPx, stops, repeating) ->
+        let shape : Style.RadialShape = if isCircle then Style.RadialShape.Circle else Style.RadialShape.Ellipse
+        Style.RadialGradient (shape, sizeOfKeyword sizeKw, Some (atX, atY), radiusPx, stops |> List.map convertStop, repeating)
+    | ConicGradientValue (fromAngle, atX, atY, stops, repeating) ->
+        Style.ConicGradient (fromAngle, atX, atY, stops |> List.map convertStop, repeating)
+
+let extractGradientFunction (s: string) : string option =
+    let text = s.Trim()
+    let lower = text.ToLowerInvariant()
+    let prefixes =
+        [ "repeating-linear-gradient("
+          "linear-gradient("
+          "repeating-radial-gradient("
+          "radial-gradient("
+          "repeating-conic-gradient("
+          "conic-gradient(" ]
+    let starts =
+        prefixes
+        |> List.choose (fun prefix ->
+            let i = lower.IndexOf(prefix, System.StringComparison.Ordinal)
+            if i >= 0 then Some i else None)
+    match starts with
+    | [] -> None
+    | _ ->
+        let start = starts |> List.min
+        let mutable depth = 0
+        let mutable closeIdx = -1
+        let mutable i = start
+        while i < text.Length && closeIdx < 0 do
+            if text.[i] = '(' then depth <- depth + 1
+            elif text.[i] = ')' then
+                depth <- depth - 1
+                if depth = 0 then closeIdx <- i
+            i <- i + 1
+        if closeIdx >= start then Some (text.Substring(start, closeIdx - start + 1)) else None
+
 /// Convert CSS Value to Style properties with unit resolution
 let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Style =
     let get (key: string) : Value option =
@@ -7934,9 +7990,40 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     let lineHeightPx =
         fontSize * (lineHeight |> Option.defaultValue 1.15)
 
-    // For all other properties, em/cap/ic/lh units are relative to the element's
-    // own computed font-size/line-height.
-    let selfCtx = { ctx with FontSize = fontSize; LineHeight = lineHeightPx }
+    let fontFamily =
+        let rawValue = get "font-family"
+        match rawValue with
+        | Some (Keyword f) when not (f.Equals("unset", System.StringComparison.OrdinalIgnoreCase)) ->
+            let families =
+                f.Split(',')
+                |> Array.map (fun s -> s.Trim().Trim('"').Trim('\''))
+                |> Array.filter (fun s -> s.Length > 0)
+                |> Array.toList
+            if families.IsEmpty then ["sans-serif"] else families
+        | _ -> ["sans-serif"]
+
+    let fontWeight =
+        match get "font-weight" with
+        | Some (Keyword "bold") -> Style.Bold
+        | Some (Keyword "normal") -> Style.Normal
+        | Some (Length (w, _)) when w >= 1.0 && w <= 1000.0 -> Style.Weight (int (round w))
+        | Some (Calc expr) ->
+            match Units.evalCalcTyped ctx expr with
+            | Some (w, Units.CalcNumberValue) when w >= 1.0 -> Style.Weight (int (round (max 1.0 (min 1000.0 w))))
+            | _ -> Style.Normal
+        | _ -> Style.Normal
+
+    let fontStyle =
+        match get "font-style" with
+        | Some (Keyword "italic") -> Style.Italic
+        | Some (Keyword "oblique") -> Style.Oblique
+        | _ -> Style.NormalStyle
+
+    let chRatio = Fonts.chRatioForFont fontFamily fontSize fontWeight fontStyle
+
+    // For all other properties, em/ch/cap/ic/lh units are relative to the element's
+    // own computed font-size/line-height/resolved font.
+    let selfCtx = { ctx with FontSize = fontSize; LineHeight = lineHeightPx; ChRatio = chRatio }
 
     let parseLength value =
         // Convert Keyword strings to proper Length values first
@@ -8398,23 +8485,6 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BackgroundColor = get "background-color" |> Option.bind (parseColorWithCurrent textColor)
         BackgroundImages = urls
         BackgroundLayers =
-            let convertStop (s: GradientStop) : Style.GradientColorStop =
-                let (r, g, b, a) = s.Color
-                { Color = DrawOp.Color.rgba r g b a; Position = s.Position; PositionPx = s.PositionPx; InterpolationHint = s.InterpolationHint }
-            let sizeOfKeyword = function
-                | "closest-side" -> Style.ClosestSide
-                | "closest-corner" -> Style.ClosestCorner
-                | "farthest-side" -> Style.FarthestSide
-                | _ -> Style.FarthestCorner
-            let convertGradientLayer (g: GradientValue) : Style.Gradient =
-                match g with
-                | LinearGradientValue (angle, stops, repeating) ->
-                    Style.LinearGradient (Style.Angle angle, stops |> List.map convertStop, repeating)
-                | RadialGradientValue (isCircle, atX, atY, sizeKw, radiusPx, stops, repeating) ->
-                    let shape : Style.RadialShape = if isCircle then Style.RadialShape.Circle else Style.RadialShape.Ellipse
-                    Style.RadialGradient (shape, sizeOfKeyword sizeKw, Some (atX, atY), radiusPx, stops |> List.map convertStop, repeating)
-                | ConicGradientValue (fromAngle, atX, atY, stops, repeating) ->
-                    Style.ConicGradient (fromAngle, atX, atY, stops |> List.map convertStop, repeating)
             match backgroundValue with
             | Some (Gradient g) -> [Style.BackgroundGradient (convertGradientLayer g)]
             | Some (Gradients gs) -> gs |> List.map (convertGradientLayer >> Style.BackgroundGradient)
@@ -8435,52 +8505,6 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             let urlOf v = match v with Some (Keyword s) -> CssScan.firstUrlArgument s | _ -> None
             match urlOf borderSource with Some u -> Some u | None -> urlOf borderImage
         BorderImageGradient =
-            let convertStop (s: GradientStop) : Style.GradientColorStop =
-                let (r, g, b, a) = s.Color
-                { Color = DrawOp.Color.rgba r g b a; Position = s.Position; PositionPx = s.PositionPx; InterpolationHint = s.InterpolationHint }
-            let sizeOfKeyword = function
-                | "closest-side" -> Style.ClosestSide
-                | "closest-corner" -> Style.ClosestCorner
-                | "farthest-side" -> Style.FarthestSide
-                | _ -> Style.FarthestCorner
-            let convertGradientLayer (g: GradientValue) : Style.Gradient =
-                match g with
-                | LinearGradientValue (angle, stops, repeating) ->
-                    Style.LinearGradient (Style.Angle angle, stops |> List.map convertStop, repeating)
-                | RadialGradientValue (isCircle, atX, atY, sizeKw, radiusPx, stops, repeating) ->
-                    let shape : Style.RadialShape = if isCircle then Style.RadialShape.Circle else Style.RadialShape.Ellipse
-                    Style.RadialGradient (shape, sizeOfKeyword sizeKw, Some (atX, atY), radiusPx, stops |> List.map convertStop, repeating)
-                | ConicGradientValue (fromAngle, atX, atY, stops, repeating) ->
-                    Style.ConicGradient (fromAngle, atX, atY, stops |> List.map convertStop, repeating)
-            let extractGradientFunction (s: string) =
-                let text = s.Trim()
-                let lower = text.ToLowerInvariant()
-                let prefixes =
-                    [ "repeating-linear-gradient("
-                      "linear-gradient("
-                      "repeating-radial-gradient("
-                      "radial-gradient("
-                      "repeating-conic-gradient("
-                      "conic-gradient(" ]
-                let starts =
-                    prefixes
-                    |> List.choose (fun prefix ->
-                        let i = lower.IndexOf(prefix, System.StringComparison.Ordinal)
-                        if i >= 0 then Some i else None)
-                match starts with
-                | [] -> None
-                | _ ->
-                    let start = starts |> List.min
-                    let mutable depth = 0
-                    let mutable closeIdx = -1
-                    let mutable i = start
-                    while i < text.Length && closeIdx < 0 do
-                        if text.[i] = '(' then depth <- depth + 1
-                        elif text.[i] = ')' then
-                            depth <- depth - 1
-                            if depth = 0 then closeIdx <- i
-                        i <- i + 1
-                    if closeIdx >= start then Some (text.Substring(start, closeIdx - start + 1)) else None
             let gradientOf v =
                 match v with
                 | Some (Gradient g) -> Some (convertGradientLayer g)
@@ -8636,33 +8660,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BorderBottomRightRadiusY = bry
         BorderRadiusPercentages = radiusPercentages
         FontSize = fontSize
-        FontFamily =
-            let rawValue = get "font-family"
-            match rawValue with
-            | Some (Keyword f) when not (f.Equals("unset", System.StringComparison.OrdinalIgnoreCase)) ->
-                // Parse comma-separated fallback chain: "Helvetica, Arial, sans-serif"
-                let families =
-                    f.Split(',')
-                    |> Array.map (fun s -> s.Trim().Trim('"').Trim('\''))  // Remove quotes and whitespace
-                    |> Array.filter (fun s -> s.Length > 0)
-                    |> Array.toList
-                if families.IsEmpty then ["sans-serif"] else families
-            | _ -> ["sans-serif"]
-        FontWeight =
-            match get "font-weight" with
-            | Some (Keyword "bold") -> Style.Bold
-            | Some (Keyword "normal") -> Style.Normal
-            | Some (Length (w, _)) when w >= 100.0 && w <= 900.0 -> Style.Weight (int w)
-            | Some (Calc expr) ->
-                match Units.evalCalcTyped ctx expr with
-                | Some (w, Units.CalcNumberValue) when w >= 1.0 -> Style.Weight (int (round (max 1.0 (min 1000.0 w))))
-                | _ -> Style.Normal
-            | _ -> Style.Normal
-        FontStyle =
-            match get "font-style" with
-            | Some (Keyword "italic") -> Style.Italic
-            | Some (Keyword "oblique") -> Style.Oblique
-            | _ -> Style.NormalStyle
+        FontFamily = fontFamily
+        FontWeight = fontWeight
+        FontStyle = fontStyle
         LineHeight = lineHeight
         TextAlign =
             // Resolve logical start/end against the inline base direction (`direction`):

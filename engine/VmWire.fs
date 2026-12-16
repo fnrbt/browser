@@ -18,6 +18,12 @@ let RandomBytesQuery = 204
 [<Literal>]
 let MaxRandomBytes = 65536
 
+/// Stream decompression (gzip/deflate/deflate-raw) in the process hosting the VM.
+[<Literal>]
+let DecompressQuery = 206
+[<Literal>]
+let MaxDecompressOutputBytes = 67108864
+
 /// document.cookie: the host keeps the cookie jar. Request: the tag, 0 (read) or 1 (write), the
 /// document's URL and, for a write, the cookie string. Answer: text (1) for a read, 9 for a write.
 [<Literal>]
@@ -519,6 +525,10 @@ let rec private writeOp (writer: Writer) imageHandle op =
         f portX; f portY; f portW; f portH
     | SaveMask ops ->
         tag 54; writeList writer (writeOp writer imageHandle) ops
+    | SaveMaskLuminance ops ->
+        tag 56; writeList writer (writeOp writer imageHandle) ops
+    | SaveBlendMode mode ->
+        tag 55; s mode
 
 let rec private readOp reader resolveImage depth =
     let f () = readFloat reader
@@ -612,6 +622,11 @@ let rec private readOp reader resolveImage depth =
     | 54 ->
         if depth >= 128 then failwith "Wire mask nesting limit exceeded"
         SaveMask (readList reader 1 (fun () -> readOp reader resolveImage (depth + 1)))
+    | 55 ->
+        SaveBlendMode (s ())
+    | 56 ->
+        if depth >= 128 then failwith "Wire mask nesting limit exceeded"
+        SaveMaskLuminance (readList reader 1 (fun () -> readOp reader resolveImage (depth + 1)))
     | _ -> failwith "Invalid draw operation tag"
 
 let writeDrawOps (writer: Writer) (imageHandle: obj -> int) (ops: DrawOp list) =

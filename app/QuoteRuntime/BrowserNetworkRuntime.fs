@@ -1237,7 +1237,13 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                     HostBuffer.id retained
                 else
                     0L
-            let bodyText = if retainedStreamChainId > 0L then JsHeap.stringLiteral "" else textOrEmpty body
+            let isGeneralStream =
+                retainedStreamChainId = 0L
+                && usable body
+                && isFunction (JsHeap.get body (JsHeap.nameLiteral "getReader"))
+            let bodyText =
+                if retainedStreamChainId > 0L || isGeneralStream then JsHeap.stringLiteral ""
+                else textOrEmpty body
             JsHeap.hiddenSet self JsHeap.HiddenSlot.responseBody bodyText |> ignore
             JsHeap.hiddenSet self JsHeap.HiddenSlot.responseBodyChain (JsHeap.int retainedStreamChainId) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "status") (JsHeap.int status) |> ignore
@@ -1247,6 +1253,9 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set self (JsHeap.nameLiteral "headers") (makeHeaders headerInit) |> ignore
             if retainedStreamChainId > 0L then
                 JsHeap.set self (JsHeap.nameLiteral "body") (makeReadableStreamFromLazyBody self) |> ignore
+            elif isGeneralStream then
+                JsHeap.set self (JsHeap.nameLiteral "body") body |> ignore
+                JsHeap.set self (JsHeap.nameLiteral "__browserResponseStreamBody") (JsHeap.bool true) |> ignore
             else
                 JsHeap.set self (JsHeap.nameLiteral "body") (makeReadableStreamFromText self bodyText) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool false) |> ignore
@@ -1609,11 +1618,136 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 let cached = JsHeap.hiddenGet response JsHeap.HiddenSlot.responseBody
                 if JsHeap.kind cached = JsHeap.ValueKind.string then cached else JsHeap.stringLiteral ""
 
+        and drainReadableStreamToArrayBuffer (stream: JsHeap.Value) =
+            let deferred = makePendingPromise ()
+            if not (usable stream) then
+                let resolveFn = JsHeap.get deferred (JsHeap.nameLiteral "resolve")
+                if isFunction resolveFn then JsHeap.call1 resolveFn (JsHeap.undefined()) (arrayBufferFromText (JsHeap.stringLiteral "")) |> ignore
+                JsHeap.get deferred (JsHeap.nameLiteral "promise")
+            else
+                let getReaderFn = JsHeap.get stream (JsHeap.nameLiteral "getReader")
+                let reader =
+                    if isFunction getReaderFn then JsHeap.call0 getReaderFn stream
+                    else readableStreamGetReader stream
+                let chunks = JsHeap.newArray 0L
+                let state = JsHeap.newObject()
+                JsHeap.set state (JsHeap.nameLiteral "settled") (JsHeap.bool false) |> ignore
+                JsHeap.set state (JsHeap.nameLiteral "reader") reader |> ignore
+                JsHeap.set state (JsHeap.nameLiteral "chunks") chunks |> ignore
+                let finishOk (_thisArg: JsHeap.Value) (_unused: JsHeap.Value) =
+                    if JsHeap.get state (JsHeap.nameLiteral "settled") <> JsHeap.bool true then
+                        JsHeap.set state (JsHeap.nameLiteral "settled") (JsHeap.bool true) |> ignore
+                        let r = JsHeap.get state (JsHeap.nameLiteral "reader")
+                        let relR = JsHeap.get r (JsHeap.nameLiteral "releaseLock")
+                        if isFunction relR then JsHeap.call0 relR r |> ignore
+                        let builder = HostBuffer.beginBuilder()
+                        let cs = JsHeap.get state (JsHeap.nameLiteral "chunks")
+                        let count = JsHeap.arrayLength cs
+                        let mutable ok = 1L
+                        let mutable ci = 0L
+                        while ci < count && ok <> 0L do
+                            let chunkChain = HostBuffer.ofInt (JsHeap.intValue (JsHeap.arrayGetIndex cs ci))
+                            let chunkLen = HostBuffer.length chunkChain
+                            let mutable bi = 0L
+                            while bi < chunkLen && ok <> 0L do
+                                ok <- HostBuffer.writeBuilderByte builder (HostBuffer.byteAt chunkChain bi)
+                                bi <- bi + 1L
+                            HostBuffer.release chunkChain |> ignore
+                            ci <- ci + 1L
+                        while ci < count do
+                            let chunkChain = HostBuffer.ofInt (JsHeap.intValue (JsHeap.arrayGetIndex cs ci))
+                            HostBuffer.release chunkChain |> ignore
+                            ci <- ci + 1L
+                        let buffer =
+                            if ok = 0L then
+                                HostBuffer.abortBuilder builder |> ignore
+                                arrayBufferFromText (JsHeap.stringLiteral "")
+                            else
+                                let finalChain = HostBuffer.commitBuilder builder
+                                chainBackedArrayBuffer (HostBuffer.id finalChain)
+                        let resolveFn = JsHeap.get deferred (JsHeap.nameLiteral "resolve")
+                        if isFunction resolveFn then JsHeap.call1 resolveFn (JsHeap.undefined()) buffer |> ignore
+                    JsHeap.undefined()
+                let finishErr (_thisArg: JsHeap.Value) (err: JsHeap.Value) =
+                    if JsHeap.get state (JsHeap.nameLiteral "settled") <> JsHeap.bool true then
+                        JsHeap.set state (JsHeap.nameLiteral "settled") (JsHeap.bool true) |> ignore
+                        let r = JsHeap.get state (JsHeap.nameLiteral "reader")
+                        let relR = JsHeap.get r (JsHeap.nameLiteral "releaseLock")
+                        if isFunction relR then JsHeap.call0 relR r |> ignore
+                        let cs = JsHeap.get state (JsHeap.nameLiteral "chunks")
+                        let count = JsHeap.arrayLength cs
+                        let mutable ci = 0L
+                        while ci < count do
+                            let chunkChain = HostBuffer.ofInt (JsHeap.intValue (JsHeap.arrayGetIndex cs ci))
+                            HostBuffer.release chunkChain |> ignore
+                            ci <- ci + 1L
+                        let rejectFn = JsHeap.get deferred (JsHeap.nameLiteral "reject")
+                        if isFunction rejectFn then JsHeap.call1 rejectFn (JsHeap.undefined()) err |> ignore
+                    JsHeap.undefined()
+                let finishOkFn = JsHeap.functionValue finishOk (JsHeap.nameLiteral "drainStream.finishOk")
+                let finishErrFn = JsHeap.functionValue finishErr (JsHeap.nameLiteral "drainStream.finishErr")
+                JsHeap.set state (JsHeap.nameLiteral "finishOk") finishOkFn |> ignore
+                JsHeap.set state (JsHeap.nameLiteral "finishErr") finishErrFn |> ignore
+                let onRead (_thisArg: JsHeap.Value) (result: JsHeap.Value) =
+                    if JsHeap.get state (JsHeap.nameLiteral "settled") <> JsHeap.bool true then
+                        let okFn = JsHeap.get state (JsHeap.nameLiteral "finishOk")
+                        let doneFlag = usable result && truthy (JsHeap.get result (JsHeap.nameLiteral "done"))
+                        if doneFlag then
+                            JsHeap.call1 okFn (JsHeap.undefined()) (JsHeap.undefined()) |> ignore
+                        else
+                            let v = JsHeap.get result (JsHeap.nameLiteral "value")
+                            let cs = JsHeap.get state (JsHeap.nameLiteral "chunks")
+                            if JsHeap.kind v = JsHeap.ValueKind.string then
+                                let chain = byteBodyChain (byteChunkFromText v)
+                                JsHeap.arrayPush cs (JsHeap.int (HostBuffer.id chain)) |> ignore
+                            elif usable v then
+                                let chain = byteBodyChain v
+                                JsHeap.arrayPush cs (JsHeap.int (HostBuffer.id chain)) |> ignore
+                            let stepFn = JsHeap.get state (JsHeap.nameLiteral "step")
+                            if isFunction stepFn then JsHeap.call1 stepFn (JsHeap.undefined()) (JsHeap.undefined()) |> ignore
+                    JsHeap.undefined()
+                let onReadFn = JsHeap.functionValue onRead (JsHeap.nameLiteral "drainStream.onRead")
+                JsHeap.set state (JsHeap.nameLiteral "onRead") onReadFn |> ignore
+                let step (_thisArg: JsHeap.Value) (_unused: JsHeap.Value) =
+                    if JsHeap.get state (JsHeap.nameLiteral "settled") <> JsHeap.bool true then
+                        let r = JsHeap.get state (JsHeap.nameLiteral "reader")
+                        let readFn = JsHeap.get r (JsHeap.nameLiteral "read")
+                        let readPromise =
+                            if isFunction readFn then promiseResolve (JsHeap.call0 readFn r)
+                            else promiseResolve (readableStreamReadResult (JsHeap.undefined()) true)
+                        let thenFn = JsHeap.get readPromise (JsHeap.nameLiteral "then")
+                        let okFn = JsHeap.get state (JsHeap.nameLiteral "finishOk")
+                        let rdFn = JsHeap.get state (JsHeap.nameLiteral "onRead")
+                        let errFn = JsHeap.get state (JsHeap.nameLiteral "finishErr")
+                        if isFunction thenFn then
+                            JsHeap.call2 thenFn readPromise rdFn errFn |> ignore
+                        else
+                            JsHeap.call1 okFn (JsHeap.undefined()) (JsHeap.undefined()) |> ignore
+                    JsHeap.undefined()
+                let stepFn = JsHeap.functionValue step (JsHeap.nameLiteral "drainStream.step")
+                JsHeap.set state (JsHeap.nameLiteral "step") stepFn |> ignore
+                step (JsHeap.undefined()) (JsHeap.undefined()) |> ignore
+                JsHeap.get deferred (JsHeap.nameLiteral "promise")
+
         and responseText (arrowThis: JsHeap.Value) =
             JsHeap.set arrowThis (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
-            let text = responseBodyText arrowThis
-            traceResponseTextSummary arrowThis text
-            promiseResolve text
+            if JsHeap.get arrowThis (JsHeap.nameLiteral "__browserResponseStreamBody") = JsHeap.bool true then
+                let abPromise = drainReadableStreamToArrayBuffer (JsHeap.get arrowThis (JsHeap.nameLiteral "body"))
+                let thenFn = JsHeap.get abPromise (JsHeap.nameLiteral "then")
+                let onBuf (_thisArg: JsHeap.Value) (buf: JsHeap.Value) =
+                    let tdCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "TextDecoder")
+                    if isFunction tdCtor then
+                        let dec = construct0 tdCtor
+                        let decFn = JsHeap.get dec (JsHeap.nameLiteral "decode")
+                        JsHeap.call1 decFn dec buf
+                    else JsHeap.stringLiteral ""
+                if isFunction thenFn then
+                    JsHeap.call1 thenFn abPromise (JsHeap.functionValue onBuf (JsHeap.nameLiteral "responseText.decode"))
+                else abPromise
+            else
+                let text = responseBodyText arrowThis
+                traceResponseTextSummary arrowThis text
+                promiseResolve text
 
         and jsStringContains (text: JsHeap.Value) (needle: JsHeap.Value) =
             let text = JsHeap.toString text
@@ -1704,21 +1838,33 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
 
         and responseArrayBuffer (arrowThis: JsHeap.Value) =
             JsHeap.set arrowThis (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
-            let chainId = responseBodyChainId arrowThis
-            if chainId > 0L then
-                traceResponseChainSummary (JsHeap.stringLiteral "response-arraybuffer") arrowThis chainId (HostBuffer.length (HostBuffer.ofInt chainId))
-                JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.responseBody (JsHeap.stringLiteral "") |> ignore
-                JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.responseBodyChain (JsHeap.int 0L) |> ignore
-                promiseResolve (chainBackedArrayBuffer chainId)
+            if JsHeap.get arrowThis (JsHeap.nameLiteral "__browserResponseStreamBody") = JsHeap.bool true then
+                drainReadableStreamToArrayBuffer (JsHeap.get arrowThis (JsHeap.nameLiteral "body"))
             else
-                let text = responseBodyText arrowThis
-                let buffer = arrayBufferFromText text
-                let backing = arrayBufferData buffer
-                let byteLen =
-                    let bl = JsHeap.bytesBlockLength backing
-                    if bl >= 0L then bl else JsHeap.arrayLength backing
-                traceResponseChainSummary (JsHeap.stringLiteral "response-arraybuffer") arrowThis 0L byteLen
-                promiseResolve buffer
+                let chainId = responseBodyChainId arrowThis
+                if chainId > 0L then
+                    traceResponseChainSummary (JsHeap.stringLiteral "response-arraybuffer") arrowThis chainId (HostBuffer.length (HostBuffer.ofInt chainId))
+                    JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.responseBody (JsHeap.stringLiteral "") |> ignore
+                    JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.responseBodyChain (JsHeap.int 0L) |> ignore
+                    promiseResolve (chainBackedArrayBuffer chainId)
+                else
+                    let text = responseBodyText arrowThis
+                    let buffer = arrayBufferFromText text
+                    let backing = arrayBufferData buffer
+                    let byteLen =
+                        let bl = JsHeap.bytesBlockLength backing
+                        if bl >= 0L then bl else JsHeap.arrayLength backing
+                    traceResponseChainSummary (JsHeap.stringLiteral "response-arraybuffer") arrowThis 0L byteLen
+                    promiseResolve buffer
+
+        and responseBytes (arrowThis: JsHeap.Value) =
+            let abPromise = responseArrayBuffer arrowThis
+            let thenFn = JsHeap.get abPromise (JsHeap.nameLiteral "then")
+            let toU8 (_thisArg: JsHeap.Value) (buf: JsHeap.Value) =
+                uint8ArrayFromBuffer buf
+            if isFunction thenFn then
+                JsHeap.call1 thenFn abPromise (JsHeap.functionValue toU8 (JsHeap.nameLiteral "responseBytes.toU8"))
+            else abPromise
 
         and blobByteChainId (value: JsHeap.Value) =
             let chainValue = JsHeap.hiddenGet value JsHeap.HiddenSlot.blobByteChain
@@ -2579,6 +2725,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.method_ (JsHeap.nameLiteral "text") responseText
                 JsObjectDef.method_ (JsHeap.nameLiteral "json") responseJson
                 JsObjectDef.method_ (JsHeap.nameLiteral "arrayBuffer") responseArrayBuffer
+                JsObjectDef.method_ (JsHeap.nameLiteral "bytes") responseBytes
                 JsObjectDef.method_ (JsHeap.nameLiteral "blob") responseBlob
                 JsObjectDef.method_ (JsHeap.nameLiteral "clone") responseClone
             ]

@@ -584,6 +584,7 @@ type SvgContext = {
     CurrentColor: Color option
     InheritedFill: CssParser.Value option
     PatternContents: Map<string, MLayoutBox list>  // pattern children by id
+    MaskContents: Map<string, MLayoutBox list>  // mask children by id
     ViewportW: float  // current SVG viewport width (for <use> default sizing)
     ViewportH: float
 }
@@ -596,6 +597,7 @@ let emptySvgCtx = {
     CurrentColor = None
     InheritedFill = None
     PatternContents = Map.empty
+    MaskContents = Map.empty
     ViewportW = 0.0
     ViewportH = 0.0
 }
@@ -833,6 +835,18 @@ let rec collectPatternContents (box: MLayoutBox) : Map<string, MLayoutBox list> 
         // Recurse to find nested patterns
         box.children |> List.fold (fun acc child ->
             Map.fold (fun m k v -> Map.add k v m) acc (collectPatternContents child)
+        ) Map.empty
+
+/// Collect <mask> children by id from an SVG subtree
+let rec collectMaskContents (box: MLayoutBox) : Map<string, MLayoutBox list> =
+    match box.tag with
+    | "mask" ->
+        match box.attrs.TryFind "id" with
+        | Some maskId -> Map.add maskId box.children Map.empty
+        | None -> Map.empty
+    | _ ->
+        box.children |> List.fold (fun acc child ->
+            Map.fold (fun m k v -> Map.add k v m) acc (collectMaskContents child)
         ) Map.empty
 
 /// Parse xlink:href or href attribute to get id reference
@@ -1073,12 +1087,84 @@ let private resolveMaskUrl (box: MLayoutBox) : string option =
         | Some (CssParser.Keyword s) ->
             let t = s.TrimStart()
             if t.Equals("none", StringComparison.OrdinalIgnoreCase) then None
-            else CssParser.CssScan.firstUrlArgument t
+            else
+                match CssParser.CssScan.firstUrlArgument t with
+                | Some u when not (u.StartsWith("#")) -> Some u
+                | _ -> None
         | _ -> None
     urlOf "mask-image"
     |> Option.orElseWith (fun () -> urlOf "-webkit-mask-image")
     |> Option.orElseWith (fun () -> urlOf "mask")
     |> Option.orElseWith (fun () -> urlOf "-webkit-mask")
+
+let private resolveMaskGradient (box: MLayoutBox) : Style.Gradient option =
+    let maskVal prop =
+        match Map.tryFind prop box.computed with
+        | Some ((CssParser.Unresolved _ | CssParser.WithUrlBase _) as v) -> Some (Cascade.resolveVarFor prop box.computed v)
+        | other -> other
+    let gradOf prop =
+        match maskVal prop with
+        | Some (CssParser.Gradient g) -> Some (Cascade.convertGradientLayer g)
+        | Some (CssParser.Gradients (g :: _)) -> Some (Cascade.convertGradientLayer g)
+        | Some (CssParser.Keyword s) ->
+            let t = s.Trim()
+            if t.Equals("none", StringComparison.OrdinalIgnoreCase) || CssParser.CssScan.firstUrlArgument t |> Option.isSome then None
+            else
+                CssParser.parseGradientLayer t
+                |> Option.orElseWith (fun () -> Cascade.extractGradientFunction t |> Option.bind CssParser.parseGradientLayer)
+                |> Option.map Cascade.convertGradientLayer
+        | _ -> None
+    gradOf "mask-image"
+    |> Option.orElseWith (fun () -> gradOf "-webkit-mask-image")
+    |> Option.orElseWith (fun () -> gradOf "mask")
+    |> Option.orElseWith (fun () -> gradOf "-webkit-mask")
+
+let private emitGradientOps (ops: ResizeArray<DrawOp>) (gradient: Style.Gradient) (tx: float) (ty: float) (tw: float) (th: float) (tileRadius: float option) =
+    match gradient with
+    | Style.LinearGradient (dir, stops, repeating) ->
+        let angle =
+            match dir with
+            | Style.ToTop -> 0.0
+            | Style.ToBottom -> 180.0
+            | Style.ToLeft -> 270.0
+            | Style.ToRight -> 90.0
+            | Style.ToTopLeft -> 315.0
+            | Style.ToTopRight -> 45.0
+            | Style.ToBottomLeft -> 225.0
+            | Style.ToBottomRight -> 135.0
+            | Style.Angle deg -> deg
+        let rad = angle * System.Math.PI / 180.0
+        let lineLen = abs (tw * sin rad) + abs (th * cos rad)
+        let colorStops = resolveGradientColorStops (Some lineLen) stops
+        ops.Add(FillLinearGradient(tx, ty, tw, th, angle, colorStops, tileRadius, repeating))
+    | Style.RadialGradient (_shape, size, position, radiusPx, stops, repeating) ->
+        let (atXpct, atYpct) = position |> Option.defaultValue (50.0, 50.0)
+        let cx = tx + tw * atXpct / 100.0
+        let cy = ty + th * atYpct / 100.0
+        let r =
+            match radiusPx with
+            | Some rp -> rp
+            | None ->
+                let dl = abs (cx - tx)
+                let dr = abs ((tx + tw) - cx)
+                let dt = abs (cy - ty)
+                let db = abs ((ty + th) - cy)
+                match size with
+                | Style.ClosestSide -> List.min [dl; dr; dt; db]
+                | Style.FarthestSide -> List.max [dl; dr; dt; db]
+                | Style.ClosestCorner ->
+                    let mx = min dl dr
+                    let my = min dt db
+                    sqrt (mx * mx + my * my)
+                | Style.FarthestCorner ->
+                    let mx = max dl dr
+                    let my = max dt db
+                    sqrt (mx * mx + my * my)
+        let colorStops = resolveGradientColorStops None stops
+        ops.Add(FillRadialGradient(tx, ty, tw, th, cx, cy, max 0.0 r, colorStops, tileRadius, repeating))
+    | Style.ConicGradient (fromAngle, atX, atY, stops, repeating) ->
+        let colorStops = resolveGradientColorStops None stops
+        ops.Add(FillConicGradient(tx, ty, tw, th, fromAngle, atX, atY, colorStops, tileRadius, repeating))
 
 let private buildImageMaskOps (box: MLayoutBox) (style: Style.Style) (imgState: Browser.ResourceStore.ImageState) (x: float) (y: float) (w: float) (h: float) : DrawOp list =
     if w <= 0.0 || h <= 0.0 then [] else
@@ -1419,7 +1505,9 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
     // Skip display:none elements entirely — layout gives them zero-size boxes
     // but without attrs, so paint code may misinterpret them (e.g. input type default)
     if box.style.Display = Style.DisplayNone then [] else
-    let maskImageState = resolveMaskUrl box |> Option.map Browser.ResourceStore.image
+    let maskImageState =
+        if svgCtx.InViewport then None
+        else resolveMaskUrl box |> Option.map Browser.ResourceStore.image
     if (match maskImageState with Some (Browser.ResourceStore.ImagePending | Browser.ResourceStore.ImageFailed _) -> true | _ -> false) then [] else
     // Skip SVG metadata elements and their entire subtree (e.g. <metadata>, <dc:format>, <rdf:RDF>)
     if box.tag = "metadata" || box.tag.Contains(":") then [] else
@@ -1527,9 +1615,11 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
     let mutable appliedOpacity = false
     let mutable appliedTransforms = false
     let mutable appliedFilters = false
+    let mutable appliedBlendMode = false
     let mutable appliedSvgTransform = false  // For SVG <g> and <svg> elements
     let mutable appliedSvgViewportClip = false  // For SVG viewport clip
     let mutable appliedSvgGroupClip = false  // For an SVG <g clip-path>
+    let mutable appliedSvgGroupMask = false  // For an SVG <g mask>
     let mutable appliedSvgFilter = false  // For SVG filter attribute on groups
 
     // Helper to convert Style.FilterFunction to DrawOp.Filter
@@ -1547,6 +1637,12 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
 
     // All visual painting is conditional on visibility
     if isVisible then
+        match style.MixBlendMode with
+        | Some mode when mode <> "normal" ->
+            ops.Add(SaveBlendMode mode)
+            appliedBlendMode <- true
+        | _ -> ()
+
         // Apply filters (if any, wrap entire element in a layer)
         match style.Filter with
         | Some filters when not filters.IsEmpty ->
@@ -1624,7 +1720,43 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
         if not maskOps.IsEmpty then
             ops.Add(SaveMask maskOps)
             imageMaskApplied <- true
+    | None when not svgCtx.InViewport ->
+        match resolveMaskGradient box with
+        | Some grad when box.width > 0.0 && bgH > 0.0 ->
+            let maskOps = ResizeArray<DrawOp>()
+            emitGradientOps maskOps grad x bgY box.width bgH None
+            if maskOps.Count > 0 then
+                ops.Add(SaveMask (List.ofSeq maskOps))
+                imageMaskApplied <- true
+        | _ -> ()
     | None -> ()
+
+    let applySvgMask (targetOps: ResizeArray<DrawOp>) targetBox (ctx: SvgContext) : bool =
+        let maskRef =
+            match svgProperty targetBox "mask" with
+            | Some (CssParser.Keyword s) -> Svg.Gradient.parseUrlRef s
+            | _ -> targetBox.attrs.TryFind "mask" |> Option.bind Svg.Gradient.parseUrlRef
+        match maskRef with
+        | Some maskId ->
+            match ctx.Defs.Masks.TryFind maskId, ctx.MaskContents.TryFind maskId with
+            | Some maskDef, Some maskChildren when not maskChildren.IsEmpty ->
+                let innerCtx = { ctx with Defs = { ctx.Defs with Masks = Map.remove maskId ctx.Defs.Masks } }
+                let mOps =
+                    maskChildren
+                    |> List.collect (fun child -> paintBoxWithContext None 0.0 0.0 child (Some "mask") 0 None innerCtx)
+                if mOps.IsEmpty then false
+                else
+                    let cssAlpha =
+                        match ctx.UseScope |> Option.bind (lookupSvgId maskId) |> Option.bind (fun mBox -> svgProperty mBox "mask-type") with
+                        | Some (CssParser.Keyword kw) -> kw.Trim().Equals("alpha", StringComparison.OrdinalIgnoreCase)
+                        | _ -> false
+                    if maskDef.MaskType = "alpha" || cssAlpha then
+                        targetOps.Add(SaveMask mOps)
+                    else
+                        targetOps.Add(SaveMaskLuminance mOps)
+                    true
+            | _ -> false
+        | None -> false
 
     if isVisible then
 
@@ -1755,55 +1887,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 let tileRadius =
                     if abs (tx - x) < 0.5 && abs (ty - bgY) < 0.5 && abs (tw - box.width) < 0.5 && abs (th - bgH) < 0.5 then bgRadius
                     else None
-                match gradient with
-                | Style.LinearGradient (dir, stops, repeating) ->
-                    let angle = match dir with
-                                | Style.ToTop -> 0.0
-                                | Style.ToBottom -> 180.0
-                                | Style.ToLeft -> 270.0
-                                | Style.ToRight -> 90.0
-                                | Style.ToTopLeft -> 315.0
-                                | Style.ToTopRight -> 45.0
-                                | Style.ToBottomLeft -> 225.0
-                                | Style.ToBottomRight -> 135.0
-                                | Style.Angle deg -> deg
-                    // CSS gradient-line length for this angle (0deg = "to top",
-                    // increasing clockwise): |W·sin α| + |H·cos α|. Length-positioned
-                    // stops are a fraction of that line.
-                    let lineLen =
-                        let rad = angle * System.Math.PI / 180.0
-                        abs (tw * sin rad) + abs (th * cos rad)
-                    let colorStops = resolveGradientColorStops (Some lineLen) stops
-                    ops.Add(FillLinearGradient(tx, ty, tw, th, angle, colorStops, tileRadius, repeating))
-                | Style.RadialGradient (_shape, size, position, radiusPx, stops, repeating) ->
-                    let (atXpct, atYpct) = position |> Option.defaultValue (50.0, 50.0)
-                    let cx = tx + tw * atXpct / 100.0
-                    let cy = ty + th * atYpct / 100.0
-                    let r =
-                        match radiusPx with
-                        | Some rp -> rp
-                        | None ->
-                            // Distances from the gradient center to the box sides.
-                            let dl = abs (cx - tx)
-                            let dr = abs ((tx + tw) - cx)
-                            let dt = abs (cy - ty)
-                            let db = abs ((ty + th) - cy)
-                            match size with
-                            | Style.ClosestSide -> List.min [dl; dr; dt; db]
-                            | Style.FarthestSide -> List.max [dl; dr; dt; db]
-                            | Style.ClosestCorner ->
-                                let mx = min dl dr
-                                let my = min dt db
-                                sqrt (mx * mx + my * my)
-                            | Style.FarthestCorner ->
-                                let mx = max dl dr
-                                let my = max dt db
-                                sqrt (mx * mx + my * my)
-                    let colorStops = resolveGradientColorStops None stops
-                    ops.Add(FillRadialGradient(tx, ty, tw, th, cx, cy, max 0.0 r, colorStops, tileRadius, repeating))
-                | Style.ConicGradient (fromAngle, atX, atY, stops, repeating) ->
-                    let colorStops = resolveGradientColorStops None stops
-                    ops.Add(FillConicGradient(tx, ty, tw, th, fromAngle, atX, atY, colorStops, tileRadius, repeating))
+                emitGradientOps ops gradient tx ty tw th tileRadius
             let layerPosition = layerPositionFor layerIdx
             let layerPositionValue = layerPositionValueFor layerIdx
             let layerSize = layerSizeFor layerIdx
@@ -2688,6 +2772,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
         // geometry attributes, are the same ones used to report bounds and hits.
         | ("rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon") as tag, _ ->
             ops.Add(Save)
+            let hasMask = applySvgMask ops box svgCtx
             if style.Transform.IsNone then
                 match box.attrs.TryFind "transform" with
                 | Some t -> for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
@@ -2727,6 +2812,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                         if beginStroke ops box svgCtx then
                             ops.Add(if r > 0. then StrokeRoundRect(left,top,w,h,r) else StrokeRect(left,top,w,h))
                 | _ -> ()
+            if hasMask then ops.Add(RestoreClip)
             ops.Add(Restore)
 
         | "path", _ ->
@@ -2739,6 +2825,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                     | Some (CssParser.Keyword "evenodd") -> DrawOp.EvenOdd
                     | _ -> DrawOp.NonZero
                 ops.Add(Save)
+                let hasMask = applySvgMask ops box svgCtx
                 ops.Add(Translate(x, y))
                 match (if style.Transform.IsNone then box.attrs.TryFind "transform" else None) with
                 | Some t -> for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
@@ -2803,22 +2890,44 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 if beginStroke ops box svgCtx then ops.Add(StrokePath pathData)
                 if hasClipPath then ops.Add(RestoreClip)
                 if hasFilter then ops.Add(RestoreLayer)
+                if hasMask then ops.Add(RestoreClip)
                 ops.Add(Restore)
             | None -> ()
 
         // SVG <text> element
         | "text", _ when box.attrs.ContainsKey "x" || box.attrs.ContainsKey "y" ->
-            let tx = svgLength "x" svgCtx.ViewportW 0.
-            let ty = svgLength "y" svgCtx.ViewportH 0.
+            let dx = svgLength "dx" svgCtx.ViewportW 0.
+            let dy = svgLength "dy" svgCtx.ViewportH 0.
+            let mutable tx = svgLength "x" svgCtx.ViewportW 0. + dx
+            let mutable ty = svgLength "y" svgCtx.ViewportH 0. + dy
             let fontSize = style.FontSize
             let fontFamily = style.FontFamily
+            let fw = fontWeightToInt style.FontWeight
+            let fi = fontStyleToItalic style.FontStyle
             // Get text content from first text child
             let textContent =
                 box.children
                 |> List.tryPick (fun c -> c.text)
                 |> Option.defaultValue ""
             if textContent.Length > 0 && beginFill ops svgCtx box then
-                emitShapedText ops textContent (x + tx) (y + ty) fontFamily fontSize 400 false 0.0
+                let anchor =
+                    match svgProperty box "text-anchor" with
+                    | Some (CssParser.Keyword s) -> s.Trim().ToLowerInvariant()
+                    | _ -> box.attrs.TryFind "text-anchor" |> Option.map (fun s -> s.Trim().ToLowerInvariant()) |> Option.defaultValue "start"
+                if anchor = "middle" || anchor = "end" then
+                    let adv = Browser.TextMetrics.measureTextForStyle style textContent
+                    tx <- tx - (if anchor = "middle" then adv * 0.5 else adv)
+                let baselineAttr =
+                    match svgProperty box "dominant-baseline" with
+                    | Some (CssParser.Keyword s) -> s.Trim().ToLowerInvariant()
+                    | _ -> box.attrs.TryFind "dominant-baseline" |> Option.map (fun s -> s.Trim().ToLowerInvariant()) |> Option.defaultValue ""
+                if baselineAttr = "central" || baselineAttr = "middle" then
+                    let m = Browser.TextMetrics.metricsForStyle style
+                    ty <- ty + (m.Ascender + m.Descender) * 0.5
+                elif baselineAttr = "hanging" || baselineAttr = "text-before-edge" then
+                    let m = Browser.TextMetrics.metricsForStyle style
+                    ty <- ty + m.Ascender
+                emitShapedText ops textContent (x + tx) (y + ty) fontFamily fontSize fw fi 0.0
 
         // SVG <use> element - references another element by id
         | "use", _ ->
@@ -2827,6 +2936,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 match resolveUse refId svgCtx.UseScope with
                 | Some target ->
                     ops.Add(Save)
+                    let hasMask = applySvgMask ops box svgCtx
                     let ux = svgLength "x" svgCtx.ViewportW 0.
                     let uy = svgLength "y" svgCtx.ViewportH 0.
                     match (if style.Transform.IsNone then box.attrs.TryFind "transform" else None) with
@@ -2858,6 +2968,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                         // none, and a group's own transform applies to all of them.
                         ops.AddRange(paintBoxWithContext None 0. 0. target (Some "use") 0 None instance)
                     | _ -> ()
+                    if hasMask then ops.Add(RestoreClip)
                     ops.Add(Restore)
                 | None -> ()
             | _ -> ()
@@ -3387,7 +3498,9 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
                 if outer then ops.Add(Translate(-cx, -cy))
             | None -> ()
-        if box.tag = "g" then appliedSvgGroupClip <- applyClipPath ops box svgCtx
+        if box.tag = "g" then
+            appliedSvgGroupMask <- applySvgMask ops box svgCtx
+            appliedSvgGroupClip <- applyClipPath ops box svgCtx
         else
             let vpW, vpH =
                 if svgCtx.InViewport then
@@ -3496,6 +3609,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             let defs = collectDefs box
             let scope = if svgCtx.InViewport then svgCtx.UseScope else Some { Root = box; Parent = svgCtx.UseScope; ById = None }
             let patternContents = collectPatternContents box
+            let maskContents = collectMaskContents box
             let svgFill =
                 match svgProperty box "fill" with
                 | Some v when isExplicitSvgFill box v -> Some v
@@ -3513,6 +3627,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 CurrentColor = Some box.style.Color
                 InheritedFill = svgFill
                 PatternContents = Map.fold (fun m k v -> Map.add k v m) svgCtx.PatternContents patternContents
+                MaskContents = Map.fold (fun m k v -> Map.add k v m) svgCtx.MaskContents maskContents
                 InViewport = true; ViewportW = childViewportW; ViewportH = childViewportH }
         elif box.tag = "foreignObject" then { svgCtx with InViewport = false }
         else
@@ -3565,6 +3680,11 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                         current <- markerValue + step
                 values
             else System.Collections.Generic.Dictionary<int, int>()
+        let sameDeco (a: Style.Style) (b: Style.Style) =
+            let ca = a.TextDecoration.Color |> Option.defaultValue a.Color
+            let cb = b.TextDecoration.Color |> Option.defaultValue b.Color
+            a.TextDecoration = b.TextDecoration && ca = cb
+        let mutable prevDecoWord: (float * float * Style.Style) option = None
         let paintChild ax ay parent idx (child: MLayoutBox) =
             let markerValue =
                 match orderedListChildValues.TryGetValue idx with
@@ -3574,9 +3694,49 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             // of ancestor clips and stacking (paintBox).
             if not topLayer.IsEmpty && child.nodeId > 0 && topLayer |> List.exists (fun (id, _) -> id = child.nodeId)
                && not (deferredTopLayer.ContainsKey child.nodeId) then
+                prevDecoWord <- None
                 deferredTopLayer.[child.nodeId] <- (ax, ay, child, parent, idx, childSvgCtx)
             else
                 ops.AddRange(paintBoxWithContext stacking ax ay child (Some parent) idx markerValue childSvgCtx)
+                let cStyle =
+                    if child.nodeId > 0 then
+                        Map.tryFind child.nodeId styleOverrides |> Option.defaultValue child.style
+                    else child.style
+                if child.tag = "text" && child.textPaint = PositionedText && child.width = 0.0 && child.height = 0.0 then
+                    match prevDecoWord with
+                    | Some (_, _, prevStyle) when not (sameDeco prevStyle cStyle) ->
+                        prevDecoWord <- None
+                    | _ -> ()
+                elif child.tag = "text" && child.textPaint = PositionedText && child.width > 0.0 && child.height > 0.0
+                     && cStyle.Display <> Style.DisplayNone
+                     && cStyle.Visibility <> Some Style.VisibilityHidden
+                     && cStyle.Visibility <> Some Style.VisibilityCollapse
+                     && cStyle.TextDecoration.Line <> Style.NoDecoration
+                     && (child.text |> Option.exists (fun t -> t <> "" && not (t |> Seq.forall (fun ch -> ch = ' ' || ch = '\t' || ch = '\r')))) then
+                    let ti = cStyle.TextIndent |> Option.defaultValue 0.0
+                    let startX = ax + child.x + ti
+                    let endX = startX + child.width
+                    let lh = cStyle.FontSize * (cStyle.LineHeight |> Option.defaultValue 1.15)
+                    let m = Browser.TextMetrics.metricsForStyle cStyle
+                    let by = ay + child.y + (lh - (m.Ascender + abs m.Descender)) / 2.0 + m.Ascender
+                    match prevDecoWord with
+                    | Some (prevEndX, prevBy, prevStyle)
+                        when sameDeco prevStyle cStyle
+                             && abs (by - prevBy) < 1.5
+                             && startX > prevEndX + 0.05
+                             && startX - prevEndX < max 40.0 (cStyle.FontSize * 3.0) ->
+                            match cStyle.Opacity with
+                            | Some o when o < 1.0 ->
+                                ops.Add(Save)
+                                ops.Add(SetOpacity o)
+                                renderTextDecoration ops cStyle.TextDecoration cStyle.Color cStyle.FontSize by prevEndX startX
+                                ops.Add(Restore)
+                            | _ ->
+                                renderTextDecoration ops cStyle.TextDecoration cStyle.Color cStyle.FontSize by prevEndX startX
+                    | _ -> ()
+                    prevDecoWord <- Some (endX, by, cStyle)
+                else
+                    prevDecoWord <- None
         stickyContainingBlockCtx.Push((x, y, box.width, box.height))
         try
             match stacking with
@@ -3631,6 +3791,8 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
     // Restore an SVG group's clip-path. It was discarded, so a <g clip-path> left its clip on and
     // hid everything painted after it (Wikipedia's wordmark: the page stayed blank).
     if appliedSvgGroupClip then
+        ops.Add(RestoreClip)
+    if appliedSvgGroupMask then
         ops.Add(RestoreClip)
 
     // Restore SVG viewport clip (before restoring transform)
@@ -3715,6 +3877,8 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
 
     // Filter layers enclose the element's opacity and CSS transforms.
     if appliedFilters then
+        ops.Add(RestoreLayer)
+    if appliedBlendMode then
         ops.Add(RestoreLayer)
 
     // Restore the position:sticky translate (outermost, so restored last).

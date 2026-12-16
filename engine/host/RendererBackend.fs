@@ -367,6 +367,7 @@ type private ScrollNode =
     | WrapMask of mask: Rbt.Renderer.Cmd list * boundsClip: (R.PathSeg list) option * children: ScrollNode list
     | WrapGroup of matrix: R.Matrix3x2 * children: ScrollNode list
     | WrapFilter of filters: R.Filter list * children: ScrollNode list
+    | WrapBlend of mode: R.BlendMode * children: ScrollNode list
 
 type ScrollableCmds =
     private
@@ -454,6 +455,10 @@ let rec private resolveNodes (scrollX: float) (scrollY: float) (nodes: ScrollNod
             let childCmds = resolveNodes scrollX scrollY children
             if not childCmds.IsEmpty then
                 out.Add(Rbt.Renderer.Cmd.Filtered(filters, childCmds))
+        | WrapBlend (mode, children) ->
+            let childCmds = resolveNodes scrollX scrollY children
+            if not childCmds.IsEmpty then
+                out.Add(Rbt.Renderer.Cmd.Blend(mode, childCmds))
     List.ofSeq out
 
 /// Resolve layers without assuming the transform a composing parent will apply.
@@ -505,6 +510,42 @@ type private CommandScope =
     | ClipGroup of path: R.PathSeg list * bounds: (float * float * float * float) option * isRect: bool * empty: bool * saved: RenderState * parent: CmdBuffer
     | MaskGroup of mask: Rbt.Renderer.Cmd list * bounds: (float * float * float * float) option * saved: RenderState * parent: CmdBuffer
     | FilterGroup of R.Filter list * CmdBuffer
+    | BlendGroup of R.BlendMode * CmdBuffer
+
+let private luminanceToAlphaPass : R.PixelPass =
+    fun w h src ->
+        let count = w * h
+        let dst = Array.zeroCreate<uint32> count
+        for i = 0 to count - 1 do
+            let p = src.[i]
+            let a = (p >>> 24) &&& 0xFFu
+            if a <> 0u then
+                // Premultiplied BGRA channels already encode color * (alpha / 255).
+                let r = float ((p >>> 16) &&& 0xFFu)
+                let g = float ((p >>> 8) &&& 0xFFu)
+                let b = float (p &&& 0xFFu)
+                let lum = uint32 (min 255 (max 0 (int (System.Math.Round(0.2126 * r + 0.7152 * g + 0.0722 * b)))))
+                dst.[i] <- lum <<< 24
+        dst
+
+let private toBlendMode (mode: string) : R.BlendMode =
+    match mode.Trim().ToLowerInvariant() with
+    | "multiply" -> R.Multiply
+    | "screen" -> R.Screen
+    | "overlay" -> R.Overlay
+    | "darken" -> R.Darken
+    | "lighten" -> R.Lighten
+    | "color-dodge" -> R.ColorDodge
+    | "color-burn" -> R.ColorBurn
+    | "hard-light" -> R.HardLight
+    | "soft-light" -> R.SoftLight
+    | "difference" -> R.Difference
+    | "exclusion" -> R.Exclusion
+    | "hue" -> R.Hue
+    | "saturation" -> R.Saturation
+    | "color" -> R.ColorMode
+    | "luminosity" -> R.Luminosity
+    | _ -> R.Normal
 
 let private hasNonAxisAlignedTransform (remaining: CommandScope list) =
     remaining |> List.exists (function TransformGroup (m, _) -> m.M12 <> 0.0 || m.M21 <> 0.0 | _ -> false)
@@ -624,6 +665,14 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
                         parent.StaticBuf.Add(Rbt.Renderer.Cmd.Filtered(filters, List.ofSeq cmds.StaticBuf))
                 cmds <- parent
                 scopes <- rest
+            | BlendGroup (mode, parent) :: rest ->
+                if not (bufferIsEmpty cmds) then
+                    if cmds.HasDynamic then
+                        addDynamicNode parent (WrapBlend (mode, finishBufferNodes cmds))
+                    else
+                        parent.StaticBuf.Add(Rbt.Renderer.Cmd.Blend(mode, List.ofSeq cmds.StaticBuf))
+                cmds <- parent
+                scopes <- rest
             | _ -> ()
 
         | Translate(tx, ty) ->
@@ -706,6 +755,13 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
 
         | SaveMask maskOps ->
             let maskCmds = translate maskOps
+            push (MaskGroup (maskCmds, None, copyState state, cmds))
+
+        | SaveMaskLuminance maskOps ->
+            let innerCmds = translate maskOps
+            let maskCmds =
+                if innerCmds.IsEmpty then []
+                else [ Rbt.Renderer.Cmd.Filtered([ R.Custom luminanceToAlphaPass ], innerCmds) ]
             push (MaskGroup (maskCmds, None, copyState state, cmds))
 
         | DrawOp.FillRect(x, y, w, h) ->
@@ -966,6 +1022,9 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
 
         | SaveLayerWithBlur blurRadius ->
             push (FilterGroup ([ R.Blur (int blurRadius) ], cmds))
+
+        | SaveBlendMode mode ->
+            push (BlendGroup (toBlendMode mode, cmds))
 
         | FillPathWithPattern(pathData, fillRule, patternOps, patternWidth, patternHeight) ->
             let segs = parseSvgPath pathData

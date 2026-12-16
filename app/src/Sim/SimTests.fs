@@ -13300,6 +13300,159 @@ let private testBatch35CompatParity () =
             cascadeOk cascadeDiag tableOk tableDiag animOk contentOk contentDiag flexMaxOk flexMaxDiag noscriptOk noscriptDiag gridOk gridDiag inlineMarginOk inlineMarginDiag floatImgOk floatImgDiag overlayScrollOk overlayScrollDiag
     )
 
+let private testBatch36CompatParity () =
+    test "Batch 36: continuous link underlines, negative text-indent, inline float drop, mix-blend-mode, variable font weight & ch unit" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let rec findTag tagName (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.tag = tagName then Some b
+            else b.children |> List.tryPick (findTag tagName)
+        let layoutHtml cssText htmlText =
+            let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
+            Browser.IncrementalLayout.layoutRoot
+                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                1280.0 720.0 sheet
+                { Browser.Units.Context.defaults with ViewportWidth = 1280.0; ViewportHeight = 720.0 }
+                Map.empty (Browser.IncrementalLayout.createStats())
+            |> fst
+
+        // 1. Continuous link underlines across inter-word spaces (and NOT across separate <a> elements)
+        let boxUnderline =
+            layoutHtml
+                """body { margin: 0; font-size: 16px; } a { text-decoration: underline; color: #00f; }"""
+                """<html><body><p id="p36"><a href="#">View cookies</a> <a href="#">Next link</a></p></body></html>"""
+        let underlineOk, underlineDiag =
+            let ops = Browser.Paint.paint boxUnderline
+            let lines =
+                ops |> List.choose (function Browser.DrawOp.DrawLine(x1, _, x2, _, _) -> Some (x1, x2) | _ -> None)
+            // Expect 4 word underlines + 2 inter-word bridges = 6 lines (no bridge between the two links)
+            lines.Length = 6, sprintf "lines=%d (%A)" lines.Length lines
+
+        // 2. Negative text-indent: -9999em collapses min-content & intrinsic width
+        let boxBtn =
+            layoutHtml
+                """body { margin: 0; }
+                   #btn36 { display: flex; width: 35px; justify-content: center; align-items: center; padding: 0; border: 1px solid #000; }
+                   #ico36 { display: block; width: 15px; height: 10px; }
+                   #lbl36 { display: inline-block; text-indent: -9999em; }"""
+                """<html><body><button id="btn36"><span id="ico36"></span><span id="lbl36">Open Navigation Menu</span></button></body></html>"""
+        let indentOk, indentDiag =
+            match findById "ico36" boxBtn, findById "lbl36" boxBtn with
+            | Some ico, Some lbl ->
+                lbl.width <= 0.5 && ico.x >= 8.0 && ico.x <= 12.0,
+                sprintf "lbl.w=%.1f ico.x=%.1f" lbl.width ico.x
+            | _ -> false, "missing"
+
+        // 3. Inline float drop: overflows line 1 -> drops below; fits -> stays on line 1
+        let cssFloatDrop = """
+            body { margin: 0; }
+            #wrapDrop { width: 200px; }
+            #phDrop { display: inline; }
+            #phDrop::after { float: right; content: "|"; width: 30px; height: 25px; }
+            #lnkDrop { display: inline-flex; width: 185px; height: 30px; }
+            #wrapFit { width: 200px; }
+            #phFit { display: inline; }
+            #phFit::after { float: right; content: "|"; width: 30px; height: 25px; }
+            #lnkFit { display: inline-flex; width: 120px; height: 30px; }
+        """
+        let htmlFloatDrop = """<html><body>
+            <div id="wrapDrop"><span id="phDrop"><a id="lnkDrop">Call</a></span></div>
+            <div id="wrapFit"><span id="phFit"><a id="lnkFit">Call</a></span></div>
+        </body></html>"""
+        let boxFloat = layoutHtml cssFloatDrop htmlFloatDrop
+        let findByPseudo (b: Browser.IncrementalLayout.MLayoutBox) =
+            b.children |> List.tryFind (fun c -> c.tag = "pseudo")
+        let findPseudoIn idVal =
+            findById idVal boxFloat |> Option.bind findByPseudo
+        let floatDropOk, floatDropDiag =
+            match findPseudoIn "wrapDrop", findPseudoIn "wrapFit" with
+            | Some pDrop, Some pFit ->
+                pDrop.y >= 29.0 && pFit.y < 5.0,
+                sprintf "drop.y=%.1f fit.y=%.1f" pDrop.y pFit.y
+            | _ -> false, "missing"
+
+        // 4. mix-blend-mode: hard-light -> DrawOp.SaveBlendMode + Rbt.Renderer.Cmd.Blend
+        let boxBlend =
+            layoutHtml
+                """body { margin: 0; } #bl36 { width: 40px; height: 20px; background: #112233; mix-blend-mode: hard-light; }"""
+                """<html><body><div id="bl36">hi</div></body></html>"""
+        let blendOps = Browser.Paint.paint boxBlend
+        let hasSaveBlend = blendOps |> List.exists (function Browser.DrawOp.SaveBlendMode "hard-light" -> true | _ -> false)
+        let cmdsBlend = Browser.RendererBackend.translate blendOps
+        let rec hasRendererBlend = function
+            | Rbt.Renderer.Cmd.Blend(Rbt.Renderer.Types.HardLight, _) :: _ -> true
+            | Rbt.Renderer.Cmd.Clip(_, _, inner) :: rest
+            | Rbt.Renderer.Cmd.Group(_, _, inner) :: rest
+            | Rbt.Renderer.Cmd.Mask(_, inner) :: rest
+            | Rbt.Renderer.Cmd.Filtered(_, inner) :: rest -> hasRendererBlend inner || hasRendererBlend rest
+            | _ :: rest -> hasRendererBlend rest
+            | [] -> false
+        let blendOk = hasSaveBlend && hasRendererBlend cmdsBlend
+
+        // 5. Variable font weight 1..1000 & ch unit
+        let boxVar =
+            layoutHtml
+                """body { margin: 0; }
+                   #w1 { font-weight: 1; }
+                   #w426 { font-weight: 425.6; width: 10ch; font-size: 20px; }"""
+                """<html><body><div id="w1">a</div><div id="w426">b</div></body></html>"""
+        let varOk, varDiag =
+            match findById "w1" boxVar, findById "w426" boxVar with
+            | Some w1, Some w426 ->
+                let ratio = Browser.Fonts.chRatioForFont w426.style.FontFamily 20.0 w426.style.FontWeight w426.style.FontStyle
+                w1.style.FontWeight = Browser.Style.Weight 1
+                && w426.style.FontWeight = Browser.Style.Weight 426
+                && w426.width > 0.0
+                && abs (w426.width - 10.0 * 20.0 * ratio) < 0.1,
+                sprintf "w1=%A w426=%A width=%.2f ratio=%.3f" w1.style.FontWeight w426.style.FontWeight w426.width ratio
+            | _ -> false, "missing"
+
+        // 6. Wave 2: CSS gradient mask-image & SVG mask="url(#...)" luminance + alpha
+        let boxCssMask =
+            layoutHtml
+                """body { margin: 0; } #gm36 { width: 80px; height: 40px; background: #123456; mask-image: linear-gradient(0deg, #000 16%, rgba(0,0,0,0) 65%); }"""
+                """<html><body><div id="gm36"></div></body></html>"""
+        let cssMaskOps = Browser.Paint.paint boxCssMask
+        let hasGradMask =
+            cssMaskOps |> List.exists (function
+                | Browser.DrawOp.SaveMask inner ->
+                    inner |> List.exists (function Browser.DrawOp.FillLinearGradient _ -> true | _ -> false)
+                | _ -> false)
+        let boxSvgMask =
+            layoutHtml
+                """body { margin: 0; }"""
+                """<html><body><svg width="100" height="40"><defs>
+                    <mask id="cut"><rect width="100%" height="100%" fill="white"/><text x="50%" y="50%" text-anchor="middle" dominant-baseline="central" fill="black">Sign in</text></mask>
+                    <mask id="alp" style="mask-type:alpha"><rect width="100%" height="100%" fill="black"/></mask>
+                   </defs>
+                   <rect id="rLum" width="100" height="40" fill="white" mask="url(#cut)"/>
+                   <rect id="rAlp" width="100" height="40" fill="red" mask="url(#alp)"/></svg></body></html>"""
+        let svgMaskOps = Browser.Paint.paint boxSvgMask
+        let hasLumMask =
+            svgMaskOps |> List.exists (function
+                | Browser.DrawOp.SaveMaskLuminance inner ->
+                    inner |> List.exists (function Browser.DrawOp.FillRect _ -> true | _ -> false)
+                | _ -> false)
+        let hasAlphaMask =
+            svgMaskOps |> List.exists (function Browser.DrawOp.SaveMask _ -> true | _ -> false)
+        let cmdsSvgMask = Browser.RendererBackend.translate svgMaskOps
+        let rec hasLumFilterMask = function
+            | Rbt.Renderer.Cmd.Mask([ Rbt.Renderer.Cmd.Filtered([ Rbt.Renderer.Types.Custom _ ], _) ], _) :: _ -> true
+            | Rbt.Renderer.Cmd.Clip(_, _, inner) :: rest
+            | Rbt.Renderer.Cmd.Group(_, _, inner) :: rest
+            | Rbt.Renderer.Cmd.Mask(_, inner) :: rest
+            | Rbt.Renderer.Cmd.Filtered(_, inner) :: rest -> hasLumFilterMask inner || hasLumFilterMask rest
+            | _ :: rest -> hasLumFilterMask rest
+            | [] -> false
+        let svgMaskOk = hasGradMask && hasLumMask && hasAlphaMask && hasLumFilterMask cmdsSvgMask
+
+        underlineOk && indentOk && floatDropOk && blendOk && varOk && svgMaskOk,
+        sprintf "underline=%b(%s) indent=%b(%s) floatDrop=%b(%s) blend=%b var=%b(%s) mask=%b(grad=%b lum=%b alp=%b)"
+            underlineOk underlineDiag indentOk indentDiag floatDropOk floatDropDiag blendOk varOk varDiag svgMaskOk hasGradMask hasLumMask hasAlphaMask
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -13796,6 +13949,7 @@ let runAll () =
     testBatch33CompatParity()
     testBatch34CompatParity()
     testBatch35CompatParity()
+    testBatch36CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

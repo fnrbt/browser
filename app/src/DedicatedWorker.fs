@@ -658,11 +658,28 @@ let run (endpoint: string) (session: string) =
         LinuxIpc.setParentDeathSigKill ()
         Environment.SetEnvironmentVariable("JS_SNAPSHOT_REQUIRED", "1")
         let jit = Js.Program.ensureJitInitialized()
+        let replayDateMs =
+            if Environment.GetEnvironmentVariable("BROWSER_HTTP_CACHE_MODE") = "offline" then
+                match Int64.TryParse(Environment.GetEnvironmentVariable("BROWSER_REPLAY_DATE_MS") |> Option.ofObj |> Option.defaultValue "") with
+                | true, ms when ms >= 0L ->
+                    let baseTicks = Diagnostics.Stopwatch.GetTimestamp()
+                    Js.Compile.Compile.registerManagedPrimitiveI64ResultBuiltin0 jit "runtime_host_date_now_ms"
+                        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+                            let elapsedMs =
+                                (Diagnostics.Stopwatch.GetTimestamp() - baseTicks) * 1000L
+                                / Diagnostics.Stopwatch.Frequency
+                            ms + elapsedMs))
+                    Some ms
+                | _ -> None
+            else None
         Js.Program.newWorldFromRuntimeImage()
         Js.Runtime.SharedBuffer.setAgentCanBlock true
         onWorkerWorldInitialized ()
         let workerStartTimestamp = Diagnostics.Stopwatch.GetTimestamp()
-        let workerTimeOriginMs = double (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+        let workerTimeOriginMs =
+            match replayDateMs with
+            | Some ms -> double ms
+            | None -> double (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
         let mutable incoming = ArraySegment<byte>.Empty
         let mutable size = 0
         let mutable closed = false

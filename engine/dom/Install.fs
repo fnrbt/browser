@@ -1706,6 +1706,11 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
 
     reflectUrl "HTMLBaseElement" "href" "href" false
     reflectString "HTMLBaseElement" "target" "target"
+    reflectString "HTMLMetaElement" "name" "name"
+    reflectString "HTMLMetaElement" "httpEquiv" "http-equiv"
+    reflectString "HTMLMetaElement" "content" "content"
+    reflectString "HTMLMetaElement" "media" "media"
+    reflectString "HTMLMetaElement" "scheme" "scheme"
     reflectUrl "HTMLAnchorElement" "href" "href" false
     reflectString "HTMLAnchorElement" "download" "download"
     reflectString "HTMLAnchorElement" "ping" "ping"
@@ -2439,7 +2444,7 @@ let private toStringTagInterfaces =
       "ReadableStream"; "ReadableStreamDefaultController"; "ReadableStreamDefaultReader"
       "WritableStream"; "WritableStreamDefaultWriter"
       "TransformStream"; "TransformStreamDefaultController"
-      "TextEncoder"; "TextEncoderStream"; "TextDecoderStream" ]
+      "TextEncoder"; "TextEncoderStream"; "TextDecoderStream"; "DecompressionStream" ]
 
 /// Ensures every existing global DOM interface prototype (plus all HTML*/SVG* element prototypes
 /// and location's prototype) has `[Symbol.toStringTag] = ifaceName` if missing.

@@ -1968,12 +1968,20 @@ let layoutInlineFormattingContextWithFloatsAndLast
     let linesWithPos = buildLineBoxesWithFloatsAndLast children availWidth padding.Top floats textAlign textAlignLast
     let mutable maxWidth = 0.0
     let mutable maxY = padding.Top
+    let mutable lineIdx = 0
     let positionedItems = ResizeArray<MLayoutBox>()
 
     for lineWithPos in linesWithPos do
         let line = lineWithPos.LineBox
         let lineY = lineWithPos.Y
         let leftOffset = lineWithPos.LeftOffset
+        let firstIndent =
+            if lineIdx = 0 then
+                match line.Boxes with
+                | (TextRun (_, s, _, _, _, _, _), _) :: _ -> s.TextIndent |> Option.defaultValue 0.0
+                | (InlineElement (c, _), _) :: _ -> c.style.TextIndent |> Option.defaultValue 0.0
+                | _ -> 0.0
+            else 0.0
 
         // Position each box in the line with vertical alignment
         for (inlineBox, xOffset) in line.Boxes do
@@ -2041,7 +2049,9 @@ let layoutInlineFormattingContextWithFloatsAndLast
             | LineBreak -> ()
 
         maxY <- max maxY (lineY + line.Height)
-        maxWidth <- max maxWidth (line.Width + leftOffset)
+        let effectiveLineWidth = if firstIndent < 0.0 then max 0.0 (line.Width + firstIndent) else line.Width
+        maxWidth <- max maxWidth (effectiveLineWidth + leftOffset)
+        lineIdx <- lineIdx + 1
 
     let contentWidth = maxWidth + padding.Left + padding.Right
     // Out-of-flow boxes take no room in a line: a run of collapsible spaces, empty inlines and
@@ -2726,13 +2736,18 @@ and private hasInlineSizeContainment (b: MLayoutBox) : bool =
 
 and private computeMinContentInlineSize selectors (ctx: Units.Context) (b: MLayoutBox) : float =
     if b.tag = "text" then
+        let indent = b.style.TextIndent |> Option.defaultValue 0.0
         match b.text with
         | Some text when b.style.WhiteSpace = Some "nowrap" ->
-            Browser.TextMetrics.measureTextForStyle b.style (TextLayout.applyTextTransform text b.style.TextTransform)
+            let w = Browser.TextMetrics.measureTextForStyle b.style (TextLayout.applyTextTransform text b.style.TextTransform)
+            if indent < 0.0 then max 0.0 (w + indent) else w
         | Some text ->
             let transformed = TextLayout.applyTextTransform text b.style.TextTransform
-            let words = transformed.Split([| ' '; '\t'; '\n'; '\r' |], System.StringSplitOptions.RemoveEmptyEntries)
-            words |> Array.fold (fun acc w -> max acc (Browser.TextMetrics.measureTextForStyle b.style w)) 0.0
+            if indent < 0.0 && Browser.TextMetrics.measureTextForStyle b.style transformed + indent <= 0.0 then
+                0.0
+            else
+                let words = transformed.Split([| ' '; '\t'; '\n'; '\r' |], System.StringSplitOptions.RemoveEmptyEntries)
+                words |> Array.fold (fun acc w -> max acc (Browser.TextMetrics.measureTextForStyle b.style w)) 0.0
         | None -> 0.0
     elif isReplacedTag b.tag then b.width
     elif hasInlineSizeContainment b then flexMainEdges true b
@@ -5124,9 +5139,13 @@ let rec private layoutNodeInContext canonical projection
                                     | Some w -> if bm.BoxSizing = ContentBox then w + edges else w
                                     | None when c.tag = "text" && c.textPaint = PositionedText -> c.width
                                     | None when c.tag = "text" ->
-                                        c.text
-                                        |> Option.map (fun text -> Browser.TextMetrics.measureTextForStyle c.style (TextLayout.applyTextTransform text c.style.TextTransform))
-                                        |> Option.defaultValue 0.0
+                                        let w =
+                                            c.text
+                                            |> Option.map (fun text -> Browser.TextMetrics.measureTextForStyle c.style (TextLayout.applyTextTransform text c.style.TextTransform))
+                                            |> Option.defaultValue 0.0
+                                        match c.style.TextIndent with
+                                        | Some ti when ti < 0.0 -> max 0.0 (w + ti)
+                                        | _ -> w
                                     | None when isReplacedTag c.tag -> c.width
                                     | None when hasInlineSizeContainment c -> edges
                                     | None ->
@@ -6733,8 +6752,22 @@ let rec private layoutNodeInContext canonical projection
                         let exposed = if flattened then flattenInlineContent childList else childList
                         let floatChildren = exposed |> List.filter (fun c -> c.style.Float <> FloatNone)
                         let nonFloatChildren = if floatChildren.IsEmpty then exposed else exposed |> List.filter (fun c -> c.style.Float = FloatNone)
+                        let onlyInlineOrFloats =
+                            not childList.IsEmpty
+                            && childList |> List.forall (fun c ->
+                                c.tag = "comment" || isWhitespaceOnly c || c.style.Display = DisplayNone
+                                || isInlineLevel c || c.style.Float <> FloatNone)
 
-                        if onlyInline && floatChildren.IsEmpty then
+                        if style.Display = Inline && onlyInlineOrFloats && not floatChildren.IsEmpty then
+                            // An inline element does not establish a block formatting context:
+                            // keep its inline and floated children in DOM order so the enclosing
+                            // block lays them out with float exclusions in document order.
+                            let nonFloats = childList |> List.filter (fun c -> c.style.Float = FloatNone)
+                            let (w, h, _) =
+                                if nonFloats.IsEmpty then (inset.Left + inset.Right, inset.Top + inset.Bottom, [])
+                                else layoutInlineFormattingContextWithLast nonFloats childAvailWidth inset TextLayout.Left None
+                            (w, h, childList)
+                        elif onlyInline && (floatChildren.IsEmpty || style.Display = Inline) then
                             let flatChildren = exposed
                             // text-align only applies at block container level, not within inline elements
                             let textAlign =
@@ -6807,37 +6840,60 @@ let rec private layoutNodeInContext canonical projection
                                         |> List.fold (fun w line -> max w line.LineBox.Width) 0.0
                                     textWidth + (floatChildren |> List.sumBy (fun c ->
                                         c.width + c.style.BoxModel.Margin.Left + c.style.BoxModel.Margin.Right))
-                            let mutable leftWidth = 0.0
-                            let mutable rightWidth = 0.0
+                            // First pass: position floats in DOM order and collect exclusion zones
+                            let precedingInline = ResizeArray<MLayoutBox>()
+                            let mutable hasPrecedingNonWs = false
+                            for child in exposed do
+                                if child.style.Float <> FloatNone then
+                                    let floatMargin = child.style.BoxModel.Margin
+                                    let outerWidth = child.width + floatMargin.Left + floatMargin.Right
+                                    let mutable floatY = inset.Top + floatMargin.Top
+                                    if hasPrecedingNonWs then
+                                        let precLines =
+                                            buildLineBoxesWithFloats (List.ofSeq precedingInline) inlineWidth inset.Top (List.ofSeq floatExclusions) textAlign
+                                        match List.tryLast precLines with
+                                        | Some lastLine ->
+                                            let activeAtLast =
+                                                activeFloatsAt (List.ofSeq floatExclusions) lastLine.Y lastLine.LineBox.Height
+                                            let (availAtLast, _) = availableWidthWithFloats activeAtLast inlineWidth
+                                            if lastLine.LineBox.Width + outerWidth <= availAtLast + 0.5 then
+                                                floatY <- max floatY (lastLine.Y + floatMargin.Top)
+                                            else
+                                                floatY <- max floatY (lastLine.Y + lastLine.LineBox.Height + floatMargin.Top)
+                                        | None -> ()
+                                    let activeAtFloat = activeFloatsAt (List.ofSeq floatExclusions) floatY (max 1.0 child.height)
+                                    let floatX =
+                                        if child.style.Float = FloatRight then
+                                            let usedRight = activeAtFloat |> List.filter (fun f -> f.Side = FloatRight) |> List.sumBy (fun f -> f.Width)
+                                            inset.Left + inlineWidth - usedRight - outerWidth + floatMargin.Left
+                                        else
+                                            let usedLeft = activeAtFloat |> List.filter (fun f -> f.Side = FloatLeft) |> List.sumBy (fun f -> f.Width)
+                                            inset.Left + usedLeft + floatMargin.Left
 
-                            // First pass: position floats and collect exclusion zones
-                            for floatChild in floatChildren do
-                                let floatMargin = floatChild.style.BoxModel.Margin
-                                let floatY = inset.Top + floatMargin.Top
-                                let outerWidth = floatChild.width + floatMargin.Left + floatMargin.Right
-                                let floatX =
-                                    if floatChild.style.Float = FloatRight then
-                                        rightWidth <- rightWidth + outerWidth
-                                        inset.Left + inlineWidth - rightWidth + floatMargin.Left
+                                    let positioned = { child with x = floatX; y = floatY }
+                                    positionedItems.Add(positioned)
+
+                                    // Create exclusion zone
+                                    floatExclusions.Add({
+                                        Side = child.style.Float
+                                        Top = floatY
+                                        Bottom = floatY + child.height
+                                        Width = outerWidth
+                                    })
+                                else
+                                    if not (isWhitespaceOnly child) then
+                                        hasPrecedingNonWs <- true
+                                    if flattened then
+                                        precedingInline.Add(child)
                                     else
-                                        let x = inset.Left + leftWidth + floatMargin.Left
-                                        leftWidth <- leftWidth + outerWidth
-                                        x
+                                        precedingInline.AddRange(flattenInlineContent [child])
 
-                                let positioned = { floatChild with x = floatX; y = floatY }
-                                positionedItems.Add(positioned)
-
-                                // Create exclusion zone
-                                floatExclusions.Add({
-                                    Side = floatChild.style.Float
-                                    Top = floatY
-                                    Bottom = floatY + floatChild.height
-                                    Width = outerWidth
-                                })
-
-                            // Calculate minimum available width (worst case with all floats active)
+                            // Calculate minimum available width for floats active at top
                             let floatExclusionList = floatExclusions |> List.ofSeq
-                            let (minAvailWidth, _) = availableWidthWithFloats floatExclusionList inlineWidth
+                            let topFloats = floatExclusionList |> List.filter (fun f -> f.Top <= inset.Top + 0.5)
+                            let (minAvailWidth, _) =
+                                if topFloats.IsEmpty then (inlineWidth, 0.0)
+                                else availableWidthWithFloats topFloats inlineWidth
 
                             // Re-layout text nodes with float-adjusted width so they wrap properly
                             let relaidOutChildren =

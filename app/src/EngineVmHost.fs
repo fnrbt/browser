@@ -1161,6 +1161,31 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             writer.Byte 10
             body <- Some [ ArraySegment<byte>(random) ]
             Wire.writeInt writer 0
+        | Wire.DecompressQuery ->
+            let format = Wire.readString reader
+            let inputLen = Wire.readInt reader
+            if inputLen < 0 || inputLen > Wire.MaxDecompressOutputBytes then failwith "Invalid decompress input length"
+            let input = Array.zeroCreate<byte> inputLen
+            for i in 0 .. inputLen - 1 do input.[i] <- byte (reader.Byte())
+            use src = new System.IO.MemoryStream(input, false)
+            use stream : System.IO.Stream =
+                match format.Trim().ToLowerInvariant() with
+                | "gzip" -> new System.IO.Compression.GZipStream(src, System.IO.Compression.CompressionMode.Decompress) :> System.IO.Stream
+                | "deflate" -> new System.IO.Compression.ZLibStream(src, System.IO.Compression.CompressionMode.Decompress) :> System.IO.Stream
+                | "deflate-raw" -> new System.IO.Compression.DeflateStream(src, System.IO.Compression.CompressionMode.Decompress) :> System.IO.Stream
+                | other -> failwithf "Unsupported decompression format: %s" other
+            use dst = new System.IO.MemoryStream()
+            let buf = Array.zeroCreate<byte> 16384
+            let mutable total = 0
+            let mutable read = stream.Read(buf, 0, buf.Length)
+            while read > 0 do
+                total <- total + read
+                if total > Wire.MaxDecompressOutputBytes then failwith "Decompressed output exceeded limit"
+                dst.Write(buf, 0, read)
+                read <- stream.Read(buf, 0, buf.Length)
+            writer.Byte 10
+            body <- Some [ ArraySegment<byte>(dst.ToArray()) ]
+            Wire.writeInt writer 0
         | 15 ->
             let url = Wire.readString reader
             let ready =
@@ -1267,6 +1292,7 @@ let private query (requestChain: int) : int =
             { Payload = [| 9uy |]; Body = None }
         elif bytes.Length > 0 && bytes.[0] >= 201uy && bytes.[0] <= 203uy then executeQuery owner bytes
         elif bytes.Length > 0 && int bytes.[0] = Wire.RandomBytesQuery then executeQuery owner bytes
+        elif bytes.Length > 0 && int bytes.[0] = Wire.DecompressQuery then executeQuery owner bytes
         // A form submission only queues a window command: the queue is this process's (the document's
         // TakeWindowCommands carries it to the browser); the parent's broker has none and would drop it.
         elif bytes.Length > 0 && bytes.[0] = 23uy then executeQuery owner bytes
