@@ -6,44 +6,17 @@
   <PropertyGroup>
     <OutputType>Library</OutputType>
     <TargetFramework>net10.0</TargetFramework>
+    <RbtHtmlEngineProject Condition="'$(RbtHtmlEngineDir)' != ''">$(RbtHtmlEngineDir)/Rbt.Html.Engine.fsproj</RbtHtmlEngineProject>
+    <RbtHtmlEngineProject Condition="'$(RbtHtmlEngineProject)' == ''">../html-engine/Rbt.Html.Engine.fsproj</RbtHtmlEngineProject>
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="DrawOp.fs" />
     <Compile Include="VmWire.fs" Condition="'$(FABLE_COMPILER)' != 'true'" />
-    <Compile Include="SvgPath.fs" />
-    <Compile Include="Svg.fs" />
-    <Compile Include="Dom.fs" />
-    <Compile Include="UrlIdnaTable.fs" />
-    <Compile Include="WhatwgUrl.fs" />
     <Compile Include="ImportMap.fs" />
-    <Compile Include="SharedJsObject.fs" />
     <Compile Include="JsInterop.fs" />
-    <Compile Include="MutableDom.fs" />
-    <Compile Include="ParserCombinators.fs" />
-    <Compile Include="HtmlParser.fs" />
-    <Compile Include="UserAgentCss.fs" />
-    <Compile Include="CssParser.fs" />
-    <Compile Include="Query.fs" />
-    <Compile Include="BoxModel.fs" />
-    <Compile Include="Style.fs" />
-    <Compile Include="Fonts.fs" />
-    <Compile Include="TextMetrics.fs" />
-    <Compile Include="Transition.fs" />
-    <Compile Include="Units.fs" />
-    <Compile Include="Cascade.fs" />
-    <Compile Include="ImageSource.fs" />
     <Compile Include="CanvasBacking.fs" />
     <Compile Include="CanvasWire.fs" />
     <Compile Include="IdbWire.fs" />
-    <Compile Include="ResourceStore.fs" />
-    <Compile Include="MathLayout.fs" />
-    <Compile Include="TextLayout.fs" />
-    <Compile Include="IncrementalLayout.fs" />
-    <Compile Include="SvgLayout.fs" />
-    <Compile Include="Interactive.fs" />
-    <Compile Include="Selection.fs" />
-    <Compile Include="DamageTracker.fs" />
     <Compile Include="Scheduler.fs" />
     <Compile Include="SharedMemory.fs" />
     <Compile Include="NativeBridge.fs" />
@@ -51,8 +24,6 @@
   </ItemGroup>
 
   <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
-    <Compile Include="Paint.fs" />
-    <Compile Include="StaticRender.fs" />
     <Compile Include="VmDocument.fs" />
   </ItemGroup>
 
@@ -63,12 +34,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- The text stack, compiled from the packages' sources in the VM. -->
-    <PackageReference Include="Rbt.Bidi.Core" Version="0.1.6" />
-    <PackageReference Include="Rbt.OpenType.Core" Version="0.1.6" />
-    <PackageReference Include="Rbt.Shaper.Core" Version="0.1.6" />
-    <PackageReference Include="Rbt.Text.Engine" Version="0.1.6" />
-    <PackageReference Include="Rbt.Unicode.Core" Version="0.1.6" />
+    <ProjectReference Include="$(RbtHtmlEngineProject)" />
     <!-- Fable packages (always included for IDE support) -->
     <PackageReference Include="Fable.Core" Version="4.3.0" />
     <PackageReference Include="Fable.Browser.Dom" Version="2.16.0" />

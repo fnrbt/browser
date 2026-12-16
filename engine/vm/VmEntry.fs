@@ -842,7 +842,7 @@ module private DocumentRuntime =
                     Browser.DomBindings.Events.reportResizeLoopError ()
                     w.RequestResizeFrame ()
             finally Browser.DomBindings.Events.leaveHostTask saved
-        flushCanvases doc.Resources.Canvases
+        flushCanvases doc.Canvases
         render doc
 
 module private Crypto =
@@ -1125,8 +1125,8 @@ module private DocumentJs =
           IntersectionBoxes = fun ids -> (doc.ViewWidth, doc.ViewHeight), VmDocument.intersectionBoxes doc ids
           ComputedStyle = fun node name -> prepareLayout doc; VmDocument.computedStyle doc node name
           ImageState = fun node -> imageStateFor doc (selectedImage doc node)
-          ReadCanvasPixels = fun node w h sx sy sw sh -> DocumentRuntime.readCanvasPixels doc.Resources.Canvases node.id w h sx sy sw sh
-          CanvasToDataUrl = fun node w h mimeType -> DocumentRuntime.canvasToDataUrl doc.Resources.Canvases node.id w h mimeType
+          ReadCanvasPixels = fun node w h sx sy sw sh -> DocumentRuntime.readCanvasPixels doc.Canvases node.id w h sx sy sw sh
+          CanvasToDataUrl = fun node w h mimeType -> DocumentRuntime.canvasToDataUrl doc.Canvases node.id w h mimeType
           ScriptAttached = fun node ->
               // A module running now resolved its graph before its body: an import map it
               // inserts merges against those specifiers too.
@@ -1636,7 +1636,7 @@ module private DocumentJs =
         more
 
     let input (doc: VmDocument.Document) event =
-        let canvasVersion = CanvasBacking.version doc.Resources.Canvases
+        let canvasVersion = CanvasBacking.version doc.Canvases
         let selection = doc.Selection
         // The drag data store of a paste, copy or drop (HTML §6.11): made at its first event,
         // its mode set for each event (read/write for copy, read-only for paste and drop,
@@ -1752,7 +1752,7 @@ module private DocumentJs =
         let version = doc.InvalidationVersion
         microtaskCheckpoint doc
         if version <> doc.InvalidationVersion then { result with LayoutDirty = true; PaintDirty = true }
-        elif selection <> doc.Selection || canvasVersion <> CanvasBacking.version doc.Resources.Canvases then
+        elif selection <> doc.Selection || canvasVersion <> CanvasBacking.version doc.Canvases then
             { result with PaintDirty = true }
         else result
 
@@ -1794,6 +1794,7 @@ let documentMain (iterations: int) : int64 =
                 let height = Browser.VmWire.readFloat input
                 let scale = Browser.VmWire.readFloat input
                 DocumentRuntime.install (ResourceStore.create ()) (Fonts.create ())
+                CanvasBacking.install (CanvasBacking.create ())
                 DocumentRuntime.resetPaintCache ()
                 match Browser.VmDocument.create DocumentRuntime.host url html with
                 | Ok doc ->

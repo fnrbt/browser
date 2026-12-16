@@ -12,11 +12,11 @@ let sheetValue (sheet: InlineCssSheet) = JsInterop.ofShared sheet
 
 let private ruleValue (rule: InlineCssRule) =
     match rule.Value with
-    | Some value -> value
+    | Some value -> unbox<JsValue> value
     | None ->
         let value = JsInterop.ofShared rule
         Binding.setPrototype (world ()).Realm value (prototypeNamed "CSSRule")
-        rule.Value <- Some value
+        rule.Value <- Some (box value)
         value
 
 let ruleAt (state: RuleList) (index: int64) =
@@ -95,7 +95,7 @@ let listState (value: JsValue) =
 
 let ruleList (sheet: InlineCssSheet) =
     match sheet.RuleList with
-    | Some value -> value
+    | Some value -> unbox<JsValue> value
     | None ->
         let w = world ()
         if Binding.isUndefined w.CssRuleListTraps then w.CssRuleListTraps <- makeTraps w.Realm w.CollectionKey
@@ -103,7 +103,7 @@ let ruleList (sheet: InlineCssSheet) =
         Binding.setPrototype w.Realm handler w.CssRuleListTraps
         let target = Binding.callMethod w.Realm.ObjectCtor "create" [ prototypeNamed "CSSRuleList" ]
         let proxy = Binding.construct w.Realm (JsInterop.get w.Realm.Global "Proxy") [ target; handler ]
-        sheet.RuleList <- Some proxy
+        sheet.RuleList <- Some (box proxy)
         proxy
 
 let inlineSheet (node: DomNode) =
@@ -142,7 +142,7 @@ let private truncateSheets (state: AdoptedSheets) count =
     if count < state.Sheets.Count then
         changingAdoptedSheets state
         while state.Sheets.Count > count do state.Sheets.RemoveAt(state.Sheets.Count - 1)
-        JsInterop.set state.Target "length" (JsInterop.ofInt count)
+        JsInterop.set (unbox<JsValue> state.Target) "length" (JsInterop.ofInt count)
 
 let private setSheetProperty (state: AdoptedSheets) index value =
     if index < 0L then
@@ -164,7 +164,7 @@ let private setSheetProperty (state: AdoptedSheets) index value =
             changingAdoptedSheets state
             if i = state.Sheets.Count then state.Sheets.Add sheet
             else state.Sheets.[i] <- sheet
-            JsInterop.setIndex state.Target i value
+            JsInterop.setIndex (unbox<JsValue> state.Target) i value
         true
 
 let private adoptedSheetTraps (realm: Binding.Realm) =
@@ -208,16 +208,18 @@ let private adoption (root: DomNode) =
     | None ->
         let w = world ()
         if Binding.isUndefined w.AdoptedSheetTraps then w.AdoptedSheetTraps <- adoptedSheetTraps w.Realm
+        let target = JsInterop.newArray 0
         let state =
             { Root = root; Sheets = ResizeArray<InlineCssSheet>(); Observing = false
-              Target = JsInterop.newArray 0; Proxy = JsInterop.undefined () }
+              Target = box target; Proxy = box (JsInterop.undefined ())
+              ClearTarget = fun () -> JsInterop.set target "length" (JsInterop.ofInt 0) }
         let handler = JsInterop.ofShared state
         Binding.setPrototype w.Realm handler w.AdoptedSheetTraps
-        state.Proxy <- Binding.construct w.Realm (JsInterop.get w.Realm.Global "Proxy") [ state.Target; handler ]
+        state.Proxy <- box (Binding.construct w.Realm (JsInterop.get w.Realm.Global "Proxy") [ target; handler ])
         root.adoptedSheets <- Some state
         state
 
-let getAdoptedSheets root = (adoption root).Proxy
+let getAdoptedSheets root = unbox<JsValue> (adoption root).Proxy
 
 let setAdoptedSheets root value =
     // Convert the whole sequence first (including assignment of the list to
@@ -232,5 +234,5 @@ let setAdoptedSheets root value =
     elif sheets.Count > 0 then changingAdoptedSheets state
     for sheet in sheets do
         checkAdoption root sheet
-        JsInterop.setIndex state.Target state.Sheets.Count (sheetValue sheet)
+        JsInterop.setIndex (unbox<JsValue> state.Target) state.Sheets.Count (sheetValue sheet)
         state.Sheets.Add sheet

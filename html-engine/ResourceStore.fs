@@ -69,7 +69,8 @@ type Store = {
     /// Reads outside the owning document's scoped layout cannot safely be evicted by ID.
     IntrinsicUnknown: HashSet<string>
     CanvasFrames: Dictionary<int, DrawOp.ImageBitmap>
-    Canvases: CanvasBacking.Store
+    mutable CanvasFrameFallback: (int -> DrawOp.ImageBitmap option)
+    mutable OnInstall: (unit -> unit)
     VideoFrames: Dictionary<int, DrawOp.ImageBitmap>
     /// Natural video dimensions; decoded paint frames may be downscaled.
     VideoSizes: Dictionary<int, int * int>
@@ -82,14 +83,14 @@ type Store = {
 
 let create () : Store =
     { Images = Dictionary(); ImagesExplicitSvgSize = Dictionary(); ImageUrls = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
-      Canvases = CanvasBacking.create (); VideoSizes = Dictionary()
+      CanvasFrameFallback = (fun _ -> None); OnInstall = ignore; VideoSizes = Dictionary()
       PendingIntrinsicSizes = HashSet(); IntrinsicPaths = Dictionary(); IntrinsicUnknown = HashSet()
       Offline = None; Base = "" }
 
 /// A store in which every image and iframe fails with `reason`, and nothing is pending.
 let offline (reason: string) : Store =
     { Images = Dictionary(); ImagesExplicitSvgSize = Dictionary(); ImageUrls = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
-      Canvases = CanvasBacking.create (); VideoSizes = Dictionary()
+      CanvasFrameFallback = (fun _ -> None); OnInstall = ignore; VideoSizes = Dictionary()
       PendingIntrinsicSizes = HashSet(); IntrinsicPaths = Dictionary(); IntrinsicUnknown = HashSet()
       Offline = Some reason; Base = "" }
 
@@ -98,7 +99,7 @@ let mutable private current : Store = create ()
 /// Make `store` the one layout and paint read (a VM document installs its own at every entry).
 let install (store: Store) =
     current <- store
-    CanvasBacking.install store.Canvases
+    store.OnInstall ()
 
 /// The root belongs only to the synchronous layout call; never persist it in a Store.
 let mutable private layoutOwner: (Store * MutableDom.DomNode) option = None
@@ -419,7 +420,7 @@ let setVideoFrames (store: Store) (frames: (int * DrawOp.ImageBitmap) list) =
 let canvasFrame (node: int) : DrawOp.ImageBitmap option =
     match current.CanvasFrames.TryGetValue node with
     | true, frame -> Some frame
-    | _ -> CanvasBacking.frame current.Canvases node
+    | _ -> current.CanvasFrameFallback node
 
 let videoFrame (node: int) : DrawOp.ImageBitmap option =
     match current.VideoFrames.TryGetValue node with

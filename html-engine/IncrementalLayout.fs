@@ -7739,7 +7739,7 @@ let rec private layoutNodeInContext canonical projection
                         | ContentBox -> w + padding.Left + padding.Right + borderH
                         | BorderBox -> w
                     | None ->
-                        let attrWidth = float (CanvasBacking.parseDimension 300L (Map.tryFind "width" attrs))
+                        let attrWidth = float (MutableDom.parseHtmlNonNegativeInt 300L (Map.tryFind "width" attrs))
                         attrWidth + padding.Left + padding.Right + borderH
                 else
                     match style.Width with
@@ -7974,7 +7974,7 @@ let rec private layoutNodeInContext canonical projection
                         | ContentBox -> h + padding.Top + padding.Bottom + borderV
                         | BorderBox -> h
                     | None ->
-                        let attrHeight = float (CanvasBacking.parseDimension 150L (Map.tryFind "height" attrs))
+                        let attrHeight = float (MutableDom.parseHtmlNonNegativeInt 150L (Map.tryFind "height" attrs))
                         attrHeight + padding.Top + padding.Bottom + borderV
                 elif tag = "ruby" then
                     // Ruby needs extra height for annotation (furigana)

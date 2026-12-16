@@ -123,6 +123,8 @@ type Document = {
     mutable Iframes: Map<string, Result<ResourceStore.IframeDocument, string>>
     /// The images and iframe documents layout and paint read; the host's completions arrive here.
     Resources: ResourceStore.Store
+    /// HTML 2D canvas backing state owned by this document.
+    Canvases: CanvasBacking.Store
     /// The document's fonts: system answers and faces arrive here, web fonts register here.
     Fonts: Fonts.Store
     /// Web font bytes by URL (several weights can name one file).
@@ -1158,13 +1160,17 @@ let create (host: Host) url html : Result<Document, string> =
     let factory = MutableDom.createFactory ()
     let parser = HtmlParser.startMutableDocument factory html
     let document = parser.DocumentNode
+    let resources = ResourceStore.create ()
+    let canvases = CanvasBacking.create ()
+    resources.CanvasFrameFallback <- CanvasBacking.frame canvases
+    resources.OnInstall <- fun () -> CanvasBacking.install canvases
     let doc = {
         Host = host; Url = url; Factory = factory; DocumentNode = document; Parser = Some parser
         LocationParts = None
         HashChanged = false
         Root = document; Sheet = userAgentSheet; Title = ""; QuirksMode = parser.Quirks
         PointerStateDependencies = Cascade.pointerStateDependencies userAgentSheet
-        Refresh = None; Iframes = Map.empty; Resources = ResourceStore.create (); Fonts = Fonts.create ()
+        Refresh = None; Iframes = Map.empty; Resources = resources; Canvases = canvases; Fonts = Fonts.create ()
         WebFontFaces = Dictionary(); PendingWebFonts = HashSet(); PendingFonts = false; Operations = None
         CurrentScript = None; ReadyState = "loading"
         Cache = Map.empty; CacheContents = Map.empty; StyleCache = None; StyleCacheSheet = None; CachedCascades = None

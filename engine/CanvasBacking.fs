@@ -132,19 +132,7 @@ let takePending (store: Store) =
 
 /// HTML non-negative integer microsyntax (a decimal prefix, not CSS dimensions).
 let parseDimension (fallback: int64) (value: string option) =
-    match value with
-    | None -> fallback
-    | Some raw ->
-        let whitespace c = c = ' ' || c = '\t' || c = '\r' || c = '\n' || c = '\u000c'
-        let mutable p = 0
-        while p < raw.Length && whitespace raw.[p] do p <- p + 1
-        if p < raw.Length && raw.[p] = '+' then p <- p + 1
-        let start = p
-        let mutable value = 0L
-        while p < raw.Length && raw.[p] >= '0' && raw.[p] <= '9' && value <= 2147483647L do
-            value <- value * 10L + int64 (int raw.[p] - int '0')
-            p <- p + 1
-        if start = p || value > 2147483647L then fallback else value
+    MutableDom.parseHtmlNonNegativeInt fallback value
 
 let dimensions (node: DomNode) =
     parseDimension 300L (getAttribute node "width"), parseDimension 150L (getAttribute node "height")

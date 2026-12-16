@@ -174,7 +174,7 @@ and [<Browser.SharedJsObject>] InlineCssSheet = {
     Media: string option
     mutable Adopters: Map<NodeId, DomNode>
     Rules: ResizeArray<InlineCssRule>
-    mutable RuleList: Browser.JsValue option
+    mutable RuleList: obj option
     mutable Text: string option
     mutable Disabled: bool
 }
@@ -184,17 +184,34 @@ and [<Browser.SharedJsObject>] InlineCssSheet = {
 and [<Browser.SharedJsObject>] AdoptedSheets = {
     Root: DomNode
     Sheets: ResizeArray<InlineCssSheet>
-    Target: Browser.JsValue
-    mutable Proxy: Browser.JsValue
+    Target: obj
+    mutable Proxy: obj
     mutable Observing: bool
+    ClearTarget: unit -> unit
 }
 
 and [<Browser.SharedJsObject>] InlineCssRule = {
     Source: string
     Kind: int
     mutable Sheet: InlineCssSheet option
-    mutable Value: Browser.JsValue option
+    mutable Value: obj option
 }
+
+/// HTML non-negative integer microsyntax (a decimal prefix, not CSS dimensions).
+let parseHtmlNonNegativeInt (fallback: int64) (value: string option) =
+    match value with
+    | None -> fallback
+    | Some raw ->
+        let whitespace c = c = ' ' || c = '\t' || c = '\r' || c = '\n' || c = '\u000c'
+        let mutable p = 0
+        while p < raw.Length && whitespace raw.[p] do p <- p + 1
+        if p < raw.Length && raw.[p] = '+' then p <- p + 1
+        let start = p
+        let mutable value = 0L
+        while p < raw.Length && raw.[p] >= '0' && raw.[p] <= '9' && value <= 2147483647L do
+            value <- value * 10L + int64 (int raw.[p] - int '0')
+            p <- p + 1
+        if start = p || value > 2147483647L then fallback else value
 
 /// DOM nodeType (internal document and fragment containers are not elements).
 let nodeKind (node: DomNode) =
@@ -1824,7 +1841,7 @@ let rec adoptInto (f: NodeFactory) (owner: DomNode) (node: DomNode) =
     | Some state when state.Sheets.Count > 0 && not (node.ownerDocument |> Option.exists (fun d -> obj.ReferenceEquals(d, owner))) ->
         changingAdoptedSheets state
         state.Sheets.Clear()
-        Browser.JsInterop.set state.Target "length" (Browser.JsInterop.ofInt 0)
+        state.ClearTarget ()
     | _ -> ()
     node.ownerDocument <- Some owner
     for child in node.children do adoptInto f owner child

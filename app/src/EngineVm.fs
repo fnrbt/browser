@@ -61,8 +61,13 @@ let private engineSources (repoRoot: string) =
         File.ReadAllLines(Path.Combine(domDir, "Generated", "sources.txt"))
         |> Array.filter (fun line -> line.Trim() <> "")
         |> Array.map (fun line -> Path.Combine(domDir, line.Trim()))
+    let htmlEngineProject =
+        match Environment.GetEnvironmentVariable("RBT_HTML_ENGINE_DIR") with
+        | dir when not (String.IsNullOrWhiteSpace dir) -> Path.Combine(dir, "Rbt.Html.Engine.fsproj")
+        | _ -> Path.Combine(repoRoot, "html-engine", "Rbt.Html.Engine.fsproj")
     Array.concat [
-        [| Path.Combine(repoRoot, "engine", "Engine.fsproj")
+        [| htmlEngineProject
+           Path.Combine(repoRoot, "engine", "Engine.fsproj")
            Path.Combine(repoRoot, "engine", "vm", "VmDom.fs") |]
         domSources
         [| Path.Combine(repoRoot, "engine", "vm", "VmEntry.fs") |] ]
