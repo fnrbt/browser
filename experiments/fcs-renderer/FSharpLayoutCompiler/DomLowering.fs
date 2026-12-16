@@ -5,9 +5,9 @@ module FSharpLayoutCompiler.DomLowering
 
 open Js.IR
 open Js.IR.Types
-open FSharpLayoutCompiler.LayoutEmit
-open FSharpLayoutCompiler.LayoutIntrinsics
-open FSharpLayoutCompiler.LayoutShapes
+open Rbt.Compiler.FSharpFrontend.LayoutEmit
+open Rbt.Compiler.FSharpFrontend.LayoutIntrinsics
+open Rbt.Compiler.FSharpFrontend.LayoutShapes
 
 module HL = Js.IR.HighLang
 

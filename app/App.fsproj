@@ -176,7 +176,7 @@
        an error. The app never compiles the engine at run time. -->
   <PropertyGroup>
     <EngineSnapshot Condition="'$(EngineSnapshot)' == ''">true</EngineSnapshot>
-    <EngineCompilerProject>$(MSBuildProjectDirectory)/../experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj</EngineCompilerProject>
+    <EngineCompilerProject>$(MSBuildProjectDirectory)/../engine/compiler/EngineCompiler.fsproj</EngineCompilerProject>
   </PropertyGroup>
   <Target Name="BuildEngineCompiler">
     <MSBuild Projects="$(EngineCompilerProject)" Targets="Build">

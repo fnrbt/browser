@@ -102,7 +102,7 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
                 let candidate = Path.Combine(compilerDir, AssemblyName(args.Name).Name + ".dll")
                 if File.Exists candidate then Assembly.LoadFrom candidate else null))
             let compiler = Assembly.LoadFrom(Path.GetFullPath compilerDll)
-            let compileEntry = compiler.GetType("FSharpLayoutCompiler.Program").GetMethod("compileEntryForSnapshot")
+            let compileEntry = compiler.GetType("Browser.EngineCompiler").GetMethod("compileEntryForSnapshot")
             let documentAddr = compileEntry.Invoke(null, [| box (engineSources repoRoot); box "documentMain" |]) :?> int64
             let tEngine = sw.ElapsedMilliseconds - tRuntime
             Js.Program.recaptureRuntimeImageForCurrentWorld ()

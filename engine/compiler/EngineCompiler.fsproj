@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Rbt.Compiler.FSharpFrontend" Version="$(RbtCompilerVersion)" Condition="'$(RbtCompilerDir)' == ''" />
+    <ProjectReference Include="$(RbtCompilerDir)/compiler/FSharpFrontend/Compiler.FSharpFrontend.fsproj" Condition="'$(RbtCompilerDir)' != ''" />
+    <PackageReference Include="FSharp.Core" Version="10.1.403" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="EngineCompiler.fs" />
+  </ItemGroup>
+
+</Project>

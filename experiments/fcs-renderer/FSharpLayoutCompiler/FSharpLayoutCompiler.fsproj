@@ -10,10 +10,12 @@
     <PackageReference Include="Rbt.Compiler.Core" Version="$(RbtCompilerVersion)" Condition="'$(RbtCompilerDir)' == ''" />
     <PackageReference Include="Rbt.Compiler.Js" Version="$(RbtCompilerVersion)" Condition="'$(RbtCompilerDir)' == ''" />
     <PackageReference Include="Rbt.Compiler.FSharp" Version="$(RbtCompilerVersion)" Condition="'$(RbtCompilerDir)' == ''" />
+    <PackageReference Include="Rbt.Compiler.FSharpFrontend" Version="$(RbtCompilerVersion)" Condition="'$(RbtCompilerDir)' == ''" />
     <PackageReference Include="Rbt.Compiler.FSharpRuntime" Version="$(RbtCompilerVersion)" Condition="'$(RbtCompilerDir)' == ''" />
     <ProjectReference Include="$(RbtCompilerDir)/compiler/Compiler.fsproj" Condition="'$(RbtCompilerDir)' != ''" />
     <ProjectReference Include="$(RbtCompilerDir)/js/Js.fsproj" Condition="'$(RbtCompilerDir)' != ''" />
     <ProjectReference Include="$(RbtCompilerDir)/compiler/FSharp/Compiler.FSharp.fsproj" Condition="'$(RbtCompilerDir)' != ''" />
+    <ProjectReference Include="$(RbtCompilerDir)/compiler/FSharpFrontend/Compiler.FSharpFrontend.fsproj" Condition="'$(RbtCompilerDir)' != ''" />
     <ProjectReference Include="$(RbtCompilerDir)/js/FSharpRuntime/Js.FSharpRuntime.fsproj" Condition="'$(RbtCompilerDir)' != ''" />
     <ProjectReference Include="..\..\..\engine\Engine.fsproj" />
     <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
@@ -49,14 +51,7 @@
     <Compile Include="..\src\FSharpLibraryOpsBench.fs" />
     <Compile Include="..\src\FSharpFontFixture.fs" />
     <Compile Include="..\src\FSharpRenderFixesBench.fs" />
-    <Compile Include="ProjectResolve.fs" />
-    <Compile Include="LayoutShapes.fs" />
-    <Compile Include="LayoutEmit.fs" />
-    <Compile Include="LayoutIntrinsics.fs" />
     <Compile Include="DomLowering.fs" />
-    <Compile Include="SymbolKeys.fs" />
-    <Compile Include="TypedFrontend.fs" />
-    <Compile Include="TypedLower.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

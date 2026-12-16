@@ -12,9 +12,10 @@ open Js.Asm.BackendInterface
 open Js.IR
 open Js.IR.Types
 open Js.IR.SemanticDomains
-open FSharpLayoutCompiler.LayoutShapes
-open FSharpLayoutCompiler.LayoutEmit
-open FSharpLayoutCompiler.LayoutIntrinsics
+open Rbt.Compiler.FSharpFrontend
+open Rbt.Compiler.FSharpFrontend.LayoutShapes
+open Rbt.Compiler.FSharpFrontend.LayoutEmit
+open Rbt.Compiler.FSharpFrontend.LayoutIntrinsics
 
 module HL = Js.IR.HighLang
 module Ops = Js.FSharpBackend.Ops
@@ -2600,36 +2601,23 @@ let private benchmarkFSharpLayoutEntrySources inputs entryName iterations =
         checksum
     0
 
-/// The app's build step (App --build-engine-snapshot, app/App.fsproj target EngineSnapshot): an
-/// entry of the corpus compiled into the running process's JIT, to be saved in the runtime
-/// snapshot and called by the app with no compiler present. The entry gets 1 as its argument. An
-/// exception nothing caught makes the thunk return -1; the harness's guard writes to a native cell
-/// instead, whose address would not survive the snapshot.
+let private installDomNativeLowerer () =
+    TypedLower.customNativeLowerer <- fun name args ->
+        match name, args with
+        | "dwCreateElement", [ tagName ] ->
+            Some (DomLowering.createNode DomSchema.Globals.elementPrototype 1L DomSchema.NodeKind.elementCase tagName (stringLit ""))
+        | "dwCreateTextNode", [ text ] ->
+            Some (DomLowering.createNode DomSchema.Globals.textPrototype 3L DomSchema.NodeKind.textCase (stringLit "#text") text)
+        | "dwAppendChild", [ parent; child ] ->
+            let parentId = freshIdent "dw_parent"
+            let childId = freshIdent "dw_child"
+            Some (HL.Let([ parentId ], parent, HL.Let([ childId ], child, DomLowering.appendChild (HL.Var parentId) (HL.Var childId))))
+        | _ -> None
+
+/// See Rbt.Compiler.FSharpFrontend.SnapshotEntry.compileEntryForSnapshot.
 let compileEntryForSnapshot (inputs: string[]) (entryName: string) : int64 =
-    setFSharpSources (List.ofArray inputs)
-    // The module's values live in the world, as in .NET for the process: initialised at the
-    // world's first call, not at every call (TypedLower, PERSISTENT MODULE STATE).
-    let hl = buildHighLangEntryWith true entryName [ intLit 1L ]
-    // What is thrown is a tagged value.
-    let exnId = Js.IR.Ident.src "__uncaught_exception" |> Js.IR.Ident.withKind Js.IR.Types.ValueKind.Value
-    let resultId = Js.IR.Ident.src "__entry_result"
-    let guarded =
-        HL.Let(
-            [ resultId ],
-            intLit 0L,
-            HL.Seq(
-                HL.Try(
-                    HL.Seq(HL.Set(resultId, hl.Main), intLit 0L),
-                    [ 0, [ exnId ], HL.Seq(HL.Set(resultId, intLit -1L), intLit 0L) ],
-                    None),
-                HL.Var resultId))
-    let jit = Js.Program.ensureJitInitialized()
-    let backend = X64Backend() :> IBackend
-    let addr =
-        withFSharpWholeProgramGate (fun wholeProgram ->
-            let optimizationContract = fsharpOptimizationContract wholeProgram
-            Js.Compile.Compile.compileIRToMachineCodeWithOptimizationContractAndConvention optimizationContract backend jit true guarded)
-    int64 addr
+    installDomNativeLowerer ()
+    SnapshotEntry.compileEntryForSnapshot inputs entryName
 
 let private timeFSharpLayoutEntryLower inputs entryName iterations =
     let swTotal = System.Diagnostics.Stopwatch.StartNew()
@@ -5762,6 +5750,7 @@ let main argv =
     // its own builtins and passes. Must run before the first compilation and
     // before the runtime is initialised (its snapshot is keyed on the pack).
     Js.Runtime.FSharpRuntimeBuiltins.install ()
+    installDomNativeLowerer ()
     try
         match argv with
         | [| "--compiler-stack-child"; phase; depth; directory |] -> stackTestChild phase (int depth) directory
