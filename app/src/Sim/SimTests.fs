@@ -12932,6 +12932,116 @@ let private testBatch32CompatParity () =
             orderOk orderDiag spanRowOk spanRowDiag btnRatioOk btnRatioDiag symOk symDiag
     )
 
+let private testBatch33CompatParity () =
+    test "Batch 33: overlay scrollbar gutter, empty first-child margin collapse, mixed table cell max-content & min-width, nowrap sibling preservation & flex comment text coalescing" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml vw vh cssText htmlText =
+            let css = Browser.CssParser.parse cssText
+            let dom = Browser.HtmlParser.parse htmlText
+            let ctx = { Browser.Units.Context.defaults with ViewportWidth = vw; ViewportHeight = vh }
+            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) vw vh css ctx Map.empty (Browser.IncrementalLayout.createStats())
+            box
+
+        // 1. VmDocument OverlayScrollbars preserves full 390px viewport width while classic reserves 15px
+        let mkDoc html =
+            match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+            | Error err -> failwith err
+            | Ok doc ->
+                let mutable steps = 0
+                while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                    steps <- steps + 1
+                doc
+        let tallHtml =
+            """<html><head><style>
+                body { margin: 0; }
+                #hero33 { height: 1200px; }
+            </style></head><body><div id="hero33"></div></body></html>"""
+        let docClassic = mkDoc tallHtml
+        let boxClassic = Browser.VmDocument.layout docClassic 390.0 600.0
+        let docOverlay = mkDoc tallHtml
+        docOverlay.OverlayScrollbars <- true
+        let boxOverlay = Browser.VmDocument.layout docOverlay 390.0 600.0
+        let sbDiag, sbOk =
+            match findById "hero33" boxClassic, findById "hero33" boxOverlay with
+            | Some c, Some o ->
+                sprintf "classic=%.1f overlay=%.1f lastSw=(%.1f,%.1f)" c.width o.width docClassic.LastScrollbarWidth docOverlay.LastScrollbarWidth,
+                abs (c.width - 375.0) < 0.5 && abs (o.width - 390.0) < 0.5 && abs docOverlay.LastScrollbarWidth < 0.1
+            | _ -> "missing", false
+
+        // 2. Empty self-collapsing first child collapses with parent top margin (no extra 25px inside parent)
+        let css2 = """
+            body { margin: 0; padding-top: 1px; }
+            #wrap2 { margin-top: 25px; }
+            #emptyFirst2 { margin-top: 25px; }
+            #hidden2 { display: none; }
+            #second2 { margin-top: 25px; height: 20px; }
+        """
+        let box2 = layoutHtml 390.0 300.0 css2 """<html><body><div id="wrap2"><div id="emptyFirst2"><div id="hidden2">x</div></div><div id="second2"></div></div></body></html>"""
+        let marginDiag, marginOk =
+            match findById "wrap2" box2, findById "second2" box2 with
+            | Some w, Some s ->
+                sprintf "wrap.y=%.1f second.y=%.1f" w.y s.y,
+                abs (w.y - 26.0) < 0.5 && abs s.y < 0.5
+            | _ -> "missing", false
+
+        // 3. Mixed block+inline table cell sums contiguous inline run, honors td min-width & child horizontal margins
+        let css3 = """
+            body { margin: 0; }
+            #tbl3 { border-spacing: 0; width: 100%; }
+            #vote3 { min-width: 18px; padding: 0; }
+            #arrow3 { width: 10px; height: 10px; margin: 3px 6px 6px 2px; }
+            #main3 { padding: 0; line-height: 16px; }
+            #brand3 { display: block; font-size: 13px; }
+            #nav3 { font-size: 13px; }
+            #nav3 > a { white-space: nowrap; }
+            #pad3 { width: 35px; padding: 0; }
+        """
+        let box3 = layoutHtml 390.0 200.0 css3 """<html><body><table id="tbl3"><tr><td id="vote3"><div id="arrow3"></div></td><td id="main3"><b id="brand3">Brand</b><span id="nav3"><a>new</a> | <a>past</a> | <a>comments</a> | <a>ask</a> | <a>show</a> | <a>jobs</a> | <a>submit</a></span></td><td id="pad3">ok</td></tr></table></body></html>"""
+        let tableDiag, tableOk =
+            match findById "vote3" box3, findById "main3" box3 with
+            | Some v, Some m ->
+                sprintf "vote.w=%.1f main.w=%.1f main.h=%.1f" v.width m.width m.height,
+                v.width >= 17.5 && m.width >= 260.0 && m.height < 42.0
+            | _ -> "missing", false
+
+        // 4. white-space: pre/nowrap stays unbroken across inline siblings; normal->nowrap still wraps; flex coalesces comment-split text
+        let css4 = """
+            body { margin: 0; font-size: 14px; line-height: 20px; }
+            #pre4 { white-space: pre; width: 110px; margin: 0; line-height: 20px; }
+            #nw4 { white-space: nowrap; width: 110px; line-height: 20px; }
+            #ico4 { display: inline-block; width: 16px; height: 16px; }
+            #mixed4 { width: 110px; line-height: 20px; }
+            #spanNw4 { white-space: nowrap; }
+            #btn4 { display: flex; align-items: center; gap: 40px; padding: 0; border: 0; width: 250px; }
+            #svg4 { width: 12px; height: 12px; flex-shrink: 0; }
+        """
+        let html4 =
+            """<html><body>
+                <pre id="pre4"><code><span>flex flex-col</span><!-- --> <span>rounded-2xl</span></code></pre>
+                <div id="nw4"><span id="ico4"></span><span>Your Privacy Choices</span></div>
+                <div id="mixed4"><span>AlphaBravo</span> <span id="spanNw4">WideTokenValue</span></div>
+                <button id="btn4">v<!-- -->4.3<svg id="svg4" width="12" height="12"></svg></button>
+            </body></html>"""
+        let box4 = layoutHtml 390.0 400.0 css4 html4
+        let inlineFlexDiag, inlineFlexOk =
+            match findById "pre4" box4, findById "nw4" box4, findById "mixed4" box4, findById "svg4" box4 with
+            | Some pre, Some nw, Some mx, Some svg ->
+                let preSingleLine = pre.height < 26.0
+                let nwSingleLine = nw.height < 26.0
+                let mixedWrapped = mx.height >= 36.0
+                let coalesced = svg.x >= 45.0 && svg.x < 85.0
+                sprintf "preH=%.1f nwH=%.1f mxH=%.1f svgX=%.1f" pre.height nw.height mx.height svg.x,
+                preSingleLine && nwSingleLine && mixedWrapped && coalesced
+            | _ -> "missing", false
+
+        let ok = sbOk && marginOk && tableOk && inlineFlexOk
+        ok, sprintf "scrollbar=%b(%s) margin=%b(%s) table=%b(%s) inlineFlex=%b(%s)"
+            sbOk sbDiag marginOk marginDiag tableOk tableDiag inlineFlexOk inlineFlexDiag
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -13425,6 +13535,7 @@ let runAll () =
     testBatch30CompatParity()
     testBatch31CompatParity()
     testBatch32CompatParity()
+    testBatch33CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

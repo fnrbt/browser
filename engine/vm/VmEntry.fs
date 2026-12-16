@@ -1732,6 +1732,7 @@ let documentMain (iterations: int) : int64 =
                     let diagnostics = DocumentRuntime.query (fun w -> w.Byte 201) (fun r -> r.Byte())
                     if diagnostics &&& 2 <> 0 then doc.CaptureScrollbar <- Some DocumentRuntime.captureScrollbar
                     doc.ProfileSelectors <- diagnostics &&& 4 <> 0
+                    doc.OverlayScrollbars <- diagnostics &&& 8 <> 0
                     if diagnostics &&& 1 <> 0 then
                         doc.TraceLayout <- Some (fun msg ->
                             DocumentRuntime.query (fun w -> w.Byte 202; Browser.VmWire.writeString w msg) (fun r -> r.Byte() |> ignore))
@@ -1800,9 +1801,11 @@ let documentMain (iterations: int) : int64 =
                         | Some root ->
                             let html, _ = DocumentRuntime.canvasBox root
                             let width =
-                                match html.style.OverflowY with
-                                | Some Style.Hidden | Some Style.Clip -> 0.0
-                                | _ -> html.style.ScrollbarWidth
+                                if doc.OverlayScrollbars then 0.0
+                                else
+                                    match html.style.OverflowY with
+                                    | Some Style.Hidden | Some Style.Clip -> 0.0
+                                    | _ -> html.style.ScrollbarWidth
                             width, html.style.ScrollbarColor
                         | None -> 0.0, None
                     Browser.VmWire.writeFloat output rootScrollbarWidth

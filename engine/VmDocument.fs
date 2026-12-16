@@ -160,6 +160,7 @@ type Document = {
     mutable LastStyleRead: StyleReadEntry option
     mutable TraceLayout: (string -> unit) option
     mutable ProfileSelectors: bool
+    mutable OverlayScrollbars: bool
     mutable CaptureScrollbar: (IncrementalLayout.MLayoutBox -> IncrementalLayout.MLayoutBox -> Dictionary<int,int> -> unit) option
     mutable LastLayoutChange: string
     mutable ViewWidth: float
@@ -1179,6 +1180,7 @@ let create (host: Host) url html : Result<Document, string> =
         PaintOrder = None
         TraceLayout = None; LastLayoutChange = "open"
         ProfileSelectors = false
+        OverlayScrollbars = false
         CaptureScrollbar = None
         InnerScroll = Map.empty
         ClientBoxes = None; SvgScenes = Dictionary()
@@ -1771,7 +1773,7 @@ let private layoutForCore reason (doc: Document) width height =
                 let (first, firstCache, _, _), firstContents = runLayout None probePass width fallbackProbeCache fallbackProbeContents
                 noteUnsafe ()
                 let html, rootCanScroll, stable, firstBottom = checkScrollbarState first
-                if rootCanScroll && not stable && html.style.ScrollbarWidth > 0.0 &&
+                if not doc.OverlayScrollbars && rootCanScroll && not stable && html.style.ScrollbarWidth > 0.0 &&
                    width > html.style.ScrollbarWidth && firstBottom > height then
                     match doc.CaptureScrollbar, attemptedNarrow with
                     | None, Some (nb, nc, ncontents, sw, nbottom) when sw = html.style.ScrollbarWidth ->

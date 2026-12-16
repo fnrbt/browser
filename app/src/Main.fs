@@ -405,6 +405,8 @@ let main argv =
     // image's validation, the window), which it then overlaps: starting a worker takes about two
     // seconds, most of a VM tab's open at launch.
     let keepSpare = argv.Length = 0 || argv.[0] = "--browse" || not (argv.[0].StartsWith "--")
+    if argv.Length > 0 && argv.[0] = "--browse" && System.String.IsNullOrEmpty(System.Environment.GetEnvironmentVariable "BROWSER_OVERLAY_SCROLLBARS") then
+        System.Environment.SetEnvironmentVariable("BROWSER_OVERLAY_SCROLLBARS", "1")
     if keepSpare then App.EngineVm.startSpareWorker ()
     if argv.Length > 0 && (argv.[0] = "--engine-document-worker" || argv.[0] = "--engine-script-worker") then
         if argv.Length <> 3 then

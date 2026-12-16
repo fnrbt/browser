@@ -1786,6 +1786,10 @@ let buildLineBoxesWithFloatsAndLast
                     | None -> 0.0
                 else 0.0
 
+            let itemNoWrap =
+                match child.style.WhiteSpace with
+                | Some "pre" | Some "nowrap" -> true
+                | _ -> false
             if child.tag = "br" then
                 // Forced line break. An otherwise-empty <br> line still reserves a
                 // line-height's worth of space (BrAscent/BrDefaultHeight).
@@ -1800,7 +1804,7 @@ let buildLineBoxesWithFloatsAndLast
                 // Whitespace-only text node that collapsed to zero width: keep it as a
                 // zero-width signal node so it survives relayout, and record the space.
                 let signalBox = TextRun (" ", child.style, 0.0, 0.0, childBaseline, child.nodeId, PositionedText)
-                Some { TextLayout.breakItem 0.0 0.0 0.0 signalBox with IsSignal = true; LeadingSpace = leadingSpace }
+                Some { TextLayout.breakItem 0.0 0.0 0.0 signalBox with IsSignal = true; NoWrap = itemNoWrap; LeadingSpace = leadingSpace }
             else
                 let textContent = child.text |> Option.defaultValue "" |> TextLayout.stripSoftHyphens
                 let inlineBox =
@@ -1827,7 +1831,7 @@ let buildLineBoxesWithFloatsAndLast
                        StrutAbove = strutAbove; StrutBelow = strutBelow
                        TopAlignedHeight = topAligned; BottomAlignedHeight = bottomAligned
                        LeadingSpace = leadingSpace; TrailingSpace = trailingSpace
-                       IsSignal = false; IsOutOfFlow = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
+                       IsSignal = false; IsOutOfFlow = false; IsBr = false; NoWrap = itemNoWrap; BrAscent = 0.0; BrDefaultHeight = 0.0
                        BreakSuffixWidth = breakSuffix |> Option.map snd |> Option.defaultValue 0.0
                        BreakSuffixPayload = breakSuffix |> Option.map fst
                        Payload = inlineBox })
@@ -4237,29 +4241,48 @@ let rec private layoutNodeInContext canonical projection
                         indexedAll
                         |> List.filter (fun (_, c) ->
                             c.style.Position = Absolute || c.style.Position = Fixed)
+                    // Filter display:none, comments, and out-of-flow boxes before coalescing
+                    // contiguous text nodes so comment-separated DOM text (e.g. `v<!-- -->4.3`)
+                    // forms a single anonymous flex item rather than receiving `gap` between pieces.
+                    let candidateInFlow =
+                        indexedAll
+                        |> List.filter (fun (_, c) ->
+                            c.style.Display <> DisplayNone
+                            && c.tag <> "comment"
+                            && not (c.style.Position = Absolute || c.style.Position = Fixed))
+                    let coalescedIndexed = ResizeArray<int * MLayoutBox>()
+                    let textRun = ResizeArray<int * MLayoutBox>()
+                    let flushTextRun () =
+                        if textRun.Count = 1 then
+                            let (domIdx, box) = textRun.[0]
+                            if not (isWhitespaceOnly box) then coalescedIndexed.Add((domIdx, box))
+                        elif textRun.Count > 1 then
+                            let sb = System.Text.StringBuilder()
+                            for (_, b) in textRun do
+                                sb.Append(b.text |> Option.defaultValue "") |> ignore
+                            let (firstIdx, firstBox) = textRun.[0]
+                            let merged = { firstBox with text = Some (sb.ToString()) }
+                            if not (isWhitespaceOnly merged) then
+                                coalescedIndexed.Add((firstIdx, remeasureTextBox merged childAvailWidth))
+                        textRun.Clear()
+                    for (i, c) in candidateInFlow do
+                        if c.tag = "text" then textRun.Add((i, c))
+                        else
+                            flushTextRun ()
+                            coalescedIndexed.Add((i, c))
+                    flushTextRun ()
                     let inFlowDomIndex = System.Collections.Generic.Dictionary<int, int>()
                     let inFlowAnonIndices = ResizeArray<int>()
-                    for (i, c) in indexedAll do
-                        if not (c.style.Position = Absolute || c.style.Position = Fixed)
-                           && not (isWhitespaceOnly c) && c.style.Display <> DisplayNone && c.tag <> "comment" then
-                            if c.nodeId > 0 then
-                                if not (inFlowDomIndex.ContainsKey c.nodeId) then inFlowDomIndex.[c.nodeId] <- i
-                            else
-                                inFlowAnonIndices.Add(i)
+                    for (i, c) in coalescedIndexed do
+                        if c.nodeId > 0 then
+                            if not (inFlowDomIndex.ContainsKey c.nodeId) then inFlowDomIndex.[c.nodeId] <- i
+                        else
+                            inFlowAnonIndices.Add(i)
                     let childList =
-                        allChildBoxes
-                        |> List.filter (fun c -> not (isWhitespaceOnly c))
-                        // display:none children are not flex items. They can still reach
-                        // here as zero-size boxes; counting them (even at width 0) adds a
-                        // phantom item that justify-content distributes space around —
-                        // e.g. a hidden mobile-nav <details> stealing the flush-right slot
-                        // and shoving the real nav list to the middle.
-                        |> List.filter (fun c -> c.style.Display <> DisplayNone)
-                        // Comments are not boxes, so not flex items either (they took gap space).
-                        |> List.filter (fun c -> c.tag <> "comment")
-                        |> List.filter (fun c ->
-                            not (c.style.Position = Absolute || c.style.Position = Fixed))
-                        |> List.sortBy (fun c -> c.style.Order |> Option.defaultValue 0)
+                        coalescedIndexed
+                        |> Seq.map snd
+                        |> Seq.sortBy (fun c -> c.style.Order |> Option.defaultValue 0)
+                        |> List.ofSeq
                     // CSS Flexbox 9.4 / 9.8: in a column, an auto-width item that is not
                     // stretched (align-self center / start / end / baseline) is sized
                     // fit-content, min(max-content, available), then aligned. Laid out at the
@@ -5763,7 +5786,13 @@ let rec private layoutNodeInContext canonical projection
                                 else box.width
                         | children ->
                             let pad = box.style.BoxModel.Padding
-                            let childMax = children |> List.map cellMinContentWidth |> List.fold max 0.0
+                            let childMax =
+                                children
+                                |> List.map (fun c ->
+                                    if c.style.Position = Absolute || c.style.Position = Fixed then 0.0
+                                    elif isInlineLevel c then cellMinContentWidth c
+                                    else cellMinContentWidth c + c.style.BoxModel.Margin.Left + c.style.BoxModel.Margin.Right)
+                                |> List.fold max 0.0
                             let ownW =
                                 match absoluteStyleWidth box with
                                 | Some w ->
@@ -5798,8 +5827,26 @@ let rec private layoutNodeInContext canonical projection
                                     let childSum = cellInlineMaxContent true children
                                     childSum + pad.Left + pad.Right
                                 else
-                                    // Block children: max-content is max (stacking vertically)
-                                    let childMax = children |> List.map cellMaxContentWidth |> List.fold max 0.0
+                                    // Mixed block + inline children: mirror relayoutMixedChildren
+                                    // by summing each contiguous inline run and folding max across
+                                    // runs and in-flow block/float children (+ horizontal margins).
+                                    let mutable childMax = 0.0
+                                    let inlineRun = ResizeArray<MLayoutBox>()
+                                    let flushInline () =
+                                        if inlineRun |> Seq.exists (fun c -> not (isWhitespaceOnly c)) then
+                                            childMax <- max childMax (cellInlineMaxContent true (List.ofSeq inlineRun))
+                                        inlineRun.Clear()
+                                    for c in children do
+                                        if isWhitespaceOnly c then
+                                            if inlineRun.Count > 0 then inlineRun.Add(c)
+                                        elif c.style.Position = Absolute || c.style.Position = Fixed then
+                                            flushInline ()
+                                        elif isInlineLevel c && c.style.Float = FloatNone then
+                                            inlineRun.Add(c)
+                                        else
+                                            flushInline ()
+                                            childMax <- max childMax (cellMaxContentWidth c + c.style.BoxModel.Margin.Left + c.style.BoxModel.Margin.Right)
+                                    flushInline ()
                                     childMax + pad.Left + pad.Right
                             else
                                 let childSum = cellInlineMaxContent false children
@@ -5962,6 +6009,22 @@ let rec private layoutNodeInContext canonical projection
                                 let (newChildren, newHeight) = relayoutMixedChildren cell.style true cell.children contentWidth cellPad
                                 { cell with width = newWidth; children = newChildren; height = newHeight }
 
+                    let cellMinCssWidth (cell: MLayoutBox) : float =
+                        match cell.style.BoxModel.MinWidth with
+                        | Some mw ->
+                            let bm = cell.style.BoxModel
+                            match bm.BoxSizing with
+                            | BoxModel.BorderBox -> mw
+                            | BoxModel.ContentBox -> mw + bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width
+                        | None -> 0.0
+
+                    let cellRequiredWidth measureContent (cell: MLayoutBox) : float =
+                        let baseW =
+                            match absoluteStyleWidth cell with
+                            | Some cssW -> max cssW (measureContent cell)
+                            | None -> measureContent cell
+                        max baseW (cellMinCssWidth cell)
+
                     // Calculate column widths
                     let columnWidths =
                         if numCols = 0 then [||]
@@ -5982,12 +6045,9 @@ let rec private layoutNodeInContext canonical projection
                                         for rowIdx in 0 .. numRows - 1 do
                                             match grid.[rowIdx, col] with
                                             | Some (cell, 1, _, _, originCol) when originCol = col ->
-                                                // Per CSS Tables: width on a cell is a minimum — column
+                                                // Per CSS Tables: width/min-width on a cell is a minimum — column
                                                 // must expand if content is wider
-                                                let w = match absoluteStyleWidth cell with
-                                                        | Some cssW -> max cssW (cellMaxContentWidth cell)
-                                                        | None -> cellMaxContentWidth cell
-                                                maxW <- max maxW w
+                                                maxW <- max maxW (cellRequiredWidth cellMaxContentWidth cell)
                                             | _ -> ()
                                         // A <col> width is an additional preferred/minimum width hint.
                                         match colWidthAt col with Some cw -> max maxW cw | None -> maxW)
@@ -6001,10 +6061,7 @@ let rec private layoutNodeInContext canonical projection
                                         | Some (cell, colspan, _, originRow, originCol)
                                                 when colspan > 1 && originRow = rowIdx && originCol = col ->
                                             let endCol = min (col + colspan) numCols
-                                            let required =
-                                                match absoluteStyleWidth cell with
-                                                | Some cssW -> max cssW (cellMaxContentWidth cell)
-                                                | None -> cellMaxContentWidth cell
+                                            let required = cellRequiredWidth cellMaxContentWidth cell
                                             let spacingInside = borderSpacing * float (max 0 (endCol - col - 1))
                                             let mutable curSum = spacingInside
                                             for c in col .. endCol - 1 do curSum <- curSum + widths.[c]
@@ -6026,10 +6083,7 @@ let rec private layoutNodeInContext canonical projection
                                     for rowIdx in 0 .. numRows - 1 do
                                         match grid.[rowIdx, col] with
                                         | Some (cell, 1, _, _, originCol) when originCol = col ->
-                                            let w = match absoluteStyleWidth cell with
-                                                    | Some cssW -> max cssW (cellMinContentWidth cell)
-                                                    | None -> cellMinContentWidth cell
-                                            maxW <- max maxW w
+                                            maxW <- max maxW (cellRequiredWidth cellMinContentWidth cell)
                                         | _ -> ()
                                     maxW)
                                 for rowIdx in 0 .. numRows - 1 do
@@ -6038,10 +6092,7 @@ let rec private layoutNodeInContext canonical projection
                                         | Some (cell, colspan, _, originRow, originCol)
                                                 when colspan > 1 && originRow = rowIdx && originCol = col ->
                                             let endCol = min (col + colspan) numCols
-                                            let required =
-                                                match absoluteStyleWidth cell with
-                                                | Some cssW -> max cssW (cellMinContentWidth cell)
-                                                | None -> cellMinContentWidth cell
+                                            let required = cellRequiredWidth cellMinContentWidth cell
                                             let spacingInside = borderSpacing * float (max 0 (endCol - col - 1))
                                             let mutable curSum = spacingInside
                                             for c in col .. endCol - 1 do curSum <- curSum + widths.[c]
@@ -7118,7 +7169,7 @@ let rec private layoutNodeInContext canonical projection
                                         // The first child's top margin collapses with the parent's
                                         // and transfers OUT onto the parent's own outer top margin,
                                         // so the parent positions by max(own, child) — not 0.
-                                        outerMarginTop <- collapseMargins style.BoxModel.Margin.Top childTopMargin
+                                        outerMarginTop <- collapseMargins outerMarginTop childTopMargin
                                         0.0
                                     elif isFirstChild then
                                         childTopMargin  // First child but parent has padding/border
@@ -7239,15 +7290,19 @@ let rec private layoutNodeInContext canonical projection
                                 positionedItems.Add(finalChild)
 
                                 y <- y + finalChild.height
-                                let pendingBottomMargin =
-                                    if childSelfCollapses then
-                                        if isFirstChild && parentCollapsesTop then childTopMargin
-                                        else collapsedMargin
-                                    else childBottomMargin
-                                prevMarginBottom <- pendingBottomMargin
-                                y <- y + (if childSelfCollapses && not (isFirstChild && parentCollapsesTop) then 0.0 else pendingBottomMargin)
+                                if childSelfCollapses && isFirstChild && parentCollapsesTop then
+                                    // Empty self-collapsing leading child already collapsed its margins into
+                                    // outerMarginTop; keep y unchanged and keep isFirstChild = true so the next
+                                    // sibling also collapses with the parent's top margin (CSS 2.1 §8.3.1).
+                                    prevMarginBottom <- 0.0
+                                else
+                                    let pendingBottomMargin =
+                                        if childSelfCollapses then collapsedMargin
+                                        else childBottomMargin
+                                    prevMarginBottom <- pendingBottomMargin
+                                    y <- y + (if childSelfCollapses then 0.0 else pendingBottomMargin)
+                                    isFirstChild <- false
                                 maxWidth <- max maxWidth (childBox.width + childMargin.Left + childMargin.Right)
-                                isFirstChild <- false
 
                         // Handle bottom margin collapse: if parent can collapse with last child,
                         // remove the last child's bottom margin from container height. This must

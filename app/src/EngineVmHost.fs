@@ -909,7 +909,9 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
         | 201 ->
             let trace = if String.IsNullOrEmpty layoutTracePath then 0 else 1
             let flags = if String.IsNullOrEmpty scrollbarProfilePath then trace else trace ||| 2
-            writer.Byte (if trace <> 0 && Environment.GetEnvironmentVariable "BROWSER_VM_SELECTOR_PROFILE" = "1" then flags ||| 4 else flags)
+            let flags = if trace <> 0 && Environment.GetEnvironmentVariable "BROWSER_VM_SELECTOR_PROFILE" = "1" then flags ||| 4 else flags
+            let flags = if Environment.GetEnvironmentVariable "BROWSER_OVERLAY_SCROLLBARS" = "1" then flags ||| 8 else flags
+            writer.Byte flags
         | 203 ->
             if not (String.IsNullOrEmpty scrollbarProfilePath) then
                 System.IO.File.WriteAllBytes(scrollbarProfilePath, bytes)
