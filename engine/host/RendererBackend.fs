@@ -1071,6 +1071,9 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
         | SaveLayerWithFilters(_x, _y, _w, _h, filters) ->
             push (FilterGroup (List.map toFilter filters, cmds))
 
+        | ApplyBackdropFilter(x, y, w, h, radius, filters) ->
+            emit (Rbt.Renderer.Cmd.BackdropFilter(gradientFillPath x y w h radius, R.NonZero, List.map toFilter filters, []))
+
         | SaveLayerWithBlur blurRadius ->
             push (FilterGroup ([ R.Blur (int blurRadius) ], cmds))
 

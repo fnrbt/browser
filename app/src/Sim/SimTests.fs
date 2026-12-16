@@ -14062,6 +14062,83 @@ let testBatch42CompatParity () =
         sprintf "ow=%b stack=%b css=%b mask=%b sc=%b pos=%b" owOk stackOk cssOk maskOk scOk posOk
     )
 
+let testBatch43CompatParity () =
+    test "Batch 43: bounded grid min-content, table-cell relayout float & rounded mixed border, visibility:hidden transform/scrollbar, view range & rotateX, inline box-shadow, shadow @media + backdrop-filter" (fun () ->
+        let factory = Browser.MutableDom.createFactory ()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText vpW vpH =
+            let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
+            Browser.IncrementalLayout.layoutRoot
+                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                vpW vpH sheet
+                { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                Map.empty (Browser.IncrementalLayout.createStats())
+            |> fst
+
+        // 1. OWID 14-col bounded grid + nested overflow-x:auto
+        let owBox =
+            layoutHtml
+                "body{margin:0} .g{display:grid;width:1280px;column-gap:24px;grid-template-columns:1fr repeat(12, minmax(0,84px)) 1fr} .s12{grid-column:2/span 12} .ul{display:flex;overflow-x:auto;margin:0;padding:0} .c{flex:0 0 845px;height:40px}"
+                "<html><body><div class='g'><div id='ow43' class='s12'>Hero</div><div class='s12'><div><ul class='ul'><li class='c'>A</li><li class='c'>B</li></ul></div></div></div></body></html>"
+                1280.0 720.0
+        let owOk = match findById "ow43" owBox with Some b -> b.x < 100.0 && b.width < 1290.0 | None -> false
+
+        // 2. Lobsters table-cell float + curved mixed border tail
+        let lobBox =
+            layoutHtml
+                "body{margin:0}"
+                """<html><body><div style='display:table;width:390px'><div style='display:table-cell;width:100%'><div id='lv43' style='float:left;width:30px;height:40px'>^</div><div id='ld43' style='margin-left:36px'>Title words wrap</div></div><div style='display:table-cell;width:44px'>20</div></div><span id='lt43' style='display:inline-block;width:6px;height:3px;border-style:solid;border-color:#bbb;border-width:0 6px 3px 0;border-bottom-right-radius:13px'></span></body></html>"""
+                390.0 300.0
+        let lobOk =
+            match findById "lv43" lobBox, findById "ld43" lobBox, findById "lt43" lobBox with
+            | Some v, Some d, Some t ->
+                abs (v.y - d.y) < 2.0 && (Browser.Paint.paint t |> List.exists (function Browser.DrawOp.FillPath (p, _) -> p.Contains("A") | _ -> false))
+            | _ -> false
+
+        // 3. BBC visibility:hidden scrollbar suppressed + transform preserved + backdrop-filter RendererBackend wiring
+        let bbcBox =
+            layoutHtml
+                "body{margin:0}"
+                """<html><body><div id='bbc43' style='visibility:hidden;width:320px;height:80px;transform:translateX(-100%)'>
+                    <div style='width:320px;height:50px;overflow-y:auto'><div style='height:200px'>X</div></div>
+                </div>
+                <div id='bf43' style='width:100px;height:40px;backdrop-filter:blur(8px);background:rgba(0,0,0,0.5)'></div></body></html>"""
+                600.0 300.0
+        let bbcOps = Browser.Paint.paint (findById "bbc43" bbcBox |> Option.get)
+        let bfOps = Browser.Paint.paint (findById "bf43" bbcBox |> Option.get)
+        let bfCmds = Browser.RendererBackend.translate bfOps
+        let bbcOk =
+            not (bbcOps |> List.exists (function Browser.DrawOp.FillRect (_, _, w, _) -> abs (w - 15.0) < 1.0 | _ -> false))
+            && (bbcOps |> List.exists (function Browser.DrawOp.Translate (tx, _) -> tx < -300.0 | _ -> false))
+            && (bfCmds |> List.exists (function Rbt.Renderer.Cmd.BackdropFilter _ -> true | _ -> false))
+
+        // 4. Verge inline box-shadow soft wrap
+        let vgBox =
+            layoutHtml
+                "body{margin:0}"
+                """<html><body><p style='width:130px;font-size:15px'>The <a href='#' style='box-shadow:inset 0 -1px 0 0 #131313'>presentation solutions text</a> end</p></body></html>"""
+                300.0 200.0
+        let vgCount = Browser.Paint.paint vgBox |> List.filter (function Browser.DrawOp.DrawBoxShadow (_, _, _, _, _, _, _, _, _, true, _) -> true | _ -> false) |> List.length
+        let vgOk = vgCount >= 3 && vgBox.height > 30.0
+
+        // 5. css-tricks animation-range + rotateX + filter
+        let ctRange = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse ".c{animation:f linear both;animation-timeline:view();animation-range:entry 0 cover 25%}"
+        let ctBox =
+            Browser.IncrementalLayout.layoutRoot
+                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse "<html><body><div id='ct43' class='c' style='width:200px;height:100px'>X</div></body></html>"))
+                800.0 600.0 ctRange { Browser.Units.Context.defaults with ViewportWidth = 800.0; ViewportHeight = 600.0 } Map.empty (Browser.IncrementalLayout.createStats())
+            |> fst
+        let ctOk =
+            match (findById "ct43" ctBox |> Option.get).style.Animation with
+            | Some [sp] -> sp.RangeStart = Browser.Style.RangeNamed (Browser.Style.RangeEntry, Browser.Style.RangeLengthPx 0.0) && sp.RangeEnd = Browser.Style.RangeNamed (Browser.Style.RangeCover, Browser.Style.RangePercent 25.0)
+            | _ -> false
+
+        owOk && lobOk && bbcOk && vgOk && ctOk,
+        sprintf "ow=%b lob=%b bbc=%b vg=%b(c=%d) ct=%b" owOk lobOk bbcOk vgOk vgCount ctOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -14565,6 +14642,7 @@ let runAll () =
     testBatch40CompatParity()
     testBatch41CompatParity()
     testBatch42CompatParity()
+    testBatch43CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

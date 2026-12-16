@@ -503,6 +503,8 @@ let rec private writeOp (writer: Writer) imageHandle op =
         tag 46; f x; f y; f w; f h; f angle; f atX; f atY; writeStops writer stops; writeRadius writer radius; writeBool writer repeating
     | SaveLayerWithFilters(x, y, w, h, filters) ->
         tag 47; f x; f y; f w; f h; writeList writer (writeFilter writer) filters
+    | ApplyBackdropFilter(x, y, w, h, radius, filters) ->
+        tag 57; f x; f y; f w; f h; writeRadius writer radius; writeList writer (writeFilter writer) filters
     | SaveLayerWithBlur radius -> tag 48; f radius
     | FillPathWithPattern(path, rule, ops, width, height) ->
         tag 49; s path; writeRule writer rule; writeList writer (writeOp writer imageHandle) ops; f width; f height
@@ -593,6 +595,7 @@ let rec private readOp reader resolveImage depth =
     | 45 -> FillRadialGradient(f (), f (), f (), f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
     | 46 -> FillConicGradient(f (), f (), f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
     | 47 -> SaveLayerWithFilters(f (), f (), f (), f (), readList reader 9 (fun () -> readFilter reader))
+    | 57 -> ApplyBackdropFilter(f (), f (), f (), f (), readRadius reader, readList reader 9 (fun () -> readFilter reader))
     | 48 -> SaveLayerWithBlur(f ())
     | 49 ->
         if depth >= 128 then failwith "Wire pattern nesting limit exceeded"
