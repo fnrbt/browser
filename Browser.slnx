@@ -1,6 +1,5 @@
 <Solution>
   <Project Path="app/QuoteRuntime/Browser.QuoteRuntime.fsproj" />
-  <Project Path="html-engine/Rbt.Html.Engine.fsproj" />
   <Project Path="engine/Engine.fsproj" />
   <Project Path="engine/host/Engine.Host.fsproj" />
 </Solution>

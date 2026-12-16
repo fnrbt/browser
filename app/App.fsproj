@@ -194,7 +194,8 @@
           DependsOnTargets="BuildEngineCompiler"
           Inputs="@(EngineSnapshotInputs)" Outputs="$(OutDir)js-runtime-blv4.fsharp+javascript.snap">
     <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(TargetPath)&quot; --build-engine-snapshot &quot;$(EngineCompilerDll)&quot; &quot;$(MSBuildProjectDirectory)/..&quot;"
-          WorkingDirectory="$(OutDir)" IgnoreStandardErrorWarningFormat="true" />
+          WorkingDirectory="$(OutDir)" IgnoreStandardErrorWarningFormat="true"
+          EnvironmentVariables="RbtHtmlEngineDir=$(RbtHtmlEngineDir)" />
   </Target>
   <Target Name="CollectRuntimeSnapshotInputs">
     <ItemGroup>
