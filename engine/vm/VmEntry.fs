@@ -787,7 +787,10 @@ module private DocumentRuntime =
                     Paint.selectionTextOffsets <- Map.empty
                     Paint.topLayer <- topLayer
                     Paint.styleOverrides <- animOverrides
-                    let result = bgOps @ Paint.paintWithStacking (VmDocument.stackingFor doc root) root
+                    let stacking =
+                        if animOverrides.IsEmpty then VmDocument.stackingFor doc root
+                        else IncrementalLayout.stackingPlanWithOverrides animOverrides root
+                    let result = bgOps @ Paint.paintWithStacking stacking root
                     scrollDepBg <- scrollDepBg || Paint.usedScrollDependentBackground
                     result
                 finally

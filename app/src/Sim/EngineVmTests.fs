@@ -1892,7 +1892,7 @@ let runDomBindings () =
             var ev2 = new StorageEvent('storage', { key: 'k', oldValue: 'a', newValue: 'b', url: 'https://example.test/' });
             return [ev instanceof Event, ev instanceof StorageEvent, ev2.key, ev2.oldValue, ev2.newValue, ev2.url,
                     ev.key, typeof IDBIndex, typeof IDBIndex.prototype.get, ({}) instanceof IDBIndex].join('|'); });
-        t('Request prototype accessors and SVG subclasses', 'function|https://example.test/r|POST|function|object|same-origin|false|false|TypeError|true|true|true|true|true|false|false', function () {
+        t('Request prototype accessors and SVG subclasses', 'function|https://example.test/r|POST|function|object|same-origin|false|false|TypeError|true|true|true|true|true|false|false|0|0|0|0|function|function|function', function () {
             var r = new Request('https://example.test/r', { method: 'POST' });
             var desc = Object.getOwnPropertyDescriptor(Request.prototype, 'url');
             var ownUrl = Object.prototype.hasOwnProperty.call(r, 'url');
@@ -1902,11 +1902,14 @@ let runDomBindings () =
             var svga = document.createElementNS('http://www.w3.org/2000/svg', 'a');
             var div = document.createElement('div');
             var popoverMatch = div.matches(':popover-open');
+            var rect = svg.createSVGRect();
             return [typeof (desc && desc.get), r.url, r.method, typeof (r.headers && r.headers.get), typeof r.body,
                     r.credentials, r.bodyUsed, ownUrl, badThrow,
                     svg instanceof SVGSVGElement, svg instanceof SVGGraphicsElement,
                     svga instanceof SVGAElement, svga instanceof SVGGraphicsElement, svga instanceof SVGElement,
-                    div instanceof SVGElement, popoverMatch].join('|'); });
+                    div instanceof SVGElement, popoverMatch,
+                    rect.x, rect.y, rect.width, rect.height,
+                    typeof svg.createSVGPoint, typeof svg.createSVGMatrix, typeof svg.createSVGNumber].join('|'); });
         t('Performance interfaces and link.relList.supports', 'true|function|true|number|function|function|function|true|false', function () {
             var link = document.createElement('link');
             return [performance instanceof Performance,

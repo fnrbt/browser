@@ -13678,12 +13678,13 @@ let private testBatch39CompatParity () =
             else b.children |> List.tryPick (findById idVal)
         let layoutHtml cssText htmlText vpW vpH =
             let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
-            Browser.IncrementalLayout.layoutRoot
-                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
-                vpW vpH sheet
-                { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                Map.empty (Browser.IncrementalLayout.createStats())
-            |> fst
+            let (b, _, _, _) =
+                Browser.IncrementalLayout.layoutRootOptimized
+                    (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                    vpW vpH sheet
+                    { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                    Map.empty (Browser.IncrementalLayout.createStats())
+            b
 
         // 1. :nth-child(1 of .card--event) + strict An+B (w3c.org header spacing)
         let boxNth =
@@ -13782,12 +13783,13 @@ let private testBatch40CompatParity () =
             else b.children |> List.tryPick (findById idVal)
         let layoutHtml cssText htmlText vpW vpH =
             let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
-            Browser.IncrementalLayout.layoutRoot
-                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
-                vpW vpH sheet
-                { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                Map.empty (Browser.IncrementalLayout.createStats())
-            |> fst
+            let (b, _, _, _) =
+                Browser.IncrementalLayout.layoutRootOptimized
+                    (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                    vpW vpH sheet
+                    { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                    Map.empty (Browser.IncrementalLayout.createStats())
+            b
 
         // 1. Mask shorthand center/contain on ::before + no ::after on <svg> (usa/390, techcrunch/390)
         let prevStore = Browser.ResourceStore.installed ()
@@ -13876,12 +13878,13 @@ let testBatch41CompatParity () =
             else b.children |> List.tryPick (findById idVal)
         let layoutHtml cssText htmlText vpW vpH =
             let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
-            Browser.IncrementalLayout.layoutRoot
-                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
-                vpW vpH sheet
-                { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                Map.empty (Browser.IncrementalLayout.createStats())
-            |> fst
+            let (b, _, _, _) =
+                Browser.IncrementalLayout.layoutRootOptimized
+                    (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                    vpW vpH sheet
+                    { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                    Map.empty (Browser.IncrementalLayout.createStats())
+            b
 
         // 1. 41A: Grandchild abspos inset:0 inside relative + padding-top ratio + non-replaced aspect-ratio width + auto <ratio>
         let boxAbs =
@@ -13977,12 +13980,13 @@ let testBatch42CompatParity () =
             else b.children |> List.tryPick (findById idVal)
         let layoutHtml cssText htmlText vpW vpH =
             let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
-            Browser.IncrementalLayout.layoutRoot
-                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
-                vpW vpH sheet
-                { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                Map.empty (Browser.IncrementalLayout.createStats())
-            |> fst
+            let (b, _, _, _) =
+                Browser.IncrementalLayout.layoutRootOptimized
+                    (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                    vpW vpH sheet
+                    { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                    Map.empty (Browser.IncrementalLayout.createStats())
+            b
 
         // 1. 42A+42B+42C+42D: overflow-wrap, stackingPlan z-index:auto lift, @page counter(page), font: 900
         let rec collectTexts (b: Browser.IncrementalLayout.MLayoutBox) =
@@ -14070,12 +14074,13 @@ let testBatch43CompatParity () =
             else b.children |> List.tryPick (findById idVal)
         let layoutHtml cssText htmlText vpW vpH =
             let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
-            Browser.IncrementalLayout.layoutRoot
-                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
-                vpW vpH sheet
-                { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                Map.empty (Browser.IncrementalLayout.createStats())
-            |> fst
+            let (b, _, _, _) =
+                Browser.IncrementalLayout.layoutRootOptimized
+                    (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                    vpW vpH sheet
+                    { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                    Map.empty (Browser.IncrementalLayout.createStats())
+            b
 
         // 1. OWID 14-col bounded grid + nested overflow-x:auto
         let owBox =
@@ -14147,12 +14152,13 @@ let testBatch44CompatParity () =
             else b.children |> List.tryPick (findById idVal)
         let layoutHtml cssText htmlText vpW vpH =
             let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
-            Browser.IncrementalLayout.layoutRoot
-                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
-                vpW vpH sheet
-                { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
-                Map.empty (Browser.IncrementalLayout.createStats())
-            |> fst
+            let (b, _, _, _) =
+                Browser.IncrementalLayout.layoutRootOptimized
+                    (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                    vpW vpH sheet
+                    { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                    Map.empty (Browser.IncrementalLayout.createStats())
+            b
 
         // 1. @supports Tailwind v4 + clip-path + translate calc(%) + relative colors
         let shopCss =
@@ -14189,6 +14195,66 @@ let testBatch44CompatParity () =
 
         supOk && trOk && cpOk && relOk && layoutOk && shadowOk,
         sprintf "sup=%b tr=%b cp=%b rel=%b layout=%b shadow=%b" supOk trOk cpOk relOk layoutOk shadowOk
+    )
+
+let testBatch45CompatParity () =
+    test "Batch 45: live stacking overrides, grid stretched input & letter-spacing min-content, inline space pseudo, U+2060 strip, nested @container, strong bolder" (fun () ->
+        let factory = Browser.MutableDom.createFactory ()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText vpW vpH =
+            let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
+            let (b, _, _, _) =
+                Browser.IncrementalLayout.layoutRootOptimized
+                    (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                    vpW vpH sheet
+                    { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                    Map.empty (Browser.IncrementalLayout.createStats())
+            b
+
+        // 1. stackingPlanWithOverrides fences animated Opacity/Transform
+        let wrapBox45 = layoutHtml "body{margin:0}" "<html><body><div id='w45'><div style='position:relative;width:20px;height:20px'>A</div></div></body></html>" 200.0 100.0
+        let w45 = findById "w45" wrapBox45 |> Option.get
+        let ov45 = Map.add w45.nodeId { w45.style with Opacity = Some 0.4; Transform = Some [ Browser.Style.RotateX 45.0 ] } Map.empty
+        let stackOk = (Browser.IncrementalLayout.stackingPlan wrapBox45).ContainsKey(wrapBox45 :> obj) && not ((Browser.IncrementalLayout.stackingPlanWithOverrides ov45 wrapBox45).ContainsKey(wrapBox45 :> obj))
+
+        // 2. repeat(2, 1fr) + stretched <input> + nowrap letter-spacing + ::after "\0020"
+        let lay45 =
+            layoutHtml
+                "body{margin:0} .g{display:grid;width:604px;grid-template-columns:repeat(2,1fr);gap:24px} .f{display:flex;width:200px} .ih{display:inline} .ih:has(+.ih):after{content:'\\0020'}"
+                "<html><body><div class='g'><div id='c1_45'>A B</div><div><div style='display:flex;flex-direction:column'><input type='email'></div></div></div><div class='f'><p id='p45' style='white-space:nowrap;letter-spacing:10px;margin:0'>ABCD</p><div style='width:300px;flex-shrink:0'>Y</div></div></body></html>"
+                700.0 300.0
+        let c1_45 = findById "c1_45" lay45 |> Option.get
+        let p45 = findById "p45" lay45 |> Option.get
+        let minContentOk = abs (c1_45.width - 290.0) < 2.0 && p45.width >= 45.0
+
+        // 3. inline ::after "\0020" adds gap + U+2060 strip & word measurement
+        let paintTextX (htmlText: string) (cssText: string) (needle: string) =
+            let b = layoutHtml cssText htmlText 400.0 100.0
+            Browser.Paint.paint b
+            |> List.pick (function
+                | Browser.DrawOp.DrawGlyphs (_, pos, _, _, _, _, t) when t.Contains(needle) && pos.Length > 0 -> Some (fst pos.[0])
+                | Browser.DrawOp.FillText (t, x, _) when t.Contains(needle) -> Some x
+                | _ -> None)
+        let xWithGap = paintTextX "<html><body><h2 class='ih'>model.</h2><p class='ih'>Grow</p></body></html>" ".ih{display:inline} .ih:has(+.ih):after{content:'\\0020'}" "Grow"
+        let xNoGap = paintTextX "<html><body><h2 class='ih'>model.</h2><p class='ih'>Grow</p></body></html>" ".ih{display:inline}" "Grow"
+        let pseudoOk = xWithGap > xNoGap + 1.0
+        let stripOk =
+            Browser.TextLayout.stripSoftHyphens "a\u2060\u200B\uFEFF\u00ADb" = "ab"
+            && abs ((Browser.TextLayout.measureWord { w45.style with LetterSpacing = Some -1.0 } "a\u2060b").Width
+                    - (Browser.TextLayout.measureWord { w45.style with LetterSpacing = Some -1.0 } "ab").Width) < 0.01
+
+        // 4. nested @container inside @media + strong bolder
+        let nestedCss = "@media (min-width: 768px) { @container c (max-width: 299px) { #t45 { display: none; } } }"
+        let nestedHtml = "<html><body><div style='container-type:inline-size;container-name:c;width:150px'><div id='t45'>H</div></div><div id='d45' style='font-weight:300'><strong>A</strong></div></body></html>"
+        let nc1280 = layoutHtml nestedCss nestedHtml 1280.0 720.0
+        let nc390 = layoutHtml nestedCss nestedHtml 390.0 720.0
+        let containerOk = (findById "t45" nc1280).IsNone && (findById "t45" nc390).IsSome
+        let strongOk = Browser.Fonts.styleWeight (((findById "d45" nc1280 |> Option.get).children |> List.head).style.FontWeight) = 400
+
+        stackOk && minContentOk && pseudoOk && stripOk && containerOk && strongOk,
+        sprintf "stack=%b minContent=%b pseudo=%b strip=%b container=%b strong=%b" stackOk minContentOk pseudoOk stripOk containerOk strongOk
     )
 
 let runAll () =
@@ -14696,6 +14762,7 @@ let runAll () =
     testBatch42CompatParity()
     testBatch43CompatParity()
     testBatch44CompatParity()
+    testBatch45CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

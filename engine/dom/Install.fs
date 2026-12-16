@@ -2406,7 +2406,32 @@ let private installIdbIndex (realm: Binding.Realm) =
 /// SVGSVGElement / SVGAElement -> SVGGraphicsElement so `instanceof` checks work for SVG tags.
 let private installSvgSubclasses (realm: Binding.Realm) =
     Binding.defineInterface realm "SVGGraphicsElement" (Some "SVGElement") 0 None |> ignore
-    Binding.defineInterface realm "SVGSVGElement" (Some "SVGGraphicsElement") 0 None |> ignore
+    let svgSvgProto = Binding.defineInterface realm "SVGSVGElement" (Some "SVGGraphicsElement") 0 None
+    Binding.operation0 realm svgSvgProto "createSVGRect" 0 (fun _ _ ->
+        let r = JsInterop.newObject ()
+        JsInterop.set r "x" (JsInterop.ofNumber 0.0)
+        JsInterop.set r "y" (JsInterop.ofNumber 0.0)
+        JsInterop.set r "width" (JsInterop.ofNumber 0.0)
+        JsInterop.set r "height" (JsInterop.ofNumber 0.0)
+        r)
+    Binding.operation0 realm svgSvgProto "createSVGPoint" 0 (fun _ _ ->
+        let p = JsInterop.newObject ()
+        JsInterop.set p "x" (JsInterop.ofNumber 0.0)
+        JsInterop.set p "y" (JsInterop.ofNumber 0.0)
+        p)
+    Binding.operation0 realm svgSvgProto "createSVGMatrix" 0 (fun _ _ ->
+        let m = JsInterop.newObject ()
+        JsInterop.set m "a" (JsInterop.ofNumber 1.0)
+        JsInterop.set m "b" (JsInterop.ofNumber 0.0)
+        JsInterop.set m "c" (JsInterop.ofNumber 0.0)
+        JsInterop.set m "d" (JsInterop.ofNumber 1.0)
+        JsInterop.set m "e" (JsInterop.ofNumber 0.0)
+        JsInterop.set m "f" (JsInterop.ofNumber 0.0)
+        m)
+    Binding.operation0 realm svgSvgProto "createSVGNumber" 0 (fun _ _ ->
+        let n = JsInterop.newObject ()
+        JsInterop.set n "value" (JsInterop.ofNumber 0.0)
+        n)
     Binding.defineInterface realm "SVGAElement" (Some "SVGGraphicsElement") 0 None |> ignore
     let svgAnimStrProto = Binding.defineInterface realm "SVGAnimatedString" None 0 None
     Binding.attribute realm svgAnimStrProto "baseVal"
