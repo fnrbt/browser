@@ -13969,6 +13969,99 @@ let testBatch41CompatParity () =
             absOk absDiag selOk triOk radOk tcOk tcDiag glueOk glueDiag
     )
 
+let testBatch42CompatParity () =
+    test "Batch 42: overflow-wrap multi-word/nowrap, stackingPlan z-auto lift, @media print counter(page), font:900, mask calc(100%-1rem), small-caps, 4-val bg-position %" (fun () ->
+        let factory = Browser.MutableDom.createFactory ()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText vpW vpH =
+            let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
+            Browser.IncrementalLayout.layoutRoot
+                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                vpW vpH sheet
+                { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                Map.empty (Browser.IncrementalLayout.createStats())
+            |> fst
+
+        // 1. 42A+42B+42C+42D: overflow-wrap, stackingPlan z-index:auto lift, @page counter(page), font: 900
+        let rec collectTexts (b: Browser.IncrementalLayout.MLayoutBox) =
+            [ if b.tag = "text" then yield (b.text |> Option.defaultValue "")
+              for c in b.children do yield! collectTexts c ]
+        let boxMain =
+            layoutHtml
+                """
+                body { margin: 0; }
+                @media print {
+                    @page :left { @bottom-left { content: counter(page); } }
+                    #toc42::after { content: 'LEAK'; }
+                }
+                #ok42 { font: 900 24px sans-serif; color: rgb(1, 2, 3); }
+                """
+                """<html><body>
+                    <div id="ow42a" style="width:220px;overflow-wrap:break-word;font-size:15px"><span>we are seeing so much successful hacking</span></div>
+                    <div id="ow42b" style="width:120px;word-wrap:break-word;white-space:nowrap">Version for Web Devs</div>
+                    <div id="hero42" style="position:relative"><div id="bg42" style="position:absolute;width:100px;height:100px"></div><div id="wrap42"><h1 id="h42" style="position:relative">Hi</h1></div></div>
+                    <a id="toc42" href="#x" style="display:inline-block">1</a><h1 id="ok42">HTML</h1>
+                </body></html>"""
+                300.0 400.0
+        let owOk =
+            match findById "ow42a" boxMain, findById "ow42b" boxMain with
+            | Some a, Some b ->
+                (collectTexts a |> List.contains "successful")
+                && (collectTexts b |> List.exists (fun t -> t.Contains("Version for Web Devs")))
+            | _ -> false
+        let stackOk =
+            let plan = Browser.IncrementalLayout.stackingPlan boxMain
+            if plan.ContainsKey(boxMain :> obj) then
+                let ids = plan.[boxMain :> obj] |> List.choose (fun sc -> Map.tryFind "id" sc.Box.attrs)
+                let idx t = ids |> List.tryFindIndex ((=) t)
+                match idx "bg42", idx "h42" with
+                | Some bi, Some hi -> bi < hi
+                | _ -> false
+            else false
+        let cssOk =
+            match findById "toc42" boxMain, findById "ok42" boxMain with
+            | Some toc, Some ok ->
+                (toc.children |> List.forall (fun c -> c.tag <> "pseudo"))
+                && ok.style.FontWeight = Browser.Style.Weight 900
+                && ok.style.Color = Browser.DrawOp.Color.rgb 1uy 2uy 3uy
+            | _ -> false
+
+        // 2. 42E: mask calc(100% - 1rem)
+        let prevStore = Browser.ResourceStore.installed ()
+        let store = Browser.ResourceStore.create ()
+        Browser.ResourceStore.deliverImage store "m42.svg"
+            (Browser.ResourceStore.Undecoded ("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='127' height='96' viewBox='0 0 127 96'><rect x='0' y='0' width='127' height='96' fill='white'/></svg>"))
+        Browser.ResourceStore.install store
+        let maskOk =
+            try
+                let bm = layoutHtml "body{margin:0} #m42{width:54px;height:60px;background:#333;mask:url(m42.svg) 50%/calc(100% - 1rem) no-repeat}" """<html><body><div id="m42"></div></body></html>""" 100.0 100.0
+                let mops = Browser.Paint.paint (findById "m42" bm |> Option.get)
+                mops |> List.exists (function
+                    | Browser.DrawOp.SaveMask inner -> inner |> List.exists (function Browser.DrawOp.Scale (sx, _) -> sx < 0.35 | _ -> false)
+                    | _ -> false)
+            finally
+                Browser.ResourceStore.install prevStore
+
+        // 3. 42F + 42G: small-caps + 4-value bg position %
+        let scBox = layoutHtml "body{margin:0}" """<html><body><p id="sc42" style="font-variant:small-caps;font-size:16px;background-position:left 100% top 100%">Hello</p></body></html>""" 200.0 100.0
+        let scSizes = Browser.Paint.paint scBox |> List.choose (function Browser.DrawOp.SetFont (_, sz, _, _) -> Some sz | _ -> None)
+        let scOk =
+            (scSizes |> List.exists (fun s -> abs (s - 16.0) < 0.1))
+            && (scSizes |> List.exists (fun s -> abs (s - 16.0 * Browser.TextMetrics.smallCapsScale) < 0.2))
+        let posOk =
+            match findById "sc42" scBox with
+            | Some p ->
+                match p.style.BackgroundPositionValues with
+                | [pv] -> abs (pv.X.Percent - 100.0) < 0.01 && abs (pv.Y.Percent - 100.0) < 0.01
+                | _ -> false
+            | None -> false
+
+        owOk && stackOk && cssOk && maskOk && scOk && posOk,
+        sprintf "ow=%b stack=%b css=%b mask=%b sc=%b pos=%b" owOk stackOk cssOk maskOk scOk posOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -14471,6 +14564,7 @@ let runAll () =
     testBatch39CompatParity()
     testBatch40CompatParity()
     testBatch41CompatParity()
+    testBatch42CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
