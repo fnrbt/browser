@@ -649,6 +649,20 @@ let private shapeInstanceKey (face: Face) (coordinate: float option) (rtl: bool)
         | None -> 0L
     (int64 face.Handle <<< 34) ||| instance ||| (if rtl then 1L else 0L)
 
+let private defaultShaperConfig : Rbt.Shaper.Shaper.ShaperConfig =
+    { Features = Some (Set.ofList [
+          Rbt.Shaper.OpenType.Types.Features.ccmp
+          Rbt.Shaper.OpenType.Types.Features.locl
+          Rbt.Shaper.OpenType.Types.Features.rlig
+          Rbt.Shaper.OpenType.Types.Features.liga
+          Rbt.Shaper.OpenType.Types.Features.clig
+          Rbt.Shaper.OpenType.Types.Features.calt
+          Rbt.Shaper.OpenType.Types.Features.kern
+          Rbt.Shaper.OpenType.Types.Features.mark
+          Rbt.Shaper.OpenType.Types.Features.mkmk ])
+      Language = None
+      Script = None }
+
 /// Shape `codepoints` (in logical order) in `face` at `weight`, in font units, cached per store
 /// by face, instance, direction and text.
 let private shapeUnits (store: Store) (face: Face) (weight: int) (rtl: bool) (codepoints: int[]) (text: string) : UnitRun =
@@ -667,7 +681,7 @@ let private shapeUnits (store: Store) (face: Face) (weight: int) (rtl: bool) (co
     | _ ->
         match store.TraceText with Some t -> t.Shapes <- t.Shapes + 1 | None -> ()
         let direction = if rtl then Rbt.Shaper.Shaper.RightToLeft else Rbt.Shaper.Shaper.LeftToRight
-        let shaped = Rbt.Shaper.Shaper.shapeCodepoints face.Shaper Rbt.Shaper.Shaper.ShaperConfig.defaults codepoints direction
+        let shaped = Rbt.Shaper.Shaper.shapeCodepoints face.Shaper defaultShaperConfig codepoints direction
         let count = shaped.Glyphs.Length
         let run = {
             Ids = Array.init count (fun i -> shaped.Glyphs.[i].GlyphId)

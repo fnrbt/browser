@@ -132,6 +132,13 @@ let interpolateTransform (t1: TransformFunction) (t2: TransformFunction) (t: flo
         TransformFunction.Perspective (interpolateFloat d1 d2 t)
     | _ -> if t < 0.5 then t1 else t2  // Snap for incompatible transforms
 
+let private interpolateVisibility (v1: Visibility option) (v2: Visibility option) (t: float) : Visibility option =
+    if v1 = v2 then v1
+    elif t >= 1.0 then v2
+    elif t <= 0.0 then v1
+    elif v1 = Some VisibilityVisible || v2 = Some VisibilityVisible then Some VisibilityVisible
+    elif t < 0.5 then v1 else v2
+
 /// Interpolate between two styles for a specific property
 let interpolateStyle (style1: Style) (style2: Style) (property: string) (progress: float) (timing: TransitionTiming) : Style =
     let t = applyEasing timing progress
@@ -291,11 +298,14 @@ let interpolateStyle (style1: Style) (style2: Style) (property: string) (progres
         let b2 = m2.Border
         let nb = { Top = { b.Top with Width = interpolateFloat b.Top.Width b2.Top.Width t }; Right = { b.Right with Width = interpolateFloat b.Right.Width b2.Right.Width t }; Bottom = { b.Bottom with Width = interpolateFloat b.Bottom.Width b2.Bottom.Width t }; Left = { b.Left with Width = interpolateFloat b.Left.Width b2.Left.Width t } }
         { style1 with BoxModel = { m with Border = nb } }
+    | "visibility" ->
+        { style1 with Visibility = interpolateVisibility style1.Visibility style2.Visibility t }
 
     | "all" ->
         // Interpolate all animatable properties
         let s = style1
         let s = { s with Opacity = interpolateFloatOpt style1.Opacity style2.Opacity t }
+        let s = { s with Visibility = interpolateVisibility style1.Visibility style2.Visibility t }
         let s = { s with BackgroundColor = interpolateColorOpt style1.BackgroundColor style2.BackgroundColor t }
         let s = { s with Color = interpolateColor style1.Color style2.Color t }
         let s = { s with Width = interpolateFloatOpt style1.Width style2.Width t }
@@ -419,6 +429,7 @@ let animateStyle (anim: ActiveAnimation) (now: float) : Style option =
         let endKf = snd (listLast anim.Keyframes)
         let merged = anim.BaseStyle
         let merged = match endKf.Opacity with Some _ -> { merged with Opacity = endKf.Opacity } | None -> merged
+        let merged = match endKf.Visibility with Some _ -> { merged with Visibility = endKf.Visibility } | None -> merged
         let merged = match endKf.BackgroundColor with Some _ -> { merged with BackgroundColor = endKf.BackgroundColor } | None -> merged
         // Color is required (not option). Keyframes that don't set color
         // produce a default color, so only override when caller actually set

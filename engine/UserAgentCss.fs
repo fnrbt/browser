@@ -140,7 +140,7 @@ bdi { unicode-bidi: isolate; }
    Hide options so they don't also render below the select as a list. */
 option, optgroup { display: none; }
 /* Scripting is always enabled, so noscript fallback content must not render. */
-noscript { display: none; }
+noscript { display: none !important; }
 
 /* Misc */
 img { display: inline-block; }

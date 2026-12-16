@@ -13134,6 +13134,172 @@ let private testBatch34CompatParity () =
         nwOk && fltOk && fixOk && focOk, sprintf "nw=%b(%s) flt=%b(%s) fix=%b(%s) foc=%b(%s)" nwOk nwDiag fltOk fltDiag fixOk fixDiag focOk focDiag
     )
 
+let private testBatch35CompatParity () =
+    test "Batch 35: wave 1 + wave 2 compat parity (content alt-text, flex-col max-height, noscript, grid max-content/fr, inline-block vmargin, inner overlay scrollbars)" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let rec findTag tagName (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.tag = tagName then Some b
+            else b.children |> List.tryPick (findTag tagName)
+        let layoutHtml cssText htmlText =
+            let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
+            Browser.IncrementalLayout.layoutRoot
+                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                1280.0 720.0 sheet
+                { Browser.Units.Context.defaults with ViewportWidth = 1280.0; ViewportHeight = 720.0 }
+                Map.empty (Browser.IncrementalLayout.createStats())
+            |> fst
+
+        let css1 = """
+            body { margin: 0; }
+            #col35 { display: flex; flex-direction: column; width: 340px; }
+            button { border-radius: 0; }
+            .btn35 { --r: 12px; border-radius: var(--r); display: inline-flex; justify-content: center; padding: 6px 12px; }
+            #op100 { opacity: 100%; }
+            #op50 { opacity: 50%; }
+            #pre35 { white-space: pre-wrap; white-space: -moz-pre-wrap !important; }
+        """
+        let html1 = """<html><body>
+            <div id="col35"><button id="btn35" class="btn35">For Agents</button></div>
+            <div id="op100">a</div><div id="op50">b</div>
+            <pre id="pre35">line1
+  line2</pre>
+        </body></html>"""
+        let box1 = layoutHtml css1 html1
+        let cascadeDiag, cascadeOk =
+            match findById "btn35" box1, findById "op100" box1, findById "op50" box1, findById "pre35" box1 with
+            | Some btn, Some o100, Some o50, Some pre ->
+                let radiusOk = btn.style.BorderRadius = Some 12.0 || btn.style.BorderTopLeftRadius = Some 12.0
+                let stretchOk = btn.width >= 339.0 && btn.children |> List.exists (fun c -> c.x > 80.0)
+                let opacityOk = o100.style.Opacity = Some 1.0 && o50.style.Opacity = Some 0.5
+                let wsOk = pre.style.WhiteSpace = Some "pre-wrap"
+                sprintf "rad=%A btnW=%.1f childX=%A op100=%A op50=%A ws=%A"
+                    btn.style.BorderTopLeftRadius btn.width (btn.children |> List.map (fun c -> c.x))
+                    o100.style.Opacity o50.style.Opacity pre.style.WhiteSpace,
+                radiusOk && stretchOk && opacityOk && wsOk
+            | _ -> "missing", false
+
+        let css2 = """
+            body { margin: 0; }
+            #tbl35 { display: table; width: 327px; }
+            #c0 { display: table-cell; }
+            #c1 { display: table-cell; width: 1%; }
+            #sub35 { display: inline-block; width: 50px; height: 40px; overflow: hidden; white-space: nowrap; text-indent: -5000px; }
+        """
+        let html2 = """<html><body><div id="tbl35"><div id="c0"><input></div><div id="c1"><button id="sub35">Search GOV.UK</button></div></div></body></html>"""
+        let box2 = layoutHtml css2 html2
+        let tableDiag, tableOk =
+            match findById "c1" box2 with
+            | Some c1 ->
+                sprintf "c1.w=%.1f" c1.width, c1.width <= 55.0 && c1.width >= 49.0
+            | None -> "missing", false
+
+        let sHidden = { Browser.Style.Style.defaults with Visibility = Some Browser.Style.VisibilityHidden }
+        let sVis = { Browser.Style.Style.defaults with Visibility = Some Browser.Style.VisibilityVisible }
+        let rVis1 = Browser.Transition.interpolateStyle sHidden sVis "visibility" 0.5 Browser.Style.Linear
+        let rVis2 = Browser.Transition.interpolateStyle sHidden sVis "all" 0.5 Browser.Style.Linear
+        let animOk = rVis1.Visibility = Some Browser.Style.VisibilityVisible && rVis2.Visibility = Some Browser.Style.VisibilityVisible
+
+        // Wave 2 tests:
+        let css3 = """
+            body { margin: 0; }
+            #fa, #at, #slash { display: inline-block; }
+            #fa { --fa: "X"; }
+            #fa::before { content: var(--fa)/""; }
+            #at::before { content: attr(data-x)/""; }
+            #slash::before { content: "a/b"; }
+            #colMax { display: flex; flex-direction: column; width: 300px; max-height: 100px; }
+            #colMaxChild { overflow-y: auto; }
+            #colShort { display: flex; flex-direction: column; width: 300px; max-height: 100px; }
+            noscript { display: grid; padding: 20px; }
+            #news35 { display: grid; width: 400px; grid-template-columns: minmax(60px, max-content) minmax(0, 1fr); }
+            #indefWrap { display: inline-flex; flex-direction: column; }
+            #indefGrid { display: grid; grid-template-columns: 1fr; }
+            #ibWrap { width: 300px; }
+            #ib35 { display: inline-block; width: 40px; height: 20px; margin-top: 10px; margin-bottom: 80px; vertical-align: top; }
+            #inWrap { width: 300px; }
+            #in35 { display: inline; margin-top: 10px; margin-bottom: 80px; }
+            #fltWrap { float: left; max-width: 50px; }
+            #fltImg { max-width: 100%; display: block; }
+            #scrollPre { width: 120px; height: 60px; overflow-x: auto; overflow-y: hidden; scrollbar-width: auto; }
+            #scrollInner { width: 400px; height: 30px; }
+        """
+        let html3 = """<html><body>
+            <span id="fa"></span><span id="at" data-x="copy"></span><span id="slash"></span>
+            <div id="colMax"><div id="colMaxChild"><div style="height:200px">tall</div></div></div>
+            <div id="colShort"><div style="height:30px">short</div></div>
+            <noscript id="ns35"><div>fallback</div></noscript>
+            <div id="news35"><div id="ndate" style="white-space:nowrap">2026-01-01</div><div id="ntitle">Crate Title</div></div>
+            <div id="indefWrap"><div id="indefGrid"><div style="width:120px;height:10px">cell</div></div></div>
+            <div id="ibWrap"><span id="ib35"></span></div>
+            <div id="inWrap"><span id="in35">inline</span></div>
+            <a id="fltWrap"><img id="fltImg" width="200" height="100"></a>
+            <pre id="scrollPre"><div id="scrollInner">wide</div></pre>
+        </body></html>"""
+        let box3 = layoutHtml css3 html3
+        let pseudoText (b: Browser.IncrementalLayout.MLayoutBox) =
+            b.children |> List.tryFind (fun (c: Browser.IncrementalLayout.MLayoutBox) -> c.tag = "pseudo") |> Option.bind (fun p -> p.text)
+        let contentOk, contentDiag =
+            match findById "fa" box3, findById "at" box3, findById "slash" box3 with
+            | Some fa, Some at, Some sl ->
+                let t1, t2, t3 = pseudoText fa, pseudoText at, pseudoText sl
+                t1 = Some "X" && t2 = Some "copy" && t3 = Some "a/b",
+                sprintf "fa=%A at=%A sl=%A" t1 t2 t3
+            | _ -> false, "missing"
+        let flexMaxOk, flexMaxDiag =
+            match findById "colMax" box3, findById "colShort" box3 with
+            | Some cm, Some cs ->
+                cm.height <= 100.5 && cs.height >= 29.5 && cs.height <= 31.0,
+                sprintf "colMax=%.1f colShort=%.1f" cm.height cs.height
+            | _ -> false, "missing"
+        let noscriptOk, noscriptDiag =
+            match findTag "noscript" box3 with
+            | None -> true, "omitted"
+            | Some ns ->
+                ns.style.Display = Browser.Style.DisplayNone && ns.height <= 0.1,
+                sprintf "disp=%A h=%.1f" ns.style.Display ns.height
+        let gridOk, gridDiag =
+            match findById "ndate" box3, findById "ntitle" box3, findById "indefGrid" box3 with
+            | Some nd, Some nt, Some ig ->
+                nd.width < 200.0 && nt.width > 200.0 && ig.width < 1000.0,
+                sprintf "nd=%.1f nt=%.1f ig=%.1f" nd.width nt.width ig.width
+            | _ -> false, "missing"
+        let inlineMarginOk, inlineMarginDiag =
+            match findById "ibWrap" box3, findById "ib35" box3, findById "inWrap" box3 with
+            | Some ibW, Some ib, Some inW ->
+                abs (ib.y - 10.0) < 0.5 && ibW.height >= 109.5 && inW.height < 40.0,
+                sprintf "ib.y=%.1f ibWrap.h=%.1f inWrap.h=%.1f" ib.y ibW.height inW.height
+            | _ -> false, "missing"
+        let floatImgOk, floatImgDiag =
+            match findById "fltWrap" box3, findById "fltImg" box3 with
+            | Some fw, Some fi ->
+                fw.width <= 50.5 && fi.width <= 50.5,
+                sprintf "fw=%.1f fi=%.1f" fw.width fi.width
+            | _ -> false, "missing"
+        let overlayScrollOk, overlayScrollDiag =
+            match findById "scrollPre" box3 with
+            | Some sp ->
+                let prev = Browser.Paint.overlayScrollbars
+                try
+                    Browser.Paint.overlayScrollbars <- false
+                    let opsClassic = Browser.Paint.paint sp
+                    let hasClassicBar = opsClassic |> List.exists (function Browser.DrawOp.FillRect(_, _, _, h) -> abs (h - 15.0) < 0.5 | _ -> false)
+                    Browser.Paint.overlayScrollbars <- true
+                    let opsOverlay = Browser.Paint.paint sp
+                    let hasOverlayBar = opsOverlay |> List.exists (function Browser.DrawOp.FillRect(_, _, _, h) -> abs (h - 15.0) < 0.5 | _ -> false)
+                    hasClassicBar && not hasOverlayBar,
+                    sprintf "classic=%b overlay=%b" hasClassicBar hasOverlayBar
+                finally
+                    Browser.Paint.overlayScrollbars <- prev
+            | None -> false, "missing"
+
+        cascadeOk && tableOk && animOk && contentOk && flexMaxOk && noscriptOk && gridOk && inlineMarginOk && floatImgOk && overlayScrollOk,
+        sprintf "cascade=%b(%s) table=%b(%s) anim=%b content=%b(%s) flexMax=%b(%s) noscript=%b(%s) grid=%b(%s) ibMargin=%b(%s) fltImg=%b(%s) scrollOverlay=%b(%s)"
+            cascadeOk cascadeDiag tableOk tableDiag animOk contentOk contentDiag flexMaxOk flexMaxDiag noscriptOk noscriptDiag gridOk gridDiag inlineMarginOk inlineMarginDiag floatImgOk floatImgDiag overlayScrollOk overlayScrollDiag
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -13629,6 +13795,7 @@ let runAll () =
     testBatch32CompatParity()
     testBatch33CompatParity()
     testBatch34CompatParity()
+    testBatch35CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

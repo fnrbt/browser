@@ -4702,6 +4702,9 @@ let rec expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         | "grid-column" | "grid-row" -> Some [decl.Property + "-start"; decl.Property + "-end"]
         | "grid-area" -> Some ["grid-row-start"; "grid-column-start"; "grid-row-end"; "grid-column-end"; "grid-area"]
         | "grid-template" -> Some ["grid-template-rows"; "grid-template-columns"; "grid-template-areas"]
+        | "border-radius" ->
+            Some ["border-top-left-radius"; "border-top-right-radius"; "border-bottom-right-radius"; "border-bottom-left-radius"
+                  "border-top-left-radius-y"; "border-top-right-radius-y"; "border-bottom-right-radius-y"; "border-bottom-left-radius-y"]
         | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius"
         | "border-start-start-radius" | "border-start-end-radius" | "border-end-start-radius" | "border-end-end-radius" ->
             Some [decl.Property; decl.Property + "-y"]
@@ -5796,6 +5799,9 @@ let private varShorthandLonghands (prop: string) : string list option =
     | "border-width" -> Some (sides "width")
     | "border-style" -> Some (sides "style")
     | "border-color" -> Some (sides "color")
+    | "border-radius" ->
+        Some [ "border-top-left-radius"; "border-top-right-radius"; "border-bottom-right-radius"; "border-bottom-left-radius"
+               "border-top-left-radius-y"; "border-top-right-radius-y"; "border-bottom-right-radius-y"; "border-bottom-left-radius-y" ]
     | "outline" -> Some [ "outline-width"; "outline-style"; "outline-color" ]
     | "margin" -> Some [ "margin-top"; "margin-right"; "margin-bottom"; "margin-left" ]
     | "padding" -> Some [ "padding-top"; "padding-right"; "padding-bottom"; "padding-left" ]
@@ -5830,6 +5836,17 @@ let rec expandShorthandWithReset (decl: MatchedDecl) : MatchedDecl list =
         match shorthandLonghands decl with
         | Some longhands -> longhands |> List.map (fun lh -> { decl with Property = lh; Value = PendingShorthand (decl.Property, tokens) })
         | None -> [decl]
+    | _ when decl.Property = "white-space" ->
+        match decl.Value with
+        | Keyword kw ->
+            let kwl = kw.ToLowerInvariant()
+            if kwl = "normal" || kwl = "nowrap" || kwl = "pre" || kwl = "pre-wrap" || kwl = "pre-line" || kwl = "break-spaces"
+               || kwl = "collapse" || kwl = "preserve" || kwl = "preserve-breaks"
+               || kwl = "inherit" || kwl = "initial" || kwl = "unset" || kwl = "revert" || kwl = "revert-layer" then
+                expandShorthand decl
+            else
+                []
+        | _ -> expandShorthand decl
     | _ ->
     let expanded = expandShorthand decl
     match leafShorthandLonghands decl.Property with
@@ -7743,17 +7760,41 @@ let private gridAreaValue value =
     | _ -> None
 
 let private contentValue value =
+    // CSS Content Level 3: strip trailing `/ <alt-text>` outside quotes and parens
+    // (e.g. `var(--fa)/""` or `attr(data-x)/""`) before parsing the content item.
+    let stripContentAltText (s: string) : string =
+        let mutable inQuote = '\000'
+        let mutable parenDepth = 0
+        let mutable cutAt = -1
+        let mutable i = 0
+        while i < s.Length && cutAt < 0 do
+            let ch = s.[i]
+            if inQuote <> '\000' then
+                if ch = '\\' then
+                    i <- i + 1
+                elif ch = inQuote then
+                    inQuote <- '\000'
+            else
+                match ch with
+                | '(' -> parenDepth <- parenDepth + 1
+                | ')' -> parenDepth <- max 0 (parenDepth - 1)
+                | '"' | '\'' -> inQuote <- ch
+                | '/' when parenDepth = 0 && i > 0 -> cutAt <- i
+                | _ -> ()
+            i <- i + 1
+        if cutAt >= 0 then s.Substring(0, cutAt).Trim() else s
+
     let parseContentPart (s: string) : Style.ContentValue option =
-        let s = s.Trim()
+        let s = stripContentAltText (s.Trim())
         match s with
         | "none" -> Some Style.ContentNone
         | "normal" -> Some Style.ContentNormal
         | "open-quote" -> Some Style.ContentOpenQuote
         | "close-quote" -> Some Style.ContentCloseQuote
         | "unset" | "initial" | "inherit" | "revert" | "revert-layer" -> None
-        | _ when s.StartsWith("\"") && s.EndsWith("\"") ->
+        | _ when s.Length >= 2 && s.StartsWith("\"") && s.EndsWith("\"") ->
             Some (Style.ContentString (s.Substring(1, s.Length - 2)))
-        | _ when s.StartsWith("'") && s.EndsWith("'") ->
+        | _ when s.Length >= 2 && s.StartsWith("'") && s.EndsWith("'") ->
             Some (Style.ContentString (s.Substring(1, s.Length - 2)))
         | _ when s.StartsWith("attr(") && s.EndsWith(")") ->
             let attrName = s.Substring(5, s.Length - 6).Trim()
@@ -9025,6 +9066,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
 
         Opacity =
             match get "opacity" with
+            | Some (Length (v, "%")) -> Some (max 0.0 (min 1.0 (v / 100.0)))
             | Some (Length (v, _)) -> Some (max 0.0 (min 1.0 v))
             | Some (Calc expr) ->
                 match Units.evalCalcTyped ctx expr with

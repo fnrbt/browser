@@ -756,6 +756,7 @@ module private DocumentRuntime =
             let oldScroll = Paint.scrollState
             let oldViewport = Paint.viewportPaintContext
             let oldScrollIndependent = Paint.scrollIndependentLayers
+            let oldOverlayScrollbars = Paint.overlayScrollbars
             let oldScrollDepBg = Paint.usedScrollDependentBackground
             let oldTextNodes = Paint.selectionTextNodes
             let oldTextOffsets = Paint.selectionTextOffsets
@@ -769,6 +770,7 @@ module private DocumentRuntime =
                     Paint.scrollState <- doc.InnerScroll
                     Paint.setViewportPaintContext scrollX scrollY width height
                     Paint.scrollIndependentLayers <- true
+                    Paint.overlayScrollbars <- doc.OverlayScrollbars
                     Paint.usedScrollDependentBackground <- false
                     Paint.selectionTextNodes <- Some doc.Nodes
                     Paint.selectionTextOffsets <- Map.empty
@@ -784,6 +786,7 @@ module private DocumentRuntime =
                     Paint.scrollState <- oldScroll
                     Paint.viewportPaintContext <- oldViewport
                     Paint.scrollIndependentLayers <- oldScrollIndependent
+                    Paint.overlayScrollbars <- oldOverlayScrollbars
                     Paint.usedScrollDependentBackground <- oldScrollDepBg
                     Paint.selectionTextNodes <- oldTextNodes
                     Paint.selectionTextOffsets <- oldTextOffsets

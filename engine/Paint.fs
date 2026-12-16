@@ -35,6 +35,7 @@ let mutable viewportPaintContext = defaultViewportPaintContext
 /// When true, root-viewport position:fixed and position:sticky emit scroll-independent
 /// marker DrawOps so the host can update scroll without re-painting in the VM.
 let mutable scrollIndependentLayers = false
+let mutable overlayScrollbars = false
 let mutable usedScrollDependentBackground = false
 
 /// The top layer of the document being painted (CSS Position 4 §2), bottom first: each element's
@@ -1162,7 +1163,20 @@ let private buildImageMaskOps (box: MLayoutBox) (style: Style.Style) (imgState: 
                         drawTile tileX tileY tiles.TileWidth tiles.TileHeight
     match imgState with
     | Browser.ResourceStore.SvgReady (source, Some (iw, ih)) when iw > 0 && ih > 0 ->
-        placeTiles (float iw) (float ih) (fun tx ty tw th -> maskOps.AddRange(renderSvgSource source tx ty tw th))
+        let mutable cachedOps: DrawOp list option = None
+        placeTiles (float iw) (float ih) (fun tx ty tw th ->
+            let tileOps =
+                match cachedOps with
+                | Some ops -> ops
+                | None ->
+                    let ops = renderSvgSource source 0.0 0.0 tw th
+                    cachedOps <- Some ops
+                    ops
+            if not tileOps.IsEmpty then
+                maskOps.Add(Save)
+                maskOps.Add(Translate(tx, ty))
+                maskOps.AddRange(tileOps)
+                maskOps.Add(Restore))
     | Browser.ResourceStore.SvgReady (source, _) ->
         let (finalW, finalH) =
             match maskSize with
@@ -2456,6 +2470,9 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                             paintShaped displayText textX baselineY
                             renderTextDecoration ops style.TextDecoration style.Color style.FontSize baselineY textX (textX + displayWidth)
 
+            let isFlexPseudo =
+                box.tag = "pseudo"
+                && (style.Display = Style.Flex || style.Display = Style.InlineFlex)
             match box.textPaint with
             | PositionedText ->
                 // Keep collapsed signal boxes and pre-wrap/pre-line space-only
@@ -2463,21 +2480,47 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 if not (box.width = 0.0 && box.height = 0.0) &&
                    (whiteSpace <> TextLayout.PreLine && whiteSpace <> TextLayout.PreWrap ||
                     not (transformedText |> Seq.forall (fun c -> c = ' ' || c = '\t' || c = '\r'))) then
-                    let fragmentX = x + textIndent
                     // A retained inline run may have its container's aggregate
                     // height; its single paint line uses the style's line height.
                     let lineHeight = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
-                    renderLine transformedText box.width lineHeight y 0 fragmentX [] false
+                    let yOff =
+                        if not isFlexPseudo then 0.0
+                        else
+                            match style.AlignItems with
+                            | Some Style.AlignCenter -> max 0.0 ((box.height - lineHeight) / 2.0)
+                            | Some Style.AlignFlexEnd -> max 0.0 (box.height - lineHeight)
+                            | _ -> 0.0
+                    let xOff =
+                        if not isFlexPseudo then 0.0
+                        else
+                            match style.JustifyContent with
+                            | Some Style.JustifyCenter ->
+                                max 0.0 ((box.width - Browser.TextMetrics.measureTextForStyle style transformedText) / 2.0)
+                            | _ -> 0.0
+                    let fragmentX = x + textIndent + xOff
+                    renderLine transformedText box.width lineHeight (y + yOff) 0 fragmentX [] false
             | MeasuredText (lines, _) ->
+                let totalLinesH = if isFlexPseudo then lines |> List.sumBy (fun l -> l.Height) else 0.0
+                let yOff =
+                    if not isFlexPseudo then 0.0
+                    else
+                        match style.AlignItems with
+                        | Some Style.AlignCenter -> max 0.0 ((box.height - totalLinesH) / 2.0)
+                        | Some Style.AlignFlexEnd -> max 0.0 (box.height - totalLinesH)
+                        | _ -> 0.0
                 let mutable charsSoFar = 0
                 let mutable lineIdx = 0
                 for line in lines do
+                    let centerXOff =
+                        if isFlexPseudo && textAlign = TextLayout.Left && style.JustifyContent = Some Style.JustifyCenter then
+                            max 0.0 ((box.width - line.Width) / 2.0)
+                        else 0.0
                     let lineX =
                         match line.Words with
-                        | (_, offset) :: _ -> x + offset + (if lineIdx = 0 then textIndent else 0.0)
-                        | [] -> x + (if lineIdx = 0 then textIndent else 0.0)
+                        | (_, offset) :: _ -> x + offset + centerXOff + (if lineIdx = 0 then textIndent else 0.0)
+                        | [] -> x + centerXOff + (if lineIdx = 0 then textIndent else 0.0)
                     let justify = textAlign = TextLayout.Justify && line.Words.Length > 1
-                    renderLine line.Text line.Width line.Height (y + line.Y) charsSoFar lineX line.Words justify
+                    renderLine line.Text line.Width line.Height (y + yOff + line.Y) charsSoFar lineX line.Words justify
                     charsSoFar <- charsSoFar + line.Text.Length + 1
                     lineIdx <- lineIdx + 1
             | NoText -> ()
@@ -3606,7 +3649,7 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
     let scrollbarWidth = style.ScrollbarWidth
     let hScroll = Style.userScrollable style.OverflowX
     let vScroll = Style.userScrollable style.OverflowY
-    if scrollbarWidth > 0.0 && (hScroll || vScroll) && box.tag <> "html" && not isPropagatedBody && not box.children.IsEmpty then
+    if not overlayScrollbars && scrollbarWidth > 0.0 && (hScroll || vScroll) && box.tag <> "html" && not isPropagatedBody && not box.children.IsEmpty then
         let contentWidth, contentHeight = scrollContentSize box
         let scrollbarMinThumb = 20.0  // Minimum thumb size
         let thumbColor, trackColor =
