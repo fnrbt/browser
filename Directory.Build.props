@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
     <RbtCompilerVersion Condition="'$(RbtCompilerVersion)' == ''">0.2.1</RbtCompilerVersion>
-    <RbtHtmlEngineVersion Condition="'$(RbtHtmlEngineVersion)' == ''">0.1.3</RbtHtmlEngineVersion>
+    <RbtHtmlEngineVersion Condition="'$(RbtHtmlEngineVersion)' == ''">0.1.4</RbtHtmlEngineVersion>
     <FSharpCoreImplicitPackageVersion>10.1.403</FSharpCoreImplicitPackageVersion>
   </PropertyGroup>
 </Project>

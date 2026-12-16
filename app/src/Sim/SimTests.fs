@@ -13863,9 +13863,110 @@ let private testBatch40CompatParity () =
         let svgOk = Pixel.b pSvg > 180uy && Pixel.r pSvg < 60uy
         let svgDiag = sprintf "rgb=(%d,%d,%d)" (Pixel.r pSvg) (Pixel.g pSvg) (Pixel.b pSvg)
 
-        maskOk && failedOk && oofOk && autoOk && cntOk && preOk && svgOk,
+        svgOk && maskOk && failedOk && oofOk && autoOk && cntOk && preOk,
         sprintf "mask=%b(%s) fail=%b(%s) oof=%b(%s) auto=%b(%s) cnt=%b(%s) pre=%b(%s) svg=%b(%s)"
             maskOk maskDiag failedOk failedDiag oofOk oofDiag autoOk autoDiag cntOk cntDiag preOk preDiag svgOk svgDiag
+    )
+
+let testBatch41CompatParity () =
+    test "Batch 41: grandchild abspos inset:0 relayout, select appearance:none & mitered borders, radial-gradient %/2-radius, TableCell float, UAX #14 punctuation glue" (fun () ->
+        let factory = Browser.MutableDom.createFactory ()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText vpW vpH =
+            let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
+            Browser.IncrementalLayout.layoutRoot
+                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                vpW vpH sheet
+                { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                Map.empty (Browser.IncrementalLayout.createStats())
+            |> fst
+
+        // 1. 41A: Grandchild abspos inset:0 inside relative + padding-top ratio + non-replaced aspect-ratio width + auto <ratio>
+        let boxAbs =
+            layoutHtml
+                "body{margin:0}"
+                """<html><body><div style="width:310px"><div style="position:relative;width:100%"><div style="padding-top:100%"><div style="position:absolute;inset:0;display:flex;flex-direction:row"><div id="b41i" style="height:100%;aspect-ratio:0.99"></div></div></div></div></div><div style="display:flex"><div id="b41ar" style="height:100px;aspect-ratio:auto 2 / 1"></div></div></body></html>"""
+                390.0 844.0
+        let absOk, absDiag =
+            match findById "b41i" boxAbs, findById "b41ar" boxAbs with
+            | Some i, Some ar ->
+                (i.width > 250.0 && i.height > 250.0 && abs (ar.width - 200.0) < 1.5),
+                sprintf "i=(%.1f,%.1f) ar=%.1f" i.width i.height ar.width
+            | _ -> false, "missing"
+
+        // 2. 41B: <select appearance:none> suppresses native chevron & border + mitered border triangle
+        let boxSel =
+            layoutHtml
+                "select{appearance:none;-webkit-appearance:none;border:0;background:transparent;width:120px;height:30px}"
+                """<html><body><select id="s41"><option>English</option></select><div id="tri41" style="width:0;height:0;border-top:10px solid #2a3439;border-left:10px solid transparent;border-right:10px solid transparent"></div></body></html>"""
+                200.0 100.0
+        let selOps = match findById "s41" boxSel with Some s -> Browser.Paint.paint s | None -> []
+        let selOk =
+            not (selOps |> List.exists (function Browser.DrawOp.StrokeRect _ | Browser.DrawOp.DrawLine _ -> true | _ -> false))
+        let triBox = findById "tri41" boxSel
+        let triOps = match triBox with Some t -> Browser.Paint.paint t | None -> []
+        let triOk =
+            match triBox with
+            | Some t ->
+                triOps |> List.exists (function
+                    | Browser.DrawOp.FillPolygon pts ->
+                        pts |> List.exists (fun (px, py) -> abs (px - (t.x + 10.0)) < 0.5 && abs (py - (t.y + 10.0)) < 0.5)
+                    | _ -> false)
+                && not (triOps |> List.exists (function Browser.DrawOp.FillRect _ -> true | _ -> false))
+            | None -> false
+
+        // 3. 41C: radial-gradient(50% 50% at top center, red, blue) resolves cx=200, cy=0, rx=200, ry=100
+        let boxRad =
+            layoutHtml
+                "body{margin:0}.rg{width:400px;height:200px;background-image:radial-gradient(50% 50% at top center, rgb(255,0,0), rgb(0,0,255))}"
+                """<html><body><div class="rg"></div></body></html>"""
+                500.0 300.0
+        let radOps = Browser.Paint.paint boxRad
+        let radOk =
+            radOps |> List.exists (function
+                | Browser.DrawOp.FillRadialGradient (_, _, _, _, cx, cy, rx, ry, _, _, _) ->
+                    abs (cx - 200.0) < 0.5 && abs cy < 0.5 && abs (rx - 200.0) < 0.5 && abs (ry - 100.0) < 0.5
+                | _ -> false)
+
+        // 4. 41D: TableCell mixed/block layout tracks floats beside margin-left block
+        let boxTc =
+            layoutHtml
+                "body{margin:0}"
+                """<html><body><div style="display:table;width:300px"><div id="tc41" style="display:table-cell;width:100%"><div style="float:left;width:40px;height:50px">V</div><div id="det41" style="margin-left:36px">Title</div></div></div></body></html>"""
+                300.0 200.0
+        let tcOk, tcDiag =
+            match findById "tc41" boxTc, findById "det41" boxTc with
+            | Some tc, Some det ->
+                (abs det.y < 1.0 && abs (det.x - 36.0) < 1.0 && tc.height >= 50.0),
+                sprintf "det=(%.1f,%.1f) tc.h=%.1f" det.x det.y tc.height
+            | _ -> false, "missing"
+
+        // 5. 41E: UAX #14 punctuation glue keeps "(" with following zero-space <a> and ")"
+        let rec collectTexts (b: Browser.IncrementalLayout.MLayoutBox) =
+            [ if b.tag = "text" then yield (b.text |> Option.defaultValue "", b.y)
+              for c in b.children do yield! collectTexts c ]
+        let boxGlue =
+            layoutHtml
+                "body{margin:0}"
+                """<html><body><p id="p41" style="width:140px;font-size:16px">Alzheimer papers (<a href="#">caseyhandmer.com</a>)</p></body></html>"""
+                300.0 200.0
+        let glueOk, glueDiag =
+            match findById "p41" boxGlue with
+            | Some p ->
+                let ts = collectTexts p
+                let oy = ts |> List.tryPick (fun (t, ty) -> if t.Contains("(") then Some ty else None)
+                let ly = ts |> List.tryPick (fun (t, ty) -> if t.Contains("caseyhandmer") then Some ty else None)
+                let cy = ts |> List.tryPick (fun (t, ty) -> if t.Contains(")") then Some ty else None)
+                match oy, ly, cy with
+                | Some a, Some b, Some c -> (abs (a - b) < 1.0 && abs (b - c) < 1.0 && a > 5.0), sprintf "y=(%.1f,%.1f,%.1f)" a b c
+                | _ -> false, sprintf "missing %A" ts
+            | None -> false, "missing p41"
+
+        absOk && selOk && triOk && radOk && tcOk && glueOk,
+        sprintf "abs=%b(%s) sel=%b tri=%b rad=%b tc=%b(%s) glue=%b(%s)"
+            absOk absDiag selOk triOk radOk tcOk tcDiag glueOk glueDiag
     )
 
 let runAll () =
@@ -14369,6 +14470,7 @@ let runAll () =
     testBatch38CompatParity()
     testBatch39CompatParity()
     testBatch40CompatParity()
+    testBatch41CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
