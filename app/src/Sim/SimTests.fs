@@ -13774,6 +13774,100 @@ let private testBatch39CompatParity () =
             nthOk nthDiag absOk absDiag visOk visDiag shadowOk shadowDiag (ellOk && fontFragOk && oklchOk) ellDiag
     )
 
+let private testBatch40CompatParity () =
+    test "Batch 40: mask pseudo-elements, no pseudo on svg, abspos inline staticX, shrink-to-fit margin:auto, CSS counters, compact failed img, pre-wrap hanging space, SVG chained xlink:href" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText vpW vpH =
+            let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
+            Browser.IncrementalLayout.layoutRoot
+                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                vpW vpH sheet
+                { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                Map.empty (Browser.IncrementalLayout.createStats())
+            |> fst
+
+        // 1. Mask shorthand center/contain on ::before + no ::after on <svg> (usa/390, techcrunch/390)
+        let prevStore = Browser.ResourceStore.installed ()
+        let store = Browser.ResourceStore.create ()
+        Browser.ResourceStore.deliverImage store "m40.svg" (Browser.ResourceStore.Undecoded ("image/svg+xml", "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20'><rect x='5' y='5' width='10' height='10' fill='white'/></svg>"))
+        Browser.ResourceStore.deliverImage store "brk40.png" (Browser.ResourceStore.LoadFailed "404")
+        Browser.ResourceStore.install store
+        let maskOk, maskDiag, failedOk, failedDiag =
+            try
+                let boxMask =
+                    layoutHtml
+                        """body { margin: 0; } svg::after { content: ''; display: block; width: 20px; height: 20px; background: #1a4480; } #s40 { display: block; } #m40 { width: 40px; height: 40px; position: relative; } #m40::before { content: ''; display: block; width: 40px; height: 40px; background-color: rgb(26, 68, 128); mask: url(m40.svg) no-repeat center/contain; }"""
+                        """<html><body><svg id="s40" width="16" height="16"></svg><div id="m40"></div></body></html>"""
+                        100.0 100.0
+                let noSvgPseudo =
+                    match findById "s40" boxMask with
+                    | Some s -> s.children |> List.forall (fun c -> c.tag <> "pseudo")
+                    | None -> false
+                let opsMask = Browser.Paint.paint boxMask
+                let bkMask = Rbt.Renderer.Raster.create ()
+                bkMask.Init 100 100
+                bkMask.Submit (Clear (Color.rgba 255uy 255uy 255uy 255uy) :: Browser.RendererBackend.translate opsMask)
+                let fbMask = bkMask.Finish()
+                let mPxOut = fbMask.Px.Span.[18 * fbMask.W + 2]  // outside centered rect (16..26..46..56) -> white!
+                let mPxIn = fbMask.Px.Span.[36 * fbMask.W + 20]  // inside centered rect -> blue!
+                let mok = noSvgPseudo && Pixel.r mPxOut > 240uy && Pixel.b mPxIn > 100uy && Pixel.r mPxIn < 60uy
+                let mdiag = sprintf "noSvg=%b outR=%d inRGB=(%d,%d,%d)" noSvgPseudo (Pixel.r mPxOut) (Pixel.r mPxIn) (Pixel.g mPxIn) (Pixel.b mPxIn)
+
+                let boxFail =
+                    layoutHtml "body{margin:0}" """<html><body><img id="brk40" src="brk40.png" alt="Icons"></body></html>""" 200.0 100.0
+                let fok, fdiag =
+                    match findById "brk40" boxFail with
+                    | Some b -> (b.width > 0.0 && b.width <= 150.0 && b.height > 0.0 && b.height < 40.0), sprintf "%.1fx%.1f" b.width b.height
+                    | None -> false, "missing"
+                mok, mdiag, fok, fdiag
+            finally
+                Browser.ResourceStore.install prevStore
+
+        // 2. Abspos static X in inline content (verge) + margin:auto shrink-to-fit (mozilla) + CSS counters (node) + pre-wrap + chained xlink:href (w3c)
+        let boxLayout =
+            layoutHtml
+                """body{margin:0} #li40{position:relative} #li40::after{content:'/';position:absolute;bottom:0} #btn40{display:block;margin-left:auto} #code40{display:grid;counter-reset:line} .line{display:block} .line::after{counter-increment:line;content:counter(line)} #pw40{white-space:pre-wrap;width:55px;font-size:16px}"""
+                """<html><body><ul><li id="li40"><a>Technologies</a></li></ul><button id="btn40">Pause</button><code id="code40"><span class="line">a</span><span class="line">b</span></code><p id="pw40">  hello world</p></body></html>"""
+                300.0 400.0
+        let oofOk, oofDiag =
+            match findById "li40" boxLayout |> Option.bind (fun li -> li.children |> List.tryFind (fun c -> c.tag = "pseudo")) with
+            | Some p -> p.x > 40.0, sprintf "x=%.1f" p.x
+            | None -> false, "missing"
+        let autoOk, autoDiag =
+            match findById "btn40" boxLayout with
+            | Some b -> (abs ((b.x + b.width) - 300.0) < 1.5 && b.x > 100.0), sprintf "x=%.1f w=%.1f" b.x b.width
+            | None -> false, "missing"
+        let cntOk, cntDiag =
+            let texts =
+                match findById "code40" boxLayout with
+                | Some c -> c.children |> List.collect (fun ln -> ln.children |> List.choose (fun p -> if p.tag = "pseudo" then p.text else None))
+                | None -> []
+            texts = [ "1"; "2" ], sprintf "%A" texts
+        let preOk, preDiag =
+            match findById "pw40" boxLayout |> Option.bind (fun p -> p.children |> List.tryFind (fun c -> c.text = Some "world")) with
+            | Some w -> (abs w.x < 0.5 && w.y > 0.0), sprintf "x=%.1f y=%.1f" w.x w.y
+            | None -> false, "missing"
+        let boxSvg =
+            layoutHtml
+                "body{margin:0}"
+                """<html><body><svg width="40" height="40"><defs><linearGradient id="g0"><stop offset="0" stop-color="rgb(20,90,220)"/><stop offset="1" stop-color="rgb(20,90,220)"/></linearGradient><linearGradient id="g1" xlink:href="#g0"/></defs><linearGradient id="g2" xlink:href="#g1"/><rect x="0" y="0" width="40" height="40" fill="url(#g2)"/></svg></body></html>"""
+                40.0 40.0
+        let bkSvg = Rbt.Renderer.Raster.create ()
+        bkSvg.Init 40 40
+        bkSvg.Submit (Clear (Color.rgba 255uy 255uy 255uy 255uy) :: Browser.RendererBackend.translate (Browser.Paint.paint boxSvg))
+        let fbSvg = bkSvg.Finish()
+        let pSvg = fbSvg.Px.Span.[20 * fbSvg.W + 20]
+        let svgOk = Pixel.b pSvg > 180uy && Pixel.r pSvg < 60uy
+        let svgDiag = sprintf "rgb=(%d,%d,%d)" (Pixel.r pSvg) (Pixel.g pSvg) (Pixel.b pSvg)
+
+        maskOk && failedOk && oofOk && autoOk && cntOk && preOk && svgOk,
+        sprintf "mask=%b(%s) fail=%b(%s) oof=%b(%s) auto=%b(%s) cnt=%b(%s) pre=%b(%s) svg=%b(%s)"
+            maskOk maskDiag failedOk failedDiag oofOk oofDiag autoOk autoDiag cntOk cntDiag preOk preDiag svgOk svgDiag
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -14274,6 +14368,7 @@ let runAll () =
     testBatch37CompatParity()
     testBatch38CompatParity()
     testBatch39CompatParity()
+    testBatch40CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
