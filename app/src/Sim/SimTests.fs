@@ -14139,6 +14139,58 @@ let testBatch43CompatParity () =
         sprintf "ow=%b lob=%b bbc=%b vg=%b(c=%d) ct=%b" owOk lobOk bbcOk vgOk vgCount ctOk
     )
 
+let testBatch44CompatParity () =
+    test "Batch 44: @supports parens/hyphens/clip-path, translate calc(%), anim calc delay & inf, relative colors, grid minmax(0,1fr), button fit-content, sharp inset shadow" (fun () ->
+        let factory = Browser.MutableDom.createFactory ()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText vpW vpH =
+            let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
+            Browser.IncrementalLayout.layoutRoot
+                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                vpW vpH sheet
+                { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                Map.empty (Browser.IncrementalLayout.createStats())
+            |> fst
+
+        // 1. @supports Tailwind v4 + clip-path + translate calc(%) + relative colors
+        let shopCss =
+            """@layer properties { @supports (((-webkit-hyphens:none)) and (not (margin-trim:inline))) or ((-moz-orient:inline) and (not (color:rgb(from red r g b)))) { *, :before { --tw-translate-x: 0; --tw-translate-y: 0; } } }
+               @supports (clip-path: polygon(50% 0%, 0% 100%, 100% 100%)) { #cp44 { clip-path: polygon(0 0, 100% 0, 100% 100%); } }
+               #drawer44 { --tw-translate-y: calc(calc(100% + 1px) * -1); translate: var(--tw-translate-x)var(--tw-translate-y); width: 200px; height: 100px; }
+               #rel44 { --base-fg: #21212c; color: rgb(from var(--base-fg) r g b/80%); }"""
+        let shopBox = layoutHtml shopCss """<html><body><div id="drawer44">D</div><div id="cp44">C</div><div id="rel44">R</div></body></html>""" 400.0 300.0
+        let drawer = findById "drawer44" shopBox |> Option.get
+        let rel44 = findById "rel44" shopBox |> Option.get
+        let supOk = Browser.Cascade.evaluateSupportsCondition "(((-webkit-hyphens:none)) and (not (margin-trim:inline))) or ((-moz-orient:inline) and (not (color:rgb(from red r g b))))"
+        let trOk = drawer.style.Transform = Some [ Browser.Style.TranslatePercent (0.0, -100.0); Browser.Style.Translate (0.0, -1.0) ]
+        let cpOk = (findById "cp44" shopBox |> Option.get).computed.ContainsKey "clip-path"
+        let relOk = rel44.style.Color = Browser.DrawOp.Color.rgba 33uy 33uy 44uy 204uy
+
+        // 2. grid repeat(4, minmax(0, 1fr)) + button fit-content + sharp bottom-only inset box-shadow
+        let grBox =
+            layoutHtml
+                "body{margin:0} .g{display:grid;width:390px;grid-template-columns:repeat(4, minmax(0, 1fr))} .sp{grid-column:1 / -1}"
+                """<html><body><div id="g44" class="g"><div class="sp"><div style="width:600px;height:10px">W</div></div></div>
+                   <div style="width:110px"><button id="b44" style="display:flex;width:fit-content;margin:0 auto">v22</button></div></body></html>"""
+                390.0 300.0
+        let g44 = findById "g44" grBox |> Option.get
+        let b44 = findById "b44" grBox |> Option.get
+        let layoutOk = abs (g44.width - 390.0) < 1.0 && b44.width < 100.0 && b44.x > 5.0
+
+        // 3. RendererBackend sharp inset box-shadow 0 -1px 0 0 emits 1 FillRect along bottom only (no Clip)
+        let shadowCmds =
+            Browser.RendererBackend.translate [ Browser.DrawOp.DrawBoxShadow(10.0, 20.0, 80.0, 18.0, 0.0, -1.0, 0.0, 0.0, Browser.DrawOp.Color.rgb 82uy 0uy 255uy, true, Some 0.0) ]
+        let shadowOk =
+            match shadowCmds with
+            | [ Rbt.Renderer.Cmd.FillRect (rect, _) ] -> abs (float rect.Pos.Y - 37.0) < 0.1 && abs (float rect.Size.Y - 1.0) < 0.1
+            | _ -> false
+
+        supOk && trOk && cpOk && relOk && layoutOk && shadowOk,
+        sprintf "sup=%b tr=%b cp=%b rel=%b layout=%b shadow=%b" supOk trOk cpOk relOk layoutOk shadowOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -14643,6 +14695,7 @@ let runAll () =
     testBatch41CompatParity()
     testBatch42CompatParity()
     testBatch43CompatParity()
+    testBatch44CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

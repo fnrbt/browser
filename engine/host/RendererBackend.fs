@@ -942,6 +942,20 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
             elif blur <= 0.0 && offsetX = 0.0 && offsetY = 0.0 && spread > 0.0 then
                 let ring = outer @ gradientFillPath (x + spread) (y + spread) iw ih (Some (clampR (max 0.0 (r - spread)) iw ih))
                 emit (Rbt.Renderer.Cmd.FillPath(ring, R.Solid c, R.EvenOdd))
+            elif blur <= 0.0 && r <= 0.01 then
+                let ix0 = max x (min (x + w) (x + spread + offsetX))
+                let ix1 = max ix0 (min (x + w) (x + spread + offsetX + iw))
+                let iy0 = max y (min (y + h) (y + spread + offsetY))
+                let iy1 = max iy0 (min (y + h) (y + spread + offsetY + ih))
+                let mh = iy1 - iy0
+                if iy0 > y + 0.001 then
+                    emit (Rbt.Renderer.Cmd.FillRect(R.rect x y w (iy0 - y), c))
+                if y + h > iy1 + 0.001 then
+                    emit (Rbt.Renderer.Cmd.FillRect(R.rect x iy1 w (y + h - iy1), c))
+                if mh > 0.001 && ix0 > x + 0.001 then
+                    emit (Rbt.Renderer.Cmd.FillRect(R.rect x iy0 (ix0 - x) mh, c))
+                if mh > 0.001 && x + w > ix1 + 0.001 then
+                    emit (Rbt.Renderer.Cmd.FillRect(R.rect ix1 iy0 (x + w - ix1) mh, c))
             elif blur <= 0.0 then
                 let inner = gradientFillPath (x + spread + offsetX) (y + spread + offsetY) iw ih (Some (clampR (max 0.0 (r - spread)) iw ih))
                 let pad = abs offsetX + abs offsetY + abs spread + 4.0
