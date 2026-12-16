@@ -1249,20 +1249,39 @@ let private buildImageMaskOps (box: MLayoutBox) (style: Style.Style) (imgState: 
                         drawTile tileX tileY tiles.TileWidth tiles.TileHeight
     match imgState with
     | Browser.ResourceStore.SvgReady (source, Some (iw, ih)) when iw > 0 && ih > 0 ->
-        let mutable cachedOps: DrawOp list option = None
-        placeTiles (float iw) (float ih) (fun tx ty tw th ->
-            let tileOps =
-                match cachedOps with
-                | Some ops -> ops
-                | None ->
-                    let ops = renderSvgSource source 0.0 0.0 tw th
-                    cachedOps <- Some ops
-                    ops
+        let (finalW, finalH) = calculateBackgroundSize maskSize w h (float iw) (float ih)
+        if finalW > 0.0 && finalH > 0.0 then
+            let (posX, posY) =
+                match maskPosValue with
+                | Some _ -> calculateBackgroundPositionValue maskPosValue x y w h finalW finalH
+                | None -> (x, y)
+            let tiles = planBackgroundTiles maskRepeat x y w h posX posY finalW finalH
+            let pw = max 1 (int (System.Math.Round tiles.TileWidth))
+            let ph = max 1 (int (System.Math.Round tiles.TileHeight))
+            let tileOps = renderSvgSource source 0.0 0.0 (float pw) (float ph)
             if not tileOps.IsEmpty then
-                maskOps.Add(Save)
-                maskOps.Add(Translate(tx, ty))
-                maskOps.AddRange(tileOps)
-                maskOps.Add(Restore))
+                if tiles.Xs.Length <= 1 && tiles.Ys.Length <= 1 then
+                    for ty in tiles.Ys do
+                        for tx in tiles.Xs do
+                            maskOps.Add(Save)
+                            maskOps.Add(Translate(tx, ty))
+                            if abs (tiles.TileWidth - float pw) > 0.01 || abs (tiles.TileHeight - float ph) > 0.01 then
+                                maskOps.Add(Scale(tiles.TileWidth / float pw, tiles.TileHeight / float ph))
+                            maskOps.AddRange(tileOps)
+                            maskOps.Add(Restore)
+                else
+                    let rx, ry, rw, rh =
+                        match maskRepeat with
+                        | Some Style.RepeatX -> x, posY, w, tiles.TileHeight
+                        | Some Style.RepeatY -> posX, y, tiles.TileWidth, h
+                        | _ -> x, y, w, h
+                    let relX = rx - posX
+                    let relY = ry - posY
+                    let rectPath = sprintf "M %g %g H %g V %g H %g Z" relX relY (relX + rw) (relY + rh) relX
+                    maskOps.Add(Save)
+                    maskOps.Add(Translate(posX, posY))
+                    maskOps.Add(FillPathWithPattern(rectPath, DrawOp.NonZero, tileOps, tiles.TileWidth, tiles.TileHeight))
+                    maskOps.Add(Restore)
     | Browser.ResourceStore.SvgReady (source, _) ->
         let (finalW, finalH) =
             match maskSize with
@@ -1499,6 +1518,44 @@ let private parseCssClipPath (text: string) (x: float) (y: float) (w: float) (h:
                     | None -> ok <- false
                 else ok <- false
         if ok && idx > 0 then Some (sb.ToString() + "Z") else None
+    elif lower.StartsWith("inset(") && s.EndsWith(")") then
+        let inner = s.Substring(6, s.Length - 7).Trim()
+        let toks = splitWsTokens inner
+        let roundIdx = toks |> Array.tryFindIndex (fun t -> t.Equals("round", StringComparison.OrdinalIgnoreCase))
+        let edgeToks =
+            match roundIdx with
+            | Some i -> toks.[0 .. i - 1]
+            | None -> toks
+        if edgeToks.Length >= 1 && edgeToks.Length <= 4 then
+            let (ts, rs, bs, ls) =
+                match edgeToks.Length with
+                | 1 -> edgeToks.[0], edgeToks.[0], edgeToks.[0], edgeToks.[0]
+                | 2 -> edgeToks.[0], edgeToks.[1], edgeToks.[0], edgeToks.[1]
+                | 3 -> edgeToks.[0], edgeToks.[1], edgeToks.[2], edgeToks.[1]
+                | _ -> edgeToks.[0], edgeToks.[1], edgeToks.[2], edgeToks.[3]
+            match resolveCoord ts 0.0 h true, resolveCoord rs 0.0 w true, resolveCoord bs 0.0 h true, resolveCoord ls 0.0 w true with
+            | Some topOff, Some rightOff, Some bottomOff, Some leftOff ->
+                let x0 = x + leftOff
+                let y0 = y + topOff
+                let x1 = x + w - rightOff
+                let y1 = y + h - bottomOff
+                if x1 <= x0 || y1 <= y0 then
+                    Some (sprintf "M %g %g Z" x0 y0)
+                else
+                    let rw = x1 - x0
+                    let rh = y1 - y0
+                    let roundR =
+                        match roundIdx with
+                        | Some i when i + 1 < toks.Length ->
+                            match resolveCoord toks.[i + 1] 0.0 (min rw rh) true with
+                            | Some r when r > 0.0 -> Some r
+                            | _ -> None
+                        | _ -> None
+                    match roundR with
+                    | Some r -> Some (roundedRectPathDataXY x0 y0 rw rh (r, r) (r, r) (r, r) (r, r))
+                    | None -> Some (sprintf "M %g %g H %g V %g H %g Z" x0 y0 x1 y1 x0)
+            | _ -> None
+        else None
     else None
 
 let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (listMarkerValue: int option) (svgCtx: SvgContext) : DrawOp list =
@@ -2771,6 +2828,57 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
         // SVG primitive coordinates, including percentage bases and absent
         // geometry attributes, are the same ones used to report bounds and hits.
         | ("rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon") as tag, _ ->
+            let fill = shapeFill svgCtx box
+            let fillRefId = match fill with CssParser.Keyword s -> Svg.Gradient.parseUrlRef s | _ -> None
+            let emitFilledPathWithServer pathData fillRule boundsFn =
+                let fillOpacity = svgOpacity box "fill-opacity"
+                if not (isNoPaint fill) && fillOpacity > 0.0 then
+                    match fillRefId with
+                    | Some refId ->
+                        match svgCtx.Defs.Gradients.TryFind refId with
+                        | Some (Svg.LinearGradient (x1, y1, x2, y2, stops, units)) ->
+                            let drawStops = stops |> List.map (fun s ->
+                                let c = if s.Opacity < 1.0 || fillOpacity < 1.0
+                                        then Color.rgba s.Color.R s.Color.G s.Color.B (byte (float s.Color.A * s.Opacity * fillOpacity))
+                                        else s.Color
+                                (s.Offset, c))
+                            let (ax1, ay1, ax2, ay2) =
+                                match units with
+                                | Svg.ObjectBoundingBox ->
+                                    let bx, by, bw, bh = boundsFn ()
+                                    bx + x1 * bw, by + y1 * bh, bx + x2 * bw, by + y2 * bh
+                                | Svg.UserSpaceOnUse -> (x1, y1, x2, y2)
+                            ops.Add(FillPathWithLinearGradient (pathData, fillRule, ax1, ay1, ax2, ay2, drawStops, false))
+                        | Some (Svg.RadialGradient (cx, cy, r, fx, fy, stops, units)) ->
+                            let drawStops = stops |> List.map (fun s ->
+                                let c = if s.Opacity < 1.0 || fillOpacity < 1.0
+                                        then Color.rgba s.Color.R s.Color.G s.Color.B (byte (float s.Color.A * s.Opacity * fillOpacity))
+                                        else s.Color
+                                (s.Offset, c))
+                            let (acx, acy, ar, afx, afy) =
+                                match units with
+                                | Svg.ObjectBoundingBox ->
+                                    let bx, by, bw, bh = boundsFn ()
+                                    bx + cx * bw, by + cy * bh, r * min bw bh, bx + fx * bw, by + fy * bh
+                                | Svg.UserSpaceOnUse -> (cx, cy, r, fx, fy)
+                            ops.Add(FillPathWithRadialGradient (pathData, fillRule, acx, acy, ar, afx, afy, drawStops, false))
+                        | None ->
+                            match svgCtx.Defs.Patterns.TryFind refId, svgCtx.PatternContents.TryFind refId with
+                            | Some pattern, Some patternChildren when pattern.Width > 0.0 && pattern.Height > 0.0 ->
+                                let rawOps =
+                                    patternChildren
+                                    |> List.collect (fun child -> paintBoxWithContext None 0.0 0.0 child None 0 None svgCtx)
+                                let patternOps =
+                                    if pattern.X <> 0.0 || pattern.Y <> 0.0 then
+                                        [ Save; Translate(pattern.X, pattern.Y) ] @ rawOps @ [ Restore ]
+                                    else rawOps
+                                ops.Add(FillPathWithPattern (pathData, fillRule, patternOps, pattern.Width, pattern.Height))
+                            | _ ->
+                                ops.Add(SetFillColor Color.black)
+                                ops.Add(FillPath (pathData, fillRule))
+                    | None ->
+                        ops.Add(SetFillColor (svgColor svgCtx box fill fillOpacity))
+                        ops.Add(FillPath (pathData, fillRule))
             ops.Add(Save)
             let hasMask = applySvgMask ops box svgCtx
             if style.Transform.IsNone then
@@ -2787,7 +2895,18 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                 match box.attrs.TryFind "points" with
                 | Some s ->
                     let points = Svg.Geometry.points s
-                    if beginFill ops svgCtx box then ops.Add(FillPolygon points)
+                    if tag = "polygon" && fillRefId.IsSome && not points.IsEmpty then
+                        let sb = System.Text.StringBuilder()
+                        points |> List.iteri (fun idx (px, py) ->
+                            sb.Append(if idx = 0 then "M " else "L ") |> ignore
+                            sb.Append(sprintf "%g %g " px py) |> ignore)
+                        sb.Append("Z") |> ignore
+                        let minX = points |> List.map fst |> List.min
+                        let maxX = points |> List.map fst |> List.max
+                        let minY = points |> List.map snd |> List.min
+                        let maxY = points |> List.map snd |> List.max
+                        emitFilledPathWithServer (sb.ToString()) DrawOp.NonZero (fun () -> (minX, minY, maxX - minX, maxY - minY))
+                    elif beginFill ops svgCtx box then ops.Add(FillPolygon points)
                     if beginStroke ops box svgCtx then
                         if tag = "polygon" then ops.Add(StrokePolygon points)
                         else ops.Add(StrokePolyline points)
@@ -2795,12 +2914,26 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
             | _ ->
                 match Svg.Geometry.shape tag box.attrs svgCtx.ViewportW svgCtx.ViewportH style.FontSize 0. with
                 | Some (Svg.Geometry.Oval (cx,cy,rx,ry)) ->
-                    if beginFill ops svgCtx box then
+                    if fillRefId.IsSome then
+                        let ellipsePath =
+                            sprintf "M %g %g A %g %g 0 1 0 %g %g A %g %g 0 1 0 %g %g Z"
+                                (cx - rx) cy rx ry (cx + rx) cy rx ry (cx - rx) cy
+                        emitFilledPathWithServer ellipsePath DrawOp.NonZero (fun () -> (cx - rx, cy - ry, rx * 2.0, ry * 2.0))
+                    elif beginFill ops svgCtx box then
                         ops.Add(if tag = "circle" then FillCircle(cx,cy,rx) else FillEllipse(cx,cy,rx,ry))
                     if beginStroke ops box svgCtx then
                         ops.Add(if tag = "circle" then StrokeCircle(cx,cy,rx) else StrokeEllipse(cx,cy,rx,ry))
                 | Some (Svg.Geometry.Rectangle (left,top,w,h,rx,ry)) ->
-                    if rx > 0. && ry > 0. && rx <> ry then
+                    let useRounded = rx > 0. && ry > 0. && rx <> ry
+                    let rectPath () =
+                        if rx > 0. || ry > 0. then
+                            let (ax, ay) = if useRounded then (rx, ry) else let r = min rx ry in (r, r)
+                            roundedRectPathDataXY left top w h (ax, ay) (ax, ay) (ax, ay) (ax, ay)
+                        else
+                            sprintf "M %g %g H %g V %g H %g Z" left top (left + w) (top + h) left
+                    if fillRefId.IsSome then
+                        emitFilledPathWithServer (rectPath ()) DrawOp.NonZero (fun () -> (left, top, w, h))
+                    elif useRounded then
                         let r = rx,ry
                         let path = roundedRectPathDataXY left top w h r r r r
                         if beginFill ops svgCtx box then ops.Add(FillPath(path, DrawOp.NonZero))
@@ -2809,7 +2942,10 @@ let rec paintBoxWithContext (stacking: StackingPlan option) (absX: float) (absY:
                         let r = min rx ry
                         if beginFill ops svgCtx box then
                             ops.Add(if r > 0. then FillRoundRect(left,top,w,h,r) else FillRect(left,top,w,h))
-                        if beginStroke ops box svgCtx then
+                    if (fillRefId.IsSome || not useRounded) && beginStroke ops box svgCtx then
+                        if useRounded then ops.Add(StrokePath (rectPath ()))
+                        else
+                            let r = min rx ry
                             ops.Add(if r > 0. then StrokeRoundRect(left,top,w,h,r) else StrokeRect(left,top,w,h))
                 | _ -> ()
             if hasMask then ops.Add(RestoreClip)

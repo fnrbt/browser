@@ -13453,6 +13453,129 @@ let private testBatch36CompatParity () =
             underlineOk underlineDiag indentOk indentDiag floatDropOk floatDropDiag blendOk varOk varDiag svgMaskOk hasGradMask hasLumMask hasAlphaMask
     )
 
+let private testBatch37CompatParity () =
+    test "Batch 37 Wave 1: SVG primitive pattern/repeat mask, mixed float comment skip, col-flex bottom margin, logical size + clip-path inset, input height" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText =
+            let sheet = Browser.CssParser.parse Browser.UserAgentCss.css @ Browser.CssParser.parse cssText
+            Browser.IncrementalLayout.layoutRoot
+                (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                1280.0 720.0 sheet
+                { Browser.Units.Context.defaults with ViewportWidth = 1280.0; ViewportHeight = 720.0 }
+                Map.empty (Browser.IncrementalLayout.createStats())
+            |> fst
+
+        // 1. SVG <rect fill="url(#p)"> + repeated mask-image past tile 64 (200x40 / 10x10 = 80 tiles)
+        let prevStore = Browser.ResourceStore.installed ()
+        let store = Browser.ResourceStore.create ()
+        let svgMaskUrl = "batch37-pat.svg"
+        let svgPatDoc = """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="10" height="10"><rect x="0" y="0" width="4" height="10" fill="white"/></pattern></defs><rect width="100%" height="100%" fill="url(#p)"/></svg>"""
+        Browser.ResourceStore.deliverImage store svgMaskUrl (Browser.ResourceStore.Undecoded ("image/svg+xml", svgPatDoc))
+        Browser.ResourceStore.install store
+        let patMaskOk, patMaskDiag =
+            try
+                let boxMask =
+                    layoutHtml
+                        (sprintf """body { margin: 0; } #pat37 { width: 200px; height: 40px; background: rgb(160, 0, 220); mask-image: url(%s); mask-size: 10px 10px; mask-repeat: repeat; }""" svgMaskUrl)
+                        """<html><body><div id="pat37"></div></body></html>"""
+                let ops = Browser.Paint.paint boxMask
+                let hasPatOp =
+                    ops |> List.exists (function
+                        | Browser.DrawOp.SaveMask inner ->
+                            inner |> List.exists (function Browser.DrawOp.FillPathWithPattern _ -> true | _ -> false)
+                        | _ -> false)
+                let backend = Rbt.Renderer.Raster.create ()
+                backend.Init 200 40
+                backend.Submit (Clear (Color.rgba 0uy 0uy 0uy 0uy) :: Browser.RendererBackend.translate ops)
+                let fb = backend.Finish()
+                let pxAt x y =
+                    let c = fb.Px.Span.[y * fb.W + x]
+                    Pixel.r c, Pixel.g c, Pixel.b c, Pixel.a c
+                // Stripes cover x=[0..3] mod 10, transparent gaps cover x=[5..8] mod 10, including tile #80 at x=190..199
+                let (rOn1, _, bOn1, aOn1) = pxAt 2 20
+                let (_, _, _, aOff1) = pxAt 7 20
+                let (rOn80, _, bOn80, aOn80) = pxAt 192 20
+                let (_, _, _, aOff80) = pxAt 197 20
+                hasPatOp && aOn1 > 200uy && bOn1 > 200uy && rOn1 > 140uy && aOff1 < 20uy
+                && aOn80 > 200uy && bOn80 > 200uy && rOn80 > 140uy && aOff80 < 20uy,
+                sprintf "patOp=%b on1=(%d,%d,%d) off1=%d on80=(%d,%d,%d) off80=%d" hasPatOp rOn1 bOn1 aOn1 aOff1 rOn80 bOn80 aOn80 aOff80
+            finally
+                Browser.ResourceStore.install prevStore
+
+        // 2. Python mixed float + inline skipping HTML comment nodes
+        let rec findText txt (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.tag = "text" && b.text = Some txt then Some b
+            else b.children |> List.tryPick (findText txt)
+        let boxPy =
+            layoutHtml
+                """body { margin: 0; } #c37 { float: right; } .d37 { display: inline; } .o37 { float: right; width: 80px; height: 24px; }"""
+                """<html><body><div id="c37"><a id="d37" class="d37">Donate</a><div id="o37" class="o37">Opt</div><!-- end options-bar --></div></body></html>"""
+        let pyOk, pyDiag =
+            match findText "Donate" boxPy, findById "o37" boxPy with
+            | Some d, Some o ->
+                abs (d.y - o.y) < 12.0 && o.x >= d.x + d.width - 1.0,
+                sprintf "d=(%.1f,%.1f %.1fx%.1f) o=(%.1f,%.1f %.1fx%.1f)" d.x d.y d.width d.height o.x o.y o.width o.height
+            | _ -> false, "missing"
+
+        // 3. Auto-height flex-direction: column includes last item's margin-bottom
+        let boxFlexCol =
+            layoutHtml
+                """body { margin: 0; } #fc37 { display: flex; flex-direction: column; width: 120px; } #fci37 { height: 20px; margin-bottom: 20px; }"""
+                """<html><body><div id="fc37"><div id="fci37">Item</div></div></body></html>"""
+        let flexColOk, flexColDiag =
+            match findById "fc37" boxFlexCol with
+            | Some fc -> abs (fc.height - 40.0) < 0.5, sprintf "h=%.1f" fc.height
+            | None -> false, "missing"
+
+        // 4. CSS logical sizing (inline-size/block-size) + clip-path: inset(50%) hides pixels
+        let boxLog =
+            layoutHtml
+                """body { margin: 0; background: #fff; } #sr37 { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); color: #f00; }"""
+                """<html><body><span id="sr37">SecretText</span></body></html>"""
+        let logOk, logDiag =
+            match findById "sr37" boxLog with
+            | Some sr ->
+                let ops = Browser.Paint.paint boxLog
+                let backend = Rbt.Renderer.Raster.create ()
+                backend.Init 100 30
+                backend.Submit (Browser.RendererBackend.translate ops)
+                let fb = backend.Finish()
+                let redCount = countColor fb 0 0 100 30 Color.red 40
+                let hasRed = redCount > 0
+                abs (sr.width - 1.0) < 0.1 && abs (sr.height - 1.0) < 0.1 && not hasRed,
+                sprintf "size=%.1fx%.1f hasRed=%b" sr.width sr.height hasRed
+            | None -> false, "missing"
+
+        // 5. Default <input> intrinsic height (~18px content vs old 28px at 16px font)
+        let boxInput =
+            layoutHtml
+                """body { margin: 0; font-size: 16px; } #in37 { padding: 4px 6px; border: 1px solid #000; }"""
+                """<html><body><input id="in37" type="text" /></body></html>"""
+        let inputOk, inputDiag =
+            match findById "in37" boxInput with
+            | Some inp -> inp.height >= 26.0 && inp.height <= 30.0, sprintf "h=%.1f" inp.height
+            | None -> false, "missing"
+
+        // 6. Wave 2: percentage-width child inside shrink-to-fit inline-block resolves against finalized width
+        let boxStf =
+            layoutHtml
+                """body { margin: 0; } #hdr37 { display: inline-block; } #ref37 { width: 120px; height: 20px; } #hl37 { width: 120%; margin-left: -10%; height: 12px; }"""
+                """<html><body><header id="hdr37"><div id="ref37"></div><div id="hl37"></div></header></body></html>"""
+        let stfOk, stfDiag =
+            match findById "hl37" boxStf with
+            | Some hl ->
+                abs (hl.width - 144.0) < 0.5 && abs (hl.x - (-12.0)) < 0.5,
+                sprintf "hl=(x=%.1f w=%.1f)" hl.x hl.width
+            | None -> false, "missing"
+
+        patMaskOk && pyOk && flexColOk && logOk && inputOk && stfOk,
+        sprintf "patMask=%b(%s) py=%b(%s) flexCol=%b(%s) log=%b(%s) input=%b(%s) stf=%b(%s)"
+            patMaskOk patMaskDiag pyOk pyDiag flexColOk flexColDiag logOk logDiag inputOk inputDiag stfOk stfDiag
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -13950,6 +14073,7 @@ let runAll () =
     testBatch34CompatParity()
     testBatch35CompatParity()
     testBatch36CompatParity()
+    testBatch37CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

@@ -3150,6 +3150,7 @@ let private knownSupportsProperties =
         "filter"; "backdrop-filter"; "mix-blend-mode"; "mask"; "mask-image"; "-webkit-mask"; "-webkit-mask-image"; "mask-composite"; "-webkit-mask-composite"; "visibility"; "cursor"; "pointer-events"
         "white-space"; "word-break"; "overflow-wrap"; "text-overflow"; "text-transform"; "text-decoration"; "-webkit-text-fill-color"
         "letter-spacing"; "word-spacing"; "box-sizing"; "min-width"; "max-width"; "min-height"; "max-height"
+        "inline-size"; "block-size"; "min-inline-size"; "max-inline-size"; "min-block-size"; "max-block-size"
         "float"; "clear"; "object-fit"; "aspect-ratio"; "outline"; "outline-width"; "outline-style"; "outline-color"; "outline-offset"; "list-style"; "list-style-image"; "content"; "border-image-source"
         "border-collapse"; "table-layout"; "vertical-align"; "column-count"; "column-width"
         "resize"; "user-select"; "will-change"; "backface-visibility"; "color-scheme"; "appearance"
@@ -3587,6 +3588,7 @@ let private supportsKnownPropertyValue prop value =
         | "border-block-start-color" | "border-block-end-color" | "border-inline-start-color" | "border-inline-end-color"
         | "column-rule-color" -> supportsColorValue value
         | "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
+        | "inline-size" | "block-size" | "min-inline-size" | "max-inline-size" | "min-block-size" | "max-block-size"
         | "flex-basis" | "column-width" ->
             value = "auto"
             || value = "min-content"
@@ -6056,6 +6058,12 @@ let private physicalLogicalProperty rtl (property: string) =
       | "border-start-end-radius" -> "border-top-" + endSide + "-radius"
       | "border-end-start-radius" -> "border-bottom-" + startSide + "-radius"
       | "border-end-end-radius" -> "border-bottom-" + endSide + "-radius"
+      | "inline-size" -> "width"
+      | "block-size" -> "height"
+      | "min-inline-size" -> "min-width"
+      | "max-inline-size" -> "max-width"
+      | "min-block-size" -> "min-height"
+      | "max-block-size" -> "max-height"
       | _ -> prop
     if isY then mapped + "-y" else mapped
 
@@ -6079,6 +6087,8 @@ let private cascadeWinners hasLogical (expanded: MatchedDecl list) =
                 if isBoxSide then
                     [{ d with Property = logicalCascadePrefix + "ltr:" + left }
                      { d with Property = logicalCascadePrefix + "rtl:" + right }]
+                elif left = right && d.Property <> left then
+                    [{ d with Property = left }]
                 else [d])
     candidates
     |> List.fold (fun winners decl ->

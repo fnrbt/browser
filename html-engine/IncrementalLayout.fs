@@ -4918,7 +4918,7 @@ let rec private layoutNodeInContext canonical projection
                                 let items = positionedItems |> List.ofSeq
                                 let maxBottom =
                                     if items.IsEmpty then inset.Top
-                                    else items |> List.map (fun b -> b.y + b.height) |> List.max
+                                    else max inset.Top (items |> List.map (fun b -> b.y + b.height + b.style.BoxModel.Margin.Bottom) |> List.max)
                                 (containerCrossSize + inset.Left + inset.Right, maxBottom + inset.Bottom)
                         else
                             let w = if isRow then containerMainSize + inset.Left + inset.Right
@@ -6819,19 +6819,21 @@ let rec private layoutNodeInContext canonical projection
                                 let cHeight = y + inset.Bottom
                                 (cWidth, cHeight, positionedItems |> List.ofSeq)
                         elif not floatChildren.IsEmpty
-                             && not (match exposed |> List.tryFind (fun c -> not (isWhitespaceOnly c)) with
+                             && not (let isIgnored (c: MLayoutBox) = c.tag = "comment" || c.style.Display = DisplayNone || isWhitespaceOnly c
+                                     match exposed |> List.tryFind (fun c -> not (isIgnored c)) with
                                      | Some firstChild when firstChild.style.Float = FloatNone ->
                                          floatChildren |> List.exists (fun fc ->
                                              let fm = fc.style.BoxModel.Margin
                                              fc.width + fm.Left + fm.Right >= childAvailWidth - 1.0)
                                      | _ -> false)
-                             && (nonFloatChildren |> List.exists (fun c -> not (isWhitespaceOnly c)))
-                             && (nonFloatChildren |> List.forall (fun c -> isWhitespaceOnly c || isInlineLevel c)) then
+                             && (nonFloatChildren |> List.exists (fun c -> not (c.tag = "comment" || c.style.Display = DisplayNone || isWhitespaceOnly c)))
+                             && (nonFloatChildren |> List.forall (fun c -> c.tag = "comment" || c.style.Display = DisplayNone || isWhitespaceOnly c || isInlineLevel c)) then
                             // Mixed: floats + inline content - inline content wraps around floats
                             let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
                             let positionedItems = ResizeArray<MLayoutBox>()
                             let floatExclusions = ResizeArray<FloatExclusion>()
-                            let flatNonFloat = if flattened then nonFloatChildren else flattenInlineContent nonFloatChildren
+                            let visibleNonFloat = nonFloatChildren |> List.filter (fun c -> c.tag <> "comment" && c.style.Display <> DisplayNone)
+                            let flatNonFloat = if flattened then visibleNonFloat else flattenInlineContent visibleNonFloat
                             let inlineWidth =
                                 if childAvailWidth < 50000.0 then childAvailWidth
                                 else
@@ -6880,7 +6882,7 @@ let rec private layoutNodeInContext canonical projection
                                         Bottom = floatY + child.height
                                         Width = outerWidth
                                     })
-                                else
+                                elif child.tag <> "comment" && child.style.Display <> DisplayNone then
                                     if not (isWhitespaceOnly child) then
                                         hasPrecedingNonWs <- true
                                     if flattened then
@@ -7832,8 +7834,10 @@ let rec private layoutNodeInContext canonical projection
                         elif inputType = "image" && (parseAttrFloat "height").IsSome then
                             (parseAttrFloat "height").Value + padding.Top + padding.Bottom + borderV
                         else
-                            // Default intrinsic height for <input>: fontSize * 1.5 + 4
-                            let inputHeight = style.FontSize * 1.5 + 4.0
+                            let inputHeight =
+                                match style.LineHeight with
+                                | Some lh when lh > 0.0 -> style.FontSize * lh
+                                | _ -> System.Math.Round(style.FontSize * 1.15)
                             inputHeight + padding.Top + padding.Bottom + borderV
                 elif tag = "button" then
                     match style.Height with
@@ -8031,6 +8035,43 @@ let rec private layoutNodeInContext canonical projection
                         match child.style.Position with
                         | Absolute | Fixed -> child
                         | _ -> { child with y = child.y + shift })
+                else positionedBoxes
+
+            let positionedBoxes =
+                if childAvailWidth >= 50000.0 && width < 50000.0 && (style.Display = InlineBlock || style.Float <> FloatNone) then
+                    let finalContentW = max 0.0 (width - padding.Left - padding.Right - borderH)
+                    if finalContentW > 0.0 then
+                        positionedBoxes |> List.map (fun child ->
+                            if child.style.Position = Absolute || child.style.Position = Fixed then child
+                            else
+                                let childWOpt =
+                                    if child.style.Width.IsSome then None
+                                    else
+                                        match Map.tryFind "width" child.computed with
+                                        | Some (CssParser.Length (_, "%") as wVal)
+                                        | Some (CssParser.Calc _ as wVal) ->
+                                            Units.resolveWithPercentageBase (Some finalContentW) { ctx with FontSize = child.style.FontSize } wVal
+                                        | _ -> None
+                                let resolvedW =
+                                    match childWOpt with
+                                    | Some rawW ->
+                                        let cbPad = child.style.BoxModel.Padding.Left + child.style.BoxModel.Padding.Right + child.style.BoxModel.Border.Left.Width + child.style.BoxModel.Border.Right.Width
+                                        let boxW =
+                                            match child.style.BoxModel.BoxSizing with
+                                            | ContentBox -> rawW + cbPad
+                                            | BorderBox -> max cbPad rawW
+                                        let minW = child.style.BoxModel.MinWidth |> Option.defaultValue 0.0
+                                        let maxW = child.style.BoxModel.MaxWidth |> Option.defaultValue System.Double.MaxValue
+                                        max minW (min maxW boxW)
+                                    | None -> child.width
+                                let newX =
+                                    match Map.tryFind "margin-left" child.computed with
+                                    | Some (CssParser.Length (mlPct, "%")) -> inset.Left + (finalContentW * mlPct / 100.0)
+                                    | _ -> child.x
+                                if resolvedW <> child.width || newX <> child.x then
+                                    { child with width = resolvedW; x = newX }
+                                else child)
+                    else positionedBoxes
                 else positionedBoxes
 
             let positionedBoxes =

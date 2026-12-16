@@ -1030,10 +1030,17 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
             let segs = parseSvgPath pathData
             let patternCmds = translate patternOps
             let backend = Rbt.Renderer.Raster.create()
-            backend.Init (int patternWidth) (int patternHeight)
-            backend.Submit patternCmds
+            let pw = max 1 (int (System.Math.Round patternWidth))
+            let ph = max 1 (int (System.Math.Round patternHeight))
+            backend.Init pw ph
+            backend.Submit (Rbt.Renderer.Cmd.Clear (R.Color.rgba 0uy 0uy 0uy 0uy) :: patternCmds)
             let patternFb = backend.Finish()
-            let paint = R.TilingPaint(patternFb, R.Matrix3x2.identity, R.Repeat, R.Repeat)
+            let sx = if float pw > 0.0 then patternWidth / float pw else 1.0
+            let sy = if float ph > 0.0 then patternHeight / float ph else 1.0
+            let patMatrix =
+                if abs (sx - 1.0) > 1e-4 || abs (sy - 1.0) > 1e-4 then R.Matrix3x2.scale sx sy
+                else R.Matrix3x2.identity
+            let paint = R.TilingPaint(patternFb, patMatrix, R.Repeat, R.Repeat)
             emit (Rbt.Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
 
     closeTransforms ()

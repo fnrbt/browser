@@ -1403,6 +1403,8 @@ type private AnimState = {
     Duration: float
     Delay: float
     Iterations: float
+    Fill: string
+    FinalStyles: (string * string) list
     mutable CurrentTime: float option
     mutable StartTime: float option
     mutable PlaybackRate: float
@@ -1478,13 +1480,72 @@ let private installWebAnimations (realm: Binding.Realm) (_ctx: VmDom.Context) =
 
     let finite (n: float) = not (System.Double.IsNaN n || System.Double.IsInfinity n)
 
+    let toKebab (name: string) =
+        if name.StartsWith("--", System.StringComparison.Ordinal) then name
+        else
+            let sb = System.Text.StringBuilder(name.Length + 4)
+            for i in 0 .. name.Length - 1 do
+                let c = name.[i]
+                if c >= 'A' && c <= 'Z' then
+                    sb.Append('-') |> ignore
+                    sb.Append(char (int c + 32)) |> ignore
+                else
+                    sb.Append(c) |> ignore
+            sb.ToString()
+
+    let isArrayVal (v: JsValue) =
+        JsInterop.toBoolean (Binding.callMethod (JsInterop.get realm.Global "Array") "isArray" [ v ])
+
+    let extractFinalStyles (keyframes: JsValue) : (string * string) list =
+        let isMetaKey (k: string) = k = "offset" || k = "easing" || k = "composite"
+        if isArrayVal keyframes then
+            let len = JsInterop.arrayLength keyframes
+            if len <= 0 then []
+            else
+                let last = JsInterop.getIndex keyframes (len - 1)
+                if JsInterop.valueKind last < 6 then []
+                else
+                    let keys = Binding.callMethod realm.ObjectCtor "keys" [ last ]
+                    let kLen = JsInterop.arrayLength keys
+                    [ for i in 0 .. kLen - 1 do
+                        let k = JsInterop.toString (JsInterop.getIndex keys i)
+                        if not (isMetaKey k) then
+                            let v = JsInterop.get last k
+                            if not (JsInterop.isNullOrUndefined v) then
+                                yield toKebab k, JsInterop.toString v ]
+        elif JsInterop.valueKind keyframes >= 6 then
+            let keys = Binding.callMethod realm.ObjectCtor "keys" [ keyframes ]
+            let kLen = JsInterop.arrayLength keys
+            [ for i in 0 .. kLen - 1 do
+                let k = JsInterop.toString (JsInterop.getIndex keys i)
+                if not (isMetaKey k) then
+                    let v = JsInterop.get keyframes k
+                    let finalVal =
+                        if isArrayVal v then
+                            let vLen = JsInterop.arrayLength v
+                            if vLen > 0 then JsInterop.getIndex v (vLen - 1) else JsInterop.undefined ()
+                        else v
+                    if not (JsInterop.isNullOrUndefined finalVal) then
+                        yield toKebab k, JsInterop.toString finalVal ]
+        else []
+
+    let applyFinalStyles (s: AnimState) =
+        if not s.FinalStyles.IsEmpty then
+            let styleObj = JsInterop.get (JsInterop.ofShared s.Target) "style"
+            if JsInterop.valueKind styleObj >= 6 then
+                for prop, value in s.FinalStyles do
+                    Binding.callMethod styleObj "setProperty" [ JsInterop.ofString prop; JsInterop.ofString value ] |> ignore
+
     let finishAnimation (animObj: JsValue) (s: AnimState) =
         if s.PlayState <> "finished" then
             clearAnimTimer s
             s.PlayState <- "finished"
             s.CurrentTime <-
                 Some (if finite s.Iterations && finite s.Duration then s.Duration * max 1.0 s.Iterations else s.Duration)
-            removeActive s.Target.id animObj
+            if s.Fill = "forwards" || s.Fill = "both" then
+                applyFinalStyles s
+            else
+                removeActive s.Target.id animObj
             match s.FinishedPromise with
             | Some (_, resolve, _) -> Binding.callWith resolve (JsInterop.undefined ()) [ animObj ] |> ignore
             | None -> ()
@@ -1545,6 +1606,7 @@ let private installWebAnimations (realm: Binding.Realm) (_ctx: VmDom.Context) =
             JsInterop.set timing "duration" (JsInterop.ofNumber s.Duration)
             JsInterop.set timing "delay" (JsInterop.ofNumber s.Delay)
             JsInterop.set timing "iterations" (JsInterop.ofNumber s.Iterations)
+            JsInterop.set timing "fill" (JsInterop.ofString s.Fill)
             timing
         JsInterop.set eff "getTiming" (JsInterop.export0 "getTiming" 0 (fun _ _ -> mkTiming ()))
         JsInterop.set eff "getComputedTiming" (JsInterop.export0 "getComputedTiming" 0 (fun _ _ -> mkTiming ()))
@@ -1592,16 +1654,19 @@ let private installWebAnimations (realm: Binding.Realm) (_ctx: VmDom.Context) =
     Binding.operation1 realm animProto "updatePlaybackRate" 1 (fun this _ rate ->
         (animState this).PlaybackRate <- JsInterop.toNumber rate
         JsInterop.undefined ())
-    Binding.operation0 realm animProto "commitStyles" 0 (fun this _ -> ignore (animState this); JsInterop.undefined ())
+    Binding.operation0 realm animProto "commitStyles" 0 (fun this _ ->
+        applyFinalStyles (animState this)
+        JsInterop.undefined ())
     Binding.operation0 realm animProto "persist" 0 (fun this _ -> ignore (animState this); JsInterop.undefined ())
 
     let elemProto = Binding.prototypeOf realm "Element"
-    Binding.operation2 realm elemProto "animate" 1 (fun this _ _keyframes options ->
+    Binding.operation2 realm elemProto "animate" 1 (fun this _ keyframes options ->
         let target = Binding.receiver "Element" Browser.DomImpl.Element.is this
         let mutable duration = 0.0
         let mutable delay = 0.0
         let mutable iterations = 1.0
         let mutable id = ""
+        let mutable fill = "none"
         let kind = JsInterop.valueKind options
         if kind = 4 then
             duration <- max 0.0 (JsInterop.toNumber options)
@@ -1620,15 +1685,21 @@ let private installWebAnimations (realm: Binding.Realm) (_ctx: VmDom.Context) =
                 if not (System.Double.IsNaN n) then iterations <- max 0.0 n
             let rawId = JsInterop.get options "id"
             if not (Binding.isUndefined rawId) then id <- Binding.toDOMString rawId
+            let rawFill = JsInterop.get options "fill"
+            if not (JsInterop.isNullOrUndefined rawFill) then fill <- Binding.toDOMString rawFill
+        let finalStyles = extractFinalStyles keyframes
         let state = {
             Target = target; Id = id; PlayState = "running"
             Duration = duration; Delay = delay; Iterations = iterations
+            Fill = fill; FinalStyles = finalStyles
             CurrentTime = Some 0.0; StartTime = Some 0.0; PlaybackRate = 1.0
             TimerId = None; FinishedPromise = None
         }
         let animObj = JsInterop.ofShared state
         Binding.setPrototype realm animObj animProto
         addActive target.id animObj
+        if duration = 0.0 && delay <= 0.0 && (fill = "forwards" || fill = "both") then
+            applyFinalStyles state
         scheduleFinish animObj state
         animObj)
 
