@@ -4867,18 +4867,32 @@ let rec private layoutNodeInContext canonical projection
                         (cWidth, cHeight, sorted)
 
                 | Grid | InlineGrid ->
-                    let childList = ResizeArray<MLayoutBox>()
-                    let childDomIndices = ResizeArray<int>()
+                    let collected = ResizeArray<MLayoutBox * int>()
                     let mutable outOfFlow = []
                     let mutable gridDomIdx = 0
+                    let mutable hasNonZeroOrder = false
                     for child in allChildBoxes do
                         if child.style.Display <> DisplayNone && child.tag <> "comment" && not (isWhitespaceOnly child) then
                             if child.style.Position = Absolute || child.style.Position = Fixed then
                                 outOfFlow <- (gridDomIdx, child) :: outOfFlow
                             else
-                                childList.Add(child)
-                                childDomIndices.Add(gridDomIdx)
+                                if (child.style.Order |> Option.defaultValue 0) <> 0 then hasNonZeroOrder <- true
+                                collected.Add((child, gridDomIdx))
                         gridDomIdx <- gridDomIdx + 1
+                    // CSS Grid §5.1: auto-placement and track sizing traverse grid items
+                    // in `order`-modified document order.
+                    let orderedCollected =
+                        if hasNonZeroOrder then
+                            collected
+                            |> Seq.sortBy (fun (c, di) -> (c.style.Order |> Option.defaultValue 0, di))
+                            |> Seq.toArray
+                        else
+                            collected.ToArray()
+                    let childList = ResizeArray<MLayoutBox>(orderedCollected.Length)
+                    let childDomIndices = ResizeArray<int>(orderedCollected.Length)
+                    for (c, di) in orderedCollected do
+                        childList.Add(c)
+                        childDomIndices.Add(di)
                     let useSubgridColumns = style.SubgridColumns && parentGridColumns.IsSome && parentGridColumns.Value.Owner = node.id
                     let useSubgridRows = style.SubgridRows && parentGridRows.IsSome && parentGridRows.Value.Owner = node.id
                     // Cascade expands gap into both longhands. Only the current
@@ -5354,10 +5368,14 @@ let rec private layoutNodeInContext canonical projection
                                         let deficit = outer - spanned
                                         if deficit > 0.0 then
                                             if not wantFlex then
-                                                let mutable grow = last
-                                                while grow >= first && not (hasIntrinsicRowMinimum rowTracks.[grow]) do
-                                                    grow <- grow - 1
-                                                if grow >= first then rowHeights.[grow] <- rowHeights.[grow] + deficit
+                                                let mutable growCount = 0
+                                                for r in first .. last do
+                                                    if hasIntrinsicRowMinimum rowTracks.[r] then growCount <- growCount + 1
+                                                if growCount > 0 then
+                                                    let share = deficit / float growCount
+                                                    for r in first .. last do
+                                                        if hasIntrinsicRowMinimum rowTracks.[r] then
+                                                            rowHeights.[r] <- rowHeights.[r] + share
                                             else
                                                 let mutable targetCount = 0
                                                 for r in first .. last do
@@ -7606,7 +7624,15 @@ let rec private layoutNodeInContext canonical projection
                         match style.BoxModel.BoxSizing with
                         | ContentBox -> h + padding.Top + padding.Bottom + borderV
                         | BorderBox -> h
-                    | None -> contentHeight
+                    | None ->
+                        match style.AspectRatio with
+                        | Some (ratioW, ratioH) when ratioW > 0.0 ->
+                            match style.BoxModel.BoxSizing with
+                            | BorderBox -> width * ratioH / ratioW
+                            | ContentBox ->
+                                let contentW = width - padding.Left - padding.Right - borderH
+                                (contentW * ratioH / ratioW) + padding.Top + padding.Bottom + borderV
+                        | _ -> contentHeight
                 elif tag = "textarea" then
                     match style.Height with
                     | Some h ->

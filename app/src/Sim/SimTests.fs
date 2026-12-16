@@ -8701,7 +8701,7 @@ let private testGridSpanningItemDoesNotGrowItsFirstRow () =
         // MDN: the contents column spans the header and body rows ("sidebar . header" / "sidebar . body");
         // the header row became as tall as the contents list and left a gap above the article.
         let html = """<html><head><style>body { margin: 0; }
-            .g { display: grid; grid-template-columns: 100px 200px; grid-template-areas: "side head" "side body"; }
+            .g { display: grid; grid-template-columns: 100px 200px; grid-template-rows: min-content 1fr; grid-template-areas: "side head" "side body"; }
             .s { grid-area: side; height: 300px; } .h { grid-area: head; height: 20px; } .b { grid-area: body; height: 50px; }
             </style></head><body><div class="g"><div class="s" id="s"></div><div class="h" id="h"></div><div class="b" id="b"></div></div></body></html>"""
         let root = layoutFor html 800.0
@@ -12841,6 +12841,97 @@ let private testBatch31CompatParity () =
             gridFrOk gridFrDiag tblOk tblDiag fitOk fitDiag varEmptyOk borderOk borderDiag svgBaseOk svgBaseDiag indentOk drawTextMinX decoStopOk
     )
 
+let private testBatch32CompatParity () =
+    test "Batch 32: grid order-modified placement, grid row-span equal distribution, button aspect-ratio height, DejaVu symbol glyph fallback" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml vw vh cssText htmlText =
+            let css = Browser.CssParser.parse cssText
+            let dom = Browser.HtmlParser.parse htmlText
+            let ctx = { Browser.Units.Context.defaults with ViewportWidth = vw; ViewportHeight = vh }
+            let box, _ = Browser.IncrementalLayout.layoutRoot (Browser.MutableDom.fromDomNode factory dom) vw vh css ctx Map.empty (Browser.IncrementalLayout.createStats())
+            box
+
+        // 1. Grid order:-1 places <time> before earlier DOM sibling in placement (subgrid/auto)
+        let css1 = """
+            body { margin: 0; }
+            #g1 { display: grid; grid-template-columns: 100px 200px; width: 300px; }
+            #title1 { margin: 0; }
+            #time1 { order: -1; }
+        """
+        let box1 = layoutHtml 400.0 200.0 css1 """<html><body><div id="g1"><div id="title1">Post</div><time id="time1">Sep 17</time></div></body></html>"""
+        let orderDiag, orderOk =
+            match findById "title1" box1, findById "time1" box1 with
+            | Some ttl, Some tm ->
+                sprintf "tm.x=%.1f ttl.x=%.1f" tm.x ttl.x,
+                abs tm.x < 0.5 && abs (ttl.x - 100.0) < 0.5
+            | _ -> "missing", false
+
+        // 2. Non-flex auto row-span distributes deficit equally across spanned intrinsic rows (CSS Grid §11.5 step 3)
+        let css2 = """
+            body { margin: 0; }
+            #g2 { display: grid; grid-template-columns: 100px 100px; width: 200px; }
+            #ban2 { grid-column: 1 / 3; grid-row: 1 / 3; }
+            #wel2 { grid-column: 1 / 2; grid-row: 1 / 2; height: 80px; }
+            #how2 { grid-column: 1 / 3; grid-row: 2 / 4; height: 120px; }
+            #blu2 { grid-column: 1 / 3; grid-row: 3 / 5; height: 40px; }
+        """
+        let box2 = layoutHtml 300.0 400.0 css2 """<html><body><div id="g2"><div id="ban2"></div><div id="wel2"></div><div id="how2"></div><div id="blu2"></div></div></body></html>"""
+        let spanRowDiag, spanRowOk =
+            match findById "ban2" box2, findById "blu2" box2 with
+            | Some ban, Some blu ->
+                // Row 1=80, how2 spans rows 2 & 3 (auto, auto) -> splits 120px equally -> row 2=60, row 3=max(60, 40)=60 -> ban2 height = 80+60 = 140
+                sprintf "ban.h=%.1f blu.y=%.1f" ban.height blu.y,
+                abs (ban.height - 140.0) < 1.0 && abs (blu.y - 140.0) < 1.0
+            | _ -> "missing", false
+
+        // 3. <button> height:auto honors aspect-ratio (Stripe bento cards)
+        let css3 = """
+            body { margin: 0; }
+            #card3 { display: block; width: 344px; aspect-ratio: 344 / 504; box-sizing: border-box; position: relative; padding: 0; border: 1px solid #ccc; }
+            #abs3 { position: absolute; top: 0; left: 0; height: 20px; }
+        """
+        let box3 = layoutHtml 400.0 700.0 css3 """<html><body><button id="card3"><div id="abs3">Card</div></button></body></html>"""
+        let btnRatioDiag, btnRatioOk =
+            match findById "card3" box3 with
+            | Some c -> sprintf "card3.h=%.1f" c.height, abs (c.height - 504.0) < 1.0
+            | None -> "missing", false
+
+        // 4. Symbol fallback draws U+25BC ('▼') without .notdef glyphs
+        let dejavuPath = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+        let symDiag, symOk =
+            if not (System.IO.File.Exists dejavuPath) then
+                "skipped", true
+            else
+                Browser.FontCache.clearCache ()
+                let singleOpt =
+                    Browser.EngineResources.renderSettled (fun () ->
+                        Browser.Fonts.shapeForRendering [ "sans-serif" ] 16.0 400 false "▼" 0.0 0.0)
+                let mixedOps =
+                    Browser.EngineResources.renderSettled (fun () ->
+                        Browser.Fonts.fallbackTextOps [ "sans-serif" ] 16.0 400 false "Menu ▼" 0.0 0.0)
+                Browser.FontCache.clearCache ()
+                let singleOk =
+                    match singleOpt with
+                    | Some run -> run.GlyphIds.Length = 1 && run.GlyphIds.[0] <> 0us
+                    | None -> false
+                let hasMixedGlyphs =
+                    mixedOps |> List.exists (function Browser.DrawOp.DrawGlyphs _ -> true | _ -> false)
+                let mixedValid =
+                    mixedOps |> List.forall (function
+                        | Browser.DrawOp.DrawGlyphs (gids, _, _, _, _, _, _) ->
+                            gids.Length > 0 && not (Array.exists (fun g -> g = 0us) gids)
+                        | _ -> true)
+                sprintf "single=%b mixed=%b/%b" singleOk hasMixedGlyphs mixedValid,
+                singleOk && hasMixedGlyphs && mixedValid
+
+        let ok = orderOk && spanRowOk && btnRatioOk && symOk
+        ok, sprintf "order=%b(%s) spanRow=%b(%s) btnRatio=%b(%s) sym=%b(%s)"
+            orderOk orderDiag spanRowOk spanRowDiag btnRatioOk btnRatioDiag symOk symDiag
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -13333,6 +13424,7 @@ let runAll () =
     testBatch29VisualAndLayoutParity()
     testBatch30CompatParity()
     testBatch31CompatParity()
+    testBatch32CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

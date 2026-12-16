@@ -2711,6 +2711,21 @@ let runDomBindings () =
                     var ls = (95030).toLocaleString('en-US');
                     return [rootTag, entries.length, title, pf, ls].join('|');
                 });
+                t('strict block function decl does not clobber outer param', 'svelte-1fj0bgn|11|22', function () {
+                    'use strict';
+                    function jo(e, r, i) {
+                        var d = {};
+                        for (let a in r) {
+                            if (r[a] != null) {
+                                function i(...args) { return e[a].apply(this, args); }
+                                d[a] = i;
+                            }
+                        }
+                        return i + '|' + d.x(10) + '|' + d.y(20);
+                    }
+                    var obj = { x: function (v) { return v + 1; }, y: function (v) { return v + 2; } };
+                    return jo(obj, { x: 1, y: 1 }, 'svelte-1fj0bgn');
+                });
                 document.title = failures.length ? failures.join(' || ') : 'ok';
             });
         });

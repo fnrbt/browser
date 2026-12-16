@@ -753,6 +753,18 @@ let private directionSegments (text: string) (count: int) : (int * int * bool) l
                 start <- i
         List.ofSeq segments
 
+let private symbolFallbackFace (store: Store) : Face option =
+    if store.Offline then None
+    else
+        match cachedFace store "dejavu sans" with
+        | Some face -> Some face
+        | None ->
+            match systemFaceChecked store "DejaVu Sans" "DejaVu Sans" "dejavu sans" true with
+            | Found face ->
+                store.Resolved.["dejavu sans"] <- face.Handle
+                Some face
+            | _ -> None
+
 /// Lay out text in display order: each character from the first face of the chain that has it
 /// (or the first face), consecutive characters of one face and direction shaped as one run, left
 /// to right.
@@ -777,7 +789,13 @@ let private layoutRuns (store: Store) (faces: Face list) (fontSize: float) (weig
             let mutable pieceStart = segmentStart
             let mutable pieceFace : Face option = None
             for i in segmentStart .. segmentStart + segmentCount - 1 do
-                let face = faces |> List.tryFind (fun f -> hasGlyph f points.[i]) |> Option.defaultValue first
+                let face =
+                    match faces |> List.tryFind (fun f -> hasGlyph f points.[i]) with
+                    | Some f -> f
+                    | None ->
+                        match symbolFallbackFace store with
+                        | Some sym when hasGlyph sym points.[i] -> sym
+                        | _ -> first
                 match pieceFace with
                 | Some f when f.Handle = face.Handle -> ()
                 | Some f ->
@@ -907,14 +925,24 @@ let shapeForRendering (families: string list) (size: float) (weight: int) (itali
         | Some (face, syntheticBold) ->
             let drawn = drawWeight weight syntheticBold
             let runs = layoutFace current face size drawn text
-            let ids = ResizeArray<uint16>()
-            let positions = ResizeArray<float * float>()
-            for run in runs do
-                for g in run.Glyphs do
-                    ids.Add(uint16 g.GlyphId)
-                    positions.Add((x + g.X, y + g.Y))
-            Some { Face = face.Handle; Weight = drawn; GlyphIds = ids.ToArray(); Positions = positions.ToArray()
-                   TotalAdvance = totalAdvance runs; SyntheticBold = syntheticBold }
+            let singleFace =
+                match runs with
+                | [] -> Some face.Handle
+                | firstRun :: restRuns ->
+                    if restRuns |> List.forall (fun r -> r.Face.Handle = firstRun.Face.Handle) then
+                        Some firstRun.Face.Handle
+                    else None
+            match singleFace with
+            | None -> None
+            | Some resolvedHandle ->
+                let ids = ResizeArray<uint16>()
+                let positions = ResizeArray<float * float>()
+                for run in runs do
+                    for g in run.Glyphs do
+                        ids.Add(uint16 g.GlyphId)
+                        positions.Add((x + g.X, y + g.Y))
+                Some { Face = resolvedHandle; Weight = drawn; GlyphIds = ids.ToArray(); Positions = positions.ToArray()
+                       TotalAdvance = totalAdvance runs; SyntheticBold = syntheticBold }
         | None -> None
 
 /// Text drawn with per-glyph fallback over the family list's chain (web font subsets, the
