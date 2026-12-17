@@ -14635,18 +14635,23 @@ let testBatch52HostSpeedAndCompat () =
 
         // 3. FontCache default face + on-demand store catalog/match/face delivery invariants.
         let defaultHandle = Browser.FontCache.defaultFace ()
+        let defaultBytes = defaultHandle |> Option.bind Browser.FontCache.bytesOf
         let defaultBytesOk =
-            match defaultHandle with
-            | Some h ->
-                match Browser.FontCache.bytesOf h with
-                | Some bytes -> bytes.Length > 0
-                | None -> false
+            match defaultBytes with
+            | Some bytes -> bytes.Length > 0
             | None -> false
 
         let store = Browser.Fonts.create ()
         let catalogBefore = Browser.Fonts.catalogPending store
         Browser.Fonts.deliverCatalog store defaultHandle
         let catalogAfter = not (Browser.Fonts.catalogPending store)
+        let defaultQueuedOk =
+            match defaultHandle, defaultBytes with
+            | Some h, Some bytes ->
+                let queued = List.contains h (Browser.Fonts.pendingFaces store)
+                Browser.Fonts.deliverFace store h bytes
+                queued
+            | _ -> false
         let pendingBefore = Browser.Fonts.pendingMatches store
         let genBefore = store.Generation
         let missingChanged =
@@ -14655,6 +14660,7 @@ let testBatch52HostSpeedAndCompat () =
         let fontDeliveryOk =
             catalogBefore
             && catalogAfter
+            && defaultQueuedOk
             && not pendingBefore.IsEmpty
             && not missingChanged
             && store.Generation = genBefore

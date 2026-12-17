@@ -823,6 +823,13 @@ module private DocumentRuntime =
             let oldTextOffsets = Paint.selectionTextOffsets
             let oldStyleOverrides = Paint.styleOverrides
             let mutable scrollDepBg = hasDynamicAnim
+            let preReady =
+                doc.ReadyState = "complete"
+                && doc.PendingImages.IsEmpty
+                && doc.ResourceEvents.Count = 0
+                && not doc.PendingFonts
+                && not (ResourceStore.hasPending doc.Resources)
+                && not (Fonts.hasPending doc.Fonts)
             let ops =
                 try
                     Browser.Selection.currentSelection <- doc.Selection
@@ -830,11 +837,6 @@ module private DocumentRuntime =
                     Browser.Selection.focusedEditableId <- None
                     Paint.scrollState <- doc.InnerScroll
                     Paint.setViewportPaintContext scrollX scrollY width height
-                    // Batch 52 Paint.viewportClipY hook: when not preReady
-                    // (doc.ReadyState <> "complete" || not doc.PendingImages.IsEmpty || doc.ResourceEvents.Count > 0
-                    //  || doc.PendingFonts || ResourceStore.hasPending doc.Resources || Fonts.hasPending doc.Fonts),
-                    // set Paint.viewportClipY <- Some (scrollY, scrollY + height) (saved/restored in finally)
-                    // and guard lastFramePaint so clipped intermediate unready frames are not reused once ready.
                     Paint.scrollIndependentLayers <- true
                     Paint.overlayScrollbars <- doc.OverlayScrollbars
                     Paint.usedScrollDependentBackground <- false
@@ -845,7 +847,10 @@ module private DocumentRuntime =
                     let stacking =
                         if animOverrides.IsEmpty then VmDocument.stackingFor doc root
                         else IncrementalLayout.stackingPlanWithOverrides animOverrides root
-                    let result = bgOps @ Paint.paintWithStacking stacking root
+                    let painted =
+                        if preReady then Paint.paintWithStacking stacking root
+                        else Paint.paintWithStackingViewport (scrollY - height * 0.5) (scrollY + height * 1.5) stacking root
+                    let result = bgOps @ painted
                     scrollDepBg <- scrollDepBg || Paint.usedScrollDependentBackground
                     result
                 finally
@@ -861,7 +866,7 @@ module private DocumentRuntime =
                     Paint.selectionTextOffsets <- oldTextOffsets
                     Paint.styleOverrides <- oldStyleOverrides
                     Paint.topLayer <- []
-            if bgOps.IsEmpty && not scrollDepBg then
+            if preReady && bgOps.IsEmpty && not scrollDepBg then
                 lastFramePaint <-
                     Some (root, doc.Selection, doc.InnerScroll, topLayer, width, height, doc.LastScale, paintEpoch, totalW, totalH, background)
             else
