@@ -24,7 +24,7 @@ let isWindow (value: JsValue) =
 /// The JS object of a target.
 let jsOf (target: Target) : JsValue =
     match target with
-    | NodeTarget node -> JsInterop.ofShared node
+    | NodeTarget node -> Binding.ofNode node
     | ObjectTarget state -> if isNull state.Owner then JsInterop.ofShared state else state.Owner
 
 let private isWindowTarget (target: Target) =
@@ -238,7 +238,7 @@ let rec private retarget (a: JsValue) (b: Target) : JsValue =
         else
             match b with
             | NodeTarget target when shadowIncludingAncestor root target -> a
-            | _ -> retarget (JsInterop.ofShared root.parent.Value) b
+            | _ -> retarget (Binding.ofNode root.parent.Value) b
 
 /// "Find a slot" (DOM §4.2.2.3) with named slot assignment (the engine has no manual
 /// assignment): for an element or text whose parent is a shadow host, the first slot of the
@@ -315,7 +315,7 @@ let private appendToPath (event: EventState) (item: Target) (shadowAdjustedTarge
 /// The form owner of a form-associated element, or null.
 let private formOwner (element: DomNode) : JsValue =
     match Forms.formOwnerNode element with
-    | Some form -> JsInterop.ofShared form
+    | Some form -> Binding.ofNode form
     | None -> JsInterop.nullValue ()
 
 /// Compiles the body of an event handler content attribute (HTML "getting the current value of
@@ -335,9 +335,9 @@ let private compile (target: Target) (element: DomNode option) (name: string) (b
         | Some e ->
             let form = formOwner e
             let objects =
-                [ JsInterop.ofShared e
+                [ Binding.ofNode e
                   if not (isNull form) then form
-                  JsInterop.ofShared (documentOf e) ]
+                  Binding.ofNode (documentOf e) ]
             let array = JsInterop.newArray objects.Length
             objects |> List.iteri (fun i o -> JsInterop.setIndex array i o)
             array
@@ -800,7 +800,7 @@ and submitForm (form: DomNode) (submitter: DomNode) (fromSubmitMethod: bool) =
                         JsInterop.set init "bubbles" (JsInterop.ofBoolean true)
                         JsInterop.set init "cancelable" (JsInterop.ofBoolean true)
                         JsInterop.set init "submitter"
-                            (if obj.ReferenceEquals(submitter, form) then JsInterop.nullValue () else JsInterop.ofShared submitter)
+                            (if obj.ReferenceEquals(submitter, form) then JsInterop.nullValue () else Binding.ofNode submitter)
                         let e = construct "SubmitEvent" "submit" init
                         e.Trusted <- true
                         dispatchWith e (NodeTarget form) None
@@ -1279,7 +1279,8 @@ let childrenChanged (parent: DomNode) (added: DomNode list) (removed: DomNode li
             for other in radioGroup radio do MutableDom.setCheckedness other false false
     Selects.childrenChanged parent added removed
     match Selects.affectedSelect parent with
-    | Some select -> Collections.syncSelectIndices select
+    | Some select ->
+        if Binding.isNodeInitialized select then Collections.syncSelectIndices select
     | None -> ()
     // A removed modal dialog leaves the top layer and is no longer modal (HTML dialog removing
     // steps).
@@ -1354,7 +1355,7 @@ let dispatchInput (node: DomNode) (details: JsValue) : bool =
         if eventType = "mousedown" || eventType = "mouseup" || eventType = "click" || eventType = "pointerdown" || eventType = "pointerup" then
             JsInterop.set details "detail" (JsInterop.ofInt 1)
             if not (Binding.isUndefined button) then JsInterop.set details "which" (JsInterop.ofInt (JsInterop.toInt button + 1))
-    let allowed = fire (JsInterop.ofShared node) eventType details None
+    let allowed = fire (Binding.ofNode node) eventType details None
     // Escape not canceled: the close watcher of the last modal dialog opened asks it to close.
     if allowed && eventType = "keydown" && JsInterop.toString (JsInterop.get details "key") = "Escape" then
         let dialogs =
@@ -1389,7 +1390,7 @@ let dispatchLifecycle (target: JsValue) (eventType: string) (bubbles: bool) =
     let init = JsInterop.newObject ()
     JsInterop.set init "bubbles" (JsInterop.ofBoolean bubbles)
     let targetOverride =
-        if eventType = "load" && isWindow target then Some (JsInterop.ofShared w.Ctx.Document) else None
+        if eventType = "load" && isWindow target then Some (Binding.ofNode w.Ctx.Document) else None
     fire target eventType init targetOverride |> ignore
     if hasNav && eventType = "DOMContentLoaded" then
         let tEnd = max (JsInterop.toNumber (JsInterop.get nav "domContentLoadedEventStart")) (stamp ())

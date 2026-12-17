@@ -1184,7 +1184,7 @@ module private DocumentJs =
         JsInterop.set details "bubbles" (JsInterop.ofBoolean bubbles)
         JsInterop.set details "cancelable" (JsInterop.ofBoolean cancelable)
         JsInterop.set details "relatedTarget"
-            (match related with Some other -> JsInterop.ofShared other | None -> JsInterop.nullValue ())
+            (match related with Some other -> Browser.DomBindings.Binding.ofNode other | None -> JsInterop.nullValue ())
         details
 
     let private focusEvent node related eventType bubbles cancelable =
@@ -1485,7 +1485,7 @@ module private DocumentJs =
                     applyAutofocus doc
                 let target =
                     match event.Target with
-                    | Some node -> JsInterop.ofShared node
+                    | Some node -> Browser.DomBindings.Binding.ofNode node
                     | None -> JsInterop.globalThis()
                 lifecycle doc target event.EventType event.Bubbles
         finally doc.CurrentScript <- currentScript
@@ -1543,7 +1543,7 @@ module private DocumentJs =
                     match node.kind with
                     | MutableDom.ElementNode ("img", _, _, _) ->
                         let eventType = if status = 2 then "load" else "error"
-                        if dispatchEvents then lifecycle doc (JsInterop.ofShared node) eventType false
+                        if dispatchEvents then lifecycle doc (Browser.DomBindings.Binding.ofNode node) eventType false
                         else doc.ResourceEvents.Add({ Target = Some node; EventType = eventType; Bubbles = false })
                     | _ -> ()
 
@@ -1586,7 +1586,7 @@ module private DocumentJs =
             JsInterop.setIndex progress 2 (JsInterop.ofNumber currentTime)
             JsInterop.setIndex progress 3 (JsInterop.ofNumber duration)
             let arguments = JsInterop.newArray 2
-            JsInterop.setIndex arguments 0 (JsInterop.ofShared node)
+            JsInterop.setIndex arguments 0 (Browser.DomBindings.Binding.ofNode node)
             JsInterop.setIndex arguments 1 progress
             invoke doc "applyMediaProgress" arguments |> ignore
         networkState = 2 || not paused, frameHandle <> 0
@@ -1630,7 +1630,7 @@ module private DocumentJs =
                     JsInterop.setIndex details 2 (JsInterop.ofInt errorCode)
                     JsInterop.setIndex details 3 (JsInterop.ofString message)
                     let arguments = JsInterop.newArray 3
-                    let target = JsInterop.ofShared node
+                    let target = Browser.DomBindings.Binding.ofNode node
                     JsInterop.setIndex arguments 0 target
                     JsInterop.setIndex arguments 1 (JsInterop.ofString eventType)
                     JsInterop.setIndex arguments 2 details
@@ -1665,7 +1665,7 @@ module private DocumentJs =
         for event in VmDocument.drainResourceEvents doc do
             let target =
                 match event.Target with
-                | Some node -> JsInterop.ofShared node
+                | Some node -> Browser.DomBindings.Binding.ofNode node
                 | None -> JsInterop.globalThis()
             lifecycle doc target event.EventType event.Bubbles
 
@@ -1745,7 +1745,7 @@ module private DocumentJs =
             | VmDocument.WaitingResource | VmDocument.ParsingComplete -> running <- false
         VmDocument.runPendingAutoplay doc (fun node ->
             let arguments = JsInterop.newArray 1
-            JsInterop.setIndex arguments 0 (JsInterop.ofShared node)
+            JsInterop.setIndex arguments 0 (Browser.DomBindings.Binding.ofNode node)
             invoke doc "autoplayMedia" arguments |> ignore)
         backgroundRemaining = 0 || deferRemaining = 0 || timeSliced
 
@@ -1883,7 +1883,7 @@ module private DocumentJs =
 
     let viewportEvents (doc: VmDocument.Document) resized scrolled =
         if resized then lifecycle doc (JsInterop.globalThis()) "resize" false
-        if scrolled then lifecycle doc (JsInterop.ofShared doc.DocumentNode) "scroll" true
+        if scrolled then lifecycle doc (Browser.DomBindings.Binding.ofNode doc.DocumentNode) "scroll" true
         if resized || scrolled then microtaskCheckpoint doc
 
     let dispose (doc: VmDocument.Document) =
@@ -1895,6 +1895,7 @@ module private DocumentJs =
             DocumentRuntime.resetPaintCache ()
             Browser.DomBindings.Install.detachWebAnimations ()
             Browser.DomBindings.FontLoading.detach ()
+            Browser.DomBindings.Binding.resetNodeInitializer ()
             VmDom.detach (context doc)
             VmDocument.dispose doc
 

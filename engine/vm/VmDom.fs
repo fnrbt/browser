@@ -49,7 +49,20 @@ type Context = {
     IdbQuery: (VmWire.Writer -> unit) -> (VmWire.Reader -> unit) -> unit
 }
 
-let private jsNode (node: DomNode) = JsInterop.ofShared node
+let mutable private nodeToJsHook : (DomNode -> JsValue) option = None
+let mutable private initNodeHook : (DomNode -> unit) option = None
+
+let setNodeToJs (fn: DomNode -> JsValue) = nodeToJsHook <- Some fn
+
+let initializeNode (node: DomNode) =
+    match initNodeHook with
+    | Some fn -> fn node
+    | None -> ()
+
+let private jsNode (node: DomNode) =
+    match nodeToJsHook with
+    | Some fn -> fn node
+    | None -> JsInterop.ofShared node
 let private jsOptional (node: DomNode option) =
     match node with Some n -> jsNode n | None -> JsInterop.nullValue ()
 
@@ -1039,7 +1052,6 @@ let finishInstall (ctx: Context) (table: JsValue) =
     let recorder = JsInterop.get table "record"
     if not (JsInterop.isCallable initializer && JsInterop.isCallable recorder) then
         JsInterop.typeError<unit> "DOM surface must install initializeNode and record callbacks"
-    let initializedIds = System.Collections.Generic.HashSet<int>()
     let tagCache = System.Collections.Generic.Dictionary<string, JsValue>()
     let nsCache = System.Collections.Generic.Dictionary<string, JsValue>()
     let jsUndefined = JsInterop.undefined ()
@@ -1064,53 +1076,52 @@ let finishInstall (ctx: Context) (table: JsValue) =
     let initArgs = JsInterop.newArray 4
     let inInit = [| false |]
     let callInit (n: DomNode) =
-        if initializedIds.Add n.id then
-            let kind = nodeKind n
-            let jsKind =
-                match kind with
-                | 1 -> jsKind1
-                | 3 -> jsKind3
-                | 8 -> jsKind8
-                | 9 -> jsKind9
-                | 10 -> jsKind10
-                | 11 -> jsKind11
-                | _ -> JsInterop.ofInt kind
-            let jsNs =
-                if kind = 1 then
-                    match n.namespaceUri with
-                    | Some ns when ns = htmlNamespace -> jsHtmlNs
-                    | Some ns when ns = "http://www.w3.org/2000/svg" -> jsSvgNs
-                    | Some ns -> cachedString nsCache ns
-                    | None -> jsNull
-                else jsNull
-            let jsTag =
-                if kind = 1 || kind = 11 then
-                    match n.kind with
-                    | ElementNode ("#shadow-root", _, _, _) -> jsShadowRootTag
-                    | ElementNode ("#fragment", _, _, _) -> jsFragmentTag
-                    | ElementNode (tag, _, _, _) -> cachedString tagCache tag
-                    | _ -> jsUndefined
-                else jsUndefined
-            let wasInInit = inInit.[0]
-            let args = if wasInInit then JsInterop.newArray 4 else initArgs
-            inInit.[0] <- true
-            try
-                JsInterop.setIndex args 0 (jsNode n)
-                JsInterop.setIndex args 1 jsKind
-                JsInterop.setIndex args 2 jsNs
-                JsInterop.setIndex args 3 jsTag
-                JsInterop.invoke initializer table args |> ignore
-            finally
-                if not wasInInit then
-                    JsInterop.setIndex args 0 jsUndefined
-                    JsInterop.setIndex args 3 jsUndefined
-                inInit.[0] <- wasInInit
+        let kind = nodeKind n
+        let jsKind =
+            match kind with
+            | 1 -> jsKind1
+            | 3 -> jsKind3
+            | 8 -> jsKind8
+            | 9 -> jsKind9
+            | 10 -> jsKind10
+            | 11 -> jsKind11
+            | _ -> JsInterop.ofInt kind
+        let jsNs =
+            if kind = 1 then
+                match n.namespaceUri with
+                | Some ns when ns = htmlNamespace -> jsHtmlNs
+                | Some ns when ns = "http://www.w3.org/2000/svg" -> jsSvgNs
+                | Some ns -> cachedString nsCache ns
+                | None -> jsNull
+            else jsNull
+        let jsTag =
+            if kind = 1 || kind = 11 then
+                match n.kind with
+                | ElementNode ("#shadow-root", _, _, _) -> jsShadowRootTag
+                | ElementNode ("#fragment", _, _, _) -> jsFragmentTag
+                | ElementNode (tag, _, _, _) -> cachedString tagCache tag
+                | _ -> jsUndefined
+            else jsUndefined
+        let wasInInit = inInit.[0]
+        let args = if wasInInit then JsInterop.newArray 4 else initArgs
+        inInit.[0] <- true
+        try
+            JsInterop.setIndex args 0 (JsInterop.ofShared n)
+            JsInterop.setIndex args 1 jsKind
+            JsInterop.setIndex args 2 jsNs
+            JsInterop.setIndex args 3 jsTag
+            JsInterop.invoke initializer table args |> ignore
+        finally
+            if not wasInInit then
+                JsInterop.setIndex args 0 jsUndefined
+                JsInterop.setIndex args 3 jsUndefined
+            inInit.[0] <- wasInInit
+    initNodeHook <- Some callInit
     let call fn argument =
         let args = JsInterop.newArray 1
         JsInterop.setIndex args 0 argument
         JsInterop.invoke fn table args |> ignore
     ctx.Factory.created <- Some (fun n ->
-        callInit n
         ctx.ElementCreated n)
     let recordMutation kind target attr oldValue added removed previous next =
         let record = JsInterop.newObject ()
@@ -1131,7 +1142,6 @@ let finishInstall (ctx: Context) (table: JsValue) =
                 else None
             doneValue ()))
     let rec initialize n =
-        callInit n
         ctx.ElementCreated n
         for child in n.children do initialize child
         match n.shadowRoot with Some root -> initialize root | None -> ()
@@ -1143,3 +1153,5 @@ let detach (ctx: Context) =
     ctx.Factory.created <- None
     ctx.Factory.hooks.record <- None
     ctx.Factory.hooks.attributeChanged <- None
+    initNodeHook <- None
+    nodeToJsHook <- None

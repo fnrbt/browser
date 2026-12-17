@@ -192,7 +192,7 @@ let private indexed (state: CollectionState) (index: int) : JsValue =
         | None -> JsInterop.undefined ()
     else
         match itemAt state index with
-        | Some node -> JsInterop.ofShared node
+        | Some node -> Binding.ofNode node
         | None -> JsInterop.undefined ()
 
 /// An HTMLCollection (or HTMLOptionsCollection).
@@ -215,7 +215,7 @@ let private named (state: CollectionState) (target: JsValue) (key: JsValue) : Js
         if JsInterop.has target name then JsInterop.undefined ()
         else
             match namedItem state name with
-            | Some node -> JsInterop.ofShared node
+            | Some node -> Binding.ofNode node
             | None -> JsInterop.undefined ()
     else JsInterop.undefined ()
 
@@ -379,7 +379,7 @@ let staticNodeList (nodes: DomNode list) : JsValue =
     let mutable i = 0
     for n in nodes do
         items.Add n
-        JsInterop.setIndex list i (JsInterop.ofShared n)
+        JsInterop.setIndex list i (Binding.ofNode n)
         i <- i + 1
     Binding.defineValue w.Realm list "length" (JsInterop.ofInt items.Count) false false true
     let state =
@@ -463,7 +463,7 @@ let private selectIndexAccessor (index: int) : JsValue * JsValue =
 let syncSelectIndices (select: DomNode) =
     let w = world ()
     let state = nodeState select
-    let target = JsInterop.ofShared select
+    let target = Binding.ofNode select
     let count = Selects.optionsOf select |> List.length
     for i in state.SelectIndexCount .. count - 1 do
         let (getter, setter) = selectIndexAccessor i

@@ -171,7 +171,7 @@ function typeOf(t, extAttrs) {
   } else if (name === 'undefined') {
     base = { fs: 'unit', from: null, to: null };
   } else if (isNodeInterface(name)) {
-    base = { fs: 'DomNode', from: `Binding.toNode "${name}" ${predicateOf(name)}`, to: 'JsInterop.ofShared' };
+    base = { fs: 'DomNode', from: `Binding.toNode "${name}" ${predicateOf(name)}`, to: 'Binding.ofNode' };
   } else {
     return jsValue();
   }
@@ -295,7 +295,8 @@ function emitInterface(iface) {
   let fieldMembers = new Set();
   if (ctorImpl && ctor) {
     const argExprs = ctor.arguments.map((a, i) => argument(ctor, a, i));
-    ctorExpr = `Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (${call({ mod: name, ...ctorImpl }, 'construct', argExprs.length ? argExprs : ['()'])})))`;
+    const wrapCtor = isNodeInterface(name) ? 'Binding.ofNode' : 'JsInterop.ofShared';
+    ctorExpr = `Some (fun this args -> Binding.constructed realm this (${wrapCtor} (${call({ mod: name, ...ctorImpl }, 'construct', argExprs.length ? argExprs : ['()'])})))`;
   } else if (dictionaryEvent) {
     const generated = dictionaryEventConstructor(iface, ctor);
     ctorExpr = generated.expr;

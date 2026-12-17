@@ -442,7 +442,7 @@ let private installSelect (realm: Binding.Realm) =
                 if not (Binding.isUndefined value) then Attributes.set w.Ctx element "value" (Binding.toDOMString value) None
                 if JsInterop.toBoolean (Binding.arg args 2) then Attributes.set w.Ctx element "selected" "" None
                 MutableDom.setSelectedness element (JsInterop.toBoolean (Binding.arg args 3)) false
-                JsInterop.ofShared element))
+                Binding.ofNode element))
     Binding.defineValue realm option "prototype" optionPrototype false false false
     Binding.defineValue realm realm.Global "Option" option true false true
 
@@ -481,7 +481,7 @@ let private installExtras (realm: Binding.Realm) =
             (Some (fun this value ->
                 Reactions.scope (fun () ->
                     Browser.DomImpl.Attr.set_value (world ()).Ctx (self this) (Binding.toDOMString value))))
-    Binding.attribute realm attr "ownerDocument" (fun this -> JsInterop.ofShared (self this).Document) None
+    Binding.attribute realm attr "ownerDocument" (fun this -> Binding.ofNode (self this).Document) None
     Binding.attribute realm attr "parentNode" (fun this -> ignore (self this); JsInterop.nullValue ()) None
     Binding.defineInterface realm "CDATASection" (Some "Text") 0 None |> ignore
     Binding.defineInterface realm "ProcessingInstruction" (Some "CharacterData") 0 None |> ignore
@@ -648,7 +648,7 @@ let private installUrlExtras (realm: Binding.Realm) =
 
 /// DOMImplementation (DOM §4.5.1): interface, prototype operations, and Document.prototype.implementation.
 let private installDomImplementation (realm: Binding.Realm) (ctx: VmDom.Context) =
-    let rawImpl = JsInterop.get (JsInterop.ofShared ctx.Document) "implementation"
+    let rawImpl = JsInterop.get (Binding.ofNode ctx.Document) "implementation"
     let implementation =
         if JsInterop.valueKind rawImpl >= 6 then rawImpl
         else JsInterop.newObject ()
@@ -669,7 +669,7 @@ let private installDomImplementation (realm: Binding.Realm) (ctx: VmDom.Context)
         let publicId = Binding.toDOMString publicId
         let systemId = Binding.toDOMString systemId
         VmDom.withOwner ctx ctx.Document (fun () -> createDocumentType ctx.Factory name publicId systemId)
-        |> JsInterop.ofShared)
+        |> Binding.ofNode)
     Binding.operation3 realm proto "createDocument" 2 (fun this argc ns qualifiedName doctype ->
         checkImplReceiver this
         Binding.requireArgumentCount "DOMImplementation" "createDocument" 2 argc
@@ -686,7 +686,7 @@ let private installDomImplementation (realm: Binding.Realm) (ctx: VmDom.Context)
         match element with
         | Some e -> Tree.append ctx e document |> ignore
         | None -> ()
-        JsInterop.ofShared document)
+        Binding.ofNode document)
     Binding.operation1 realm proto "createHTMLDocument" 0 (fun this argc title ->
         checkImplReceiver this
         let doc = createDocument ctx.Factory
@@ -704,7 +704,7 @@ let private installDomImplementation (realm: Binding.Realm) (ctx: VmDom.Context)
                 Tree.append ctx text titleEl |> ignore
                 Tree.append ctx titleEl head |> ignore
             Tree.append ctx body html |> ignore)
-        JsInterop.ofShared doc)
+        Binding.ofNode doc)
     Binding.operation0 realm proto "hasFeature" 0 (fun this _ ->
         checkImplReceiver this
         JsInterop.ofBoolean true)
@@ -889,7 +889,7 @@ let private installCanvas (ctx: VmDom.Context) (realm: Binding.Realm) =
                 Binding.setPrototype realm value prototype
                 state.CanvasContext <- Some value
                 value)
-    Binding.attribute realm prototype "canvas" (fun this -> JsInterop.ofShared (context this)) None
+    Binding.attribute realm prototype "canvas" (fun this -> Binding.ofNode (context this)) None
 
     for name, key, set in
         [ "fillStyle", 0, CanvasBacking.Command.SetFillStyle; "strokeStyle", 1, CanvasBacking.Command.SetStrokeStyle
@@ -1553,7 +1553,7 @@ let private installWebAnimations (realm: Binding.Realm) (_ctx: VmDom.Context) =
 
     let applyFinalStyles (s: AnimState) =
         if not s.FinalStyles.IsEmpty then
-            let styleObj = JsInterop.get (JsInterop.ofShared s.Target) "style"
+            let styleObj = JsInterop.get (Binding.ofNode s.Target) "style"
             if JsInterop.valueKind styleObj >= 6 then
                 for prop, value in s.FinalStyles do
                     Binding.callMethod styleObj "setProperty" [ JsInterop.ofString prop; JsInterop.ofString value ] |> ignore
@@ -1624,7 +1624,7 @@ let private installWebAnimations (realm: Binding.Realm) (_ctx: VmDom.Context) =
     Binding.attribute realm animProto "effect" (fun this ->
         let s = animState this
         let eff = JsInterop.newObject ()
-        JsInterop.set eff "target" (JsInterop.ofShared s.Target)
+        JsInterop.set eff "target" (Binding.ofNode s.Target)
         let mkTiming () =
             let timing = JsInterop.newObject ()
             JsInterop.set timing "duration" (JsInterop.ofNumber s.Duration)
@@ -2163,7 +2163,7 @@ let private installAudioConstructor (realm: Binding.Realm) =
                     let src = Binding.arg args 0
                     if not (Binding.isUndefined src) then
                         Attributes.set w.Ctx element "src" (Binding.toDOMString src) None
-                    Binding.constructed realm this (JsInterop.ofShared element)))
+                    Binding.constructed realm this (Binding.ofNode element)))
     Binding.defineValue realm audio "prototype" audioPrototype false false false
     Binding.defineValue realm realm.Global "Audio" audio true false true
 
@@ -2657,12 +2657,6 @@ let install (ctx: VmDom.Context) navigationType =
     Browser.DomImpl.Window.install realm
     installWindowName realm
     installHooks ctx
-    installDomImplementation realm ctx
-    installXmlSerializer realm
-    installUrlExtras realm
-    installBlobFetch realm
-    let document = JsInterop.ofShared ctx.Document
-    for name in shadowedDocumentMembers do JsInterop.delete document name |> ignore
     let textPrototype = Binding.prototypeOf realm "Text"
     let commentPrototype = Binding.prototypeOf realm "Comment"
     let doctypePrototype = Binding.prototypeOf realm "DocumentType"
@@ -2678,30 +2672,40 @@ let install (ctx: VmDom.Context) navigationType =
         | CommentNode _ -> Binding.setPrototype realm (JsInterop.ofShared node) commentPrototype
         | ElementNode ("#doctype", _, _, _) -> Binding.setPrototype realm (JsInterop.ofShared node) doctypePrototype
         | ElementNode _ ->
-            if node.namespaceUri = Some svgNamespace then
-                let proto =
-                    match localNameOf node with
-                    | "svg" -> svgSvgPrototype
-                    | "a" -> svgAPrototype
-                    | _ -> svgPrototype
-                Binding.setPrototype realm (JsInterop.ofShared node) proto
-            elif isHtmlElement node then
-                let local = localNameOf node
-                match elementPrototypes |> List.tryFind (fun (name, _) -> name = local) with
-                | Some (_, prototype) -> Binding.setPrototype realm (JsInterop.ofShared node) prototype
-                | None -> ()
-            Events.elementCreated node
+            if not (Reactions.isCustom node) then
+                if node.namespaceUri = Some svgNamespace then
+                    let proto =
+                        match localNameOf node with
+                        | "svg" -> svgSvgPrototype
+                        | "a" -> svgAPrototype
+                        | _ -> svgPrototype
+                    Binding.setPrototype realm (JsInterop.ofShared node) proto
+                elif isHtmlElement node then
+                    let local = localNameOf node
+                    match elementPrototypes |> List.tryFind (fun (name, _) -> name = local) with
+                    | Some (_, prototype) -> Binding.setPrototype realm (JsInterop.ofShared node) prototype
+                    | None -> ()
             // A select's index properties (a select parsed before the bindings has options).
             if isHtmlElement node && localNameOf node = "select" then Collections.syncSelectIndices node
         | _ -> ()
+    Binding.setNodeInitializer (fun node ->
+        VmDom.initializeNode node
+        assign node)
+    VmDom.setNodeToJs Binding.ofNode
+    installDomImplementation realm ctx
+    installXmlSerializer realm
+    installUrlExtras realm
+    installBlobFetch realm
+    let document = Binding.ofNode ctx.Document
+    for name in shadowedDocumentMembers do JsInterop.delete document name |> ignore
     let previous = ctx.Factory.created
     ctx.Factory.created <- Some (fun node ->
         match previous with
         | Some created -> created node
         | None -> ()
-        assign node)
+        Events.elementCreated node)
     let rec walk (node: DomNode) =
-        assign node
+        Events.elementCreated node
         for child in node.children do walk child
         match node.shadowRoot with Some root -> walk root | None -> ()
         match node.templateContent with Some fragment -> walk fragment | None -> ()
