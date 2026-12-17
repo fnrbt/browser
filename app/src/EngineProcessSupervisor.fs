@@ -532,7 +532,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 info.ArgumentList.Add(if script then "--engine-script-worker" else "--engine-document-worker")
                 if script then
                     info.Environment.["DOTNET_gcServer"] <- "0"
-                    info.Environment.["DOTNET_GCHeapHardLimit"] <- "10000000"
+                    info.Environment.["DOTNET_GCHeapHardLimit"] <- "18000000"
                 info.ArgumentList.Add(server.Endpoint)
                 info.ArgumentList.Add(session.ToString())
                 process <- new Process(StartInfo = info)
@@ -597,7 +597,7 @@ type NativeForward() =
 type SpareWorker = { Started: Task<Worker>; Forward: NativeForward; Launched: int64 }
 
 /// Pre-warmed pool of 1-2 `--engine-script-worker` processes (DOTNET_gcServer=0,
-/// DOTNET_GCHeapHardLimit=10000000) so `new Worker(...)` skips cold CLR + snapshot startup.
+/// DOTNET_GCHeapHardLimit=18000000) so `new Worker(...)` skips cold CLR + snapshot startup.
 module ScriptSpare =
     [<Literal>]
     let private TargetCount = 2
