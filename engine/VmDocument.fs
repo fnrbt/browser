@@ -109,6 +109,8 @@ type Document = {
     mutable Url: string
     /// Location components 2..10 for this exact Url. Allocated on first use.
     mutable LocationParts: string option array option
+    /// Serialized document.cookie cache for the current Url, invalidated on setter/host updates.
+    mutable CachedCookie: string option
     /// A fragment link changed Url during input: the window gets popstate and hashchange.
     mutable HashChanged: bool
     Factory: NodeFactory
@@ -133,6 +135,7 @@ type Document = {
     /// A web font of the sheet is still downloading: the next settle asks again, and the
     /// frame is not ready until it ends (the text is laid out with the fallback meanwhile).
     mutable PendingFonts: bool
+    mutable OnFontSync: (unit -> unit) option
     mutable Operations: Browser.JsValue option
     mutable CurrentScript: DomNode option
     mutable ReadyState: string
@@ -370,6 +373,8 @@ let rec private allFontFaces sheet =
         | CssParser.LayerRule l -> allFontFaces l.Items
         | CssParser.SupportsRule s -> allFontFaces s.Items
         | x -> Cascade.extractFontFaces [ x ])
+
+let fontFaces (doc: Document) = allFontFaces doc.Sheet
 
 /// Both stylesheet and script fonts use the same resource request and decoded bytes.
 let pollWebFont (doc: Document) url =
@@ -745,6 +750,7 @@ let private refreshResourcesCore (doc: Document) =
     if not (keysChanged || baseChanged || doc.PendingStyles) && doc.PendingFonts then
         doc.PendingFonts <- false
         registerFonts doc doc.Sheet
+        doc.OnFontSync |> Option.iter (fun sync -> sync ())
     if keysChanged || baseChanged || doc.PendingStyles then
         let wrap media rules =
             match media with
@@ -845,6 +851,7 @@ let private refreshResourcesCore (doc: Document) =
         doc.PointerStateDependencies <- Cascade.pointerStateDependencies doc.Sheet
         doc.PendingFonts <- false
         registerFonts doc doc.Sheet
+        doc.OnFontSync |> Option.iter (fun sync -> sync ())
         let fullClear (clearReason: string) =
             match doc.TraceLayout with Some trace -> trace ("evict stylesheet entries=" + string doc.Cache.Count + " reason=" + clearReason) | None -> ()
             doc.CachedCascades <- None
@@ -1105,6 +1112,7 @@ let updateUrl (doc: Document) absoluteUrl =
     if doc.Url <> absoluteUrl then
         doc.Url <- absoluteUrl
         doc.LocationParts <- None
+        doc.CachedCookie <- None
         invalidateBase doc
         refreshResources doc
 
@@ -1177,11 +1185,12 @@ let create (host: Host) url html : Result<Document, string> =
     let doc = {
         Host = host; Url = url; Factory = factory; DocumentNode = document; Parser = Some parser
         LocationParts = None
+        CachedCookie = None
         HashChanged = false
         Root = document; Sheet = userAgentSheet; Title = ""; QuirksMode = parser.Quirks
         PointerStateDependencies = Cascade.pointerStateDependencies userAgentSheet
         Refresh = None; Iframes = Map.empty; Resources = resources; Canvases = canvases; Fonts = Fonts.create ()
-        WebFontFaces = Dictionary(); PendingWebFonts = HashSet(); PendingFonts = false; Operations = None
+        WebFontFaces = Dictionary(); PendingWebFonts = HashSet(); PendingFonts = false; OnFontSync = None; Operations = None
         CurrentScript = None; ReadyState = "loading"
         Cache = Map.empty; CacheContents = Map.empty; StyleCache = None; StyleCacheSheet = None; CachedCascades = None
         TextPrepCache = IncrementalLayout.createTextPreparationCache ()
@@ -1253,6 +1262,8 @@ let dispose (doc: Document) =
     doc.LifecycleEvents.Clear()
     doc.ResourceEvents.Clear()
     doc.Operations <- None
+    doc.CachedCookie <- None
+    doc.OnFontSync <- None
     doc.Nodes <- Map.empty
     clearLayoutCache doc
     doc.TextPrepCache.Clear()

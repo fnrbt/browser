@@ -110,12 +110,17 @@ module private DocumentRuntime =
     let mutable private lastKeyframes : Map<string, (float * CssParser.Declaration list) list> = Map.empty
     let mutable private animStartTimes : Map<int, Map<string, float>> = Map.empty
 
+    let mutable private mediaQueryCacheKey : (float * float * Cascade.MediaEnvironment) option = None
+    let private mediaQueryCache = System.Collections.Generic.Dictionary<string, bool>()
+
     let resetPaintCache () =
         paintEpoch <- 0L
         lastFramePaint <- None
         lastKeyframesSheet <- None
         lastKeyframes <- Map.empty
         animStartTimes <- Map.empty
+        mediaQueryCacheKey <- None
+        mediaQueryCache.Clear()
 
     let flushCanvases store =
         let maxBatchBytes = 4 * 1024 * 1024
@@ -256,11 +261,26 @@ module private DocumentRuntime =
                 value
 
     let matchMedia queryText width height =
-        query (fun w -> w.Byte 18; writeString w queryText; writeFloat w width; writeFloat w height) (fun r ->
-            match r.Byte () with
-            | 14 -> readBool r
-            | 2 -> failwith (failure r)
-            | _ -> failwith "Unexpected media query response")
+        let env = Cascade.getMediaEnvironment ()
+        let cacheHit =
+            match mediaQueryCacheKey with
+            | Some (cw, ch, cenv) when cw = width && ch = height && cenv = env -> true
+            | _ -> false
+        if not cacheHit then
+            mediaQueryCacheKey <- Some (width, height, env)
+            mediaQueryCache.Clear()
+        match mediaQueryCache.TryGetValue queryText with
+        | true, cached -> cached
+        | _ ->
+            let matched = Cascade.evaluateMediaQuery queryText width height
+            if mediaQueryCache.Count < 1024 then
+                mediaQueryCache.[queryText] <- matched
+            matched
+
+    let private invalidateDocCookieCache () =
+        match Native.loadDocumentState<VmDocument.Document> () with
+        | Some doc -> doc.CachedCookie <- None
+        | None -> ()
 
     /// Decode a transferred UTF-8 chain, read in pieces of at most 64 KiB (no array the size of
     /// the response).
@@ -282,6 +302,7 @@ module private DocumentRuntime =
             match r.Byte () with
             | 2 -> Error (failure r)
             | 10 ->
+                invalidateDocCookieCache ()
                 let chain = readInt r
                 if chain < 0 then Error "Missing fetched data"
                 elif chain = 0 then Ok ("", readString r)
@@ -309,6 +330,7 @@ module private DocumentRuntime =
             | 12 -> Ok None
             | 2 -> Error (failure r)
             | 10 ->
+                invalidateDocCookieCache ()
                 let chain = readInt r
                 let effective = readString r
                 if chain < 0 then Error "Missing script resource"
@@ -323,10 +345,12 @@ module private DocumentRuntime =
             match r.Byte () with
             | 12 -> None
             | 7 ->
+                invalidateDocCookieCache ()
                 let handle, width, height = readInt r, readInt r, readInt r
                 let bitmap: DrawOp.ImageBitmap = { W = width; H = height; Pixels = box handle }
                 Some (ResourceStore.Decoded bitmap)
             | 10 ->
+                invalidateDocCookieCache ()
                 let chain = readInt r
                 let contentType = readString r
                 if chain < 0 then Some (ResourceStore.LoadFailed "Missing image data")
@@ -367,6 +391,7 @@ module private DocumentRuntime =
         query (fun w -> w.Byte 9; writeString w url) (fun r ->
             match r.Byte () with
             | 10 ->
+                invalidateDocCookieCache ()
                 let chain = readInt r
                 let handle = readInt r
                 if chain <= 0 then VmDocument.FontFailed
@@ -729,10 +754,13 @@ module private DocumentRuntime =
             VmDocument.layout doc doc.ViewWidth doc.ViewHeight
 
     /// Layout (unless the previous one stands) and paint, reading only the document's store.
-    let private render (doc: VmDocument.Document) =
+    let private renderWithLayout (doc: VmDocument.Document) (precomputedRoot: IncrementalLayout.MLayoutBox option) =
         let width, height = doc.ViewWidth, doc.ViewHeight
         let scrollX, scrollY = doc.ScrollX, doc.ScrollY
-        let root = layoutForFrame doc
+        let root =
+            match precomputedRoot with
+            | Some r -> r
+            | None -> layoutForFrame doc
         mark 2
         doc.Layout <- Some root
         let topLayer = VmDocument.topLayerForPaint doc
@@ -802,6 +830,11 @@ module private DocumentRuntime =
                     Browser.Selection.focusedEditableId <- None
                     Paint.scrollState <- doc.InnerScroll
                     Paint.setViewportPaintContext scrollX scrollY width height
+                    // Batch 52 Paint.viewportClipY hook: when not preReady
+                    // (doc.ReadyState <> "complete" || not doc.PendingImages.IsEmpty || doc.ResourceEvents.Count > 0
+                    //  || doc.PendingFonts || ResourceStore.hasPending doc.Resources || Fonts.hasPending doc.Fonts),
+                    // set Paint.viewportClipY <- Some (scrollY, scrollY + height) (saved/restored in finally)
+                    // and guard lastFramePaint so clipped intermediate unready frames are not reused once ready.
                     Paint.scrollIndependentLayers <- true
                     Paint.overlayScrollbars <- doc.OverlayScrollbars
                     Paint.usedScrollDependentBackground <- false
@@ -860,15 +893,32 @@ module private DocumentRuntime =
         mark 1
         ImageSource.setDevicePixelRatio doc.LastScale
         let w = Browser.DomBindings.Types.world ()
+        let sampled : (IncrementalLayout.MLayoutBox * int * float * float * float * float) option ref = ref None
+        let sameSampled () =
+            match sampled.Value, doc.Layout with
+            | Some (r, ver, vw, vh, sx, sy), Some cur
+                when obj.ReferenceEquals(r, cur)
+                     && ver = doc.InvalidationVersion
+                     && vw = doc.ViewWidth && vh = doc.ViewHeight
+                     && sx = doc.ScrollX && sy = doc.ScrollY
+                     && not doc.Root.subtreeDirty && not doc.ResourcesDirty -> Some r
+            | _ -> None
         if not w.ResizeObservers.IsEmpty then
             let saved = Browser.DomBindings.Events.enterHostTask ()
             try
-                if Browser.DomBindings.Observers.Resize.sample (fun () -> layoutForFrame doc) doc then
+                let sampleLayout () =
+                    match sameSampled () with
+                    | Some r -> r
+                    | None ->
+                        let r = layoutForFrame doc
+                        sampled.Value <- Some (r, doc.InvalidationVersion, doc.ViewWidth, doc.ViewHeight, doc.ScrollX, doc.ScrollY)
+                        r
+                if Browser.DomBindings.Observers.Resize.sample sampleLayout doc then
                     Browser.DomBindings.Events.reportResizeLoopError ()
                     w.RequestResizeFrame ()
             finally Browser.DomBindings.Events.leaveHostTask saved
         flushCanvases doc.Canvases
-        render doc
+        renderWithLayout doc (sameSampled ())
 
 module private Crypto =
     open Browser
@@ -1136,11 +1186,18 @@ module private DocumentJs =
           Layout = fun node -> prepareLayout doc; VmDocument.layoutNode doc node
           ElementMetrics = fun node -> prepareLayout doc; VmDocument.elementMetrics doc node
           Cookie = fun () ->
-              DocumentRuntime.query (fun w -> w.Byte Browser.VmWire.CookieQuery; w.Byte 0; Browser.VmWire.writeString w doc.Url) (fun r ->
-                  match r.Byte () with
-                  | 1 -> Browser.VmWire.readString r
-                  | _ -> "")
+              match doc.CachedCookie with
+              | Some cached -> cached
+              | None ->
+                  let value =
+                      DocumentRuntime.query (fun w -> w.Byte Browser.VmWire.CookieQuery; w.Byte 0; Browser.VmWire.writeString w doc.Url) (fun r ->
+                          match r.Byte () with
+                          | 1 -> Browser.VmWire.readString r
+                          | _ -> "")
+                  doc.CachedCookie <- Some value
+                  value
           SetCookie = fun text ->
+              doc.CachedCookie <- None
               DocumentRuntime.query (fun w -> w.Byte Browser.VmWire.CookieQuery; w.Byte 1; Browser.VmWire.writeString w doc.Url; Browser.VmWire.writeString w text) (fun r ->
                   r.Byte () |> ignore)
           SetElementScroll = fun node left top -> prepareLayout doc; VmDocument.setElementScroll doc node left top
@@ -1169,7 +1226,9 @@ module private DocumentJs =
           ViewportWidth = fun () -> int (doc.ViewWidth / doc.LastScale)
           ViewportHeight = fun () -> int (doc.ViewHeight / doc.LastScale)
           DevicePixelRatio = fun () -> doc.LastScale
-          MatchMedia = fun query -> DocumentRuntime.matchMedia query (doc.ViewWidth / doc.LastScale) (doc.ViewHeight / doc.LastScale)
+          MatchMedia = fun query ->
+              let scale = if doc.LastScale > 0.0 then doc.LastScale else 1.0
+              DocumentRuntime.matchMedia query (doc.ViewWidth / scale) (doc.ViewHeight / scale)
           ResolveUrl = fun url ->
               DocumentRuntime.resolve (VmDocument.documentBaseUrl doc) url
           ModuleResolution = fun () -> VmDocument.documentBaseUrl doc + "\n" + ImportMap.serialize doc.ImportMap
@@ -1859,6 +1918,7 @@ let documentMain (iterations: int) : int64 =
                 match Native.loadDocumentState<Browser.VmDocument.Document> () with
                 | None -> failwith "No VM document"
                 | Some doc ->
+                    doc.CachedCookie <- None
                     let resized =
                         width / scale <> doc.ViewWidth / doc.LastScale
                         || height / scale <> doc.ViewHeight / doc.LastScale
@@ -1932,6 +1992,7 @@ let documentMain (iterations: int) : int64 =
                 match Native.loadDocumentState<Browser.VmDocument.Document> () with
                 | None -> failwith "No VM document"
                 | Some doc ->
+                    doc.CachedCookie <- None
                     DocumentRuntime.install doc.Resources doc.Fonts
                     let response = DocumentJs.input doc event
                     output.Byte 0
@@ -1948,6 +2009,7 @@ let documentMain (iterations: int) : int64 =
                 match Native.loadDocumentState<Browser.VmDocument.Document> () with
                 | None -> failwith "No VM document"
                 | Some doc ->
+                    doc.CachedCookie <- None
                     let more = DocumentJs.turn doc
                     output.Byte 0
                     Browser.VmWire.writeBool output more
@@ -1955,6 +2017,7 @@ let documentMain (iterations: int) : int64 =
                 match Native.loadDocumentState<Browser.VmDocument.Document> () with
                 | None -> failwith "No VM document"
                 | Some doc ->
+                    doc.CachedCookie <- None
                     DocumentJs.checkpoint doc
                     output.Byte 0
             | 8 ->

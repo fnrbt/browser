@@ -25,11 +25,16 @@ type private Face =
       mutable Sources: string list
       mutable Status: Status
       mutable Promise: Capability option
-      mutable InActiveSet: bool }
+      mutable InActiveSet: bool
+      CssConnected: bool
+      CssUrl: string option }
 
 [<SharedJsObject>]
 type private FaceSet =
-    { Members: ResizeArray<JsValue * Face>; Active: bool }
+    { Members: ResizeArray<JsValue * Face>
+      Active: bool
+      mutable Ready: Capability option
+      mutable ReadySettled: bool }
 
 let private createCapability (realm: Binding.Realm) =
     let callbacks = JsInterop.newArray 2
@@ -128,13 +133,45 @@ let private setRegistration (doc: VmDocument.Document) (face: Face) (handle: int
 
 let private changeMembership doc (face: Face) adding =
     face.InActiveSet <- adding
-    match face.Status with
-    | Loaded handle -> setRegistration doc face handle adding
-    | _ -> ()
+    if not face.CssConnected then
+        match face.Status with
+        | Loaded handle -> setRegistration doc face handle adding
+        | _ -> ()
+
+let private appendHex (sb: System.Text.StringBuilder) (value: int) =
+    let hex = "0123456789ABCDEF"
+    if value <= 0 then sb.Append('0') |> ignore
+    else
+        let mutable v = value
+        let digits = ResizeArray<char>()
+        while v > 0 do
+            digits.Add(hex.[v &&& 15])
+            v <- v >>> 4
+        for i in digits.Count - 1 .. -1 .. 0 do
+            sb.Append(digits.[i]) |> ignore
+
+let private formatUnicodeRanges (ranges: (int * int) list) =
+    if ranges.IsEmpty then "U+0-10FFFF"
+    else
+        let sb = System.Text.StringBuilder()
+        let mutable first = true
+        for lo, hi in ranges do
+            if not first then sb.Append(", ") |> ignore
+            first <- false
+            sb.Append("U+") |> ignore
+            appendHex sb lo
+            if hi <> lo then
+                sb.Append('-') |> ignore
+                appendHex sb hi
+        sb.ToString()
 
 let mutable private pollDocumentFonts: unit -> unit = ignore
+let mutable private detachFontLoading: unit -> unit = ignore
 let checkpoint () = pollDocumentFonts ()
-let detach () = pollDocumentFonts <- ignore
+let detach () =
+    pollDocumentFonts <- ignore
+    detachFontLoading ()
+    detachFontLoading <- ignore
 
 let install (realm: Binding.Realm) (doc: VmDocument.Document) =
     let pending = ResizeArray<JsValue * Face>()
@@ -145,47 +182,29 @@ let install (realm: Binding.Realm) (doc: VmDocument.Document) =
         while i < set.Members.Count && not (JsInterop.strictEquals (fst set.Members.[i]) value) do i <- i + 1
         i
 
-    let poll () =
-        for i in pending.Count - 1 .. -1 .. 0 do
-            let value, face = pending.[i]
-            let mutable waiting = false
-            let mutable finished = false
-            while not waiting && not finished do
-                match face.Sources with
-                | [] ->
-                    face.Status <- Failed("NetworkError", "The font could not be loaded.")
-                    finished <- true
-                | url :: rest ->
-                    match VmDocument.pollWebFont doc url with
-                    | VmDocument.FontPending -> waiting <- true
-                    | VmDocument.FontLoaded (handle, bytes) when Fonts.prepareWebFont doc.Fonts handle bytes ->
-                        face.Status <- Loaded handle
-                        if face.InActiveSet then setRegistration doc face handle true
-                        finished <- true
-                    | _ -> face.Sources <- rest
-            if finished then
-                pending.RemoveAt i
-                face.Sources <- []
-                finishPromise realm face value
-    pollDocumentFonts <- poll
+    let isSetLoading (set: FaceSet) =
+        let mutable loading = set.Active && doc.PendingFonts
+        if not loading then
+            let mutable i = 0
+            while not loading && i < set.Members.Count do
+                match (snd set.Members.[i]).Status with
+                | Loading -> loading <- true
+                | _ -> i <- i + 1
+        loading
 
-    let scheduled = ref false
-    let pollTask = JsInterop.export0 "loadDocumentFonts" 0 (fun _ _ ->
-        scheduled.Value <- false
-        poll ()
-        JsInterop.undefined ())
-    let start (face: Face) value =
-        let promise = promiseFor realm face value
-        match face.Status with
-        | Unloaded ->
-            face.Status <- Loading
-            pending.Add((value, face))
-            // A load started inside an already-running microtask also gets to the native query.
-            if not scheduled.Value then
-                scheduled.Value <- true
-                Binding.callMethod realm.Global "queueMicrotask" [pollTask] |> ignore
-        | _ -> ()
-        promise
+    let updateReady (set: FaceSet) (setValue: JsValue) =
+        if isSetLoading set then
+            match set.Ready with
+            | Some _ when not set.ReadySettled -> ()
+            | _ ->
+                set.Ready <- Some (createCapability realm)
+                set.ReadySettled <- false
+        else
+            match set.Ready with
+            | Some cap when not set.ReadySettled ->
+                set.ReadySettled <- true
+                Binding.callWith cap.Resolve (JsInterop.undefined ()) [setValue] |> ignore
+            | _ -> ()
 
     let facePrototype =
         Binding.defineInterface realm "FontFace" None 2 (Some (fun this args ->
@@ -212,7 +231,8 @@ let install (realm: Binding.Realm) (doc: VmDocument.Document) =
                             { Family = family; FamilyKey = family.ToLowerInvariant(); Style = style; Weight = weight
                               Display = display; Range = range
                               WeightMin = lo; WeightMax = hi; Ranges = ranges; Sources = urls; Status = status
-                              Promise = None; InActiveSet = false }
+                              Promise = None; InActiveSet = false
+                              CssConnected = false; CssUrl = None }
             Binding.constructed realm this value))
     for name, get in ["family", (fun (f: Face) -> f.Family); "style", (fun f -> f.Style); "weight", (fun f -> f.Weight)
                       "display", (fun f -> f.Display); "unicodeRange", (fun f -> f.Range)] do
@@ -220,54 +240,257 @@ let install (realm: Binding.Realm) (doc: VmDocument.Document) =
     Binding.attribute realm facePrototype "status" (fun this ->
         JsInterop.ofString (match (faceOf this).Status with Unloaded -> "unloaded" | Loading -> "loading" | Loaded _ -> "loaded" | Failed _ -> "error")) None
     Binding.attribute realm facePrototype "loaded" (fun this -> promiseFor realm (faceOf this) this) None
-    Binding.operation0 realm facePrototype "load" 0 (fun this _ -> start (faceOf this) this)
 
     let setPrototype = Binding.defineInterface realm "FontFaceSet" None 0 None
     let sets = Dictionary<int, JsValue>()
+    let activeSet = { Members = ResizeArray(); Active = true; Ready = None; ReadySettled = false }
+    let activeSetValue = JsInterop.ofShared activeSet
+    Binding.setPrototype realm activeSetValue setPrototype
+    sets.[doc.DocumentNode.id] <- activeSetValue
+
+    let lastCssSheet : CssParser.StyleSheet option ref = ref None
+    let cssFacesByKey = Dictionary<string, JsValue * Face>()
+    let syncingCss = ref false
+    let syncCssFaces (refreshIfDirty: bool) =
+        if not syncingCss.Value then
+            syncingCss.Value <- true
+            try
+                if refreshIfDirty && doc.ResourcesDirty then
+                    VmDocument.refreshResources doc
+                let sheetChanged =
+                    match lastCssSheet.Value with
+                    | Some prev -> not (obj.ReferenceEquals(prev, doc.Sheet))
+                    | None -> true
+                if sheetChanged then
+                    lastCssSheet.Value <- Some doc.Sheet
+                    let baseUrl = VmDocument.documentBaseUrl doc
+                    let nextByKey = Dictionary<string, JsValue * Face>()
+                    let nextCssMembers = ResizeArray<JsValue * Face>()
+                    for ff in VmDocument.fontFaces doc do
+                        let urls =
+                            Cascade.extractFontUrls ff.Src
+                            |> List.filter (fun u -> Cascade.fontUrlPriority u < 30)
+                            |> List.sortBy Cascade.fontUrlPriority
+                            |> List.map (doc.Host.Resolve baseUrl)
+                        if not urls.IsEmpty then
+                            let primaryUrl = urls.Head
+                            let familyKey = ff.Family.ToLowerInvariant()
+                            let rangeStr = formatUnicodeRanges ff.UnicodeRanges
+                            let key =
+                                familyKey + "|" + ff.Style + "|" + string ff.Weight + "-" + string ff.WeightMax
+                                + "|" + rangeStr + "|" + primaryUrl
+                            if not (nextByKey.ContainsKey key) then
+                                let entry =
+                                    match cssFacesByKey.TryGetValue key with
+                                    | true, existing -> existing
+                                    | _ ->
+                                        let weightStr =
+                                            if ff.Weight = ff.WeightMax then string ff.Weight
+                                            else string ff.Weight + " " + string ff.WeightMax
+                                        let face =
+                                            { Family = ff.Family; FamilyKey = familyKey; Style = ff.Style; Weight = weightStr
+                                              Display = "auto"; Range = rangeStr
+                                              WeightMin = ff.Weight; WeightMax = ff.WeightMax; Ranges = ff.UnicodeRanges
+                                              Sources = urls; Status = Unloaded
+                                              Promise = None; InActiveSet = true
+                                              CssConnected = true; CssUrl = Some primaryUrl }
+                                        let value = JsInterop.ofShared face
+                                        Binding.setPrototype realm value facePrototype
+                                        value, face
+                                nextByKey.[key] <- entry
+                                nextCssMembers.Add(entry)
+                    let scriptMembers = ResizeArray<JsValue * Face>()
+                    for entry in activeSet.Members do
+                        if not (snd entry).CssConnected then scriptMembers.Add(entry)
+                    activeSet.Members.Clear()
+                    for entry in nextCssMembers do activeSet.Members.Add(entry)
+                    for entry in scriptMembers do activeSet.Members.Add(entry)
+                    cssFacesByKey.Clear()
+                    for KeyValue(k, entry) in nextByKey do cssFacesByKey.[k] <- entry
+                for KeyValue(_, (value, face)) in cssFacesByKey do
+                    match face.CssUrl with
+                    | Some url ->
+                        match doc.WebFontFaces.TryGetValue url with
+                        | true, Some (handle, _) ->
+                            match face.Status with
+                            | Loaded _ -> ()
+                            | _ ->
+                                face.Status <- Loaded handle
+                                finishPromise realm face value
+                        | true, None ->
+                            match face.Status with
+                            | Failed _ -> ()
+                            | _ ->
+                                face.Status <- Failed("NetworkError", "The font could not be loaded.")
+                                finishPromise realm face value
+                        | _ ->
+                            if doc.PendingWebFonts.Contains url then
+                                match face.Status with
+                                | Unloaded -> face.Status <- Loading
+                                | _ -> ()
+                    | None -> ()
+                updateReady activeSet activeSetValue
+            finally
+                syncingCss.Value <- false
+
+    let poll () =
+        for i in pending.Count - 1 .. -1 .. 0 do
+            let value, face = pending.[i]
+            let mutable waiting = false
+            let mutable finished = false
+            while not waiting && not finished do
+                match face.Sources with
+                | [] ->
+                    face.Status <- Failed("NetworkError", "The font could not be loaded.")
+                    finished <- true
+                | url :: rest ->
+                    match VmDocument.pollWebFont doc url with
+                    | VmDocument.FontPending -> waiting <- true
+                    | VmDocument.FontLoaded (handle, bytes) when Fonts.prepareWebFont doc.Fonts handle bytes ->
+                        face.Status <- Loaded handle
+                        if face.InActiveSet && not face.CssConnected then setRegistration doc face handle true
+                        finished <- true
+                    | _ -> face.Sources <- rest
+            if finished then
+                pending.RemoveAt i
+                face.Sources <- []
+                finishPromise realm face value
+        updateReady activeSet activeSetValue
+    pollDocumentFonts <- (fun () -> syncCssFaces false; poll ())
+    detachFontLoading <- (fun () -> doc.OnFontSync <- None)
+    doc.OnFontSync <- Some (fun () -> syncCssFaces false)
+
+    let scheduled = ref false
+    let pollTask = JsInterop.export0 "loadDocumentFonts" 0 (fun _ _ ->
+        scheduled.Value <- false
+        poll ()
+        JsInterop.undefined ())
+    let start (face: Face) value =
+        let promise = promiseFor realm face value
+        match face.Status with
+        | Unloaded ->
+            face.Status <- Loading
+            pending.Add((value, face))
+            updateReady activeSet activeSetValue
+            // A load started inside an already-running microtask also gets to the native query.
+            if not scheduled.Value then
+                scheduled.Value <- true
+                Binding.callMethod realm.Global "queueMicrotask" [pollTask] |> ignore
+        | _ -> ()
+        promise
+
+    Binding.operation0 realm facePrototype "load" 0 (fun this _ -> start (faceOf this) this)
+
     let documentPrototype = Binding.prototypeOf realm "Document"
     Binding.attribute realm documentPrototype "fonts" (fun this ->
         let node = Binding.receiver "Document" Browser.DomImpl.Document.is this
-        match sets.TryGetValue node.id with
-        | true, value -> value
-        | _ ->
-            let value = JsInterop.ofShared { Members = ResizeArray(); Active = node.id = doc.DocumentNode.id }
-            Binding.setPrototype realm value setPrototype
-            sets.[node.id] <- value
-            value) None
-    Binding.attribute realm setPrototype "size" (fun this -> JsInterop.ofInt (setOf this).Members.Count) None
+        if node.id = doc.DocumentNode.id then
+            syncCssFaces true
+            activeSetValue
+        else
+            match sets.TryGetValue node.id with
+            | true, value -> value
+            | _ ->
+                let value = JsInterop.ofShared { Members = ResizeArray(); Active = false; Ready = None; ReadySettled = false }
+                Binding.setPrototype realm value setPrototype
+                sets.[node.id] <- value
+                value) None
+    Binding.attribute realm setPrototype "size" (fun this ->
+        let set = setOf this
+        if set.Active then syncCssFaces true
+        JsInterop.ofInt set.Members.Count) None
     Binding.attribute realm setPrototype "status" (fun this ->
         let set = setOf this
-        let mutable loading = false
-        for _, face in set.Members do
-            match face.Status with Loading -> loading <- true | _ -> ()
-        JsInterop.ofString (if loading then "loading" else "loaded")) None
+        if set.Active then syncCssFaces true
+        JsInterop.ofString (if isSetLoading set then "loading" else "loaded")) None
+    Binding.attribute realm setPrototype "ready" (fun this ->
+        let set = setOf this
+        if set.Active then syncCssFaces true
+        updateReady set this
+        match set.Ready with
+        | Some cap -> cap.Promise
+        | None ->
+            let cap = createCapability realm
+            set.Ready <- Some cap
+            set.ReadySettled <- true
+            Binding.callWith cap.Resolve (JsInterop.undefined ()) [this] |> ignore
+            cap.Promise) None
     Binding.operation1 realm setPrototype "has" 1 (fun this _ value ->
         let set = setOf this
+        if set.Active then syncCssFaces true
         JsInterop.ofBoolean (indexOf set value < set.Members.Count))
     Binding.operation1 realm setPrototype "add" 1 (fun this count value ->
         let set = setOf this
         Binding.requireArgumentCount "FontFaceSet" "add" 1 count
+        if set.Active then syncCssFaces true
         let face = faceOf value
         if indexOf set value = set.Members.Count then
             set.Members.Add((value, face))
             if set.Active then changeMembership doc face true
+            updateReady set this
         this)
     Binding.operation1 realm setPrototype "delete" 1 (fun this _ value ->
         let set = setOf this
+        if set.Active then syncCssFaces true
         let i = indexOf set value
-        let removed = i < set.Members.Count
-        if removed then
-            let _, face = set.Members.[i]
-            set.Members.RemoveAt i
-            if set.Active then changeMembership doc face false
+        let removed =
+            if i < set.Members.Count then
+                let _, face = set.Members.[i]
+                if face.CssConnected then false
+                else
+                    set.Members.RemoveAt i
+                    if set.Active then changeMembership doc face false
+                    updateReady set this
+                    true
+            else false
         JsInterop.ofBoolean removed)
     Binding.operation0 realm setPrototype "clear" 0 (fun this _ ->
         let set = setOf this
-        if set.Active then
-            for _, face in set.Members do changeMembership doc face false
+        if set.Active then syncCssFaces true
+        let kept = ResizeArray<JsValue * Face>()
+        for entry in set.Members do
+            let _, face = entry
+            if face.CssConnected then kept.Add(entry)
+            elif set.Active then changeMembership doc face false
         set.Members.Clear()
+        for entry in kept do set.Members.Add(entry)
+        updateReady set this
         JsInterop.undefined ())
+    let arrayValues = JsInterop.get (JsInterop.get (JsInterop.get realm.Global "Array") "prototype") "values"
+    let iterate (project: JsValue -> JsValue) (this: JsValue) =
+        let set = setOf this
+        if set.Active then syncCssFaces true
+        let array = JsInterop.newArray set.Members.Count
+        for i in 0 .. set.Members.Count - 1 do
+            JsInterop.setIndex array i (project (fst set.Members.[i]))
+        Binding.callWith arrayValues array []
+    let valuesFn = JsInterop.export0 "values" 0 (fun this _ -> iterate (fun v -> v) this)
+    Binding.defineValue realm setPrototype "values" valuesFn true true true
+    Binding.defineValue realm setPrototype "keys"
+        (JsInterop.export0 "keys" 0 (fun this _ -> iterate (fun v -> v) this)) true true true
+    Binding.defineValue realm setPrototype "entries"
+        (JsInterop.export0 "entries" 0 (fun this _ ->
+            iterate (fun v ->
+                let pair = JsInterop.newArray 2
+                JsInterop.setIndex pair 0 v
+                JsInterop.setIndex pair 1 v
+                pair) this)) true true true
+    Binding.defineValue realm setPrototype "forEach"
+        (JsInterop.export "forEach" 1 (fun this args ->
+            let set = setOf this
+            if set.Active then syncCssFaces true
+            let callback = Binding.arg args 0
+            if not (JsInterop.isCallable callback) then
+                Binding.typeError<unit> "Failed to execute 'forEach' on 'FontFaceSet': parameter 1 is not of type 'Function'."
+            let thisArg = Binding.arg args 1
+            let snapshot = ResizeArray<JsValue>()
+            for v, _ in set.Members do snapshot.Add(v)
+            for v in snapshot do
+                Binding.callWith callback thisArg [ v; v; this ] |> ignore
+            JsInterop.undefined ())) true true true
+    Binding.defineValueKey realm setPrototype (JsInterop.get (JsInterop.get realm.Global "Symbol") "iterator") valuesFn true false true
     let matchRequest set font text =
+        if set.Active then syncCssFaces true
         let text = if Binding.isUndefined text then " " else Binding.toDOMString text
         match CanvasBacking.fontRequest (Binding.toDOMString font) with
         | Some (families, weight, italic) -> Some (matching set families weight italic text)
@@ -292,3 +515,4 @@ let install (realm: Binding.Realm) (doc: VmDocument.Document) =
                 JsInterop.setIndex promises i (start face value)
                 i <- i + 1
             Binding.callMethod promise "all" [promises])
+    syncCssFaces false
