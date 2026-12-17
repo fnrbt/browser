@@ -4797,15 +4797,26 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let loadDynamicModule (_thisArg: JsHeap.Value) (specifier: JsHeap.Value) (sourceId: JsHeap.Value) =
         let resolution = vmCall0 (JsHeap.nameLiteral "moduleResolution")
         let newline = JsHeap.stringLiteral "\n"
+        let sourceText = JsHeap.toString sourceId
         let payload =
             JsHeap.concat
                 (JsHeap.concat resolution newline)
-                (JsHeap.concat (JsHeap.concat (JsHeap.toString sourceId) newline) specifier)
+                (JsHeap.concat (JsHeap.concat sourceText newline) specifier)
         let failure (_receiver: JsHeap.Value) =
             let prototype = JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype
             let error = JsHeap.newObjectWithPrototype prototype
+            let name = JsHeap.stringLiteral "TypeError"
             let message = JsHeap.concat (JsHeap.stringLiteral "Failed to load module: ") specifier
+            let location =
+                if JsHeap.stringLength sourceText > 0L then sourceText
+                else JsHeap.stringLiteral "<unknown>"
+            let stack =
+                JsHeap.concat
+                    (JsHeap.concat (JsHeap.stringLiteral "TypeError: ") message)
+                    (JsHeap.concat (JsHeap.stringLiteral "\n    at ") (JsHeap.concat location (JsHeap.stringLiteral ":1:1")))
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "name") name |> ignore
             JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "stack") stack |> ignore
             error
         let result =
             JsHeap.executeDynamicModuleScript
