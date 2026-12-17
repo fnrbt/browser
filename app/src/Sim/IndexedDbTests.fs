@@ -93,6 +93,32 @@ req.onerror = () => { document.title = 'fail|' + (req.error && req.error.name); 
 req.onsuccess = () => { document.title = 'isolated|' + old + '|' + req.result.objectStoreNames.length; };
 </script>"""
 
+let private webStoragePage = """<!doctype html><title>waiting</title><script>
+try {
+  localStorage.clear();
+  localStorage.setItem('alpha', 'one');
+  localStorage.setItem('beta', 'two');
+  localStorage.gamma = 'three';
+  const keys1 = Object.keys(localStorage).join(',');
+  const hasBeta = 'beta' in localStorage;
+  const desc = Object.getOwnPropertyDescriptor(localStorage, 'alpha');
+  const readBack = [localStorage.getItem('alpha'), localStorage.beta, localStorage.key(0), localStorage.length].join('|');
+  delete localStorage.gamma;
+  localStorage.removeItem('beta');
+  const afterRemove = [localStorage.getItem('gamma'), localStorage.getItem('beta'), localStorage.length, Object.keys(localStorage).join(',')].join('|');
+  sessionStorage.setItem('s1', 'sv1');
+  let quotaErr = '';
+  try { localStorage.setItem('big', 'x'.repeat(5242881)); } catch (e) { quotaErr = e.name; }
+  document.title = ['ws', keys1, hasBeta, desc && desc.value, readBack, afterRemove, sessionStorage.getItem('s1'), quotaErr].join(';');
+} catch (e) {
+  document.title = 'fail|' + (e && e.name) + ':' + (e && e.message);
+}
+</script>"""
+
+let private webStorageReaderPage = """<!doctype html><title>waiting</title><script>
+document.title = 'ws2|' + localStorage.getItem('alpha') + '|' + localStorage.length + '|' + String(sessionStorage.getItem('s1'));
+</script>"""
+
 let private wait (task: Task<'T>) = task.WaitAsync(TimeSpan.FromSeconds 30.).GetAwaiter().GetResult()
 
 /// Runs the page until its title leaves "waiting"; the final title.
@@ -104,6 +130,182 @@ let private runPage (url: string) (html: string) : string =
         title <- (doc.PumpFrameAsync(320., 200., 1., 0., 0.) |> wait).Title
         if title = "waiting" then Threading.Thread.Sleep 5
     title
+
+let runHostWebStorageTests () : bool =
+    let check name cond =
+        if cond then printfn "PASS webstorage-host %s" name; true
+        else printfn "FAIL webstorage-host %s" name; false
+    let call (owner: obj) (write: Browser.VmWire.Writer -> unit) (read: Browser.VmWire.Reader -> 'T) =
+        use reqMs = new IO.MemoryStream()
+        let w = Browser.VmWire.createWriter 1024 Int32.MaxValue (fun buf count -> reqMs.Write(buf, 0, count))
+        write w
+        Browser.VmWire.flushWriter w
+        let reqBytes = reqMs.ToArray()
+        let mutable pos = 0
+        let reqReader : Browser.VmWire.Reader =
+            { Byte = fun () -> if pos >= reqBytes.Length then -1 else let b = int reqBytes.[pos] in pos <- pos + 1; b
+              Remaining = fun () -> reqBytes.Length - pos
+              ReadBytes = fun n -> let s = reqBytes.[pos .. pos + n - 1] in pos <- pos + n; s }
+        use repMs = new IO.MemoryStream()
+        App.IndexedDbHost.execute owner reqReader (fun emit ->
+            let rw = Browser.VmWire.createWriter 1024 Int32.MaxValue (fun buf count -> repMs.Write(buf, 0, count))
+            emit rw
+            Browser.VmWire.flushWriter rw)
+        let repBytes = repMs.ToArray()
+        let mutable rpos = 0
+        let repReader : Browser.VmWire.Reader =
+            { Byte = fun () -> if rpos >= repBytes.Length then -1 else let b = int repBytes.[rpos] in rpos <- rpos + 1; b
+              Remaining = fun () -> repBytes.Length - rpos
+              ReadBytes = fun n -> let s = repBytes.[rpos .. rpos + n - 1] in rpos <- rpos + n; s }
+        let tag = repReader.Byte()
+        if tag = Browser.IdbWire.ReplyOk then Ok (read repReader)
+        elif tag = Browser.IdbWire.ReplyError then
+            Error (Browser.VmWire.readString repReader, Browser.VmWire.readString repReader)
+        else failwithf "Unexpected storage reply tag %d" tag
+    let sync (owner: obj) (transient: bool) (origin: string) (knownVersion: int64) =
+        call owner
+            (fun w ->
+                w.Byte 24
+                Browser.VmWire.writeBool w transient
+                Browser.VmWire.writeString w origin
+                Browser.VmWire.writeFloat w (float knownVersion))
+            (fun r ->
+                let upToDate = Browser.VmWire.readBool r
+                let ver = int64 (Browser.VmWire.readFloat r)
+                let entries =
+                    if upToDate then [||]
+                    else
+                        let count = Browser.VmWire.readInt r
+                        [| for _ in 1 .. count -> Browser.VmWire.readString r, Browser.VmWire.readString r |]
+                upToDate, ver, entries)
+    let setKey (owner: obj) (transient: bool) (origin: string) (k: string) (v: string) =
+        call owner
+            (fun w ->
+                w.Byte Browser.IdbWire.OpStorageSet
+                Browser.VmWire.writeBool w transient
+                Browser.VmWire.writeString w origin
+                Browser.VmWire.writeString w k
+                Browser.VmWire.writeString w v)
+            (fun r -> int64 (Browser.VmWire.readFloat r))
+    let clearArea (owner: obj) (transient: bool) (origin: string) =
+        call owner
+            (fun w ->
+                w.Byte Browser.IdbWire.OpStorageClear
+                Browser.VmWire.writeBool w transient
+                Browser.VmWire.writeString w origin)
+            (fun r -> int64 (Browser.VmWire.readFloat r))
+    let ownerA = obj()
+    let ownerB = obj()
+    let sharedSession = App.IndexedDbHost.SessionStorage()
+    App.IndexedDbHost.bindSessionStorage ownerA sharedSession
+    App.IndexedDbHost.bindSessionStorage ownerB sharedSession
+    let origin = "https://batch62-storage.invalid"
+    let _ = clearArea ownerA false origin
+    let _ = clearArea ownerA true origin
+    let okSync0 =
+        match sync ownerA false origin -1L with
+        | Ok (false, v0, [||]) ->
+            match setKey ownerA false origin "k1" "v1" with
+            | Ok v1 when v1 = v0 + 1L ->
+                let upToDate = sync ownerA false origin v1 = Ok (true, v1, [||])
+                let crossOwner =
+                    match sync ownerB false origin v0 with
+                    | Ok (false, vb, [| ("k1", "v1") |]) -> vb = v1
+                    | _ -> false
+                upToDate && crossOwner
+            | _ -> false
+        | _ -> false
+    let okSession =
+        match sync ownerA true origin -1L with
+        | Ok (false, s0, [||]) ->
+            match setKey ownerA true origin "sk" "sv" with
+            | Ok s1 when s1 = s0 + 1L ->
+                match sync ownerB true origin s0 with
+                | Ok (false, sb, [| ("sk", "sv") |]) -> sb = s1
+                | _ -> false
+            | _ -> false
+        | _ -> false
+    let okQuotaAndSecurity =
+        let big = String('a', Browser.IdbWire.StorageQuota)
+        let quotaErr =
+            match setKey ownerA false origin "too-big" big with
+            | Error ("QuotaExceededError", _) -> true
+            | _ -> false
+        let secErr =
+            match sync ownerA false "null" -1L with
+            | Error ("SecurityError", _) -> true
+            | _ -> false
+        quotaErr && secErr
+    let _ = clearArea ownerA false origin
+    let _ = clearArea ownerA true origin
+    check "OpStorageSync + version bump + cross-worker visibility" okSync0
+    && check "SessionStorage shared-tab version sync" okSession
+    && check "QuotaExceededError and SecurityError checks" okQuotaAndSecurity
+
+let runTask2BUnitTests () : bool =
+    let check name cond =
+        if cond then printfn "PASS task2b %s" name; true
+        else printfn "FAIL task2b %s" name; false
+    // 1. BrowseWaitPolicy steady-state & failed-resource settle detection
+    let baseObs : App.BrowseWaitPolicy.ReadySettleObservation =
+        { FrameReady = false
+          HasPendingWork = false
+          NextWakeDelayMs = -1
+          HasInFlightNetwork = false
+          HasInFlightHostLoads = false
+          NetworkCount = 3
+          NetworkCompletedCount = 3
+          NetworkTotalBytes = 1024L
+          WorkVersion = 5L
+          Width = 1280.0
+          Height = 4000.0
+          OpsCount = 250
+          Title = "Test" }
+    let s0 = App.BrowseWaitPolicy.initReadySettleState 100L baseObs
+    let s1 = App.BrowseWaitPolicy.advanceReadySettleState s0 800L baseObs
+    let s2 = App.BrowseWaitPolicy.advanceReadySettleState s1 1700L baseObs
+    let idleSettles =
+        not (App.BrowseWaitPolicy.shouldSettleUnreadyFrame true 800L s1)
+        && App.BrowseWaitPolicy.shouldSettleUnreadyFrame true 1700L s2
+        && not (App.BrowseWaitPolicy.shouldSettleUnreadyFrame false 1700L s2)
+    let pendingHostObs = { baseObs with HasInFlightHostLoads = true }
+    let p0 = App.BrowseWaitPolicy.initReadySettleState 100L pendingHostObs
+    let p1 = App.BrowseWaitPolicy.advanceReadySettleState p0 2000L pendingHostObs
+    let p2 = App.BrowseWaitPolicy.advanceReadySettleState p1 6000L pendingHostObs
+    let p3 = App.BrowseWaitPolicy.advanceReadySettleState p2 16000L pendingHostObs
+    let genuineLoadNotCutOff =
+        not (App.BrowseWaitPolicy.shouldSettleUnreadyFrame true 2000L p1)
+        && not (App.BrowseWaitPolicy.shouldSettleUnreadyFrame true 6000L p2)
+        && App.BrowseWaitPolicy.shouldSettleUnreadyFrame true 16000L p3
+    let windowScalingOk =
+        App.BrowseWaitPolicy.unreadyFramePumpWindowMs false 20L = 20L
+        && App.BrowseWaitPolicy.unreadyFramePumpWindowMs false 800L = 800L
+        && App.BrowseWaitPolicy.unreadyFramePumpWindowMs false 2500L = 1000L
+    // 2. EngineVmHost synchronous cached WebFont query 9 (data: URL -> 10, no pending 12; uncached http -> 12)
+    let ttfPath =
+        [ "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+          "/usr/share/fonts/TTF/DejaVuSans.ttf"
+          IO.Path.Combine(AppContext.BaseDirectory, "NotoSans-Regular.ttf") ]
+        |> List.tryFind IO.File.Exists
+    let webFontSyncOk =
+        match ttfPath with
+        | None -> true
+        | Some path ->
+            let fontBytes = IO.File.ReadAllBytes path
+            let dataUrl = "data:font/ttf;base64," + Convert.ToBase64String(fontBytes)
+            use media = new App.DocumentMediaServices.Session()
+            use host = new App.EngineVmHost.Session(media, maxResourceFetches = 16, maxResourceBytes = 16L * 1024L * 1024L)
+            use reqMs = new IO.MemoryStream()
+            let w = Browser.VmWire.createWriter 4096 Int32.MaxValue (fun buf count -> reqMs.Write(buf, 0, count))
+            w.Byte 9
+            Browser.VmWire.writeString w dataUrl
+            Browser.VmWire.flushWriter w
+            let res = App.EngineVmHost.executeQuery host (reqMs.ToArray())
+            res.Payload.Length >= 9 && res.Payload.[0] = 10uy && res.Body.IsSome && not host.HasPendingHostLoads
+    check "BrowseWaitPolicy idle steady-state settle" idleSettles
+    && check "BrowseWaitPolicy genuine pending download preserved then stalled cutoff" genuineLoadNotCutOff
+    && check "BrowseWaitPolicy unreadyFramePumpWindowMs slow-frame coalescing" windowScalingOk
+    && check "EngineVmHost query 9 synchronous cached data URL WebFont" webFontSyncOk
 
 let run () : bool =
     let dir = IO.Path.Combine(IO.Path.GetTempPath(), sprintf "indexeddb-test-%d" Environment.ProcessId)
@@ -117,6 +319,7 @@ let run () : bool =
             false
     try
         try
+            let hostOk = runHostWebStorageTests () && runTask2BUnitTests ()
             let stored = runPage "https://example.invalid/library/" writePage
             let first =
                 check "write, abort, constraint error, cursor, microtask"
@@ -130,7 +333,15 @@ let run () : bool =
                     "loaded|1|items+kv|rectangle|5|one|undefined|undefined|libraryData|2|-1|false" loaded
             let isolated = runPage "https://other.invalid/" otherOriginPage
             let third = check "another origin sees nothing" "isolated|0|0" isolated
-            first && second && third
+            let ws1 = runPage "https://ws-test.invalid/a" webStoragePage
+            let fourth =
+                check "webstorage cache + prototype + quota"
+                    "ws;alpha,beta,gamma;true;one;one|two|alpha|3;undefined|undefined|1|alpha;sv1;QuotaExceededError" ws1
+            let ws2 = runPage "https://ws-test.invalid/b" webStorageReaderPage
+            let fifth =
+                check "webstorage cross-worker visibility"
+                    "ws2|one|1|null" ws2
+            hostOk && first && second && third && fourth && fifth
         with ex ->
             printfn "FAIL indexeddb: %O" ex
             false

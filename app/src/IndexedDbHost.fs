@@ -80,7 +80,9 @@ type private Transaction = {
 /// Belongs to a browsing context, not its current document. Dropped with the tab.
 type SessionStorage() =
     let stores = Dictionary<string, Web.LocalStorage>(StringComparer.Ordinal)
+    let versions = Dictionary<string, int64>(StringComparer.Ordinal)
     member internal _.Stores = stores
+    member internal _.Versions = versions
 
 /// One document session's connections and transactions.
 type private SessionState(storage: SessionStorage) =
@@ -91,8 +93,12 @@ type private SessionState(storage: SessionStorage) =
 let private gate = obj ()
 let private sessions = ConditionalWeakTable<obj, SessionState>()
 let private databases = Dictionary<string, L.Database>()
+let private localVersions = Dictionary<string, int64>(StringComparer.Ordinal)
 let mutable private nextId = 0
 let mutable private overrideDirectory: string option = None
+
+[<Literal>]
+let private OpStorageSync = 24
 
 /// Associate a newly created document with its tab before it can issue queries.
 let bindSessionStorage (owner: obj) (storage: SessionStorage) =
@@ -112,13 +118,24 @@ let private webStorage (session: SessionState) op (r: Wire.Reader) (w: Wire.Writ
             | true, s -> s
             | _ -> Web.createLocalStorage origin
         else Storage.StorageEngine.getLocalStorage profile.Value origin
+    let versions = if transient then session.Storage.Versions else localVersions
+    let currentVersion () =
+        match versions.TryGetValue origin with
+        | true, v -> v
+        | _ -> 0L
+    let bumpVersion () =
+        let next = currentVersion () + 1L
+        versions.[origin] <- next
+        next
     let update (next: Web.LocalStorage) =
-        if not (obj.ReferenceEquals(store, next)) then
+        if obj.ReferenceEquals(store, next) then currentVersion ()
+        else
             if next.Units > I.StorageQuota then fail "QuotaExceededError" "The storage quota was exceeded."
             if transient then
                 if Web.localLength next = 0 then session.Storage.Stores.Remove origin |> ignore
                 else session.Storage.Stores.[origin] <- next
             else Storage.StorageEngine.setLocalStorage profile.Value origin next
+            bumpVersion ()
     let writeOptional value =
         match value with
         | Some text -> Wire.writeBool w true; Wire.writeString w text
@@ -128,9 +145,14 @@ let private webStorage (session: SessionState) op (r: Wire.Reader) (w: Wire.Writ
     | I.OpStorageGet -> writeOptional (Web.localGet store (Wire.readString r))
     | I.OpStorageSet ->
         let key = Wire.readString r
-        update (Web.localSet store key (Wire.readString r))
-    | I.OpStorageRemove -> update (Web.localRemove store (Wire.readString r))
-    | I.OpStorageClear -> update (Web.localClear store)
+        let version = update (Web.localSet store key (Wire.readString r))
+        Wire.writeFloat w (float version)
+    | I.OpStorageRemove ->
+        let version = update (Web.localRemove store (Wire.readString r))
+        Wire.writeFloat w (float version)
+    | I.OpStorageClear ->
+        let version = update (Web.localClear store)
+        Wire.writeFloat w (float version)
     | I.OpStorageLength -> Wire.writeInt w (Web.localLength store)
     | I.OpStorageKey ->
         let index = Wire.readInt r
@@ -141,6 +163,17 @@ let private webStorage (session: SessionState) op (r: Wire.Reader) (w: Wire.Writ
     | I.OpStorageKeys ->
         Wire.writeInt w (Web.localLength store)
         for key, _ in Storage.BPlusTree.toSeq store.Tree do Wire.writeString w key
+    | OpStorageSync ->
+        let knownVersion = Wire.readFloat r
+        let ver = currentVersion ()
+        let upToDate = knownVersion >= 0.0 && int64 knownVersion = ver
+        Wire.writeBool w upToDate
+        Wire.writeFloat w (float ver)
+        if not upToDate then
+            Wire.writeInt w (Web.localLength store)
+            for key, value in Storage.BPlusTree.toSeq store.Tree do
+                Wire.writeString w key
+                Wire.writeString w value
     | _ -> failwith "Unknown Web Storage operation"
 
 /// The directory of the profile's databases.
@@ -409,7 +442,7 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
         for (name, version) in listed do
             Wire.writeString w name
             Wire.writeFloat w (float version)
-    | op when op >= I.OpStorageGet && op <= I.OpStorageKeys -> webStorage session op r w
+    | op when (op >= I.OpStorageGet && op <= I.OpStorageKeys) || op = OpStorageSync -> webStorage session op r w
     | op -> failwithf "Unknown IndexedDB operation %d" op
 
 /// Executes one IdbWire request (after the query tag) for the document session `owner`,

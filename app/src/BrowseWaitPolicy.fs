@@ -57,7 +57,8 @@ let unreadyPumpLongMaxMs = 2000L
 /// When pending work remains, scale the window by 2x the previous frame duration
 /// (100..2000ms) so fast frames still poll readiness promptly while slow-frame
 /// sites coalesce bursts (500..2000ms) without thrashing layout+paint; when idle,
-/// keep the window short (16..250ms).
+/// keep fast frames short (16..250ms) and coalesce slow frames (up to 1000ms) so
+/// background downloads and timers settle without redundant multi-second frames.
 let unreadyFramePumpWindowMs (hasPendingWork: bool) (frameDurationMs: int64) : int64 =
     let duration = max 0L frameDurationMs
     if hasPendingWork then
@@ -65,6 +66,8 @@ let unreadyFramePumpWindowMs (hasPendingWork: bool) (frameDurationMs: int64) : i
             if duration >= unreadyPumpLongMaxMs then unreadyPumpLongMaxMs
             else duration * 2L
         min unreadyPumpLongMaxMs (max unreadyPumpPendingShortMinMs doubled)
+    elif duration >= 100L then
+        min 1000L (max unreadyPumpSliceMaxMs duration)
     else
         min unreadyPumpSliceMaxMs (max unreadyPumpShortMinMs duration)
 
@@ -188,3 +191,76 @@ let shouldPumpAfterKey
     || not frameCurrent
     || contentDirty
     || shouldSettleSoonTimer postKeyImmediateTimerMs false 0L nextWakeDelayMs
+
+type ReadySettleObservation =
+    { FrameReady: bool
+      HasPendingWork: bool
+      NextWakeDelayMs: int
+      HasInFlightNetwork: bool
+      HasInFlightHostLoads: bool
+      NetworkCount: int
+      NetworkCompletedCount: int
+      NetworkTotalBytes: int64
+      WorkVersion: int64
+      Width: float
+      Height: float
+      OpsCount: int
+      Title: string }
+
+type ReadySettleState =
+    { SteadyFrames: int
+      WorkIdleFrames: int
+      LastProgressMs: int64
+      LastWorkProgressMs: int64
+      LastObservation: ReadySettleObservation }
+
+let initReadySettleState (nowMs: int64) (obs: ReadySettleObservation) : ReadySettleState =
+    { SteadyFrames = 0
+      WorkIdleFrames = 0
+      LastProgressMs = nowMs
+      LastWorkProgressMs = nowMs
+      LastObservation = obs }
+
+let hasReadyVisualProgress (prev: ReadySettleObservation) (curr: ReadySettleObservation) : bool =
+    curr.FrameReady
+    || curr.Width <> prev.Width
+    || curr.Height <> prev.Height
+    || curr.OpsCount <> prev.OpsCount
+    || curr.Title <> prev.Title
+
+let hasReadyWorkOrNetworkProgress (prev: ReadySettleObservation) (curr: ReadySettleObservation) : bool =
+    curr.WorkVersion <> prev.WorkVersion
+    || curr.NetworkCount <> prev.NetworkCount
+    || curr.NetworkCompletedCount <> prev.NetworkCompletedCount
+    || curr.NetworkTotalBytes <> prev.NetworkTotalBytes
+
+let advanceReadySettleState (prev: ReadySettleState) (nowMs: int64) (curr: ReadySettleObservation) : ReadySettleState =
+    let workProgress = hasReadyWorkOrNetworkProgress prev.LastObservation curr
+    let anyProgress = workProgress || hasReadyVisualProgress prev.LastObservation curr
+    { SteadyFrames = if anyProgress then 0 else prev.SteadyFrames + 1
+      WorkIdleFrames = if workProgress then 0 else prev.WorkIdleFrames + 1
+      LastProgressMs = if anyProgress then nowMs else prev.LastProgressMs
+      LastWorkProgressMs = if workProgress then nowMs else prev.LastWorkProgressMs
+      LastObservation = curr }
+
+let shouldSettleUnreadyFrame (isHeadless: bool) (nowMs: int64) (state: ReadySettleState) : bool =
+    if not isHeadless then false
+    else
+        let obs = state.LastObservation
+        let noProgressMs = nowMs - state.LastProgressMs
+        let noWorkMs = nowMs - state.LastWorkProgressMs
+        let noNetworkOrHostLoads = not obs.HasInFlightNetwork && not obs.HasInFlightHostLoads
+        let noImmediateTimer = obs.NextWakeDelayMs < 0 || obs.NextWakeDelayMs > defaultSoonTimerMs
+        if noNetworkOrHostLoads && not obs.HasPendingWork && noImmediateTimer
+           && state.SteadyFrames >= 2 && noProgressMs >= 1500L then
+            true
+        elif noNetworkOrHostLoads && state.WorkIdleFrames >= 3 && noWorkMs >= 5000L
+             && state.SteadyFrames >= 2 && noProgressMs >= 5000L then
+            true
+        elif noNetworkOrHostLoads && state.WorkIdleFrames >= 5 && noWorkMs >= 8000L then
+            true
+        elif state.WorkIdleFrames >= 3 && noWorkMs >= 15000L
+             && state.SteadyFrames >= 2 && noProgressMs >= 15000L then
+            true
+        else
+            false

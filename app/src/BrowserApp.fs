@@ -1140,96 +1140,160 @@ let private readyVmView (state: BrowserState) (tab: TabState)
     let mutable pendingOps = None
     let mutable pumpedSinceFrame = false
     let mutable finalFrameUsed = false
-    while not ready do
+    let mutable hasCommittedFrame = false
+    let mutable readySettleState : App.BrowseWaitPolicy.ReadySettleState option = None
+    let isHeadless = state.VmContentHeightOverride.IsSome
+    let observeReadyFrame (frame: App.EngineVm.Frame) : App.BrowseWaitPolicy.ReadySettleObservation =
+        let mutable hasInFlight = false
+        let mutable completedCount = 0
+        let mutable totalBytes = 0L
+        let networkEntries = session.NetworkDiagnostics
+        for entry in networkEntries do
+            if entry.EndTime.IsNone then hasInFlight <- true
+            else completedCount <- completedCount + 1
+            totalBytes <- totalBytes + int64 entry.BodySize
+        { FrameReady = frame.Ready
+          HasPendingWork = session.HasPendingWork
+          NextWakeDelayMs = session.NextWakeDelayMs
+          HasInFlightNetwork = hasInFlight
+          HasInFlightHostLoads = App.EngineVmHost.hasAnyPendingLiveResourceLoads ()
+          NetworkCount = networkEntries.Length
+          NetworkCompletedCount = completedCount
+          NetworkTotalBytes = totalBytes
+          WorkVersion = owner.WorkVersion
+          Width = frame.ContentWidth
+          Height = frame.ContentHeight
+          OpsCount = frame.Ops.Length
+          Title = frame.Title }
+    while not ready && tab.VmGeneration = generation do
         if clock.ElapsedMilliseconds > readyFrameLimitMs then
             if pumpedSinceFrame && not finalFrameUsed then
                 finalFrameUsed <- true
+            elif isHeadless && hasCommittedFrame then
+                ready <- true
             else
                 raise (TimeoutException("Document did not produce a ready frame"))
-        pumpedSinceFrame <- false
-        let frameStart = clock.ElapsedMilliseconds
-        let! frame = session.FrameAsync(float width / zoom, float height / zoom, zoom,
-                                        scrollX / zoom, scrollY / zoom)
-        if traceReadyFrames then
-            eprintfn "[browse-timing] readyFrame.frame=%dms at=%dms" (clock.ElapsedMilliseconds - frameStart) frameStart
-        let nowMs = clock.ElapsedMilliseconds
-        let shouldTranslate =
-            frame.Ready
-            || (state.VmContentHeightOverride.IsNone && (lastTranslatedAtMs < 0L || (nowMs - lastTranslatedAtMs) >= 150L))
-        let commitFrame =
-            if shouldTranslate then
-                lastTranslatedAtMs <- nowMs
-                if not frame.OpsUnchanged then
-                    pendingOps <- None
-                    frame
-                else
-                    match pendingOps with
-                    | Some ops ->
-                        pendingOps <- None
-                        { frame with Ops = ops; OpsUnchanged = false }
-                    | None -> frame
-            else
-                if not frame.OpsUnchanged then
-                    pendingOps <- Some frame.Ops
-                frame
-        do! owner.OnDriverAsync(fun () -> commitVmFrameCore state tab generation view commitFrame shouldTranslate)
-        ready <- frame.Ready
-        let wakeDelay = session.NextWakeDelayMs
-        let hasImmediatePostFrameWork =
-            session.HasPendingWork || (wakeDelay >= 0 && wakeDelay <= 20)
-        if ready && not drainedPostViewportWork && hasImmediatePostFrameWork && not finalFrameUsed && clock.ElapsedMilliseconds <= readyFrameLimitMs then
-            drainedPostViewportWork <- true
-            ready <- false
         if not ready then
-            if not session.HasPendingWork && wakeDelay > 0 && wakeDelay <= 20 && clock.ElapsedMilliseconds < readyFrameLimitMs then
-                do! System.Threading.Tasks.Task.Delay(min 20 wakeDelay)
-            elif not frame.Ready && not session.HasPendingWork && wakeDelay > 20 && wakeDelay <= 50 && clock.ElapsedMilliseconds < readyFrameLimitMs then
-                let remaining = max 1L (readyFrameLimitMs - clock.ElapsedMilliseconds)
-                do! System.Threading.Tasks.Task.Delay(int (min (int64 wakeDelay) (min 50L remaining)))
-            if frame.Ready then
-                // Frame was already ready; drain only a brief burst for immediate post-viewport
-                // callbacks without spinning on continuous rAF loops.
-                do! session.PumpBurstAsync(
-                    App.BrowseWaitPolicy.postViewportDrainMaxTurns,
-                    App.BrowseWaitPolicy.postViewportDrainMaxMs)
-                pumpedSinceFrame <- true
-                do! owner.OnDriverAsync(fun () ->
-                    if tab.VmGeneration = generation then processVmWindowCommands state tab session)
-            else
-                // Coalesce ready turns before paying for another layout. Keep every
-                // script checkpoint and driver handoff, and bound the burst so a
-                // busy page cannot starve image settlement or viewport updates.
-                let started = clock.ElapsedMilliseconds
-                let frameDuration = nowMs - frameStart
-                let baseWindowMs = App.BrowseWaitPolicy.unreadyFramePumpWindowMs session.HasPendingWork frameDuration
-                let windowMs =
-                    if state.VmContentHeightOverride.IsSome && session.HasPendingWork && frameDuration >= 200L then
-                        min 4500L (max baseWindowMs (frameDuration * 3L))
-                    else baseWindowMs
-                let nextFrame = min readyFrameLimitMs (started + windowMs)
-                let mutable pump = not finalFrameUsed && started < nextFrame
-                while pump do
-                    let sliceMs = App.BrowseWaitPolicy.unreadyFramePumpSliceMs (nextFrame - clock.ElapsedMilliseconds)
-                    do! session.PumpBurstAsync(App.BrowseWaitPolicy.unreadyPumpSliceTurns, sliceMs)
+            pumpedSinceFrame <- false
+            let frameStart = clock.ElapsedMilliseconds
+            let! frame = session.FrameAsync(float width / zoom, float height / zoom, zoom,
+                                            scrollX / zoom, scrollY / zoom)
+            if traceReadyFrames then
+                eprintfn "[browse-timing] readyFrame.frame=%dms at=%dms" (clock.ElapsedMilliseconds - frameStart) frameStart
+            let nowMs = clock.ElapsedMilliseconds
+            let obs = observeReadyFrame frame
+            let nextSettleState =
+                match readySettleState with
+                | None -> App.BrowseWaitPolicy.initReadySettleState nowMs obs
+                | Some prev -> App.BrowseWaitPolicy.advanceReadySettleState prev nowMs obs
+            readySettleState <- Some nextSettleState
+            let steadySettle =
+                not frame.Ready
+                && App.BrowseWaitPolicy.shouldSettleUnreadyFrame isHeadless nowMs nextSettleState
+            let forceHeadlessFinal = isHeadless && finalFrameUsed && not frame.Ready
+            let shouldTranslate =
+                frame.Ready
+                || steadySettle
+                || forceHeadlessFinal
+                || (state.VmContentHeightOverride.IsNone && (lastTranslatedAtMs < 0L || (nowMs - lastTranslatedAtMs) >= 150L))
+            let commitFrame =
+                if shouldTranslate then
+                    lastTranslatedAtMs <- nowMs
+                    if not frame.OpsUnchanged then
+                        pendingOps <- None
+                        frame
+                    else
+                        match pendingOps with
+                        | Some ops ->
+                            pendingOps <- None
+                            { frame with Ops = ops; OpsUnchanged = false }
+                        | None -> frame
+                else
+                    if not frame.OpsUnchanged then
+                        pendingOps <- Some frame.Ops
+                    frame
+            do! owner.OnDriverAsync(fun () ->
+                commitVmFrameCore state tab generation view commitFrame shouldTranslate
+                if (steadySettle || forceHeadlessFinal) && tab.VmGeneration = generation then
+                    tab.VmFrameCurrent <- true
+                    tab.VmFrameReady <- true
+                    tab.ContentDirty <- false)
+            hasCommittedFrame <- true
+            ready <- frame.Ready || steadySettle || forceHeadlessFinal
+            let wakeDelay = session.NextWakeDelayMs
+            let hasImmediatePostFrameWork =
+                session.HasPendingWork || (wakeDelay >= 0 && wakeDelay <= 20)
+            if frame.Ready && not drainedPostViewportWork && hasImmediatePostFrameWork && not finalFrameUsed && clock.ElapsedMilliseconds <= readyFrameLimitMs then
+                drainedPostViewportWork <- true
+                ready <- false
+            elif steadySettle && traceReadyFrames then
+                eprintfn "[browse-timing] readyFrame.steadySettle at=%dms steadyFrames=%d workIdleFrames=%d"
+                    nowMs nextSettleState.SteadyFrames nextSettleState.WorkIdleFrames
+            if not ready then
+                if not session.HasPendingWork && wakeDelay > 0 && wakeDelay <= 20 && clock.ElapsedMilliseconds < readyFrameLimitMs then
+                    do! System.Threading.Tasks.Task.Delay(min 20 wakeDelay)
+                elif not frame.Ready && not session.HasPendingWork && wakeDelay > 20 && wakeDelay <= 50 && clock.ElapsedMilliseconds < readyFrameLimitMs then
+                    let remaining = max 1L (readyFrameLimitMs - clock.ElapsedMilliseconds)
+                    do! System.Threading.Tasks.Task.Delay(int (min (int64 wakeDelay) (min 50L remaining)))
+                if frame.Ready then
+                    // Frame was already ready; drain only a brief burst for immediate post-viewport
+                    // callbacks without spinning on continuous rAF loops.
+                    do! session.PumpBurstAsync(
+                        App.BrowseWaitPolicy.postViewportDrainMaxTurns,
+                        App.BrowseWaitPolicy.postViewportDrainMaxMs)
                     pumpedSinceFrame <- true
                     do! owner.OnDriverAsync(fun () ->
                         if tab.VmGeneration = generation then processVmWindowCommands state tab session)
-                    if tab.VmGeneration = generation && not session.HasPendingWork && clock.ElapsedMilliseconds < readyFrameLimitMs then
-                        let delayed = App.EngineAttribution.now ()
-                        let pollDelayMs =
-                            if frameDuration >= 100L then
-                                let remaining = max 1L (readyFrameLimitMs - clock.ElapsedMilliseconds)
-                                let cap = min 50L remaining
-                                let wd = session.NextWakeDelayMs
-                                let bounded = if wd > 0 then min cap (int64 wd) else cap
-                                int (max 16L bounded)
-                            else 16
-                        do! System.Threading.Tasks.Task.Delay(pollDelayMs)
-                        App.EngineAttribution.parent.Interval("coord.ready-poll-delay", delayed, App.EngineAttribution.now ())
-                    pump <-
-                        tab.VmGeneration = generation
-                        && clock.ElapsedMilliseconds < nextFrame
-                        && (session.HasPendingWork || session.NextWakeDelayMs = 0)
+                else
+                    // Coalesce ready turns before paying for another layout. Keep every
+                    // script checkpoint and driver handoff, and bound the burst so a
+                    // busy page cannot starve image settlement or viewport updates.
+                    let started = clock.ElapsedMilliseconds
+                    let frameDuration = nowMs - frameStart
+                    let baseWindowMs = App.BrowseWaitPolicy.unreadyFramePumpWindowMs session.HasPendingWork frameDuration
+                    let windowMs =
+                        if state.VmContentHeightOverride.IsSome && session.HasPendingWork && frameDuration >= 200L then
+                            min 4500L (max baseWindowMs (frameDuration * 3L))
+                        else baseWindowMs
+                    let nextFrame = min readyFrameLimitMs (started + windowMs)
+                    let mutable pump = not finalFrameUsed && tab.VmGeneration = generation && started < nextFrame
+                    let mutable needsPump = true
+                    while pump do
+                        if needsPump || session.HasPendingWork || session.NextWakeDelayMs = 0 then
+                            let sliceMs = App.BrowseWaitPolicy.unreadyFramePumpSliceMs (nextFrame - clock.ElapsedMilliseconds)
+                            do! session.PumpBurstAsync(App.BrowseWaitPolicy.unreadyPumpSliceTurns, sliceMs)
+                            needsPump <- false
+                            pumpedSinceFrame <- true
+                            do! owner.OnDriverAsync(fun () ->
+                                if tab.VmGeneration = generation then processVmWindowCommands state tab session)
+                        let workVerBefore = owner.WorkVersion
+                        let mutable dueTimer = false
+                        if tab.VmGeneration = generation && not session.HasPendingWork && clock.ElapsedMilliseconds < nextFrame then
+                            let delayed = App.EngineAttribution.now ()
+                            let remaining = max 1L (nextFrame - clock.ElapsedMilliseconds)
+                            let wd = session.NextWakeDelayMs
+                            let cap = if frameDuration >= 100L then min 50L remaining else min 16L remaining
+                            let pollDelayMs =
+                                if wd > 0 then int (max 1L (min cap (int64 wd)))
+                                else int (max 1L cap)
+                            do! System.Threading.Tasks.Task.Delay(pollDelayMs)
+                            App.EngineAttribution.parent.Interval("coord.ready-poll-delay", delayed, App.EngineAttribution.now ())
+                            if wd > 0 && wd <= pollDelayMs then dueTimer <- true
+                        let workArrived = owner.WorkVersion <> workVerBefore
+                        if workArrived || dueTimer then needsPump <- true
+                        pump <-
+                            tab.VmGeneration = generation
+                            && clock.ElapsedMilliseconds < nextFrame
+                            && (session.HasPendingWork
+                                || session.NextWakeDelayMs = 0
+                                || workArrived
+                                || dueTimer
+                                || (frameDuration >= 100L && not session.HasPendingWork))
+                    if needsPump && tab.VmGeneration = generation && clock.ElapsedMilliseconds < readyFrameLimitMs then
+                        do! session.PumpBurstAsync(App.BrowseWaitPolicy.unreadyPumpSliceTurns, 50)
+                        pumpedSinceFrame <- true
+                        do! owner.OnDriverAsync(fun () ->
+                            if tab.VmGeneration = generation then processVmWindowCommands state tab session)
 }
 
 /// Queue a new document frame, or resize the shell's PDF viewer.
@@ -3122,8 +3186,8 @@ let run (argv: string array) longWasmTest coldWasm =
         let width = viewportDimension "BROWSE_WIDTH" 1920
         let height = viewportDimension "BROWSE_HEIGHT" 1080
 
-        // Init image decoder for browse mode (sync so images load before render)
-        try Platform.ImageDecode.init ignore
+        // Init image decoder for browse mode (wake live host sessions on decoded completions)
+        try Platform.ImageDecode.init (fun () -> Browser.ImageLoader.onResourceReady ())
         with ex -> eprintfn "[image-decode] init failed: %s" ex.Message
         let state = createBrowserState width height
         state.Callbacks <- makeChromeCallbacks state
@@ -3855,7 +3919,7 @@ let run (argv: string array) longWasmTest coldWasm =
     | None -> ()
 
     // Video frames and other VM resource completions wake their owning document.
-    try Platform.ImageDecode.init ignore
+    try Platform.ImageDecode.init (fun () -> Browser.ImageLoader.onResourceReady ())
     with ex -> eprintfn "[image-decode] init failed: %s (image decode disabled)" ex.Message
 
     let mutable pendingNavigate : string option =

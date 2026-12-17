@@ -379,13 +379,53 @@ let private encodeStringPayload (text: string) =
         bytes.[4 + i * 2 + 1] <- byte (u >>> 8)
     bytes
 
+type private ILiveSession =
+    abstract NotifyReady: unit -> unit
+    abstract HasPendingHostLoads: bool
+
+let private cachedWebFonts = Collections.Concurrent.ConcurrentDictionary<string, int64 * int * byte[]>(StringComparer.Ordinal)
+let private liveSessions = Collections.Concurrent.ConcurrentDictionary<int64, WeakReference<ILiveSession>>()
+let mutable private nextLiveSessionId = 0L
+let mutable private imageHooksInstalled = 0
+
+let private notifyLiveSessions () =
+    for kv in liveSessions do
+        match kv.Value.TryGetTarget() with
+        | true, session -> session.NotifyReady()
+        | false, _ ->
+            let mutable ignored = Unchecked.defaultof<WeakReference<ILiveSession>>
+            liveSessions.TryRemove(kv.Key, &ignored) |> ignore
+
+let private ensureImageHooksInstalled () =
+    if Interlocked.CompareExchange(&imageHooksInstalled, 1, 0) = 0 then
+        let prevReady = Browser.ImageLoader.onResourceReady
+        Browser.ImageLoader.onResourceReady <- (fun () ->
+            try prevReady () with _ -> ()
+            notifyLiveSessions ())
+        let prevSettled = Browser.ImageLoader.onLoadSettled
+        Browser.ImageLoader.onLoadSettled <- (fun url ->
+            try prevSettled url with _ -> ()
+            notifyLiveSessions ())
+
+let hasAnyPendingLiveResourceLoads () : bool =
+    let mutable anyPending = false
+    for kv in liveSessions do
+        match kv.Value.TryGetTarget() with
+        | true, session ->
+            if session.HasPendingHostLoads then anyPending <- true
+        | false, _ ->
+            let mutable ignored = Unchecked.defaultof<WeakReference<ILiveSession>>
+            liveSessions.TryRemove(kv.Key, &ignored) |> ignore
+    anyPending
+
 type Session(mediaServices: App.DocumentMediaServices.Session,
              ?inputs: App.EngineVmInputs.ReplayInputs, ?query: byte[] -> QueryResponse,
              ?onReady: unit -> unit, ?cancellationToken: Threading.CancellationToken,
-             ?maxResourceFetches: int, ?maxResourceBytes: int64, ?documentUrl: string) =
+             ?maxResourceFetches: int, ?maxResourceBytes: int64, ?documentUrl: string) as self =
     let images = Dictionary<int, Framebuffer>()
     let canvases = Browser.CanvasRaster.Session()
     let imageUrls = Dictionary<string, int>(StringComparer.Ordinal)
+    let pendingImages = Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal)
     let scriptFetches = Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<byte[] * string>>(StringComparer.Ordinal)
     let replayScriptFetches = Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse>>(StringComparer.Ordinal)
     // Script completion returns a borrowed body, unlike one-shot fetch/image transfers.
@@ -413,6 +453,13 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     let localWorkers = Dictionary<int, LocalWorkerChannel>()
     let localWorkerEvents = Queue<int * byte * byte[] * int[]>()
     let mutable localWorkerBytes = 0
+    let liveSessionId =
+        if inputs.IsNone then
+            ensureImageHooksInstalled ()
+            let id = Interlocked.Increment(&nextLiveSessionId)
+            liveSessions.[id] <- WeakReference<ILiveSession>(self :> ILiveSession)
+            id
+        else 0L
     let enqueueLocalWorkerEvent id kind (body: byte[]) (fds: int[]) =
         let wake =
             lock localWorkersGate (fun () ->
@@ -552,6 +599,10 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
         (scriptFetches.Values |> Seq.exists (fun fetch -> fetch.IsCompleted))
         || (replayScriptFetches.Values |> Seq.exists (fun fetch -> fetch.IsCompleted))
     member _.HasReadyWebFonts = webFonts.Values |> Seq.exists (fun fetch -> fetch.IsCompleted)
+    member _.HasPendingHostLoads =
+        not disposed
+        && (not pendingImages.IsEmpty || not webFonts.IsEmpty || not scriptFetches.IsEmpty || not replayScriptFetches.IsEmpty)
+    member _.PendingImages = pendingImages
     member _.NotifyReady() =
         if not disposed then
             match onReady with
@@ -803,9 +854,16 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
                 match videoFrames.TryGetValue handle with
                 | true, framebuffer -> box framebuffer
                 | _ -> failwithf "VM image handle %d does not belong to this document" handle
+    interface ILiveSession with
+        member this.NotifyReady() = this.NotifyReady()
+        member this.HasPendingHostLoads = this.HasPendingHostLoads
     interface IDisposable with
         member this.Dispose() =
             disposed <- true
+            if liveSessionId <> 0L then
+                let mutable ignored = Unchecked.defaultof<WeakReference<ILiveSession>>
+                liveSessions.TryRemove(liveSessionId, &ignored) |> ignore
+            pendingImages.Clear()
             let toClose =
                 lock localWorkersGate (fun () ->
                     let entries = localWorkers.Values |> Seq.toArray
@@ -1007,11 +1065,28 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
                     | Ok framebuffer -> Some (Ok framebuffer)
                     | Error _ -> Some (Error (defaultArg response.ContentType "", response.Bytes))
                 | None ->
-                    match Browser.ImageLoader.tryLoadImageResource url with
-                    | None -> None
-                    | Some (Browser.ImageLoader.LoadedImage framebuffer) -> Some (Ok framebuffer)
-                    | Some (Browser.ImageLoader.UndecodedImage (contentType, bytes)) -> Some (Error (contentType, bytes))
-                    | Some (Browser.ImageLoader.FailedImage reason) -> failwith reason
+                    let result =
+                        try Browser.ImageLoader.tryLoadImageResource url
+                        with _ ->
+                            let mutable ignored = 0uy
+                            owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                            reraise ()
+                    match result with
+                    | None ->
+                        owner.PendingImages.TryAdd(url, 0uy) |> ignore
+                        None
+                    | Some (Browser.ImageLoader.LoadedImage framebuffer) ->
+                        let mutable ignored = 0uy
+                        owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                        Some (Ok framebuffer)
+                    | Some (Browser.ImageLoader.UndecodedImage (contentType, bytes)) ->
+                        let mutable ignored = 0uy
+                        owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                        Some (Error (contentType, bytes))
+                    | Some (Browser.ImageLoader.FailedImage reason) ->
+                        let mutable ignored = 0uy
+                        owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                        failwith reason
             match completion with
             | None -> writer.Byte 12
             | Some (Ok framebuffer) ->
@@ -1037,43 +1112,79 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
                 Wire.writeString writer contentType
         | 9 ->
             // A web font: its bytes unwrapped to sfnt (the body chain) and the handle raster knows them by.
-            // Live: the download runs in the background and the answer is "pending" (12) until it
-            // ends, as for images; the document asks again at its next settle.
+            // Live: check cached/in-memory availability synchronously before falling back to Task.Run + 12 (pending).
             let url = Wire.readString reader
-            let downloaded =
+            let trySyncCachedFace () =
+                let traceMode = Environment.GetEnvironmentVariable "BROWSER_HTTP_TRACE_MODE"
+                let allowCacheLookup =
+                    not (Browser.UrlService.isHttpUrl url) || String.IsNullOrEmpty traceMode
+                if not allowCacheLookup then None
+                else
+                    match Browser.HttpFetch.tryGetCachedFile url with
+                    | Some path when File.Exists path ->
+                        let info = FileInfo(path)
+                        owner.ValidateResourceBytes(info.Length)
+                        let mtime = info.LastWriteTimeUtc.Ticks
+                        match cachedWebFonts.TryGetValue path with
+                        | true, (cachedMtime, handle, sfnt)
+                            when cachedMtime = mtime && (Browser.FontCache.bytesOf handle).IsSome ->
+                            owner.ValidateResourceBytes(int64 sfnt.Length)
+                            Some (Ok (handle, sfnt))
+                        | _ ->
+                            let bytes = File.ReadAllBytes path
+                            owner.ValidateResourceBytes(int64 bytes.Length)
+                            match Browser.FontCache.faceForBytes url bytes |> Option.bind (fun h -> Browser.FontCache.bytesOf h |> Option.map (fun sfnt -> h, sfnt)) with
+                            | Some (handle, sfnt) ->
+                                if cachedWebFonts.Count >= 256 then cachedWebFonts.Clear()
+                                cachedWebFonts.[path] <- (mtime, handle, sfnt)
+                                Some (Ok (handle, sfnt))
+                            | None -> Some (Error "Web font does not load")
+                    | Some _ when not (Browser.UrlService.isHttpUrl url) ->
+                        Some (Error "Web font download failed")
+                    | _ -> None
+            let syncOutcome =
                 match owner.Inputs with
-                | Some inputs ->
-                    let response = inputs.ReadResource url
-                    if response.Status >= 200 && response.Status < 300 then Some (Ok response.Bytes)
-                    else Some (Error (sprintf "Web font request returned HTTP %d" response.Status))
-                | None ->
-                    let token = owner.CancellationToken
-                    let download =
-                        owner.WebFonts.GetOrAdd(url, fun url ->
-                            if owner.WebFonts.Count >= owner.MaxResourceFetches then failwith "Native font resource registration limit exceeded"
-                            let task = Threading.Tasks.Task.Run(fun () ->
-                                let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url token
-                                bytes)
-                            task.ContinueWith(Action<Threading.Tasks.Task<byte[]>>(fun _ -> owner.NotifyReady()),
-                                              Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
-                            task)
-                    if not download.IsCompleted then None
-                    else
-                        owner.WebFonts.TryRemove url |> ignore
-                        if download.IsCompletedSuccessfully then Some (Ok download.Result)
-                        else Some (Error "Web font download failed")
-            match downloaded with
-            | None -> writer.Byte 12
-            | Some (Error reason) -> failure reason
-            | Some (Ok bytes) ->
-            owner.ValidateResourceBytes(int64 bytes.Length)
-            match Browser.FontCache.faceForBytes url bytes |> Option.bind (fun h -> Browser.FontCache.bytesOf h |> Option.map (fun sfnt -> h, sfnt)) with
-            | Some (handle, sfnt) ->
+                | None when not (owner.WebFonts.ContainsKey url) -> trySyncCachedFace ()
+                | _ -> None
+            let emitFace (handle: int) (sfnt: byte[]) =
                 writer.Byte 10
                 body <- Some [ ArraySegment<byte>(sfnt) ]
                 Wire.writeInt writer 0
                 Wire.writeInt writer handle
-            | None -> failure "Web font does not load"
+            match syncOutcome with
+            | Some (Error reason) -> failure reason
+            | Some (Ok (handle, sfnt)) -> emitFace handle sfnt
+            | None ->
+                let downloaded =
+                    match owner.Inputs with
+                    | Some inputs ->
+                        let response = inputs.ReadResource url
+                        if response.Status >= 200 && response.Status < 300 then Some (Ok response.Bytes)
+                        else Some (Error (sprintf "Web font request returned HTTP %d" response.Status))
+                    | None ->
+                        let token = owner.CancellationToken
+                        let download =
+                            owner.WebFonts.GetOrAdd(url, fun url ->
+                                if owner.WebFonts.Count >= owner.MaxResourceFetches then failwith "Native font resource registration limit exceeded"
+                                let task = Threading.Tasks.Task.Run(fun () ->
+                                    let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url token
+                                    bytes)
+                                task.ContinueWith(Action<Threading.Tasks.Task<byte[]>>(fun _ -> owner.NotifyReady()),
+                                                  Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
+                                task)
+                        if not download.IsCompleted then None
+                        else
+                            owner.WebFonts.TryRemove url |> ignore
+                            if download.IsCompletedSuccessfully then Some (Ok download.Result)
+                            else Some (Error "Web font download failed")
+                match downloaded with
+                | None -> writer.Byte 12
+                | Some (Error reason) -> failure reason
+                | Some (Ok bytes) ->
+                owner.ValidateResourceBytes(int64 bytes.Length)
+                match Browser.FontCache.faceForBytes url bytes |> Option.bind (fun h -> Browser.FontCache.bytesOf h |> Option.map (fun sfnt -> h, sfnt)) with
+                | Some (handle, sfnt) -> emitFace handle sfnt
+                | None -> failure "Web font does not load"
         | 10 ->
             let id = owner.CreateMedia()
             writer.Byte 11
