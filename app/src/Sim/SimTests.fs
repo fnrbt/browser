@@ -14373,6 +14373,63 @@ let testBatch47CompatParity () =
         sprintf "hasScope=%b absInline=%b cookie=%b" hasScopeOk absInlineOk cookieOk
     )
 
+let testBatch48CompatParity () =
+    test "Batch 48: CSS nesting (>, [attr=val], :not), transform skew matrix, StyleCache non-custom reuse" (fun () ->
+        let factory = Browser.MutableDom.createFactory ()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText vpW vpH =
+            let uaSheet = Browser.CssParser.parse Browser.UserAgentCss.css
+            Browser.Cascade.documentUaRuleCount <- uaSheet.Length
+            Browser.Cascade.documentUserRuleCount <- 0
+            let sheet = uaSheet @ Browser.CssParser.parse cssText
+            let (b, _, _, _) =
+                Browser.IncrementalLayout.layoutRootOptimized
+                    (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                    vpW vpH sheet
+                    { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                    Map.empty (Browser.IncrementalLayout.createStats())
+            b
+
+        // 1. CSS nesting (>, [attr="val"], :not(.x))
+        let nestBox =
+            layoutHtml
+                """body{margin:0} .def{height:10px} .a{ > #nb{height:30px} } .a[data-k="v"]{ & .c{height:25px} } .a:not(.x){ & .d{height:20px} }"""
+                """<html><body><div class="a" data-k="v"><div id="nb" class="def"></div><span class="c def" id="nc1" style="display:block"></span><span class="d def" id="nd1" style="display:block"></span></div><div class="a x" data-k="other"><span class="c def" id="nc2" style="display:block"></span><span class="d def" id="nd2" style="display:block"></span></div></body></html>"""
+                300.0 200.0
+        let hOf idVal = (findById idVal nestBox |> Option.get).height
+        let nestOk =
+            abs (hOf "nb" - 30.0) < 0.1 && abs (hOf "nc1" - 25.0) < 0.1 && abs (hOf "nc2" - 10.0) < 0.1
+            && abs (hOf "nd1" - 20.0) < 0.1 && abs (hOf "nd2" - 10.0) < 0.1
+
+        // 2. Skew(20deg, 0) emits non-identity Transform matrix with M21 = tan(20deg)
+        let cmds =
+            Browser.RendererBackend.translate
+                [ Browser.DrawOp.Save
+                  Browser.DrawOp.Skew (20.0, 0.0)
+                  Browser.DrawOp.SetFillColor (Browser.DrawOp.Color.rgb 255uy 0uy 0uy)
+                  Browser.DrawOp.FillRect (0.0, 0.0, 10.0, 10.0)
+                  Browser.DrawOp.Restore ]
+        let expectedTan = System.Math.Tan(20.0 * System.Math.PI / 180.0)
+        let skewOk =
+            cmds |> List.exists (function
+                | Rbt.Renderer.Cmd.Group (m, _, _) -> abs (m.M21 - expectedTan) < 0.001 && abs (m.M11 - 1.0) < 0.001
+                | _ -> false)
+
+        // 3. StyleCache reuses Style.Style across elements differing only in --*
+        let sc = Browser.Cascade.createStyleCache ()
+        let idxSc = Browser.Cascade.indexStylesheet (Browser.CssParser.parse ".c1{--c:1;color:red} .c2{--c:2;color:red}")
+        let e1 = Browser.Dom.Element ("div", Browser.Dom.HTML, [("class", "c1"); ("id", "s1")], [])
+        let e2 = Browser.Dom.Element ("div", Browser.Dom.HTML, [("class", "c2"); ("id", "s2")], [])
+        let st1, _ = Browser.Cascade.resolveCascadedCached Browser.Units.Context.defaults idxSc e1 Map.empty sc (Map.ofList [("--c", Browser.CssParser.Keyword "1"); ("color", Browser.CssParser.Keyword "red")])
+        let st2, _ = Browser.Cascade.resolveCascadedCached Browser.Units.Context.defaults idxSc e2 Map.empty sc (Map.ofList [("--c", Browser.CssParser.Keyword "2"); ("color", Browser.CssParser.Keyword "red")])
+        let styleCacheOk = obj.ReferenceEquals(st1, st2)
+
+        nestOk && skewOk && styleCacheOk,
+        sprintf "nest=%b skew=%b styleCache=%b" nestOk skewOk styleCacheOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -14881,6 +14938,7 @@ let runAll () =
     testBatch45CompatParity()
     testBatch46CompatParity()
     testBatch47CompatParity()
+    testBatch48CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

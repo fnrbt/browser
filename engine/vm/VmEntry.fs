@@ -562,6 +562,9 @@ module private DocumentRuntime =
                 JsInterop.toNumber (JsInterop.invoke nowFn perf (JsInterop.newArray 0))
             else 0.0
 
+    let mutable private resolvedKeyframeCache =
+        System.Collections.Generic.Dictionary<int * string, (float * CssParser.Declaration list) list * Map<string, CssParser.Value> * float * float * float * float * Set<string> * (float * Style.Style) list>()
+
     let buildCssAnimationOverrides
         (doc: VmDocument.Document)
         (root: IncrementalLayout.MLayoutBox)
@@ -578,6 +581,7 @@ module private DocumentRuntime =
         if sheetChanged then
             lastKeyframesSheet <- Some doc.Sheet
             lastKeyframes <- Cascade.extractKeyframes doc.Sheet
+            resolvedKeyframeCache.Clear()
         if lastKeyframes.IsEmpty then Map.empty, false, 0.0
         else
             let now = perfNowMs ()
@@ -613,22 +617,33 @@ module private DocumentRuntime =
                         for spec in specs do
                             match Map.tryFind spec.Name lastKeyframes with
                             | Some rawFrames when not rawFrames.IsEmpty ->
-                                let mutable animProps = Set.empty
-                                let mutable kfs = []
-                                for (pct, decls) in rawFrames do
-                                    let mutable kfComputed = box.computed
-                                    for d in decls do
-                                        let prop = d.Property.ToLowerInvariant()
-                                        animProps <- Set.add prop animProps
-                                        let rv =
-                                            match d.Value with
-                                            | CssParser.Unresolved _
-                                            | CssParser.WithUrlBase _ ->
-                                                Cascade.resolveVarFor prop box.computed d.Value
-                                            | v -> v
-                                        kfComputed <- Map.add prop rv kfComputed
-                                    kfs <- (pct, Cascade.valueToStyle ctx kfComputed) :: kfs
-                                let resolvedKfs = List.rev kfs
+                                let animProps, resolvedKfs =
+                                    match resolvedKeyframeCache.TryGetValue((box.nodeId, spec.Name)) with
+                                    | true, (cf, cc, cw, ch, crfs, crlh, cProps, cKfs)
+                                        when obj.ReferenceEquals(cf, rawFrames)
+                                             && obj.ReferenceEquals(cc, box.computed)
+                                             && cw = width && ch = height && crfs = rootFontSize && crlh = rootLineHeight ->
+                                        cProps, cKfs
+                                    | _ ->
+                                        let mutable animProps = Set.empty
+                                        let mutable kfs = []
+                                        for (pct, decls) in rawFrames do
+                                            let mutable kfComputed = box.computed
+                                            for d in decls do
+                                                let prop = d.Property.ToLowerInvariant()
+                                                animProps <- Set.add prop animProps
+                                                let rv =
+                                                    match d.Value with
+                                                    | CssParser.Unresolved _
+                                                    | CssParser.WithUrlBase _ ->
+                                                        Cascade.resolveVarFor prop box.computed d.Value
+                                                    | v -> v
+                                                kfComputed <- Map.add prop rv kfComputed
+                                            kfs <- (pct, Cascade.valueToStyle ctx kfComputed) :: kfs
+                                        let resolvedKfs = List.rev kfs
+                                        if resolvedKeyframeCache.Count < 4096 then
+                                            resolvedKeyframeCache.[(box.nodeId, spec.Name)] <- (rawFrames, box.computed, width, height, rootFontSize, rootLineHeight, animProps, resolvedKfs)
+                                        animProps, resolvedKfs
                                 let startTime =
                                     match spec.Timeline with
                                     | Style.TimelineAuto | Style.TimelineNone ->

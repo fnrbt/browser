@@ -685,7 +685,10 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
             transform (R.Matrix3x2.rotate (angle * System.Math.PI / 180.0))
         | Scale(sx, sy) ->
             transform (R.Matrix3x2.scale sx sy)
-        | Skew(_, _) -> ()
+        | Skew(ax, ay) ->
+            let tx = System.Math.Tan(ax * System.Math.PI / 180.0)
+            let ty = System.Math.Tan(ay * System.Math.PI / 180.0)
+            transform { M11 = 1.0; M12 = ty; M21 = tx; M22 = 1.0; DX = 0.0; DY = 0.0 }
         | ConcatMatrix(a, b, c, d, e, f) ->
             transform { M11 = a; M12 = b; M21 = c; M22 = d; DX = e; DY = f }
 
