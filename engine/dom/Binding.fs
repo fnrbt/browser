@@ -283,9 +283,31 @@ let toNode (iface: string) (is: DomNode -> bool) (value: JsValue) : DomNode =
 let toNullableNode (iface: string) (is: DomNode -> bool) (value: JsValue) : DomNode option =
     if JsInterop.isNullOrUndefined value then None else Some (toNode iface is value)
 
+let private initializedIds = System.Collections.Generic.HashSet<int>()
+let mutable private nodeInitHook : (DomNode -> unit) option = None
+
+let setNodeInitializer (fn: DomNode -> unit) =
+    initializedIds.Clear()
+    nodeInitHook <- Some fn
+
+let resetNodeInitializer () =
+    initializedIds.Clear()
+    nodeInitHook <- None
+
+let isNodeInitialized (node: DomNode) =
+    initializedIds.Contains node.id
+
+let ofNode (node: DomNode) : JsValue =
+    match nodeInitHook with
+    | Some fn ->
+        if initializedIds.Add node.id then
+            fn node
+    | None -> ()
+    JsInterop.ofShared node
+
 let ofNodeOption (node: DomNode option) =
     match node with
-    | Some n -> JsInterop.ofShared n
+    | Some n -> ofNode n
     | None -> JsInterop.nullValue ()
 
 // ---- WebIDL conversions ---------------------------------------------------------------------

@@ -46,7 +46,7 @@ let private flattenOption (options: JsValue) =
 
 let private toArray (nodes: DomNode list) =
     let array = JsInterop.newArray nodes.Length
-    nodes |> List.iteri (fun i n -> JsInterop.setIndex array i (JsInterop.ofShared n))
+    nodes |> List.iteri (fun i n -> JsInterop.setIndex array i (Binding.ofNode n))
     array
 
 let assignedNodes (self: DomNode) (options: JsValue) : JsValue =

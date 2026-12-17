@@ -355,7 +355,7 @@ module Resize =
         Binding.attribute realm sizePrototype "inlineSize" (fun self -> JsInterop.ofNumber (size self).Inline) None
         Binding.attribute realm sizePrototype "blockSize" (fun self -> JsInterop.ofNumber (size self).Block) None
         let entryPrototype = Binding.defineInterface realm "ResizeObserverEntry" None 0 None
-        Binding.attribute realm entryPrototype "target" (fun self -> JsInterop.ofShared (entry self).Target) None
+        Binding.attribute realm entryPrototype "target" (fun self -> Binding.ofNode (entry self).Target) None
         Binding.attribute realm entryPrototype "contentRect" (fun self -> (entry self).Rect) None
         Binding.attribute realm entryPrototype "contentBoxSize" (fun self -> (entry self).ContentSize) None
         Binding.attribute realm entryPrototype "borderBoxSize" (fun self -> (entry self).BorderSize) None

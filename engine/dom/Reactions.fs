@@ -158,7 +158,7 @@ let upgrade (element: DomNode) (definition: Definition) =
             enqueueCallback element AttributeChanged
                 [ JsInterop.ofString local; JsInterop.nullValue (); JsInterop.ofString value; Binding.ofStringOption ns ]
         if isConnected element then enqueueCallback element Connected []
-        let self = JsInterop.ofShared element
+        let self = Binding.ofNode element
         definition.ConstructionStack <- self :: definition.ConstructionStack
         let result = constructReporting definition.Constructor
         definition.ConstructionStack <- (match definition.ConstructionStack with _ :: rest -> rest | [] -> [])
@@ -185,7 +185,7 @@ let invoke (queue: ResizeArray<DomNode>) =
             state.CeReactions <- state.CeReactions.Tail
             match reaction with
             | UpgradeReaction definition -> upgrade element definition
-            | CallbackReaction (callback, args) -> callReporting callback (JsInterop.ofShared element) args |> ignore
+            | CallbackReaction (callback, args) -> callReporting callback (Binding.ofNode element) args |> ignore
     queue.Clear()
 
 let createBackupTask () =
@@ -262,7 +262,7 @@ let adopted (node: DomNode) (oldDocument: DomNode) (document: DomNode) =
     if active () then
         eachShadowIncluding node (fun n ->
             if isCustom n then
-                enqueueCallback n Adopted [ JsInterop.ofShared oldDocument; JsInterop.ofShared document ])
+                enqueueCallback n Adopted [ Binding.ofNode oldDocument; Binding.ofNode document ])
 
 // ---- creating elements -----------------------------------------------------------------------
 
@@ -361,7 +361,7 @@ let htmlElementConstructor (htmlElement: bool) (thisArg: JsValue) : JsValue =
                 state.CeDefinition <- Some definition
                 setCeState element CeState.custom
                 if not autonomous then state.IsValue <- Some definition.Name
-                let self = JsInterop.ofShared element
+                let self = Binding.ofNode element
                 Binding.setPrototype w.Realm self prototype
                 self
             | top :: rest ->

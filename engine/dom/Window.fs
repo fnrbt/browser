@@ -150,7 +150,7 @@ let private content frame (url, dom) =
         MutableDom.appendChild document root
         (nodeState document).Frame <- Some frame
         frame.Document <- Some (url, document)
-        let value = JsInterop.ofShared document
+        let value = Binding.ofNode document
         Binding.defineValue w.Realm value "defaultView" frame.Proxy false false true
         Binding.defineValue w.Realm value "URL" (JsInterop.ofString url) false false true
         Binding.defineValue w.Realm value "documentURI" (JsInterop.ofString url) false false true
@@ -289,12 +289,12 @@ let private getProperty frame target key receiver =
         | None when cross -> if own then securityError () else JsInterop.undefined ()
         | None ->
             match name with
-            | "frameElement" -> if frame.Closed then JsInterop.nullValue () else JsInterop.ofShared frame.Element
+            | "frameElement" -> if frame.Closed then JsInterop.nullValue () else Binding.ofNode frame.Element
             | "name" -> JsInterop.ofString frame.Name
             | "document" ->
                 match history, source with
-                | Some document, _ -> JsInterop.ofShared document
-                | None, Some doc -> JsInterop.ofShared (content frame doc)
+                | Some document, _ -> Binding.ofNode document
+                | None, Some doc -> Binding.ofNode (content frame doc)
                 | _ -> JsInterop.undefined ()
             | _ ->
                 let found = if namedTarget target key then named frame source name else None
@@ -464,14 +464,14 @@ let install (realm: Binding.Realm) =
                 | None -> ()
             found
     Binding.attribute realm globalWindow "document" (fun this ->
-        if JsInterop.strictEquals this globalWindow then JsInterop.ofShared w.Ctx.Document
+        if JsInterop.strictEquals this globalWindow then Binding.ofNode w.Ctx.Document
         else
             match findFrameByProxy w.Ctx.Document this with
             | Some frame ->
                 match accessibleSource frame with
-                | Some doc -> JsInterop.ofShared (content frame doc)
+                | Some doc -> Binding.ofNode (content frame doc)
                 | None when frame.Closed ->
-                    frame.Document |> Option.map (snd >> JsInterop.ofShared) |> Option.defaultValue (JsInterop.undefined ())
+                    frame.Document |> Option.map (snd >> Binding.ofNode) |> Option.defaultValue (JsInterop.undefined ())
                 | None -> securityError ()
             | None -> Binding.typeError<JsValue> "Illegal invocation") None
     Binding.attribute realm globalWindow "frames" (fun this -> Binding.receiverOf "Window" receiver this) (replace "frames")
@@ -489,6 +489,6 @@ let install (realm: Binding.Realm) =
             match frameForElement node with
             | Some frame ->
                 match accessibleSource frame with
-                | Some doc -> JsInterop.ofShared (content frame doc)
+                | Some doc -> Binding.ofNode (content frame doc)
                 | None -> JsInterop.nullValue ()
             | None -> JsInterop.nullValue ()) None
