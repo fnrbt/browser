@@ -587,8 +587,10 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
 
     let prototypeForGlobal (name: JsHeap.Name) =
         let ctor = JsHeap.get (JsHeap.globalThis()) name
-        let prototype = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
-        if isObjectLike prototype then prototype else JsHeap.null_()
+        if isObjectLike ctor then
+            let prototype = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
+            if isObjectLike prototype then prototype else JsHeap.null_()
+        else JsHeap.null_()
 
     let constructorTarget (thisArg: JsHeap.Value) (ctorName: JsHeap.Name) =
         if isObjectLike thisArg then
@@ -782,6 +784,18 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         || (isObjectLike value
             && stringValueEquals (vmCall1 (JsHeap.nameLiteral "tagName") value) (JsHeap.stringLiteral "#shadow-root"))
 
+    let protoInheritsFrom (proto: JsHeap.Value) (ancestor: JsHeap.Value) =
+        let mutable cur = proto
+        let mutable guard = 0L
+        let mutable found = false
+        while not found && isObjectLike cur && guard < 32L do
+            if cur = ancestor then
+                found <- true
+            else
+                cur <- JsHeap.prototypeOf cur
+                guard <- guard + 1L
+        found
+
     let mediaPrototypeForTag (tagName: JsHeap.Value) =
         let lower = lowerText tagName
         if stringValueEquals lower (JsHeap.stringLiteral "video") then
@@ -794,7 +808,23 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             let table = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserElementPrototypes")
             if isObjectLike table then
                 let proto = JsHeap.getOwnValueByKey table lower
-                if isObjectLike proto then proto else elementProto
+                if isObjectLike proto then
+                    let ctor = JsHeap.get proto (JsHeap.nameLiteral "constructor")
+                    let ctorName =
+                        if isFunction ctor then JsHeap.get ctor (JsHeap.nameLiteral "name")
+                        else JsHeap.undefined()
+                    let globalCtor =
+                        if JsHeap.kind ctorName = JsHeap.ValueKind.string then
+                            JsHeap.getByValue (JsHeap.globalThis()) ctorName
+                        else JsHeap.undefined()
+                    let globalProto =
+                        if isFunction globalCtor then
+                            JsHeap.get globalCtor (JsHeap.nameLiteral "prototype")
+                        else JsHeap.undefined()
+                    if isObjectLike globalProto && protoInheritsFrom globalProto htmlElementProtoValue then
+                        globalProto
+                    else proto
+                else elementProto
             else elementProto
 
     let tagNameIsMedia (tagName: JsHeap.Value) =
@@ -805,6 +835,25 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         lowerText (vmCall1 (JsHeap.nameLiteral "tagName") node)
     let nodeKindValue (node: JsHeap.Value) =
         JsHeap.intValue (vmCall1 (JsHeap.nameLiteral "nodeType") node)
+    let localNameFromQualifiedName (name: JsHeap.Value) =
+        let raw = JsHeap.toString name
+        let len = JsHeap.stringLength raw
+        let mutable i = 0L
+        let mutable colon = -1L
+        while i < len do
+            if JsHeap.stringCharCodeAt raw i = 58L then
+                colon <- i
+            i <- i + 1L
+        if colon >= 0L && colon + 1L < len then
+            JsHeap.stringSlice raw (colon + 1L) (len - colon - 1L)
+        else
+            raw
+    let isHtmlNode (node: JsHeap.Value) =
+        nodeKindValue node = 1L
+        && (let ns = vmCall1 (JsHeap.nameLiteral "namespace") node
+            usable ns && stringValueEquals ns (JsHeap.stringLiteral "http://www.w3.org/1999/xhtml"))
+    let elementAttributeName (node: JsHeap.Value) (name: JsHeap.Value) =
+        if isHtmlNode node then lowerText name else domStringValue name
 
     let timeRangesZero (_thisArg: JsHeap.Value) (_index: JsHeap.Value) =
         JsHeap.int 0L
@@ -877,28 +926,68 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         if isObjectLike node
            && JsHeap.hiddenGet node JsHeap.HiddenSlot.domInitialized <> JsHeap.bool true then
             let kind = nodeKindValue node
+            let ns =
+                if kind = 1L then vmCall1 (JsHeap.nameLiteral "namespace") node
+                else JsHeap.null_()
             let isHtml =
-                kind = 1L && stringValueEquals (vmCall1 (JsHeap.nameLiteral "namespace") node)
-                    (JsHeap.stringLiteral "http://www.w3.org/1999/xhtml")
-            let prototype =
-                if kind = 9L then documentProtoValue
-                elif kind = 3L || kind = 8L then textProtoValue
-                elif kind = 11L then
-                    if isShadowRootWrapper node then shadowRootProtoValue
-                    else documentFragmentProtoValue
-                elif kind = 1L then
-                    if isHtml then
-                        mediaPrototypeForTag (vmCall1 (JsHeap.nameLiteral "tagName") node)
-                    else elementProtoChainValue
-                else nodeProtoValue
-            JsHeap.setPrototype node prototype |> ignore
+                kind = 1L && usable ns && stringValueEquals ns (JsHeap.stringLiteral "http://www.w3.org/1999/xhtml")
+            let tag =
+                if kind = 1L then vmCall1 (JsHeap.nameLiteral "tagName") node
+                else JsHeap.undefined()
+            let existingProto = JsHeap.prototypeOf node
+            let hasAssignedProto = isObjectLike existingProto && existingProto <> objectPrototype
+            if not hasAssignedProto then
+                let prototype =
+                    if kind = 9L then
+                        let docProto = prototypeForGlobal (JsHeap.nameLiteral "Document")
+                        if isObjectLike docProto && protoInheritsFrom docProto nodeProtoValue then docProto
+                        else documentProtoValue
+                    elif kind = 3L then
+                        let textProto = prototypeForGlobal (JsHeap.nameLiteral "Text")
+                        if isObjectLike textProto && protoInheritsFrom textProto nodeProtoValue then textProto
+                        else textProtoValue
+                    elif kind = 8L then
+                        let commentProto = prototypeForGlobal (JsHeap.nameLiteral "Comment")
+                        if isObjectLike commentProto && protoInheritsFrom commentProto nodeProtoValue then commentProto
+                        else textProtoValue
+                    elif kind = 10L then
+                        let doctypeProto = prototypeForGlobal (JsHeap.nameLiteral "DocumentType")
+                        if isObjectLike doctypeProto && protoInheritsFrom doctypeProto nodeProtoValue then doctypeProto
+                        else nodeProtoValue
+                    elif kind = 11L then
+                        if isShadowRootWrapper node then shadowRootProtoValue
+                        else
+                            let fragProto = prototypeForGlobal (JsHeap.nameLiteral "DocumentFragment")
+                            if isObjectLike fragProto && protoInheritsFrom fragProto nodeProtoValue then fragProto
+                            else documentFragmentProtoValue
+                    elif kind = 1L then
+                        if isHtml then
+                            mediaPrototypeForTag tag
+                        elif usable ns && stringValueEquals ns (JsHeap.stringLiteral "http://www.w3.org/2000/svg") then
+                            let local = localNameFromQualifiedName tag
+                            let specificProto =
+                                if stringValueEquals local (JsHeap.stringLiteral "svg") then
+                                    prototypeForGlobal (JsHeap.nameLiteral "SVGSVGElement")
+                                elif stringValueEquals local (JsHeap.stringLiteral "a") then
+                                    prototypeForGlobal (JsHeap.nameLiteral "SVGAElement")
+                                else JsHeap.null_()
+                            if isObjectLike specificProto && protoInheritsFrom specificProto elementProtoChainValue then
+                                specificProto
+                            else
+                                let baseSvgProto = prototypeForGlobal (JsHeap.nameLiteral "SVGElement")
+                                if isObjectLike baseSvgProto && protoInheritsFrom baseSvgProto elementProtoChainValue then
+                                    baseSvgProto
+                                else elementProtoChainValue
+                        else elementProtoChainValue
+                    else nodeProtoValue
+                JsHeap.setPrototype node prototype |> ignore
             JsHeap.hiddenSet node JsHeap.HiddenSlot.domInitialized (JsHeap.bool true) |> ignore
-            if kind = 1L && isHtml && tagNameIsMedia (vmCall1 (JsHeap.nameLiteral "tagName") node) then
+            if kind = 1L && isHtml && tagNameIsMedia tag then
                 initMediaElementSurface node |> ignore
         node
 
     let elementSetAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
-        let attrName = lowerText name
+        let attrName = elementAttributeName thisArg name
         let attrValue = JsHeap.toString value
         let oldValue = attributeValueOrNullNode thisArg attrName
         vmCall3 (JsHeap.nameLiteral "setAttribute") thisArg attrName attrValue |> ignore
@@ -907,22 +996,8 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         customElementMaybeAttributeChanged thisArg attrName oldValue attrValue |> ignore
         JsHeap.undefined ()
 
-    let localNameFromQualifiedName (name: JsHeap.Value) =
-        let raw = JsHeap.toString name
-        let len = JsHeap.stringLength raw
-        let mutable i = 0L
-        let mutable colon = -1L
-        while i < len do
-            if JsHeap.stringCharCodeAt raw i = 58L then
-                colon <- i
-            i <- i + 1L
-        if colon >= 0L && colon + 1L < len then
-            JsHeap.stringSlice raw (colon + 1L) (len - colon - 1L)
-        else
-            raw
-
     let elementRemoveAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
-        let attrName = lowerText name
+        let attrName = elementAttributeName thisArg name
         let oldValue = attributeValueOrNullNode thisArg attrName
         vmCall2 (JsHeap.nameLiteral "removeAttribute") thisArg attrName |> ignore
         if stringValueEquals attrName (JsHeap.stringLiteral "loop") && tagNameIsMedia (nodeTagLowerValue thisArg) then
@@ -985,10 +1060,13 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         attributeObjectsArray thisArg
 
     let textContentGetter (thisArg: JsHeap.Value) =
-        vmCall1 (JsHeap.nameLiteral "textContent") thisArg
+        let kind = nodeKindValue thisArg
+        if kind = 9L || kind = 10L then JsHeap.null_()
+        else vmCall1 (JsHeap.nameLiteral "textContent") thisArg
 
     let textContentSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-        vmCall2 (JsHeap.nameLiteral "setTextContent") thisArg (JsHeap.toString value) |> ignore
+        let text = if usable value then JsHeap.toString value else JsHeap.stringLiteral ""
+        vmCall2 (JsHeap.nameLiteral "setTextContent") thisArg text |> ignore
         JsHeap.undefined ()
 
     let nodeValueGetter (thisArg: JsHeap.Value) =
@@ -2091,6 +2169,33 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let nodeTypeGetter (thisArg: JsHeap.Value) =
         JsHeap.int (nodeKindValue thisArg)
 
+    let nodeNameGetter (thisArg: JsHeap.Value) =
+        let kind = nodeKindValue thisArg
+        if kind = 9L then JsHeap.stringLiteral "#document"
+        elif kind = 11L then JsHeap.stringLiteral "#document-fragment"
+        elif kind = 3L then JsHeap.stringLiteral "#text"
+        elif kind = 8L then JsHeap.stringLiteral "#comment"
+        else vmCall1 (JsHeap.nameLiteral "tagName") thisArg
+
+    let parentElementGetter (thisArg: JsHeap.Value) =
+        let parent = parentNodeGetter thisArg
+        if isObjectLike parent && nodeKindValue parent = 1L then parent else JsHeap.null_()
+
+    let tagNameGetter (thisArg: JsHeap.Value) =
+        vmCall1 (JsHeap.nameLiteral "tagName") thisArg
+
+    let namespaceUriGetter (thisArg: JsHeap.Value) =
+        vmCall1 (JsHeap.nameLiteral "namespace") thisArg
+
+    let localNameGetter (thisArg: JsHeap.Value) =
+        let ns = vmCall1 (JsHeap.nameLiteral "namespace") thisArg
+        let tag = vmCall1 (JsHeap.nameLiteral "tagName") thisArg
+        let local = localNameFromQualifiedName tag
+        if usable ns && stringValueEquals ns (JsHeap.stringLiteral "http://www.w3.org/1999/xhtml") then
+            lowerText local
+        else
+            local
+
     let firstChildGetter (thisArg: JsHeap.Value) =
         childAtValue thisArg 0L
 
@@ -2218,8 +2323,10 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         (JsHeap.functionValue nodeValueSetter (JsHeap.nameLiteral "Node.nodeValue.set"))
         true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentNode") (JsHeap.functionValue parentNodeGetter (JsHeap.nameLiteral "Node.parentNode.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentElement") (JsHeap.functionValue parentElementGetter (JsHeap.nameLiteral "Node.parentElement.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "childNodes") (JsHeap.functionValue childNodesGetter (JsHeap.nameLiteral "Node.childNodes.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "nodeType") (JsHeap.functionValue nodeTypeGetter (JsHeap.nameLiteral "Node.nodeType.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "nodeName") (JsHeap.functionValue nodeNameGetter (JsHeap.nameLiteral "Node.nodeName.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "firstChild") (JsHeap.functionValue firstChildGetter (JsHeap.nameLiteral "Node.firstChild.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "lastChild") (JsHeap.functionValue lastChildGetter (JsHeap.nameLiteral "Node.lastChild.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "nextSibling") (JsHeap.functionValue nextSiblingGetter (JsHeap.nameLiteral "Node.nextSibling.get")) true true
@@ -2253,6 +2360,9 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> ignore
 
     JsObjectDef.ofValue<ThinElementBrand> elementProtoChainValue
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "tagName") (JsHeap.functionValue tagNameGetter (JsHeap.nameLiteral "Element.tagName.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "namespaceURI") (JsHeap.functionValue namespaceUriGetter (JsHeap.nameLiteral "Element.namespaceURI.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "localName") (JsHeap.functionValue localNameGetter (JsHeap.nameLiteral "Element.localName.get")) true true
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setAttribute") (JsHeap.nameLiteral "Element.setAttribute") elementSetAttribute
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeAttribute") (JsHeap.nameLiteral "Element.removeAttribute") elementRemoveAttribute
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getAttribute") (JsHeap.nameLiteral "Element.getAttribute") getAttributeMethod
