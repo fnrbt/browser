@@ -4823,6 +4823,66 @@ let runReplay () =
             observe "timers exhausted" None parser.NextWakeDelayMs
             observe "no navigation from parser case" [] (parser.TakeWindowCommands())
         finally parser.Dispose()
+        let otUrl = resource "ot-stub.js"
+        let modUrl = resource "head-mod.js"
+        let consentCssUrl = resource "consent.css"
+        let headCssUrl = resource "head.css"
+        let cssResponse url body = { response url body with ContentType = Some "text/css" }
+        let dynamicHeadInputs =
+            App.EngineVmInputs.ReplayInputs(0L, [
+                otUrl, response otUrl "if(window.__armOt){events.push('ot-exec');}else{events.push('warm');}"
+                modUrl, response modUrl "events.push('mod');document.title=events.join('|');document.body.appendChild(document.createElement('span'));"
+                consentCssUrl, cssResponse consentCssUrl "body{margin:0}"
+                headCssUrl, cssResponse headCssUrl "body{color:#111}" ])
+        let dynamicHeadHtml =
+            """<!doctype html><html><head><title>waiting</title>
+            <script>
+              window.events=[]; window.errors=[];
+              window.addEventListener('error',function(e){
+                errors.push(e.error?e.error.name:String(e.message));
+                document.title='err:'+errors.join(',');
+              });
+            </script>
+            <script src="ot-stub.js"></script>
+            <script>
+              window.__armOt = true;
+              var link = document.createElement('link');
+              link.rel = 'stylesheet'; link.href = 'consent.css';
+              document.head.appendChild(link);
+              var stub = document.createElement('script');
+              stub.src = 'ot-stub.js';
+              stub.onload = function(){
+                events.push('ot-onload:' + (document.body !== null));
+                window.__obs = new MutationObserver(function(records){
+                  for(var i=0;i<records.length;i++)
+                    for(var j=0;j<records[i].addedNodes.length;j++)
+                      events.push('obs:' + records[i].addedNodes[j].tagName);
+                  document.title = errors.length + ':' + events.join('|');
+                });
+                window.__obs.observe(document.body, { childList: true });
+                document.title = errors.length + ':' + events.join('|');
+              };
+              document.head.appendChild(stub);
+            </script>
+            <script type="module" src="head-mod.js"></script>
+            <link rel="stylesheet" href="head.css">
+            <script>events.push('utag:' + (document.body === null));</script>
+            </head><body><div id="mount"></div></body></html>"""
+        let dynamicHead = openReplay parserUrl dynamicHeadHtml dynamicHeadInputs
+        try
+            completeUrl dynamicHeadInputs otUrl
+            dynamicHead.Pump()
+            observe "cached dynamic head script waits across head modules and pending stylesheets"
+                ("waiting", [ consentCssUrl; headCssUrl; modUrl ] |> List.sort |> List.map App.EngineVmInputs.Url)
+                ((frame dynamicHead).Title, requests dynamicHeadInputs)
+            completeUrl dynamicHeadInputs consentCssUrl
+            completeUrl dynamicHeadInputs headCssUrl
+            completeUrl dynamicHeadInputs modUrl
+            dynamicHead.Pump()
+            observe "dynamic head script onload runs after body exists and observes mutations"
+                "0:warm|utag:true|ot-exec|ot-onload:true|mod|obs:SPAN"
+                (frame dynamicHead).Title
+        finally dynamicHead.Dispose()
         let codeUrl, badUrl, emptyUrl = resource "unicode.js", resource "bad.js", resource "empty.js"
         let code = response codeUrl ""
         let bytes =

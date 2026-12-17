@@ -1506,18 +1506,20 @@ let advance (doc: Document) : ScriptStep =
     refreshResources doc
     let mutable result: ScriptStep option = None
     let backgroundOrWait () =
-        match tryQueue doc doc.AsyncScripts false with
-        | Some script -> script
-        | None ->
-            match tryQueue doc doc.DynamicScripts false with
+        if doc.PendingStyles then WaitingResource
+        else
+            match tryQueue doc doc.AsyncScripts false with
             | Some script -> script
-            | None -> WaitingResource
+            | None ->
+                match tryQueue doc doc.DynamicScripts false with
+                | Some script -> script
+                | None -> WaitingResource
     while result.IsNone && not doc.ParserFinished do
         match doc.BlockingScript with
         | Some job ->
             match scriptSource doc job with
             | Ok None -> result <- Some (backgroundOrWait ())
-            | Ok (Some _) when doc.PendingStyles -> result <- Some (backgroundOrWait ())
+            | Ok (Some _) when doc.PendingStyles -> result <- Some WaitingResource
             | Ok (Some (source, url)) -> result <- Some (startScript doc job source url)
             | Error error ->
                 eprintfn "[vm-document] Script load failed: %s (%s)" (job.SourceUrl |> Option.defaultValue doc.Url) error
@@ -1536,10 +1538,6 @@ let advance (doc: Document) : ScriptStep =
                 else HtmlParser.advanceMutableDocument parser
             handleParserStep doc step
         refreshResources doc
-        // A parser-blocking script has priority at its own pause point.
-        if result.IsNone && doc.BlockingScript.IsNone then
-            result <- tryQueue doc doc.DynamicScripts false
-            if result.IsNone then result <- tryQueue doc doc.AsyncScripts false
     if result.IsNone then
         refreshResources doc
         result <- tryQueue doc doc.DynamicScripts false
