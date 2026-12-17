@@ -970,6 +970,179 @@ let private runResizeObserver () =
             ok
         finally doc.Dispose()
 
+let private runBatch50BrowserSpeedAndCompat () =
+    // 1. Plain-object staticNodeList (querySelectorAll): indexing, non-enumerable length, NodeList prototype & iteration
+    let qsaSource = """<!doctype html><title>pending</title>
+        <div id="qsa"><i id="i1">a</i><i id="i2">b</i></div>
+        <script>
+        var all = document.querySelectorAll('#qsa i');
+        var empty = document.querySelectorAll('.none');
+        var lenDesc = Object.getOwnPropertyDescriptor(all, 'length');
+        var fe = [];
+        all.forEach(function (node, idx, list) { fe.push(idx + ':' + node.id + ':' + (list === all)); });
+        var fof = [];
+        for (var node of all) fof.push(node.id);
+        var entries = Array.from(all.entries()).map(function (e) { return e[0] + ':' + e[1].id; }).join(',');
+        var keys = Array.from(all.keys()).join(',');
+        var values = Array.from(all.values()).map(function (n) { return n.id; }).join(',');
+        var spread = [...all].map(function (n) { return n.id; }).join(',');
+        var fromArr = Array.from(all, function (n) { return n.id; }).join(',');
+        document.getElementById('i1').remove();
+        document.title = [
+            all instanceof NodeList,
+            all.length,
+            all[0].id,
+            all[1].id,
+            all[2] === undefined,
+            lenDesc && lenDesc.enumerable === false && lenDesc.value === 2,
+            Object.keys(all).join(','),
+            all.item(0).id,
+            all.item(1).id,
+            all.item(9) === null,
+            fe.join(','),
+            fof.join(','),
+            entries,
+            keys,
+            values,
+            spread,
+            fromArr,
+            empty instanceof NodeList && empty.length === 0 && Object.keys(empty).length === 0 && empty.item(0) === null
+        ].join('|');
+        </script>"""
+    let qsaOk =
+        match App.EngineVm.tryOpenDocument("https://example.invalid/b50-qsa", qsaSource) with
+        | Error why ->
+            eprintfn "FAIL batch50 staticNodeList open: %s" why
+            false
+        | Ok doc ->
+            try
+                let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                let expected = "true|2|i1|i2|true|true|0,1|i1|i2|true|0:i1:true,1:i2:true|i1,i2|0:i1,1:i2|0,1|i1,i2|i1,i2|i1,i2|true"
+                if title = expected then true
+                else
+                    eprintfn "FAIL batch50 staticNodeList: expected %s, got %s" expected title
+                    false
+            finally doc.Dispose()
+
+    // 2. 3-heap BrowserTimerRuntime ordering, cancellation, rAF/idle & self-clearing interval
+    let timerSource = """<!doctype html><title>pending</title><script>
+        var log = [];
+        var cRoot = setTimeout(function () { log.push('bad-root'); }, 0);
+        var cMid = setTimeout(function () { log.push('bad-mid'); }, 15);
+        setTimeout(function () { log.push('t30'); }, 30);
+        setTimeout(function () { log.push('t10a'); }, 10);
+        setTimeout(function () { log.push('t10b'); }, 10);
+        var rep = setInterval(function () { log.push('int10'); clearInterval(rep); }, 10);
+        clearTimeout(cRoot);
+        clearTimeout(cMid);
+        requestAnimationFrame(function () { log.push('raf0'); });
+        requestIdleCallback(function () { log.push('idle0'); });
+        function publish() { document.title = log.join(','); }
+        publish();
+        </script>"""
+    let timerOk =
+        let clock = App.EngineVmInputs.ReplayInputs(0L, [])
+        match App.EngineVm.Document.TryCreate("https://example.invalid/b50-timers", timerSource, 400.0, 300.0, 1.0, inputs = clock) with
+        | Error why ->
+            eprintfn "FAIL batch50 timers open: %s" why
+            false
+        | Ok doc ->
+            try
+                doc.Pump()
+                let t0 = doc.EvaluateString("publish(); document.title")
+                clock.AdvanceTo 10L
+                doc.Pump()
+                let t10 = doc.EvaluateString("publish(); document.title")
+                clock.AdvanceTo 30L
+                doc.Pump()
+                let t30 = doc.EvaluateString("publish(); document.title")
+                let ok =
+                    t0 = "raf0,idle0"
+                    && t10 = "raf0,idle0,t10a,t10b,int10"
+                    && t30 = "raf0,idle0,t10a,t10b,int10,t30"
+                if not ok then
+                    eprintfn "FAIL batch50 timers: t0=%s t10=%s t30=%s" t0 t10 t30
+                ok
+            finally doc.Dispose()
+
+    // 3. ResizeObserver: re-observe inside callback defers cleanly without loop error; real shrink loop still fires error
+    let roSource = """<!doctype html><title>pending</title>
+        <div id="reobs" style="width:40px;height:20px"></div>
+        <div id="shrink" style="width:80px;height:20px"></div>
+        <script>
+        var errs = [], reHits = 0, shrinkHits = 0;
+        window.addEventListener('error', function (e) { errs.push(String(e.message || 'error')); });
+        var el = document.getElementById('reobs');
+        var ro = new ResizeObserver(function () {
+            reHits++;
+            if (reHits === 1) {
+                ro.unobserve(el);
+                ro.observe(el);
+            }
+        });
+        ro.observe(el);
+        window.__startShrink = function () {
+            var s = document.getElementById('shrink');
+            var ro2 = new ResizeObserver(function () {
+                shrinkHits++;
+                s.style.width = (80 - shrinkHits * 10) + 'px';
+            });
+            ro2.observe(s);
+        };
+        </script>"""
+    let roOk =
+        match App.EngineVm.tryOpenDocument("https://example.invalid/b50-ro", roSource) with
+        | Error why ->
+            eprintfn "FAIL batch50 resize observer open: %s" why
+            false
+        | Ok doc ->
+            try
+                doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                let after1 = doc.EvaluateString("reHits + '|' + errs.length")
+                doc.Pump()
+                doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                let after2 = doc.EvaluateString("reHits + '|' + errs.length")
+                doc.EvaluateString("__startShrink(); ''") |> ignore
+                doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                let afterShrink = doc.EvaluateString("errs.length + '|' + (errs[0] || '')")
+                let ok =
+                    after1 = "1|0"
+                    && after2 = "2|0"
+                    && afterShrink.StartsWith("1|ResizeObserver", System.StringComparison.Ordinal)
+                if not ok then
+                    eprintfn "FAIL batch50 resize observer: after1=%s after2=%s afterShrink=%s" after1 after2 afterShrink
+                ok
+            finally doc.Dispose()
+
+    // 4. BROWSER_REPLAY_DATE_MS pins Date.now() and new Date()
+    let prevReplay = System.Environment.GetEnvironmentVariable("BROWSER_REPLAY_DATE_MS")
+    let replayMs = 1577836800000L
+    let dateOk =
+        try
+            System.Environment.SetEnvironmentVariable("BROWSER_REPLAY_DATE_MS", string replayMs)
+            let dateHtml = """<!doctype html><title>pending</title><script>
+                var now = Date.now();
+                document.title = new Date().getUTCFullYear() + '|' + (now >= 1577836800000 && now < 1577836860000);
+                </script>"""
+            match App.EngineVm.tryOpenDocument("https://example.invalid/b50-date", dateHtml) with
+            | Error why ->
+                eprintfn "FAIL batch50 replay date open: %s" why
+                false
+            | Ok doc ->
+                try
+                    let title = (doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                    if title = "2020|true" then true
+                    else
+                        eprintfn "FAIL batch50 replay date: got %s" title
+                        false
+                finally doc.Dispose()
+        finally
+            System.Environment.SetEnvironmentVariable("BROWSER_REPLAY_DATE_MS", prevReplay)
+
+    let allOk = qsaOk && timerOk && roOk && dateOk
+    if allOk then printfn "PASS engine-vm batch50: staticNodeList, 3-heap timers, ResizeObserver re-observe, replay Date"
+    allOk
+
 let private runTextEditing () =
     let source = """<!doctype html><title>pending</title>
         <form><input id="single"><textarea id="multi"></textarea><button>Done</button></form>
@@ -2759,7 +2932,7 @@ let runDomBindings () =
                     for failure in title.Split(" || ") do eprintfn "FAIL engine-vm dom bindings: %s" failure
                     false
             finally doc.Dispose()
-        bindings && runCanvas () && runResizeObserver () && runTextEditing () && runPageConsole () && runErrorEvents () && runWptUrl () && runWptImportMaps () && runWasmThreadsWorkers () && runWebRtcLoopback ()
+        bindings && runCanvas () && runResizeObserver () && runBatch50BrowserSpeedAndCompat () && runTextEditing () && runPageConsole () && runErrorEvents () && runWptUrl () && runWptImportMaps () && runWasmThreadsWorkers () && runWebRtcLoopback ()
     with ex ->
         eprintfn "FAIL engine-vm dom bindings: %s" ex.Message
         false
@@ -5956,6 +6129,28 @@ let runWorkerTests () =
             turns <- turns + 1
         check "continuation without timers or network finishes in script and microtask order" expected (frame session).Title
         check "script continuation does not busy-poll after completion" false session.HasPendingWork
+    let pumpBurst () =
+        let labels = "abcdefghijklmnop"
+        let scripts = labels |> Seq.map (fun c ->
+            sprintf "<script type=module>queueMicrotask(function(){document.title+='%c';});</script>" c)
+        use session = start ("<!doctype html><title>burst:</title>" + String.concat "" scripts)
+        let partial = (frame session).Title
+        let expected = "burst:" + labels
+        check "pumpBurst initial frame is partial" true
+            (partial <> "burst:" && partial <> expected && expected.StartsWith(partial, System.StringComparison.Ordinal))
+        session.PumpBurstAsync(64, 500) |> awaitTask
+        check "pumpBurst drains continuation burst in one IPC call" expected (frame session).Title
+        check "pumpBurst leaves no pending work after completion" false session.HasPendingWork
+        let cmdScripts =
+            [ for i in 1 .. 16 do
+                if i = 10 then yield "<script type=module>window.scrollTo(0, 25);</script>"
+                else yield sprintf "<script type=module>document.title+='%d';</script>" i ]
+            |> String.concat ""
+        use cmdSession = start ("<!doctype html><title>cmd:</title><body style=\"height:2000px\">" + cmdScripts + "</body>")
+        cmdSession.PumpBurstAsync(64, 500) |> awaitTask
+        let cmds = cmdSession.TakeWindowCommands()
+        check "pumpBurst stops and surfaces window commands" true
+            (cmds |> List.exists (function App.BrowserDomBridge.VmScroll (_, _, y) -> abs (y - 25.0) < 0.1 | _ -> false))
     let stylesheetSiblings () =
         use listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
         listener.Start()
@@ -6042,6 +6237,7 @@ let runWorkerTests () =
     try
         stylesheetSiblings ()
         deferredBurst ()
+        pumpBurst ()
         use first =
             App.EngineDocumentSession.Session.StartAsync(
                 "https://example.invalid/worker", source, 400.0, 300.0, 1.0, inputs = clock)

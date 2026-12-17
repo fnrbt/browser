@@ -142,6 +142,10 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     member _.PumpAsync() : Task = (task {
         do! call [| 5uy |] unitResult
     } :> Task)
+    member _.PumpBurstAsync(maxTurns: int, maxMs: int) : Task = (task {
+        let request = P.encode (fun w -> w.Byte 13; W.writeInt w maxTurns; W.writeInt w maxMs)
+        do! call request unitResult
+    } :> Task)
     member _.NavigateJavascriptAsync(scriptUrl: string) : Task = (task {
         do! call (P.encode (fun w -> w.Byte 6; W.writeString w scriptUrl)) unitResult
     } :> Task)

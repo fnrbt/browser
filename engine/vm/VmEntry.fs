@@ -712,8 +712,18 @@ module private DocumentRuntime =
         if doc.ResourcesDirty then VmDocument.refreshResources doc
         match doc.Layout with
         | Some previous when not doc.Root.subtreeDirty ->
-            mark 10
-            previous
+            if doc.HasScrollStateContainers then
+                let newStuck = IncrementalLayout.computeScrollStateStuckMap previous doc.ScrollX doc.ScrollY doc.ViewWidth doc.ViewHeight
+                if newStuck <> doc.ScrollStateStuck then
+                    doc.ScrollStateStuck <- newStuck
+                    mark 8
+                    VmDocument.layout doc doc.ViewWidth doc.ViewHeight
+                else
+                    mark 10
+                    previous
+            else
+                mark 10
+                previous
         | _ ->
             mark 8
             VmDocument.layout doc doc.ViewWidth doc.ViewHeight
@@ -1032,7 +1042,7 @@ module private DocumentJs =
         | [] -> false
         | (node: MutableDom.DomNode) :: rest -> node.id = id || containsNode id rest
 
-    let private setImageViewport (doc: VmDocument.Document) =
+    let setImageViewport (doc: VmDocument.Document) =
         ImageSource.setViewport doc.ViewWidth doc.ViewHeight
         ImageSource.setDevicePixelRatio doc.LastScale
 
@@ -1406,8 +1416,8 @@ module private DocumentJs =
 
     let prepareImageRequests (doc: VmDocument.Document) =
         VmDocument.refreshResources doc
+        setImageViewport doc
         let pending = VmDocument.takePendingImages doc
-        if not pending.IsEmpty then setImageViewport doc
         // Pending nodes are pushed onto a list as they are discovered. Admit
         // the first cards first instead of letting later images fill the HTTP
         // connection and decode queues before the top of the document.
@@ -1828,6 +1838,7 @@ let documentMain (iterations: int) : int64 =
                     doc.ViewWidth <- width
                     doc.ViewHeight <- height
                     doc.LastScale <- scale
+                    DocumentJs.setImageViewport doc
                     DocumentJs.initialize doc
                     output.Byte 0
                     match doc.Refresh with

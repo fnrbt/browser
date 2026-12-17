@@ -446,6 +446,7 @@ module Resize =
         let w = world ()
         let mutable deliveredDepth = 0
         let mutable skipped = false
+        let mutable deferred = false
         let mutable gathering = not w.ResizeObservers.IsEmpty
         while gathering do
             let root = layout ()
@@ -464,6 +465,7 @@ module Resize =
                 let boxes = VmDocument.resizeBoxes doc root ids
                 let mutable batches = []
                 skipped <- false
+                deferred <- false
                 for state in w.ResizeObservers do
                     let mutable active = []
                     for target in state.Targets do
@@ -471,6 +473,10 @@ module Resize =
                         if dimensions scale target.Box bounds <> target.LastReported then
                             let d = depth target.Node
                             if d > deliveredDepth then active <- (target, bounds, d) :: active
+                            // Observations registered during delivery callbacks (LastReported = (-1, -1))
+                            // at <= deliveredDepth are deferred to the next frame per ResizeObserver §3.3
+                            // instead of triggering a same-frame loop error.
+                            elif target.LastReported = (-1.0, -1.0) then deferred <- true
                             else skipped <- true
                     if not active.IsEmpty then batches <- (state, List.rev active) :: batches
                 let mutable shallowest = System.Int32.MaxValue
@@ -490,5 +496,6 @@ module Resize =
                         w.MicrotaskCheckpoint ()
                 gathering <- shallowest <> System.Int32.MaxValue && not w.ResizeObservers.IsEmpty
                 deliveredDepth <- shallowest
-        if skipped then w.ResizeSample <- None
+        if skipped || deferred then w.ResizeSample <- None
+        if deferred && not skipped then w.RequestResizeFrame ()
         skipped

@@ -1178,7 +1178,7 @@ let private readyVmView (state: BrowserState) (tab: TabState)
             let nextFrame = min readyFrameLimitMs (started + min 500L (max 16L (started - frameStart)))
             let mutable pump = true
             while pump do
-                do! session.PumpAsync()
+                do! session.PumpBurstAsync(64, int (max 1L (nextFrame - clock.ElapsedMilliseconds)))
                 do! owner.OnDriverAsync(fun () ->
                     if tab.VmGeneration = generation then processVmWindowCommands state tab session)
                 if not session.HasPendingWork then
@@ -3214,13 +3214,8 @@ let run (argv: string array) longWasmTest coldWasm =
                 | _ -> None
 
             let waitSoonTimerMs =
-                match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_SOON_TIMER_MS") with
-                | null
-                | "" -> 1000
-                | raw ->
-                    match System.Int32.TryParse(raw) with
-                    | true, value -> max 0 value
-                    | _ -> 1000
+                App.BrowseWaitPolicy.parseSoonTimerMs (
+                    System.Environment.GetEnvironmentVariable("BROWSER_WAIT_SOON_TIMER_MS") |> Option.ofObj)
             let pumpBrowseWaitOnce () =
                 if traceBrowseTiming then
                     let psw = System.Diagnostics.Stopwatch.StartNew()
@@ -3250,9 +3245,11 @@ let run (argv: string array) longWasmTest coldWasm =
             | _ -> ()
 
             // Optional wait for network completions and scheduled document turns before capture.
+            let explicitWaitMs = tryParseIntArg "--wait"
+            let hasExplicitWait = explicitWaitMs.IsSome
             let waitMs =
-                tryParseIntArg "--wait"
-                |> Option.defaultValue 50
+                explicitWaitMs
+                |> Option.defaultValue App.BrowseWaitPolicy.defaultWaitMs
             if waitMs > 0 then
                 let waitSettleTicks =
                     match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_SETTLE_TICKS") with
@@ -3265,24 +3262,26 @@ let run (argv: string array) longWasmTest coldWasm =
                 let sw = System.Diagnostics.Stopwatch.StartNew()
                 while sw.ElapsedMilliseconds < int64 waitMs do
                     pumpBrowseWaitOnce() |> ignore
+                    let remainingMs = int (max 0L (int64 waitMs - sw.ElapsedMilliseconds))
                     let delay =
                         match vmSession (getActiveTab state) with
                         | Some session when session.HasPendingWork -> 0
-                        | Some session when session.NextWakeDelayMs >= 0 -> min 10 session.NextWakeDelayMs
-                        | _ -> 10
+                        | Some session when session.NextWakeDelayMs >= 0 -> min remainingMs (min 10 session.NextWakeDelayMs)
+                        | _ -> min remainingMs 10
                     if delay > 0 then Threading.Thread.Sleep(delay)
                 let mutable settleTicks = 0
+                let remainingWaitMs () = max 0L (int64 waitMs - sw.ElapsedMilliseconds)
                 let hasSettleWork () =
                     match vmSession (getActiveTab state) with
                     | Some session ->
                         session.HasPendingWork
-                        || (session.NextWakeDelayMs >= 0 && session.NextWakeDelayMs <= waitSoonTimerMs)
+                        || App.BrowseWaitPolicy.shouldSettleSoonTimer waitSoonTimerMs hasExplicitWait (remainingWaitMs ()) session.NextWakeDelayMs
                     | None -> false
                 let sleepForSoonTimer () =
                     match vmSession (getActiveTab state) with
                     | Some session when not session.HasPendingWork ->
-                        let delay = session.NextWakeDelayMs
-                        if delay > 0 && delay <= waitSoonTimerMs then Threading.Thread.Sleep(min 25 delay)
+                        let sleepMs = App.BrowseWaitPolicy.soonTimerSleepMs waitSoonTimerMs hasExplicitWait (remainingWaitMs ()) session.NextWakeDelayMs
+                        if sleepMs > 0 then Threading.Thread.Sleep(sleepMs)
                     | _ -> ()
                 let hasActiveWork () =
                     match vmSession (getActiveTab state) with

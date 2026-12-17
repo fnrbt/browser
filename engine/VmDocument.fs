@@ -169,6 +169,8 @@ type Document = {
     mutable ViewHeight: float
     mutable ScrollX: float
     mutable ScrollY: float
+    mutable HasScrollStateContainers: bool
+    mutable ScrollStateStuck: Map<int, int>
     mutable InnerScroll: Map<int, float * float>
     mutable Hovered: DomNode option
     mutable Focused: DomNode option
@@ -578,7 +580,7 @@ let private valueChanged (doc: Document) (node: DomNode) attribute =
         if doc.LayoutPass > 0 then
             doc.TraceLayout.Value ("mutate " + traceNode node + " " + (attribute |> Option.defaultValue "#text"))
     match node.kind, attribute with
-    | ElementNode ("img", _, _, _), Some ("src" | "sizes" | "srcset") -> rememberImage doc node
+    | ElementNode ("img", _, _, _), Some ("src" | "sizes" | "srcset" | "loading") -> rememberImage doc node
     | ElementNode ("source", _, _, _), Some ("srcset" | "sizes" | "media" | "type") ->
         match node.parent with Some p -> pictureChanged doc p | None -> ()
     | ElementNode ("video", _, _, _), Some "poster" -> rememberImage doc node
@@ -1191,6 +1193,7 @@ let create (host: Host) url html : Result<Document, string> =
         LastScrollbarBottom = 0.0
         LastStyleRead = None
         Layout = None; InvalidationVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
+        HasScrollStateContainers = false; ScrollStateStuck = Map.empty
         PaintOrder = None
         TraceLayout = None; LastLayoutChange = "open"
         ProfileSelectors = false
@@ -1565,7 +1568,7 @@ let private layoutForCore reason (doc: Document) width height =
             doc.Cache, Map.empty, false
         | None -> doc.Cache, doc.CacheContents, false
     doc.ScrollbarProbe <- None
-    let ctx = { Units.Context.defaults with ViewportWidth = width; ViewportHeight = height; QuirksMode = doc.QuirksMode }
+    let ctx = { Units.Context.defaults with ViewportWidth = width; ViewportHeight = height; QuirksMode = doc.QuirksMode; ScrollX = doc.ScrollX; ScrollY = doc.ScrollY }
     let previousPass = IncrementalLayout.captureLayoutPass()
     IncrementalLayout.restoreLayoutPass doc.LayoutPass
     useUserAgentOrigin ()
@@ -1839,6 +1842,11 @@ let private layoutForCore reason (doc: Document) width height =
         doc.Layout <- Some box
         doc.ViewWidth <- width
         doc.ViewHeight <- height
+        doc.HasScrollStateContainers <- IncrementalLayout.lastLayoutHadScrollState ()
+        doc.ScrollStateStuck <-
+            if doc.HasScrollStateContainers then
+                IncrementalLayout.computeScrollStateStuckMap box doc.ScrollX doc.ScrollY width height
+            else Map.empty
         box
     finally
         IncrementalLayout.restoreLayoutPass previousPass

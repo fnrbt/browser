@@ -24,6 +24,7 @@ type private Operation =
     | InputFrame of W.InputEvent * float * float * float * float * float
     | PumpFrame of float * float * float * float * float
     | Evaluate of string
+    | PumpBurst of int * int
 
 let private parse bytes =
     P.decode bytes (fun r ->
@@ -49,6 +50,7 @@ let private parse bytes =
             InputFrame (input, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r)
         | 11 -> PumpFrame (W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r)
         | 12 -> Evaluate (W.readString r)
+        | 13 -> PumpBurst (W.readInt r, W.readInt r)
         | _ -> raise (InvalidDataException("Unknown document operation")))
 
 let run (endpoint: string) (sessionText: string) : int =
@@ -217,6 +219,26 @@ let run (endpoint: string) (sessionText: string) : int =
                     | Frame (w, h, s, x, y) -> (requireDocument()).TickBytes(w, h, s, x, y)
                     | Input input -> P.encode (fun w -> W.writeInputResult w ((requireDocument()).Input input))
                     | Pump -> (requireDocument()).Pump(); [||]
+                    | PumpBurst (maxTurns, maxMs) ->
+                        let current = requireDocument()
+                        let turnBudget = max 1 maxTurns
+                        let timeBudgetMs = int64 (max 1 maxMs)
+                        let sw = Diagnostics.Stopwatch.StartNew()
+                        let mutable turns = 0
+                        let mutable keepPumping = true
+                        while keepPumping do
+                            current.Pump()
+                            turns <- turns + 1
+                            let hasMoreWork =
+                                current.HasScriptContinuation
+                                || App.BrowserDomBridge.hasReadyWork()
+                                || App.EngineVmHost.hasPendingLocalWorkerEvents()
+                            keepPumping <-
+                                turns < turnBudget
+                                && sw.ElapsedMilliseconds < timeBudgetMs
+                                && hasMoreWork
+                                && not current.HasWindowCommands
+                        [||]
                     // An input and the frame it calls for in one call: the frame the parent would
                     // ask for next (the input changed layout or paint and does not navigate away).
                     | InputFrame (input, w, h, s, x, y) ->

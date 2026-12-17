@@ -345,6 +345,18 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     // than copying a dying JS world or retaining its network and timer state.
     static let inactiveBridge = lazy (App.BrowserDomBridge.freshBridgeState())
     static let mutable entryThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
+    static let mutable replayDateAnchor : (string * int64 * int64) option = None
+    static let refreshReplayDateAnchor () =
+        match Environment.GetEnvironmentVariable("BROWSER_REPLAY_DATE_MS") with
+        | null | "" -> replayDateAnchor <- None
+        | raw ->
+            match replayDateAnchor with
+            | Some (cachedRaw, _, _) when cachedRaw = raw -> ()
+            | _ ->
+                match Int64.TryParse(raw) with
+                | true, ms when ms >= 0L ->
+                    replayDateAnchor <- Some (raw, ms, System.Diagnostics.Stopwatch.GetTimestamp())
+                | _ -> replayDateAnchor <- None
     let mutable checkpoint: Js.Program.WorldCheckpoint option = None
     let mutable disposed = false
     let mutable url = initialUrl
@@ -395,17 +407,16 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             App.EngineAttribution.StartLog.mark "vm" "entry-start"
             let jit = Js.Program.ensureJitInitialized()
             App.EngineAttribution.StartLog.mark "vm" "jit-initialized"
-            if Environment.GetEnvironmentVariable("BROWSER_HTTP_CACHE_MODE") = "offline" then
-                match Int64.TryParse(Environment.GetEnvironmentVariable("BROWSER_REPLAY_DATE_MS") |> Option.ofObj |> Option.defaultValue "") with
-                | true, replayBaseMs when replayBaseMs >= 0L ->
-                    let baseTicks = System.Diagnostics.Stopwatch.GetTimestamp()
-                    Js.Compile.Compile.registerManagedPrimitiveI64ResultBuiltin0 jit "runtime_host_date_now_ms"
-                        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
-                            let elapsedMs =
-                                (System.Diagnostics.Stopwatch.GetTimestamp() - baseTicks) * 1000L
-                                / System.Diagnostics.Stopwatch.Frequency
-                            replayBaseMs + elapsedMs))
-                | _ -> ()
+            refreshReplayDateAnchor ()
+            Js.Compile.Compile.registerManagedPrimitiveI64ResultBuiltin0 jit "runtime_host_date_now_ms"
+                (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+                    match replayDateAnchor with
+                    | Some (_, replayBaseMs, baseTicks) ->
+                        let elapsedMs =
+                            (System.Diagnostics.Stopwatch.GetTimestamp() - baseTicks) * 1000L
+                            / System.Diagnostics.Stopwatch.Frequency
+                        replayBaseMs + elapsedMs
+                    | None -> DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
             let loaded =
                 Js.Program.tryGetLoadedRuntimeThunkAddresses()
                 |> Option.defaultWith (fun () -> failwith "Validated engine image has no runtime bindings")
@@ -548,6 +559,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         | Some reason -> Error reason
         | None ->
             Document.EnsureEntry() |> ignore
+            refreshReplayDateAnchor ()
             let owner = Document(url, width, height, scale, inputs, nativeServices)
             match owner.Initialize(html, defaultArg navigationType 0) with
             | Ok () -> Ok owner
@@ -568,6 +580,11 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     member _.InWorld(f: unit -> 'T) : 'T =
         Document.Activate this
         App.EngineVmHost.withSession session f
+
+    member _.HasWindowCommands =
+        not disposed
+        && (carriedCommands.Count > 0
+            || (Document.Activate this; App.BrowserDomBridge.hasVmWindowCommands()))
 
     member _.TakeWindowCommands() =
         let current =

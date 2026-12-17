@@ -15,6 +15,7 @@
     <Compile Include="src/Shell/TextField.fs" />
     <Compile Include="src/Shell/Controls.fs" />
     <Compile Include="src/Chrome.fs" />
+    <Compile Include="src/BrowseWaitPolicy.fs" />
     <!-- Simulation framework -->
     <Compile Include="src/Sim/SimWindow.fs" />
     <Compile Include="src/Sim/ImageCompare.fs" />

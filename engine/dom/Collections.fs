@@ -372,9 +372,21 @@ let stateOf (value: JsValue) : CollectionState option =
         JsInterop.tryShared<CollectionState> found
 
 let staticNodeList (nodes: DomNode list) : JsValue =
+    let w = world ()
     let items = ResizeArray<DomNode>()
-    for n in nodes do items.Add n
-    create "NodeList" Kind.staticList (world ()).Ctx.Document "" None items
+    let list =
+        Binding.callWith (JsInterop.get w.Realm.ObjectCtor "create") w.Realm.ObjectCtor [ prototypeNamed "NodeList" ]
+    let mutable i = 0
+    for n in nodes do
+        items.Add n
+        JsInterop.setIndex list i (JsInterop.ofShared n)
+        i <- i + 1
+    Binding.defineValue w.Realm list "length" (JsInterop.ofInt items.Count) false false true
+    let state =
+        { Kind = Kind.staticList; Root = w.Ctx.Document; Key = ""; Namespace = None; Version = -1
+          Items = items; Tokens = ResizeArray<string>(); Proxy = list }
+    Binding.defineValueKey w.Realm list w.CollectionKey (JsInterop.ofShared state) false false false
+    list
 
 /// childNodes ([SameObject]).
 let childNodes (node: DomNode) : JsValue =

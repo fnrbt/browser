@@ -1660,10 +1660,10 @@ let private testSupportsRuleUnknownProperty () =
 
 let private testSupportsNotCondition () =
     test "@supports: not condition" (fun () ->
-        let css = "@supports not (container-type: inline-size) { .safe { color: green; } }"
+        let css = "@supports not (x-unknown-prop: inline-size) { .safe { color: green; } }"
         let stylesheet = Browser.CssParser.parse css
         let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
-        // "container-type" is unknown → not(false) = true → rule included
+        // "x-unknown-prop" is unknown → not(false) = true → rule included
         let passed = rules.Length = 1
         passed, sprintf "flattenRules count=%d (expect 1)" rules.Length
     )
@@ -14492,6 +14492,128 @@ let testBatch49SpeedAndParity () =
         sprintf "boxShadowClip=%b deferred=%b reduced=%b js=%b" boxShadowClipOk deferredOk reducedOk jsOk
     )
 
+let testBatch50BrowserSpeedAndCompat () =
+    test "Batch 50: ResizeObserver box metrics & replay date consistency" (fun () ->
+        let factory = Browser.MutableDom.createFactory ()
+        let html = """<html><body style="margin:0"><div id="outer50" style="width:120px;height:60px;padding:4px 6px;border:2px solid #000"><div id="inner50" style="width:30px;height:15px"></div></div></body></html>"""
+        let host: Browser.VmDocument.Host =
+            { Resolve = fun _ r -> r
+              Fetch = fun _ -> Error "none"
+              FetchSheets = ignore
+              FetchScript = fun _ -> Ok None
+              FontFace = fun _ -> Browser.VmDocument.FontFailed }
+        let doc =
+            match Browser.VmDocument.create host "https://example.invalid/b50" html with
+            | Ok d -> d
+            | Error why -> failwith why
+        let parsed = Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse html)
+        let outer = Browser.MutableDom.getElementById parsed "outer50" |> Option.get
+        let inner = Browser.MutableDom.getElementById parsed "inner50" |> Option.get
+        let uaSheet = Browser.CssParser.parse Browser.UserAgentCss.css
+        Browser.Cascade.documentUaRuleCount <- uaSheet.Length
+        Browser.Cascade.documentUserRuleCount <- 0
+        let (rootBox, _, _, _) =
+            Browser.IncrementalLayout.layoutRootOptimized
+                parsed 300.0 200.0 uaSheet
+                { Browser.Units.Context.defaults with ViewportWidth = 300.0; ViewportHeight = 200.0 }
+                Map.empty (Browser.IncrementalLayout.createStats())
+        let boxes = Browser.VmDocument.resizeBoxes doc rootBox (Set.ofList [ outer.id; inner.id ])
+        let outerBox = Map.find outer.id boxes
+        let innerBox = Map.find inner.id boxes
+        let boxesOk =
+            abs (outerBox.Content.width - 120.0) < 0.1
+            && abs (outerBox.Content.height - 60.0) < 0.1
+            && abs (outerBox.BorderWidth - 136.0) < 0.1
+            && abs (outerBox.BorderHeight - 72.0) < 0.1
+            && abs (innerBox.Content.width - 30.0) < 0.1
+            && abs (innerBox.Content.height - 15.0) < 0.1
+
+        let prevReplay = System.Environment.GetEnvironmentVariable("BROWSER_REPLAY_DATE_MS")
+        let replayMs = System.DateTimeOffset(2021, 6, 15, 0, 0, 0, System.TimeSpan.Zero).ToUnixTimeMilliseconds()
+        let replayCookieOk =
+            try
+                System.Environment.SetEnvironmentVariable("BROWSER_REPLAY_DATE_MS", string replayMs)
+                Browser.HttpFetch.setCookieJar Storage.WebStorage.emptyCookieJar
+                Browser.HttpFetch.setDocumentCookie "https://example.org/b50" "b50=1; expires=Wed, 16 Jun 2021 00:00:00 GMT"
+                let got = Browser.HttpFetch.documentCookies "https://example.org/b50"
+                got.Contains("b50=1")
+            finally
+                System.Environment.SetEnvironmentVariable("BROWSER_REPLAY_DATE_MS", prevReplay)
+                Browser.HttpFetch.setCookieJar Storage.WebStorage.emptyCookieJar
+
+        boxesOk && replayCookieOk,
+        sprintf "boxes=%b replayCookie=%b" boxesOk replayCookieOk
+    )
+
+let testBatch51SrcSetAndWaitTimer () =
+    test "Batch 51: srcset w-descriptor candidate selection and bounded waitSoonTimer" (fun () ->
+        // 1. srcset w descriptors with sizes="100vw" at dpr=1.0 (390px -> 415w, 1280px -> 1440w)
+        let srcset =
+            "https://cdn.example/img?crop=0,10.7,100,78.5&w=376 376w, "
+            + "https://cdn.example/img?crop=0,10.7,100,78.5&w=415 415w, "
+            + "https://cdn.example/img?crop=0,10.7,100,78.5&w=640 640w, "
+            + "https://cdn.example/img?crop=0,10.7,100,78.5&w=1440 1440w"
+        let attrs =
+            Map.ofList
+                [ "src", "https://cdn.example/img?crop=0,10.7,100,78.5&w=1440"
+                  "sizes", "100vw"
+                  "srcset", srcset ]
+        let env390 = responsiveEnv 390.0 1.0
+        let env1280 = responsiveEnv 1280.0 1.0
+        let pick390 = Browser.ImageSource.selectSource env390 attrs []
+        let pick1280 = Browser.ImageSource.selectSource env1280 attrs []
+
+        let factory = Browser.MutableDom.createFactory ()
+        let html =
+            sprintf """<html><body><img id="vimg" sizes="100vw" src="https://cdn.example/img?crop=0,10.7,100,78.5&amp;w=1440" srcset="%s"></body></html>""" srcset
+        let parsed = Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse html)
+        let vimg = Browser.MutableDom.getElementById parsed "vimg" |> Option.get
+        Browser.ImageSource.setViewport 390.0 844.0
+        Browser.ImageSource.setDevicePixelRatio 1.0
+        let nodePick390 = Browser.ImageSource.selectWithDensityForNode vimg |> Option.map fst
+        Browser.ImageSource.setViewport 1024.0 768.0
+
+        let srcSetOk =
+            pick390 = Some "https://cdn.example/img?crop=0,10.7,100,78.5&w=415"
+            && pick1280 = Some "https://cdn.example/img?crop=0,10.7,100,78.5&w=1440"
+            && nodePick390 = Some "https://cdn.example/img?crop=0,10.7,100,78.5&w=415"
+
+        // 2. Bounded waitSoonTimer policy: explicit --wait never pulls ahead >= remainingWaitMs
+        //    or >0ms timers after wait deadline; omitted --wait settles short <=150ms timers only.
+        let parseOk =
+            App.BrowseWaitPolicy.parseSoonTimerMs None = 150
+            && App.BrowseWaitPolicy.parseSoonTimerMs (Some "") = 150
+            && App.BrowseWaitPolicy.parseSoonTimerMs (Some "0") = 0
+            && App.BrowseWaitPolicy.parseSoonTimerMs (Some "200") = 200
+            && App.BrowseWaitPolicy.parseSoonTimerMs (Some "bogus") = 150
+
+        let explicitExpiredOk =
+            not (App.BrowseWaitPolicy.shouldSettleSoonTimer 1000 true 0L 1000)
+            && not (App.BrowseWaitPolicy.shouldSettleSoonTimer 150 true 0L 300)
+            && not (App.BrowseWaitPolicy.shouldSettleSoonTimer 150 true 0L 50)
+            && App.BrowseWaitPolicy.shouldSettleSoonTimer 150 true 0L 0
+            && App.BrowseWaitPolicy.soonTimerSleepMs 150 true 0L 300 = 0
+            && App.BrowseWaitPolicy.soonTimerSleepMs 150 true 0L 0 = 0
+
+        let explicitBudgetOk =
+            App.BrowseWaitPolicy.effectiveSoonTimerLimitMs 1000 true 200L = 199
+            && App.BrowseWaitPolicy.shouldSettleSoonTimer 1000 true 200L 199
+            && not (App.BrowseWaitPolicy.shouldSettleSoonTimer 1000 true 200L 200)
+            && not (App.BrowseWaitPolicy.shouldSettleSoonTimer 150 true 200L 160)
+            && App.BrowseWaitPolicy.shouldSettleSoonTimer 150 true 200L 150
+
+        let nonWaitOk =
+            App.BrowseWaitPolicy.shouldSettleSoonTimer 150 false 0L 50
+            && App.BrowseWaitPolicy.shouldSettleSoonTimer 150 false 0L 150
+            && not (App.BrowseWaitPolicy.shouldSettleSoonTimer 150 false 0L 300)
+            && not (App.BrowseWaitPolicy.shouldSettleSoonTimer 150 false 0L 1000)
+            && App.BrowseWaitPolicy.soonTimerSleepMs 150 false 0L 50 = 25
+            && App.BrowseWaitPolicy.soonTimerSleepMs 150 false 0L 1000 = 0
+
+        srcSetOk && parseOk && explicitExpiredOk && explicitBudgetOk && nonWaitOk,
+        sprintf "srcSet=%b parse=%b expired=%b budget=%b nonWait=%b" srcSetOk parseOk explicitExpiredOk explicitBudgetOk nonWaitOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -15002,6 +15124,8 @@ let runAll () =
     testBatch47CompatParity()
     testBatch48CompatParity()
     testBatch49SpeedAndParity()
+    testBatch50BrowserSpeedAndCompat()
+    testBatch51SrcSetAndWaitTimer()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

@@ -2195,6 +2195,11 @@ let prepareRuntimeSnapshot () : string * int =
     Js.Program.runtimeSnapshotPath (), thunks
 
 
+let hasVmWindowCommands () =
+    match vmWindowState with
+    | None -> false
+    | Some state -> state.Commands.Count > 0
+
 let takeVmWindowCommands () =
     match vmWindowState with
     | None -> []

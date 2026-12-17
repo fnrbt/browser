@@ -100,22 +100,13 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
 
         and makeTimerState () =
             JsObjectDef.defineDefault<TimerStateBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "callbacks") (idMap())
-                JsObjectDef.data (JsHeap.nameLiteral "argLists") (idMap())
-                JsObjectDef.data (JsHeap.nameLiteral "repeats") (idMap())
-                JsObjectDef.data (JsHeap.nameLiteral "rafs") (idMap())
-                JsObjectDef.data (JsHeap.nameLiteral "idles") (idMap())
-                JsObjectDef.data (JsHeap.nameLiteral "delays") (idMap())
-                JsObjectDef.data (JsHeap.nameLiteral "times") (idMap())
-                JsObjectDef.data (JsHeap.nameLiteral "kinds") (idMap())
-                JsObjectDef.data (JsHeap.nameLiteral "activeIds") (JsHeap.newArray 0L)
-                JsObjectDef.data (JsHeap.nameLiteral "slots") (idMap())
-                JsObjectDef.data (JsHeap.nameLiteral "count") (JsHeap.int 0L)
-                JsObjectDef.data (JsHeap.nameLiteral "minAny") (JsHeap.int -1L)
-                JsObjectDef.data (JsHeap.nameLiteral "minBrowserTask") (JsHeap.int -1L)
-                JsObjectDef.data (JsHeap.nameLiteral "cursor") (JsHeap.int 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "records") (idMap())
+                JsObjectDef.data (JsHeap.nameLiteral "regularHeap") (JsHeap.newArray 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "rafHeap") (JsHeap.newArray 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "browserHeap") (JsHeap.newArray 0L)
                 JsObjectDef.data (JsHeap.nameLiteral "preferNonRaf") (JsHeap.bool false)
                 JsObjectDef.data (JsHeap.nameLiteral "nextId") (JsHeap.int 1L)
+                JsObjectDef.data (JsHeap.nameLiteral "nextSeq") (millisecondsValue 1L)
             ]
             |> JsObjectDef.value
 
@@ -127,35 +118,17 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                 JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.browserTimerState state |> ignore
                 state
 
-        and callbacks () =
-            JsHeap.get (timerState()) (JsHeap.nameLiteral "callbacks")
+        and records () =
+            JsHeap.get (timerState()) (JsHeap.nameLiteral "records")
 
-        and argLists () =
-            JsHeap.get (timerState()) (JsHeap.nameLiteral "argLists")
+        and regularHeap () =
+            JsHeap.get (timerState()) (JsHeap.nameLiteral "regularHeap")
 
-        and repeats () =
-            JsHeap.get (timerState()) (JsHeap.nameLiteral "repeats")
+        and rafHeap () =
+            JsHeap.get (timerState()) (JsHeap.nameLiteral "rafHeap")
 
-        and rafs () =
-            JsHeap.get (timerState()) (JsHeap.nameLiteral "rafs")
-
-        and idles () =
-            JsHeap.get (timerState()) (JsHeap.nameLiteral "idles")
-
-        and delays () =
-            JsHeap.get (timerState()) (JsHeap.nameLiteral "delays")
-
-        and times () =
-            JsHeap.get (timerState()) (JsHeap.nameLiteral "times")
-
-        and kinds () =
-            JsHeap.get (timerState()) (JsHeap.nameLiteral "kinds")
-
-        and activeIds () =
-            JsHeap.get (timerState()) (JsHeap.nameLiteral "activeIds")
-
-        and slots () =
-            JsHeap.get (timerState()) (JsHeap.nameLiteral "slots")
+        and browserHeap () =
+            JsHeap.get (timerState()) (JsHeap.nameLiteral "browserHeap")
 
         and nextTimerId () =
             let state = timerState()
@@ -166,145 +139,224 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
             JsHeap.set state (JsHeap.nameLiteral "nextId") (JsHeap.int next) |> ignore
             allocatedTimerId
 
+        and nextTimerSeq () =
+            let state = timerState()
+            let current = JsHeap.get state (JsHeap.nameLiteral "nextSeq")
+            let allocatedSeq = if JsHeap.kind current = JsHeap.ValueKind.number then milliseconds current else 1L
+            JsHeap.set state (JsHeap.nameLiteral "nextSeq") (millisecondsValue (allocatedSeq + 1L)) |> ignore
+            allocatedSeq
+
         and putById (map: JsHeap.Value) (timerId: int64) (value: JsHeap.Value) =
             JsHeap.setByValue map (JsHeap.int timerId) value |> ignore
 
         and getById (map: JsHeap.Value) (timerId: int64) =
             JsHeap.getByValue map (JsHeap.int timerId)
 
-        and stateNumber (name: JsHeap.Name) =
-            numberOrZero (JsHeap.get (timerState()) name)
+        and recId (recVal: JsHeap.Value) =
+            JsHeap.intValue (JsHeap.arrayGetIndex recVal 0L)
 
-        and setStateNumber (name: JsHeap.Name) (number: int64) =
-            JsHeap.set (timerState()) name (JsHeap.int number) |> ignore
+        and recFlags (recVal: JsHeap.Value) =
+            JsHeap.intValue (JsHeap.arrayGetIndex recVal 3L)
 
-        and stateTime (name: JsHeap.Name) =
-            milliseconds (JsHeap.get (timerState()) name)
+        and recKind (recVal: JsHeap.Value) =
+            JsHeap.intValue (JsHeap.arrayGetIndex recVal 4L)
 
-        and setStateTime (name: JsHeap.Name) (time: int64) =
-            JsHeap.set (timerState()) name (millisecondsValue time) |> ignore
+        and recDelay (recVal: JsHeap.Value) =
+            milliseconds (JsHeap.arrayGetIndex recVal 5L)
+
+        and recDue (recVal: JsHeap.Value) =
+            milliseconds (JsHeap.arrayGetIndex recVal 6L)
+
+        and recSeq (recVal: JsHeap.Value) =
+            milliseconds (JsHeap.arrayGetIndex recVal 7L)
+
+        and recHeapSlot (recVal: JsHeap.Value) =
+            JsHeap.intValue (JsHeap.arrayGetIndex recVal 8L)
+
+        and recHeapKind (recVal: JsHeap.Value) =
+            JsHeap.intValue (JsHeap.arrayGetIndex recVal 9L)
+
+        and heapKindFor (kind: int64) =
+            if kind = 1L then 1L
+            elif kind = 3L then 3L
+            else 0L
+
+        and heapForKind (heapKind: int64) =
+            if heapKind = 1L then rafHeap()
+            elif heapKind = 3L then browserHeap()
+            else regularHeap()
+
+        and makeRecord
+            (timerId: int64)
+            (cb: JsHeap.Value)
+            (args: JsHeap.Value)
+            (flags: int64)
+            (kind: int64)
+            (delay: int64)
+            (due: int64)
+            (seq: int64)
+            (heapKind: int64)
+            =
+            let recVal = JsHeap.newArray 10L
+            JsHeap.arraySet recVal 0L (JsHeap.int timerId) |> ignore
+            JsHeap.arraySet recVal 1L cb |> ignore
+            JsHeap.arraySet recVal 2L args |> ignore
+            JsHeap.arraySet recVal 3L (JsHeap.int flags) |> ignore
+            JsHeap.arraySet recVal 4L (JsHeap.int kind) |> ignore
+            JsHeap.arraySet recVal 5L (millisecondsValue delay) |> ignore
+            JsHeap.arraySet recVal 6L (millisecondsValue due) |> ignore
+            JsHeap.arraySet recVal 7L (millisecondsValue seq) |> ignore
+            JsHeap.arraySet recVal 8L (JsHeap.int -1L) |> ignore
+            JsHeap.arraySet recVal 9L (JsHeap.int heapKind) |> ignore
+            recVal
+
+        and recLess (a: JsHeap.Value) (b: JsHeap.Value) =
+            let da = recDue a
+            let db = recDue b
+            da < db || (da = db && recSeq a < recSeq b)
+
+        and heapSetSlot (heap: JsHeap.Value) (idx: int64) (recVal: JsHeap.Value) =
+            JsHeap.arraySet heap idx recVal |> ignore
+            JsHeap.arraySet recVal 8L (JsHeap.int idx) |> ignore
+
+        and siftUp (heap: JsHeap.Value) (startIdx: int64) (recVal: JsHeap.Value) =
+            let mutable idx = startIdx
+            let mutable keep = idx > 0L
+            while keep do
+                let parentIdx = (idx - 1L) / 2L
+                let parent = JsHeap.arrayGetIndex heap parentIdx
+                if recLess recVal parent then
+                    heapSetSlot heap idx parent
+                    idx <- parentIdx
+                    keep <- idx > 0L
+                else
+                    keep <- false
+            heapSetSlot heap idx recVal
+
+        and siftDown (heap: JsHeap.Value) (len: int64) (startIdx: int64) (recVal: JsHeap.Value) =
+            let mutable idx = startIdx
+            let mutable keep = true
+            while keep do
+                let left = idx * 2L + 1L
+                if left >= len then
+                    keep <- false
+                else
+                    let right = left + 1L
+                    let mutable bestIdx = left
+                    let mutable best = JsHeap.arrayGetIndex heap left
+                    if right < len then
+                        let rightRec = JsHeap.arrayGetIndex heap right
+                        if recLess rightRec best then
+                            bestIdx <- right
+                            best <- rightRec
+                    if recLess best recVal then
+                        heapSetSlot heap idx best
+                        idx <- bestIdx
+                    else
+                        keep <- false
+            heapSetSlot heap idx recVal
+
+        and heapInsert (heap: JsHeap.Value) (heapKind: int64) (recVal: JsHeap.Value) =
+            let idx = JsHeap.arrayLength heap
+            JsHeap.arrayPush heap recVal |> ignore
+            JsHeap.arraySet recVal 9L (JsHeap.int heapKind) |> ignore
+            siftUp heap idx recVal
+
+        and heapRemove (heap: JsHeap.Value) (recVal: JsHeap.Value) =
+            let idx = recHeapSlot recVal
+            let len = JsHeap.arrayLength heap
+            if idx >= 0L && idx < len then
+                let lastIdx = len - 1L
+                if idx <> lastIdx then
+                    let moved = JsHeap.arrayGetIndex heap lastIdx
+                    JsHeap.arraySet heap lastIdx (JsHeap.undefined()) |> ignore
+                    JsHeap.set heap (JsHeap.nameLiteral "length") (JsHeap.int lastIdx) |> ignore
+                    if recLess moved recVal then
+                        siftUp heap idx moved
+                    else
+                        siftDown heap lastIdx idx moved
+                else
+                    JsHeap.arraySet heap lastIdx (JsHeap.undefined()) |> ignore
+                    JsHeap.set heap (JsHeap.nameLiteral "length") (JsHeap.int lastIdx) |> ignore
+            JsHeap.arraySet recVal 8L (JsHeap.int -1L) |> ignore
+            JsHeap.arraySet recVal 9L (JsHeap.int -1L) |> ignore
+
+        and heapMinDue (heap: JsHeap.Value) =
+            if JsHeap.arrayLength heap > 0L then recDue (JsHeap.arrayGetIndex heap 0L)
+            else -1L
 
         and publishHints () =
-            let count = stateNumber (JsHeap.nameLiteral "count")
-            let anyDeadline = if count = 0L then -1L else stateTime (JsHeap.nameLiteral "minAny")
-            let browserDeadline = if count = 0L then -1L else stateTime (JsHeap.nameLiteral "minBrowserTask")
-            HostTimer.publishTimerHints count anyDeadline browserDeadline |> ignore
+            let reg = regularHeap()
+            let raf = rafHeap()
+            let brw = browserHeap()
+            let count = JsHeap.arrayLength reg + JsHeap.arrayLength raf + JsHeap.arrayLength brw
+            let regDue = heapMinDue reg
+            let rafDue = heapMinDue raf
+            let brwDue = heapMinDue brw
+            let mutable anyDeadline = regDue
+            if rafDue >= 0L && (anyDeadline < 0L || rafDue < anyDeadline) then anyDeadline <- rafDue
+            if brwDue >= 0L && (anyDeadline < 0L || brwDue < anyDeadline) then anyDeadline <- brwDue
+            HostTimer.publishTimerHints count anyDeadline brwDue |> ignore
 
-        and rescanMinima () =
-            let ids = activeIds()
-            let count = stateNumber (JsHeap.nameLiteral "count")
-            let mutable anyDeadline = -1L
-            let mutable browserDeadline = -1L
-            let mutable i = 0L
-            while i < count do
-                let id = JsHeap.intValue (JsHeap.arrayGetIndex ids i)
-                let deadline = milliseconds (getById (times()) id)
-                if anyDeadline < 0L || deadline < anyDeadline then anyDeadline <- deadline
-                if numberOrZero (getById (kinds()) id) = 3L &&
-                   (browserDeadline < 0L || deadline < browserDeadline) then
-                    browserDeadline <- deadline
-                i <- i + 1L
-            setStateTime (JsHeap.nameLiteral "minAny") anyDeadline
-            setStateTime (JsHeap.nameLiteral "minBrowserTask") browserDeadline
-
-        and addActiveTimer (id: int64) (deadline: int64) (kind: int64) =
-            let count = stateNumber (JsHeap.nameLiteral "count")
-            let ids = activeIds()
-            JsHeap.arrayPush ids (JsHeap.int id) |> ignore
-            putById (slots()) id (JsHeap.int count)
-            putById (times()) id (millisecondsValue deadline)
-            putById (kinds()) id (JsHeap.int kind)
-            setStateNumber (JsHeap.nameLiteral "count") (count + 1L)
-            let anyDeadline = stateTime (JsHeap.nameLiteral "minAny")
-            if anyDeadline < 0L || deadline < anyDeadline then
-                setStateTime (JsHeap.nameLiteral "minAny") deadline
-            let browserDeadline = stateTime (JsHeap.nameLiteral "minBrowserTask")
-            if kind = 3L && (browserDeadline < 0L || deadline < browserDeadline) then
-                setStateTime (JsHeap.nameLiteral "minBrowserTask") deadline
-            publishHints()
-
-        and updateActiveTimer (id: int64) (deadline: int64) (kind: int64) =
-            if not (isUndefined (getById (slots()) id)) then
-                let oldDeadline = milliseconds (getById (times()) id)
-                let oldKind = numberOrZero (getById (kinds()) id)
-                let oldAny = stateTime (JsHeap.nameLiteral "minAny")
-                let oldBrowser = stateTime (JsHeap.nameLiteral "minBrowserTask")
-                putById (times()) id (millisecondsValue deadline)
-                putById (kinds()) id (JsHeap.int kind)
-                if (oldDeadline = oldAny && deadline > oldDeadline) ||
-                   (oldKind = 3L && oldDeadline = oldBrowser &&
-                    (kind <> 3L || deadline > oldDeadline)) then
-                    rescanMinima()
+        and updateActiveTimer (recVal: JsHeap.Value) (deadline: int64) (kind: int64) =
+            let oldHeapKind = recHeapKind recVal
+            if oldHeapKind >= 0L then
+                let newHeapKind = heapKindFor kind
+                let seq = nextTimerSeq()
+                if oldHeapKind <> newHeapKind then
+                    heapRemove (heapForKind oldHeapKind) recVal
+                    JsHeap.arraySet recVal 4L (JsHeap.int kind) |> ignore
+                    JsHeap.arraySet recVal 6L (millisecondsValue deadline) |> ignore
+                    JsHeap.arraySet recVal 7L (millisecondsValue seq) |> ignore
+                    heapInsert (heapForKind newHeapKind) newHeapKind recVal
                 else
-                    if oldAny < 0L || deadline < oldAny then
-                        setStateTime (JsHeap.nameLiteral "minAny") deadline
-                    if kind = 3L && (oldBrowser < 0L || deadline < oldBrowser) then
-                        setStateTime (JsHeap.nameLiteral "minBrowserTask") deadline
+                    JsHeap.arraySet recVal 4L (JsHeap.int kind) |> ignore
+                    JsHeap.arraySet recVal 6L (millisecondsValue deadline) |> ignore
+                    JsHeap.arraySet recVal 7L (millisecondsValue seq) |> ignore
+                    let heap = heapForKind newHeapKind
+                    let slot = recHeapSlot recVal
+                    let len = JsHeap.arrayLength heap
+                    if slot > 0L && recLess recVal (JsHeap.arrayGetIndex heap ((slot - 1L) / 2L)) then
+                        siftUp heap slot recVal
+                    else
+                        siftDown heap len slot recVal
                 publishHints()
 
-        and removeActiveTimer (id: int64) =
-            let slotValue = getById (slots()) id
-            if not (isUndefined slotValue) then
-                let slot = JsHeap.intValue slotValue
-                let count = stateNumber (JsHeap.nameLiteral "count")
-                let lastSlot = count - 1L
-                let ids = activeIds()
-                let deadline = milliseconds (getById (times()) id)
-                let kind = numberOrZero (getById (kinds()) id)
-                if slot <> lastSlot then
-                    let movedId = JsHeap.intValue (JsHeap.arrayGetIndex ids lastSlot)
-                    JsHeap.arraySet ids slot (JsHeap.int movedId) |> ignore
-                    putById (slots()) movedId (JsHeap.int slot)
-                JsHeap.set ids (JsHeap.nameLiteral "length") (JsHeap.int lastSlot) |> ignore
-                putById (slots()) id (JsHeap.undefined())
-                putById (kinds()) id (JsHeap.undefined())
-                setStateNumber (JsHeap.nameLiteral "count") lastSlot
-                if lastSlot = 0L then
-                    setStateTime (JsHeap.nameLiteral "minAny") -1L
-                    setStateTime (JsHeap.nameLiteral "minBrowserTask") -1L
-                elif deadline = stateTime (JsHeap.nameLiteral "minAny") ||
-                     (kind = 3L && deadline = stateTime (JsHeap.nameLiteral "minBrowserTask")) then
-                    rescanMinima()
-                publishHints()
+        and dueRoot (heap: JsHeap.Value) (now: int64) =
+            if JsHeap.arrayLength heap > 0L then
+                let top = JsHeap.arrayGetIndex heap 0L
+                if recDue top <= now then top else JsHeap.undefined()
+            else
+                JsHeap.undefined()
+
+        and pickEarlierRec (a: JsHeap.Value) (b: JsHeap.Value) =
+            if isUndefined a then b
+            elif isUndefined b then a
+            elif recLess a b then a
+            else b
 
         and selectDueTimer (preferredKind: int64) (now: int64) =
             // -1 accepts any task; -2 accepts all task sources except rAF.
-            let minDeadline =
-                if preferredKind = 3L then stateTime (JsHeap.nameLiteral "minBrowserTask")
-                else stateTime (JsHeap.nameLiteral "minAny")
-            if minDeadline < 0L || minDeadline > now then
-                0L
-            else
-                let ids = activeIds()
-                let count = stateNumber (JsHeap.nameLiteral "count")
-                let cursor = stateNumber (JsHeap.nameLiteral "cursor")
-                let mutable earliest = -1L
-                let mutable firstId = 0L
-                let mutable afterCursor = 0L
-                let mutable i = 0L
-                while i < count do
-                    let id = JsHeap.intValue (JsHeap.arrayGetIndex ids i)
-                    let deadline = milliseconds (getById (times()) id)
-                    if deadline <= now &&
-                       (preferredKind = -1L ||
-                        (let kind = numberOrZero (getById (kinds()) id)
-                         if preferredKind = -2L then kind <> 1L else kind = preferredKind)) then
-                        if earliest < 0L || deadline < earliest then
-                            earliest <- deadline
-                            firstId <- id
-                            afterCursor <- if id > cursor then id else 0L
-                        elif deadline = earliest then
-                            if id < firstId then firstId <- id
-                            if id > cursor && (afterCursor = 0L || id < afterCursor) then
-                                afterCursor <- id
-                    i <- i + 1L
-                let selected = if afterCursor > 0L then afterCursor else firstId
-                if selected > 0L then setStateNumber (JsHeap.nameLiteral "cursor") selected
-                selected
+            let selected =
+                if preferredKind = 3L then dueRoot (browserHeap()) now
+                elif preferredKind = 1L then dueRoot (rafHeap()) now
+                elif preferredKind = -2L then
+                    pickEarlierRec (dueRoot (regularHeap()) now) (dueRoot (browserHeap()) now)
+                elif preferredKind = -1L then
+                    let first = pickEarlierRec (dueRoot (regularHeap()) now) (dueRoot (rafHeap()) now)
+                    pickEarlierRec first (dueRoot (browserHeap()) now)
+                else
+                    let candidate = dueRoot (regularHeap()) now
+                    if not (isUndefined candidate) && recKind candidate = preferredKind then candidate
+                    else JsHeap.undefined()
+            if isUndefined selected then 0L else recId selected
 
         and markBrowserTask (arrowThis: JsHeap.Value) (idValue: JsHeap.Value) =
             let id = numberOrZero idValue
-            if id > 0L then updateActiveTimer id (%clockExpr) 3L
+            if id > 0L then
+                let recVal = getById (records()) id
+                if JsHeap.kind recVal = JsHeap.ValueKind.array && recHeapKind recVal >= 0L then
+                    updateActiveTimer recVal (%clockExpr) 3L
             JsHeap.undefined()
 
         and argList5
@@ -329,14 +381,14 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
 
         and clearByNumericId (timerIdToClear: int64) =
             if timerIdToClear > 0L then
-                removeActiveTimer timerIdToClear
-                putById (callbacks()) timerIdToClear (JsHeap.undefined())
-                putById (argLists()) timerIdToClear (JsHeap.undefined())
-                putById (times()) timerIdToClear (JsHeap.undefined())
-                putById (repeats()) timerIdToClear (JsHeap.undefined())
-                putById (rafs()) timerIdToClear (JsHeap.undefined())
-                putById (idles()) timerIdToClear (JsHeap.undefined())
-                putById (delays()) timerIdToClear (JsHeap.undefined())
+                let map = records()
+                let recVal = getById map timerIdToClear
+                if JsHeap.kind recVal = JsHeap.ValueKind.array then
+                    let hk = recHeapKind recVal
+                    if hk >= 0L then
+                        heapRemove (heapForKind hk) recVal
+                        publishHints()
+                    putById map timerIdToClear (JsHeap.undefined())
             JsHeap.undefined()
 
         and clearById (arrowThis: JsHeap.Value) (idValue: JsHeap.Value) =
@@ -353,17 +405,20 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
             if not (isFunction cb) then JsHeap.int 0L
             else
                 let scheduledTimerId = nextTimerId()
+                let seq = nextTimerSeq()
                 let ms = if raf || idle then 0L else delayMs delayValue
                 let due = (%clockExpr) + ms
-                putById (callbacks()) scheduledTimerId cb
-                putById (argLists()) scheduledTimerId args
-                putById (repeats()) scheduledTimerId (JsHeap.bool repeat)
-                putById (rafs()) scheduledTimerId (JsHeap.bool raf)
-                putById (idles()) scheduledTimerId (JsHeap.bool idle)
-                putById (delays()) scheduledTimerId (millisecondsValue ms)
-                traceTimerCallbackRegistration scheduledTimerId cb
                 let timerKind = if raf then 1L elif idle then 2L else 0L
-                addActiveTimer scheduledTimerId due timerKind
+                let heapKind = heapKindFor timerKind
+                let flags =
+                    (if repeat then 1L else 0L)
+                    + (if raf then 2L else 0L)
+                    + (if idle then 4L else 0L)
+                let recVal = makeRecord scheduledTimerId cb args flags timerKind ms due seq heapKind
+                putById (records()) scheduledTimerId recVal
+                traceTimerCallbackRegistration scheduledTimerId cb
+                heapInsert (heapForKind heapKind) heapKind recVal
+                publishHints()
                 JsHeap.int scheduledTimerId
 
         and idleTimeRemaining (arrowThis: JsHeap.Value) =
@@ -457,63 +512,68 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                 deferCallbackMicrotasks headAtEnter tailAtEnter
 
         and runDueTimer (timerId: int64) =
-            let cb = getById (callbacks()) timerId
-            if isFunction cb then
-                let time = milliseconds (getById (times()) timerId)
-                let wait = time - (%clockExpr)
-                if wait <= 0L then
-                    let args = getById (argLists()) timerId
-                    let repeat = getById (repeats()) timerId = JsHeap.bool true
-                    let raf = getById (rafs()) timerId = JsHeap.bool true
-                    let idle = getById (idles()) timerId = JsHeap.bool true
-                    let timerKind = numberOrZero (getById (kinds()) timerId)
-                    let delay = milliseconds (getById (delays()) timerId)
-                    if repeat then
-                        let due = (%clockExpr) + delay
-                        updateActiveTimer timerId due timerKind
-                    else
-                        clearTimerEntry timerId
-                    let vmTurn = JsHeap.get (timerState()) (JsHeap.nameLiteral "__vmTurn") = JsHeap.bool true
-                    let headAtEnter =
-                        if vmTurn then HostTimer.microtaskHead() else HostTimer.microtaskEmpty()
-                    let tailAtEnter =
-                        if vmTurn then HostTimer.microtaskTail() else HostTimer.microtaskEmpty()
-                    HostTimer.callbackEnter timerId timerKind |> ignore
-                    if raf then
-                        JsHeap.call1Protected cb (JsHeap.globalThis()) (millisecondsValue (%clockExpr)) |> ignore
-                    elif idle then
-                        JsHeap.call1Protected cb (JsHeap.globalThis()) (idleDeadline()) |> ignore
-                    else
-                        let len = if usable args then JsHeap.arrayLength args else 0L
-                        if len <= 0L then
-                            JsHeap.call0Protected cb (JsHeap.globalThis()) |> ignore
-                        elif len = 1L then
-                            JsHeap.call1Protected cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) |> ignore
-                        elif len = 2L then
-                            JsHeap.call2Protected cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) |> ignore
-                        elif len = 3L then
-                            JsHeap.call3Protected cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) |> ignore
-                        elif len = 4L then
-                            JsHeap.call4Protected cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) |> ignore
+            let recVal = getById (records()) timerId
+            if JsHeap.kind recVal = JsHeap.ValueKind.array then
+                let cb = JsHeap.arrayGetIndex recVal 1L
+                if isFunction cb then
+                    let time = recDue recVal
+                    let wait = time - (%clockExpr)
+                    if wait <= 0L then
+                        let args = JsHeap.arrayGetIndex recVal 2L
+                        let flags = recFlags recVal
+                        let repeat = (flags &&& 1L) <> 0L
+                        let raf = (flags &&& 2L) <> 0L
+                        let idle = (flags &&& 4L) <> 0L
+                        let timerKind = recKind recVal
+                        let delay = recDelay recVal
+                        if repeat then
+                            let due = (%clockExpr) + delay
+                            updateActiveTimer recVal due timerKind
                         else
-                            JsHeap.call5Protected cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) (JsHeap.arrayGetIndex args 4L) |> ignore
-                    if JsHeap.hasException() then
-                        // The host edge may safepoint; keep the original thrown
-                        // value in this world's traced state until after leave.
-                        let state = timerState()
-                        let errorName = JsHeap.nameLiteral "pendingCallbackError"
-                        JsHeap.set state errorName (JsHeap.takeException()) |> ignore
-                        leaveTimerCallback timerId vmTurn headAtEnter tailAtEnter
-                        let error = JsHeap.get state errorName
-                        JsHeap.set state errorName (JsHeap.undefined()) |> ignore
-                        JsHeap.throwValue error |> ignore
+                            clearTimerEntry timerId
+                        let vmTurn = JsHeap.get (timerState()) (JsHeap.nameLiteral "__vmTurn") = JsHeap.bool true
+                        let headAtEnter =
+                            if vmTurn then HostTimer.microtaskHead() else HostTimer.microtaskEmpty()
+                        let tailAtEnter =
+                            if vmTurn then HostTimer.microtaskTail() else HostTimer.microtaskEmpty()
+                        HostTimer.callbackEnter timerId timerKind |> ignore
+                        if raf then
+                            JsHeap.call1Protected cb (JsHeap.globalThis()) (millisecondsValue (%clockExpr)) |> ignore
+                        elif idle then
+                            JsHeap.call1Protected cb (JsHeap.globalThis()) (idleDeadline()) |> ignore
+                        else
+                            let len = if usable args then JsHeap.arrayLength args else 0L
+                            if len <= 0L then
+                                JsHeap.call0Protected cb (JsHeap.globalThis()) |> ignore
+                            elif len = 1L then
+                                JsHeap.call1Protected cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) |> ignore
+                            elif len = 2L then
+                                JsHeap.call2Protected cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) |> ignore
+                            elif len = 3L then
+                                JsHeap.call3Protected cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) |> ignore
+                            elif len = 4L then
+                                JsHeap.call4Protected cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) |> ignore
+                            else
+                                JsHeap.call5Protected cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) (JsHeap.arrayGetIndex args 4L) |> ignore
+                        if JsHeap.hasException() then
+                            // The host edge may safepoint; keep the original thrown
+                            // value in this world's traced state until after leave.
+                            let state = timerState()
+                            let errorName = JsHeap.nameLiteral "pendingCallbackError"
+                            JsHeap.set state errorName (JsHeap.takeException()) |> ignore
+                            leaveTimerCallback timerId vmTurn headAtEnter tailAtEnter
+                            let error = JsHeap.get state errorName
+                            JsHeap.set state errorName (JsHeap.undefined()) |> ignore
+                            JsHeap.throwValue error |> ignore
+                        else
+                            leaveTimerCallback timerId vmTurn headAtEnter tailAtEnter
+                        1L + drainMicrotasksUnlessHostAsyncReady()
                     else
-                        leaveTimerCallback timerId vmTurn headAtEnter tailAtEnter
-                    1L + drainMicrotasksUnlessHostAsyncReady()
+                        0L
                 else
+                    clearTimerEntry timerId
                     0L
             else
-                clearTimerEntry timerId
                 0L
 
         and runFor (arrowThis: JsHeap.Value) (maxMsValue: JsHeap.Value) (preferredKindValue: JsHeap.Value) =
@@ -558,7 +618,8 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                             if id <= 0L then 0L
                             else
                                 if preferredKind < 0L then
-                                    let ranRaf = numberOrZero (getById (kinds()) id) = 1L
+                                    let recVal = getById (records()) id
+                                    let ranRaf = JsHeap.kind recVal = JsHeap.ValueKind.array && recKind recVal = 1L
                                     JsHeap.set (timerState()) (JsHeap.nameLiteral "preferNonRaf") (JsHeap.bool ranRaf) |> ignore
                                 runDueTimer id
                         ran <- ran + ranNow
