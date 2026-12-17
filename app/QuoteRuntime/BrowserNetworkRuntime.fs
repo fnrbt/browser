@@ -3302,7 +3302,7 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.null_()
                 else
                     JsHeap.setByValue (fetchPending()) (JsHeap.int id) (JsHeap.undefined()) |> ignore
-                    typeErrorText (JsHeap.stringLiteral "fetch commit failed")
+                    makeTypeError (JsHeap.stringLiteral "fetch commit failed")
 
         and hostChainByteArray (chainId: int64) =
             let chain = HostBuffer.ofInt chainId
@@ -3537,7 +3537,7 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                     if bodyChainId > 0L then HostFetch.releaseBodyChain (HostBuffer.ofInt bodyChainId) |> ignore
                     let reject = JsHeap.get entry (JsHeap.nameLiteral "reject")
                     if isFunction reject then
-                        JsHeap.call1 reject (JsHeap.undefined()) (typeErrorText (if usable payloadText then payloadText else JsHeap.stringLiteral "fetch failed")) |> ignore
+                        JsHeap.call1 reject (JsHeap.undefined()) (makeTypeError (if usable payloadText then payloadText else JsHeap.stringLiteral "fetch failed")) |> ignore
             JsHeap.undefined()
 
         and fetchEntrypoint (arrowThis: JsHeap.Value) (input: JsHeap.Value) (init: JsHeap.Value) =
@@ -3553,7 +3553,7 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.undefined()
                 construct1 promiseCtor (JsHeap.functionValue executor (JsHeap.nameLiteral "fetch.executor"))
             else
-                typeErrorText (JsHeap.stringLiteral "Promise is unavailable")
+                makeTypeError (JsHeap.stringLiteral "Promise is unavailable")
 
         let state = ensureFetchState()
         JsHeap.set state (JsHeap.nameLiteral "intrinsicResponse") (JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Response")) |> ignore
