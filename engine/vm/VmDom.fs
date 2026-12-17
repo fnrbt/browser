@@ -1062,7 +1062,7 @@ let finishInstall (ctx: Context) (table: JsValue) =
             cache.[text] <- value
             value
     let initArgs = JsInterop.newArray 4
-    let mutable inInit = false
+    let inInit = [| false |]
     let callInit (n: DomNode) =
         if initializedIds.Add n.id then
             let kind = nodeKind n
@@ -1091,9 +1091,9 @@ let finishInstall (ctx: Context) (table: JsValue) =
                     | ElementNode (tag, _, _, _) -> cachedString tagCache tag
                     | _ -> jsUndefined
                 else jsUndefined
-            let args = if inInit then JsInterop.newArray 4 else initArgs
-            let wasInInit = inInit
-            inInit <- true
+            let wasInInit = inInit.[0]
+            let args = if wasInInit then JsInterop.newArray 4 else initArgs
+            inInit.[0] <- true
             try
                 JsInterop.setIndex args 0 (jsNode n)
                 JsInterop.setIndex args 1 jsKind
@@ -1104,7 +1104,7 @@ let finishInstall (ctx: Context) (table: JsValue) =
                 if not wasInInit then
                     JsInterop.setIndex args 0 jsUndefined
                     JsInterop.setIndex args 3 jsUndefined
-                inInit <- wasInInit
+                inInit.[0] <- wasInInit
     let call fn argument =
         let args = JsInterop.newArray 1
         JsInterop.setIndex args 0 argument
