@@ -1698,10 +1698,13 @@ module private DocumentJs =
     /// A checkpoint belongs to the script that queued its jobs and finishes before we yield.
     /// True asks the host for another turn even if no new resource or timer wakes it.
     let drive (doc: VmDocument.Document) =
+        let startMs = DocumentRuntime.perfNowMs ()
         let mutable running = true
         let mutable backgroundRemaining = 4
         let mutable deferRemaining = 64
-        while running && backgroundRemaining > 0 && deferRemaining > 0 && not (invoke doc "navigationPending" (JsInterop.get (table doc) "emptyArguments") |> JsInterop.toBoolean) do
+        let mutable executed = 0
+        let mutable timeSliced = false
+        while running && not timeSliced && backgroundRemaining > 0 && deferRemaining > 0 && not (invoke doc "navigationPending" (JsInterop.get (table doc) "emptyArguments") |> JsInterop.toBoolean) do
             DocumentRuntime.install doc.Resources doc.Fonts
             let prevDeferredCount = doc.DeferredScripts.Count
             let step = VmDocument.advance doc
@@ -1725,12 +1728,15 @@ module private DocumentJs =
                     VmDocument.finishScript doc succeeded
                     microtaskCheckpoint doc
                 turnTrace doc "turn:advance"
+                executed <- executed + 1
+                if executed > 0 && (DocumentRuntime.perfNowMs () - startMs) >= 100.0 then
+                    timeSliced <- true
             | VmDocument.WaitingResource | VmDocument.ParsingComplete -> running <- false
         VmDocument.runPendingAutoplay doc (fun node ->
             let arguments = JsInterop.newArray 1
             JsInterop.setIndex arguments 0 (JsInterop.ofShared node)
             invoke doc "autoplayMedia" arguments |> ignore)
-        backgroundRemaining = 0 || deferRemaining = 0
+        backgroundRemaining = 0 || deferRemaining = 0 || timeSliced
 
     let turn (doc: VmDocument.Document) =
         turnTrace doc "turn:tasks"

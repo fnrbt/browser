@@ -186,8 +186,16 @@ let mutable private timerCallbackLastLeaveId = 0
 let mutable private timerCallbackLastElapsedMs = 0L
 let mutable private timerCallbackLongCount = 0
 let mutable private timerCallbackFetchYieldDeadlineMs = 0L
+let mutable private timerTurnSliceStartMs = -1L
+let mutable private timerTurnCallbackCount = 0
+let mutable private timerTurnYieldRequested = false
 let private timerCallbackNames = System.Collections.Generic.Dictionary<int, string>()
 let mutable private timerCallbackRegisterCount = 0L
+
+let private resetTimerTurnSlice () =
+    timerTurnSliceStartMs <- -1L
+    timerTurnCallbackCount <- 0
+    timerTurnYieldRequested <- false
 
 let private ticksToMs (ticks: int64) : int64 =
     if ticks <= 0L then 0L
@@ -299,6 +307,8 @@ let endExecutionClockScope () : unit =
                     hostTimerMinDeadline >= 0L
                 else false
             else false)
+    if pageClockExecutionDepth = 0 then
+        resetTimerTurnSlice()
     if shouldRearmWake then
         armManagedTimerWake()
 
@@ -318,6 +328,7 @@ let resetTimerCallbackTraceStats () =
     timerCallbackLastElapsedMs <- 0L
     timerCallbackLongCount <- 0
     timerCallbackFetchYieldDeadlineMs <- 0L
+    resetTimerTurnSlice()
     timerCallbackNames.Clear()
     timerCallbackRegisterCount <- 0L
 
@@ -375,9 +386,12 @@ let private vmTimerFetchYieldActive () =
 let private timerCallbackEnterFromJit (timerId: int64) (kind: int64) : int64 =
     let id = int timerId
     let timerKind = int kind
+    let nowTraceMs = rawTimerTraceNowMs()
+    if timerTurnSliceStartMs < 0L then
+        timerTurnSliceStartMs <- nowTraceMs
     activeTimerCallbackId <- id
     activeTimerCallbackKind <- timerKind
-    activeTimerCallbackStartMs <- rawTimerTraceNowMs()
+    activeTimerCallbackStartMs <- nowTraceMs
     timerCallbackEnterCount <- timerCallbackEnterCount + 1
     timerCallbackLastEnterId <- id
     if timerCallbackTraceEnabled() then
@@ -391,6 +405,9 @@ let private timerCallbackLeaveFromJit (timerId: int64) : int64 =
     timerCallbackLeaveCount <- timerCallbackLeaveCount + 1
     timerCallbackLastLeaveId <- id
     timerCallbackLastElapsedMs <- elapsed
+    timerTurnCallbackCount <- timerTurnCallbackCount + 1
+    if timerTurnCallbackCount > 0 && timerTurnSliceStartMs >= 0L && (nowTraceMs - timerTurnSliceStartMs) >= 100L then
+        timerTurnYieldRequested <- true
     if elapsed >= timerCallbackLongThresholdMs() then
         timerCallbackLongCount <- timerCallbackLongCount + 1
         if fetchTasks.Count > 0 || replayFetchTasks.Count > 0 || completedFetches.Count > 0 then
@@ -807,19 +824,61 @@ let resolveModuleSpecifier (importMap: Browser.ImportMap.ImportMap) (record: Bro
     | Ok url -> url
     | Error message -> failwith message
 
+type private ParsedModuleTemplate = {
+    RawSource: string
+    SourceLength: int
+    Source: Js.Lang.Ast.SourceType
+    Ast: Js.Lang.Ast.Stmt list
+    Imports: (string * Js.Lang.Ast.ImportClause) list
+    Exports: Map<string, string>
+    DefaultExport: Js.Lang.Ast.Expr option
+    ReExportFrom: (string * (string * string) list) list
+    ReExportStar: string list
+    HasTopLevelAwait: bool
+}
+
+type private CachedResolvedModule = {
+    RawSource: string
+    Module: Js.Compile.ModuleLoader.ResolvedModule
+}
+
+type private PreparedModuleGraph = {
+    CacheKey: struct (string * string * string * bool * string) option
+    CacheEntry: bool
+    MapText: string
+    Modules: Js.Compile.ModuleLoader.ResolvedModule list
+}
+
+type private ModuleTraversalFrame = {
+    Module: Js.Compile.ModuleLoader.ResolvedModule
+    mutable Edges: string list
+}
+
 type ModuleLoadState = private {
-    PreparedGraphs: Dictionary<int, string option * Js.Compile.ModuleLoader.ResolvedModule list>
+    PreparedGraphs: Dictionary<int, PreparedModuleGraph>
     PreparedEntries: Dictionary<int, nativeint>
-    CompiledEntries: Dictionary<string, nativeint>
+    CompiledEntries: Dictionary<struct (string * string * string * bool * string), nativeint>
     Sources: Dictionary<string, string>
+    ParsedImportMaps: Dictionary<string, Browser.ImportMap.ImportMap>
+    ParsedModules: Dictionary<struct (string * string), ParsedModuleTemplate>
+    ResolvedModuleCache: Dictionary<struct (string * string * string), CachedResolvedModule>
+    EffectiveExports: Dictionary<struct (string * string), Set<string>>
+    EvaluatedModules: HashSet<string>
+    ActiveEvaluations: Stack<int64 * string list ref>
     ResolvedModules: ResizeArray<Browser.ImportMap.ResolvedRecord>
 }
 
 let private freshModuleLoadState () =
     { PreparedGraphs = Dictionary()
       PreparedEntries = Dictionary()
-      CompiledEntries = Dictionary(StringComparer.Ordinal)
+      CompiledEntries = Dictionary()
       Sources = Dictionary(StringComparer.Ordinal)
+      ParsedImportMaps = Dictionary(StringComparer.Ordinal)
+      ParsedModules = Dictionary()
+      ResolvedModuleCache = Dictionary()
+      EffectiveExports = Dictionary()
+      EvaluatedModules = HashSet<string>(StringComparer.Ordinal)
+      ActiveEvaluations = Stack()
       ResolvedModules = ResizeArray() }
 
 let mutable private moduleLoadState = freshModuleLoadState ()
@@ -969,10 +1028,17 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
                     (text.Substring(first + 1, second - first - 1))
                     (text.Substring(second + 1, third - second - 1))
                     (text.Substring(third + 1))
+    let parseImportMap (mapText: string) =
+        match moduleLoadState.ParsedImportMaps.TryGetValue mapText with
+        | true, map -> map
+        | false, _ ->
+            match Browser.ImportMap.parse mapText "" with
+            | Ok map ->
+                moduleLoadState.ParsedImportMaps.[mapText] <- map
+                map
+            | Error error -> failwith error
     let resolver mapText =
-        match Browser.ImportMap.parse mapText "" with
-        | Ok map -> resolveModuleSpecifier map moduleLoadState.ResolvedModules.Add
-        | Error error -> failwith error
+        resolveModuleSpecifier (parseImportMap mapText) moduleLoadState.ResolvedModules.Add
     let fetchModule url =
         match moduleLoadState.Sources.TryGetValue url with
         | true, source -> source
@@ -980,24 +1046,267 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
             let source = fetchDocumentString url
             moduleLoadState.Sources.Add(url, source)
             source
-    let prepare token key resolve url baseUrl getSource =
+    let extractImports (stmts: Js.Lang.Ast.Stmt list) =
+        stmts |> List.choose (function
+            | Js.Lang.Ast.SImport(clause, path) -> Some (path, clause)
+            | _ -> None)
+    let extractExports (stmts: Js.Lang.Ast.Stmt list) =
+        let mutable exports = Map.empty
+        let mutable defaultExport = None
+        for s in stmts do
+            match s with
+            | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportNames names) ->
+                for (local, exported) in names do
+                    exports <- Map.add exported local exports
+            | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl decl) ->
+                match decl with
+                | Js.Lang.Ast.SFunction(name, _, _)
+                | Js.Lang.Ast.SAsyncFunction(name, _, _)
+                | Js.Lang.Ast.SGeneratorFunction(name, _, _)
+                | Js.Lang.Ast.SAsyncGeneratorFunction(name, _, _)
+                | Js.Lang.Ast.SVar(name, _)
+                | Js.Lang.Ast.SLet(name, _)
+                | Js.Lang.Ast.SConst(name, _) ->
+                    exports <- Map.add name name exports
+                | Js.Lang.Ast.SBlock inner | Js.Lang.Ast.SSeq inner ->
+                    let pending = Stack<Js.Lang.Ast.Stmt>(List.rev inner)
+                    while pending.Count > 0 do
+                        match pending.Pop() with
+                        | Js.Lang.Ast.SVar(name, _)
+                        | Js.Lang.Ast.SLet(name, _)
+                        | Js.Lang.Ast.SConst(name, _)
+                        | Js.Lang.Ast.SFunction(name, _, _) ->
+                            exports <- Map.add name name exports
+                        | Js.Lang.Ast.SSeq nested | Js.Lang.Ast.SIteratorGuard(nested, _) ->
+                            for x in List.rev nested do pending.Push x
+                        | _ -> ()
+                | _ -> ()
+            | Js.Lang.Ast.SExportDefault expr ->
+                defaultExport <- Some expr
+                exports <- Map.add "default" "default" exports
+            | _ -> ()
+        exports, defaultExport
+    let extractReExports (stmts: Js.Lang.Ast.Stmt list) =
+        let mutable reExportFrom = []
+        let mutable reExportStar = []
+        for s in stmts do
+            match s with
+            | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportFrom(names, path)) ->
+                reExportFrom <- (path, names) :: reExportFrom
+            | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportAllFrom path) ->
+                reExportStar <- path :: reExportStar
+            | _ -> ()
+        List.rev reExportFrom, List.rev reExportStar
+    let parseTemplate url importBase source =
+        let ast = Js.Lang.Parser.parseModuleWithImportBase url importBase source
+        let hasTopLevelAwait = Js.Lang.Parser.lastModuleHasTopLevelAwait
+        let exports, defaultExport = extractExports ast
+        let named, stars = extractReExports ast
+        { RawSource = source
+          SourceLength = source.Length
+          Source = Js.Lang.Ast.classifySource ast
+          Ast = ast
+          Imports = extractImports ast
+          Exports = exports
+          DefaultExport = defaultExport
+          ReExportFrom = named
+          ReExportStar = stars
+          HasTopLevelAwait = hasTopLevelAwait }
+    let makeStubModule (path: string) (exportNames: Set<string>) : Js.Compile.ModuleLoader.ResolvedModule =
+        { Path = path
+          SourceLength = 0
+          Source = Js.Lang.Ast.Module
+          Ast = [ Js.Lang.Ast.SSyntheticDecl("%stub", Js.Lang.Ast.EUndefined) ]
+          Imports = []
+          Exports = exportNames |> Seq.map (fun name -> name, "%stub") |> Map.ofSeq
+          DefaultExport = None
+          ReExportFrom = []
+          ReExportStar = []
+          HasTopLevelAwait = false }
+    let computeEffectiveExportSets (modules: Js.Compile.ModuleLoader.ResolvedModule list) : Set<string> array =
+        let moduleIndex = Dictionary<string, int>(StringComparer.Ordinal)
+        modules |> List.iteri (fun i m -> moduleIndex.[m.Path] <- i)
+        let ownPerMod =
+            modules
+            |> List.map (fun m ->
+                let mutable names = Set.empty
+                for KeyValue(exportedName, _) in m.Exports do
+                    names <- Set.add exportedName names
+                for _, reExports in m.ReExportFrom do
+                    for _, exportedName in reExports do
+                        names <- Set.add exportedName names
+                names)
+            |> Array.ofList
+        let exported = Array.copy ownPerMod
+        let starSources = Array.init modules.Length (fun _ -> Map.empty<string, string>)
+        let ambiguous = Array.init modules.Length (fun _ -> HashSet<string>(StringComparer.Ordinal))
+        let mutable changed = true
+        while changed do
+            changed <- false
+            for idx, m in modules |> List.indexed do
+                let explicit = ownPerMod.[idx]
+                let mutable names = exported.[idx]
+                let mutable sources = starSources.[idx]
+                let amb = ambiguous.[idx]
+                for depPath in m.ReExportStar do
+                    match moduleIndex.TryGetValue depPath with
+                    | true, depIdx ->
+                        for name in exported.[depIdx] do
+                            if name <> "default" && not (Set.contains name explicit) && not (amb.Contains name) then
+                                match Map.tryFind name sources with
+                                | None ->
+                                    sources <- Map.add name depPath sources
+                                    names <- Set.add name names
+                                    changed <- true
+                                | Some prevDep when prevDep = depPath -> ()
+                                | Some _ ->
+                                    sources <- Map.remove name sources
+                                    names <- Set.remove name names
+                                    amb.Add name |> ignore
+                                    changed <- true
+                    | false, _ -> ()
+                exported.[idx] <- names
+                starSources.[idx] <- sources
+        exported
+    let resolveCachedModule isCacheable mapText resolve url importBase source : Js.Compile.ModuleLoader.ResolvedModule =
+        let instantiate (tmpl: ParsedModuleTemplate) : Js.Compile.ModuleLoader.ResolvedModule =
+            let resolveEdge = resolve importBase
+            { Path = url
+              SourceLength = tmpl.SourceLength
+              Source = tmpl.Source
+              Ast = tmpl.Ast
+              Imports = tmpl.Imports |> List.map (fun (s, c) -> resolveEdge s, c)
+              Exports = tmpl.Exports
+              DefaultExport = tmpl.DefaultExport
+              ReExportFrom = tmpl.ReExportFrom |> List.map (fun (s, n) -> resolveEdge s, n)
+              ReExportStar = tmpl.ReExportStar |> List.map resolveEdge
+              HasTopLevelAwait = tmpl.HasTopLevelAwait }
+        if not isCacheable then
+            instantiate (parseTemplate url importBase source)
+        else
+            let resolvedKey = struct (url, importBase, mapText)
+            match moduleLoadState.ResolvedModuleCache.TryGetValue resolvedKey with
+            | true, cached when obj.ReferenceEquals(cached.RawSource, source) || cached.RawSource = source ->
+                cached.Module
+            | _ ->
+                let parseKey = struct (url, importBase)
+                let tmpl =
+                    match moduleLoadState.ParsedModules.TryGetValue parseKey with
+                    | true, cached when obj.ReferenceEquals(cached.RawSource, source) || cached.RawSource = source ->
+                        cached
+                    | _ ->
+                        let parsed = parseTemplate url importBase source
+                        moduleLoadState.ParsedModules.[parseKey] <- parsed
+                        parsed
+                let resolvedMod = instantiate tmpl
+                moduleLoadState.ResolvedModuleCache.[resolvedKey] <- { RawSource = source; Module = resolvedMod }
+                resolvedMod
+    let resolveCachedGraph cacheEntry mapText resolve entryUrl entryBaseUrl entrySource =
+        let visited = HashSet<string>(StringComparer.Ordinal)
+        let order = ResizeArray<Js.Compile.ModuleLoader.ResolvedModule>()
+        let stack = Stack<ModuleTraversalFrame>()
+        let tryStub path =
+            if moduleLoadState.EvaluatedModules.Contains path then
+                match moduleLoadState.EffectiveExports.TryGetValue(struct (path, mapText)) with
+                | true, exportNames -> Some (makeStubModule path exportNames)
+                | false, _ -> None
+            else None
+        let pushModule isEntry path importBase source =
+            visited.Add path |> ignore
+            match (if not isEntry || cacheEntry then tryStub path else None) with
+            | Some stub ->
+                stack.Push { Module = stub; Edges = [] }
+            | None ->
+                let m = resolveCachedModule (not isEntry || cacheEntry) mapText resolve path importBase source
+                let edges = (List.map fst m.Imports) @ (List.map fst m.ReExportFrom) @ m.ReExportStar
+                stack.Push { Module = m; Edges = edges }
+        pushModule true entryUrl entryBaseUrl entrySource
+        while stack.Count > 0 do
+            let frame = stack.Peek()
+            match frame.Edges with
+            | depPath :: rest ->
+                frame.Edges <- rest
+                if not (visited.Contains depPath) then
+                    match tryStub depPath with
+                    | Some stub ->
+                        visited.Add depPath |> ignore
+                        order.Add stub
+                    | None ->
+                        pushModule false depPath depPath (fetchModule depPath)
+            | [] ->
+                order.Add frame.Module
+                stack.Pop() |> ignore
+        let graph = List.ofSeq order
+        let effectiveSets = computeEffectiveExportSets graph
+        let lastIndex = graph.Length - 1
+        for i = 0 to lastIndex do
+            if i < lastIndex || cacheEntry then
+                moduleLoadState.EffectiveExports.[struct (graph.[i].Path, mapText)] <- effectiveSets.[i]
+        graph
+    let prepare token key mapText url baseUrl getSource =
         match key with
-        | Some url when moduleLoadState.CompiledEntries.ContainsKey url ->
-            moduleLoadState.PreparedEntries.Add(token, moduleLoadState.CompiledEntries.[url])
-        | _ ->
-            let graph = Js.Compile.ModuleLoader.resolveModulesFromUrl resolve url baseUrl (getSource ()) fetchModule
-            moduleLoadState.PreparedGraphs.Add(token, (key, graph))
+        | Some entryUrl ->
+            let cacheKey = struct (entryUrl, baseUrl, mapText, true, "")
+            match moduleLoadState.CompiledEntries.TryGetValue cacheKey with
+            | true, entry ->
+                moduleLoadState.PreparedEntries.Add(token, entry)
+            | false, _ ->
+                let graph = resolveCachedGraph true mapText (resolver mapText) entryUrl baseUrl (getSource ())
+                moduleLoadState.PreparedGraphs.Add(token, { CacheKey = Some cacheKey; CacheEntry = true; MapText = mapText; Modules = graph })
+        | None ->
+            let inlineSource = getSource ()
+            let cacheKey =
+                if inlineSource.Length <= 8192 then Some (struct (url, baseUrl, mapText, false, inlineSource))
+                else None
+            match cacheKey |> Option.bind (fun k ->
+                match moduleLoadState.CompiledEntries.TryGetValue k with
+                | true, entry -> Some entry
+                | false, _ -> None) with
+            | Some entry ->
+                moduleLoadState.PreparedEntries.Add(token, entry)
+            | None ->
+                let graph = resolveCachedGraph false mapText (resolver mapText) url baseUrl inlineSource
+                moduleLoadState.PreparedGraphs.Add(token, { CacheKey = cacheKey; CacheEntry = false; MapText = mapText; Modules = graph })
         Some token
+    let beginModuleExecution label () =
+        let timeoutToken = Js.Program.beginBaselineExecutionTimeout label
+        moduleLoadState.ActiveEvaluations.Push(timeoutToken, ref [])
+        timeoutToken
+    let endModuleExecution (timeoutToken: int64) =
+        try
+            if moduleLoadState.ActiveEvaluations.Count > 0 then
+                let _, candidatePaths = moduleLoadState.ActiveEvaluations.Pop()
+                if not (List.isEmpty candidatePaths.Value)
+                   && Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ExceptionValue) = 0L then
+                    for path in candidatePaths.Value do
+                        moduleLoadState.EvaluatedModules.Add path |> ignore
+        finally
+            Js.Program.endBaselineExecutionTimeout timeoutToken
     let compile token =
         match moduleLoadState.PreparedEntries.TryGetValue token with
         | true, entry ->
             moduleLoadState.PreparedEntries.Remove token |> ignore
             entry
         | false, _ ->
-            let key, graph = moduleLoadState.PreparedGraphs.[token]
+            let prepared = moduleLoadState.PreparedGraphs.[token]
             moduleLoadState.PreparedGraphs.Remove token |> ignore
-            let entry = Js.Program.compileModuleGraphEntryForNativeExecution jit key.IsSome graph
-            key |> Option.iter (fun url -> moduleLoadState.CompiledEntries.Add(url, entry))
+            let entry = Js.Program.compileModuleGraphEntryForNativeExecution jit prepared.CacheEntry prepared.Modules
+            prepared.CacheKey |> Option.iter (fun cacheKey -> moduleLoadState.CompiledEntries.[cacheKey] <- entry)
+            if moduleLoadState.ActiveEvaluations.Count > 0 then
+                let _, candidatePaths = moduleLoadState.ActiveEvaluations.Peek()
+                let lastIndex = prepared.Modules.Length - 1
+                let collected = ResizeArray<string>()
+                let mutable i = 0
+                let mutable keepCollecting = true
+                while i <= lastIndex && keepCollecting do
+                    let m = prepared.Modules.[i]
+                    if m.HasTopLevelAwait then
+                        keepCollecting <- false
+                    else
+                        if (i < lastIndex || prepared.CacheEntry) && not (moduleLoadState.EvaluatedModules.Contains m.Path) then
+                            collected.Add m.Path
+                        i <- i + 1
+                candidatePaths.Value <- List.ofSeq collected
             entry
     // Static request: URL, base URL, import map, then a one-character entry identity
     // marker ('1' for a URL entry, '0' for an anonymous inline entry) and source text.
@@ -1005,13 +1314,16 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
         (fun token ->
             readRequest token (fun url baseUrl mapText payload ->
                 let key = if payload.[0] = '1' then Some url else None
-                prepare token key (resolver mapText) url baseUrl (fun () ->
+                prepare token key mapText url baseUrl (fun () ->
                     let source = payload.Substring 1
-                    key |> Option.iter (fun url -> moduleLoadState.Sources.TryAdd(url, source) |> ignore)
-                    source)))
+                    match key with
+                    | Some entryUrl ->
+                        if moduleLoadState.Sources.TryAdd(entryUrl, source) then source
+                        else moduleLoadState.Sources.[entryUrl]
+                    | None -> source)))
         compile
-        (fun () -> Js.Program.beginBaselineExecutionTimeout "native-module-script")
-        Js.Program.endBaselineExecutionTimeout
+        (beginModuleExecution "native-module-script")
+        endModuleExecution
     // Dynamic request: current document base URL, import map, lexical source id, specifier.
     Js.Compile.Compile.registerDynamicModuleGraphProvider jit
         (fun token ->
@@ -1019,10 +1331,10 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
                 let resolve = resolver mapText
                 let sourceBase = Js.Runtime.FuncTable.sourceImportBase (Int32.Parse sourceId)
                 let url = resolve (if sourceBase = "" then pageBase else sourceBase) specifier
-                prepare token (Some url) resolve url url (fun () -> fetchModule url)))
+                prepare token (Some url) mapText url url (fun () -> fetchModule url)))
         compile
-        (fun () -> Js.Program.beginBaselineExecutionTimeout "native-dynamic-module")
-        Js.Program.endBaselineExecutionTimeout
+        (beginModuleExecution "native-dynamic-module")
+        endModuleExecution
 
 let private compileQuoteLangThunk
     (jit: Js.Asm.Jit.JitCompiler)
@@ -1532,6 +1844,7 @@ let restoreBridgeState (s: BridgeTabState) =
     replayFetchTasks <- s.ReplayFetchTasks
     readyFetchIds <- s.ReadyFetchIds
     timerCallbackFetchYieldDeadlineMs <- s.TimerFetchYieldDeadline
+    resetTimerTurnSlice()
     lock hostTimerLock (fun () ->
         hostTimerCount <- s.HostTimerCount
         hostTimerMinDeadline <- s.HostTimerMinDeadline
@@ -1652,6 +1965,7 @@ let private registerFetchAndXhrPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) :
 
 let private registerEventLoopPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.initEventLoopBoundary jit
+    resetTimerTurnSlice()
     lock hostTimerLock (fun () ->
         let nowTicks = System.Diagnostics.Stopwatch.GetTimestamp()
         hostTimerBaseTimestamp <- nowTicks
@@ -1895,32 +2209,37 @@ let private hasOverdueHostTimer () =
         hostTimerMinDeadline >= 0L && hostTimerMinDeadline <= hostNowMsLocked())
 
 let private hostAsyncReadyForRuntimeLoop () : bool =
-    checkCompletedFetches() |> ignore
-    if completedFetches.Count = 0
-       && nativeServices.IsNone
-       && replayInputs.IsNone
-       && fetchTasks.Count > 0
-       && (timerCallbackLastElapsedMs >= 50L || hasOverdueHostTimer()) then
-        let rawWait = System.Environment.GetEnvironmentVariable("JS_BRIDGE_ASYNC_READY_WAIT_MS")
-        let configuredWait =
-            match System.Int64.TryParse(rawWait) with
-            | true, value -> value
-            | _ -> 100L
-        let waitMs = int (max 0L (min 250L configuredWait))
-        if waitMs > 0 then
-            let pending =
-                fetchTasks.Values
-                |> Seq.map (fun task -> task :> System.Threading.Tasks.Task)
-                |> Seq.toArray
-            if pending.Length > 0 then
-                try System.Threading.Tasks.Task.WaitAny(pending, waitMs) |> ignore
-                with _ -> ()
-            checkCompletedFetches() |> ignore
-    completedFetches.Count > 0
-    || vmTimerFetchYieldActive()
-    || hasPendingWebSocketEvents()
-    || (nativeServices.IsNone && rtcSession.HasPendingEvents)
-    || not rtcEvents.IsEmpty
+    if timerTurnYieldRequested
+       || (timerTurnCallbackCount > 0 && timerTurnSliceStartMs >= 0L && (rawTimerTraceNowMs() - timerTurnSliceStartMs) >= 100L) then
+        timerTurnYieldRequested <- true
+        true
+    else
+        checkCompletedFetches() |> ignore
+        if completedFetches.Count = 0
+           && nativeServices.IsNone
+           && replayInputs.IsNone
+           && fetchTasks.Count > 0
+           && (timerCallbackLastElapsedMs >= 50L || hasOverdueHostTimer()) then
+            let rawWait = System.Environment.GetEnvironmentVariable("JS_BRIDGE_ASYNC_READY_WAIT_MS")
+            let configuredWait =
+                match System.Int64.TryParse(rawWait) with
+                | true, value -> value
+                | _ -> 100L
+            let waitMs = int (max 0L (min 250L configuredWait))
+            if waitMs > 0 then
+                let pending =
+                    fetchTasks.Values
+                    |> Seq.map (fun task -> task :> System.Threading.Tasks.Task)
+                    |> Seq.toArray
+                if pending.Length > 0 then
+                    try System.Threading.Tasks.Task.WaitAny(pending, waitMs) |> ignore
+                    with _ -> ()
+                checkCompletedFetches() |> ignore
+        completedFetches.Count > 0
+        || vmTimerFetchYieldActive()
+        || hasPendingWebSocketEvents()
+        || (nativeServices.IsNone && rtcSession.HasPendingEvents)
+        || not rtcEvents.IsEmpty
 
 do hostAsyncReadyProbe <- hostAsyncReadyForRuntimeLoop
 
@@ -1973,6 +2292,7 @@ let sweepRtcEventsToRing () : bool =
 
 /// Sweep all async completions into the Browser→JS ring buffer.
 let private sweepAsyncToRing () : bool =
+    resetTimerTurnSlice()
     match nativeServices with
     | Some services ->
         let drain() =
