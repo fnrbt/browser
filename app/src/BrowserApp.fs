@@ -1181,6 +1181,9 @@ let private readyVmView (state: BrowserState) (tab: TabState)
         if not ready then
             if not session.HasPendingWork && wakeDelay > 0 && wakeDelay <= 20 && clock.ElapsedMilliseconds < readyFrameLimitMs then
                 do! System.Threading.Tasks.Task.Delay(min 20 wakeDelay)
+            elif not frame.Ready && not session.HasPendingWork && wakeDelay > 20 && wakeDelay <= 50 && clock.ElapsedMilliseconds < readyFrameLimitMs then
+                let remaining = max 1L (readyFrameLimitMs - clock.ElapsedMilliseconds)
+                do! System.Threading.Tasks.Task.Delay(int (min (int64 wakeDelay) (min 50L remaining)))
             if frame.Ready then
                 // Frame was already ready; drain only a brief burst for immediate post-viewport
                 // callbacks without spinning on continuous rAF loops.
@@ -3519,8 +3522,7 @@ let run (argv: string array) longWasmTest coldWasm =
                 let mutable animRem = finiteAnimRemainingMs ()
                 while animRem > 0 && animSw.ElapsedMilliseconds < 2000L do
                     Threading.Thread.Sleep(min 50 (max 16 animRem))
-                    (getActiveTab state).VmFrameCurrent <- false
-                    ensureVmFrameAsync state width height |> waitFor
+                    pumpBrowseWaitOnce()
                     animRem <- finiteAnimRemainingMs ()
             logStage "wait"
             if traceBrowseTiming then

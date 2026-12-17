@@ -53,12 +53,12 @@ let unreadyPumpLongMinMs = 500L
 let unreadyPumpLongMaxMs = 2000L
 
 /// Coalescing pump window (ms) before paying for another unready FrameAsync.
-/// When the previous unready frame was slow (> 250ms) and pending work remains,
-/// allow longer burst coalescing (500..2000ms) so scripts/images/fonts settle
-/// without thrashing layout+paint; otherwise keep the window short (16..250ms).
+/// When pending work remains, allow longer burst coalescing (500..2000ms) so
+/// scripts/images/fonts settle without thrashing layout+paint even when an
+/// unready frame was fast; otherwise keep the window short (16..250ms).
 let unreadyFramePumpWindowMs (hasPendingWork: bool) (frameDurationMs: int64) : int64 =
     let duration = max 0L frameDurationMs
-    if hasPendingWork && duration > unreadyPumpSliceMaxMs then
+    if hasPendingWork then
         let doubled =
             if duration >= unreadyPumpLongMaxMs then unreadyPumpLongMaxMs
             else duration * 2L

@@ -1410,7 +1410,17 @@ type private AnimState = {
     mutable PlaybackRate: float
     mutable TimerId: JsValue option
     mutable FinishedPromise: (JsValue * JsValue * JsValue) option
+    mutable FinishDeadlinePerfMs: float option
+    mutable ScheduledTotalMs: float
 }
+
+let mutable private webAnimRemainingHook : unit -> float = fun () -> 0.0
+
+/// Remaining time (ms) of the longest active finite Web Animation (total duration <= 2000ms), or 0.0.
+let finiteAnimationRemainingMs () : float = webAnimRemainingHook ()
+
+/// Reset the module-level WAAPI hook when tearing down the document world.
+let detachWebAnimations () : unit = webAnimRemainingHook <- fun () -> 0.0
 
 /// Web Animations subset (`Animation`, `Element.prototype.animate`, `getAnimations`):
 /// drives lifecycle (`running` -> `finished`, or `idle` via `cancel()`), `onfinish` /
@@ -1421,6 +1431,16 @@ let private installWebAnimations (realm: Binding.Realm) (_ctx: VmDom.Context) =
     let activeByNode = System.Collections.Generic.Dictionary<int, ResizeArray<JsValue>>()
     let setTimeoutFn = JsInterop.get realm.Global "setTimeout"
     let clearTimeoutFn = JsInterop.get realm.Global "clearTimeout"
+    let emptyPerfArgs = JsInterop.newArray 0
+
+    let perfNowMs () : float =
+        let perf = JsInterop.get realm.Global "performance"
+        if JsInterop.isNullOrUndefined perf then 0.0
+        else
+            let nowFn = JsInterop.get perf "now"
+            if JsInterop.isCallable nowFn then
+                JsInterop.toNumber (JsInterop.invoke nowFn perf emptyPerfArgs)
+            else 0.0
 
     let animState this =
         match JsInterop.tryShared<AnimState> this with
@@ -1452,6 +1472,8 @@ let private installWebAnimations (realm: Binding.Realm) (_ctx: VmDom.Context) =
             Binding.callWith clearTimeoutFn realm.Global [ tid ] |> ignore
             s.TimerId <- None
         | None -> ()
+        s.FinishDeadlinePerfMs <- None
+        s.ScheduledTotalMs <- 0.0
 
     let createCapability () =
         let callbacks = JsInterop.newArray 2
@@ -1565,13 +1587,15 @@ let private installWebAnimations (realm: Binding.Realm) (_ctx: VmDom.Context) =
 
     let scheduleFinish (animObj: JsValue) (s: AnimState) =
         clearAnimTimer s
-        if finite s.Iterations && finite s.Duration && finite s.Delay then
-            let totalMs = max 0.0 (s.Delay + s.Duration * max 0.0 s.Iterations)
+        if finite s.Iterations && finite s.Duration && finite s.Delay && finite s.PlaybackRate && s.PlaybackRate > 0.0 then
+            let totalMs = max 0.0 (s.Delay + s.Duration * max 0.0 s.Iterations) / s.PlaybackRate
             let onDone = JsInterop.export0 "animationFinishTimer" 0 (fun _ _ ->
                 if s.PlayState = "running" then finishAnimation animObj s
                 JsInterop.undefined ())
             let tid = Binding.callWith setTimeoutFn realm.Global [ onDone; JsInterop.ofNumber totalMs ]
             s.TimerId <- Some tid
+            s.ScheduledTotalMs <- totalMs
+            s.FinishDeadlinePerfMs <- Some (perfNowMs () + totalMs)
 
     Binding.attribute realm animProto "id"
         (fun this -> JsInterop.ofString (animState this).Id)
@@ -1694,6 +1718,7 @@ let private installWebAnimations (realm: Binding.Realm) (_ctx: VmDom.Context) =
             Fill = fill; FinalStyles = finalStyles
             CurrentTime = Some 0.0; StartTime = Some 0.0; PlaybackRate = 1.0
             TimerId = None; FinishedPromise = None
+            FinishDeadlinePerfMs = None; ScheduledTotalMs = 0.0
         }
         let animObj = JsInterop.ofShared state
         Binding.setPrototype realm animObj animProto
@@ -1720,6 +1745,26 @@ let private installWebAnimations (realm: Binding.Realm) (_ctx: VmDom.Context) =
         let arr = JsInterop.newArray all.Count
         for i in 0 .. all.Count - 1 do JsInterop.setIndex arr i all.[i]
         arr)
+
+    webAnimRemainingHook <- fun () ->
+        if activeByNode.Count = 0 then 0.0
+        else
+            let now = perfNowMs ()
+            let mutable maxRem = 0.0
+            for KeyValue(_, list) in activeByNode do
+                for i in 0 .. list.Count - 1 do
+                    match JsInterop.tryShared<AnimState> list.[i] with
+                    | Some s when s.PlayState = "running"
+                                  && finite s.PlaybackRate && s.PlaybackRate > 0.0
+                                  && finite s.Duration && finite s.Iterations && finite s.Delay
+                                  && s.ScheduledTotalMs > 0.0 && s.ScheduledTotalMs <= 2000.0 ->
+                        match s.FinishDeadlinePerfMs with
+                        | Some deadline ->
+                            let rem = deadline - now
+                            if rem > maxRem then maxRem <- rem
+                        | None -> ()
+                    | _ -> ()
+            maxRem
 
 /// Missing WebIDL reflected prototype descriptors, `Navigator`, `dataset` on HTML/SVG,
 /// and `XMLHttpRequest.prototype` accessors expected by DOM wrappers such as airgap.js.

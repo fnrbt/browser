@@ -784,10 +784,12 @@ module private DocumentRuntime =
                      && not doc.ResourcesDirty ->
                 Some (prevW, prevH, prevBg)
             | _ -> None
+        let waapiRem = Browser.DomBindings.Install.finiteAnimationRemainingMs ()
         match unchangedHit with
         | Some (cw, ch, bg) ->
             mark 3
-            cw, ch, bg, [], true, 0
+            let animRemInt = if waapiRem > 0.0 then int (ceil waapiRem) else 0
+            cw, ch, bg, [], true, animRemInt
         | None ->
             let html, body = canvasBox root
             // CSS 2.1 §14.2: a root with no background (a transparent colour is none) takes the
@@ -814,7 +816,8 @@ module private DocumentRuntime =
                 | None -> []
             let w, h = extent root
             let totalW, totalH = max width w, max height h
-            let animOverrides, hasDynamicAnim, finiteAnimRemainingMs = buildCssAnimationOverrides doc root width height totalW totalH scrollX scrollY
+            let animOverrides, hasDynamicAnim, cssAnimRemainingMs = buildCssAnimationOverrides doc root width height totalW totalH scrollX scrollY
+            let finiteAnimRemainingMs = max cssAnimRemainingMs waapiRem
             // The persistent selection and DOM live in the traced document root.
             // Paint's legacy globals are borrowed only for this synchronous call.
             let oldSelection = Browser.Selection.currentSelection
@@ -1672,7 +1675,12 @@ module private DocumentJs =
 
     let checkpoint doc =
         let requests = runPhase "checkpoint:prepareImages" (fun () -> prepareImageRequests doc)
-        if not requests.IsEmpty then runPhase "checkpoint:settleImages" (fun () -> settleImageRequests doc requests true)
+        if not requests.IsEmpty then
+            runPhase "checkpoint:settleImages" (fun () -> settleImageRequests doc requests true)
+        elif ResourceStore.hasPending doc.Resources || Browser.Fonts.hasPending doc.Fonts then
+            runPhase "checkpoint:settleResources" (fun () ->
+                DocumentRuntime.install doc.Resources doc.Fonts
+                DocumentRuntime.settle doc)
         runPhase "checkpoint:pollMedia" (fun () -> pollMedia doc)
         runPhase "checkpoint:pollFonts" (fun () -> VmDocument.pollOutstandingWebFonts doc)
         runPhase "checkpoint:resourceEvents" (fun () -> drainResourceEvents doc)
@@ -1699,6 +1707,7 @@ module private DocumentJs =
     /// True asks the host for another turn even if no new resource or timer wakes it.
     let drive (doc: VmDocument.Document) =
         let startMs = DocumentRuntime.perfNowMs ()
+        let startWallMs = Browser.DomBindings.Files.now ()
         let mutable running = true
         let mutable backgroundRemaining = 4
         let mutable deferRemaining = 64
@@ -1729,7 +1738,9 @@ module private DocumentJs =
                     microtaskCheckpoint doc
                 turnTrace doc "turn:advance"
                 executed <- executed + 1
-                if executed > 0 && (DocumentRuntime.perfNowMs () - startMs) >= 100.0 then
+                let elapsedPerfMs = DocumentRuntime.perfNowMs () - startMs
+                let elapsedWallMs = float (Browser.DomBindings.Files.now () - startWallMs)
+                if executed > 0 && max elapsedPerfMs elapsedWallMs >= 100.0 then
                     timeSliced <- true
             | VmDocument.WaitingResource | VmDocument.ParsingComplete -> running <- false
         VmDocument.runPendingAutoplay doc (fun node ->
@@ -1882,6 +1893,7 @@ module private DocumentJs =
             | None -> ()
         finally
             DocumentRuntime.resetPaintCache ()
+            Browser.DomBindings.Install.detachWebAnimations ()
             Browser.DomBindings.FontLoading.detach ()
             VmDom.detach (context doc)
             VmDocument.dispose doc
