@@ -1021,12 +1021,19 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
             | Some path -> emit (Rbt.Renderer.Cmd.FillPath(path, R.Solid color, R.NonZero))
             | None ->
               let font = Browser.FontCache.fontData face |> Option.defaultWith getFont
+              let m = currentLinearTransform scopes
+              // Snap glyph baselines to the device pixel row under 1:1 axis-aligned transforms so
+              // horizontal strokes (e.g. bold cap crossbars) do not split across fractional scanlines.
+              let snapY =
+                  fontSize >= 4.0 && fontSize <= 48.0
+                  && m.M11 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0 && m.M22 = 1.0
               let glyphs =
                   [| for i in 0 .. glyphIds.Length - 1 do
                       let (gx, gy) = positions.[i]
+                      let y = if snapY then System.Math.Round(gy + m.DY, System.MidpointRounding.AwayFromZero) - m.DY else gy
                       yield { Rbt.Renderer.Text.GlyphId = int glyphIds.[i]
                               Rbt.Renderer.Text.X = gx
-                              Rbt.Renderer.Text.Y = gy
+                              Rbt.Renderer.Text.Y = y
                               Rbt.Renderer.Text.XAdv = 0.0 } |]
               let run : Rbt.Renderer.Text.GlyphRun = {
                   Font = font
