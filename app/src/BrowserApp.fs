@@ -1104,11 +1104,15 @@ let private queueVmFrame (state: BrowserState) (tab: TabState) (width: int) (hei
     let zoom = state.ZoomLevel
     let scrollX, scrollY = tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
     let view = width, height, zoom, scrollX, scrollY
-    owner.Enqueue(
+    owner.EnqueueCoalesced(
+        "frame",
+        true,
         (fun session -> session.FrameAsync(float width / zoom, float height / zoom, zoom,
                                            scrollX / zoom, scrollY / zoom)),
         (fun frame ->
             commitVmFrame state tab generation view frame
+            if tab.VmGeneration = generation then after frame),
+        onSuperseded = (fun frame ->
             if tab.VmGeneration = generation then after frame))
 
 /// How long a document may take to produce its ready frame (30 s; BROWSER_DOCUMENT_TIMEOUT_S
@@ -1195,7 +1199,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
     | Some owner ->
         match owner.Ownership with
         | App.EngineDocumentCoordinator.Opening
-        | App.EngineDocumentCoordinator.Live _ when not tab.VmFramePending ->
+        | App.EngineDocumentCoordinator.Live _ when not tab.VmFramePending || owner.HasQueuedTail("frame") ->
             tab.ContentDirty <- false
             tab.VmFramePending <- true
             queueVmFrame state tab width height (fun _ -> tab.VmFramePending <- false) |> ignore
@@ -1241,20 +1245,24 @@ let private pumpVmTabAsync (state: BrowserState) (tab: TabState) : System.Thread
     | Some owner ->
         let generation = tab.VmGeneration
         tab.VmFrameCurrent <- false
+        tab.VmPumpPending <- true
         // A turn is followed by a frame. For the tab on screen it comes in the same call, at the
         // view of the moment the turn was queued; a view that changed since asks for another.
         let width, height, zoom = state.Width, vmViewportHeight state, state.ZoomLevel
         let scrollX, scrollY = tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
         let view = width, height, zoom, scrollX, scrollY
         let withFrame = isActiveTab state tab
-        owner.Enqueue((fun session -> task {
-            if withFrame then
-                let! frame = session.PumpFrameAsync(float width / zoom, float height / zoom, zoom, scrollX / zoom, scrollY / zoom)
-                return Some frame
-            else
-                do! session.PumpAsync()
-                return None
-        }),
+        owner.EnqueueCoalesced(
+            "pump",
+            true,
+            (fun session -> task {
+                if withFrame then
+                    let! frame = session.PumpFrameAsync(float width / zoom, float height / zoom, zoom, scrollX / zoom, scrollY / zoom)
+                    return Some frame
+                else
+                    do! session.PumpAsync()
+                    return None
+            }),
             (fun frame ->
                 if tab.VmGeneration = generation then
                     tab.VmPumpPending <- false
@@ -1264,10 +1272,13 @@ let private pumpVmTabAsync (state: BrowserState) (tab: TabState) : System.Thread
                     | None ->
                         vmSession tab |> Option.iter (processVmWindowCommands state tab)
                         tab.ContentDirty <- true
-                    state.WakeDriver())) :> System.Threading.Tasks.Task
+                    state.WakeDriver()),
+            onSuperseded = (fun _ ->
+                if tab.VmGeneration = generation then
+                    tab.VmPumpPending <- false)) :> System.Threading.Tasks.Task
 
 /// Drain every tab, including background tabs, on the driver thread.
-let private drainVmCompletions (state: BrowserState) =
+let private drainVmCompletionsCore (allowAutoPump: bool) (state: BrowserState) =
     let mutable action = Unchecked.defaultof<unit -> unit>
     while state.DriverCompletions.TryDequeue(&action) do action()
     for KeyValue(_, tab) in state.Tabs do
@@ -1276,34 +1287,37 @@ let private drainVmCompletions (state: BrowserState) =
         | Some owner ->
             owner.Drain()
             vmSession tab |> Option.iter (collectVmDiagnostics state tab)
-            match vmSession tab with
-            | Some session when measurementInputs.IsNone ->
-                let now = Environment.TickCount64
-                let nextDelay =
-                    let timerDelay = session.NextWakeDelayMs
-                    let animRem = session.FiniteAnimationRemainingMs
-                    if animRem > 0 then
-                        let animDelay = min 16 animRem
-                        if timerDelay >= 0 then min timerDelay animDelay else animDelay
-                    else timerDelay
-                if tab.VmWakeAt = Int64.MaxValue && nextDelay >= 0 then
-                    let delay = nextDelay
-                    tab.VmWakeAt <- now + int64 delay
-                    let timer =
-                        match tab.VmWakeTimer with
-                        | Some timer -> timer
-                        | None ->
-                            let timer = new System.Threading.Timer(
-                                            System.Threading.TimerCallback(fun _ -> state.WakeDriver()),
-                                            null, System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite)
-                            tab.VmWakeTimer <- Some timer
-                            timer
-                    timer.Change(delay, System.Threading.Timeout.Infinite) |> ignore
-                let ready = owner.TakeWork() || session.HasPendingWork || now >= tab.VmWakeAt
-                if ready && not tab.VmPumpPending && not owner.IsBusy then
-                    tab.VmPumpPending <- true
-                    pumpVmTabAsync state tab |> ignore
-            | _ -> ()
+            if allowAutoPump then
+                match vmSession tab with
+                | Some session when measurementInputs.IsNone ->
+                    let now = Environment.TickCount64
+                    let nextDelay =
+                        let timerDelay = session.NextWakeDelayMs
+                        let animRem = session.FiniteAnimationRemainingMs
+                        if animRem > 0 then
+                            let animDelay = min 16 animRem
+                            if timerDelay >= 0 then min timerDelay animDelay else animDelay
+                        else timerDelay
+                    if tab.VmWakeAt = Int64.MaxValue && nextDelay >= 0 then
+                        let delay = nextDelay
+                        tab.VmWakeAt <- now + int64 delay
+                        let timer =
+                            match tab.VmWakeTimer with
+                            | Some timer -> timer
+                            | None ->
+                                let timer = new System.Threading.Timer(
+                                                System.Threading.TimerCallback(fun _ -> state.WakeDriver()),
+                                                null, System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite)
+                                tab.VmWakeTimer <- Some timer
+                                timer
+                        timer.Change(delay, System.Threading.Timeout.Infinite) |> ignore
+                    let ready = owner.TakeWork() || session.HasPendingWork || now >= tab.VmWakeAt
+                    if ready && not tab.VmPumpPending && not owner.IsBusy then
+                        tab.VmPumpPending <- true
+                        pumpVmTabAsync state tab |> ignore
+                | _ -> ()
+
+let private drainVmCompletions (state: BrowserState) = drainVmCompletionsCore true state
 
 let private pumpVmAsync (state: BrowserState) = pumpVmTabAsync state (getActiveTab state)
 
@@ -1342,7 +1356,7 @@ let private ensureVmFrameAsync (state: BrowserState) width height : System.Threa
             // A change that arrives while this frame is running marks it dirty again.
             tab.ContentDirty <- false
             let mutable view = width, height, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
-            let pending = owner.Enqueue((fun session -> task {
+            let pending = owner.EnqueueCoalesced("ensure-frame", false, (fun session -> task {
                 let mutable current = false
                 while not current do
                     // The operation just before this one may have brought the frame back with it
@@ -3082,12 +3096,12 @@ let run (argv: string array) longWasmTest coldWasm =
             work.ContinueWith((fun (_: Threading.Tasks.Task) -> wake.Set() |> ignore),
                               Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
             while not work.IsCompleted do
-                drainVmCompletions state
+                drainVmCompletionsCore false state
                 if elapsed.Elapsed > TimeSpan.FromMilliseconds(float (max 120000L (readyFrameLimitMs * 2L))) then
                     raise (TimeoutException("Headless document operation did not complete"))
                 if not work.IsCompleted && state.DriverCompletions.IsEmpty then wake.WaitOne(50) |> ignore
             work.GetAwaiter().GetResult()
-            drainVmCompletions state
+            drainVmCompletionsCore false state
         let afterUi (work: Threading.Tasks.Task) (action: unit -> 'T) =
             let result = Threading.Tasks.TaskCompletionSource<'T>(Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
             work.ContinueWith(Action<Threading.Tasks.Task>(fun completed ->
@@ -3216,10 +3230,50 @@ let run (argv: string array) longWasmTest coldWasm =
             let waitSoonTimerMs =
                 App.BrowseWaitPolicy.parseSoonTimerMs (
                     System.Environment.GetEnvironmentVariable("BROWSER_WAIT_SOON_TIMER_MS") |> Option.ofObj)
+            let pumpVmBurstForWaitAsync () =
+                let tab = getActiveTab state
+                match tab.VmDocument with
+                | None -> Threading.Tasks.Task.CompletedTask
+                | Some owner ->
+                    let generation = tab.VmGeneration
+                    tab.VmFrameCurrent <- false
+                    tab.VmPumpPending <- true
+                    let zoom = state.ZoomLevel
+                    let scrollX, scrollY = tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
+                    let view = width, height, zoom, scrollX, scrollY
+                    owner.EnqueueCoalesced(
+                        "pump",
+                        true,
+                        (fun session -> task {
+                            if session.HasPendingWork then
+                                do! session.PumpBurstAsync(32, 100)
+                                do! owner.OnDriverAsync(fun () ->
+                                    if tab.VmGeneration = generation then processVmWindowCommands state tab session)
+                                if tab.VmGeneration = generation then
+                                    let! frame = session.FrameAsync(float width / zoom, float height / zoom, zoom, scrollX / zoom, scrollY / zoom)
+                                    return Some frame
+                                else
+                                    return None
+                            else
+                                let! frame = session.PumpFrameAsync(float width / zoom, float height / zoom, zoom, scrollX / zoom, scrollY / zoom)
+                                return Some frame
+                        }),
+                        (fun frame ->
+                            if tab.VmGeneration = generation then
+                                tab.VmPumpPending <- false
+                                tab.VmWakeAt <- Int64.MaxValue
+                                match frame with
+                                | Some frame -> commitFoldedVmFrame state tab generation view frame
+                                | None -> ()
+                                state.WakeDriver()),
+                        onSuperseded = (fun _ ->
+                            if tab.VmGeneration = generation then
+                                tab.VmPumpPending <- false)) :> Threading.Tasks.Task
+
             let pumpBrowseWaitOnce () =
                 if traceBrowseTiming then
                     let psw = System.Diagnostics.Stopwatch.StartNew()
-                    pumpVmAsync state |> waitFor
+                    pumpVmBurstForWaitAsync () |> waitFor
                     let pumpMs = psw.ElapsedMilliseconds
                     let fsw = System.Diagnostics.Stopwatch.StartNew()
                     ensureVmFrameAsync state width height |> waitFor
@@ -3227,7 +3281,7 @@ let run (argv: string array) longWasmTest coldWasm =
                     if pumpMs > 50L || frameMs > 50L then
                         eprintfn "[browse-timing] wait.pump=%dms wait.frame=%dms" pumpMs frameMs
                 else
-                    pumpVmAsync state |> waitFor
+                    pumpVmBurstForWaitAsync () |> waitFor
                     ensureVmFrameAsync state width height |> waitFor
 
             let videoFrameReady () = vmSession (getActiveTab state) |> Option.exists (fun session -> session.HasVideoFrame)
@@ -3260,16 +3314,41 @@ let run (argv: string array) longWasmTest coldWasm =
                         | true, value -> max 0 value
                         | _ -> 8
                 let sw = System.Diagnostics.Stopwatch.StartNew()
+                let mutable nextWakeCheckAtMs = 0L
                 while sw.ElapsedMilliseconds < int64 waitMs do
-                    pumpBrowseWaitOnce() |> ignore
+                    drainVmCompletionsCore false state
+                    let tab = getActiveTab state
+                    let ownerBusy = tab.VmDocument |> Option.exists (fun owner -> owner.IsBusy)
+                    let shouldPump =
+                        match vmSession tab, tab.VmDocument with
+                        | Some session, Some owner ->
+                            session.HasPendingWork
+                            || owner.TakeWork()
+                            || not tab.VmFrameCurrent
+                            || tab.ContentDirty
+                            || ownerBusy
+                            || (session.NextWakeDelayMs >= 0 && sw.ElapsedMilliseconds >= nextWakeCheckAtMs)
+                        | _ -> true
+                    if shouldPump then
+                        pumpBrowseWaitOnce() |> ignore
+                        nextWakeCheckAtMs <-
+                            match vmSession (getActiveTab state) with
+                            | Some session when session.NextWakeDelayMs > 0 ->
+                                sw.ElapsedMilliseconds + int64 session.NextWakeDelayMs
+                            | _ -> sw.ElapsedMilliseconds
                     let remainingMs = int (max 0L (int64 waitMs - sw.ElapsedMilliseconds))
                     let delay =
                         match vmSession (getActiveTab state) with
                         | Some session when session.HasPendingWork -> 0
-                        | Some session when session.NextWakeDelayMs >= 0 -> min remainingMs (min 10 session.NextWakeDelayMs)
-                        | _ -> min remainingMs 10
-                    if delay > 0 then Threading.Thread.Sleep(delay)
-                let mutable settleTicks = 0
+                        | Some session when session.NextWakeDelayMs = 0 -> 0
+                        | Some session when session.NextWakeDelayMs > 0 ->
+                            let dueInMs = max 0 (int (nextWakeCheckAtMs - sw.ElapsedMilliseconds))
+                            min remainingMs (min 25 dueInMs)
+                        | _ -> min remainingMs 25
+                    if delay > 0 then wake.WaitOne(delay) |> ignore
+                let mutable idleSettleTicks = 0
+                let mutable activeSettleTicks = 0
+                let maxActiveSettleTicks = if waitSettleTicks = 0 then 0 else max waitSettleTicks 256
                 let remainingWaitMs () = max 0L (int64 waitMs - sw.ElapsedMilliseconds)
                 let hasSettleWork () =
                     match vmSession (getActiveTab state) with
@@ -3281,7 +3360,7 @@ let run (argv: string array) longWasmTest coldWasm =
                     match vmSession (getActiveTab state) with
                     | Some session when not session.HasPendingWork ->
                         let sleepMs = App.BrowseWaitPolicy.soonTimerSleepMs waitSoonTimerMs hasExplicitWait (remainingWaitMs ()) session.NextWakeDelayMs
-                        if sleepMs > 0 then Threading.Thread.Sleep(sleepMs)
+                        if sleepMs > 0 then wake.WaitOne(sleepMs) |> ignore
                     | _ -> ()
                 let hasActiveWork () =
                     match vmSession (getActiveTab state) with
@@ -3289,12 +3368,23 @@ let run (argv: string array) longWasmTest coldWasm =
                     | None -> false
                 let settleSw = System.Diagnostics.Stopwatch.StartNew()
                 let idleSettleLimitMs = max 2000L (int64 waitMs)
-                let activeSettleLimitMs = max 10000L (int64 waitMs)
-                while settleTicks < waitSettleTicks
-                      && ((hasActiveWork() && settleSw.ElapsedMilliseconds < activeSettleLimitMs)
-                          || (not (hasActiveWork()) && settleSw.ElapsedMilliseconds < idleSettleLimitMs && hasSettleWork())) do
+                let activeSettleLimitMs =
+                    match System.Environment.GetEnvironmentVariable("BROWSER_ACTIVE_SETTLE_MS") with
+                    | null | "" ->
+                        if hasExplicitWait then
+                            max 20000L (min (max readyFrameLimitMs (int64 waitMs)) (int64 waitMs * 2L))
+                        else
+                            max 10000L (int64 waitMs)
+                    | raw ->
+                        match System.Int64.TryParse(raw) with
+                        | true, value when value > 0L -> value
+                        | _ -> max 20000L (int64 waitMs)
+                while (hasActiveWork() && activeSettleTicks < maxActiveSettleTicks && settleSw.ElapsedMilliseconds < activeSettleLimitMs)
+                      || (not (hasActiveWork()) && idleSettleTicks < waitSettleTicks && settleSw.ElapsedMilliseconds < idleSettleLimitMs && hasSettleWork()) do
+                    let wasActive = hasActiveWork()
                     pumpBrowseWaitOnce()
-                    settleTicks <- settleTicks + 1
+                    if wasActive then activeSettleTicks <- activeSettleTicks + 1
+                    else idleSettleTicks <- idleSettleTicks + 1
                     sleepForSoonTimer()
                 let finiteAnimRemainingMs () =
                     match vmSession (getActiveTab state) with

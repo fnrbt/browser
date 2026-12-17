@@ -14614,6 +14614,57 @@ let testBatch51SrcSetAndWaitTimer () =
         sprintf "srcSet=%b parse=%b expired=%b budget=%b nonWait=%b" srcSetOk parseOk explicitExpiredOk explicitBudgetOk nonWaitOk
     )
 
+let testBatch52HostSpeedAndCompat () =
+    test "Batch 52: browse wait policy bounds and font cache delivery invariants" (fun () ->
+        // 1. ProPublica 1500ms promo timer must not be pulled ahead when --wait is 1000ms or omitted,
+        //    and must settle naturally once due (delay = 0) or within an explicit remaining window.
+        let propublicaExpired =
+            not (App.BrowseWaitPolicy.shouldSettleSoonTimer 150 true 0L 1500)
+            && not (App.BrowseWaitPolicy.shouldSettleSoonTimer 150 true 1000L 1500)
+            && not (App.BrowseWaitPolicy.shouldSettleSoonTimer 150 false 0L 1500)
+            && App.BrowseWaitPolicy.shouldSettleSoonTimer 150 true 0L 0
+            && App.BrowseWaitPolicy.soonTimerSleepMs 150 true 1000L 1500 = 0
+            && App.BrowseWaitPolicy.soonTimerSleepMs 150 true 200L 100 = 25
+
+        // 2. Verge active settle budget: explicit --wait still respects strict remaining pull-ahead,
+        //    while 0ms ready turns remain eligible.
+        let vergeWaitBounds =
+            App.BrowseWaitPolicy.effectiveSoonTimerLimitMs 150 true 10000L = 150
+            && App.BrowseWaitPolicy.effectiveSoonTimerLimitMs 150 true 1L = 0
+            && App.BrowseWaitPolicy.shouldSettleSoonTimer 150 true 1L 0
+
+        // 3. FontCache default face + on-demand store catalog/match/face delivery invariants.
+        let defaultHandle = Browser.FontCache.defaultFace ()
+        let defaultBytesOk =
+            match defaultHandle with
+            | Some h ->
+                match Browser.FontCache.bytesOf h with
+                | Some bytes -> bytes.Length > 0
+                | None -> false
+            | None -> false
+
+        let store = Browser.Fonts.create ()
+        let catalogBefore = Browser.Fonts.catalogPending store
+        Browser.Fonts.deliverCatalog store defaultHandle
+        let catalogAfter = not (Browser.Fonts.catalogPending store)
+        let pendingBefore = Browser.Fonts.pendingMatches store
+        let genBefore = store.Generation
+        let missingChanged =
+            Browser.Fonts.deliverMatchChanged store "sim-missing-family" (Browser.Fonts.makeSystemMatch None [])
+        let pendingFacesAfterMissing = Browser.Fonts.pendingFaces store
+        let fontDeliveryOk =
+            catalogBefore
+            && catalogAfter
+            && not pendingBefore.IsEmpty
+            && not missingChanged
+            && store.Generation = genBefore
+            && pendingFacesAfterMissing.IsEmpty
+            && defaultBytesOk
+
+        propublicaExpired && vergeWaitBounds && fontDeliveryOk,
+        sprintf "propublica=%b verge=%b fontDelivery=%b" propublicaExpired vergeWaitBounds fontDeliveryOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -15126,6 +15177,7 @@ let runAll () =
     testBatch49SpeedAndParity()
     testBatch50BrowserSpeedAndCompat()
     testBatch51SrcSetAndWaitTimer()
+    testBatch52HostSpeedAndCompat()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
