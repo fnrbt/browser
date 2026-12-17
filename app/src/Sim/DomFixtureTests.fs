@@ -2169,6 +2169,307 @@ var adoptionCheck = (function () {
       Queries = [ query "body" |> withAttr "data-list" "ok" |> withAttr "data-reject" "NotAllowedError" ]
       Pixels = [] }
 
+let private webLocksApiFixture =
+    { Name = "Web Locks API navigator.locks"
+      Html = """<!doctype html><html><body><div id="out"></div></body></html>"""
+      Url = "https://example.test/web-locks"
+      Width = 160
+      Height = 80
+      PumpIterations = 30
+      Mode =
+        PageScript """
+(async function () {
+    function check(ok, detail) { if (!ok) throw new Error(detail); }
+    async function expectReject(p, expectedName, label) {
+        var rejected = false;
+        try {
+            await p;
+        } catch (e) {
+            rejected = true;
+            check(e && e.name === expectedName, label + ': expected ' + expectedName + ', got ' + (e && e.name));
+        }
+        check(rejected, label + ': expected rejection with ' + expectedName);
+    }
+
+    // 1. Presence, SameObject, prototype / constructor surface
+    check('locks' in navigator, 'locks in navigator');
+    check(navigator.locks === navigator.locks, 'SameObject');
+    check(typeof Lock === 'function' && typeof LockManager === 'function', 'constructors exist');
+    check(navigator.locks instanceof LockManager, 'instanceof LockManager');
+    check(Object.prototype.toString.call(navigator.locks) === '[object LockManager]', 'LockManager tag');
+    check(LockManager.prototype.request.length === 2, 'request.length');
+    check(LockManager.prototype.query.length === 0, 'query.length');
+
+    var ctorErr = false;
+    try { new Lock(); } catch (e) { ctorErr = e instanceof TypeError; }
+    check(ctorErr, 'new Lock throws TypeError');
+    ctorErr = false;
+    try { new LockManager(); } catch (e) { ctorErr = e instanceof TypeError; }
+    check(ctorErr, 'new LockManager throws TypeError');
+
+    var getterErr = false;
+    try { Object.getOwnPropertyDescriptor(Navigator.prototype, 'locks').get.call({}); } catch (e) { getterErr = e instanceof TypeError; }
+    check(getterErr, 'Navigator.prototype.locks receiver check');
+
+    await expectReject(navigator.locks.request.call({}, 'x', function () {}), 'TypeError', 'request receiver');
+    await expectReject(navigator.locks.query.call({}), 'TypeError', 'query receiver');
+
+    // 2. Async grant contract + Lock interface + return/throw propagation
+    var syncRan = false;
+    var pSync = navigator.locks.request('alpha', function (lock) {
+        syncRan = true;
+        check(lock instanceof Lock, 'lock instanceof Lock');
+        check(Object.prototype.toString.call(lock) === '[object Lock]', 'Lock tag');
+        check(lock.name === 'alpha' && lock.mode === 'exclusive', 'Lock name/mode');
+        var lockGetterErr = false;
+        try { Object.getOwnPropertyDescriptor(Lock.prototype, 'name').get.call({}); } catch (e) { lockGetterErr = e instanceof TypeError; }
+        check(lockGetterErr, 'Lock.prototype.name receiver check');
+        return 42;
+    });
+    check(!syncRan, 'callback must not run synchronously');
+    check((await pSync) === 42 && syncRan, 'resolved value');
+
+    await expectReject(navigator.locks.request('err-lock', function () {
+        throw new RangeError('boom');
+    }), 'RangeError', 'sync throw rejects');
+    // Lock must have been released after sync throw
+    check((await navigator.locks.request('err-lock', { ifAvailable: true }, function (l) { return l !== null; })) === true, 'released after throw');
+
+    // 3. Exclusive serialization order
+    var serialOrder = [];
+    var release1;
+    var pSerial1 = navigator.locks.request('serial', function () {
+        serialOrder.push('1-in');
+        return new Promise(function (resolve) {
+            release1 = function () {
+                serialOrder.push('1-out');
+                resolve('first');
+            };
+        });
+    });
+    var pSerial2 = navigator.locks.request('serial', function () {
+        serialOrder.push('2-in');
+        serialOrder.push('2-out');
+        return 'second';
+    });
+    await navigator.locks.query();
+    check(serialOrder.join(',') === '1-in', 'serial2 waits while serial1 held');
+    release1();
+    check((await pSerial1) === 'first' && (await pSerial2) === 'second', 'serial results');
+    check(serialOrder.join(',') === '1-in,1-out,2-in,2-out', 'serial FIFO order: ' + serialOrder.join(','));
+
+    // 4. Shared concurrency vs exclusive barrier (and FIFO fairness)
+    var sharedEvents = [];
+    var relS1, relS2, relE1;
+    var pS1 = navigator.locks.request('rw', { mode: 'shared' }, function (l) {
+        check(l.mode === 'shared', 'shared mode');
+        sharedEvents.push('s1-in');
+        return new Promise(function (r) { relS1 = function () { sharedEvents.push('s1-out'); r(); }; });
+    });
+    var pS2 = navigator.locks.request('rw', { mode: 'shared' }, function () {
+        sharedEvents.push('s2-in');
+        return new Promise(function (r) { relS2 = function () { sharedEvents.push('s2-out'); r(); }; });
+    });
+    var pE1 = navigator.locks.request('rw', { mode: 'exclusive' }, function () {
+        sharedEvents.push('e1-in');
+        return new Promise(function (r) { relE1 = function () { sharedEvents.push('e1-out'); r(); }; });
+    });
+    var pS3 = navigator.locks.request('rw', { mode: 'shared' }, function () {
+        sharedEvents.push('s3');
+    });
+    await navigator.locks.query();
+    check(sharedEvents.join(',') === 's1-in,s2-in', 'shared runs concurrently, exclusive waits: ' + sharedEvents.join(','));
+    relS1();
+    await pS1;
+    check(sharedEvents.indexOf('e1-in') === -1, 'exclusive waits for s2');
+    relS2();
+    await pS2;
+    await navigator.locks.query();
+    check(sharedEvents.indexOf('e1-in') >= 0 && sharedEvents.indexOf('s3') === -1, 's3 queued behind exclusive barrier');
+    relE1();
+    await Promise.all([pE1, pS3]);
+    check(sharedEvents[sharedEvents.length - 1] === 's3', 's3 ran after e1');
+
+    // 5. ifAvailable: true
+    var relBusy;
+    var pBusy = navigator.locks.request('avail', function () {
+        return new Promise(function (r) { relBusy = r; });
+    });
+    var gotBusy = await navigator.locks.request('avail', { ifAvailable: true }, function (l) {
+        return l === null ? 'unavailable' : 'got';
+    });
+    check(gotBusy === 'unavailable', 'ifAvailable receives null when held');
+    relBusy();
+    await pBusy;
+    var gotFree = await navigator.locks.request('avail', { ifAvailable: true }, function (l) {
+        return l !== null && l.name === 'avail' ? 'acquired' : 'bad';
+    });
+    check(gotFree === 'acquired', 'ifAvailable acquires when free');
+
+    // 6. steal: true + broken holder does not release new owner
+    var stealOrder = [];
+    var relBroken;
+    var pBroken = navigator.locks.request('steal-res', function () {
+        stealOrder.push('holder-in');
+        return new Promise(function (r) { relBroken = function () { stealOrder.push('holder-settle'); r('broken-ok'); }; });
+    });
+    var relQueued;
+    var pQueued = navigator.locks.request('steal-res', function () {
+        stealOrder.push('queued-in');
+        return new Promise(function (r) { relQueued = function () { stealOrder.push('queued-out'); r('queued-ok'); }; });
+    });
+    var relStealer;
+    var pStealer = navigator.locks.request('steal-res', { steal: true }, function () {
+        stealOrder.push('stealer-in');
+        return new Promise(function (r) { relStealer = function () { stealOrder.push('stealer-out'); r('stealer-ok'); }; });
+    });
+    await navigator.locks.query();
+    check(stealOrder.join(',') === 'holder-in,stealer-in', 'stealer ran before queued: ' + stealOrder.join(','));
+    relStealer();
+    check((await pStealer) === 'stealer-ok', 'stealer result');
+    await navigator.locks.query();
+    check(stealOrder.indexOf('queued-in') >= 0, 'queued acquired after stealer released');
+    // Now settle broken holder while queued STILL holds 'steal-res': must NOT release queued!
+    relBroken();
+    check((await pBroken) === 'broken-ok', 'broken holder still settles its own promise');
+    var busyWhileQueued = await navigator.locks.request('steal-res', { ifAvailable: true }, function (l) { return l === null; });
+    check(busyWhileQueued === true, 'broken holder settlement must not release queued owner');
+    relQueued();
+    check((await pQueued) === 'queued-ok', 'queued result');
+
+    // 7. AbortSignal: pre-aborted, sync-aborted, pending-aborted (unblocking behind), post-grant abort ignored
+    await expectReject(
+        navigator.locks.request('ab1', { signal: AbortSignal.abort(new DOMException('pre', 'AbortError')) }, function () {
+            check(false, 'pre-aborted callback must not run');
+        }),
+        'AbortError',
+        'pre-aborted signal');
+
+    var acSync = new AbortController();
+    var pAcSync = navigator.locks.request('ab-sync', { signal: acSync.signal }, function () {
+        check(false, 'sync-aborted callback must not run');
+    });
+    acSync.abort(new DOMException('early', 'AbortError'));
+    await expectReject(pAcSync, 'AbortError', 'sync-aborted signal');
+
+    var relAbHold;
+    var pAbHold = navigator.locks.request('ab-queue', { mode: 'shared' }, function () {
+        return new Promise(function (r) { relAbHold = r; });
+    });
+    var acPending = new AbortController();
+    var pAbPending = navigator.locks.request('ab-queue', { mode: 'exclusive', signal: acPending.signal }, function () {
+        check(false, 'pending-aborted callback must not run');
+    });
+    var ranBehindAborted = false;
+    var pBehind = navigator.locks.request('ab-queue', { mode: 'shared' }, function () {
+        ranBehindAborted = true;
+        return 'unblocked';
+    });
+    await navigator.locks.query();
+    check(!ranBehindAborted, 'shared behind exclusive waits before abort');
+    acPending.abort(new DOMException('cancelled', 'AbortError'));
+    await expectReject(pAbPending, 'AbortError', 'pending-aborted signal');
+    check((await pBehind) === 'unblocked' && ranBehindAborted, 'aborting exclusive unblocks shared behind it');
+    relAbHold();
+    await pAbHold;
+
+    var acGranted = new AbortController();
+    var pGranted = navigator.locks.request('ab-granted', { signal: acGranted.signal }, async function () {
+        acGranted.abort();
+        return 'still-ok';
+    });
+    check((await pGranted) === 'still-ok', 'abort after grant does not reject');
+
+    // 8. Validation rejections (NotSupportedError & TypeError)
+    await expectReject(navigator.locks.request('-reserved', function () {}), 'NotSupportedError', 'reserved prefix');
+    await expectReject(navigator.locks.request('v', { steal: true, ifAvailable: true }, function () {}), 'NotSupportedError', 'steal + ifAvailable');
+    await expectReject(navigator.locks.request('v', { steal: true, mode: 'shared' }, function () {}), 'NotSupportedError', 'steal + shared');
+    await expectReject(navigator.locks.request('v', { steal: true, signal: (new AbortController()).signal }, function () {}), 'NotSupportedError', 'steal + signal');
+    await expectReject(navigator.locks.request('v', { ifAvailable: true, signal: (new AbortController()).signal }, function () {}), 'NotSupportedError', 'ifAvailable + signal');
+    await expectReject(navigator.locks.request('v', { mode: 'invalid' }, function () {}), 'TypeError', 'invalid mode');
+    await expectReject(navigator.locks.request('v', { signal: {} }, function () {}), 'TypeError', 'invalid signal');
+    await expectReject(navigator.locks.request('v'), 'TypeError', 'too few arguments');
+    await expectReject(navigator.locks.request('v', 123), 'TypeError', 'non-callable callback');
+    await expectReject(navigator.locks.request(Symbol('sym'), function () {}), 'TypeError', 'Symbol name');
+
+    // 9. query() snapshot of held & pending + Vimeo webLockApiRunner pattern
+    var relQ1, relQ2;
+    var pQ1 = navigator.locks.request('q-lock', function () {
+        return new Promise(function (r) { relQ1 = r; });
+    });
+    var pQ2 = navigator.locks.request('q-lock', { mode: 'shared' }, function () {
+        return new Promise(function (r) { relQ2 = r; });
+    });
+    var vimeoRan = false;
+    navigator.locks.request('vimeo-forever', async function () {
+        await Promise.resolve();
+        vimeoRan = true;
+        return new Promise(function () {});
+    });
+    var snap = await navigator.locks.query();
+    check(vimeoRan === true, 'vimeo-style never-settling lock runs promptly');
+    var qHeld = snap.held.filter(function (x) { return x.name === 'q-lock'; });
+    var qPend = snap.pending.filter(function (x) { return x.name === 'q-lock'; });
+    check(qHeld.length === 1 && qHeld[0].mode === 'exclusive', 'query held snapshot');
+    check(qPend.length === 1 && qPend[0].mode === 'shared', 'query pending snapshot');
+    relQ1();
+    await pQ1;
+    relQ2();
+    await pQ2;
+
+    document.getElementById('out').setAttribute('data-weblocks', 'ok');
+})();
+"""
+      Queries = [ query "#out" |> withAttr "data-weblocks" "ok" ]
+      Pixels = [] }
+
+let private webLocksGcFixture =
+    { Name = "Web Locks survive minor GC"
+      Html = """<!doctype html><html><body><div id="gc-out"></div></body></html>"""
+      Url = "https://example.test/web-locks-gc"
+      Width = 160
+      Height = 80
+      PumpIterations = 10
+      Mode =
+        PageScriptWithActions(
+            """
+var gcRelease;
+var gcAc = new AbortController();
+var gcResult = [];
+navigator.locks.request('gc-lock', function (lock) {
+    gcResult.push('h:' + lock.name);
+    return new Promise(function (r) { gcRelease = r; });
+});
+var pGcNext = navigator.locks.request('gc-lock', function (lock) {
+    gcResult.push('n:' + lock.name);
+    return 'next-ok';
+});
+var pGcAbort = navigator.locks.request('gc-lock', { signal: gcAc.signal }, function () {
+    gcResult.push('bad');
+}).catch(function (e) {
+    gcResult.push('a:' + e.name);
+    return 'aborted';
+});
+function finishLocksAfterGc() {
+    gcAc.abort(new DOMException('gc-abort', 'AbortError'));
+    gcRelease('held-ok');
+    Promise.all([pGcNext, pGcAbort]).then(function () {
+        if (gcResult.join(',') === 'h:gc-lock,a:AbortError,n:gc-lock') {
+            document.getElementById('gc-out').setAttribute('data-gc-locks', 'ok');
+        }
+    });
+}
+""",
+            fun doc ->
+                doc.InWorld(fun () ->
+                    Js.Compile.Compile.forceMinorGcForTesting () |> ignore
+                    Js.Program.runPageScriptStringCompletion "finishLocksAfterGc()" |> ignore)
+                for _ in 1 .. 15 do
+                    doc.Pump()
+                [])
+      Queries = [ query "#gc-out" |> withAttr "data-gc-locks" "ok" ]
+      Pixels = [] }
+
 let private fixtures =
     [ fullBrowserAsyncMutationFixture
       modernQuoteDomMutationFixture
@@ -2188,7 +2489,9 @@ let private fixtures =
       adoptedSheetListFixture
       domWrapperLifecycleFixture
       domClickDelegationFixture
-      domCustomElementsFixture ]
+      domCustomElementsFixture
+      webLocksApiFixture
+      webLocksGcFixture ]
 
 let runAll () =
     results <- []

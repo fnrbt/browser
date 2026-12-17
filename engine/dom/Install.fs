@@ -2590,6 +2590,59 @@ let private installElementCheckVisibility (ctx: VmDom.Context) (realm: Binding.R
                 else
                     JsInterop.ofBoolean true)
 
+/// Web Locks API (https://w3c.github.io/web-locks/): Lock, LockManager, and Navigator.prototype.locks.
+let private installLocks (realm: Binding.Realm) =
+    let lockProto = Binding.defineInterface realm "Lock" None 0 None
+    Binding.attribute realm lockProto "name"
+        (fun this -> JsInterop.ofString (Binding.receiverOf "Lock" Locks.tryLock this).Name) None
+    Binding.attribute realm lockProto "mode"
+        (fun this -> JsInterop.ofString (Binding.receiverOf "Lock" Locks.tryLock this).Mode) None
+
+    let mgrProto = Binding.defineInterface realm "LockManager" None 0 None
+    let promiseCtor = JsInterop.get realm.Global "Promise"
+    let reflectObj = JsInterop.get realm.Global "Reflect"
+    let rt : Locks.LockRuntime =
+        { LockPrototype = lockProto
+          LockManagerPrototype = mgrProto
+          PromiseCtor = promiseCtor
+          PromiseResolve = JsInterop.get promiseCtor "resolve"
+          PromiseReject = JsInterop.get promiseCtor "reject"
+          PromiseThen = JsInterop.get (JsInterop.get promiseCtor "prototype") "then"
+          ReflectObj = reflectObj
+          ReflectConstruct = JsInterop.get reflectObj "construct"
+          TypeErrorCtor = JsInterop.get realm.Global "TypeError"
+          DomExceptionCtor = JsInterop.get realm.Global "DOMException"
+          QueueMicrotask = JsInterop.get realm.Global "queueMicrotask"
+          ObjectCtor = realm.ObjectCtor
+          SetPrototypeOf = realm.SetPrototypeOf
+          Global = realm.Global
+          IsSignal = (fun v -> (Browser.DomImpl.AbortSignal.receiver v).IsSome)
+          IsAborted = (fun v -> match Browser.DomImpl.AbortSignal.receiver v with Some s -> s.Aborted | None -> false)
+          SignalReason = (fun v -> match Browser.DomImpl.AbortSignal.receiver v with Some s -> s.Reason | None -> JsInterop.undefined ())
+          AddAbortAlgorithm = (fun v fn ->
+              match Browser.DomImpl.AbortSignal.receiver v with
+              | Some s -> s.AbortAlgorithms <- s.AbortAlgorithms @ [ fn ]
+              | None -> ()) }
+
+    Binding.operation realm mgrProto "request" 2 (fun this args -> Locks.request rt this args)
+    Binding.operation0 realm mgrProto "query" 0 (fun this _ -> Locks.query rt this)
+
+    let navProto = Binding.defineInterface realm "Navigator" None 0 None
+    let nav = JsInterop.get realm.Global "navigator"
+    if JsInterop.valueKind nav >= 6 then
+        let hasOwnLocks =
+            JsInterop.valueKind (Binding.callMethod realm.ObjectCtor "getOwnPropertyDescriptor" [ navProto; JsInterop.ofString "locks" ]) >= 6
+        JsInterop.delete nav "locks" |> ignore
+        if not hasOwnLocks then
+            let manager = Locks.createManager rt
+            Binding.attribute realm navProto "locks"
+                (fun this ->
+                    if not (JsInterop.strictEquals this nav) then
+                        Binding.typeError<JsValue> "Illegal invocation"
+                    else
+                        manager)
+                None
+
 let private toStringTagInterfaces =
     [ "Window"; "Document"; "HTMLDocument"; "Node"; "Element"; "HTMLElement"
       "DocumentFragment"; "ShadowRoot"; "EventTarget"; "CSSStyleDeclaration"
@@ -2714,6 +2767,7 @@ let install (ctx: VmDom.Context) navigationType =
     installDocumentAndShadowRoot ctx realm
     installWebAnimations realm ctx
     installAirgapAndReflectedDescriptors realm ctx
+    installLocks realm
     installAudioConstructor realm
     installElementCheckVisibility ctx realm
     installToStringTags realm

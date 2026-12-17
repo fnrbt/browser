@@ -19,6 +19,7 @@
     <Compile Include="SharedMemory.fs" />
     <Compile Include="NativeBridge.fs" />
     <Compile Include="HostDelegates.fs" />
+    <Compile Include="dom/Locks.fs" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
