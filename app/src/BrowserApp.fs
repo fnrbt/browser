@@ -1288,7 +1288,7 @@ let private readyVmView (state: BrowserState) (tab: TabState)
                                 || session.NextWakeDelayMs = 0
                                 || workArrived
                                 || dueTimer
-                                || (frameDuration >= 100L && not session.HasPendingWork))
+                                || (frameDuration >= 100L && not session.HasPendingWork && App.EngineVmHost.hasAnyPendingLiveResourceLoads ()))
                     if needsPump && tab.VmGeneration = generation && clock.ElapsedMilliseconds < readyFrameLimitMs then
                         do! session.PumpBurstAsync(App.BrowseWaitPolicy.unreadyPumpSliceTurns, 50)
                         pumpedSinceFrame <- true

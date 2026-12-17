@@ -101,15 +101,17 @@ try {
   localStorage.gamma = 'three';
   const keys1 = Object.keys(localStorage).join(',');
   const hasBeta = 'beta' in localStorage;
-  const desc = Object.getOwnPropertyDescriptor(localStorage, 'alpha');
+  localStorage.setItem('getItem', 'shadow');
+  const protoOk = typeof localStorage.getItem === 'function' && localStorage.getItem('getItem') === 'shadow';
+  localStorage.removeItem('getItem');
   const readBack = [localStorage.getItem('alpha'), localStorage.beta, localStorage.key(0), localStorage.length].join('|');
   delete localStorage.gamma;
   localStorage.removeItem('beta');
-  const afterRemove = [localStorage.getItem('gamma'), localStorage.getItem('beta'), localStorage.length, Object.keys(localStorage).join(',')].join('|');
+  const afterRemove = [String(localStorage.getItem('gamma')), String(localStorage.getItem('beta')), localStorage.length, Object.keys(localStorage).join(',')].join('|');
   sessionStorage.setItem('s1', 'sv1');
   let quotaErr = '';
   try { localStorage.setItem('big', 'x'.repeat(5242881)); } catch (e) { quotaErr = e.name; }
-  document.title = ['ws', keys1, hasBeta, desc && desc.value, readBack, afterRemove, sessionStorage.getItem('s1'), quotaErr].join(';');
+  document.title = ['ws', keys1, hasBeta, protoOk, readBack, afterRemove, sessionStorage.getItem('s1'), quotaErr].join(';');
 } catch (e) {
   document.title = 'fail|' + (e && e.name) + ':' + (e && e.message);
 }
@@ -336,7 +338,7 @@ let run () : bool =
             let ws1 = runPage "https://ws-test.invalid/a" webStoragePage
             let fourth =
                 check "webstorage cache + prototype + quota"
-                    "ws;alpha,beta,gamma;true;one;one|two|alpha|3;undefined|undefined|1|alpha;sv1;QuotaExceededError" ws1
+                    "ws;alpha,beta,gamma;true;true;one|two|alpha|3;null|null|1|alpha;sv1;QuotaExceededError" ws1
             let ws2 = runPage "https://ws-test.invalid/b" webStorageReaderPage
             let fifth =
                 check "webstorage cross-worker visibility"
