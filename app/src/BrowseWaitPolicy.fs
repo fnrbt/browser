@@ -49,20 +49,22 @@ let postKeyBurstMaxMs = 16
 let unreadyPumpSliceTurns = 64
 let unreadyPumpSliceMaxMs = 250L
 let unreadyPumpShortMinMs = 16L
+let unreadyPumpPendingShortMinMs = 100L
 let unreadyPumpLongMinMs = 500L
 let unreadyPumpLongMaxMs = 2000L
 
 /// Coalescing pump window (ms) before paying for another unready FrameAsync.
-/// When pending work remains, allow longer burst coalescing (500..2000ms) so
-/// scripts/images/fonts settle without thrashing layout+paint even when an
-/// unready frame was fast; otherwise keep the window short (16..250ms).
+/// When pending work remains, scale the window by 2x the previous frame duration
+/// (100..2000ms) so fast frames still poll readiness promptly while slow-frame
+/// sites coalesce bursts (500..2000ms) without thrashing layout+paint; when idle,
+/// keep the window short (16..250ms).
 let unreadyFramePumpWindowMs (hasPendingWork: bool) (frameDurationMs: int64) : int64 =
     let duration = max 0L frameDurationMs
     if hasPendingWork then
         let doubled =
             if duration >= unreadyPumpLongMaxMs then unreadyPumpLongMaxMs
             else duration * 2L
-        min unreadyPumpLongMaxMs (max unreadyPumpLongMinMs doubled)
+        min unreadyPumpLongMaxMs (max unreadyPumpPendingShortMinMs doubled)
     else
         min unreadyPumpSliceMaxMs (max unreadyPumpShortMinMs duration)
 

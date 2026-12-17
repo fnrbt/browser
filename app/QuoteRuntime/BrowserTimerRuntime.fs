@@ -7,6 +7,7 @@ module Js.QuoteLang.BrowserTimerRuntime
 
 open Microsoft.FSharp.Quotations
 module HostBuffer = Js.QuoteLang.HostBuffer
+module HostClock = Js.QuoteLang.HostClock
 module HostTimer = Js.QuoteLang.HostTimer
 module JsHeap = Js.QuoteLang.JsHeap
 module JsObjectDef = Js.QuoteLang.JsObjectDef
@@ -581,6 +582,7 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
             if maxMs <= 0L then JsHeap.int 0L
             else
                 let endTime = (%clockExpr) + maxMs
+                let wallStart = HostClock.nowMs()
                 let maxTasks = 256L
                 let mutable ran = 0L
                 let mutable keepGoing = true
@@ -593,7 +595,7 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                 let navigationPending () = vmTurn && HostTimer.vmHasNavigation() <> 0L
 
                 let withinBudget () =
-                    (%clockExpr) < endTime
+                    (%clockExpr) < endTime && (HostClock.nowMs() - wallStart) <= maxMs
 
                 while keepGoing && ran < maxTasks && withinBudget() && not (navigationPending()) do
                     let drainedBeforeTimers = drainMicrotasksOnce()

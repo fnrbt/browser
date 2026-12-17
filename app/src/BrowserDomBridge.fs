@@ -291,7 +291,7 @@ let beginExecutionClockScope (capMs: int64) : unit =
             pageClockExecutionDepth <- pageClockExecutionDepth + 1)
 
 let endExecutionClockScope () : unit =
-    let shouldRearmWake =
+    let atOuterScope, shouldRearmWake =
         lock hostTimerLock (fun () ->
             if replayInputs.IsNone && pageClockExecutionDepth > 0 then
                 pageClockExecutionDepth <- pageClockExecutionDepth - 1
@@ -304,10 +304,10 @@ let endExecutionClockScope () : unit =
                     pageClockTurnBaseMs <- pageClockMs
                     pageClockTurnStartTimestamp <- nowTicks
                     pageClockTurnCapMs <- 0L
-                    hostTimerMinDeadline >= 0L
-                else false
-            else false)
-    if pageClockExecutionDepth = 0 then
+                    true, hostTimerMinDeadline >= 0L
+                else false, false
+            else pageClockExecutionDepth = 0, false)
+    if atOuterScope then
         resetTimerTurnSlice()
     if shouldRearmWake then
         armManagedTimerWake()

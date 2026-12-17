@@ -226,19 +226,18 @@ let run (endpoint: string) (sessionText: string) : int =
                         let sw = Diagnostics.Stopwatch.StartNew()
                         let mutable turns = 0
                         let mutable keepPumping = true
-                        current.WithExecutionClockCap(16L, fun () ->
-                            while keepPumping do
-                                current.Pump()
-                                turns <- turns + 1
-                                let hasMoreWork =
-                                    current.HasScriptContinuation
-                                    || App.BrowserDomBridge.hasReadyWork()
-                                    || App.EngineVmHost.hasPendingLocalWorkerEvents()
-                                keepPumping <-
-                                    turns < turnBudget
-                                    && sw.ElapsedMilliseconds < timeBudgetMs
-                                    && hasMoreWork
-                                    && not current.HasWindowCommands)
+                        while keepPumping do
+                            current.Pump()
+                            turns <- turns + 1
+                            let hasMoreWork =
+                                current.HasScriptContinuation
+                                || App.BrowserDomBridge.hasReadyWork()
+                                || App.EngineVmHost.hasPendingLocalWorkerEvents()
+                            keepPumping <-
+                                turns < turnBudget
+                                && sw.ElapsedMilliseconds < timeBudgetMs
+                                && hasMoreWork
+                                && not current.HasWindowCommands
                         [||]
                     // An input and the frame it calls for in one call: the frame the parent would
                     // ask for next (the input changed layout or paint and does not navigate away).
