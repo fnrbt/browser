@@ -34,8 +34,30 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
         and usable (value: JsHeap.Value) =
             not (isUndefinedOrNull value)
 
+        and isObjectLike (value: JsHeap.Value) =
+            let k = JsHeap.kind value
+            k = JsHeap.ValueKind.object || k = JsHeap.ValueKind.array || k = JsHeap.ValueKind.function_
+
         and isFunction (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.function_
+
+        and toUint32 (value: JsHeap.Value) =
+            let numValue =
+                if JsHeap.kind value = JsHeap.ValueKind.number then value
+                else
+                    let numberCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Number")
+                    if isFunction numberCtor then JsHeap.call1 numberCtor (JsHeap.undefined()) value
+                    else JsHeap.int 0L
+            if JsHeap.kind numValue <> JsHeap.ValueKind.number then 0L
+            else
+                // Web IDL unsigned long: truncate, then reduce modulo 2^32.
+                let bits = JsHeap.float64Bits numValue
+                let exponent = ((bits >>> 52) &&& 2047L) - 1023L
+                if exponent < 0L || exponent >= 84L then 0L
+                elif exponent < 63L then (Float.toInt bits) &&& 4294967295L
+                else
+                    let magnitude = ((bits &&& 4503599627370495L) <<< int (exponent - 52L)) &&& 4294967295L
+                    if bits < 0L then (-magnitude) &&& 4294967295L else magnitude
 
         and numberOrZero (value: JsHeap.Value) =
             if JsHeap.kind value = JsHeap.ValueKind.number then JsHeap.intValue value else 0L
@@ -104,8 +126,10 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                 JsObjectDef.data (JsHeap.nameLiteral "records") (idMap())
                 JsObjectDef.data (JsHeap.nameLiteral "regularHeap") (JsHeap.newArray 0L)
                 JsObjectDef.data (JsHeap.nameLiteral "rafHeap") (JsHeap.newArray 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "idleHeap") (JsHeap.newArray 0L)
                 JsObjectDef.data (JsHeap.nameLiteral "browserHeap") (JsHeap.newArray 0L)
                 JsObjectDef.data (JsHeap.nameLiteral "preferNonRaf") (JsHeap.bool false)
+                JsObjectDef.data (JsHeap.nameLiteral "idleFrameEnd") (JsHeap.undefined())
                 JsObjectDef.data (JsHeap.nameLiteral "nextId") (JsHeap.int 1L)
                 JsObjectDef.data (JsHeap.nameLiteral "nextSeq") (millisecondsValue 1L)
             ]
@@ -127,6 +151,9 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
 
         and rafHeap () =
             JsHeap.get (timerState()) (JsHeap.nameLiteral "rafHeap")
+
+        and idleHeap () =
+            JsHeap.get (timerState()) (JsHeap.nameLiteral "idleHeap")
 
         and browserHeap () =
             JsHeap.get (timerState()) (JsHeap.nameLiteral "browserHeap")
@@ -179,11 +206,13 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
 
         and heapKindFor (kind: int64) =
             if kind = 1L then 1L
+            elif kind = 2L then 2L
             elif kind = 3L then 3L
             else 0L
 
         and heapForKind (heapKind: int64) =
             if heapKind = 1L then rafHeap()
+            elif heapKind = 2L then idleHeap()
             elif heapKind = 3L then browserHeap()
             else regularHeap()
 
@@ -289,14 +318,17 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
         and publishHints () =
             let reg = regularHeap()
             let raf = rafHeap()
+            let idle = idleHeap()
             let brw = browserHeap()
-            let count = JsHeap.arrayLength reg + JsHeap.arrayLength raf + JsHeap.arrayLength brw
+            let count = JsHeap.arrayLength reg + JsHeap.arrayLength raf + JsHeap.arrayLength idle + JsHeap.arrayLength brw
             let regDue = heapMinDue reg
             let rafDue = heapMinDue raf
+            let idleDue = heapMinDue idle
             let brwDue = heapMinDue brw
             let mutable anyDeadline = regDue
             if rafDue >= 0L && (anyDeadline < 0L || rafDue < anyDeadline) then anyDeadline <- rafDue
             if brwDue >= 0L && (anyDeadline < 0L || brwDue < anyDeadline) then anyDeadline <- brwDue
+            if idleDue >= 0L && (anyDeadline < 0L || idleDue < anyDeadline) then anyDeadline <- idleDue
             HostTimer.publishTimerHints count anyDeadline brwDue |> ignore
 
         and updateActiveTimer (recVal: JsHeap.Value) (deadline: int64) (kind: int64) =
@@ -336,16 +368,41 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
             elif recLess a b then a
             else b
 
+        and dueExpiredIdle (heap: JsHeap.Value) (now: int64) =
+            let len = JsHeap.arrayLength heap
+            if len <= 0L then JsHeap.undefined()
+            else
+                let top = JsHeap.arrayGetIndex heap 0L
+                if recDue top > now then JsHeap.undefined()
+                elif (recFlags top &&& 8L) <> 0L then top
+                else
+                    let mutable best = JsHeap.undefined()
+                    let mutable i = 1L
+                    while i < len do
+                        let candidate = JsHeap.arrayGetIndex heap i
+                        if (recFlags candidate &&& 8L) <> 0L && recDue candidate <= now then
+                            best <- pickEarlierRec best candidate
+                        i <- i + 1L
+                    best
+
         and selectDueTimer (preferredKind: int64) (now: int64) =
             // -1 accepts any task; -2 accepts all task sources except rAF.
             let selected =
                 if preferredKind = 3L then dueRoot (browserHeap()) now
                 elif preferredKind = 1L then dueRoot (rafHeap()) now
+                elif preferredKind = 2L then dueRoot (idleHeap()) now
                 elif preferredKind = -2L then
-                    pickEarlierRec (dueRoot (regularHeap()) now) (dueRoot (browserHeap()) now)
+                    pickEarlierRec
+                        (pickEarlierRec (dueRoot (regularHeap()) now) (dueRoot (browserHeap()) now))
+                        (dueExpiredIdle (idleHeap()) now)
                 elif preferredKind = -1L then
                     let first = pickEarlierRec (dueRoot (regularHeap()) now) (dueRoot (rafHeap()) now)
-                    pickEarlierRec first (dueRoot (browserHeap()) now)
+                    let nonIdle =
+                        pickEarlierRec
+                            (pickEarlierRec first (dueRoot (browserHeap()) now))
+                            (dueExpiredIdle (idleHeap()) now)
+                    if not (isUndefined nonIdle) then nonIdle
+                    else dueRoot (idleHeap()) now
                 else
                     let candidate = dueRoot (regularHeap()) now
                     if not (isUndefined candidate) && recKind candidate = preferredKind then candidate
@@ -395,19 +452,32 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
         and clearById (arrowThis: JsHeap.Value) (idValue: JsHeap.Value) =
             clearByNumericId (numberOrZero idValue)
 
+        and parseIdleTimeout (options: JsHeap.Value) =
+            if isObjectLike options then
+                let rawTimeout = JsHeap.getInvokingAccessors options (JsHeap.nameLiteral "timeout")
+                if isUndefined rawTimeout then 0L
+                else toUint32 rawTimeout
+            else
+                0L
+
         and schedule
             (cb: JsHeap.Value)
             (delayValue: JsHeap.Value)
             (repeat: bool)
             (raf: bool)
             (idle: bool)
+            (idleTimeoutMs: int64)
             (args: JsHeap.Value)
             =
             if not (isFunction cb) then JsHeap.int 0L
             else
                 let scheduledTimerId = nextTimerId()
                 let seq = nextTimerSeq()
-                let ms = if raf || idle then 0L else delayMs delayValue
+                let hasTimeout = idle && idleTimeoutMs > 0L
+                let ms =
+                    if raf then 0L
+                    elif idle then (if hasTimeout then idleTimeoutMs else 0L)
+                    else delayMs delayValue
                 let due = (%clockExpr) + ms
                 let timerKind = if raf then 1L elif idle then 2L else 0L
                 let heapKind = heapKindFor timerKind
@@ -415,6 +485,7 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                     (if repeat then 1L else 0L)
                     + (if raf then 2L else 0L)
                     + (if idle then 4L else 0L)
+                    + (if hasTimeout then 8L else 0L)
                 let recVal = makeRecord scheduledTimerId cb args flags timerKind ms due seq heapKind
                 putById (records()) scheduledTimerId recVal
                 traceTimerCallbackRegistration scheduledTimerId cb
@@ -423,14 +494,25 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                 JsHeap.int scheduledTimerId
 
         and idleTimeRemaining (arrowThis: JsHeap.Value) =
-            JsHeap.int 50L
+            let mutable rem = 0L
+            if isObjectLike arrowThis then
+                let frameEndVal = JsHeap.hiddenGet arrowThis 220L
+                if JsHeap.kind frameEndVal = JsHeap.ValueKind.number then
+                    let frameEndMs = milliseconds frameEndVal
+                    let delta = frameEndMs - (%clockExpr)
+                    if delta > 0L then
+                        rem <- if delta > 50L then 50L else delta
+            JsHeap.int rem
 
-        and idleDeadline () =
-            JsObjectDef.defineDefault<IdleDeadlineBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "didTimeout") (JsHeap.bool false)
-                JsObjectDef.method_ (JsHeap.nameLiteral "timeRemaining") idleTimeRemaining
-            ]
-            |> JsObjectDef.value
+        and idleDeadline (didTimeout: bool) (frameEndMs: int64) =
+            let deadline =
+                JsObjectDef.defineDefault<IdleDeadlineBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "didTimeout") (JsHeap.bool didTimeout)
+                    JsObjectDef.method_ (JsHeap.nameLiteral "timeRemaining") idleTimeRemaining
+                ]
+                |> JsObjectDef.value
+            JsHeap.hiddenSet deadline 220L (millisecondsValue frameEndMs) |> ignore
+            deadline
 
         and setTimeoutFn
             (arrowThis: JsHeap.Value)
@@ -442,7 +524,7 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
             (arg3: JsHeap.Value)
             (arg4: JsHeap.Value)
             =
-            schedule cb delayValue false false false (argList5 arg0 arg1 arg2 arg3 arg4)
+            schedule cb delayValue false false false 0L (argList5 arg0 arg1 arg2 arg3 arg4)
 
         and setIntervalFn
             (arrowThis: JsHeap.Value)
@@ -454,13 +536,14 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
             (arg3: JsHeap.Value)
             (arg4: JsHeap.Value)
             =
-            schedule cb delayValue true false false (argList5 arg0 arg1 arg2 arg3 arg4)
+            schedule cb delayValue true false false 0L (argList5 arg0 arg1 arg2 arg3 arg4)
 
         and requestAnimationFrameFn (arrowThis: JsHeap.Value) (cb: JsHeap.Value) =
-            schedule cb (JsHeap.int 0L) false true false (JsHeap.newArray 0L)
+            schedule cb (JsHeap.int 0L) false true false 0L (JsHeap.newArray 0L)
 
         and requestIdleCallbackFn (arrowThis: JsHeap.Value) (cb: JsHeap.Value) (options: JsHeap.Value) =
-            schedule cb (JsHeap.int 0L) false false true (JsHeap.newArray 0L)
+            let timeoutMs = parseIdleTimeout options
+            schedule cb (JsHeap.int 0L) false false true timeoutMs (JsHeap.newArray 0L)
 
         and queueMicrotaskFn (arrowThis: JsHeap.Value) (cb: JsHeap.Value) =
             if isFunction cb then
@@ -517,18 +600,21 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
             if JsHeap.kind recVal = JsHeap.ValueKind.array then
                 let cb = JsHeap.arrayGetIndex recVal 1L
                 if isFunction cb then
+                    let now = (%clockExpr)
                     let time = recDue recVal
-                    let wait = time - (%clockExpr)
+                    let wait = time - now
                     if wait <= 0L then
                         let args = JsHeap.arrayGetIndex recVal 2L
                         let flags = recFlags recVal
                         let repeat = (flags &&& 1L) <> 0L
                         let raf = (flags &&& 2L) <> 0L
                         let idle = (flags &&& 4L) <> 0L
+                        let hasTimeout = (flags &&& 8L) <> 0L
+                        let didTimeout = hasTimeout && time <= now
                         let timerKind = recKind recVal
                         let delay = recDelay recVal
                         if repeat then
-                            let due = (%clockExpr) + delay
+                            let due = now + delay
                             updateActiveTimer recVal due timerKind
                         else
                             clearTimerEntry timerId
@@ -539,9 +625,17 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                             if vmTurn then HostTimer.microtaskTail() else HostTimer.microtaskEmpty()
                         HostTimer.callbackEnter timerId timerKind |> ignore
                         if raf then
-                            JsHeap.call1Protected cb (JsHeap.globalThis()) (millisecondsValue (%clockExpr)) |> ignore
+                            JsHeap.call1Protected cb (JsHeap.globalThis()) (millisecondsValue now) |> ignore
                         elif idle then
-                            JsHeap.call1Protected cb (JsHeap.globalThis()) (idleDeadline()) |> ignore
+                            let endVal = JsHeap.get (timerState()) (JsHeap.nameLiteral "idleFrameEnd")
+                            let frameEndMs =
+                                if didTimeout then now
+                                elif JsHeap.kind endVal = JsHeap.ValueKind.number then
+                                    let endMs = milliseconds endVal
+                                    if endMs > now then endMs else now
+                                else
+                                    now + 50L
+                            JsHeap.call1Protected cb (JsHeap.globalThis()) (idleDeadline didTimeout frameEndMs) |> ignore
                         else
                             let len = if usable args then JsHeap.arrayLength args else 0L
                             if len <= 0L then
@@ -583,6 +677,9 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
             else
                 let endTime = (%clockExpr) + maxMs
                 let wallStart = HostClock.nowMs()
+                let state = timerState()
+                let prevIdleFrameEnd = JsHeap.get state (JsHeap.nameLiteral "idleFrameEnd")
+                JsHeap.set state (JsHeap.nameLiteral "idleFrameEnd") (millisecondsValue endTime) |> ignore
                 let maxTasks = 256L
                 let mutable ran = 0L
                 let mutable keepGoing = true
@@ -591,7 +688,7 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                         numberOrZero preferredKindValue
                     else
                         -1L
-                let vmTurn = JsHeap.get (timerState()) (JsHeap.nameLiteral "__vmTurn") = JsHeap.bool true
+                let vmTurn = JsHeap.get state (JsHeap.nameLiteral "__vmTurn") = JsHeap.bool true
                 let navigationPending () = vmTurn && HostTimer.vmHasNavigation() <> 0L
 
                 let withinBudget () =
@@ -640,6 +737,7 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                                 ran <- ran + drainedAfterScan
                             else
                                 keepGoing <- false
+                JsHeap.set state (JsHeap.nameLiteral "idleFrameEnd") prevIdleFrameEnd |> ignore
                 JsHeap.int ran
 
         ensureGlobalAliases() |> ignore

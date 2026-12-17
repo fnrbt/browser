@@ -1120,6 +1120,85 @@ let private runBatch50BrowserSpeedAndCompat () =
                 ok
             finally doc.Dispose()
 
+    // 2b. Separate idleHeap priority: setTimeout(0), rAF, and markBrowserTask / IntersectionObserver run before non-timed-out requestIdleCallback
+    let idlePrioritySource = """<!doctype html><title>pending</title>
+        <div id="obs" style="width:20px;height:20px"></div>
+        <script>
+        var log = [];
+        requestIdleCallback(function (d) {
+            var rem = d.timeRemaining();
+            log.push('idle:' + d.didTimeout + ':' + (rem >= 0 && rem <= 50));
+        });
+        requestIdleCallback(function (d) {
+            log.push('idleZero:' + d.didTimeout);
+        }, { timeout: 0 });
+        setTimeout(function () { log.push('t0'); }, 0);
+        requestAnimationFrame(function () { log.push('raf'); });
+        new IntersectionObserver(function (entries) {
+            if (entries.length > 0) log.push('io');
+        }).observe(document.getElementById('obs'));
+        function publish() { document.title = log.join(','); }
+        </script>"""
+    let idlePriorityOk =
+        let clock = App.EngineVmInputs.ReplayInputs(0L, [])
+        match App.EngineVm.Document.TryCreate("https://example.invalid/b65-idle-priority", idlePrioritySource, 400.0, 300.0, 1.0, inputs = clock) with
+        | Error why ->
+            eprintfn "FAIL batch65 idle priority open: %s" why
+            false
+        | Ok doc ->
+            try
+                doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                doc.Pump()
+                let actual = doc.EvaluateString("publish(); document.title")
+                let expected = "raf,t0,io,idle:false:true,idleZero:false"
+                if actual = expected then true
+                else
+                    eprintfn "FAIL batch65 idle priority: expected %s, got %s" expected actual
+                    false
+            finally doc.Dispose()
+
+    // 2c. requestIdleCallback timeout option: fires with didTimeout === true after 20ms and preempts later non-idle tasks; normal idle has didTimeout === false
+    let idleTimeoutSource = """<!doctype html><title>pending</title><script>
+        var log = [];
+        requestIdleCallback(function (d) {
+            var rem = d.timeRemaining();
+            log.push('normal:' + d.didTimeout + ':' + (rem >= 0 && rem <= 50));
+        });
+        setTimeout(function () {
+            log.push('t20');
+            setTimeout(function () { log.push('t20followup'); }, 0);
+            requestIdleCallback(function (d) {
+                log.push('lateIdle:' + d.didTimeout);
+            });
+        }, 20);
+        requestIdleCallback(function (d) {
+            var rem = d.timeRemaining();
+            log.push('timeout20:' + d.didTimeout + ':' + (rem >= 0 && rem <= 50));
+        }, { timeout: 20 });
+        function publish() { document.title = log.join(','); }
+        publish();
+        </script>"""
+    let idleTimeoutOk =
+        let clock = App.EngineVmInputs.ReplayInputs(0L, [])
+        match App.EngineVm.Document.TryCreate("https://example.invalid/b65-idle-timeout", idleTimeoutSource, 400.0, 300.0, 1.0, inputs = clock) with
+        | Error why ->
+            eprintfn "FAIL batch65 idle timeout open: %s" why
+            false
+        | Ok doc ->
+            try
+                doc.Pump()
+                let t0 = doc.EvaluateString("publish(); document.title")
+                clock.AdvanceTo 20L
+                doc.Pump()
+                let t20 = doc.EvaluateString("publish(); document.title")
+                let ok =
+                    t0 = "normal:false:true"
+                    && t20 = "normal:false:true,t20,timeout20:true:true,t20followup,lateIdle:false"
+                if not ok then
+                    eprintfn "FAIL batch65 idle timeout: t0=%s t20=%s" t0 t20
+                ok
+            finally doc.Dispose()
+
     // 3. ResizeObserver: re-observe inside callback defers cleanly without loop error; real shrink loop still fires error
     let roSource = """<!doctype html><title>pending</title>
         <div id="reobs" style="width:40px;height:20px"></div>
@@ -1194,7 +1273,7 @@ let private runBatch50BrowserSpeedAndCompat () =
         finally
             System.Environment.SetEnvironmentVariable("BROWSER_REPLAY_DATE_MS", prevReplay)
 
-    let allOk = qsaOk && timerOk && roOk && dateOk
+    let allOk = qsaOk && timerOk && idlePriorityOk && idleTimeoutOk && roOk && dateOk
     if allOk then printfn "PASS engine-vm batch50: staticNodeList, 3-heap timers, ResizeObserver re-observe, replay Date"
     allOk
 
