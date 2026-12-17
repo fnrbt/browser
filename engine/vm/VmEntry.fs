@@ -452,25 +452,22 @@ module private DocumentRuntime =
     /// Deliver the font answers the document waits for: the catalog, system answers, face bytes.
     let private deliverFonts (doc: VmDocument.Document) =
         let fonts = doc.Fonts
-        let mutable delivered = false
+        let genBefore = fonts.Generation
         if Fonts.catalogPending fonts then
             Fonts.deliverCatalog fonts (fontCatalog ())
-            delivered <- true
         let pending = Fonts.pendingMatches fonts
         if not pending.IsEmpty then
             let requests = List.toArray pending
             let mutable start = 0
             while start < requests.Length do
                 let count = min maxFontMatchBatch (requests.Length - start)
-                if deliverFontMatches fonts requests start count then
-                    delivered <- true
+                deliverFontMatches fonts requests start count |> ignore
                 start <- start + count
         for handle in Fonts.pendingFaces fonts do
             match fontFaceBytes handle with
             | Some bytes -> Fonts.deliverFace fonts handle bytes
             | None -> Fonts.failFace fonts handle "font face unavailable"
-            delivered <- true
-        delivered
+        fonts.Generation <> genBefore
 
     let settleFonts doc =
         if deliverFonts doc then VmDocument.invalidateResourceLayout doc

@@ -14430,6 +14430,68 @@ let testBatch48CompatParity () =
         sprintf "nest=%b skew=%b styleCache=%b" nestOk skewOk styleCacheOk
     )
 
+let testBatch49SpeedAndParity () =
+    test "Batch 49: box-shadow clip wrapper, post-cull image reduction, Object.hasOwn & dynamic script cache" (fun () ->
+        // 1. Outer DrawBoxShadow emits enclosing rect Clip(NonZero, [ Clip(EvenOdd, [ BoxShadow ]) ])
+        let bsCmds =
+            Browser.RendererBackend.translate
+                [ Browser.DrawOp.DrawBoxShadow (10.0, 20.0, 40.0, 30.0, 2.0, 4.0, 5.0, 0.0, Browser.DrawOp.Color.rgba 0uy 0uy 0uy 128uy, false, None) ]
+        let boxShadowClipOk =
+            bsCmds |> List.exists (function
+                | Rbt.Renderer.Cmd.Clip (_, Rbt.Renderer.Types.NonZero, [ Rbt.Renderer.Cmd.Clip (_, Rbt.Renderer.Types.EvenOdd, [ Rbt.Renderer.Cmd.BoxShadow _ ]) ]) -> true
+                | _ -> false)
+
+        // 2. translateScrollable defers getReducedImage and prepareRasterImages downscales inside Group
+        let pxSrc = Array.create (100 * 100) 0xFF0000FFu
+        let rawFb = Rbt.Renderer.Types.Framebuffer.ofArray pxSrc 100 100
+        let imgBmp = Browser.ImageHandles.ofFramebuffer rawFb
+        let imgCmds =
+            Browser.RendererBackend.translate
+                [ Browser.DrawOp.Save
+                  Browser.DrawOp.Translate (5.0, 5.0)
+                  Browser.DrawOp.DrawImage (0.0, 0.0, 20.0, 20.0, imgBmp)
+                  Browser.DrawOp.Restore ]
+        let findDrawImageW (cmds: Rbt.Renderer.Cmd list) =
+            cmds |> List.tryPick (function
+                | Rbt.Renderer.Cmd.Group (_, _, [ Rbt.Renderer.Cmd.DrawImage (fb, _, _, _) ]) -> Some fb.W
+                | Rbt.Renderer.Cmd.DrawImage (fb, _, _, _) -> Some fb.W
+                | _ -> None)
+        let deferredOk = findDrawImageW imgCmds = Some 100
+        let preparedCmds = Browser.RendererBackend.prepareRasterImages Rbt.Renderer.Types.Matrix3x2.identity imgCmds
+        let reducedOk =
+            match findDrawImageW preparedCmds with
+            | Some w -> w < 100 && w <= 22
+            | None -> false
+
+        // 3. Object.hasOwn fast path + new Function / indirect eval caching vs direct eval scope
+        let jsRes =
+            Js.Program.runToString """
+                var proto = { p: 1 };
+                var o = Object.create(proto);
+                o.a = 10;
+                o.b = 20;
+                delete o.b;
+                var hasOwnOk = Object.hasOwn(o, 'a') === true
+                    && Object.hasOwn(o, 'b') === false
+                    && Object.hasOwn(o, 'p') === false
+                    && Object.hasOwn(o, 'missing') === false
+                    && Object.hasOwn(null, 'a') === false;
+                var f1 = new Function('x', 'return x + 1;');
+                var f2 = new Function('x', 'return x + 1;');
+                f1.tag = 42;
+                var fnCacheOk = f1 !== f2 && f2.tag === undefined && f1(5) === 6 && f2(7) === 8;
+                var ev = eval;
+                var r1 = ev('10 + 20');
+                var r2 = ev('10 + 20');
+                var localOk = (function() { var z = 99; return eval('z') + r1 + r2; })() === 159;
+                hasOwnOk && fnCacheOk && localOk;
+            """
+        let jsOk = jsRes = "true"
+
+        boxShadowClipOk && deferredOk && reducedOk && jsOk,
+        sprintf "boxShadowClip=%b deferred=%b reduced=%b js=%b" boxShadowClipOk deferredOk reducedOk jsOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -14939,6 +15001,7 @@ let runAll () =
     testBatch46CompatParity()
     testBatch47CompatParity()
     testBatch48CompatParity()
+    testBatch49SpeedAndParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

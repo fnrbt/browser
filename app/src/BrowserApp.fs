@@ -1049,17 +1049,18 @@ let private vmFrameCurrentAt (state: BrowserState) (tab: TabState) (owner: App.E
     let view = width, height, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
     tab.VmFrameCurrent && tab.VmView = Some view && not owner.IsBusy && not tab.ContentDirty
 
-let private commitVmFrame (state: BrowserState) (tab: TabState) generation
-                          (width, height, zoom, scrollX, scrollY) (frame: App.EngineVm.Frame) =
+let private commitVmFrameCore (state: BrowserState) (tab: TabState) generation
+                              (width, height, zoom, scrollX, scrollY) (frame: App.EngineVm.Frame) (translateDisplayList: bool) =
     if tab.VmGeneration = generation then
         tab.VmWakeAt <- Int64.MaxValue
         if measurementInputs.IsSome then measurementOps <- Some frame.Ops
         tab.VmView <- Some (width, height, zoom, scrollX, scrollY)
-        if not frame.OpsUnchanged then
-            tab.ContentScrollable <-
-                App.EngineAttribution.time "detail.ui.translate" (fun () ->
-                    Browser.RenderService.translateScrollable frame.Ops)
-        tab.ContentCmds <- Browser.RenderService.resolveForComposition (scrollX / zoom) (scrollY / zoom) tab.ContentScrollable
+        if translateDisplayList then
+            if not frame.OpsUnchanged then
+                tab.ContentScrollable <-
+                    App.EngineAttribution.time "detail.ui.translate" (fun () ->
+                        Browser.RenderService.translateScrollable frame.Ops)
+            tab.ContentCmds <- Browser.RenderService.resolveForComposition (scrollX / zoom) (scrollY / zoom) tab.ContentScrollable
         tab.ContentHeight <- max (float height / zoom) frame.ContentHeight
         tab.ContentWidth <- max (float width / zoom) frame.ContentWidth
         if frame.Ready && state.Width = width && vmViewportHeight state = height && state.ZoomLevel = zoom then
@@ -1083,6 +1084,9 @@ let private commitVmFrame (state: BrowserState) (tab: TabState) generation
         if not frame.Ready then tab.ContentDirty <- true
         vmSession tab |> Option.iter (processVmWindowCommands state tab)
         state.WakeDriver()
+
+let private commitVmFrame (state: BrowserState) (tab: TabState) generation view (frame: App.EngineVm.Frame) =
+    commitVmFrameCore state tab generation view frame true
 
 /// Commit a frame that came back with a turn or an input. It was rendered after everything the
 /// document ran before it (operations run in order), so it answers a redraw asked for by those
@@ -1128,6 +1132,8 @@ let private readyVmView (state: BrowserState) (tab: TabState)
     let clock = Diagnostics.Stopwatch.StartNew()
     let mutable ready = false
     let mutable drainedPostViewportWork = false
+    let mutable lastTranslatedAtMs = -1000L
+    let mutable pendingOps = None
     while not ready do
         if clock.ElapsedMilliseconds > readyFrameLimitMs then
             raise (TimeoutException("Document did not produce a ready frame"))
@@ -1136,7 +1142,25 @@ let private readyVmView (state: BrowserState) (tab: TabState)
                                         scrollX / zoom, scrollY / zoom)
         if traceReadyFrames then
             eprintfn "[browse-timing] readyFrame.frame=%dms at=%dms" (clock.ElapsedMilliseconds - frameStart) frameStart
-        do! owner.OnDriverAsync(fun () -> commitVmFrame state tab generation view frame)
+        let nowMs = clock.ElapsedMilliseconds
+        let shouldTranslate = frame.Ready || lastTranslatedAtMs < 0L || (nowMs - lastTranslatedAtMs) >= 150L
+        let commitFrame =
+            if shouldTranslate then
+                lastTranslatedAtMs <- nowMs
+                if not frame.OpsUnchanged then
+                    pendingOps <- None
+                    frame
+                else
+                    match pendingOps with
+                    | Some ops ->
+                        pendingOps <- None
+                        { frame with Ops = ops; OpsUnchanged = false }
+                    | None -> frame
+            else
+                if not frame.OpsUnchanged then
+                    pendingOps <- Some frame.Ops
+                frame
+        do! owner.OnDriverAsync(fun () -> commitVmFrameCore state tab generation view commitFrame shouldTranslate)
         ready <- frame.Ready
         let wakeDelay = session.NextWakeDelayMs
         let hasImmediatePostFrameWork =
@@ -1159,7 +1183,7 @@ let private readyVmView (state: BrowserState) (tab: TabState)
                     if tab.VmGeneration = generation then processVmWindowCommands state tab session)
                 if not session.HasPendingWork then
                     let delayed = App.EngineAttribution.now ()
-                    do! System.Threading.Tasks.Task.Delay(5)
+                    do! System.Threading.Tasks.Task.Delay(16)
                     App.EngineAttribution.parent.Interval("coord.ready-poll-delay", delayed, App.EngineAttribution.now ())
                 pump <- tab.VmGeneration = generation && clock.ElapsedMilliseconds < nextFrame && session.HasPendingWork
 }

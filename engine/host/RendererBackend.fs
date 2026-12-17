@@ -41,27 +41,6 @@ let internal registerCanvasFrame (frame: R.Framebuffer) =
     canvasSamples.GetValue(frame, fun src -> lazy (sampleCanvas src)) |> ignore
     frame
 
-// Blit transforms the origin, not the size, and truncates its position. Only
-// substitute at the final device transform, leaving groups and effects intact.
-let prepareRasterImages (m: R.Matrix3x2) (commands: Rbt.Renderer.Cmd list) =
-    let integral (x: float) = float (int x) = x
-    let tryCanvas = function
-        | Rbt.Renderer.Cmd.DrawImage(src, region, dst, true)
-            when region.Pos.X = 0.0<R.px> && region.Pos.Y = 0.0<R.px>
-                 && float region.Size.X = float src.W && float region.Size.Y = float src.H
-                 && dst.Size = region.Size && integral (float dst.Pos.X) && integral (float dst.Pos.Y) ->
-            match canvasSamples.TryGetValue src with
-            | true, samples -> ValueSome (struct (samples, dst.Pos))
-            | _ -> ValueNone
-        | _ -> ValueNone
-    if m.M11 = 1.0 && m.M22 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0
-       && integral m.DX && integral m.DY && List.exists (tryCanvas >> ValueOption.isSome) commands then
-        commands |> List.map (fun cmd ->
-            match tryCanvas cmd with
-            | ValueSome (struct (samples, pos)) -> Rbt.Renderer.Cmd.Blit(samples.Value, pos, 1.0)
-            | ValueNone -> cmd)
-    else commands
-
 let private reducedImageCache =
     ConditionalWeakTable<R.Framebuffer, ConcurrentDictionary<struct (int * int * int * int * int * int), R.Framebuffer * R.Rect>>()
 
@@ -109,6 +88,53 @@ let private getReducedImage (srcFb: R.Framebuffer) (srcRect: R.Rect) (dstRect: R
             reducedFb, reducedSrc, R.rect dx dy (float reducedFb.W) (float reducedFb.H), false
         else
             reducedFb, reducedSrc, dstRect, true
+
+// Prepare visible raster images after culling: substitute 1:1 canvas Blit and
+// defer expensive ImageReduction downscaling until offscreen images are culled away.
+let rec prepareRasterImages (m: R.Matrix3x2) (commands: Rbt.Renderer.Cmd list) : Rbt.Renderer.Cmd list =
+    let integral (x: float) = float (int x) = x
+    let canCanvasBlit =
+        m.M11 = 1.0 && m.M22 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0
+        && integral m.DX && integral m.DY
+    let mapCmd cmd =
+        match cmd with
+        | Rbt.Renderer.Cmd.DrawImage(src, region, dst, true) ->
+            if canCanvasBlit
+               && region.Pos.X = 0.0<R.px> && region.Pos.Y = 0.0<R.px>
+               && float region.Size.X = float src.W && float region.Size.Y = float src.H
+               && dst.Size = region.Size && integral (float dst.Pos.X) && integral (float dst.Pos.Y) then
+                match canvasSamples.TryGetValue src with
+                | true, samples -> Rbt.Renderer.Cmd.Blit(samples.Value, dst.Pos, 1.0)
+                | _ ->
+                    let outFb, outSrc, outDst, smooth = getReducedImage src region dst m
+                    Rbt.Renderer.Cmd.DrawImage(outFb, outSrc, outDst, smooth)
+            else
+                let outFb, outSrc, outDst, smooth = getReducedImage src region dst m
+                Rbt.Renderer.Cmd.DrawImage(outFb, outSrc, outDst, smooth)
+        | Rbt.Renderer.Cmd.Group(gm, op, children) ->
+            Rbt.Renderer.Cmd.Group(gm, op, prepareRasterImages (R.Matrix3x2.multiply gm m) children)
+        | Rbt.Renderer.Cmd.Clip(p, r, children) ->
+            Rbt.Renderer.Cmd.Clip(p, r, prepareRasterImages m children)
+        | Rbt.Renderer.Cmd.Mask(mask, children) ->
+            Rbt.Renderer.Cmd.Mask(mask, prepareRasterImages m children)
+        | Rbt.Renderer.Cmd.Filtered(fs, children) ->
+            Rbt.Renderer.Cmd.Filtered(fs, prepareRasterImages m children)
+        | Rbt.Renderer.Cmd.Blend(bm, children) ->
+            Rbt.Renderer.Cmd.Blend(bm, prepareRasterImages m children)
+        | Rbt.Renderer.Cmd.AntiAlias(s, children) ->
+            Rbt.Renderer.Cmd.AntiAlias(s, prepareRasterImages m children)
+        | Rbt.Renderer.Cmd.BackdropFilter(p, r, fs, children) ->
+            Rbt.Renderer.Cmd.BackdropFilter(p, r, fs, prepareRasterImages m children)
+        | Rbt.Renderer.Cmd.TransparencyGroup(iso, ko, op, bm, mask, children) ->
+            Rbt.Renderer.Cmd.TransparencyGroup(iso, ko, op, bm, mask, prepareRasterImages m children)
+        | Rbt.Renderer.Cmd.ColorManagedGroup(conv, iso, ko, op, bm, mask, children) ->
+            Rbt.Renderer.Cmd.ColorManagedGroup(conv, iso, ko, op, bm, mask, prepareRasterImages m children)
+        | Rbt.Renderer.Cmd.ColorManagedGroup4(conv, iso, ko, op, bm, mask, children) ->
+            Rbt.Renderer.Cmd.ColorManagedGroup4(conv, iso, ko, op, bm, mask, prepareRasterImages m children)
+        | Rbt.Renderer.Cmd.SaveRestore children ->
+            Rbt.Renderer.Cmd.SaveRestore(prepareRasterImages m children)
+        | other -> other
+    List.map mapCmd commands
 
 // ============================================================================
 // State tracking
@@ -299,18 +325,122 @@ let private linearGradientEndpoints (x: float) (y: float) (w: float) (h: float) 
 
 let mutable private loadedFont: Rbt.Renderer.Text.FontData option = None
 
+/// Rasterized variable-font glyph bitmaps for axis-aligned 1x text up to 48px.
+/// Key: (face, weight, ppemQ4, glyphId, subXY, bgra). Value: None = empty glyph, Some (fb, bx0, by0).
+let private varGlyphCache = ConcurrentDictionary<struct (int * int * int * int * int * uint32), (R.Framebuffer * int * int) option>()
+let private varGlyphCacheMaxEntries = 8192
+
+let private glyphOutlineBounds (segs: R.PathSeg list) (scale: float) (ox: float) (oy: float) : (int * int * int * int) option =
+    if segs.IsEmpty then None
+    else
+        let mutable minX = System.Double.PositiveInfinity
+        let mutable minY = System.Double.PositiveInfinity
+        let mutable maxX = System.Double.NegativeInfinity
+        let mutable maxY = System.Double.NegativeInfinity
+        let inline addPt x y =
+            if x < minX then minX <- x
+            if y < minY then minY <- y
+            if x > maxX then maxX <- x
+            if y > maxY then maxY <- y
+        for seg in segs do
+            match seg with
+            | R.MoveTo p | R.LineTo p ->
+                addPt (ox + float p.X * scale) (oy + float p.Y * scale)
+            | R.QuadTo (cp, pt) ->
+                addPt (ox + float cp.X * scale) (oy + float cp.Y * scale)
+                addPt (ox + float pt.X * scale) (oy + float pt.Y * scale)
+            | R.CubicTo (cp1, cp2, pt) ->
+                addPt (ox + float cp1.X * scale) (oy + float cp1.Y * scale)
+                addPt (ox + float cp2.X * scale) (oy + float cp2.Y * scale)
+                addPt (ox + float pt.X * scale) (oy + float pt.Y * scale)
+            | R.ArcTo (_, _, _, _, _, pt) ->
+                addPt (ox + float pt.X * scale) (oy + float pt.Y * scale)
+            | R.Close -> ()
+        if System.Double.IsFinite minX && System.Double.IsFinite minY
+           && maxX > minX && maxY > minY then
+            let bx0 = int (floor minX) - 1
+            let by0 = int (floor minY) - 1
+            let bx1 = int (ceil maxX) + 1
+            let by1 = int (ceil maxY) + 1
+            let w = bx1 - bx0
+            let h = by1 - by0
+            if w > 0 && h > 0 && w <= 128 && h <= 128 then Some (bx0, by0, w, h)
+            else None
+        else None
+
 /// Glyphs of a variable face drawn away from its default instance, as one filled path of their
-/// outlines at the weight's coordinate (Browser.FontCache.instanceOutline); None for every other
+/// outlines at the weight's coordinate (Browser.FontCache.tryInstanceInfo); None for every other
 /// face, which the renderer draws as glyphs.
 let private instanceGlyphPath (face: int) (weight: int) (fontSize: float) (glyphIds: uint16[]) (positions: (float * float)[]) : R.PathSeg list option =
-    match Browser.FontCache.instanceOutline face weight with
-    | Some outline ->
-        let scale = fontSize / Browser.FontCache.unitsPerEm face
+    match Browser.FontCache.tryInstanceInfo face weight with
+    | Some (upem, outline) ->
+        let scale = fontSize / upem
         Some [ for i in 0 .. glyphIds.Length - 1 do
                  let (gx, gy) = positions.[i]
                  for seg in outline (int glyphIds.[i]) do
                      yield Rbt.Renderer.Text.translatePathSeg gx gy scale seg ]
     | None -> None
+
+let private tryEmitCachedVariableGlyphs
+    (face: int) (weight: int) (fontSize: float)
+    (glyphIds: uint16[]) (positions: (float * float)[])
+    (color: R.Color) (lin: R.Matrix3x2) (emit: Rbt.Renderer.Cmd -> unit) : bool =
+    if lin.M11 <> 1.0 || lin.M22 <> 1.0 || lin.M12 <> 0.0 || lin.M21 <> 0.0
+       || fontSize <= 0.0 || fontSize > 48.0 then
+        false
+    else
+        match Browser.FontCache.tryInstanceInfo face weight with
+        | None -> false
+        | Some (upem, outline) ->
+            if color.A = 0uy then true
+            else
+                let ppemQ4 = int (round (fontSize * 4.0))
+                let scale = fontSize / upem
+                let colorKey = (uint32 color.A <<< 24) ||| (uint32 color.R <<< 16) ||| (uint32 color.G <<< 8) ||| uint32 color.B
+                let cmds = ResizeArray<Rbt.Renderer.Cmd>(glyphIds.Length)
+                let mutable allOk = true
+                let mutable i = 0
+                while allOk && i < glyphIds.Length do
+                    let gid = int glyphIds.[i]
+                    let (gx, gy) = positions.[i]
+                    let fx = floor gx
+                    let fy = floor gy
+                    let subX = (int (floor ((gx - fx) * 4.0))) &&& 3
+                    let subY = (int (floor ((gy - fy) * 4.0))) &&& 3
+                    let subXY = subX ||| (subY <<< 2)
+                    let key = struct (face, weight, ppemQ4, gid, subXY, colorKey)
+                    match varGlyphCache.TryGetValue key with
+                    | true, Some (fb, bx0, by0) ->
+                        cmds.Add(Rbt.Renderer.Cmd.Blit(fb, R.vec2 (fx + float bx0) (fy + float by0), 1.0))
+                    | true, None -> ()
+                    | false, _ ->
+                        let rawSegs = outline gid
+                        if rawSegs.IsEmpty then
+                            if varGlyphCache.Count < varGlyphCacheMaxEntries then
+                                varGlyphCache.TryAdd(key, None) |> ignore
+                        else
+                            let ox = float subX * 0.25
+                            let oy = float subY * 0.25
+                            match glyphOutlineBounds rawSegs scale ox oy with
+                            | None ->
+                                allOk <- false
+                            | Some (bx0, by0, w, h) ->
+                                let translated =
+                                    rawSegs |> List.map (Rbt.Renderer.Text.translatePathSeg (ox - float bx0) (oy - float by0) scale)
+                                let backend = Rbt.Renderer.Raster.create ()
+                                backend.Init w h
+                                backend.Submit
+                                    [ Rbt.Renderer.Cmd.Clear (R.Color.rgba 0uy 0uy 0uy 0uy)
+                                      Rbt.Renderer.Cmd.FillPath(translated, R.Solid color, R.NonZero) ]
+                                let fb = backend.Finish()
+                                if varGlyphCache.Count < varGlyphCacheMaxEntries then
+                                    varGlyphCache.TryAdd(key, Some (fb, bx0, by0)) |> ignore
+                                cmds.Add(Rbt.Renderer.Cmd.Blit(fb, R.vec2 (fx + float bx0) (fy + float by0), 1.0))
+                    i <- i + 1
+                if allOk then
+                    for cmd in cmds do emit cmd
+                    true
+                else false
 
 let private getFont () =
     match loadedFont with
@@ -886,24 +1016,25 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
 
         | DrawOp.DrawGlyphs(glyphIds, positions, face, fontSize, weight, _italic, _fallback) ->
           let color = applyOpacity state.Opacity state.FillColor
-          match instanceGlyphPath face weight fontSize glyphIds positions with
-          | Some path -> emit (Rbt.Renderer.Cmd.FillPath(path, R.Solid color, R.NonZero))
-          | None ->
-            let font = Browser.FontCache.fontData face |> Option.defaultWith getFont
-            let glyphs =
-                [| for i in 0 .. glyphIds.Length - 1 do
-                    let (gx, gy) = positions.[i]
-                    yield { Rbt.Renderer.Text.GlyphId = int glyphIds.[i]
-                            Rbt.Renderer.Text.X = gx
-                            Rbt.Renderer.Text.Y = gy
-                            Rbt.Renderer.Text.XAdv = 0.0 } |]
-            let run : Rbt.Renderer.Text.GlyphRun = {
-                Font = font
-                FontSize = fontSize
-                Glyphs = glyphs
-                Direction = Rbt.Shaper.Shaper.LeftToRight
-            }
-            emit (Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 0.0 0.0, [run], R.Solid color))
+          if not (tryEmitCachedVariableGlyphs face weight fontSize glyphIds positions color (currentLinearTransform scopes) emit) then
+            match instanceGlyphPath face weight fontSize glyphIds positions with
+            | Some path -> emit (Rbt.Renderer.Cmd.FillPath(path, R.Solid color, R.NonZero))
+            | None ->
+              let font = Browser.FontCache.fontData face |> Option.defaultWith getFont
+              let glyphs =
+                  [| for i in 0 .. glyphIds.Length - 1 do
+                      let (gx, gy) = positions.[i]
+                      yield { Rbt.Renderer.Text.GlyphId = int glyphIds.[i]
+                              Rbt.Renderer.Text.X = gx
+                              Rbt.Renderer.Text.Y = gy
+                              Rbt.Renderer.Text.XAdv = 0.0 } |]
+              let run : Rbt.Renderer.Text.GlyphRun = {
+                  Font = font
+                  FontSize = fontSize
+                  Glyphs = glyphs
+                  Direction = Rbt.Shaper.Shaper.LeftToRight
+              }
+              emit (Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 0.0 0.0, [run], R.Solid color))
 
         | SetFont(families, size, weight, italic) ->
             state.FontFamilies <- families
@@ -916,9 +1047,7 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
         | DrawOp.DrawImage(x, y, w, h, fb) ->
             let srcRect = R.rect 0.0 0.0 (float fb.W) (float fb.H)
             let dstRect = R.rect x y w h
-            let outFb, outSrc, outDst, smooth =
-                getReducedImage (Browser.ImageHandles.framebufferOf fb) srcRect dstRect (currentLinearTransform scopes)
-            emitImage (Rbt.Renderer.Cmd.DrawImage(outFb, outSrc, outDst, smooth))
+            emitImage (Rbt.Renderer.Cmd.DrawImage(Browser.ImageHandles.framebufferOf fb, srcRect, dstRect, true))
 
         | DrawOp.DrawImageNearest(x, y, w, h, fb) ->
             let srcRect = R.rect 0.0 0.0 (float fb.W) (float fb.H)
@@ -928,9 +1057,7 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
         | DrawOp.DrawImageRegion(dx, dy, dw, dh, sx, sy, sw, sh, fb) ->
             let srcRect = R.rect sx sy sw sh
             let dstRect = R.rect dx dy dw dh
-            let outFb, outSrc, outDst, smooth =
-                getReducedImage (Browser.ImageHandles.framebufferOf fb) srcRect dstRect (currentLinearTransform scopes)
-            emitImage (Rbt.Renderer.Cmd.DrawImage(outFb, outSrc, outDst, smooth))
+            emitImage (Rbt.Renderer.Cmd.DrawImage(Browser.ImageHandles.framebufferOf fb, srcRect, dstRect, true))
 
         // A sharp, unshifted inset shadow (inset 0 0 0 Npx) is an even-odd ring; shifted or
         // blurred inset shadows blur the inverted inner frame clipped to the outer padding box.
@@ -992,7 +1119,7 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
                 let pad = abs offsetX + abs offsetY + max 0.0 blur * 3.0 + max 0.0 spread + 8.0
                 let outer = rectPath (x - pad) (y - pad) (w + 2.0 * pad) (h + 2.0 * pad)
                 let inner = gradientFillPath x y w h (radius |> Option.map (fun r -> clampR r w h))
-                emit (Rbt.Renderer.Cmd.Clip(outer @ inner, R.EvenOdd, [ shadowCmd ]))
+                emit (Rbt.Renderer.Cmd.Clip(outer, R.NonZero, [ Rbt.Renderer.Cmd.Clip(outer @ inner, R.EvenOdd, [ shadowCmd ]) ]))
             else
                 emit shadowCmd
 
