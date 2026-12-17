@@ -2470,6 +2470,311 @@ function finishLocksAfterGc() {
       Queries = [ query "#gc-out" |> withAttr "data-gc-locks" "ok" ]
       Pixels = [] }
 
+let private mutationObserverSubtreeAndFilteringFixture =
+    { Name = "MutationObserver subtree filtering and disconnected nodes"
+      Html = """<!doctype html><html><body><div id="mo-root"><div id="mo-branch"><span id="mo-leaf">init</span></div></div><div id="mo-out"></div></body></html>"""
+      Url = "https://example.test/mo-subtree-filter"
+      Width = 200
+      Height = 100
+      PumpIterations = 6
+      Mode =
+        PageScript
+            """
+(function () {
+    function check(ok, msg) { if (!ok) throw new Error(msg); }
+    var root = document.getElementById('mo-root');
+    var branch = document.getElementById('mo-branch');
+    var leaf = document.getElementById('mo-leaf');
+    var textNode = leaf.firstChild;
+
+    var keepLogs = [];
+    var otherLogs = [];
+    var childLogs = [];
+    var charLogs = [];
+
+    var keepObs = new MutationObserver(function (records) {
+        for (var i = 0; i < records.length; i++) {
+            var r = records[i];
+            keepLogs.push(r.type + ':' + r.target.id + ':' + r.attributeName + ':' + String(r.oldValue));
+        }
+    });
+    var otherObs = new MutationObserver(function (records) {
+        for (var i = 0; i < records.length; i++) {
+            var r = records[i];
+            otherLogs.push(r.type + ':' + r.target.id + ':' + r.attributeName);
+        }
+    });
+    var childObs = new MutationObserver(function (records) {
+        for (var i = 0; i < records.length; i++) {
+            var r = records[i];
+            childLogs.push(r.type + ':' + r.target.id + ':+' + r.addedNodes.length + ':-' + r.removedNodes.length);
+        }
+    });
+    var charObs = new MutationObserver(function (records) {
+        for (var i = 0; i < records.length; i++) {
+            var r = records[i];
+            charLogs.push(r.type + ':' + String(r.oldValue));
+        }
+    });
+
+    keepObs.observe(root, { subtree: true, attributes: true, attributeFilter: ['data-keep'], attributeOldValue: true });
+    otherObs.observe(root, { subtree: true, attributes: true, attributeFilter: ['data-other'] });
+    childObs.observe(root, { subtree: true, childList: true });
+    charObs.observe(root, { subtree: true, characterData: true, characterDataOldValue: true });
+
+    // Filtered out by attributeFilter and ignored by childList-only / characterData-only observers.
+    leaf.setAttribute('data-ignored', 'nope');
+    leaf.setAttribute('data-keep', 'v1');
+    leaf.setAttribute('data-keep', 'v2');
+    leaf.setAttribute('data-other', 'o1');
+
+    // Disconnected node mutations must not trigger subtree observers until attached.
+    var detached = document.createElement('em');
+    detached.setAttribute('id', 'mo-detached');
+    detached.setAttribute('data-keep', 'while-detached');
+    branch.appendChild(detached);
+    detached.setAttribute('data-keep', 'while-attached');
+    branch.removeChild(detached);
+    detached.setAttribute('data-keep', 'after-detach');
+
+    textNode.data = 'updated';
+
+    Promise.resolve().then(function () {
+        check(
+            keepLogs.join('|') === 'attributes:mo-leaf:data-keep:null|attributes:mo-leaf:data-keep:v1|attributes:mo-detached:data-keep:null',
+            'keepLogs mismatch: ' + keepLogs.join('|'));
+        check(
+            otherLogs.join('|') === 'attributes:mo-leaf:data-other',
+            'otherLogs mismatch: ' + otherLogs.join('|'));
+        check(
+            childLogs.join('|') === 'childList:mo-branch:+1:-0|childList:mo-branch:+0:-1',
+            'childLogs mismatch: ' + childLogs.join('|'));
+        check(
+            charLogs.join('|') === 'characterData:init',
+            'charLogs mismatch: ' + charLogs.join('|'));
+
+        // Disconnect keepObs and replace charObs options on the same target (clearing characterData bit).
+        keepLogs.length = 0;
+        childLogs.length = 0;
+        charLogs.length = 0;
+        keepObs.disconnect();
+        charObs.observe(root, { subtree: true, childList: true });
+
+        leaf.setAttribute('data-keep', 'v3');
+        textNode.data = 'updated-again';
+        var tail = document.createElement('b');
+        branch.appendChild(tail);
+
+        return Promise.resolve().then(function () {
+            check(keepLogs.length === 0, 'disconnected observer received records');
+            check(childLogs.join('|') === 'childList:mo-branch:+1:-0', 'childObs after disconnect mismatch: ' + childLogs.join('|'));
+            check(charLogs.join('|') === 'childList:undefined', 'charObs replaced options mismatch: ' + charLogs.join('|'));
+            document.getElementById('mo-out').setAttribute('data-mo', 'ok');
+        });
+    });
+})();
+"""
+      Queries = [ query "#mo-out" |> withAttr "data-mo" "ok" ]
+      Pixels = [] }
+
+let private intersectionObserverLifecycleFixture =
+    { Name = "IntersectionObserver target count and frame delivery"
+      Html = """<!doctype html><html><body style="margin:0"><div id="io-a" style="width:40px;height:40px;background:rgb(10,120,40)"></div><div id="io-b" style="width:40px;height:40px;background:rgb(20,80,160)"></div><div id="io-out"></div></body></html>"""
+      Url = "https://example.test/io-lifecycle"
+      Width = 200
+      Height = 120
+      PumpIterations = 3
+      Mode =
+        PageScriptWithActions(
+            """
+var ioA = document.getElementById('io-a');
+var ioB = document.getElementById('io-b');
+var ioDeliveries = [];
+var ioObserver = new IntersectionObserver(function (entries) {
+    for (var i = 0; i < entries.length; i++) {
+        ioDeliveries.push(entries[i].target.id + ':' + String(entries[i].isIntersecting));
+    }
+});
+var ioEmptyObserver = new IntersectionObserver(function (entries) {
+    ioDeliveries.push('empty:' + entries.length);
+});
+window.__ioPhase = function (step) {
+    if (step === 'check0') {
+        if (ioDeliveries.length !== 0) return 'expected 0 deliveries before observe, got ' + ioDeliveries.length;
+        ioObserver.observe(ioA);
+        return 'ok';
+    }
+    if (step === 'check1') {
+        if (ioDeliveries.join(',') !== 'io-a:true') return 'expected initial io-a:true, got ' + ioDeliveries.join(',');
+        // Duplicate observe + unobserving non-observed target + unobserving ioA.
+        ioObserver.observe(ioA);
+        ioObserver.unobserve(ioB);
+        ioObserver.unobserve(ioA);
+        ioB.style.height = '60px';
+        return 'ok';
+    }
+    if (step === 'check2') {
+        if (ioDeliveries.length !== 1) return 'expected no delivery after unobserve, got ' + ioDeliveries.join(',');
+        ioObserver.observe(ioA);
+        ioObserver.observe(ioB);
+        ioObserver.disconnect();
+        return 'ok';
+    }
+    if (step === 'check3') {
+        if (ioDeliveries.length !== 1) return 'expected no delivery after disconnect, got ' + ioDeliveries.join(',');
+        ioObserver.observe(ioA);
+        return 'ok';
+    }
+    if (step === 'check4') {
+        if (ioDeliveries.join(',') !== 'io-a:true,io-a:true') return 'expected re-observe delivery, got ' + ioDeliveries.join(',');
+        document.getElementById('io-out').setAttribute('data-io', 'ok');
+        return 'ok';
+    }
+    return 'unknown step';
+};
+""",
+            fun doc ->
+                let runStep (step: string) =
+                    let res =
+                        doc.InWorld(fun () ->
+                            Js.Program.runPageScriptStringCompletion (sprintf "window.__ioPhase('%s')" step))
+                    match res with
+                    | Some "ok" -> []
+                    | Some err -> [ sprintf "%s: %s" step err ]
+                    | None -> [ sprintf "%s: script returned nothing" step ]
+                let pumpFrames () =
+                    for _ in 1 .. 4 do
+                        doc.Tick(200.0, 120.0, 1.0, 0.0, 0.0) |> ignore
+                        doc.Pump()
+                        System.Threading.Thread.Sleep(2)
+                let f0 = runStep "check0"
+                pumpFrames ()
+                let f1 = runStep "check1"
+                pumpFrames ()
+                let f2 = runStep "check2"
+                pumpFrames ()
+                let f3 = runStep "check3"
+                pumpFrames ()
+                let f4 = runStep "check4"
+                f0 @ f1 @ f2 @ f3 @ f4)
+      Queries = [ query "#io-out" |> withAttr "data-io" "ok" ]
+      Pixels = [] }
+
+let private customElementAttributeOldValueFixture =
+    { Name = "Custom element attributeChangedCallback oldValue accuracy"
+      Html = """<!doctype html><html><body><div id="plain-el"></div><div id="ce-old-out"></div></body></html>"""
+      Url = "https://example.test/ce-old-value"
+      Width = 200
+      Height = 100
+      PumpIterations = 0
+      Mode =
+        PageScript
+            """
+(function () {
+    function check(ok, msg) { if (!ok) throw new Error(msg); }
+    var plain = document.getElementById('plain-el');
+    plain.setAttribute('data-fast', 'one');
+    plain.setAttribute('data-fast', 'two');
+    plain.removeAttribute('data-fast');
+    check(plain.getAttribute('data-fast') === null, 'plain element attribute removal');
+
+    var log = [];
+    class OldValueEl extends HTMLElement {
+        static get observedAttributes() { return ['data-a', 'data-b']; }
+        attributeChangedCallback(name, oldValue, newValue) {
+            log.push(name + ':' + String(oldValue) + ':' + String(newValue));
+        }
+    }
+    customElements.define('x-old-value', OldValueEl);
+
+    var el = document.createElement('x-old-value');
+    el.setAttribute('data-a', 'first');
+    el.setAttribute('data-a', 'second');
+    el.setAttribute('data-unobserved', 'ignored');
+    el.removeAttribute('data-a');
+    el.removeAttribute('data-a');
+    el.setAttribute('data-b', '');
+    el.removeAttribute('data-b');
+
+    check(
+        log.join('|') === 'data-a:null:first|data-a:first:second|data-a:second:null|data-a:null:null|data-b:null:|data-b::null',
+        'oldValue log mismatch: ' + log.join('|'));
+
+    var subLog = [];
+    class SubOldValueEl extends OldValueEl {
+        attributeChangedCallback(name, oldValue, newValue) {
+            subLog.push('sub:' + name + ':' + String(oldValue) + ':' + String(newValue));
+        }
+    }
+    customElements.define('x-sub-old-value', SubOldValueEl);
+    var sub = document.createElement('x-sub-old-value');
+    sub.setAttribute('data-a', 'alpha');
+    sub.removeAttribute('data-a');
+    check(
+        subLog.join('|') === 'sub:data-a:null:alpha|sub:data-a:alpha:null',
+        'subclass oldValue log mismatch: ' + subLog.join('|'));
+
+    document.getElementById('ce-old-out').setAttribute('data-ce-old', 'ok');
+})();
+"""
+      Queries = [ query "#ce-old-out" |> withAttr "data-ce-old" "ok" ]
+      Pixels = [] }
+
+let private shadowRootTraversalFixture =
+    { Name = "ShadowRoot parentNode and childNodes traversal"
+      Html = """<!doctype html><html><body><div id="sr-wrap"><div id="sr-host"></div><div id="sr-closed-host"></div></div><div id="sr-out"></div></body></html>"""
+      Url = "https://example.test/shadow-traversal"
+      Width = 200
+      Height = 100
+      PumpIterations = 0
+      Mode =
+        PageScript
+            """
+(function () {
+    function check(ok, msg) { if (!ok) throw new Error(msg); }
+    var wrap = document.getElementById('sr-wrap');
+    var host = document.getElementById('sr-host');
+    var closedHost = document.getElementById('sr-closed-host');
+
+    check(wrap.parentNode === document.body, 'regular element parentNode');
+    check(host.parentNode === wrap, 'host parentNode');
+
+    var sr = host.attachShadow({ mode: 'open' });
+    check(sr.parentNode === null, 'open ShadowRoot parentNode must be null');
+
+    var first = document.createElement('div');
+    var nested = document.createElement('span');
+    var text = document.createTextNode('leaf');
+    nested.appendChild(text);
+    first.appendChild(nested);
+    var second = document.createElement('p');
+    sr.appendChild(first);
+    sr.appendChild(second);
+
+    check(sr.childNodes.length === 2, 'ShadowRoot childNodes length');
+    check(sr.childNodes[0] === first && sr.childNodes[1] === second, 'ShadowRoot childNodes entries');
+    check(first.parentNode === sr, 'first child parentNode is ShadowRoot');
+    check(nested.parentNode === first, 'nested parentNode is first');
+    check(text.parentNode === nested, 'text parentNode is nested');
+    check(text.parentNode.parentNode.parentNode === sr, 'multi-hop parentNode reaches ShadowRoot');
+    check(text.parentNode.parentNode.parentNode.parentNode === null, 'traversal stops at ShadowRoot');
+
+    sr.removeChild(second);
+    check(sr.childNodes.length === 1 && sr.childNodes[0] === first, 'ShadowRoot childNodes after removeChild');
+
+    var closedSr = closedHost.attachShadow({ mode: 'closed' });
+    var closedChild = document.createElement('span');
+    closedSr.appendChild(closedChild);
+    check(closedSr.parentNode === null, 'closed ShadowRoot parentNode must be null');
+    check(closedSr.childNodes.length === 1 && closedSr.childNodes[0] === closedChild, 'closed ShadowRoot childNodes');
+    check(closedChild.parentNode === closedSr && closedChild.parentNode.parentNode === null, 'closed ShadowRoot traversal');
+
+    document.getElementById('sr-out').setAttribute('data-sr', 'ok');
+})();
+"""
+      Queries = [ query "#sr-out" |> withAttr "data-sr" "ok" ]
+      Pixels = [] }
+
 let private fixtures =
     [ fullBrowserAsyncMutationFixture
       modernQuoteDomMutationFixture
@@ -2491,7 +2796,11 @@ let private fixtures =
       domClickDelegationFixture
       domCustomElementsFixture
       webLocksApiFixture
-      webLocksGcFixture ]
+      webLocksGcFixture
+      mutationObserverSubtreeAndFilteringFixture
+      intersectionObserverLifecycleFixture
+      customElementAttributeOldValueFixture
+      shadowRootTraversalFixture ]
 
 let runAll () =
     results <- []

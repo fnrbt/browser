@@ -551,12 +551,15 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                 JsHeap.call1 get registry (lowerText tag)
             else JsHeap.undefined()
         else JsHeap.undefined()
+    let customElementInvokeAttributeChanged (element: JsHeap.Value) (callback: JsHeap.Value) (name: JsHeap.Value) (oldValue: JsHeap.Value) (newValue: JsHeap.Value) =
+        let ctor = customElementCtorForElement element
+        if isFunction ctor && customElementObservedContains ctor name then
+            JsHeap.call3 callback element name oldValue newValue |> ignore
+
     let customElementMaybeAttributeChanged (element: JsHeap.Value) (name: JsHeap.Value) (oldValue: JsHeap.Value) (newValue: JsHeap.Value) =
         let callback = JsHeap.get element (JsHeap.nameLiteral "attributeChangedCallback")
         if isFunction callback then
-            let ctor = customElementCtorForElement element
-            if isFunction ctor && customElementObservedContains ctor name then
-                JsHeap.call3 callback element name oldValue newValue |> ignore
+            customElementInvokeAttributeChanged element callback name oldValue newValue
         JsHeap.undefined()
 
     let attributeValueOrNullNode (node: JsHeap.Value) (name: JsHeap.Value) =
@@ -780,9 +783,21 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     // Base prototype for HTML tags without a more specific interface.
     let elementProto = htmlElementProtoValue
     let isShadowRootWrapper (value: JsHeap.Value) =
-        usable (JsHeap.hiddenGet value JsHeap.HiddenSlot.shadowHost)
-        || (isObjectLike value
-            && stringValueEquals (vmCall1 (JsHeap.nameLiteral "tagName") value) (JsHeap.stringLiteral "#shadow-root"))
+        if usable (JsHeap.hiddenGet value JsHeap.HiddenSlot.shadowHost) then
+            true
+        elif not (isObjectLike value) then
+            false
+        else
+            let proto = JsHeap.prototypeOf value
+            if JsHeap.hiddenGet value JsHeap.HiddenSlot.domInitialized = JsHeap.bool true
+               && (proto = htmlElementProtoValue
+                   || proto = elementProtoChainValue
+                   || proto = textProtoValue
+                   || proto = documentProtoValue
+                   || (isObjectLike proto && JsHeap.prototypeOf proto = htmlElementProtoValue)) then
+                false
+            else
+                stringValueEquals (vmCall1 (JsHeap.nameLiteral "tagName") value) (JsHeap.stringLiteral "#shadow-root")
 
     let protoInheritsFrom (proto: JsHeap.Value) (ancestor: JsHeap.Value) =
         let mutable cur = proto
@@ -999,20 +1014,26 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let elementSetAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
         let attrName = elementAttributeName thisArg name
         let attrValue = JsHeap.toString value
-        let oldValue = attributeValueOrNullNode thisArg attrName
+        let callback = JsHeap.get thisArg (JsHeap.nameLiteral "attributeChangedCallback")
+        let hasCallback = isFunction callback
+        let oldValue = if hasCallback then attributeValueOrNullNode thisArg attrName else JsHeap.null_()
         vmCall3 (JsHeap.nameLiteral "setAttribute") thisArg attrName attrValue |> ignore
         if stringValueEquals attrName (JsHeap.stringLiteral "loop") && tagNameIsMedia (nodeTagLowerValue thisArg) then
             vmCall2 (JsHeap.nameLiteral "mediaLoop") thisArg (JsHeap.bool true) |> ignore
-        customElementMaybeAttributeChanged thisArg attrName oldValue attrValue |> ignore
+        if hasCallback then
+            customElementInvokeAttributeChanged thisArg callback attrName oldValue attrValue
         JsHeap.undefined ()
 
     let elementRemoveAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
         let attrName = elementAttributeName thisArg name
-        let oldValue = attributeValueOrNullNode thisArg attrName
+        let callback = JsHeap.get thisArg (JsHeap.nameLiteral "attributeChangedCallback")
+        let hasCallback = isFunction callback
+        let oldValue = if hasCallback then attributeValueOrNullNode thisArg attrName else JsHeap.null_()
         vmCall2 (JsHeap.nameLiteral "removeAttribute") thisArg attrName |> ignore
         if stringValueEquals attrName (JsHeap.stringLiteral "loop") && tagNameIsMedia (nodeTagLowerValue thisArg) then
             vmCall2 (JsHeap.nameLiteral "mediaLoop") thisArg (JsHeap.bool false) |> ignore
-        customElementMaybeAttributeChanged thisArg attrName oldValue (JsHeap.null_()) |> ignore
+        if hasCallback then
+            customElementInvokeAttributeChanged thisArg callback attrName oldValue (JsHeap.null_())
         JsHeap.undefined ()
 
     let elementRemoveAttributeNS (thisArg: JsHeap.Value) (_ns: JsHeap.Value) (localName: JsHeap.Value) =
@@ -3425,6 +3446,41 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     // Records and registrations are rooted in the JS heap. Mutations only enqueue;
     // the embedder calls the checkpoint hook after promise jobs, never synchronously.
     let mutable mutationObservers = JsHeap.newArray 0L
+    // Cross-closure counters/bitmasks live in JsHeap 1-element cells for QuoteLang JIT.
+    let mutationKindMaskCell = JsHeap.newArray 1L
+    JsHeap.arraySet mutationKindMaskCell 0L (JsHeap.int 0L) |> ignore
+    let activeIntersectionCountCell = JsHeap.newArray 1L
+    JsHeap.arraySet activeIntersectionCountCell 0L (JsHeap.int 0L) |> ignore
+
+    let getMutationKindMask () =
+        JsHeap.intValue (JsHeap.arrayGetIndex mutationKindMaskCell 0L)
+    let setMutationKindMask (mask: int64) =
+        JsHeap.arraySet mutationKindMaskCell 0L (JsHeap.int mask) |> ignore
+    let registrationKindMask (options: JsHeap.Value) =
+        let mutable mask = 0L
+        if JsHeap.get options (JsHeap.nameLiteral "attributes") = JsHeap.bool true then
+            mask <- mask ||| 1L
+        if JsHeap.get options (JsHeap.nameLiteral "characterData") = JsHeap.bool true then
+            mask <- mask ||| 2L
+        if JsHeap.get options (JsHeap.nameLiteral "childList") = JsHeap.bool true then
+            mask <- mask ||| 4L
+        mask
+    let recomputeMutationKindMask () =
+        let mutable mask = 0L
+        let observerCount = JsHeap.arrayLength mutationObservers
+        let mutable observerIndex = 0L
+        while observerIndex < observerCount do
+            let observer = JsHeap.arrayGetIndex mutationObservers observerIndex
+            let registrations = JsHeap.hiddenGet observer JsHeap.HiddenSlot.mutationObserverTargets
+            let regCount = JsHeap.arrayLength registrations
+            let mutable regIndex = 0L
+            while regIndex < regCount do
+                let registration = JsHeap.arrayGetIndex registrations regIndex
+                let options = JsHeap.get registration (JsHeap.nameLiteral "options")
+                mask <- mask ||| registrationKindMask options
+                regIndex <- regIndex + 1L
+            observerIndex <- observerIndex + 1L
+        setMutationKindMask mask
 
     let mutationObserverCtor (thisArg: JsHeap.Value) (callback: JsHeap.Value) =
         if not (isFunction callback) then
@@ -3489,6 +3545,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                     JsHeap.arrayPush mutationObservers thisArg |> ignore
                     if JsHeap.arrayLength mutationObservers = 1L then
                         vmCall1 (JsHeap.nameLiteral "setMutationRecording") (JsHeap.bool true) |> ignore
+                recomputeMutationKindMask ()
                 JsHeap.undefined()
 
     let mutationObserverDisconnect (thisArg: JsHeap.Value) =
@@ -3501,6 +3558,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             if observer <> thisArg then JsHeap.arrayPush remaining observer |> ignore
             i <- i + 1L
         mutationObservers <- remaining
+        recomputeMutationKindMask ()
         if i > 0L && JsHeap.arrayLength remaining = 0L then
             vmCall1 (JsHeap.nameLiteral "setMutationRecording") (JsHeap.bool false) |> ignore
         JsHeap.undefined()
@@ -3513,79 +3571,112 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     // record: { type, target, addedNodes, removedNodes, previousSibling,
     // nextSibling, attributeName, attributeNamespace, oldValue }.
     let mutationRecord (_thisArg: JsHeap.Value) (record: JsHeap.Value) =
-        let target = JsHeap.get record (JsHeap.nameLiteral "target")
-        let kind = JsHeap.get record (JsHeap.nameLiteral "type")
-        let name = JsHeap.get record (JsHeap.nameLiteral "attributeName")
-        let isAttributes = stringValueEquals kind (JsHeap.stringLiteral "attributes")
-        let isCharacterData = stringValueEquals kind (JsHeap.stringLiteral "characterData")
-        let isChildList = stringValueEquals kind (JsHeap.stringLiteral "childList")
-        let mutable observerIndex = 0L
-        while observerIndex < JsHeap.arrayLength mutationObservers do
-            let observer = JsHeap.arrayGetIndex mutationObservers observerIndex
-            let registrations = JsHeap.hiddenGet observer JsHeap.HiddenSlot.mutationObserverTargets
-            let mutable registrationIndex = 0L
-            let mutable selected = JsHeap.undefined()
-            while registrationIndex < JsHeap.arrayLength registrations && not (usable selected) do
-                let registration = JsHeap.arrayGetIndex registrations registrationIndex
-                let root = JsHeap.get registration (JsHeap.nameLiteral "target")
-                let options = JsHeap.get registration (JsHeap.nameLiteral "options")
-                let subtree = JsHeap.get options (JsHeap.nameLiteral "subtree") = JsHeap.bool true
-                let matchesTarget =
-                    if root = target then true
-                    elif subtree then
-                        let mutable ancestor = parentNodeGetter target
-                        let mutable matchFound = false
-                        let mutable guard = 0L
-                        while isObjectLike ancestor && not matchFound && guard < 1024L do
-                            if ancestor = root then matchFound <- true
-                            else ancestor <- parentNodeGetter ancestor
-                            guard <- guard + 1L
-                        matchFound
-                    else false
-                let matchesKind =
-                    if isAttributes then
-                        JsHeap.get options (JsHeap.nameLiteral "attributes") = JsHeap.bool true
-                    elif isCharacterData then
-                        JsHeap.get options (JsHeap.nameLiteral "characterData") = JsHeap.bool true
-                    else
-                        isChildList
-                        && JsHeap.get options (JsHeap.nameLiteral "childList") = JsHeap.bool true
-                let filter = JsHeap.get options (JsHeap.nameLiteral "attributeFilter")
-                let mutable matchesName =
-                    not isAttributes || JsHeap.kind filter <> JsHeap.ValueKind.array
-                if not matchesName then
-                    let mutable filterIndex = 0L
-                    while filterIndex < JsHeap.arrayLength filter && not matchesName do
-                        matchesName <- stringValueEquals (JsHeap.arrayGetIndex filter filterIndex) name
-                        filterIndex <- filterIndex + 1L
-                if matchesTarget && matchesKind && matchesName then selected <- options
-                registrationIndex <- registrationIndex + 1L
-            if usable selected then
-                let copy = JsHeap.newObject()
-                JsHeap.set copy (JsHeap.nameLiteral "type") kind |> ignore
-                JsHeap.set copy (JsHeap.nameLiteral "target") target |> ignore
-                JsHeap.set copy (JsHeap.nameLiteral "attributeName") (if isAttributes then name else JsHeap.null_()) |> ignore
-                JsHeap.set copy (JsHeap.nameLiteral "attributeNamespace") (JsHeap.null_()) |> ignore
-                let old =
-                    if (isAttributes
-                        && JsHeap.get selected (JsHeap.nameLiteral "attributeOldValue") = JsHeap.bool true)
-                       || (isCharacterData
-                           && JsHeap.get selected (JsHeap.nameLiteral "characterDataOldValue") = JsHeap.bool true) then
-                        let value = JsHeap.get record (JsHeap.nameLiteral "oldValue")
-                        if usable value then value else JsHeap.null_()
+        let observerCount = JsHeap.arrayLength mutationObservers
+        if observerCount = 0L then
+            JsHeap.undefined()
+        else
+            let kind = JsHeap.get record (JsHeap.nameLiteral "type")
+            let isAttributes = stringValueEquals kind (JsHeap.stringLiteral "attributes")
+            let isCharacterData = not isAttributes && stringValueEquals kind (JsHeap.stringLiteral "characterData")
+            let isChildList = not isAttributes && not isCharacterData && stringValueEquals kind (JsHeap.stringLiteral "childList")
+            let kindBit =
+                if isAttributes then 1L
+                elif isCharacterData then 2L
+                elif isChildList then 4L
+                else 0L
+            if kindBit = 0L || (getMutationKindMask () &&& kindBit) = 0L then
+                JsHeap.undefined()
+            else
+                let target = JsHeap.get record (JsHeap.nameLiteral "target")
+                let name =
+                    if isAttributes then JsHeap.get record (JsHeap.nameLiteral "attributeName")
                     else JsHeap.null_()
-                JsHeap.set copy (JsHeap.nameLiteral "oldValue") old |> ignore
-                let added = JsHeap.get record (JsHeap.nameLiteral "addedNodes")
-                let removed = JsHeap.get record (JsHeap.nameLiteral "removedNodes")
-                JsHeap.set copy (JsHeap.nameLiteral "addedNodes") (if JsHeap.kind added = JsHeap.ValueKind.array then added else JsHeap.newArray 0L) |> ignore
-                JsHeap.set copy (JsHeap.nameLiteral "removedNodes") (if JsHeap.kind removed = JsHeap.ValueKind.array then removed else JsHeap.newArray 0L) |> ignore
-                let previous = JsHeap.get record (JsHeap.nameLiteral "previousSibling")
-                let next = JsHeap.get record (JsHeap.nameLiteral "nextSibling")
-                JsHeap.set copy (JsHeap.nameLiteral "previousSibling") (if usable previous then previous else JsHeap.null_()) |> ignore
-                JsHeap.set copy (JsHeap.nameLiteral "nextSibling") (if usable next then next else JsHeap.null_()) |> ignore
-                JsHeap.arrayPush (JsHeap.hiddenGet observer JsHeap.HiddenSlot.mutationObserverRecords) copy |> ignore
-            observerIndex <- observerIndex + 1L
-        JsHeap.undefined()
+                let mutable ancestors = JsHeap.undefined()
+                let mutable ancestorsLoaded = false
+                let mutable observerIndex = 0L
+                while observerIndex < observerCount do
+                    let observer = JsHeap.arrayGetIndex mutationObservers observerIndex
+                    let registrations = JsHeap.hiddenGet observer JsHeap.HiddenSlot.mutationObserverTargets
+                    let regCount = JsHeap.arrayLength registrations
+                    let mutable registrationIndex = 0L
+                    let mutable selected = JsHeap.undefined()
+                    while registrationIndex < regCount && not (usable selected) do
+                        let registration = JsHeap.arrayGetIndex registrations registrationIndex
+                        let options = JsHeap.get registration (JsHeap.nameLiteral "options")
+                        let matchesKind =
+                            if isAttributes then
+                                JsHeap.get options (JsHeap.nameLiteral "attributes") = JsHeap.bool true
+                            elif isCharacterData then
+                                JsHeap.get options (JsHeap.nameLiteral "characterData") = JsHeap.bool true
+                            else
+                                isChildList
+                                && JsHeap.get options (JsHeap.nameLiteral "childList") = JsHeap.bool true
+                        let mutable matchesName = false
+                        if matchesKind then
+                            if not isAttributes then
+                                matchesName <- true
+                            else
+                                let filter = JsHeap.get options (JsHeap.nameLiteral "attributeFilter")
+                                if JsHeap.kind filter <> JsHeap.ValueKind.array then
+                                    matchesName <- true
+                                else
+                                    let filterLen = JsHeap.arrayLength filter
+                                    let mutable filterIndex = 0L
+                                    while filterIndex < filterLen && not matchesName do
+                                        matchesName <- stringValueEquals (JsHeap.arrayGetIndex filter filterIndex) name
+                                        filterIndex <- filterIndex + 1L
+                        if matchesName then
+                            let root = JsHeap.get registration (JsHeap.nameLiteral "target")
+                            let matchesTarget =
+                                if root = target then true
+                                elif JsHeap.get options (JsHeap.nameLiteral "subtree") = JsHeap.bool true then
+                                    if not ancestorsLoaded then
+                                        let list = JsHeap.newArray 0L
+                                        let mutable ancestor = parentNodeGetter target
+                                        let mutable guard = 0L
+                                        while isObjectLike ancestor && guard < 1024L do
+                                            JsHeap.arrayPush list ancestor |> ignore
+                                            ancestor <- parentNodeGetter ancestor
+                                            guard <- guard + 1L
+                                        ancestors <- list
+                                        ancestorsLoaded <- true
+                                    let ancestorCount = JsHeap.arrayLength ancestors
+                                    let mutable ancestorIndex = 0L
+                                    let mutable matchFound = false
+                                    while ancestorIndex < ancestorCount && not matchFound do
+                                        if JsHeap.arrayGetIndex ancestors ancestorIndex = root then
+                                            matchFound <- true
+                                        ancestorIndex <- ancestorIndex + 1L
+                                    matchFound
+                                else false
+                            if matchesTarget then selected <- options
+                        registrationIndex <- registrationIndex + 1L
+                    if usable selected then
+                        let copy = JsHeap.newObject()
+                        JsHeap.set copy (JsHeap.nameLiteral "type") kind |> ignore
+                        JsHeap.set copy (JsHeap.nameLiteral "target") target |> ignore
+                        JsHeap.set copy (JsHeap.nameLiteral "attributeName") (if isAttributes then name else JsHeap.null_()) |> ignore
+                        JsHeap.set copy (JsHeap.nameLiteral "attributeNamespace") (JsHeap.null_()) |> ignore
+                        let old =
+                            if (isAttributes
+                                && JsHeap.get selected (JsHeap.nameLiteral "attributeOldValue") = JsHeap.bool true)
+                               || (isCharacterData
+                                   && JsHeap.get selected (JsHeap.nameLiteral "characterDataOldValue") = JsHeap.bool true) then
+                                let value = JsHeap.get record (JsHeap.nameLiteral "oldValue")
+                                if usable value then value else JsHeap.null_()
+                            else JsHeap.null_()
+                        JsHeap.set copy (JsHeap.nameLiteral "oldValue") old |> ignore
+                        let added = JsHeap.get record (JsHeap.nameLiteral "addedNodes")
+                        let removed = JsHeap.get record (JsHeap.nameLiteral "removedNodes")
+                        JsHeap.set copy (JsHeap.nameLiteral "addedNodes") (if JsHeap.kind added = JsHeap.ValueKind.array then added else JsHeap.newArray 0L) |> ignore
+                        JsHeap.set copy (JsHeap.nameLiteral "removedNodes") (if JsHeap.kind removed = JsHeap.ValueKind.array then removed else JsHeap.newArray 0L) |> ignore
+                        let previous = JsHeap.get record (JsHeap.nameLiteral "previousSibling")
+                        let next = JsHeap.get record (JsHeap.nameLiteral "nextSibling")
+                        JsHeap.set copy (JsHeap.nameLiteral "previousSibling") (if usable previous then previous else JsHeap.null_()) |> ignore
+                        JsHeap.set copy (JsHeap.nameLiteral "nextSibling") (if usable next then next else JsHeap.null_()) |> ignore
+                        JsHeap.arrayPush (JsHeap.hiddenGet observer JsHeap.HiddenSlot.mutationObserverRecords) copy |> ignore
+                    observerIndex <- observerIndex + 1L
+                JsHeap.undefined()
 
     let mutationCheckpoint (_thisArg: JsHeap.Value) =
         let pendingObservers = mutationObservers
@@ -3605,6 +3696,8 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         if JsHeap.arrayLength mutationObservers > 0L then
             vmCall1 (JsHeap.nameLiteral "setMutationRecording") (JsHeap.bool false) |> ignore
         mutationObservers <- JsHeap.newArray 0L
+        setMutationKindMask 0L
+        JsHeap.arraySet activeIntersectionCountCell 0L (JsHeap.int 0L) |> ignore
         JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.domState (JsHeap.undefined()) |> ignore
         JsHeap.undefined()
     let intrinsicObject = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Object")
@@ -3640,19 +3733,69 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                 |> JsObjectDef.defineProperty (JsHeap.nameLiteral "rootMargin") (JsHeap.get config (JsHeap.nameLiteral "rootMargin")) false true true
                 |> JsObjectDef.defineProperty (JsHeap.nameLiteral "thresholds") thresholds false true true
                 |> JsObjectDef.value |> ignore
+                let stateRecord = JsHeap.newArray 2L
+                JsHeap.arraySet stateRecord 0L (JsHeap.get config (JsHeap.nameLiteral "state")) |> ignore
+                JsHeap.arraySet stateRecord 1L (JsHeap.newArray 0L) |> ignore
                 JsHeap.hiddenSet self JsHeap.HiddenSlot.intersectionObserverCallback callback |> ignore
-                JsHeap.hiddenSet self JsHeap.HiddenSlot.intersectionObserverState (JsHeap.get config (JsHeap.nameLiteral "state")) |> ignore
+                JsHeap.hiddenSet self JsHeap.HiddenSlot.intersectionObserverState stateRecord |> ignore
                 self
 
     let intersectionObserverCall (_self: JsHeap.Value) (_callback: JsHeap.Value) =
         JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "IntersectionObserver must be constructed with new"))
-    let intersectionState (self: JsHeap.Value) = JsHeap.hiddenGet self JsHeap.HiddenSlot.intersectionObserverState
+    let getActiveIntersectionCount () =
+        JsHeap.intValue (JsHeap.arrayGetIndex activeIntersectionCountCell 0L)
+    let addActiveIntersectionCount (delta: int64) =
+        let next = getActiveIntersectionCount () + delta
+        JsHeap.arraySet activeIntersectionCountCell 0L (JsHeap.int (if next > 0L then next else 0L)) |> ignore
+    let intersectionRecord (self: JsHeap.Value) =
+        JsHeap.hiddenGet self JsHeap.HiddenSlot.intersectionObserverState
+    let intersectionState (self: JsHeap.Value) =
+        let record = intersectionRecord self
+        if JsHeap.kind record = JsHeap.ValueKind.array then JsHeap.arrayGetIndex record 0L
+        else JsHeap.undefined()
     let intersectionObserverObserve (self: JsHeap.Value) (target: JsHeap.Value) =
-        vmCall2 (JsHeap.nameLiteral "observeIntersection") (intersectionState self) target
+        let result = vmCall2 (JsHeap.nameLiteral "observeIntersection") (intersectionState self) target
+        let record = intersectionRecord self
+        if JsHeap.kind record = JsHeap.ValueKind.array then
+            let targets = JsHeap.arrayGetIndex record 1L
+            let len = JsHeap.arrayLength targets
+            let mutable i = 0L
+            let mutable found = false
+            while i < len && not found do
+                if JsHeap.arrayGetIndex targets i = target then found <- true
+                i <- i + 1L
+            if not found then
+                JsHeap.arrayPush targets target |> ignore
+                addActiveIntersectionCount 1L
+        result
     let intersectionObserverUnobserve (self: JsHeap.Value) (target: JsHeap.Value) =
-        vmCall2 (JsHeap.nameLiteral "unobserveIntersection") (intersectionState self) target
+        let result = vmCall2 (JsHeap.nameLiteral "unobserveIntersection") (intersectionState self) target
+        let record = intersectionRecord self
+        if JsHeap.kind record = JsHeap.ValueKind.array then
+            let targets = JsHeap.arrayGetIndex record 1L
+            let len = JsHeap.arrayLength targets
+            let remaining = JsHeap.newArray 0L
+            let mutable i = 0L
+            let mutable removedCount = 0L
+            while i < len do
+                let item = JsHeap.arrayGetIndex targets i
+                if item = target then removedCount <- removedCount + 1L
+                else JsHeap.arrayPush remaining item |> ignore
+                i <- i + 1L
+            if removedCount > 0L then
+                JsHeap.arraySet record 1L remaining |> ignore
+                addActiveIntersectionCount -removedCount
+        result
     let intersectionObserverDisconnect (self: JsHeap.Value) =
-        vmCall1 (JsHeap.nameLiteral "disconnectIntersection") (intersectionState self)
+        let result = vmCall1 (JsHeap.nameLiteral "disconnectIntersection") (intersectionState self)
+        let record = intersectionRecord self
+        if JsHeap.kind record = JsHeap.ValueKind.array then
+            let targets = JsHeap.arrayGetIndex record 1L
+            let len = JsHeap.arrayLength targets
+            if len > 0L then
+                JsHeap.arraySet record 1L (JsHeap.newArray 0L) |> ignore
+                addActiveIntersectionCount -len
+        result
 
     let entryField (self: JsHeap.Value) (name: JsHeap.Name) =
         let data = JsHeap.hiddenGet self JsHeap.HiddenSlot.intersectionEntryData
@@ -3720,10 +3863,13 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let performanceClock = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "performance")
     let intersectionClock = JsHeap.get performanceClock (JsHeap.nameLiteral "now")
     let sampleIntersections (_self: JsHeap.Value) =
-        let time = JsHeap.call0 intersectionClock performanceClock
-        if vmCall1 (JsHeap.nameLiteral "sampleIntersectionRecords") time = JsHeap.bool true then
-            markBrowserTask (JsHeap.call2 scheduleIntersection (JsHeap.globalThis()) deliverIntersectionTask (JsHeap.int 0L))
-        JsHeap.undefined()
+        if getActiveIntersectionCount () = 0L then
+            JsHeap.undefined()
+        else
+            let time = JsHeap.call0 intersectionClock performanceClock
+            if vmCall1 (JsHeap.nameLiteral "sampleIntersectionRecords") time = JsHeap.bool true then
+                markBrowserTask (JsHeap.call2 scheduleIntersection (JsHeap.globalThis()) deliverIntersectionTask (JsHeap.int 0L))
+            JsHeap.undefined()
 
     let mutationObserverClass =
         JsClass.defineClass<ThinMutationObserverBrand, _> (JsHeap.nameLiteral "MutationObserver") mutationObserverCtor objectPrototype
