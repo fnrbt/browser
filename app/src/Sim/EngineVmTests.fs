@@ -388,7 +388,6 @@ let runCanvasPixels () =
         false
 
 let runFontLoading () =
-    App.EngineVm.configureVm ()
     let html = """<!doctype html><title>waiting</title>
         <style>body { font: 24px "VM Font Probe", sans-serif }</style><p>PROBE</p>
         <script>
@@ -457,24 +456,12 @@ let runFontLoading () =
                  { Status = 404; Bytes = [||]; ContentType = Some "text/plain"; EffectiveUrl = usaUrl + "sourcesanspro-light-webfont.woff2" }
                  usaUrl + "sourcesanspro-regular-webfont.woff2",
                  { Status = 200; Bytes = sourceSansWoff2; ContentType = Some "font/woff2"; EffectiveUrl = usaUrl + "sourcesanspro-regular-webfont.woff2" }])
-        let wasEnabled = App.EngineAttribution.Child.enabled
-        App.EngineAttribution.Child.enabled <- true
-        App.EngineAttribution.Child.reset ()
+        App.EngineAttribution.parent.Take() |> ignore
         let usaFrame, buckets =
-            try
-                match App.EngineVm.Document.TryCreate(usaUrl, usaHtml, 390., 200., 1., inputs = usaInputs) with
-                | Error reason -> failwithf "USA webfont document refused: %s" reason
-                | Ok usaDoc ->
-                    try
-                        usaDoc.Tick(390., 200., 1., 0., 0.) |> ignore
-                        usaDoc.Pump()
-                        let f2 = usaDoc.Tick(390., 200., 1., 0., 0.)
-                        f2, App.EngineAttribution.Child.take ()
-                    finally
-                        usaDoc.Dispose()
-            finally
-                App.EngineAttribution.Child.reset ()
-                App.EngineAttribution.Child.enabled <- wasEnabled
+            use usaDoc = App.EngineDocumentSession.Session.StartAsync(usaUrl, usaHtml, 390., 200., 1., inputs = usaInputs) |> wait
+            let _ = usaDoc.PumpFrameAsync(390., 200., 1., 0., 0.) |> wait
+            let f2 = usaDoc.PumpFrameAsync(390., 200., 1., 0., 0.) |> wait
+            f2, App.EngineAttribution.parent.Take()
         let loadFontFaceCount =
             buckets
             |> Array.tryFind (fun b -> b.Name = "native.query.load-font-face")
