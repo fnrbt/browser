@@ -103,7 +103,7 @@ module private DocumentRuntime =
 
     let mutable private lastFramePaint :
         (IncrementalLayout.MLayoutBox * Browser.Selection.SelectionRange option * Map<int, float * float> *
-         (int * Browser.Style.Style option) list * float * float * float * int64 *
+         (int * Browser.Style.Style option) list * float * float * float * int64 * int *
          float * float * DrawOp.Color) option = None
 
     let mutable private lastKeyframesSheet : CssParser.StyleSheet option = None
@@ -479,6 +479,9 @@ module private DocumentRuntime =
         let fonts = doc.Fonts
         let genBefore = fonts.Generation
         if Fonts.catalogPending fonts then
+            // Fonts.create () pre-populates catalogSpecs (); clear them so startup only delivers
+            // the default face and system matches/faces are fetched lazily as layout/CSS requests them.
+            fonts.Matches.Clear()
             Fonts.deliverCatalog fonts (fontCatalog ())
         let pending = Fonts.pendingMatches fonts
         if not pending.IsEmpty then
@@ -757,6 +760,8 @@ module private DocumentRuntime =
     let private renderWithLayout (doc: VmDocument.Document) (precomputedRoot: IncrementalLayout.MLayoutBox option) =
         let width, height = doc.ViewWidth, doc.ViewHeight
         let scrollX, scrollY = doc.ScrollX, doc.ScrollY
+        let bandStep = max 256.0 (floor height)
+        let bandIdx = int (floor (max 0.0 scrollY / bandStep))
         let root =
             match precomputedRoot with
             | Some r -> r
@@ -766,7 +771,7 @@ module private DocumentRuntime =
         let topLayer = VmDocument.topLayerForPaint doc
         let unchangedHit =
             match lastFramePaint with
-            | Some (prevRoot, prevSelection, prevInnerScroll, prevTopLayer, prevWidth, prevHeight, prevScale, prevEpoch, prevW, prevH, prevBg)
+            | Some (prevRoot, prevSelection, prevInnerScroll, prevTopLayer, prevWidth, prevHeight, prevScale, prevEpoch, prevBandIdx, prevW, prevH, prevBg)
                 when obj.ReferenceEquals(prevRoot, root)
                      && prevSelection = doc.Selection
                      && prevInnerScroll = doc.InnerScroll
@@ -775,6 +780,7 @@ module private DocumentRuntime =
                      && prevHeight = height
                      && prevScale = doc.LastScale
                      && prevEpoch = paintEpoch
+                     && prevBandIdx = bandIdx
                      && not doc.ResourcesDirty ->
                 Some (prevW, prevH, prevBg)
             | _ -> None
@@ -848,8 +854,11 @@ module private DocumentRuntime =
                         if animOverrides.IsEmpty then VmDocument.stackingFor doc root
                         else IncrementalLayout.stackingPlanWithOverrides animOverrides root
                     let painted =
-                        if preReady then Paint.paintWithStacking stacking root
-                        else Paint.paintWithStackingViewport (scrollY - height * 0.5) (scrollY + height * 1.5) stacking root
+                        if preReady then
+                            let bandStart = float bandIdx * bandStep
+                            Paint.paintWithStackingViewport (bandStart - height * 0.5) (bandStart + bandStep + height * 1.5) stacking root
+                        else
+                            Paint.paintWithStackingViewport (scrollY - height * 0.5) (scrollY + height * 1.5) stacking root
                     let result = bgOps @ painted
                     scrollDepBg <- scrollDepBg || Paint.usedScrollDependentBackground
                     result
@@ -868,7 +877,7 @@ module private DocumentRuntime =
                     Paint.topLayer <- []
             if preReady && bgOps.IsEmpty && not scrollDepBg then
                 lastFramePaint <-
-                    Some (root, doc.Selection, doc.InnerScroll, topLayer, width, height, doc.LastScale, paintEpoch, totalW, totalH, background)
+                    Some (root, doc.Selection, doc.InnerScroll, topLayer, width, height, doc.LastScale, paintEpoch, bandIdx, totalW, totalH, background)
             else
                 lastFramePaint <- None
             mark 3
