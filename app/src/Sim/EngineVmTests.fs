@@ -388,6 +388,7 @@ let runCanvasPixels () =
         false
 
 let runFontLoading () =
+    App.EngineVm.configureVm ()
     let html = """<!doctype html><title>waiting</title>
         <style>body { font: 24px "VM Font Probe", sans-serif }</style><p>PROBE</p>
         <script>

@@ -110,10 +110,10 @@ let private createCapability (rt: LockRuntime) : JsValue * JsValue * JsValue =
 
 let private enqueueMicrotask (rt: LockRuntime) (name: string) (fn: unit -> unit) : unit =
     let cb =
-        JsInterop.export0 name 0 (fun _ _ ->
+        JsInterop.export1 name 1 (fun _ _ _ ->
             fn ()
             JsInterop.undefined ())
-    call1 rt.QueueMicrotask rt.Global cb |> ignore
+    call2 rt.PromiseThen (resolvePromise rt (JsInterop.undefined ())) cb (JsInterop.undefined ()) |> ignore
 
 let private signalAbortReason (rt: LockRuntime) (abortSig: JsValue) : JsValue =
     let r = rt.SignalReason abortSig
