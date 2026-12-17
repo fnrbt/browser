@@ -1657,6 +1657,235 @@ let private testMicrotaskThrowAfterTopLevelReturnUsesFreshEntryFrame () =
                 try Js.Program.resetEngineForTesting() with _ -> ())
         "caught"
 
+let private testPromiseBatch65Reactions () =
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise fan-out drains single-enqueue queue in FIFO order"
+        """
+        (function(){
+            var log = [];
+            var res;
+            var p = new Promise(function(r){ res = r; });
+            p.then(function(v){ log.push('a:' + v); });
+            p.then(function(v){
+                log.push('b:' + v);
+                Promise.resolve(v + 1).then(function(v2){ log.push('b2:' + v2); });
+                queueMicrotask(function(){ log.push('qm'); });
+            });
+            p.then(function(v){ log.push('c:' + v); });
+            p.then(function(v){ log.push('d:' + v); });
+            res(5);
+            Promise.resolve(9).then(function(v){ log.push('s1:' + v); });
+            Promise.resolve(10).then(function(v){
+                log.push('s2:' + v);
+                queueMicrotask(function(){ globalThis.__b65_fanout = log.join(','); });
+            });
+        })();
+        """
+        "__b65_fanout"
+        "a:5,b:5,c:5,d:5,s1:9,s2:10,b2:6,qm"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise await loop across resolved, thenable, and rejected iterations"
+        """
+        (function(){
+            async function runLoop() {
+                var out = [];
+                for (var i = 0; i < 6; i++) {
+                    if (i === 3) {
+                        try {
+                            await Promise.reject('err3');
+                        } catch (e) {
+                            out.push('c:' + e);
+                        }
+                    } else if (i === 5) {
+                        var pLater = new Promise(function(resolve){
+                            queueMicrotask(function(){ resolve(55); });
+                        });
+                        out.push('v:' + (await pLater));
+                    } else {
+                        var src = (i % 2 === 0)
+                            ? Promise.resolve(i * 10)
+                            : { then: function(resolve){ resolve(i * 10 + 1); } };
+                        out.push('v:' + (await src));
+                    }
+                }
+                return out.join(',');
+            }
+            runLoop().then(function(res){ globalThis.__b65_await_loop = res; });
+        })();
+        """
+        "__b65_await_loop"
+        "v:0,v:11,v:20,c:err3,v:40,v:55"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise.all controller array handles empty, out-of-order, and duplicate rejections"
+        """
+        (function(){
+            var r1, r2, r3, j3;
+            var p1 = new Promise(function(r){ r1 = r; });
+            var p2 = new Promise(function(r){ r2 = r; });
+            var p3 = new Promise(function(r, j){ r3 = r; j3 = j; });
+            var out = { empty: '', vals: '', rej: '' };
+            function finish() {
+                if (out.empty !== '' && out.vals !== '' && out.rej !== '') {
+                    globalThis.__b65_promise_all = out.empty + '|' + out.vals + '|' + out.rej;
+                }
+            }
+            Promise.all([]).then(function(v){ out.empty = 'len:' + v.length; finish(); });
+            Promise.all([p1, 20, p2, Promise.resolve(40)]).then(function(v){ out.vals = v.join(','); finish(); });
+            Promise.all([p3, Promise.reject('first')]).then(
+                function(){ out.rej = 'unexpected'; finish(); },
+                function(e){ out.rej = 'caught:' + e; finish(); }
+            );
+            r2(30);
+            r1(10);
+            j3('second');
+            r3(99);
+        })();
+        """
+        "__b65_promise_all"
+        "len:0|10,20,30,40|caught:first"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise thenable adoption enforces single resolution and turn ordering"
+        """
+        (function(){
+            var log = [];
+            var t2 = { then: function(resolve){ resolve(77); } };
+            var t1 = {
+                then: function(resolve, reject){
+                    resolve(t2);
+                    reject('ignored');
+                    throw 'ignored2';
+                }
+            };
+            var tThrow = { then: function(){ throw 'tboom'; } };
+            Promise.resolve(t1).then(function(v){
+                log.push('t1:' + v);
+                return { then: function(r){ r(v + 3); } };
+            }).then(function(v){
+                log.push('chained:' + v);
+                globalThis.__b65_thenable = log.join(',');
+            });
+            Promise.resolve(tThrow).catch(function(e){ log.push('tThrow:' + e); });
+        })();
+        """
+        "__b65_thenable"
+        "tThrow:tboom,t1:77,chained:80"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise reaction drain survives mid-drain __forceMinorGC"
+        """
+        (function(){
+            var res, resLate;
+            var p = new Promise(function(r){ res = r; });
+            var pLate = new Promise(function(r){ resLate = r; });
+            var payload = { msg: 'survive' };
+            var log = [];
+            p.then(function(v){
+                log.push('1:' + v.msg);
+                var junk = [];
+                for (var i = 0; i < 1024; i++) junk.push({ k: i });
+                __forceMinorGC();
+                return { msg: v.msg + '+gc' };
+            }).then(function(v2){
+                log.push('3:' + v2.msg);
+                resLate('late');
+            });
+            p.then(function(v){
+                log.push('2:' + v.msg);
+                __forceMinorGC();
+            });
+            async function af(){
+                var x = await p;
+                __forceMinorGC();
+                log.push('4:' + x.msg);
+            }
+            af();
+            Promise.all([p, pLate]).then(function(arr){
+                log.push('all:' + arr[0].msg + ':' + arr[1]);
+                globalThis.__b65_mid_drain_gc = log.join(',');
+            });
+            res(payload);
+        })();
+        """
+        "__b65_mid_drain_gc"
+        "1:survive,2:survive,4:survive,3:survive+gc,all:survive:late"
+
+    testNativeString "Promise nested timer defer/restore reaction ordering"
+        (fun () ->
+            let keys = [| "JS_BASELINE_V4"; "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
+            let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
+            let prevBaseline = Js.Compile.Compile.useBaselineJIT
+            try
+                System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+                System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
+                Js.Compile.Compile.useBaselineJIT <- true
+                Js.Program.resetEngineForTesting()
+                let jit = Js.Program.ensureJitInitialized()
+                let compileQuotation (q: Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>) =
+                    let hl = Js.QuoteLang.Compile.compileGcQuotation q.Raw
+                    let backend = Js.Asm.Backend.current()
+                    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl
+                    System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+                let deferThunk = compileQuotation Js.QuoteLang.BrowserPromiseRuntime.promiseDeferTimerReactionsQuotation
+                let restoreThunk = compileQuotation Js.QuoteLang.BrowserPromiseRuntime.promiseRestoreTimerReactionsQuotation
+                let runNoCheckpoint label code =
+                    let func = Js.Compile.Compile.compilePageScript jit code
+                    let shapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
+                    Js.Compile.Compile.ensureShapeCapacity (shapeCount + 2048)
+                    Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint label func |> ignore
+
+                // Case 1: nested defer across two timers, live drain in between, restore into empty queue.
+                runNoCheckpoint "defer-init" "globalThis.__defer_log = []; Promise.resolve('d1').then(function(v){ globalThis.__defer_log.push(v); });"
+                Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint "defer-1" deferThunk |> ignore
+                runNoCheckpoint "defer-2-queue" "Promise.resolve('d2').then(function(v){ globalThis.__defer_log.push(v); });"
+                Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint "defer-2" deferThunk |> ignore
+                Js.Program.runPageScriptToString "Promise.resolve('live').then(function(v){ globalThis.__defer_log.push(v); });" |> ignore
+                let afterLive = Js.Program.runPageScriptToString "globalThis.__defer_log.join(',')"
+                Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint "restore-empty" restoreThunk |> ignore
+                Js.Program.runPageScriptToString "undefined" |> ignore
+                let afterRestoreEmpty = Js.Program.runPageScriptToString "globalThis.__defer_log.join(',')"
+
+                // Case 2: restore deferred reaction when reaction queue is already non-empty.
+                runNoCheckpoint "defer-nonempty-1" "globalThis.__defer_log2 = []; Promise.resolve('def').then(function(v){ globalThis.__defer_log2.push(v); });"
+                Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint "defer-nonempty-save" deferThunk |> ignore
+                runNoCheckpoint "defer-nonempty-2" "Promise.resolve('cur').then(function(v){ globalThis.__defer_log2.push(v); });"
+                Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint "restore-nonempty" restoreThunk |> ignore
+                Js.Program.runPageScriptToString "undefined" |> ignore
+                let afterRestoreNonEmpty = Js.Program.runPageScriptToString "globalThis.__defer_log2.join(',')"
+
+                afterLive + "|" + afterRestoreEmpty + "|" + afterRestoreNonEmpty
+            finally
+                for (key, value) in saved do
+                    System.Environment.SetEnvironmentVariable(key, value)
+                Js.Compile.Compile.useBaselineJIT <- prevBaseline
+                Js.Program.resetEngineForTesting())
+        "live|live,d1,d2|cur,def"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise unhandledrejection and rejectionhandled across batches"
+        """
+        (function(){
+            var log = [];
+            var p1 = Promise.reject('e1');
+            var p2 = Promise.reject('e2');
+            globalThis.dispatchEvent = function(ev) {
+                log.push(ev.type + ':' + ev.reason);
+                if (ev.type === 'unhandledrejection') {
+                    ev.preventDefault();
+                    if (ev.promise === p1) {
+                        queueMicrotask(function(){
+                            p1.catch(function(e){
+                                log.push('caught:' + e);
+                                Promise.reject('e3');
+                                queueMicrotask(function(){
+                                    globalThis.__b65_rejection_events = log.join(',');
+                                });
+                            });
+                        });
+                    }
+                }
+            };
+        })();
+        """
+        "__b65_rejection_events"
+        "unhandledrejection:e1,unhandledrejection:e2,rejectionhandled:e1,caught:e1,unhandledrejection:e3"
+
 let runAll () =
     results <- []
     printfn ""
@@ -3747,6 +3976,8 @@ let runAll () =
         "__combo_any_member"
         "y"
 
+    testPromiseBatch65Reactions()
+
     testStrictBaselineV4GlobalAfterRun "strict v4 dynamic import rejects without a host loader"
         "globalThis.__strict_dynamic_import = 'unset'; import('placeholder').then(function() { globalThis.__strict_dynamic_import = 'unexpected'; }, function(error) { globalThis.__strict_dynamic_import = error instanceof TypeError ? 'rejected' : String(error); });"
         "__strict_dynamic_import"
@@ -4444,4 +4675,5 @@ let runStrictEventLoopOnly () =
         "Promise.reject('bad').catch(function(e) { globalThis.__strict_promise_catch_result = e; });"
         "__strict_promise_catch_result"
         "bad"
+    testPromiseBatch65Reactions()
     results |> List.forall (fun r -> r.Passed)
