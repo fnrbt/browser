@@ -487,25 +487,26 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         Document.Activate owner
         let request = encodeRequest writeRequest
         App.EngineAttribution.Child.mark (App.EngineAttribution.Child.VmEntry + int request.[0])
-        App.EngineVmHost.withSession owner.Session (fun () ->
-            let prevCanBlock = Js.Runtime.SharedBuffer.getAgentCanBlock ()
-            Js.Runtime.SharedBuffer.setAgentCanBlock false
-            Browser.SharedMemory.setEngineInput request
-            let chain =
-                try Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint documentDispatchLabel thunk
+        App.BrowserDomBridge.withExecutionClockCap 0L (fun () ->
+            App.EngineVmHost.withSession owner.Session (fun () ->
+                let prevCanBlock = Js.Runtime.SharedBuffer.getAgentCanBlock ()
+                Js.Runtime.SharedBuffer.setAgentCanBlock false
+                Browser.SharedMemory.setEngineInput request
+                let chain =
+                    try Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint documentDispatchLabel thunk
+                    finally
+                        Browser.SharedMemory.setEngineInput [||]
+                        Js.Runtime.SharedBuffer.setAgentCanBlock prevCanBlock
+                App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmReturned
+                if chain <= 0L || chain > int64 Int32.MaxValue then
+                    failwithf "VM document entry returned invalid chain %d" chain
+                try
+                    match Browser.SharedMemory.readImmutableBufferChain (int chain) with
+                    | Some response -> response
+                    | None -> failwithf "VM document response chain %d disappeared" chain
                 finally
-                    Browser.SharedMemory.setEngineInput [||]
-                    Js.Runtime.SharedBuffer.setAgentCanBlock prevCanBlock
-            App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmReturned
-            if chain <= 0L || chain > int64 Int32.MaxValue then
-                failwithf "VM document entry returned invalid chain %d" chain
-            try
-                match Browser.SharedMemory.readImmutableBufferChain (int chain) with
-                | Some response -> response
-                | None -> failwithf "VM document response chain %d disappeared" chain
-            finally
-                Browser.SharedMemory.releaseImmutableBufferChain (int chain) |> ignore
-                App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmChainRead)
+                    Browser.SharedMemory.releaseImmutableBufferChain (int chain) |> ignore
+                    App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmChainRead))
 
     member private _.Session = session
 
@@ -514,32 +515,35 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
 
     member private _.Initialize(html: string, navigationType: int) : Result<unit, string> =
         let width, height, scale = viewport
+        Document.Activate this
         let response =
             try
-                Document.Call(this, fun w ->
-                    w.Byte 1
-                    Browser.VmWire.writeString w url
-                    Browser.VmWire.writeString w html
-                    Browser.VmWire.writeFloat w width
-                    Browser.VmWire.writeFloat w height
-                    Browser.VmWire.writeFloat w scale)
-                |> fun bytes ->
-                    Document.ReadEnvelope(this, bytes, fun r ->
-                        if Browser.VmWire.readBool r then
-                            Some (Browser.VmWire.readFloat r, Browser.VmWire.readString r)
-                        else None)
+                App.BrowserDomBridge.withExecutionClockCap 0L (fun () ->
+                    Document.Call(this, fun w ->
+                        w.Byte 1
+                        Browser.VmWire.writeString w url
+                        Browser.VmWire.writeString w html
+                        Browser.VmWire.writeFloat w width
+                        Browser.VmWire.writeFloat w height
+                        Browser.VmWire.writeFloat w scale)
+                    |> fun bytes ->
+                        Document.ReadEnvelope(this, bytes, fun r ->
+                            if Browser.VmWire.readBool r then
+                                Some (Browser.VmWire.readFloat r, Browser.VmWire.readString r)
+                            else None))
             with _ ->
                 this.Dispose()
                 reraise()
         match response with
         | Ok refreshDirective ->
             try
-                App.EngineVmHost.withSession session (fun () ->
-                    App.BrowserDomBridge.installVmBrowserRuntime region url)
-                let installed = Document.Call(this, fun w -> w.Byte 5; w.Byte navigationType)
-                match Document.ReadEnvelope(this, installed, Browser.VmWire.readBool) with
-                | Ok more -> scriptContinuation <- more
-                | Error (_, why) -> failwithf "VM document installation failed: %s" why
+                App.BrowserDomBridge.withExecutionClockCap 0L (fun () ->
+                    App.EngineVmHost.withSession session (fun () ->
+                        App.BrowserDomBridge.installVmBrowserRuntime region url)
+                    let installed = Document.Call(this, fun w -> w.Byte 5; w.Byte navigationType)
+                    match Document.ReadEnvelope(this, installed, Browser.VmWire.readBool) with
+                    | Ok more -> scriptContinuation <- more
+                    | Error (_, why) -> failwithf "VM document installation failed: %s" why)
             with _ ->
                 this.Dispose()
                 reraise()
@@ -573,13 +577,21 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
 
 
     member _.Pump() =
-        scriptContinuation <- this.Request(6, Browser.VmWire.readBool)
+        Document.Activate this
+        scriptContinuation <-
+            App.BrowserDomBridge.withExecutionClockCap 16L (fun () ->
+                this.Request(6, Browser.VmWire.readBool))
+
+    member _.WithExecutionClockCap(capMs: int64, f: unit -> 'T) : 'T =
+        Document.Activate this
+        App.BrowserDomBridge.withExecutionClockCap capMs f
 
     /// Runs `f` in this document's world (its JS globals and DOM), as a javascript: URL runs:
     /// the test suites read globals and run probe scripts here.
     member _.InWorld(f: unit -> 'T) : 'T =
         Document.Activate this
-        App.EngineVmHost.withSession session f
+        App.BrowserDomBridge.withExecutionClockCap 0L (fun () ->
+            App.EngineVmHost.withSession session f)
 
     member _.HasWindowCommands =
         not disposed
@@ -629,8 +641,9 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     member _.EvaluateString(source: string) : string =
         Document.Activate this
         try
-            App.EngineVmHost.withSession session (fun () -> Js.Program.runPageScriptStringCompletion source)
-            |> Option.defaultValue ""
+            App.BrowserDomBridge.withExecutionClockCap 0L (fun () ->
+                App.EngineVmHost.withSession session (fun () -> Js.Program.runPageScriptStringCompletion source)
+                |> Option.defaultValue "")
         with ex -> sprintf "evaluation failed: %s" ex.Message
 
     member _.NavigateJavascript(scriptUrl: string) =
@@ -638,8 +651,9 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         let source = Uri.UnescapeDataString(scriptUrl.Substring("javascript:".Length))
         let completion =
             try
-                App.EngineVmHost.withSession session (fun () ->
-                    Js.Program.runPageScriptStringCompletion source)
+                App.BrowserDomBridge.withExecutionClockCap 0L (fun () ->
+                    App.EngineVmHost.withSession session (fun () ->
+                        Js.Program.runPageScriptStringCompletion source))
             with ex ->
                 eprintfn "[engine-vm] javascript URL failed: %O" ex
                 None

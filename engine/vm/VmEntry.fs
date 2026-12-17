@@ -1694,19 +1694,26 @@ module private DocumentJs =
             executeScript doc ("throw new " + constructor + "(" + ImportMap.stringLiteral text + ");") |> ignore
 
     /// Bound the ready async/defer/dynamic burst, not the tokenizer or a synchronous script.
+    /// Ready parser-finished classic defer scripts get a higher burst budget (64) than async/dynamic/module scripts (4).
     /// A checkpoint belongs to the script that queued its jobs and finishes before we yield.
     /// True asks the host for another turn even if no new resource or timer wakes it.
     let drive (doc: VmDocument.Document) =
         let mutable running = true
         let mutable backgroundRemaining = 4
-        while running && backgroundRemaining > 0 && not (invoke doc "navigationPending" (JsInterop.get (table doc) "emptyArguments") |> JsInterop.toBoolean) do
+        let mutable deferRemaining = 64
+        while running && backgroundRemaining > 0 && deferRemaining > 0 && not (invoke doc "navigationPending" (JsInterop.get (table doc) "emptyArguments") |> JsInterop.toBoolean) do
             DocumentRuntime.install doc.Resources doc.Fonts
+            let prevDeferredCount = doc.DeferredScripts.Count
             let step = VmDocument.advance doc
             reportImportMapErrors doc
             lifecycleEvents doc
             match step with
             | VmDocument.RunScript (isModule, source, url) ->
-                if not doc.RunningScript.Value.Blocking then backgroundRemaining <- backgroundRemaining - 1
+                if not doc.RunningScript.Value.Blocking then
+                    if doc.ParserFinished && not isModule && doc.DeferredScripts.Count < prevDeferredCount then
+                        deferRemaining <- deferRemaining - 1
+                    else
+                        backgroundRemaining <- backgroundRemaining - 1
                 let mutable succeeded = false
                 try
                     match doc.TraceLayout with
@@ -1723,7 +1730,7 @@ module private DocumentJs =
             let arguments = JsInterop.newArray 1
             JsInterop.setIndex arguments 0 (JsInterop.ofShared node)
             invoke doc "autoplayMedia" arguments |> ignore)
-        backgroundRemaining = 0
+        backgroundRemaining = 0 || deferRemaining = 0
 
     let turn (doc: VmDocument.Document) =
         turnTrace doc "turn:tasks"

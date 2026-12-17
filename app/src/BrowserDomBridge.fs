@@ -157,6 +157,12 @@ let private fetchConcurrency = new System.Threading.SemaphoreSlim(8)
 let private maxPendingHostBufferBytes = 64 * 1024 * 1024
 let private hostWaitWake = new System.Threading.AutoResetEvent(false)
 let mutable private hostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
+let mutable private pageClockMs = 0L
+let mutable private pageClockLastTimestamp = hostTimerBaseTimestamp
+let mutable private pageClockExecutionDepth = 0
+let mutable private pageClockTurnBaseMs = 0L
+let mutable private pageClockTurnStartTimestamp = hostTimerBaseTimestamp
+let mutable private pageClockTurnCapMs = 0L
 let mutable private replayInputs: App.EngineVmInputs.ReplayInputs option = None
 let mutable private nativeServices: App.EngineNativeProtocol.Services option = None
 let mutable private replayClockEpoch = 0L
@@ -183,12 +189,29 @@ let mutable private timerCallbackFetchYieldDeadlineMs = 0L
 let private timerCallbackNames = System.Collections.Generic.Dictionary<int, string>()
 let mutable private timerCallbackRegisterCount = 0L
 
-let private hostNowMs () : int64 =
+let private ticksToMs (ticks: int64) : int64 =
+    if ticks <= 0L then 0L
+    else ticks * 1000L / System.Diagnostics.Stopwatch.Frequency
+
+let private rawTimerTraceNowMs () : int64 =
+    match replayInputs with
+    | Some inputs -> inputs.NowMs - replayClockEpoch
+    | None -> ticksToMs (System.Diagnostics.Stopwatch.GetTimestamp() - hostTimerBaseTimestamp)
+
+let private hostNowMsLocked () : int64 =
     match replayInputs with
     | Some inputs -> inputs.NowMs - replayClockEpoch
     | None ->
-        (System.Diagnostics.Stopwatch.GetTimestamp() - hostTimerBaseTimestamp) * 1000L
-        / System.Diagnostics.Stopwatch.Frequency
+        let nowTicks = System.Diagnostics.Stopwatch.GetTimestamp()
+        if pageClockExecutionDepth > 0 then
+            let elapsedMs = ticksToMs (nowTicks - pageClockTurnStartTimestamp)
+            pageClockTurnBaseMs + min pageClockTurnCapMs elapsedMs
+        else
+            let idleMs = ticksToMs (nowTicks - pageClockLastTimestamp)
+            pageClockMs + idleMs
+
+let private hostNowMs () : int64 =
+    lock hostTimerLock hostNowMsLocked
 
 let private fetchDocumentString (url: string) =
     match nativeServices, replayInputs with
@@ -211,10 +234,21 @@ let private waitHostOrTimeout (milliseconds: int64) : unit =
             if milliseconds < 0L then System.Threading.Timeout.Infinite
             elif milliseconds > int64 System.Int32.MaxValue then System.Int32.MaxValue
             else int milliseconds
+        let waitStartTicks = System.Diagnostics.Stopwatch.GetTimestamp()
         try hostWaitWake.WaitOne(timeout) |> ignore
         with _ ->
             if timeout = System.Threading.Timeout.Infinite then ()
             elif timeout > 0 then System.Threading.Thread.Sleep(timeout)
+        let waitEndTicks = System.Diagnostics.Stopwatch.GetTimestamp()
+        if waitEndTicks > waitStartTicks then
+            lock hostTimerLock (fun () ->
+                if replayInputs.IsNone && pageClockExecutionDepth > 0 then
+                    let preWaitElapsed = ticksToMs (waitStartTicks - pageClockTurnStartTimestamp)
+                    let preWaitBounded = min pageClockTurnCapMs preWaitElapsed
+                    let waitedMs = ticksToMs (waitEndTicks - waitStartTicks)
+                    pageClockTurnBaseMs <- pageClockTurnBaseMs + preWaitBounded + waitedMs
+                    pageClockTurnStartTimestamp <- waitEndTicks
+                    pageClockTurnCapMs <- max 0L (pageClockTurnCapMs - preWaitBounded))
 
 let private managedTimerWake =
     new System.Threading.Timer(
@@ -229,10 +263,49 @@ let private armManagedTimerWake () : unit =
             if replayInputs.IsSome || hostTimerMinDeadline < 0L then
                 System.Threading.Timeout.Infinite
             else
-                let remaining = max 0L (hostTimerMinDeadline - hostNowMs())
+                let remaining = max 0L (hostTimerMinDeadline - hostNowMsLocked())
                 int (min (int64 System.Int32.MaxValue) remaining))
     try managedTimerWake.Change(due, System.Threading.Timeout.Infinite) |> ignore
     with _ -> ()
+
+let beginExecutionClockScope (capMs: int64) : unit =
+    let capMs = max 0L capMs
+    lock hostTimerLock (fun () ->
+        if replayInputs.IsNone then
+            let nowTicks = System.Diagnostics.Stopwatch.GetTimestamp()
+            if pageClockExecutionDepth = 0 then
+                let idleMs = ticksToMs (nowTicks - pageClockLastTimestamp)
+                pageClockMs <- pageClockMs + idleMs
+                pageClockLastTimestamp <- nowTicks
+                pageClockTurnBaseMs <- pageClockMs
+                pageClockTurnStartTimestamp <- nowTicks
+                pageClockTurnCapMs <- capMs
+            pageClockExecutionDepth <- pageClockExecutionDepth + 1)
+
+let endExecutionClockScope () : unit =
+    let shouldRearmWake =
+        lock hostTimerLock (fun () ->
+            if replayInputs.IsNone && pageClockExecutionDepth > 0 then
+                pageClockExecutionDepth <- pageClockExecutionDepth - 1
+                if pageClockExecutionDepth = 0 then
+                    let nowTicks = System.Diagnostics.Stopwatch.GetTimestamp()
+                    let elapsedMs = ticksToMs (nowTicks - pageClockTurnStartTimestamp)
+                    let boundedMs = min pageClockTurnCapMs elapsedMs
+                    pageClockMs <- pageClockTurnBaseMs + boundedMs
+                    pageClockLastTimestamp <- nowTicks
+                    pageClockTurnBaseMs <- pageClockMs
+                    pageClockTurnStartTimestamp <- nowTicks
+                    pageClockTurnCapMs <- 0L
+                    hostTimerMinDeadline >= 0L
+                else false
+            else false)
+    if shouldRearmWake then
+        armManagedTimerWake()
+
+let withExecutionClockCap (capMs: int64) (f: unit -> 'T) : 'T =
+    beginExecutionClockScope capMs
+    try f ()
+    finally endExecutionClockScope ()
 
 let resetTimerCallbackTraceStats () =
     activeTimerCallbackId <- 0
@@ -291,7 +364,7 @@ let private timerCallbackFetchYieldWindowMs () =
 /// VM scheduling asks only about scalar host work; deferred roots stay in JIT.
 let private vmTimerFetchYieldActive () =
     if timerCallbackFetchYieldDeadlineMs <= 0L then false
-    elif hostNowMs() >= timerCallbackFetchYieldDeadlineMs then
+    elif rawTimerTraceNowMs() >= timerCallbackFetchYieldDeadlineMs then
         timerCallbackFetchYieldDeadlineMs <- 0L
         false
     elif fetchTasks.Count > 0 || replayFetchTasks.Count > 0 || completedFetches.Count > 0 then true
@@ -304,7 +377,7 @@ let private timerCallbackEnterFromJit (timerId: int64) (kind: int64) : int64 =
     let timerKind = int kind
     activeTimerCallbackId <- id
     activeTimerCallbackKind <- timerKind
-    activeTimerCallbackStartMs <- hostNowMs()
+    activeTimerCallbackStartMs <- rawTimerTraceNowMs()
     timerCallbackEnterCount <- timerCallbackEnterCount + 1
     timerCallbackLastEnterId <- id
     if timerCallbackTraceEnabled() then
@@ -313,7 +386,8 @@ let private timerCallbackEnterFromJit (timerId: int64) (kind: int64) : int64 =
 
 let private timerCallbackLeaveFromJit (timerId: int64) : int64 =
     let id = int timerId
-    let elapsed = hostNowMs() - activeTimerCallbackStartMs
+    let nowTraceMs = rawTimerTraceNowMs()
+    let elapsed = nowTraceMs - activeTimerCallbackStartMs
     timerCallbackLeaveCount <- timerCallbackLeaveCount + 1
     timerCallbackLastLeaveId <- id
     timerCallbackLastElapsedMs <- elapsed
@@ -322,7 +396,7 @@ let private timerCallbackLeaveFromJit (timerId: int64) : int64 =
         if fetchTasks.Count > 0 || replayFetchTasks.Count > 0 || completedFetches.Count > 0 then
             let yieldWindowMs = timerCallbackFetchYieldWindowMs()
             if yieldWindowMs > 0L then
-                timerCallbackFetchYieldDeadlineMs <- hostNowMs() + yieldWindowMs
+                timerCallbackFetchYieldDeadlineMs <- nowTraceMs + yieldWindowMs
     if timerCallbackTraceEnabled() || elapsed >= timerCallbackLongThresholdMs() then
         eprintfn "[bridge-timer-callback] leave id=%d elapsed=%dms name=%s timers=%d fetch=%d/%d" id elapsed (timerCallbackName id) (timerEntryCount()) fetchTasks.Count completedFetches.Count
     if activeTimerCallbackId = id then
@@ -1375,6 +1449,12 @@ type BridgeTabState = {
     HostTimerMinDeadline: int64
     HostBrowserTaskMinDeadline: int64
     HostTimerBaseTimestamp: int64
+    PageClockMs: int64
+    PageClockLastTimestamp: int64
+    PageClockExecutionDepth: int
+    PageClockTurnBaseMs: int64
+    PageClockTurnStartTimestamp: int64
+    PageClockTurnCapMs: int64
     ReplayInputs: App.EngineVmInputs.ReplayInputs option
     NativeServices: App.EngineNativeProtocol.Services option
     ReplayClockEpoch: int64
@@ -1401,35 +1481,47 @@ type BridgeTabState = {
 }
 
 /// Save current module-level bridge state into a snapshot
-let saveBridgeState () : BridgeTabState = {
-    HostTimerCount = lock hostTimerLock (fun () -> hostTimerCount)
-    HostTimerMinDeadline = lock hostTimerLock (fun () -> hostTimerMinDeadline)
-    HostBrowserTaskMinDeadline = lock hostTimerLock (fun () -> hostBrowserTaskMinDeadline)
-    HostTimerBaseTimestamp = hostTimerBaseTimestamp
-    ReplayInputs = replayInputs
-    NativeServices = nativeServices
-    ReplayClockEpoch = replayClockEpoch
-    ReplayFetchTasks = replayFetchTasks
-    ReadyFetchIds = readyFetchIds
-    TimerFetchYieldDeadline = timerCallbackFetchYieldDeadlineMs
-    FetchTasks = fetchTasks
-    CompletedFetches = completedFetches
-    AnnouncedFetchResponses = announcedFetchResponses
-    LiveFetchBodyChainRefs = liveFetchBodyChainRefs
-    FetchBaseUrl = fetchBaseUrl
-    ModuleLoads = moduleLoadState
-    TotalFetchesStarted = totalFetchesStarted
-    TotalFetchesCompleted = totalFetchesCompleted
-    WsConnections = wsConnections
-    MediaSession = mediaSession
-    WsEvents = wsEvents
-    NextWsId = nextWsId
-    VmWindow = vmWindowState
-    WasmRealm = App.BrowserWasm.capture()
-    RtcSession = rtcSession
-    RtcEvents = rtcEvents
-    RtcJsonEvents = rtcJsonEvents
-}
+let saveBridgeState () : BridgeTabState =
+    let timerCount, minDeadline, minBrowserTask, clockMs, clockLastTs, clockDepth, turnBaseMs, turnStartTs, turnCapMs =
+        lock hostTimerLock (fun () ->
+            hostTimerCount, hostTimerMinDeadline, hostBrowserTaskMinDeadline,
+            pageClockMs, pageClockLastTimestamp, pageClockExecutionDepth,
+            pageClockTurnBaseMs, pageClockTurnStartTimestamp, pageClockTurnCapMs)
+    {
+        HostTimerCount = timerCount
+        HostTimerMinDeadline = minDeadline
+        HostBrowserTaskMinDeadline = minBrowserTask
+        HostTimerBaseTimestamp = hostTimerBaseTimestamp
+        PageClockMs = clockMs
+        PageClockLastTimestamp = clockLastTs
+        PageClockExecutionDepth = clockDepth
+        PageClockTurnBaseMs = turnBaseMs
+        PageClockTurnStartTimestamp = turnStartTs
+        PageClockTurnCapMs = turnCapMs
+        ReplayInputs = replayInputs
+        NativeServices = nativeServices
+        ReplayClockEpoch = replayClockEpoch
+        ReplayFetchTasks = replayFetchTasks
+        ReadyFetchIds = readyFetchIds
+        TimerFetchYieldDeadline = timerCallbackFetchYieldDeadlineMs
+        FetchTasks = fetchTasks
+        CompletedFetches = completedFetches
+        AnnouncedFetchResponses = announcedFetchResponses
+        LiveFetchBodyChainRefs = liveFetchBodyChainRefs
+        FetchBaseUrl = fetchBaseUrl
+        ModuleLoads = moduleLoadState
+        TotalFetchesStarted = totalFetchesStarted
+        TotalFetchesCompleted = totalFetchesCompleted
+        WsConnections = wsConnections
+        MediaSession = mediaSession
+        WsEvents = wsEvents
+        NextWsId = nextWsId
+        VmWindow = vmWindowState
+        WasmRealm = App.BrowserWasm.capture()
+        RtcSession = rtcSession
+        RtcEvents = rtcEvents
+        RtcJsonEvents = rtcJsonEvents
+    }
 
 /// Restore module-level bridge state from a snapshot
 let restoreBridgeState (s: BridgeTabState) =
@@ -1443,7 +1535,13 @@ let restoreBridgeState (s: BridgeTabState) =
     lock hostTimerLock (fun () ->
         hostTimerCount <- s.HostTimerCount
         hostTimerMinDeadline <- s.HostTimerMinDeadline
-        hostBrowserTaskMinDeadline <- s.HostBrowserTaskMinDeadline)
+        hostBrowserTaskMinDeadline <- s.HostBrowserTaskMinDeadline
+        pageClockMs <- s.PageClockMs
+        pageClockLastTimestamp <- s.PageClockLastTimestamp
+        pageClockExecutionDepth <- s.PageClockExecutionDepth
+        pageClockTurnBaseMs <- s.PageClockTurnBaseMs
+        pageClockTurnStartTimestamp <- s.PageClockTurnStartTimestamp
+        pageClockTurnCapMs <- s.PageClockTurnCapMs)
     armManagedTimerWake()
     fetchTasks <- s.FetchTasks
     completedFetches <- s.CompletedFetches
@@ -1466,35 +1564,43 @@ let restoreBridgeState (s: BridgeTabState) =
     rtcJsonEvents <- s.RtcJsonEvents
 
 /// Create a fresh (empty) bridge state for a new tab
-let freshBridgeState () : BridgeTabState = {
-    HostTimerCount = 0
-    HostTimerMinDeadline = -1L
-    HostBrowserTaskMinDeadline = -1L
-    HostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
-    ReplayInputs = None
-    NativeServices = None
-    ReplayClockEpoch = 0L
-    ReplayFetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse> * int>()
-    ReadyFetchIds = System.Collections.Concurrent.ConcurrentQueue<int>()
-    TimerFetchYieldDeadline = 0L
-    FetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
-    CompletedFetches = System.Collections.Generic.Queue<FetchResult>()
-    AnnouncedFetchResponses = System.Collections.Generic.HashSet<int>()
-    LiveFetchBodyChainRefs = System.Collections.Generic.Dictionary<int, int>()
-    FetchBaseUrl = ""
-    ModuleLoads = freshModuleLoadState()
-    TotalFetchesStarted = 0
-    TotalFetchesCompleted = 0
-    WsConnections = new App.DocumentSocketServices.Session(onReady = wakeHostWait)
-    WsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
-    MediaSession = new App.DocumentMediaServices.Session()
-    NextWsId = 1
-    VmWindow = None
-    WasmRealm = None
-    RtcSession = Platform.WebRtcManager.Session(onReady = wakeHostWait)
-    RtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
-    RtcJsonEvents = System.Collections.Concurrent.ConcurrentQueue<string>()
-}
+let freshBridgeState () : BridgeTabState =
+    let nowTicks = System.Diagnostics.Stopwatch.GetTimestamp()
+    {
+        HostTimerCount = 0
+        HostTimerMinDeadline = -1L
+        HostBrowserTaskMinDeadline = -1L
+        HostTimerBaseTimestamp = nowTicks
+        PageClockMs = 0L
+        PageClockLastTimestamp = nowTicks
+        PageClockExecutionDepth = 0
+        PageClockTurnBaseMs = 0L
+        PageClockTurnStartTimestamp = nowTicks
+        PageClockTurnCapMs = 0L
+        ReplayInputs = None
+        NativeServices = None
+        ReplayClockEpoch = 0L
+        ReplayFetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse> * int>()
+        ReadyFetchIds = System.Collections.Concurrent.ConcurrentQueue<int>()
+        TimerFetchYieldDeadline = 0L
+        FetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
+        CompletedFetches = System.Collections.Generic.Queue<FetchResult>()
+        AnnouncedFetchResponses = System.Collections.Generic.HashSet<int>()
+        LiveFetchBodyChainRefs = System.Collections.Generic.Dictionary<int, int>()
+        FetchBaseUrl = ""
+        ModuleLoads = freshModuleLoadState()
+        TotalFetchesStarted = 0
+        TotalFetchesCompleted = 0
+        WsConnections = new App.DocumentSocketServices.Session(onReady = wakeHostWait)
+        WsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
+        MediaSession = new App.DocumentMediaServices.Session()
+        NextWsId = 1
+        VmWindow = None
+        WasmRealm = None
+        RtcSession = Platform.WebRtcManager.Session(onReady = wakeHostWait)
+        RtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
+        RtcJsonEvents = System.Collections.Concurrent.ConcurrentQueue<string>()
+    }
 
 let freshBridgeStateWithReplay (inputs: App.EngineVmInputs.ReplayInputs) : BridgeTabState =
     { freshBridgeState() with ReplayInputs = Some inputs; ReplayClockEpoch = inputs.NowMs }
@@ -1546,7 +1652,13 @@ let private registerFetchAndXhrPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) :
 
 let private registerEventLoopPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.initEventLoopBoundary jit
-    hostTimerBaseTimestamp <- System.Diagnostics.Stopwatch.GetTimestamp()
+    lock hostTimerLock (fun () ->
+        let nowTicks = System.Diagnostics.Stopwatch.GetTimestamp()
+        hostTimerBaseTimestamp <- nowTicks
+        pageClockMs <- 0L
+        pageClockLastTimestamp <- nowTicks
+        pageClockTurnBaseMs <- 0L
+        pageClockTurnStartTimestamp <- nowTicks)
     Js.Compile.Compile.registerManagedPrimitiveI64ResultBuiltin0 jit "browser_host_now_ms"
         (Js.Compile.Compile.DomNullaryDelegate(fun () -> hostNowMs()))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgUnitBuiltin1 jit "browser_host_wait_ms"
@@ -1780,7 +1892,7 @@ let hasPendingWebSocketEvents () = not wsEvents.IsEmpty || (nativeServices.IsNon
 
 let private hasOverdueHostTimer () =
     lock hostTimerLock (fun () ->
-        hostTimerMinDeadline >= 0L && hostTimerMinDeadline <= hostNowMs())
+        hostTimerMinDeadline >= 0L && hostTimerMinDeadline <= hostNowMsLocked())
 
 let private hostAsyncReadyForRuntimeLoop () : bool =
     checkCompletedFetches() |> ignore
@@ -1905,7 +2017,7 @@ let hasDueTimers () : bool =
 let nextTimerDueInMs () : int64 option =
     lock hostTimerLock (fun () ->
         if hostTimerMinDeadline < 0L then None
-        else Some (hostTimerMinDeadline - hostNowMs()))
+        else Some (hostTimerMinDeadline - hostNowMsLocked()))
 
 let hasTimerDueWithin (windowMs: int) : bool =
     let windowMs = int64 (max 0 windowMs)
@@ -1917,7 +2029,7 @@ let pendingWorkSummary () : string =
     let timerDetails =
         lock hostTimerLock (fun () ->
             if hostTimerCount = 0 then ""
-            else sprintf " next=%+dms" (hostTimerMinDeadline - hostNowMs()))
+            else sprintf " next=%+dms" (hostTimerMinDeadline - hostNowMsLocked()))
     sprintf "timers=%d%s fetch=%d/%d/%d/%d wsEvents=%b rtcEvents=%b"
         (timerEntryCount())
         timerDetails
