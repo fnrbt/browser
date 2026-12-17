@@ -940,13 +940,13 @@ module private DocumentRuntime =
         mark 1
         ImageSource.setDevicePixelRatio doc.LastScale
         let w = Browser.DomBindings.Types.world ()
-        let sampled : (IncrementalLayout.MLayoutBox * int * float * float * float * float) option ref = ref None
+        let sampled : (IncrementalLayout.MLayoutBox * float * float * float * float * float) option ref = ref None
         let sameSampled () =
             match sampled.Value, doc.Layout with
-            | Some (r, ver, vw, vh, sx, sy), Some cur
+            | Some (r, vw, vh, scale, sx, sy), Some cur
                 when obj.ReferenceEquals(r, cur)
-                     && ver = doc.InvalidationVersion
                      && vw = doc.ViewWidth && vh = doc.ViewHeight
+                     && scale = doc.LastScale
                      && sx = doc.ScrollX && sy = doc.ScrollY
                      && not doc.Root.subtreeDirty && not doc.ResourcesDirty -> Some r
             | _ -> None
@@ -958,7 +958,7 @@ module private DocumentRuntime =
                     | Some r -> r
                     | None ->
                         let r = layoutForFrame doc
-                        sampled.Value <- Some (r, doc.InvalidationVersion, doc.ViewWidth, doc.ViewHeight, doc.ScrollX, doc.ScrollY)
+                        sampled.Value <- Some (r, doc.ViewWidth, doc.ViewHeight, doc.LastScale, doc.ScrollX, doc.ScrollY)
                         r
                 if Browser.DomBindings.Observers.Resize.sample sampleLayout doc then
                     Browser.DomBindings.Events.reportResizeLoopError ()
@@ -1713,6 +1713,7 @@ module private DocumentJs =
                 DocumentRuntime.settle doc)
         runPhase "checkpoint:pollMedia" (fun () -> pollMedia doc)
         runPhase "checkpoint:pollFonts" (fun () -> VmDocument.pollOutstandingWebFonts doc)
+        DocumentRuntime.mark 13
         runPhase "checkpoint:resourceEvents" (fun () -> drainResourceEvents doc)
         runPhase "checkpoint:resourceCheckpoint" (fun () -> VmDocument.resourceCheckpoint doc)
         if doc.ResourceEvents.Count > 0 then
@@ -1785,6 +1786,7 @@ module private DocumentJs =
         runPhase "turn:workers" Browser.DomBindings.DedicatedWorker.pump
         turnTrace doc "turn:resources"
         checkpoint doc
+        DocumentRuntime.mark 14
         turnTrace doc "turn:advance"
         let more = runPhase "turn:drive" (fun () -> drive doc)
         turnTrace doc "turn:end"

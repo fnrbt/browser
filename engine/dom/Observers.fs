@@ -447,9 +447,25 @@ module Resize =
         let mutable deliveredDepth = 0
         let mutable skipped = false
         let mutable deferred = false
+        let mutable lastRoot : IncrementalLayout.MLayoutBox option = None
         let mutable gathering = not w.ResizeObservers.IsEmpty
         while gathering do
-            let root = layout ()
+            let root =
+                match lastRoot, doc.Layout with
+                | Some prev, Some current
+                    when obj.ReferenceEquals(prev, current)
+                         && not doc.Root.subtreeDirty
+                         && not doc.ResourcesDirty -> prev
+                | None, Some current
+                    when not doc.Root.subtreeDirty
+                         && not doc.ResourcesDirty
+                         && not doc.HasScrollStateContainers ->
+                    match w.ResizeSample with
+                    | Some (previous, oldScale)
+                        when obj.ReferenceEquals(current, previous) && doc.LastScale = oldScale -> current
+                    | _ -> layout ()
+                | _ -> layout ()
+            lastRoot <- Some root
             let scale = doc.LastScale
             gathering <- false
             let alreadySampled =
