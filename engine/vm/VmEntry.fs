@@ -888,21 +888,34 @@ module private DocumentRuntime =
             totalW, totalH, background, ops, false, animRemInt
 
     let mutable unreadyFrames = 0
+    let mutable unreadySinceMs = -1L
+    let mutable unreadySlowLogged = false
 
     /// A document whose frames stay not ready says once, on stderr, what holds them: the shell
     /// gives up on a ready frame after 30 s.
     let noteReadiness (doc: VmDocument.Document) (ready: bool) =
-        if ready then unreadyFrames <- 0
+        if ready then
+            unreadyFrames <- 0
+            unreadySinceMs <- -1L
+            unreadySlowLogged <- false
         else
+            let nowMs = Browser.DomBindings.Files.now ()
+            if unreadySinceMs < 0L then unreadySinceMs <- nowMs
+            let elapsedMs = nowMs - unreadySinceMs
             unreadyFrames <- unreadyFrames + 1
-            // At 20 as well: a heavy page (reddit) does not make 200 frames in the 30 s.
-            if unreadyFrames = 20 || unreadyFrames = 200 then
+            let logElapsed = not unreadySlowLogged && elapsedMs > 10000L
+            if logElapsed then unreadySlowLogged <- true
+            // At 5 and 20 as well: heavy pages may make fewer than 20 frames in 30 s.
+            if unreadyFrames = 5 || unreadyFrames = 20 || unreadyFrames = 200 || logElapsed then
                 let images = ResourceStore.pendingImages doc.Resources
                 let documents = ResourceStore.pendingDocuments doc.Resources
                 let first (urls: string list) = match urls with [] -> "" | url :: _ -> url
-                eprintfn "[vm-document] not ready after %d frames: readyState=%s pendingImages=%d (%s) pendingDocuments=%d (%s) imageElements=%d resourceEvents=%d pendingFonts=%s fontsPending=%s"
-                    unreadyFrames doc.ReadyState images.Length (first images) documents.Length (first documents)
-                    doc.PendingImages.Length doc.ResourceEvents.Count (if doc.PendingFonts then "yes" else "no") (if Fonts.hasPending doc.Fonts then "yes" else "no")
+                eprintfn "[vm-document] not ready after %d frames (%dms): readyState=%s pendingImages=%d (%s) pendingDocuments=%d (%s) imageElements=%d resourceEvents=%d lifecycleEvents=%d pendingFonts=%s fontsPending=%s asyncScripts=%d deferredScripts=%d dynamicScripts=%d pendingStyles=%s pendingFrames=%s"
+                    unreadyFrames elapsedMs doc.ReadyState images.Length (first images) documents.Length (first documents)
+                    doc.PendingImages.Length doc.ResourceEvents.Count doc.LifecycleEvents.Count
+                    (if doc.PendingFonts then "yes" else "no") (if Fonts.hasPending doc.Fonts then "yes" else "no")
+                    doc.AsyncScripts.Count doc.DeferredScripts.Count doc.DynamicScripts.Count
+                    (if doc.PendingStyles then "yes" else "no") (if doc.PendingFrames then "yes" else "no")
 
     /// A frame publishes one coherent layout and paint. Requests first discovered during
     /// layout or paint are settled before a later frame, rather than replaying this one.

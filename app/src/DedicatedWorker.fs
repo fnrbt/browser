@@ -413,6 +413,7 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
             false
 
     let serve (box: Mailbox) url name isModule blob : Task = task {
+        App.EngineProcessSupervisor.beginDedicatedWorker ()
         let token = box.Stop.Token
         let mutable failure = "Worker script could not be loaded"
         try
@@ -490,6 +491,7 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
                 box.Available.Dispose()
                 box.Stop.Dispose())
             slots.Release() |> ignore
+            App.EngineProcessSupervisor.endDedicatedWorker ()
     }
 
     let create url name isModule blob =

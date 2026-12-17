@@ -265,7 +265,40 @@ let attachOutgoingFds (fds: int[]) =
         Js.Asm.LinuxIpc.closeFd fd
     box.Fds <- if isNull fds then [||] else fds
 
-type Worker private (process: Process, connection: Connection, nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, operationTimeout: TimeSpan, tail: LogTail, stdoutDrain: Task, stderrDrain: Task, sharedCanvas: SharedCanvasShm option) =
+let private cgroupMemoryLimitBytes () : int64 option =
+    if not (OperatingSystem.IsLinux()) then None
+    else
+        let readLimit path =
+            try
+                if File.Exists path then
+                    let text = File.ReadAllText(path).Trim()
+                    if text = "max" || String.IsNullOrEmpty text then None
+                    else
+                        match Int64.TryParse(text, Globalization.NumberStyles.Integer, Globalization.CultureInfo.InvariantCulture) with
+                        | true, bytes when bytes > 0L && bytes < (1L <<< 50) -> Some bytes
+                        | _ -> None
+                else None
+            with _ -> None
+        match readLimit "/sys/fs/cgroup/memory.max" with
+        | Some _ as limit -> limit
+        | None -> readLimit "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+
+let private constrainedMemory =
+    match cgroupMemoryLimitBytes () with
+    | Some bytes -> bytes <= 16L * 1024L * 1024L * 1024L
+    | None -> false
+
+let mutable private activeDocWorkers = 0
+let mutable private activeDedicatedWorkers = 0
+
+let private hasActiveWorkers () =
+    Volatile.Read(&activeDocWorkers) > 0 || Volatile.Read(&activeDedicatedWorkers) > 0
+
+let isConstrainedMemory () = constrainedMemory
+let beginDedicatedWorker () = Interlocked.Increment(&activeDedicatedWorkers) |> ignore
+let endDedicatedWorker () = Interlocked.Decrement(&activeDedicatedWorkers) |> ignore
+
+type Worker private (process: Process, connection: Connection, nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, operationTimeout: TimeSpan, tail: LogTail, stdoutDrain: Task, stderrDrain: Task, sharedCanvas: SharedCanvasShm option, trackActiveDoc: bool) =
     let processId = process.Id
     let gate = obj()
     let lifetime = new CancellationTokenSource()
@@ -314,6 +347,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 | _ -> ()
                 try process.Dispose() with _ -> ()
                 sharedCanvas |> Option.iter (fun shm -> (shm :> IDisposable).Dispose())
+                if trackActiveDoc then Interlocked.Decrement(&activeDocWorkers) |> ignore
                 completion.TrySetResult(result) |> ignore
             }
             cleanup |> ignore
@@ -492,14 +526,17 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
         member _.Dispose() = finish (Ok ())
 
     static member StartAsync(nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, startupTimeout: TimeSpan, operationTimeout: TimeSpan) : Task<Worker> =
-        Worker.StartCore(nativeHandler, startupTimeout, operationTimeout, false, CancellationToken.None)
+        Worker.StartCore(nativeHandler, startupTimeout, operationTimeout, false, false, CancellationToken.None)
+
+    static member internal StartSpareAsync(nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, startupTimeout: TimeSpan, operationTimeout: TimeSpan) : Task<Worker> =
+        Worker.StartCore(nativeHandler, startupTimeout, operationTimeout, false, true, CancellationToken.None)
 
     /// A dedicated script has no canvas and can only publish events to its owner.
     static member StartScriptAsync(publish: byte[] -> CancellationToken -> Task<byte[]>, token: CancellationToken) =
-        Worker.StartCore(publish, TimeSpan.FromSeconds(15.), TimeSpan.FromSeconds(15.), true, token)
+        Worker.StartCore(publish, TimeSpan.FromSeconds(15.), TimeSpan.FromSeconds(15.), true, false, token)
 
     static member private StartCore(nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, startupTimeout: TimeSpan,
-                                    operationTimeout: TimeSpan, script: bool, token: CancellationToken) : Task<Worker> =
+                                    operationTimeout: TimeSpan, script: bool, isSpare: bool, token: CancellationToken) : Task<Worker> =
         task {
             if isNull (box nativeHandler) then nullArg "nativeHandler"
             validateTimeout "startupTimeout" startupTimeout
@@ -513,6 +550,8 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                     | true, seconds when seconds > 0.0 -> TimeSpan.FromSeconds seconds
                     | _ -> operationTimeout
             validateTimeout "operationTimeout" operationTimeout
+            let trackActiveDoc = not script && not isSpare
+            if trackActiveDoc then Interlocked.Increment(&activeDocWorkers) |> ignore
             let session = Guid.NewGuid()
             token.ThrowIfCancellationRequested()
             let sharedCanvas = if script then None else SharedCanvasShm.Create(session)
@@ -567,9 +606,10 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 App.EngineAttribution.StartLog.mark "parent" "worker-ready"
                 match ready with
                 | Some message when message.Kind = MessageKind.Response && message.RequestId = 1L && message.Payload.Length = 0 ->
-                    return new Worker(process, transport, nativeHandler, operationTimeout, tail, stdoutDrain, stderrDrain, sharedCanvas)
+                    return new Worker(process, transport, nativeHandler, operationTimeout, tail, stdoutDrain, stderrDrain, sharedCanvas, trackActiveDoc)
                 | _ -> return raise (InvalidDataException("Invalid engine worker readiness message"))
             with ex ->
+                if trackActiveDoc then Interlocked.Decrement(&activeDocWorkers) |> ignore
                 sharedCanvas |> Option.iter (fun shm -> (shm :> IDisposable).Dispose())
                 match connection with
                 | Some transport -> try (transport :> IDisposable).Dispose() with _ -> ()
@@ -599,8 +639,10 @@ type SpareWorker = { Started: Task<Worker>; Forward: NativeForward; Launched: in
 /// Pre-warmed pool of 1-2 `--engine-script-worker` processes (DOTNET_gcServer=0,
 /// DOTNET_GCHeapHardLimit=18000000) so `new Worker(...)` skips cold CLR + snapshot startup.
 module ScriptSpare =
-    [<Literal>]
-    let private TargetCount = 2
+    let private targetCount () =
+        if not constrainedMemory then 2
+        elif hasActiveWorkers () then 0
+        else 1
     let private gate = obj()
     let mutable private wanted = false
     let mutable private hooked = false
@@ -621,7 +663,8 @@ module ScriptSpare =
         slots.Enqueue({ Started = started; Forward = forward; Launched = launched })
 
     let private fill () =
-        while wanted && slots.Count < TargetCount do
+        let limit = targetCount ()
+        while wanted && slots.Count < limit do
             launch ()
 
     let private removeAll () =
@@ -693,7 +736,7 @@ module Spare =
         let forward = NativeForward()
         let launched = App.EngineAttribution.now ()
         let started =
-            try Worker.StartAsync(forward.Handle, TimeSpan.FromSeconds(30.0), TimeSpan.FromSeconds(30.0))
+            try Worker.StartSpareAsync(forward.Handle, TimeSpan.FromSeconds(30.0), TimeSpan.FromSeconds(30.0))
             with ex -> Task.FromException<Worker>(ex)
         started.ContinueWith(Action<Task<Worker>>(fun t -> if t.IsFaulted then t.Exception |> ignore), TaskScheduler.Default) |> ignore
         slot <- Some { Started = started; Forward = forward; Launched = launched }
@@ -708,20 +751,35 @@ module Spare =
             if not hooked then
                 hooked <- true
                 AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> removeAll ())
-            if slot.IsNone then launch ())
+            if slot.IsNone && not (constrainedMemory && hasActiveWorkers ()) then launch ())
         ScriptSpare.enable ()
     /// Stop keeping a spare and close the one there is.
     let disable () = removeAll ()
     let isEnabled () = lock gate (fun () -> wanted)
     /// The spare, if there is one; the caller owns it.
-    let take () = lock gate (fun () -> let s = slot in slot <- None; s)
+    let take () =
+        lock gate (fun () ->
+            match slot with
+            | Some spare ->
+                slot <- None
+                Interlocked.Increment(&activeDocWorkers) |> ignore
+                spare.Started.ContinueWith(Action<Task<Worker>>(fun t ->
+                    if t.IsCompletedSuccessfully then
+                        t.Result.Completion.ContinueWith(Action<Task<Result<unit, string>>>(fun _ ->
+                            Interlocked.Decrement(&activeDocWorkers) |> ignore), TaskScheduler.Default) |> ignore
+                    else
+                        Interlocked.Decrement(&activeDocWorkers) |> ignore), TaskScheduler.Default) |> ignore
+                Some spare
+            | None -> None)
     /// Completes when the current spare (if any) has started or failed to.
     let started () : Task =
         match lock gate (fun () -> slot) with
         | Some spare -> spare.Started.ContinueWith(Action<Task<Worker>>(fun _ -> ()), TaskScheduler.Default)
         | None -> Task.CompletedTask
     /// Start the next spare if one is wanted and there is none.
-    let replenish () = lock gate (fun () -> if wanted && slot.IsNone then launch ())
+    let replenish () =
+        lock gate (fun () ->
+            if wanted && slot.IsNone && not (constrainedMemory && hasActiveWorkers ()) then launch ())
     /// How long after a navigation took the spare the next one starts (BROWSER_VM_SPARE_DELAY_MS,
     /// default 5000): starting a worker takes about two seconds of processor time, which would
     /// otherwise compete with the page that has just opened (its loading, its first inputs).
@@ -731,5 +789,5 @@ module Spare =
         | _ -> TimeSpan.FromSeconds(5.0)
     /// Start the next spare after `replenishDelay`.
     let replenishLater () =
-        if isEnabled () then
+        if isEnabled () && not (constrainedMemory && hasActiveWorkers ()) then
             Task.Delay(replenishDelay).ContinueWith(Action<Task>(fun _ -> replenish ()), TaskScheduler.Default) |> ignore

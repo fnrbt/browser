@@ -1153,7 +1153,9 @@ let private readyVmView (state: BrowserState) (tab: TabState)
         if traceReadyFrames then
             eprintfn "[browse-timing] readyFrame.frame=%dms at=%dms" (clock.ElapsedMilliseconds - frameStart) frameStart
         let nowMs = clock.ElapsedMilliseconds
-        let shouldTranslate = frame.Ready || lastTranslatedAtMs < 0L || (nowMs - lastTranslatedAtMs) >= 150L
+        let shouldTranslate =
+            frame.Ready
+            || (state.VmContentHeightOverride.IsNone && (lastTranslatedAtMs < 0L || (nowMs - lastTranslatedAtMs) >= 150L))
         let commitFrame =
             if shouldTranslate then
                 lastTranslatedAtMs <- nowMs
@@ -1199,7 +1201,11 @@ let private readyVmView (state: BrowserState) (tab: TabState)
                 // busy page cannot starve image settlement or viewport updates.
                 let started = clock.ElapsedMilliseconds
                 let frameDuration = nowMs - frameStart
-                let windowMs = App.BrowseWaitPolicy.unreadyFramePumpWindowMs session.HasPendingWork frameDuration
+                let baseWindowMs = App.BrowseWaitPolicy.unreadyFramePumpWindowMs session.HasPendingWork frameDuration
+                let windowMs =
+                    if state.VmContentHeightOverride.IsSome && session.HasPendingWork && frameDuration >= 200L then
+                        min 4500L (max baseWindowMs (frameDuration * 3L))
+                    else baseWindowMs
                 let nextFrame = min readyFrameLimitMs (started + windowMs)
                 let mutable pump = not finalFrameUsed && started < nextFrame
                 while pump do
@@ -1210,9 +1216,20 @@ let private readyVmView (state: BrowserState) (tab: TabState)
                         if tab.VmGeneration = generation then processVmWindowCommands state tab session)
                     if tab.VmGeneration = generation && not session.HasPendingWork && clock.ElapsedMilliseconds < readyFrameLimitMs then
                         let delayed = App.EngineAttribution.now ()
-                        do! System.Threading.Tasks.Task.Delay(16)
+                        let pollDelayMs =
+                            if frameDuration >= 100L then
+                                let remaining = max 1L (readyFrameLimitMs - clock.ElapsedMilliseconds)
+                                let cap = min 50L remaining
+                                let wd = session.NextWakeDelayMs
+                                let bounded = if wd > 0 then min cap (int64 wd) else cap
+                                int (max 16L bounded)
+                            else 16
+                        do! System.Threading.Tasks.Task.Delay(pollDelayMs)
                         App.EngineAttribution.parent.Interval("coord.ready-poll-delay", delayed, App.EngineAttribution.now ())
-                    pump <- tab.VmGeneration = generation && clock.ElapsedMilliseconds < nextFrame && session.HasPendingWork
+                    pump <-
+                        tab.VmGeneration = generation
+                        && clock.ElapsedMilliseconds < nextFrame
+                        && (session.HasPendingWork || session.NextWakeDelayMs = 0)
 }
 
 /// Queue a new document frame, or resize the shell's PDF viewer.
