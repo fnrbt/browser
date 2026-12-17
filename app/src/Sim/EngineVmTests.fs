@@ -461,10 +461,16 @@ let runFontLoading () =
         App.EngineAttribution.Child.reset ()
         let usaFrame, buckets =
             try
-                use usaDoc = App.EngineDocumentSession.Session.StartAsync(usaUrl, usaHtml, 390., 200., 1., inputs = usaInputs) |> wait
-                let f1 = usaDoc.PumpFrameAsync(390., 200., 1., 0., 0.) |> wait
-                let f2 = usaDoc.PumpFrameAsync(390., 200., 1., 0., 0.) |> wait
-                f2, App.EngineAttribution.Child.take ()
+                match App.EngineVm.Document.TryCreate(usaUrl, usaHtml, 390., 200., 1., inputs = usaInputs) with
+                | Error reason -> failwithf "USA webfont document refused: %s" reason
+                | Ok usaDoc ->
+                    try
+                        usaDoc.Tick(390., 200., 1., 0., 0.) |> ignore
+                        usaDoc.Pump()
+                        let f2 = usaDoc.Tick(390., 200., 1., 0., 0.)
+                        f2, App.EngineAttribution.Child.take ()
+                    finally
+                        usaDoc.Dispose()
             finally
                 App.EngineAttribution.Child.reset ()
                 App.EngineAttribution.Child.enabled <- wasEnabled

@@ -232,8 +232,8 @@ let rec private releaseAndPump (rt: LockRuntime) (mgr: LockManagerState) (held: 
     if not held.Released then
         held.Released <- true
         removeHeld mgr held
-        settle ()
         pumpQueue rt mgr held.Lock.Name
+        settle ()
     else
         settle ()
 
