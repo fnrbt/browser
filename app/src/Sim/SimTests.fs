@@ -14815,6 +14815,196 @@ let testBatch60WebFontAndOverflowWrap () =
         | _ -> false, "Missing expected element boxes"
     )
 
+let private testBatch66LayoutOptParity () =
+    test "Batch 66: flex-row Pass-2 skip vs %/calc relayout, %-child safety, matchContext cache, single-word flatten" (fun () ->
+        let layoutWithStats (html: string) (viewportW: float) =
+            let dom = Browser.HtmlParser.parse html
+            let factory = Browser.MutableDom.createFactory ()
+            let root = Browser.MutableDom.fromDomNode factory dom
+            let css = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+            let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + css)
+            let ctx = { Browser.Units.Context.defaults with ViewportWidth = viewportW; ViewportHeight = 600.0 }
+            let stats = Browser.IncrementalLayout.createStats ()
+            let (box, _, _, _) = Browser.IncrementalLayout.layoutRootOptimized root viewportW 600.0 sheet ctx Map.empty stats
+            box, stats
+
+        let rec findId (id: string) (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.attrs |> Map.tryFind "id" = Some id then Some b
+            else b.children |> List.tryPick (findId id)
+
+        // 1. Fixed-width flex-row skips Pass-2 itemRelayout while %-padding/%-margin/%-width/calc still relayout.
+        let fixedFlexHtml =
+            """<html><head><style>
+                body { margin: 0; font-size: 16px; }
+                .row { display: flex; width: 400px; }
+                .item { box-sizing: border-box; width: 100px; flex-shrink: 0; padding-left: 40px; }
+                .inner { width: 100%; height: 12px; }
+            </style></head><body><div class="row">
+                <div id="f1" class="item"><div id="fc1" class="inner">A</div></div>
+                <div id="f2" class="item"><div id="fc2" class="inner">B</div></div>
+                <div id="f3" class="item"><div id="fc3" class="inner">C</div></div>
+            </div></body></html>"""
+        let pctPadFlexHtml =
+            """<html><head><style>
+                body { margin: 0; font-size: 16px; }
+                .row { display: flex; width: 400px; }
+                .item { box-sizing: border-box; width: 100px; flex-shrink: 0; padding-left: 10%; }
+                .inner { width: 100%; height: 12px; }
+            </style></head><body><div class="row">
+                <div id="p1" class="item"><div id="pc1" class="inner">A</div></div>
+                <div id="p2" class="item"><div id="pc2" class="inner">B</div></div>
+                <div id="p3" class="item"><div id="pc3" class="inner">C</div></div>
+            </div></body></html>"""
+        let fixedBox, fixedStats = layoutWithStats fixedFlexHtml 800.0
+        let pctPadBox, pctPadStats = layoutWithStats pctPadFlexHtml 800.0
+        let fc1 = findId "fc1" fixedBox
+        let pc1 = findId "pc1" pctPadBox
+        let p1 = findId "p1" pctPadBox
+        let flexSkipOk =
+            match fc1, pc1, p1 with
+            | Some fc, Some pc, Some p ->
+                abs (fc.width - 60.0) < 0.01
+                && abs (pc.width - 60.0) < 0.01
+                && abs (p.style.BoxModel.Padding.Left - 40.0) < 0.01
+                && fixedStats.layoutsComputed < pctPadStats.layoutsComputed
+            | _ -> false
+
+        // 2. %-width, calc(% + px) padding, %-margin, min-width > width, %-child inside fixed & intrinsic flex item
+        let flexSafetyHtml =
+            """<html><head><style>
+                body { margin: 0; font-size: 16px; font-family: sans-serif; }
+                .row { display: flex; width: 400px; }
+                #pw { width: 25%; flex-shrink: 0; }
+                #cp { box-sizing: border-box; width: 100px; flex-shrink: 0; padding-left: calc(10px + 5%); }
+                #cp-in { width: 100%; height: 10px; }
+                #pm { width: 60px; flex-shrink: 0; margin-left: 5%; height: 10px; }
+                #mw { width: 80px; min-width: 140px; flex-shrink: 0; }
+                #mw-in { width: 50%; height: 10px; }
+                .row2 { display: flex; width: 400px; }
+                #fx-fixed { width: 120px; flex-shrink: 0; }
+                #fx-fixed-ch { width: 50%; }
+                #fx-intr { flex: 0 0 120px; }
+                #fx-intr-ch { width: 50%; }
+                #ref-block { width: 120px; }
+                #ref-ch { width: 50%; }
+            </style></head><body>
+                <div class="row">
+                    <div id="pw">P</div>
+                    <div id="cp"><div id="cp-in">C</div></div>
+                    <div id="pm">M</div>
+                </div>
+                <div class="row">
+                    <div id="mw"><div id="mw-in">W</div></div>
+                </div>
+                <div class="row2">
+                    <div id="fx-fixed"><div id="fx-fixed-ch">alpha beta gamma delta epsilon</div></div>
+                    <div id="fx-intr"><div id="fx-intr-ch">alpha beta gamma delta epsilon</div></div>
+                </div>
+                <div id="ref-block"><div id="ref-ch">alpha beta gamma delta epsilon</div></div>
+            </body></html>"""
+        let safetyBox, _ = layoutWithStats flexSafetyHtml 800.0
+        let flexSafetyOk =
+            match findId "pw" safetyBox, findId "cp-in" safetyBox, findId "pm" safetyBox,
+                  findId "mw-in" safetyBox, findId "fx-fixed" safetyBox, findId "fx-fixed-ch" safetyBox,
+                  findId "fx-intr-ch" safetyBox, findId "ref-block" safetyBox, findId "ref-ch" safetyBox with
+            | Some pw, Some cpIn, Some pm, Some mwIn, Some fxFixed, Some fxFixedCh, Some fxIntrCh, Some refBlk, Some refCh ->
+                abs (pw.width - 100.0) < 0.01
+                && abs (cpIn.width - 70.0) < 0.01
+                && abs (pm.style.BoxModel.Margin.Left - 20.0) < 0.01
+                && abs (mwIn.width - 70.0) < 0.01
+                && abs (fxFixedCh.width - 60.0) < 0.01
+                && abs (fxIntrCh.width - 60.0) < 0.01
+                && abs (fxFixedCh.height - refCh.height) < 0.01
+                && abs (fxIntrCh.height - refCh.height) < 0.01
+                && abs (fxFixed.height - refBlk.height) < 0.01
+            | _ -> false
+
+        // 3. Per-node matchContext() dedup across element selector + ::before + ::after
+        let matchCtxHtml =
+            """<html><head><style>
+                body { margin: 0; font-size: 16px; }
+                .card:not(:empty):has(> .badge) { width: 180px; }
+                .card:not(:empty):has(> .badge)::before { content: "B"; display: inline-block; width: 20px; }
+                .card:not(:empty):has(> .badge)::after { content: "A"; display: inline-block; width: 30px; }
+                .card:empty { width: 50px; }
+                .card:empty::before { content: "E"; display: inline-block; width: 10px; }
+            </style></head><body>
+                <div id="mc-full" class="card"><span class="badge">X</span></div>
+                <div id="mc-empty" class="card">   </div>
+            </body></html>"""
+        let mcBox, _ = layoutWithStats matchCtxHtml 800.0
+        let matchCtxOk =
+            match findId "mc-full" mcBox, findId "mc-empty" mcBox with
+            | Some full, Some empty ->
+                let fullPseudos = full.children |> List.filter (fun c -> c.tag = "pseudo")
+                let emptyPseudos = empty.children |> List.filter (fun c -> c.tag = "pseudo")
+                abs (full.width - 180.0) < 0.01
+                && (fullPseudos |> List.choose (fun p -> p.text)) = [ "B"; "A" ]
+                && abs (empty.width - 50.0) < 0.01
+                && (emptyPseudos |> List.choose (fun p -> p.text)) = [ "E" ]
+            | _ -> false
+
+        // 4. Single-word flattenInlineContent fast path + fallbacks
+        let flatHtml =
+            """<html><head><style>
+                body { margin: 0; font-family: sans-serif; font-size: 16px; }
+                #sw-box { width: 300px; }
+                #sw-upper { width: 300px; text-transform: uppercase; }
+                #sw-ref { width: 300px; }
+                #sw-hyph { width: 40px; }
+                #sw-slash { width: 40px; }
+                #sw-soft { width: 40px; }
+                #sw-ow { width: 40px; overflow-wrap: break-word; }
+                #sw-cjk { width: 30px; }
+                #sw-sp { width: 300px; }
+            </style></head><body>
+                <div id="sw-box">Hello</div>
+                <div id="sw-upper">hello</div>
+                <div id="sw-ref">HELLO</div>
+                <div id="sw-hyph">long-hyphenated-word</div>
+                <div id="sw-slash">alpha/beta/gamma</div>
+                <div id="sw-soft">super&#173;long</div>
+                <div id="sw-ow">Supercalifragilistic</div>
+                <div id="sw-cjk">日本語テスト</div>
+                <div id="sw-sp"><span>one</span><span> two </span><span>three</span></div>
+            </body></html>"""
+        let flatBox, _ = layoutWithStats flatHtml 400.0
+        let flattenOk =
+            match findId "sw-box" flatBox, findId "sw-upper" flatBox, findId "sw-ref" flatBox,
+                  findId "sw-hyph" flatBox, findId "sw-slash" flatBox, findId "sw-soft" flatBox,
+                  findId "sw-ow" flatBox, findId "sw-cjk" flatBox, findId "sw-sp" flatBox with
+            | Some swBox, Some swUpper, Some swRef, Some swHyph, Some swSlash, Some swSoft, Some swOw, Some swCjk, Some swSp ->
+                let swTxt = textBoxes swBox
+                let upTxt = textBoxes swUpper |> List.tryHead
+                let refTxt = textBoxes swRef |> List.tryHead
+                let hyphLines = textBoxes swHyph |> List.map (fun t -> t.y) |> List.distinct |> List.length
+                let slashLines = textBoxes swSlash |> List.map (fun t -> t.y) |> List.distinct |> List.length
+                let softLines = textBoxes swSoft |> List.map (fun t -> t.y) |> List.distinct |> List.length
+                let owLines = textBoxes swOw |> List.map (fun t -> t.y) |> List.distinct |> List.length
+                let cjkLines = textBoxes swCjk |> List.map (fun t -> t.y) |> List.distinct |> List.length
+                let spWords = textBoxes swSp |> List.choose (fun t -> t.text)
+                let spBoxes = textBoxes swSp
+                let spacePreserved =
+                    spWords = [ "one"; "two"; "three" ]
+                    && spBoxes.Length = 3
+                    && spBoxes.[1].x > spBoxes.[0].x + spBoxes.[0].width + 0.5
+                    && spBoxes.[2].x > spBoxes.[1].x + spBoxes.[1].width + 0.5
+                let upperOk =
+                    match upTxt, refTxt with
+                    | Some u, Some r -> abs (u.width - r.width) < 0.01
+                    | _ -> false
+                let singleWordOk =
+                    match swTxt with
+                    | [ t ] -> t.text = Some "Hello" && t.textPaint = Browser.IncrementalLayout.PositionedText && t.width > 0.0 && t.height > 0.0
+                    | _ -> false
+                singleWordOk && upperOk && hyphLines >= 2 && slashLines >= 2 && softLines >= 2 && owLines >= 2 && cjkLines >= 2 && spacePreserved
+            | _ -> false
+
+        let ok = flexSkipOk && flexSafetyOk && matchCtxOk && flattenOk
+        ok, sprintf "flexSkip=%b(%d<%d) flexSafety=%b matchCtx=%b flatten=%b"
+                flexSkipOk fixedStats.layoutsComputed pctPadStats.layoutsComputed flexSafetyOk matchCtxOk flattenOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -15329,6 +15519,7 @@ let runAll () =
     testBatch51SrcSetAndWaitTimer()
     testBatch52HostSpeedAndCompat()
     testBatch60WebFontAndOverflowWrap()
+    testBatch66LayoutOptParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
