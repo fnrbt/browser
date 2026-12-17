@@ -1039,12 +1039,78 @@ let finishInstall (ctx: Context) (table: JsValue) =
     let recorder = JsInterop.get table "record"
     if not (JsInterop.isCallable initializer && JsInterop.isCallable recorder) then
         JsInterop.typeError<unit> "DOM surface must install initializeNode and record callbacks"
+    let initializedIds = System.Collections.Generic.HashSet<int>()
+    let tagCache = System.Collections.Generic.Dictionary<string, JsValue>()
+    let nsCache = System.Collections.Generic.Dictionary<string, JsValue>()
+    let jsUndefined = JsInterop.undefined ()
+    let jsNull = JsInterop.nullValue ()
+    let jsHtmlNs = JsInterop.ofString htmlNamespace
+    let jsSvgNs = JsInterop.ofString "http://www.w3.org/2000/svg"
+    let jsShadowRootTag = JsInterop.ofString "#shadow-root"
+    let jsFragmentTag = JsInterop.ofString "#fragment"
+    let jsKind1 = JsInterop.ofInt 1
+    let jsKind3 = JsInterop.ofInt 3
+    let jsKind8 = JsInterop.ofInt 8
+    let jsKind9 = JsInterop.ofInt 9
+    let jsKind10 = JsInterop.ofInt 10
+    let jsKind11 = JsInterop.ofInt 11
+    let cachedString (cache: System.Collections.Generic.Dictionary<string, JsValue>) (text: string) : JsValue =
+        match cache.TryGetValue text with
+        | true, cached -> cached
+        | false, _ ->
+            let value = JsInterop.ofString text
+            cache.[text] <- value
+            value
+    let initArgs = JsInterop.newArray 4
+    let mutable inInit = false
+    let callInit (n: DomNode) =
+        if initializedIds.Add n.id then
+            let kind = nodeKind n
+            let jsKind =
+                match kind with
+                | 1 -> jsKind1
+                | 3 -> jsKind3
+                | 8 -> jsKind8
+                | 9 -> jsKind9
+                | 10 -> jsKind10
+                | 11 -> jsKind11
+                | _ -> JsInterop.ofInt kind
+            let jsNs =
+                if kind = 1 then
+                    match n.namespaceUri with
+                    | Some ns when ns = htmlNamespace -> jsHtmlNs
+                    | Some ns when ns = "http://www.w3.org/2000/svg" -> jsSvgNs
+                    | Some ns -> cachedString nsCache ns
+                    | None -> jsNull
+                else jsNull
+            let jsTag =
+                if kind = 1 || kind = 11 then
+                    match n.kind with
+                    | ElementNode ("#shadow-root", _, _, _) -> jsShadowRootTag
+                    | ElementNode ("#fragment", _, _, _) -> jsFragmentTag
+                    | ElementNode (tag, _, _, _) -> cachedString tagCache tag
+                    | _ -> jsUndefined
+                else jsUndefined
+            let args = if inInit then JsInterop.newArray 4 else initArgs
+            let wasInInit = inInit
+            inInit <- true
+            try
+                JsInterop.setIndex args 0 (jsNode n)
+                JsInterop.setIndex args 1 jsKind
+                JsInterop.setIndex args 2 jsNs
+                JsInterop.setIndex args 3 jsTag
+                JsInterop.invoke initializer table args |> ignore
+            finally
+                if not wasInInit then
+                    JsInterop.setIndex args 0 jsUndefined
+                    JsInterop.setIndex args 3 jsUndefined
+                inInit <- wasInInit
     let call fn argument =
         let args = JsInterop.newArray 1
         JsInterop.setIndex args 0 argument
         JsInterop.invoke fn table args |> ignore
     ctx.Factory.created <- Some (fun n ->
-        call initializer (jsNode n)
+        callInit n
         ctx.ElementCreated n)
     let recordMutation kind target attr oldValue added removed previous next =
         let record = JsInterop.newObject ()
@@ -1065,7 +1131,7 @@ let finishInstall (ctx: Context) (table: JsValue) =
                 else None
             doneValue ()))
     let rec initialize n =
-        call initializer (jsNode n)
+        callInit n
         ctx.ElementCreated n
         for child in n.children do initialize child
         match n.shadowRoot with Some root -> initialize root | None -> ()

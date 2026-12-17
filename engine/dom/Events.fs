@@ -1297,8 +1297,9 @@ let childrenChanged (parent: DomNode) (added: DomNode list) (removed: DomNode li
 let elementCreated (element: DomNode) =
     match element.kind with
     | ElementNode (_, attrs, _, _) ->
-        Map.toList attrs |> List.iter (fun (name, value) ->
-            if name.StartsWith "on" then attributeChanged element name (Some value))
+        attrs |> Map.iter (fun name value ->
+            if name.Length > 2 && name.StartsWith("on", System.StringComparison.Ordinal) then
+                attributeChanged element name (Some value))
     | _ -> ()
 
 // ---- events the host fires, and reporting exceptions -------------------------------------------------

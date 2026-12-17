@@ -922,17 +922,23 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             |> JsObjectDef.value
             |> ignore
         element
-    let initializeNode (_thisArg: JsHeap.Value) (node: JsHeap.Value) =
+    let initializeNode (_thisArg: JsHeap.Value) (node: JsHeap.Value) (kindArg: JsHeap.Value) (nsArg: JsHeap.Value) (tagArg: JsHeap.Value) =
         if isObjectLike node
            && JsHeap.hiddenGet node JsHeap.HiddenSlot.domInitialized <> JsHeap.bool true then
-            let kind = nodeKindValue node
+            let kind =
+                if JsHeap.kind kindArg = JsHeap.ValueKind.number then JsHeap.intValue kindArg
+                else nodeKindValue node
             let ns =
-                if kind = 1L then vmCall1 (JsHeap.nameLiteral "namespace") node
+                if kind = 1L then
+                    if JsHeap.kind nsArg <> JsHeap.ValueKind.undefined then nsArg
+                    else vmCall1 (JsHeap.nameLiteral "namespace") node
                 else JsHeap.null_()
             let isHtml =
                 kind = 1L && usable ns && stringValueEquals ns (JsHeap.stringLiteral "http://www.w3.org/1999/xhtml")
             let tag =
-                if kind = 1L then vmCall1 (JsHeap.nameLiteral "tagName") node
+                if kind = 1L || kind = 11L then
+                    if JsHeap.kind tagArg <> JsHeap.ValueKind.undefined then tagArg
+                    else vmCall1 (JsHeap.nameLiteral "tagName") node
                 else JsHeap.undefined()
             let existingProto = JsHeap.prototypeOf node
             let hasAssignedProto = isObjectLike existingProto && existingProto <> objectPrototype
@@ -955,7 +961,11 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                         if isObjectLike doctypeProto && protoInheritsFrom doctypeProto nodeProtoValue then doctypeProto
                         else nodeProtoValue
                     elif kind = 11L then
-                        if isShadowRootWrapper node then shadowRootProtoValue
+                        let isShadow =
+                            usable (JsHeap.hiddenGet node JsHeap.HiddenSlot.shadowHost)
+                            || (JsHeap.kind tag = JsHeap.ValueKind.string
+                                && stringValueEquals tag (JsHeap.stringLiteral "#shadow-root"))
+                        if isShadow then shadowRootProtoValue
                         else
                             let fragProto = prototypeForGlobal (JsHeap.nameLiteral "DocumentFragment")
                             if isObjectLike fragProto && protoInheritsFrom fragProto nodeProtoValue then fragProto
