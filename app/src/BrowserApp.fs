@@ -1127,6 +1127,7 @@ let private readyVmView (state: BrowserState) (tab: TabState)
                         (session: App.EngineDocumentSession.Session) = task {
     let clock = Diagnostics.Stopwatch.StartNew()
     let mutable ready = false
+    let mutable drainedPostViewportWork = false
     while not ready do
         if clock.ElapsedMilliseconds > readyFrameLimitMs then
             raise (TimeoutException("Document did not produce a ready frame"))
@@ -1137,7 +1138,15 @@ let private readyVmView (state: BrowserState) (tab: TabState)
             eprintfn "[browse-timing] readyFrame.frame=%dms at=%dms" (clock.ElapsedMilliseconds - frameStart) frameStart
         do! owner.OnDriverAsync(fun () -> commitVmFrame state tab generation view frame)
         ready <- frame.Ready
+        let wakeDelay = session.NextWakeDelayMs
+        let hasImmediatePostFrameWork =
+            session.HasPendingWork || (wakeDelay >= 0 && wakeDelay <= 20)
+        if ready && not drainedPostViewportWork && hasImmediatePostFrameWork then
+            drainedPostViewportWork <- true
+            ready <- false
         if not ready then
+            if not session.HasPendingWork && wakeDelay > 0 && wakeDelay <= 20 then
+                do! System.Threading.Tasks.Task.Delay(min 20 wakeDelay)
             // Coalesce ready turns before paying for another layout. Keep every
             // script checkpoint and driver handoff, and bound the burst so a
             // busy page cannot starve image settlement or viewport updates.

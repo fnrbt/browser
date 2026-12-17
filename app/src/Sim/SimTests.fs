@@ -14257,6 +14257,67 @@ let testBatch45CompatParity () =
         sprintf "stack=%b minContent=%b pseudo=%b strip=%b container=%b strong=%b" stackOk minContentOk pseudoOk stripOk containerOk strongOk
     )
 
+let testBatch46CompatParity () =
+    test "Batch 46: hidden=until-found & content-visibility:hidden, UA popover hiding, CSS decl recovery, letter-spacing on spaces" (fun () ->
+        let factory = Browser.MutableDom.createFactory ()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText vpW vpH =
+            let uaSheet = Browser.CssParser.parse Browser.UserAgentCss.css
+            Browser.Cascade.documentUaRuleCount <- uaSheet.Length
+            Browser.Cascade.documentUserRuleCount <- 0
+            let sheet = uaSheet @ Browser.CssParser.parse cssText
+            let (b, _, _, _) =
+                Browser.IncrementalLayout.layoutRootOptimized
+                    (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                    vpW vpH sheet
+                    { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                    Map.empty (Browser.IncrementalLayout.createStats())
+            b
+
+        // 1. [hidden="until-found"] + content-visibility:hidden + [popover]:not(:popover-open)
+        let dom46 =
+            Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse
+                """<html><body>
+                    <div id="uf46" hidden="until-found"><p id="ufc46">Secret</p></div>
+                    <div id="cvh46" style="content-visibility:hidden;height:40px"><span>Nope</span></div>
+                    <div id="popH" popover="auto">Hidden</div>
+                    <div id="popS" popover="auto">Shown</div>
+                   </body></html>""")
+        Browser.MutableDom.getElementById dom46 "popS"
+        |> Option.iter (fun n -> Browser.MutableDom.setAttribute n " popover-open" "")
+        let uaSheet = Browser.CssParser.parse Browser.UserAgentCss.css
+        Browser.Cascade.documentUaRuleCount <- uaSheet.Length
+        Browser.Cascade.documentUserRuleCount <- 0
+        let sheet46 = uaSheet @ Browser.CssParser.parse """body{margin:0} [hidden="until-found"]{display:revert-layer;border:0!important;padding:0!important}"""
+        let (box46, _, _, _) =
+            Browser.IncrementalLayout.layoutRootOptimized dom46 400.0 200.0 sheet46
+                { Browser.Units.Context.defaults with ViewportWidth = 400.0; ViewportHeight = 200.0 }
+                Map.empty (Browser.IncrementalLayout.createStats())
+        let uf46 = findById "uf46" box46 |> Option.get
+        let cvh46 = findById "cvh46" box46 |> Option.get
+        let ufOk =
+            uf46.style.ContentVisibility = Some "hidden" && abs uf46.height < 0.1 && uf46.children.IsEmpty && (findById "ufc46" box46).IsNone
+            && abs (cvh46.height - 40.0) < 0.1 && cvh46.children.IsEmpty
+        let popoverUaOk = (findById "popH" box46).IsNone && (findById "popS" box46).IsSome
+
+        // 2. CSS declaration-level recovery preserves --ok after --bad:: typo
+        let recBox = layoutHtml "[data-s=l] { --bad:: color-mix(in oklab, red, blue); --ok: #123456; } #t46 { color: var(--ok); }" """<html><body data-s="l"><div id="t46">X</div></body></html>""" 200.0 100.0
+        let declRecOk = (findById "t46" recBox |> Option.get).style.Color = Browser.DrawOp.Color.rgb 0x12uy 0x34uy 0x56uy
+
+        // 3. letter-spacing adds 2*ls per space between words
+        let rec textX (b: Browser.IncrementalLayout.MLayoutBox) needle =
+            if b.tag = "text" && b.text = Some needle then Some b.x
+            else b.children |> List.tryPick (fun c -> textX c needle)
+        let bx0 = textX (layoutHtml "#l{font-family:sans-serif;font-size:20px;letter-spacing:0px}" """<html><body><div id="l">A B C</div></body></html>""" 400.0 100.0) "C" |> Option.get
+        let bxNeg = textX (layoutHtml "#l{font-family:sans-serif;font-size:20px;letter-spacing:-1px}" """<html><body><div id="l">A B C</div></body></html>""" 400.0 100.0) "C" |> Option.get
+        let lsSpaceOk = abs ((bxNeg - bx0) - (-4.0)) < 0.05
+
+        ufOk && popoverUaOk && declRecOk && lsSpaceOk,
+        sprintf "uf=%b popoverUa=%b declRec=%b lsSpace=%b" ufOk popoverUaOk declRecOk lsSpaceOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -14763,6 +14824,7 @@ let runAll () =
     testBatch43CompatParity()
     testBatch44CompatParity()
     testBatch45CompatParity()
+    testBatch46CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
