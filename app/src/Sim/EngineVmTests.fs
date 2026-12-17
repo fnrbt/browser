@@ -476,11 +476,13 @@ let runFontLoading () =
         let govHandle, govGids = runFor "government"
         let dupHandle, dupGids = runFor "programs"
         let fbHandle, _ = runFor "fallback"
-        let expectedHandle =
+        let expectedBytes =
             Browser.FontCache.faceForBytes (usaUrl + "sourcesanspro-regular-webfont.woff2") sourceSansWoff2
+            |> Option.bind Browser.FontCache.bytesOf
             |> Option.defaultWith (fun () -> failwith "Host FontCache failed to decode sourcesanspro-regular-webfont.woff2")
-        if govHandle <> expectedHandle || govHandle = fbHandle then
-            failwithf "Source Sans Pro Web did not resolve to webfont handle %d (got gov=%d fb=%d)" expectedHandle govHandle fbHandle
+        let govBytes = Browser.FontCache.bytesOf govHandle
+        if govHandle = fbHandle || govBytes.IsNone || not (System.Linq.Enumerable.SequenceEqual(govBytes.Value, expectedBytes)) then
+            failwithf "Source Sans Pro Web did not resolve to decoded webfont bytes (got gov=%d fb=%d)" govHandle fbHandle
         if dupHandle <> govHandle then
             failwithf "Duplicate @font-face rule resolved to %d instead of %d" dupHandle govHandle
         if govGids.Length = 0 || int govGids.[0] <> 34 || dupGids.Length < 4 || int dupGids.[3] <> 34 then
