@@ -112,6 +112,7 @@ module private DocumentRuntime =
 
     let mutable private mediaQueryCacheKey : (float * float * Cascade.MediaEnvironment) option = None
     let private mediaQueryCache = System.Collections.Generic.Dictionary<string, bool>()
+    let private webFontAnswers = System.Collections.Generic.Dictionary<string, VmDocument.FontAnswer>()
 
     let resetPaintCache () =
         paintEpoch <- 0L
@@ -121,6 +122,7 @@ module private DocumentRuntime =
         animStartTimes <- Map.empty
         mediaQueryCacheKey <- None
         mediaQueryCache.Clear()
+        webFontAnswers.Clear()
 
     let flushCanvases store =
         let maxBatchBytes = 4 * 1024 * 1024
@@ -388,20 +390,35 @@ module private DocumentRuntime =
     /// A web font: the host fetches `url` and answers with its bytes and its handle for them,
     /// or that the download has not ended yet.
     let fontFace url : VmDocument.FontAnswer =
-        query (fun w -> w.Byte 9; writeString w url) (fun r ->
-            match r.Byte () with
-            | 10 ->
-                invalidateDocCookieCache ()
-                let chain = readInt r
-                let handle = readInt r
-                if chain <= 0 then VmDocument.FontFailed
-                elif handle <= 0 then
-                    Native.hostBufferRelease chain |> ignore
-                    VmDocument.FontFailed
-                else VmDocument.FontLoaded (handle, chainBytes chain)
-            | 12 -> VmDocument.FontPending
-            | 2 -> ignore (failure r); VmDocument.FontFailed
-            | _ -> failwith "Unexpected font response")
+        match webFontAnswers.TryGetValue url with
+        | true, answer -> answer
+        | _ ->
+            let answer =
+                query (fun w -> w.Byte 9; writeString w url) (fun r ->
+                    match r.Byte () with
+                    | 10 ->
+                        invalidateDocCookieCache ()
+                        let chain = readInt r
+                        let handle = readInt r
+                        if chain <= 0 then
+                            eprintfn "[vm-font] empty font payload url=%s chain=%d handle=%d" url chain handle
+                            VmDocument.FontFailed
+                        elif handle <= 0 then
+                            Native.hostBufferRelease chain |> ignore
+                            eprintfn "[vm-font] invalid font handle url=%s handle=%d" url handle
+                            VmDocument.FontFailed
+                        else VmDocument.FontLoaded (handle, chainBytes chain)
+                    | 12 -> VmDocument.FontPending
+                    | 2 ->
+                        let reason = failure r
+                        eprintfn "[vm-font] font load failed url=%s: %s" url reason
+                        VmDocument.FontFailed
+                    | _ -> failwith "Unexpected font response")
+            match answer with
+            | VmDocument.FontPending -> answer
+            | _ ->
+                webFontAnswers.[url] <- answer
+                answer
 
     let host : VmDocument.Host =
         { Resolve = resolve; Fetch = fetch; FetchSheets = prefetchSheets

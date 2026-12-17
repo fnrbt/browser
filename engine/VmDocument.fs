@@ -393,10 +393,7 @@ let pollWebFont (doc: Document) url =
             doc.WebFontFaces.[url] <- Some(handle, data)
             loaded
 
-/// Retire completed native requests even if a stylesheet was detached during the download.
-let pollOutstandingWebFonts (doc: Document) =
-    if doc.PendingWebFonts.Count > 0 then
-        for url in doc.PendingWebFonts |> Seq.toList do pollWebFont doc url |> ignore
+let private failedWebFontHandles = HashSet<int>()
 
 /// The sheet's web fonts, as the .NET browser loads them (Cascade.webFontLoads: the order, one
 /// face per family/weight/style and unicode-range), fetched now and registered in that order.
@@ -405,14 +402,37 @@ let pollOutstandingWebFonts (doc: Document) =
 let private registerFonts (doc: Document) sheet =
     for load in Cascade.webFontLoads Some (allFontFaces sheet) do
         if not (doc.RegisteredFonts.Contains load.Key) then
-            match pollWebFont doc load.Url with
-            | FontPending -> doc.PendingFonts <- true
-            | FontFailed -> doc.RegisteredFonts.Add load.Key |> ignore
-            | FontLoaded (handle, bytes) ->
-                doc.RegisteredFonts.Add load.Key |> ignore
-                if Fonts.registerWebFontAt doc.Fonts load.Rank load.Family load.Weight load.Italic handle bytes then
-                    clearLayoutCache doc
-                    doc.Layout <- None
+            if doc.PendingWebFonts.Contains load.Url && not (doc.WebFontFaces.ContainsKey load.Url) then
+                doc.PendingFonts <- true
+            else
+                match pollWebFont doc load.Url with
+                | FontPending -> doc.PendingFonts <- true
+                | FontFailed -> doc.RegisteredFonts.Add load.Key |> ignore
+                | FontLoaded (handle, bytes) ->
+                    doc.RegisteredFonts.Add load.Key |> ignore
+                    if Fonts.registerWebFontAt doc.Fonts load.Rank load.Family load.Weight load.Italic handle bytes then
+                        clearLayoutCache doc
+                        doc.Layout <- None
+                    elif failedWebFontHandles.Add handle then
+                        let reason =
+                            match doc.Fonts.Faces.TryGetValue handle with
+                            | true, Fonts.FaceFailed why -> why
+                            | _ -> "unknown parse failure"
+                        eprintfn "[vm-document] webfont registration failed family=%s weight=%d italic=%b handle=%d bytes=%d url=%s: %s"
+                            load.Family load.Weight load.Italic handle bytes.Length load.Url reason
+
+/// Retire completed native requests even if a stylesheet was detached during the download.
+let pollOutstandingWebFonts (doc: Document) =
+    if doc.PendingWebFonts.Count > 0 then
+        let mutable resolvedAny = false
+        for url in doc.PendingWebFonts |> Seq.toList do
+            match pollWebFont doc url with
+            | FontPending -> ()
+            | _ -> resolvedAny <- true
+        if resolvedAny && doc.PendingFonts then
+            doc.PendingFonts <- false
+            registerFonts doc doc.Sheet
+            doc.OnFontSync |> Option.iter (fun sync -> sync ())
 
 let private iframeSources dom =
     let rec walk node =
