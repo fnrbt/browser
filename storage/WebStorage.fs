@@ -140,8 +140,8 @@ let formatCookieHeader (cookies: Cookie list) : string =
     |> List.map (fun c -> sprintf "%s=%s" c.Name c.Value)
     |> String.concat "; "
 
-/// Parse a Set-Cookie header into a Cookie.
-let parseSetCookie (header: string) (requestDomain: string) (requestPath: string) : Cookie option =
+/// Parse a Set-Cookie header into a Cookie using the supplied UTC clock for Max-Age.
+let parseSetCookieAt (now: System.DateTime) (header: string) (requestDomain: string) (requestPath: string) : Cookie option =
     let parts = header.Split(';') |> Array.map (fun s -> s.Trim())
     if parts.Length = 0 then None
     else
@@ -191,7 +191,7 @@ let parseSetCookie (header: string) (requestDomain: string) (requestPath: string
             let actualExpires =
                 match maxAge with
                 | Some ma ->
-                    Some (System.DateTime.UtcNow.AddSeconds(float ma))
+                    Some (now.AddSeconds(float ma))
                 | None -> expires
 
             Some {
@@ -205,6 +205,10 @@ let parseSetCookie (header: string) (requestDomain: string) (requestPath: string
                 HttpOnly = httpOnly
                 SameSite = sameSite
             }
+
+/// Parse a Set-Cookie header into a Cookie.
+let parseSetCookie (header: string) (requestDomain: string) (requestPath: string) : Cookie option =
+    parseSetCookieAt System.DateTime.UtcNow header requestDomain requestPath
 
 // =========================================================================
 // Browser preferences

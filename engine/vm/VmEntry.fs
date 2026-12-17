@@ -1442,9 +1442,12 @@ module private DocumentJs =
                 if status = 1 then VmDocument.rememberImage doc node
                 else
                     node.imageStatus <- status
-                    let eventType = if status = 2 then "load" else "error"
-                    if dispatchEvents then lifecycle doc (JsInterop.ofShared node) eventType false
-                    else doc.ResourceEvents.Add({ Target = Some node; EventType = eventType; Bubbles = false })
+                    match node.kind with
+                    | MutableDom.ElementNode ("img", _, _, _) ->
+                        let eventType = if status = 2 then "load" else "error"
+                        if dispatchEvents then lifecycle doc (JsInterop.ofShared node) eventType false
+                        else doc.ResourceEvents.Add({ Target = Some node; EventType = eventType; Bubbles = false })
+                    | _ -> ()
 
     let private updateMediaProgress (doc: VmDocument.Document) (node: MutableDom.DomNode) =
         let networkState, width, height, currentTime, duration, paused, frameHandle, frameWidth, frameHeight =

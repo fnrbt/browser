@@ -542,9 +542,25 @@ let private cookieAcceptable (uri: Uri) (cookie: Storage.WebStorage.Cookie) =
     (host = domain || host.EndsWith("." + domain))
     && (not cookie.Secure || uri.Scheme = "https")
 
+let mutable private cookieReplayAnchor : (string * DateTime * System.Diagnostics.Stopwatch) option = None
+let private cookieNowUtc () : DateTime =
+    match Environment.GetEnvironmentVariable("BROWSER_REPLAY_DATE_MS") with
+    | null | "" -> DateTime.UtcNow
+    | raw ->
+        match cookieReplayAnchor with
+        | Some (cachedRaw, baseDt, sw) when cachedRaw = raw -> baseDt + sw.Elapsed
+        | _ ->
+            match Int64.TryParse raw with
+            | true, ms when ms > 0L ->
+                let baseDt = DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime
+                let sw = System.Diagnostics.Stopwatch.StartNew()
+                cookieReplayAnchor <- Some (raw, baseDt, sw)
+                baseDt
+            | _ -> DateTime.UtcNow
+
 /// Store a cookie; one whose expiry has passed removes it (and any other expired one).
-let private storeCookie (jar: Storage.WebStorage.CookieJar) (cookie: Storage.WebStorage.Cookie) =
-    Storage.WebStorage.expireStale (Storage.WebStorage.setCookie jar cookie) DateTime.UtcNow
+let private storeCookie (now: DateTime) (jar: Storage.WebStorage.CookieJar) (cookie: Storage.WebStorage.Cookie) =
+    Storage.WebStorage.expireStale (Storage.WebStorage.setCookie jar cookie) now
 
 let private isHttpUri (uri: Uri) = uri.Scheme = "http" || uri.Scheme = "https"
 
@@ -553,12 +569,13 @@ let private isHttpUri (uri: Uri) = uri.Scheme = "http" || uri.Scheme = "https"
 let documentCookies (url: string) : string =
     match Uri.TryCreate(url, UriKind.Absolute) with
     | true, uri when isHttpUri uri ->
-        match lock cookieJarGate (fun () -> cookieJar) with
-        | Some jar ->
-            let live = Storage.WebStorage.expireStale jar DateTime.UtcNow
-            Storage.WebStorage.getCookies live url (uri.Scheme = "https") false
-            |> Storage.WebStorage.formatCookieHeader
-        | None -> ""
+        lock cookieJarGate (fun () ->
+            match cookieJar with
+            | Some jar ->
+                let live = Storage.WebStorage.expireStale jar (cookieNowUtc ())
+                Storage.WebStorage.getCookies live url (uri.Scheme = "https") false
+                |> Storage.WebStorage.formatCookieHeader
+            | None -> "")
     | _ -> ""
 
 /// document.cookie's setter: the string is a Set-Cookie value for the document's URL; a script
@@ -566,17 +583,18 @@ let documentCookies (url: string) : string =
 let setDocumentCookie (url: string) (text: string) =
     match Uri.TryCreate(url, UriKind.Absolute) with
     | true, uri when isHttpUri uri ->
-        match Storage.WebStorage.parseSetCookie text uri.Host (defaultCookiePath uri) with
-        | Some cookie when not cookie.HttpOnly && cookieAcceptable uri cookie ->
-            lock cookieJarGate (fun () ->
+        lock cookieJarGate (fun () ->
+            let now = cookieNowUtc ()
+            match Storage.WebStorage.parseSetCookieAt now text uri.Host (defaultCookiePath uri) with
+            | Some cookie when not cookie.HttpOnly && cookieAcceptable uri cookie ->
                 match cookieJar with
                 | Some jar ->
                     let existingHttpOnly =
                         Storage.WebStorage.getCookies jar url true true
                         |> List.exists (fun c -> c.HttpOnly && c.Name = cookie.Name && c.Path = cookie.Path)
-                    if not existingHttpOnly then cookieJar <- Some (storeCookie jar cookie)
-                | None -> ())
-        | _ -> ()
+                    if not existingHttpOnly then cookieJar <- Some (storeCookie now jar cookie)
+                | None -> ()
+            | _ -> ())
     | _ -> ()
 
 /// Add Cookie header to a request from the jar
@@ -587,14 +605,15 @@ let private addCookieHeader (request: HttpRequestMessage) =
     | referer ->
         if not (request.Headers.Contains("Referer")) then
             request.Headers.TryAddWithoutValidation("Referer", referer) |> ignore
-    match lock cookieJarGate (fun () -> cookieJar) with
-    | None -> ()
-    | Some jar ->
-        let secure = url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-        let cookies = Storage.WebStorage.getCookies (Storage.WebStorage.expireStale jar DateTime.UtcNow) url secure true
-        if not cookies.IsEmpty then
-            let header = Storage.WebStorage.formatCookieHeader cookies
-            request.Headers.TryAddWithoutValidation("Cookie", header) |> ignore
+    lock cookieJarGate (fun () ->
+        match cookieJar with
+        | None -> ()
+        | Some jar ->
+            let secure = url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            let cookies = Storage.WebStorage.getCookies (Storage.WebStorage.expireStale jar (cookieNowUtc ())) url secure true
+            if not cookies.IsEmpty then
+                let header = Storage.WebStorage.formatCookieHeader cookies
+                request.Headers.TryAddWithoutValidation("Cookie", header) |> ignore)
 
 /// Process Set-Cookie headers from a response
 let private processSetCookieHeaders (response: HttpResponseMessage) =
@@ -608,14 +627,15 @@ let private processSetCookieHeaders (response: HttpResponseMessage) =
             match cookieJar with
             | None -> ()
             | Some jar ->
+                let now = cookieNowUtc ()
                 let mutable updatedJar = jar
                 let mutable found = false
                 for header in response.Headers do
                     if header.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) then
                         for value in header.Value do
-                            match Storage.WebStorage.parseSetCookie value domain path with
+                            match Storage.WebStorage.parseSetCookieAt now value domain path with
                             | Some cookie when cookieAcceptable uri cookie ->
-                                updatedJar <- storeCookie updatedJar cookie
+                                updatedJar <- storeCookie now updatedJar cookie
                                 found <- true
                             | _ -> ()
                 if found then cookieJar <- Some updatedJar)

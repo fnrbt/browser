@@ -14318,6 +14318,61 @@ let testBatch46CompatParity () =
         sprintf "uf=%b popoverUa=%b declRec=%b lsSpace=%b" ufOk popoverUaOk declRecOk lsSpaceOk
     )
 
+let testBatch47CompatParity () =
+    test "Batch 47: :has descendant scoping, abspos inside inline run, replay-date cookie expiry" (fun () ->
+        let factory = Browser.MutableDom.createFactory ()
+        let rec findById idVal (b: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" b.attrs = Some idVal then Some b
+            else b.children |> List.tryPick (findById idVal)
+        let layoutHtml cssText htmlText vpW vpH =
+            let uaSheet = Browser.CssParser.parse Browser.UserAgentCss.css
+            Browser.Cascade.documentUaRuleCount <- uaSheet.Length
+            Browser.Cascade.documentUserRuleCount <- 0
+            let sheet = uaSheet @ Browser.CssParser.parse cssText
+            let (b, _, _, _) =
+                Browser.IncrementalLayout.layoutRootOptimized
+                    (Browser.MutableDom.fromDomNode factory (Browser.HtmlParser.parse htmlText))
+                    vpW vpH sheet
+                    { Browser.Units.Context.defaults with ViewportWidth = vpW; ViewportHeight = vpH }
+                    Map.empty (Browser.IncrementalLayout.createStats())
+            b
+
+        // 1. :has(span a) scopes descendants strictly inside subject element
+        let hasBox =
+            layoutHtml "body{margin:0} div:has(span a){height:40px!important}"
+                """<html><body><span><div id="hasOut" style="height:10px"><a>x</a></div></span><div id="hasIn" style="height:10px"><span><a>y</a></span></div></body></html>"""
+                300.0 200.0
+        let hasOut = findById "hasOut" hasBox |> Option.get
+        let hasIn = findById "hasIn" hasBox |> Option.get
+        let hasScopeOk = abs (hasOut.height - 10.0) < 0.1 && abs (hasIn.height - 40.0) < 0.1
+
+        // 2. position:absolute element does not split enclosing inline run
+        let absBox =
+            layoutHtml "body{margin:0}"
+                """<html><body><div><button id="sp47" style="display:inline-block;width:30px;height:20px">A</button><label style="position:absolute;left:-9999px">L</label><input id="in47" style="width:60px;height:20px"></div></body></html>"""
+                300.0 200.0
+        let sp47 = findById "sp47" absBox |> Option.get
+        let in47 = findById "in47" absBox |> Option.get
+        let absInlineOk = in47.x > sp47.x + 1.0 && abs (in47.y - sp47.y) < 15.0
+
+        // 3. HttpFetch cookie expiry respects BROWSER_REPLAY_DATE_MS
+        let prevReplay = System.Environment.GetEnvironmentVariable("BROWSER_REPLAY_DATE_MS")
+        let replayMs = System.DateTimeOffset(2020, 1, 1, 0, 0, 0, System.TimeSpan.Zero).ToUnixTimeMilliseconds()
+        let cookieOk =
+            try
+                System.Environment.SetEnvironmentVariable("BROWSER_REPLAY_DATE_MS", string replayMs)
+                Browser.HttpFetch.setCookieJar Storage.WebStorage.emptyCookieJar
+                Browser.HttpFetch.setDocumentCookie "https://example.org/app" "probe=1; expires=Thu, 02 Jan 2020 00:00:00 GMT"
+                let got = Browser.HttpFetch.documentCookies "https://example.org/app"
+                got.Contains("probe=1")
+            finally
+                System.Environment.SetEnvironmentVariable("BROWSER_REPLAY_DATE_MS", prevReplay)
+                Browser.HttpFetch.setCookieJar Storage.WebStorage.emptyCookieJar
+
+        hasScopeOk && absInlineOk && cookieOk,
+        sprintf "hasScope=%b absInline=%b cookie=%b" hasScopeOk absInlineOk cookieOk
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -14825,6 +14880,7 @@ let runAll () =
     testBatch44CompatParity()
     testBatch45CompatParity()
     testBatch46CompatParity()
+    testBatch47CompatParity()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

@@ -497,7 +497,9 @@ let elementCreated (doc: Document) (node: DomNode) =
     match node.kind with
     | ElementNode ("img", attrs, _, _) when Map.containsKey "src" attrs || Map.containsKey "srcset" attrs ->
         rememberImage doc node
-    | ElementNode ("video", _, _, _) -> rememberAutoplay doc node
+    | ElementNode ("video", attrs, _, _) ->
+        rememberAutoplay doc node
+        if Map.containsKey "poster" attrs then rememberImage doc node
     | _ -> ()
 
 /// A URL getter needs only the first light-tree base, never styles, frames or pending loads.
@@ -579,6 +581,7 @@ let private valueChanged (doc: Document) (node: DomNode) attribute =
     | ElementNode ("img", _, _, _), Some ("src" | "sizes" | "srcset") -> rememberImage doc node
     | ElementNode ("source", _, _, _), Some ("srcset" | "sizes" | "media" | "type") ->
         match node.parent with Some p -> pictureChanged doc p | None -> ()
+    | ElementNode ("video", _, _, _), Some "poster" -> rememberImage doc node
     | ElementNode ("video", _, _, _), Some ("autoplay" | "src") -> rememberAutoplay doc node
     | ElementNode ("base", _, _, _), Some "href" ->
         if Map.containsKey node.id doc.Nodes then invalidateBase doc
@@ -633,7 +636,7 @@ let private childrenChanged (doc: Document) (parent: DomNode) added removed =
                         match node.shadowRoot with Some root -> evictSubtree doc root | None -> ()
                 match node.kind with
                 | ElementNode ("template", _, _, _) -> ()
-                | ElementNode (tag, _, _, _) ->
+                | ElementNode (tag, attrs, _, _) ->
                     match tag with
                     | "base" -> invalidateBase doc
                     | "title" | "style" | "meta" | "iframe" -> doc.ResourcesDirty <- true
@@ -641,7 +644,9 @@ let private childrenChanged (doc: Document) (parent: DomNode) added removed =
                         doc.ResourcesDirty <- true
                         if not adding then doc.SettledStyleLinks.Remove node.id |> ignore
                     | "img" when adding -> rememberImage doc node
-                    | "video" when adding && node.mediaResource = 0 -> rememberAutoplay doc node
+                    | "video" when adding ->
+                        if node.mediaResource = 0 then rememberAutoplay doc node
+                        if Map.containsKey "poster" attrs then rememberImage doc node
                     | _ -> ()
                     for child in node.children do membership adding child
                 | _ -> ()
@@ -1031,6 +1036,9 @@ let private refreshResourcesCore (doc: Document) =
         for KeyValue(_, node) in doc.Nodes do
             match node.kind with
             | ElementNode ("img", _, _, _) ->
+                node.imageRequestKey <- None
+                rememberImage doc node
+            | ElementNode ("video", attrs, _, _) when Map.containsKey "poster" attrs ->
                 node.imageRequestKey <- None
                 rememberImage doc node
             | _ -> ()
