@@ -4364,6 +4364,68 @@ let runDynamicModuleImport () =
         eprintfn "FAIL engine-vm dynamic import: %s" ex.Message
         false
 
+let private checkPaintViewportCulling () =
+    let check name expected actual =
+        if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
+    let html =
+        """<!doctype html><html><head><style>
+            body { margin: 0; position: relative; height: 1400px; }
+            #svg-top { position: absolute; left: 0; top: 20px; width: 40px; height: 40px; }
+            #svg-off { position: absolute; left: 0; top: 900px; width: 40px; height: 40px; }
+            #xform-off { position: absolute; left: 60px; top: 900px; width: 40px; height: 40px; transform: translate(10px, 20px) rotate(15deg); background: rgb(211, 22, 23); }
+            #filter-off { position: absolute; left: 120px; top: 900px; width: 40px; height: 40px; filter: blur(8px); background: rgb(24, 212, 25); }
+            #xform-on { position: absolute; left: 0; top: 520px; width: 40px; height: 40px; transform: translateY(-200px); background: rgb(31, 32, 213); }
+            #rot-on { position: absolute; left: 0; top: 430px; width: 200px; height: 20px; transform-origin: 0 0; transform: rotate(-45deg); background: rgb(33, 214, 34); }
+            #blur-on { position: absolute; left: 220px; top: 420px; width: 40px; height: 40px; filter: blur(15px); background: rgb(215, 35, 36); }
+            #pin-fixed { position: fixed; right: 10px; top: 10px; width: 30px; height: 20px; background: rgb(220, 220, 40); }
+            #dedup-wrap { position: absolute; left: 0; top: 100px; color: rgb(44, 55, 66); font-size: 14px; font-family: sans-serif; }
+        </style></head><body>
+            <svg id="svg-top" viewBox="0 0 40 40"><g transform="translate(2, 2)"><rect width="36" height="36" fill="rgb(12, 202, 13)"/></g></svg>
+            <svg id="svg-off" viewBox="0 0 40 40"><g transform="translate(2, 2)"><rect width="36" height="36" fill="rgb(201, 11, 12)"/></g></svg>
+            <div id="xform-off"></div>
+            <div id="filter-off"></div>
+            <div id="xform-on"></div>
+            <div id="rot-on"></div>
+            <div id="blur-on"></div>
+            <div id="pin-fixed"></div>
+            <div id="dedup-wrap"><span>alpha</span> <span>beta</span> <span>gamma</span></div>
+        </body></html>"""
+    match App.EngineVm.tryOpenDocument("https://example.invalid/paint-cull", html) with
+    | Error reason -> failwithf "Paint culling document refused: %s" reason
+    | Ok doc ->
+        try
+            let hasColor r g b (frame: App.EngineVm.Frame) =
+                frame.Ops |> List.exists (function
+                    | Browser.DrawOp.SetFillColor c -> c.R = r && c.G = g && c.B = b
+                    | _ -> false)
+            let countColor r g b (frame: App.EngineVm.Frame) =
+                frame.Ops |> List.sumBy (function
+                    | Browser.DrawOp.SetFillColor c when c.R = r && c.G = g && c.B = b -> 1
+                    | _ -> 0)
+            // Viewport height 200 at scrollY=0 gives cull band [-100, 400] in VmEntry.
+            let topFrame = doc.Tick(400.0, 200.0, 1.0, 0.0, 0.0)
+            check "onscreen svg paints at top" true (hasColor 12uy 202uy 13uy topFrame)
+            check "offscreen svg culled at top" false (hasColor 201uy 11uy 12uy topFrame)
+            check "offscreen static transform culled at top" false (hasColor 211uy 22uy 23uy topFrame)
+            check "offscreen static filter culled at top" false (hasColor 24uy 212uy 25uy topFrame)
+            check "offscreen box translated into viewport still paints" true (hasColor 31uy 32uy 213uy topFrame)
+            check "offscreen wide box rotated into viewport still paints" true (hasColor 33uy 214uy 34uy topFrame)
+            check "offscreen box blur-expanded into viewport still paints" true (hasColor 215uy 35uy 36uy topFrame)
+            check "fixed box remains pinned at top" true (hasColor 220uy 220uy 40uy topFrame)
+            check "consecutive identical text fill color emitted once" 1 (countColor 44uy 55uy 66uy topFrame)
+
+            let scrolledFrame = doc.Tick(400.0, 200.0, 1.0, 0.0, 900.0)
+            check "top svg culled when scrolled down" false (hasColor 12uy 202uy 13uy scrolledFrame)
+            check "offscreen svg paints when scrolled into view" true (hasColor 201uy 11uy 12uy scrolledFrame)
+            check "offscreen static transform paints when scrolled into view" true (hasColor 211uy 22uy 23uy scrolledFrame)
+            check "offscreen static filter paints when scrolled into view" true (hasColor 24uy 212uy 25uy scrolledFrame)
+            check "fixed box remains pinned when scrolled" true (hasColor 220uy 220uy 40uy scrolledFrame)
+
+            let topFrameAgain = doc.Tick(400.0, 200.0, 1.0, 0.0, 0.0)
+            check "memoized cull plan preserves top svg on scroll back" true (hasColor 12uy 202uy 13uy topFrameAgain)
+            check "memoized cull plan culls offscreen svg on scroll back" false (hasColor 201uy 11uy 12uy topFrameAgain)
+        finally doc.Dispose()
+
 let run () =
     let check name expected actual =
         if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
@@ -4762,6 +4824,7 @@ let run () =
         check "disposed document rejects tick" true rejected
         runInteractions()
         checkLocationComponents()
+        checkPaintViewportCulling()
         runDelayedImage()
         printfn "PASS engine-vm lifecycle: VM/.NET frames, resize, isolated document worlds, scripts, delayed image, disposal"
         true
