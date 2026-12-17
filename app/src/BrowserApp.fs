@@ -1138,9 +1138,15 @@ let private readyVmView (state: BrowserState) (tab: TabState)
     let mutable drainedPostViewportWork = false
     let mutable lastTranslatedAtMs = -1000L
     let mutable pendingOps = None
+    let mutable pumpedSinceFrame = false
+    let mutable finalFrameUsed = false
     while not ready do
         if clock.ElapsedMilliseconds > readyFrameLimitMs then
-            raise (TimeoutException("Document did not produce a ready frame"))
+            if pumpedSinceFrame && not finalFrameUsed then
+                finalFrameUsed <- true
+            else
+                raise (TimeoutException("Document did not produce a ready frame"))
+        pumpedSinceFrame <- false
         let frameStart = clock.ElapsedMilliseconds
         let! frame = session.FrameAsync(float width / zoom, float height / zoom, zoom,
                                         scrollX / zoom, scrollY / zoom)
@@ -1169,11 +1175,11 @@ let private readyVmView (state: BrowserState) (tab: TabState)
         let wakeDelay = session.NextWakeDelayMs
         let hasImmediatePostFrameWork =
             session.HasPendingWork || (wakeDelay >= 0 && wakeDelay <= 20)
-        if ready && not drainedPostViewportWork && hasImmediatePostFrameWork then
+        if ready && not drainedPostViewportWork && hasImmediatePostFrameWork && not finalFrameUsed && clock.ElapsedMilliseconds <= readyFrameLimitMs then
             drainedPostViewportWork <- true
             ready <- false
         if not ready then
-            if not session.HasPendingWork && wakeDelay > 0 && wakeDelay <= 20 then
+            if not session.HasPendingWork && wakeDelay > 0 && wakeDelay <= 20 && clock.ElapsedMilliseconds < readyFrameLimitMs then
                 do! System.Threading.Tasks.Task.Delay(min 20 wakeDelay)
             if frame.Ready then
                 // Frame was already ready; drain only a brief burst for immediate post-viewport
@@ -1181,6 +1187,7 @@ let private readyVmView (state: BrowserState) (tab: TabState)
                 do! session.PumpBurstAsync(
                     App.BrowseWaitPolicy.postViewportDrainMaxTurns,
                     App.BrowseWaitPolicy.postViewportDrainMaxMs)
+                pumpedSinceFrame <- true
                 do! owner.OnDriverAsync(fun () ->
                     if tab.VmGeneration = generation then processVmWindowCommands state tab session)
             else
@@ -1188,13 +1195,17 @@ let private readyVmView (state: BrowserState) (tab: TabState)
                 // script checkpoint and driver handoff, and bound the burst so a
                 // busy page cannot starve image settlement or viewport updates.
                 let started = clock.ElapsedMilliseconds
-                let nextFrame = min readyFrameLimitMs (started + min 500L (max 16L (started - frameStart)))
-                let mutable pump = true
+                let frameDuration = nowMs - frameStart
+                let windowMs = App.BrowseWaitPolicy.unreadyFramePumpWindowMs session.HasPendingWork frameDuration
+                let nextFrame = min readyFrameLimitMs (started + windowMs)
+                let mutable pump = not finalFrameUsed && started < nextFrame
                 while pump do
-                    do! session.PumpBurstAsync(64, int (max 1L (nextFrame - clock.ElapsedMilliseconds)))
+                    let sliceMs = App.BrowseWaitPolicy.unreadyFramePumpSliceMs (nextFrame - clock.ElapsedMilliseconds)
+                    do! session.PumpBurstAsync(App.BrowseWaitPolicy.unreadyPumpSliceTurns, sliceMs)
+                    pumpedSinceFrame <- true
                     do! owner.OnDriverAsync(fun () ->
                         if tab.VmGeneration = generation then processVmWindowCommands state tab session)
-                    if not session.HasPendingWork then
+                    if tab.VmGeneration = generation && not session.HasPendingWork && clock.ElapsedMilliseconds < readyFrameLimitMs then
                         let delayed = App.EngineAttribution.now ()
                         do! System.Threading.Tasks.Task.Delay(16)
                         App.EngineAttribution.parent.Interval("coord.ready-poll-delay", delayed, App.EngineAttribution.now ())

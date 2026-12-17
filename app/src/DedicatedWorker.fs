@@ -423,13 +423,19 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
                 use! child = App.EngineProcessSupervisor.ScriptSpare.takeOrStartAsync (publish box) token
                 // The JS heap reserves the snapshot's virtual geometry. Bound its
                 // resident pages as well as the managed heap, from outside the JIT.
+                use memoryExceeded = new CancellationTokenSource()
                 use monitor = Diagnostics.Process.GetProcessById(child.ProcessId)
                 use memory = new Timer(TimerCallback(fun _ ->
                     try
                         monitor.Refresh()
-                        if monitor.WorkingSet64 > 512L * 1024L * 1024L then (child :> IDisposable).Dispose()
+                        if not monitor.HasExited && monitor.WorkingSet64 > 512L * 1024L * 1024L then
+                            memoryExceeded.Cancel()
+                            (child :> IDisposable).Dispose()
                     with
-                    | :? InvalidOperationException | :? ComponentModel.Win32Exception -> ()), null, 250, 250)
+                    | :? InvalidOperationException
+                    | :? ComponentModel.Win32Exception
+                    | :? ObjectDisposedException
+                    | :? ArgumentException -> ()), null, 250, 250)
                 // Also wake a worker that crashes between two turns, while idle.
                 use wake = CancellationTokenSource.CreateLinkedTokenSource(token)
                 child.Completion.ContinueWith(Action<Task<Result<unit,string>>>(fun _ ->
@@ -441,7 +447,7 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
                     if mfd < 0 || sfd < 0 then invalidOp "Missing worker shm descriptors"
                     let req = initialRequest name isModule location bytes
                     let! ack =
-                        try child.CallWithFdsAsync(req, [| mfd; sfd |], token)
+                        try child.CallWithFdsAsync(req, [| mfd; sfd |], wake.Token)
                         finally
                             LinuxIpc.closeFd mfd
                             LinuxIpc.closeFd sfd
@@ -450,6 +456,7 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
                     let! outcome = child.Completion.WaitAsync(token)
                     match outcome with
                     | Error msg -> failwith msg
+                    | Ok () when memoryExceeded.IsCancellationRequested -> failwith "Worker memory limit exceeded"
                     | Ok () -> ()
                     if box.DocChannel.IsSome then
                         lock gate (fun () -> box.Ended <- true; clear box)
@@ -457,7 +464,7 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
                     let mutable request = initialRequest name isModule location bytes
                     let mutable running = true
                     while running do
-                        let! response = child.CallAsync(request, token)
+                        let! response = child.CallAsync(request, wake.Token)
                         request <- [||]
                         if response.Length <> 4 then invalidOp "Invalid worker response"
                         let delay = W.readInt (Protocol.reader response)
