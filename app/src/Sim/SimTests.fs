@@ -14671,6 +14671,150 @@ let testBatch52HostSpeedAndCompat () =
         sprintf "propublica=%b verge=%b fontDelivery=%b" propublicaExpired vergeWaitBounds fontDeliveryOk
     )
 
+let testBatch60WebFontAndOverflowWrap () =
+    test "Batch 60: unquoted multi-word @font-face resolution, weight fallback, and cache invalidation" (fun () ->
+        if not (System.IO.File.Exists dejaVuSansPath) then false, "DejaVuSans.ttf not found" else
+        let css = """
+            @font-face {
+                font-family: Source Sans Pro Web;
+                font-style: normal;
+                font-weight: 400;
+                font-display: fallback;
+                src: url(/fonts/sourcesanspro-regular-webfont.woff2)format("woff2"),url(/fonts/sourcesanspro-regular-webfont.woff)format("woff");
+            }
+            @font-face {
+                font-family: Source Sans Pro Web;
+                font-style: normal;
+                font-weight: 600;
+                font-display: fallback;
+                src: url(/fonts/sourcesanspro-semibold-webfont.woff2)format("woff2");
+            }
+            @font-face {
+                font-family: Source Sans Pro Web;
+                font-style: normal;
+                font-weight: 700;
+                font-display: fallback;
+                src: url(/fonts/sourcesanspro-bold-webfont.woff2)format("woff2");
+            }
+            .light { font-family: Source Sans Pro Web, Helvetica Neue, sans-serif; font-weight: 300; }
+            .med { font: 500 20px/1.5 Source Sans Pro Web, sans-serif; }
+            #chbox { width: 10ch; font-family: Source Sans Pro Web, sans-serif; font-size: 20px; font-weight: 300; }
+        """
+        let sheet = Browser.CssParser.parseWithUrlBase "https://www.usa.gov/themes/css/styles.css" css
+        let faces = Browser.Cascade.extractFontFaces sheet
+        let loads = Browser.Cascade.webFontLoads Some faces
+        let familiesAndWeightsOk =
+            faces.Length = 3
+            && (faces |> List.forall (fun f -> f.Family = "Source Sans Pro Web"))
+            && (faces |> List.map (fun f -> f.Weight)) = [ 400; 600; 700 ]
+            && loads.Length = 3
+            && (loads |> List.forall (fun l -> l.Url.StartsWith("https://www.usa.gov/fonts/") && l.Url.EndsWith(".woff2")))
+
+        let bytes = System.IO.File.ReadAllBytes dejaVuSansPath
+        let store = Browser.Fonts.create ()
+        let previous = Browser.Fonts.installed ()
+        try
+            Browser.Fonts.install store
+            Browser.Fonts.deliverMatch store "sans-serif" (Browser.Fonts.makeSystemMatch None [])
+            let textStyle =
+                { Browser.Style.Style.defaults with
+                    FontFamily = [ "Source Sans Pro Web"; "sans-serif" ]
+                    FontSize = 20.0
+                    FontWeight = Browser.Style.FontWeight.Weight 300 }
+            let widthBefore = Browser.TextMetrics.measureTextForStyle textStyle "iiiiiiiiii"
+            let dom = Browser.HtmlParser.parse "<body><div id='chbox'>0</div><div class='light'>A</div><div class='med'>B</div></body>"
+            let measureChWidth () =
+                let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory ()) dom
+                let ctx = { Browser.Units.Context.defaults with ViewportWidth = 400.0; ViewportHeight = 200.0 }
+                let (box, _, _, _) =
+                    Browser.IncrementalLayout.layoutRootOptimized root 400.0 200.0 sheet ctx Map.empty (Browser.IncrementalLayout.createStats ())
+                let rec findId id (b: Browser.IncrementalLayout.MLayoutBox) =
+                    if b.attrs |> Map.tryFind "id" = Some id then Some b
+                    else b.children |> List.tryPick (findId id)
+                findId "chbox" box |> Option.map (fun b -> b.width) |> Option.defaultValue 0.0
+            let chBefore = measureChWidth ()
+            let genBefore = store.Generation
+
+            Browser.Fonts.registerWebFont store "Source Sans Pro Web" 400 false 9304 bytes |> ignore
+            Browser.Fonts.registerWebFont store "Source Sans Pro Web" 600 false 9306 bytes |> ignore
+            Browser.Fonts.registerWebFont store "Source Sans Pro Web" 700 false 9307 bytes |> ignore
+
+            let genAfter = store.Generation
+            let resolvedWeights =
+                [ 300; 400; 500; 600; 700 ]
+                |> List.map (fun w -> Browser.Fonts.resolvedFace [ "Source Sans Pro Web"; "sans-serif" ] w false)
+            let weightFallbackOk =
+                resolvedWeights = [ Some 9304; Some 9304; Some 9304; Some 9306; Some 9307 ]
+
+            let widthAfter = Browser.TextMetrics.measureTextForStyle textStyle "iiiiiiiiii"
+            let chAfter = measureChWidth ()
+            let cacheInvalidatedOk =
+                genAfter > genBefore
+                && abs (widthAfter - widthBefore) > 20.0
+                && abs (chAfter - chBefore) > 0.5
+
+            familiesAndWeightsOk && weightFallbackOk && cacheInvalidatedOk,
+            sprintf "faces=%b weights=%A gen=%d->%d w=%.2f->%.2f ch=%.2f->%.2f"
+                familiesAndWeightsOk resolvedWeights genBefore genAfter widthBefore widthAfter chBefore chAfter
+        finally
+            Browser.Fonts.install previous
+            Browser.FontCache.clearCache ()
+    )
+
+    test "Batch 60: overflow-wrap anywhere vs break-word min-content sizing and pre-wrap line height" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; font-family: sans-serif; font-size: 16px; }
+            #mc-any { width: min-content; overflow-wrap: anywhere; }
+            #mc-bw { width: min-content; overflow-wrap: break-word; }
+            .flex { display: flex; width: 120px; }
+            #flex-any { overflow-wrap: anywhere; }
+            #flex-bw { overflow-wrap: break-word; }
+            .sib { flex: 0 0 80px; }
+            #grid-any { display: grid; grid-template-columns: min-content 100px; }
+            #grid-bw { display: grid; grid-template-columns: min-content 100px; }
+            #grid-any > div:first-child { overflow-wrap: anywhere; }
+            #grid-bw > div:first-child { overflow-wrap: break-word; }
+            #fit-any { width: 80px; overflow-wrap: anywhere; }
+            #lh-norm { white-space: normal; font-size: 20px; }
+            #lh-prewrap { white-space: pre-wrap; font-size: 20px; }
+        </style></head><body>
+            <div id="mc-any">Supercalifragilistic</div>
+            <div id="mc-bw">Supercalifragilistic</div>
+            <div class="flex"><div id="flex-any">Supercalifragilistic</div><div class="sib">X</div></div>
+            <div class="flex"><div id="flex-bw">Supercalifragilistic</div><div class="sib">X</div></div>
+            <div id="grid-any"><div id="g-any-cell">Supercalifragilistic</div><div>right</div></div>
+            <div id="grid-bw"><div id="g-bw-cell">Supercalifragilistic</div><div>right</div></div>
+            <div id="fit-any">hello world</div>
+            <div id="lh-norm">Hello</div>
+            <div id="lh-prewrap">Hello</div>
+        </body></html>"""
+        let root = layoutFor html 400.0
+        let rec findId id (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.attrs |> Map.tryFind "id" = Some id then Some b
+            else b.children |> List.tryPick (findId id)
+        match findId "mc-any" root, findId "mc-bw" root, findId "flex-any" root, findId "flex-bw" root,
+              findId "g-any-cell" root, findId "g-bw-cell" root, findId "fit-any" root,
+              findId "lh-norm" root, findId "lh-prewrap" root with
+        | Some mcAny, Some mcBw, Some flexAny, Some flexBw, Some gAny, Some gBw, Some fitAny, Some lhNorm, Some lhPreWrap ->
+            let mcOk = mcAny.width < 30.0 && mcBw.width > 120.0 && mcAny.width * 4.0 < mcBw.width
+            let flexOk = flexAny.width <= 45.0 && flexBw.width > 120.0
+            let gridOk = gAny.width < 30.0 && gBw.width > 120.0
+            let fitWords = textBoxes fitAny |> List.choose (fun t -> t.text)
+            let fitOk = fitWords = [ "hello"; "world" ]
+            let normText = textBoxes lhNorm |> List.tryHead
+            let preText = textBoxes lhPreWrap |> List.tryHead
+            let lhOk =
+                match normText, preText with
+                | Some nt, Some pt ->
+                    abs (lhPreWrap.height - lhNorm.height) < 0.01
+                    && abs (pt.height - nt.height) < 0.01
+                | _ -> false
+            mcOk && flexOk && gridOk && fitOk && lhOk,
+            sprintf "mc=%.1f/%.1f flex=%.1f/%.1f grid=%.1f/%.1f fit=%A lh=%.2f/%.2f"
+                mcAny.width mcBw.width flexAny.width flexBw.width gAny.width gBw.width fitWords lhNorm.height lhPreWrap.height
+        | _ -> false, "Missing expected element boxes"
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -15184,6 +15328,7 @@ let runAll () =
     testBatch50BrowserSpeedAndCompat()
     testBatch51SrcSetAndWaitTimer()
     testBatch52HostSpeedAndCompat()
+    testBatch60WebFontAndOverflowWrap()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
