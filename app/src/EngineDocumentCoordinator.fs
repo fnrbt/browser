@@ -38,6 +38,7 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
     let mutable running = false
     let mutable epoch = 0L
     let mutable lastWork = false
+    let mutable workVersion = 0L
     /// Operations started so far (driver thread; read by an operation as it runs).
     let mutable started = 0L
     /// Attribution: when the document last became free to run an operation (Live, or the
@@ -115,6 +116,7 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
                             post (fun () ->
                                 match ownership with
                                 | Live current when obj.ReferenceEquals(current, session) ->
+                                    workVersion <- workVersion + 1L
                                     lastWork <- true
                                     onWork()
                                 | _ -> ()))
@@ -142,6 +144,8 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
     member _.CancellationToken = lifetime.Token
     member _.IsBusy = running || operations.Count > 0 || (match ownership with Opening -> true | _ -> false)
     member _.HasCompletions = not completions.IsEmpty
+    member _.WorkVersion = workVersion
+    member _.PeekWork() = lastWork
     member _.TakeWork() = let value = lastWork in lastWork <- false; value
 
     member _.HasQueuedTail(key: string) =

@@ -36,3 +36,130 @@ let soonTimerSleepMs (configuredSoonTimerMs: int) (hasExplicitWait: bool) (remai
     elif shouldSettleSoonTimer configuredSoonTimerMs hasExplicitWait remainingWaitMs nextWakeDelayMs then
         min maxSettleSleepMs nextWakeDelayMs
     else 0
+
+let defaultMaxActiveSettleTicks = 256
+let quiescentActiveSettleTicks = 2
+let maxVisualChurnSettleTicks = 8
+let quiescentWaitPollMs = 250L
+let postViewportDrainMaxTurns = 8
+let postViewportDrainMaxMs = 25
+let postKeyImmediateTimerMs = 16
+let postKeyBurstMaxTurns = 4
+let postKeyBurstMaxMs = 16
+
+type SettleObservation =
+    { VmGeneration: int64
+      FrameReady: bool
+      ContentDirty: bool
+      HasInFlightNetwork: bool
+      NetworkCount: int
+      NetworkCompletedCount: int
+      NetworkTotalBytes: int64
+      LastNetworkId: int
+      WorkVersion: int64
+      ContentWidth: float
+      ContentHeight: float
+      CmdCount: int
+      Title: string }
+
+type SettleState =
+    { ActiveTicks: int
+      IdleTicks: int
+      QuiescentTicks: int
+      VisualChurnTicks: int
+      LastObservation: SettleObservation }
+
+let initSettleState (observation: SettleObservation) : SettleState =
+    { ActiveTicks = 0
+      IdleTicks = 0
+      QuiescentTicks = 0
+      VisualChurnTicks = 0
+      LastObservation = observation }
+
+let isReadyAndNetworkClear (obs: SettleObservation) : bool =
+    obs.FrameReady && not obs.ContentDirty && not obs.HasInFlightNetwork
+
+let hasStructuralOrWorkProgress (prev: SettleObservation) (curr: SettleObservation) : bool =
+    curr.VmGeneration <> prev.VmGeneration
+    || not curr.FrameReady
+    || curr.ContentDirty
+    || curr.HasInFlightNetwork
+    || curr.WorkVersion <> prev.WorkVersion
+    || curr.NetworkCount <> prev.NetworkCount
+    || curr.NetworkCompletedCount <> prev.NetworkCompletedCount
+    || curr.NetworkTotalBytes <> prev.NetworkTotalBytes
+    || curr.LastNetworkId <> prev.LastNetworkId
+    || curr.ContentWidth <> prev.ContentWidth
+    || curr.ContentHeight <> prev.ContentHeight
+    || curr.Title <> prev.Title
+
+let advanceSettleState
+    (prev: SettleState)
+    (wasActive: bool)
+    (nextWakeDelayMsBefore: int)
+    (curr: SettleObservation) : SettleState =
+    let structuralProgress = hasStructuralOrWorkProgress prev.LastObservation curr
+    let anyProgress = structuralProgress || curr.CmdCount <> prev.LastObservation.CmdCount
+    // Do not count sleeping before a positive soon-timer deadline as quiescent work.
+    let waitingOnFutureTimer = not wasActive && nextWakeDelayMsBefore > 0
+    { ActiveTicks = prev.ActiveTicks + (if wasActive then 1 else 0)
+      IdleTicks = prev.IdleTicks + (if wasActive then 0 else 1)
+      QuiescentTicks = if anyProgress || waitingOnFutureTimer then 0 else prev.QuiescentTicks + 1
+      VisualChurnTicks = if structuralProgress || waitingOnFutureTimer then 0 else prev.VisualChurnTicks + 1
+      LastObservation = curr }
+
+let isQuiescent
+    (hasExplicitWait: bool)
+    (remainingWaitMs: int64)
+    (configuredSoonTimerMs: int)
+    (settleElapsedMs: int64)
+    (state: SettleState) : bool =
+    let minElapsedMs =
+        if hasExplicitWait && remainingWaitMs <= 1L then 0L
+        else int64 (min 500 (max 0 configuredSoonTimerMs))
+    isReadyAndNetworkClear state.LastObservation
+    && (state.QuiescentTicks >= quiescentActiveSettleTicks
+        || state.VisualChurnTicks >= maxVisualChurnSettleTicks)
+    && settleElapsedMs >= minElapsedMs
+
+let activeSettleLimitMs (hasExplicitWait: bool) (waitMs: int) (readyFrameLimitMs: int64) : int64 =
+    if hasExplicitWait then
+        max 20000L (min (max readyFrameLimitMs (int64 waitMs)) (int64 waitMs * 2L))
+    else
+        max 10000L (int64 waitMs)
+
+let shouldContinueSettling
+    (configuredSoonTimerMs: int)
+    (hasExplicitWait: bool)
+    (remainingWaitMs: int64)
+    (waitSettleTicks: int)
+    (maxActiveSettleTicks: int)
+    (idleSettleLimitMs: int64)
+    (activeSettleLimitMs: int64)
+    (settleElapsedMs: int64)
+    (hasPendingWork: bool)
+    (nextWakeDelayMs: int)
+    (state: SettleState) : bool =
+    if isQuiescent hasExplicitWait remainingWaitMs configuredSoonTimerMs settleElapsedMs state then
+        false
+    elif hasPendingWork then
+        state.ActiveTicks < maxActiveSettleTicks
+        && settleElapsedMs < activeSettleLimitMs
+    else
+        state.IdleTicks < waitSettleTicks
+        && settleElapsedMs < idleSettleLimitMs
+        && shouldSettleSoonTimer configuredSoonTimerMs hasExplicitWait remainingWaitMs nextWakeDelayMs
+
+let shouldPumpAfterKey
+    (hasPendingWork: bool)
+    (hasCoordinatorWork: bool)
+    (frameReady: bool)
+    (frameCurrent: bool)
+    (contentDirty: bool)
+    (nextWakeDelayMs: int) : bool =
+    hasPendingWork
+    || hasCoordinatorWork
+    || not frameReady
+    || not frameCurrent
+    || contentDirty
+    || shouldSettleSoonTimer postKeyImmediateTimerMs false 0L nextWakeDelayMs
