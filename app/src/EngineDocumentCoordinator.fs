@@ -11,8 +11,12 @@ type private Operation =
     { Run: App.EngineDocumentSession.Session -> Task<obj>
       Complete: obj -> unit
       Fail: exn -> unit
+      JoinedComplete: obj -> unit
+      JoinedFail: exn -> unit
+      CoalesceKey: string option
       Motion: bool
-      Supersede: unit -> unit }
+      Supersede: unit -> unit
+      Joiners: ResizeArray<(obj -> unit) * (exn -> unit)> }
 
 type Ownership =
     | Opening
@@ -140,57 +144,100 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
     member _.HasCompletions = not completions.IsEmpty
     member _.TakeWork() = let value = lastWork in lastWork <- false; value
 
+    member _.HasQueuedTail(key: string) =
+        operations.Count > 0 && operations.Last.Value.CoalesceKey = Some key
+
     /// Completion handlers run synchronously in Drain on the driver thread.
     member private _.EnqueueCore<'T>(run: App.EngineDocumentSession.Session -> Task<'T>, complete: 'T -> unit,
-                                     superseded: 'T option) : Task<'T> =
+                                     superseded: 'T option, coalesceKey: string option, replacePrevious: bool,
+                                     onSuperseded: ('T -> unit) option) : Task<'T> =
         let result = TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
-        // Attribution (App.EngineAttribution): enqueue -> run start, run end -> completion on the driver.
-        let enqueued = App.EngineAttribution.now ()
-        let ran = ref 0L
-        let op =
-            { Run = fun session -> task {
-                  let idle = idleSince
-                  let ready = max enqueued idle
-                  if idle > enqueued then App.EngineAttribution.parent.Interval("detail.coord.queued-behind", enqueued, idle)
-                  App.EngineAttribution.parent.Interval("coord.dispatch", ready, App.EngineAttribution.now ())
-                  let! value = run session
-                  ran.Value <- App.EngineAttribution.now ()
-                  return box value
-              }
-              Complete = fun value ->
-                  let started = App.EngineAttribution.now ()
-                  if ran.Value <> 0L then App.EngineAttribution.parent.Interval("coord.completion-wait", ran.Value, started)
-                  let value = unbox<'T> value
-                  try complete value
-                  finally App.EngineAttribution.parent.Interval("ui.complete", started, App.EngineAttribution.now ())
-                  result.TrySetResult value |> ignore
-              Fail = fun ex -> result.TrySetException ex |> ignore
-              Motion = superseded.IsSome
-              Supersede = fun () -> superseded |> Option.iter (fun value -> result.TrySetResult value |> ignore) }
+        let joiners = ResizeArray<(obj -> unit) * (exn -> unit)>()
+        let joinedComplete (value: obj) =
+            let typed = unbox<'T> value
+            onSuperseded |> Option.iter (fun fn -> fn typed)
+            result.TrySetResult typed |> ignore
+        let joinedFail (ex: exn) = result.TrySetException ex |> ignore
         match ownership with
-        | Failed ex -> op.Fail ex
-        | Closing -> op.Fail (ObjectDisposedException("Document coordinator"))
+        | Failed ex ->
+            joinedFail ex
+            result.Task
+        | Closing ->
+            joinedFail (ObjectDisposedException("Document coordinator"))
+            result.Task
         | _ ->
-            if op.Motion && operations.Count > 0 && operations.Last.Value.Motion then
-                let previous = operations.Last.Value
-                operations.RemoveLast()
-                previous.Supersede()
-            if operations.Count >= 512 then
-                let ex = InvalidOperationException("Document operation queue is full")
-                op.Fail ex
-                fail ex
-            else
-                operations.AddLast op |> ignore
-                dispatch()
-        result.Task
+            match coalesceKey with
+            | Some key when not replacePrevious && operations.Count > 0 && operations.Last.Value.CoalesceKey = Some key ->
+                operations.Last.Value.Joiners.Add(joinedComplete, joinedFail)
+                result.Task
+            | _ ->
+                // Attribution (App.EngineAttribution): enqueue -> run start, run end -> completion on the driver.
+                let enqueued = App.EngineAttribution.now ()
+                let ran = ref 0L
+                let op =
+                    { Run = fun session -> task {
+                          let idle = idleSince
+                          let ready = max enqueued idle
+                          if idle > enqueued then App.EngineAttribution.parent.Interval("detail.coord.queued-behind", enqueued, idle)
+                          App.EngineAttribution.parent.Interval("coord.dispatch", ready, App.EngineAttribution.now ())
+                          let! value = run session
+                          ran.Value <- App.EngineAttribution.now ()
+                          return box value
+                      }
+                      Complete = fun value ->
+                          let started = App.EngineAttribution.now ()
+                          if ran.Value <> 0L then App.EngineAttribution.parent.Interval("coord.completion-wait", ran.Value, started)
+                          let typed = unbox<'T> value
+                          try
+                              complete typed
+                              for onJoin, _ in joiners do onJoin value
+                          finally App.EngineAttribution.parent.Interval("ui.complete", started, App.EngineAttribution.now ())
+                          result.TrySetResult typed |> ignore
+                      Fail = fun ex ->
+                          joinedFail ex
+                          for _, onFail in joiners do onFail ex
+                      JoinedComplete = joinedComplete
+                      JoinedFail = joinedFail
+                      CoalesceKey = coalesceKey
+                      Motion = superseded.IsSome
+                      Supersede = fun () -> superseded |> Option.iter (fun value -> result.TrySetResult value |> ignore)
+                      Joiners = joiners }
+                if op.Motion && operations.Count > 0 && operations.Last.Value.Motion then
+                    let previous = operations.Last.Value
+                    operations.RemoveLast()
+                    previous.Supersede()
+                else
+                    match coalesceKey with
+                    | Some key when replacePrevious && operations.Count > 0 && operations.Last.Value.CoalesceKey = Some key ->
+                        let previous = operations.Last.Value
+                        operations.RemoveLast()
+                        for joiner in previous.Joiners do joiners.Add joiner
+                        joiners.Add(previous.JoinedComplete, previous.JoinedFail)
+                    | _ -> ()
+                if operations.Count >= 512 then
+                    let ex = InvalidOperationException("Document operation queue is full")
+                    op.Fail ex
+                    fail ex
+                else
+                    operations.AddLast op |> ignore
+                    dispatch()
+                result.Task
 
     member this.Enqueue<'T>(run: App.EngineDocumentSession.Session -> Task<'T>, complete: 'T -> unit) =
-        this.EnqueueCore(run, complete, None)
+        this.EnqueueCore(run, complete, None, None, false, None)
+
+    /// Coalesce adjacent queued operations sharing `key`. When `replacePrevious` is true,
+    /// the newer operation replaces the trailing queued operation and forwards completion
+    /// and failure to all superseded callers; otherwise the caller attaches to the queued one.
+    member this.EnqueueCoalesced<'T>(key: string, replacePrevious: bool,
+                                     run: App.EngineDocumentSession.Session -> Task<'T>,
+                                     complete: 'T -> unit, ?onSuperseded: 'T -> unit) =
+        this.EnqueueCore(run, complete, None, Some key, replacePrevious, onSuperseded)
 
     /// Only adjacent queued pointer moves can replace one another. The
     /// superseded waiter is completed without running its UI side effects.
     member this.EnqueueMotion<'T>(run: App.EngineDocumentSession.Session -> Task<'T>, complete: 'T -> unit, superseded: 'T) =
-        this.EnqueueCore(run, complete, Some superseded)
+        this.EnqueueCore(run, complete, Some superseded, None, false, None)
 
     /// Used by a queued operation to publish an intermediate frame without
     /// releasing its place in the document operation order.
