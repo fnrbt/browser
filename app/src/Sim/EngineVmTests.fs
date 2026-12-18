@@ -5757,7 +5757,10 @@ let runReplay () =
             let html = System.IO.File.ReadAllText(System.IO.Path.Combine(AppContext.BaseDirectory, "test-pages", file))
             let doc = openReplay ("https://replay.invalid/" + file) html (App.EngineVmInputs.ReplayInputs(0L, []))
             try
-                doc.Pump()
+                let mutable pumps = 0
+                while pumps < 50 && (pumps = 0 || doc.NextWakeDelayMs = Some 0L) do
+                    doc.Pump()
+                    pumps <- pumps + 1
                 check file expected (frame doc).Title
             finally doc.Dispose()
         let wasmUrl = "https://replay.invalid/add.wasm"
