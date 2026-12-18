@@ -519,6 +519,10 @@ let main argv =
         App.EngineVm.engineDiffBatch (argv |> Array.toList |> List.tail)
     elif argv.Length > 0 && argv.[0] = "--engine-record" then
         App.EngineVm.engineRecord (argv |> Array.toList |> List.tail)
+    elif argv.Length > 0 && argv.[0] = "--clr-compat" then
+        App.ClrCompat.runCompat (argv |> Array.toList |> List.tail)
+    elif argv.Length > 0 && argv.[0] = "--clr-render" then
+        App.ClrCompat.runRender (argv |> Array.toList |> List.tail)
     elif argv.Length > 0 && argv.[0] = "--sim-test" then
         // The sim suite alone (ENGINE_DIFF_DUMP=<dir> also writes its documents as oracle cases).
         if App.Sim.SimTests.runAll () then 0 else 1
