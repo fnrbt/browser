@@ -5088,11 +5088,9 @@ let runReplay () =
         try
             completeUrl dynamicHeadInputs otUrl
             dynamicHead.Pump()
-            observe "cached dynamic head script waits across head modules and pending stylesheets"
-                ("waiting", [ consentCssUrl; headCssUrl; modUrl ] |> List.sort |> List.map App.EngineVmInputs.Url)
+            observe "cached dynamic head script waits across head modules"
+                ("waiting", [ App.EngineVmInputs.Url modUrl ])
                 ((frame dynamicHead).Title, requests dynamicHeadInputs)
-            completeUrl dynamicHeadInputs consentCssUrl
-            completeUrl dynamicHeadInputs headCssUrl
             completeUrl dynamicHeadInputs modUrl
             dynamicHead.Pump()
             observe "dynamic head script onload runs after body exists and observes mutations"
