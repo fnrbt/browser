@@ -507,12 +507,22 @@ let attributes (element: DomNode) : JsValue =
         state.Attributes <- Some map
         map
 
-/// classList ([SameObject]) and other DOMTokenLists of an attribute.
+/// classList / part ([SameObject]) and other DOMTokenLists of an attribute.
 let tokenList (element: DomNode) (attribute: string) : JsValue =
     let state = nodeState element
-    match state.ClassList with
-    | Some list when attribute = "class" -> list
-    | _ ->
-        let list = create "DOMTokenList" Kind.tokens element attribute None (ResizeArray<DomNode>())
-        if attribute = "class" then state.ClassList <- Some list
-        list
+    if attribute = "class" then
+        match state.ClassList with
+        | Some list -> list
+        | None ->
+            let list = create "DOMTokenList" Kind.tokens element attribute None (ResizeArray<DomNode>())
+            state.ClassList <- Some list
+            list
+    elif attribute = "part" then
+        match state.Part with
+        | Some list -> list
+        | None ->
+            let list = create "DOMTokenList" Kind.tokens element attribute None (ResizeArray<DomNode>())
+            state.Part <- Some list
+            list
+    else
+        create "DOMTokenList" Kind.tokens element attribute None (ResizeArray<DomNode>())

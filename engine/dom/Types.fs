@@ -300,6 +300,8 @@ type NodeState = {
     mutable ChildNodes: JsValue option
     mutable Children: JsValue option
     mutable ClassList: JsValue option
+    mutable Part: JsValue option
+    mutable StyleSheetList: JsValue option
     /// A select's options and selectedOptions.
     mutable Options: JsValue option
     mutable SelectedOptions: JsValue option
@@ -361,6 +363,7 @@ type World = {
     mutable Prototypes: (string * JsValue) list
     mutable CollectionTraps: JsValue
     mutable CssRuleListTraps: JsValue
+    mutable StyleSheetListTraps: JsValue
     mutable AdoptedSheetTraps: JsValue
     /// The key under which a collection proxy answers its own state (a symbol of this world).
     mutable CollectionKey: JsValue
@@ -459,7 +462,7 @@ let nodeState (node: DomNode) : NodeState =
     | None ->
         let state =
             { Frame = None; AttributeOrder = []; AttributeNames = []; AttrObjects = []
-              ChildNodes = None; Children = None; ClassList = None; Options = None; SelectedOptions = None; FormElements = None; SelectIndexCount = 0; Attributes = None
+              ChildNodes = None; Children = None; ClassList = None; Part = None; StyleSheetList = None; Options = None; SelectedOptions = None; FormElements = None; SelectIndexCount = 0; Attributes = None
               Observers = []
               CeState = CeState.unset; CeDefinition = None; CeReactions = []; IsValue = None; Events = None
               CustomValidity = ""; Validity = None; ReturnValue = ""; Modal = false; Files = None; CanvasContext = None }

@@ -15092,6 +15092,50 @@ let private testBatch69SelectiveInvalidation () =
                         cascadesKept cascadeCountBefore cacheKept cacheCountBefore layoutCleared
     )
 
+let private testBatch70CompatAndPerf () =
+    test "VmDocument: non-geometry computedStyle avoids relayout and reuses style cache across inline style writes" (fun () ->
+        let html = """<html><head><style>
+            .box { width: 120px; height: 40px; display: inline-block; }
+            .box span { opacity: 0.9; transform-origin: 50% 50%; transform: none; translate: none; color: rgb(10, 20, 30); }
+        </style></head><body><div class="box"><span id="a"><em id="ac">A</em></span><span id="b">B</span></div></body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                | _ -> n.children |> List.tryPick (findId id)
+            let spanA = (findId "a" doc.Root).Value
+            let childA = (findId "ac" doc.Root).Value
+            let spanB = (findId "b" doc.Root).Value
+            Browser.ResourceStore.install doc.Resources
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let traceLines = ResizeArray<string>()
+            doc.TraceLayout <- Some traceLines.Add
+            Browser.MutableDom.setStyle spanA "opacity" "0.5"
+            Browser.MutableDom.setStyle spanA "transform" "translateX(10px)"
+            let layoutCleared = doc.Layout.IsNone
+            let opB = Browser.VmDocument.computedStyle doc spanB "opacity"
+            let toB = Browser.VmDocument.computedStyle doc spanB "transformOrigin"
+            let trB = Browser.VmDocument.computedStyle doc spanB "transform"
+            let tlB = Browser.VmDocument.computedStyle doc spanB "translate"
+            let dpB = Browser.VmDocument.computedStyle doc spanB "display"
+            let noRelayout = doc.Layout.IsNone && not (traceLines |> Seq.exists (fun l -> l.StartsWith("begin ")))
+            let zeroCascadesOnSibling = traceLines |> Seq.exists (fun l -> l.Contains("style-read-path") && l.Contains("cascades=0"))
+            Browser.MutableDom.setStyle spanA "color" "rgb(255, 0, 0)"
+            let colA = Browser.VmDocument.computedStyle doc spanA "color"
+            let colChild = Browser.VmDocument.computedStyle doc childA "color"
+            let passed =
+                layoutCleared && noRelayout && zeroCascadesOnSibling
+                && opB = "0.9" && toB = "50% 50%" && trB = "none" && tlB = "none" && dpB = "inline"
+                && colA = "rgb(255, 0, 0)" && colChild = "rgb(255, 0, 0)"
+            passed, sprintf "cleared=%b noRelayout=%b zeroC=%b opB=%A toB=%A trB=%A tlB=%A dpB=%A colA=%A colC=%A"
+                        layoutCleared noRelayout zeroCascadesOnSibling opB toB trB tlB dpB colA colChild
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -15608,6 +15652,7 @@ let runAll () =
     testBatch60WebFontAndOverflowWrap()
     testBatch66LayoutOptParity()
     testBatch69SelectiveInvalidation()
+    testBatch70CompatAndPerf()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

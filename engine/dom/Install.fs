@@ -453,7 +453,7 @@ let private installExtras (realm: Binding.Realm) =
     let arrayPrototype = JsInterop.get (JsInterop.get realm.Global "Array") "prototype"
     let iterator = JsInterop.get (JsInterop.get realm.Global "Symbol") "iterator"
     let values = JsInterop.get arrayPrototype "values"
-    for name in [ "NodeList"; "HTMLCollection"; "NamedNodeMap"; "DOMTokenList"; "DOMStringList"; "FileList" ] do
+    for name in [ "NodeList"; "HTMLCollection"; "NamedNodeMap"; "DOMTokenList"; "DOMStringList"; "FileList"; "CSSRuleList"; "DataTransferItemList" ] do
         let prototype = Binding.prototypeOf realm name
         Binding.defineValueKey realm prototype iterator values true false true
         if name = "NodeList" || name = "DOMTokenList" then
@@ -464,11 +464,34 @@ let private installExtras (realm: Binding.Realm) =
         let perfProto = JsInterop.get perfCtor "prototype"
         if JsInterop.valueKind perfProto >= 6 then
             Binding.setPrototype realm perfProto (Binding.prototypeOf realm "EventTarget")
-    Binding.attribute realm (Binding.prototypeOf realm "Element") "classList"
+    let elementProto = Binding.prototypeOf realm "Element"
+    Binding.attribute realm elementProto "classList"
         (fun this -> Collections.tokenList (Binding.receiver "Element" Browser.DomImpl.Element.is this) "class")
         (Some (fun this value ->
             let list = Collections.tokenList (Binding.receiver "Element" Browser.DomImpl.Element.is this) "class"
             JsInterop.set list "value" value))
+    Binding.attribute realm elementProto "part"
+        (fun this -> Browser.DomImpl.Element.get_part (Binding.receiver "Element" Browser.DomImpl.Element.is this))
+        (Some (fun this value ->
+            let list = Browser.DomImpl.Element.get_part (Binding.receiver "Element" Browser.DomImpl.Element.is this)
+            JsInterop.set list "value" value))
+    let cssStyleRuleProto = Binding.defineInterface realm "CSSStyleRule" (Some "CSSRule") 0 None
+    Binding.attribute realm cssStyleRuleProto "selectorText"
+        (fun this -> JsInterop.ofString (Browser.DomImpl.CSSRule.get_selectorText (Binding.receiverOf "CSSStyleRule" Browser.DomImpl.CSSRule.receiver this)))
+        None
+    let styleSheetListProto = Binding.defineInterface realm "StyleSheetList" None 0 None
+    Binding.operation1 realm styleSheetListProto "item" 1 (fun this argc a0 ->
+        Binding.requireArgumentCount "StyleSheetList" "item" 1 argc
+        Browser.DomBindings.CssomState.styleSheetListItem
+            (Binding.receiverOf "StyleSheetList" Browser.DomBindings.CssomState.styleSheetListState this)
+            (Binding.toUnsignedLong a0))
+    Binding.attribute realm styleSheetListProto "length"
+        (fun this ->
+            Binding.ofInt64
+                (Browser.DomBindings.CssomState.styleSheetListLength
+                    (Binding.receiverOf "StyleSheetList" Browser.DomBindings.CssomState.styleSheetListState this)))
+        None
+    Binding.defineValueKey realm styleSheetListProto iterator values true false true
     installFormData realm
     installSelect realm
     let attr = Binding.prototypeOf realm "Attr"
@@ -1386,6 +1409,9 @@ let private installDocumentAndShadowRoot (ctx: VmDom.Context) (realm: Binding.Re
         Binding.attribute realm (Binding.prototypeOf realm iface) "adoptedStyleSheets"
             (fun this -> CssomState.getAdoptedSheets (receiver this))
             (Some (fun this value -> CssomState.setAdoptedSheets (receiver this) value))
+    Binding.attribute realm (Binding.prototypeOf realm "Document") "styleSheets"
+        (fun this -> CssomState.styleSheetList (Binding.receiver "Document" Browser.DomImpl.Document.is this))
+        None
     adoptedSheets "Document" (Binding.receiver "Document" Browser.DomImpl.Document.is)
     if JsInterop.isCallable (JsInterop.get realm.Global "ShadowRoot") then
         let shadowRoot this = Binding.receiver "ShadowRoot" isShadowRoot this
@@ -2646,7 +2672,7 @@ let private installLocks (realm: Binding.Realm) =
 let private toStringTagInterfaces =
     [ "Window"; "Document"; "HTMLDocument"; "Node"; "Element"; "HTMLElement"
       "DocumentFragment"; "ShadowRoot"; "EventTarget"; "CSSStyleDeclaration"
-      "StyleSheetList"; "CSSStyleSheet"; "Location"; "History"; "Screen"; "Navigator"
+      "StyleSheetList"; "CSSStyleSheet"; "CSSStyleRule"; "Location"; "History"; "Screen"; "Navigator"
       "IntersectionObserver"; "IntersectionObserverEntry"; "ResizeObserver"
       "MediaQueryList"; "DOMRect"; "DOMRectReadOnly"
       "XMLHttpRequest"; "Headers"; "Request"; "Response"
@@ -2678,8 +2704,38 @@ let private installToStringTags (realm: Binding.Realm) =
         let locProto = Binding.callMethod realm.ObjectCtor "getPrototypeOf" [ loc ]
         Binding.ensureToStringTag realm locProto "Location"
 
+/// Annex B Date.prototype.getYear / setYear (ECMAScript B.2.4.1-2).
+let private installDateLegacy (realm: Binding.Realm) =
+    let dateCtor = JsInterop.get realm.Global "Date"
+    if JsInterop.isCallable dateCtor then
+        let dateProto = JsInterop.get dateCtor "prototype"
+        if JsInterop.isNullOrUndefined (JsInterop.get dateProto "getYear") then
+            let getFullYearFn = JsInterop.get dateProto "getFullYear"
+            Binding.defineValue realm dateProto "getYear"
+                (JsInterop.export0 "getYear" 0 (fun this _ ->
+                    let y = JsInterop.toNumber (Binding.callWith getFullYearFn this [])
+                    if System.Double.IsNaN y then JsInterop.ofNumber System.Double.NaN
+                    else JsInterop.ofNumber (y - 1900.0)))
+                true false true
+        if JsInterop.isNullOrUndefined (JsInterop.get dateProto "setYear") then
+            let setFullYearFn = JsInterop.get dateProto "setFullYear"
+            let setTimeFn = JsInterop.get dateProto "setTime"
+            let getTimeFn = JsInterop.get dateProto "getTime"
+            Binding.defineValue realm dateProto "setYear"
+                (JsInterop.export1 "setYear" 1 (fun this _ year ->
+                    Binding.callWith getTimeFn this [] |> ignore
+                    let y = JsInterop.toNumber year
+                    if System.Double.IsNaN y || System.Double.IsInfinity y then
+                        Binding.callWith setTimeFn this [ JsInterop.ofNumber System.Double.NaN ]
+                    else
+                        let truncated = if y >= 0.0 then System.Math.Floor y else -(System.Math.Floor(-y))
+                        let full = if truncated >= 0.0 && truncated <= 99.0 then 1900.0 + truncated else truncated
+                        Binding.callWith setFullYearFn this [ JsInterop.ofNumber full ]))
+                true false true
+
 let install (ctx: VmDom.Context) navigationType =
     let realm = Binding.createRealm owned
+    installDateLegacy realm
     installDomException realm
     installCssNamespace realm
     installPerformanceNavigation realm navigationType

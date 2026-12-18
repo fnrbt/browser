@@ -8,6 +8,9 @@ open Browser.DomBindings.Types
 [<SharedJsObject>]
 type RuleList = { Sheet: InlineCssSheet }
 
+[<SharedJsObject>]
+type StyleSheetListState = { Document: DomNode }
+
 let sheetValue (sheet: InlineCssSheet) = JsInterop.ofShared sheet
 
 let private ruleValue (rule: InlineCssRule) =
@@ -15,7 +18,8 @@ let private ruleValue (rule: InlineCssRule) =
     | Some value -> unbox<JsValue> value
     | None ->
         let value = JsInterop.ofShared rule
-        Binding.setPrototype (world ()).Realm value (prototypeNamed "CSSRule")
+        let protoName = if rule.Kind = 1 then "CSSStyleRule" else "CSSRule"
+        Binding.setPrototype (world ()).Realm value (prototypeNamed protoName)
         rule.Value <- Some (box value)
         value
 
@@ -37,9 +41,7 @@ let private indexOf (key: JsValue) =
 let private reflect (realm: Binding.Realm) (name: string) (args: JsValue list) =
     Binding.callMethod (JsInterop.get realm.Global "Reflect") name args
 
-let private handlerState handler = (JsInterop.tryShared<RuleList> handler).Value
-
-let private makeTraps (realm: Binding.Realm) (key: JsValue) =
+let private makeIndexedListTraps (realm: Binding.Realm) (key: JsValue) (countOf: JsValue -> int) (itemAt: JsValue -> int64 -> JsValue) =
     let traps = JsInterop.newObject ()
     JsInterop.set traps "get" (JsInterop.export3 "get" 3 (fun handler _ target property receiver ->
         if JsInterop.strictEquals property key then handler
@@ -47,27 +49,27 @@ let private makeTraps (realm: Binding.Realm) (key: JsValue) =
             let index = indexOf property
             if index < 0L then reflect realm "get" [ target; property; receiver ]
             else
-                let state = handlerState handler
-                if index < int64 state.Sheet.Rules.Count then ruleAt state index else JsInterop.undefined ()))
+                let count = countOf handler
+                if index < int64 count then itemAt handler index else JsInterop.undefined ()))
     JsInterop.set traps "has" (JsInterop.export2 "has" 2 (fun handler _ target property ->
         let index = indexOf property
         if index < 0L then reflect realm "has" [ target; property ]
-        else JsInterop.ofBoolean (index < int64 (handlerState handler).Sheet.Rules.Count)))
+        else JsInterop.ofBoolean (index < int64 (countOf handler))))
     JsInterop.set traps "getOwnPropertyDescriptor" (JsInterop.export2 "getOwnPropertyDescriptor" 2 (fun handler _ target property ->
         let index = indexOf property
         if index < 0L then reflect realm "getOwnPropertyDescriptor" [ target; property ]
         else
-            let state = handlerState handler
-            if index >= int64 state.Sheet.Rules.Count then JsInterop.undefined ()
+            let count = countOf handler
+            if index >= int64 count then JsInterop.undefined ()
             else
                 let descriptor = JsInterop.newObject ()
-                JsInterop.set descriptor "value" (ruleAt state index)
+                JsInterop.set descriptor "value" (itemAt handler index)
                 JsInterop.set descriptor "writable" (JsInterop.ofBoolean false)
                 JsInterop.set descriptor "enumerable" (JsInterop.ofBoolean true)
                 JsInterop.set descriptor "configurable" (JsInterop.ofBoolean true)
                 descriptor))
     JsInterop.set traps "ownKeys" (JsInterop.export1 "ownKeys" 1 (fun handler _ target ->
-        let count = (handlerState handler).Sheet.Rules.Count
+        let count = countOf handler
         let own = reflect realm "ownKeys" [ target ]
         let ownCount = JsInterop.arrayLength own
         let keys = JsInterop.newArray (count + ownCount)
@@ -83,9 +85,11 @@ let private makeTraps (realm: Binding.Realm) (key: JsValue) =
     JsInterop.set traps "deleteProperty" (JsInterop.export2 "deleteProperty" 2 (fun handler _ target property ->
         let index = indexOf property
         if index < 0L then reflect realm "deleteProperty" [ target; property ]
-        else JsInterop.ofBoolean (index >= int64 (handlerState handler).Sheet.Rules.Count)))
+        else JsInterop.ofBoolean (index >= int64 (countOf handler))))
     JsInterop.set traps "preventExtensions" (JsInterop.export0 "preventExtensions" 1 (fun _ _ -> JsInterop.ofBoolean false))
     traps
+
+let private ruleHandlerState handler = (JsInterop.tryShared<RuleList> handler).Value
 
 let listState (value: JsValue) =
     if JsInterop.valueKind value < 6 then None
@@ -98,7 +102,11 @@ let ruleList (sheet: InlineCssSheet) =
     | Some value -> unbox<JsValue> value
     | None ->
         let w = world ()
-        if Binding.isUndefined w.CssRuleListTraps then w.CssRuleListTraps <- makeTraps w.Realm w.CollectionKey
+        if Binding.isUndefined w.CssRuleListTraps then
+            w.CssRuleListTraps <-
+                makeIndexedListTraps w.Realm w.CollectionKey
+                    (fun h -> (ruleHandlerState h).Sheet.Rules.Count)
+                    (fun h idx -> ruleAt (ruleHandlerState h) idx)
         let handler = JsInterop.ofShared ({ Sheet = sheet }: RuleList)
         Binding.setPrototype w.Realm handler w.CssRuleListTraps
         let target = Binding.callMethod w.Realm.ObjectCtor "create" [ prototypeNamed "CSSRuleList" ]
@@ -124,6 +132,54 @@ let inlineSheet (node: DomNode) =
             Binding.setPrototype (world ()).Realm value (prototypeNamed "CSSStyleSheet")
             attachInlineSheet node sheet
             value
+
+let private collectSheets (doc: DomNode) : ResizeArray<JsValue> =
+    let sheets = ResizeArray<JsValue>()
+    let rec walk (node: DomNode) =
+        if nodeKind node = 1 && isHtmlElement node && localNameOf node = "template" then ()
+        else
+            if isCssStyleElement node then
+                let s = inlineSheet node
+                if not (JsInterop.isNullOrUndefined s) then sheets.Add s
+            for child in node.children do walk child
+    walk doc
+    sheets
+
+let private sheetListHandlerState handler = (JsInterop.tryShared<StyleSheetListState> handler).Value
+
+let styleSheetListState (value: JsValue) =
+    if JsInterop.valueKind value < 6 then None
+    else
+        let w = world ()
+        JsInterop.tryShared<StyleSheetListState> (reflect w.Realm "get" [ value; w.CollectionKey ])
+
+let styleSheetListLength (state: StyleSheetListState) : int64 =
+    int64 (collectSheets state.Document).Count
+
+let styleSheetListItem (state: StyleSheetListState) (index: int64) : JsValue =
+    let sheets = collectSheets state.Document
+    if index >= 0L && index < int64 sheets.Count then sheets.[int index]
+    else JsInterop.nullValue ()
+
+let styleSheetList (doc: DomNode) : JsValue =
+    let state = nodeState doc
+    match state.StyleSheetList with
+    | Some list -> list
+    | None ->
+        let w = world ()
+        if Binding.isUndefined w.StyleSheetListTraps then
+            w.StyleSheetListTraps <-
+                makeIndexedListTraps w.Realm w.CollectionKey
+                    (fun h -> (collectSheets (sheetListHandlerState h).Document).Count)
+                    (fun h idx ->
+                        let sheets = collectSheets (sheetListHandlerState h).Document
+                        if idx >= 0L && idx < int64 sheets.Count then sheets.[int idx] else JsInterop.nullValue ())
+        let handler = JsInterop.ofShared ({ Document = doc }: StyleSheetListState)
+        Binding.setPrototype w.Realm handler w.StyleSheetListTraps
+        let target = Binding.callMethod w.Realm.ObjectCtor "create" [ prototypeNamed "StyleSheetList" ]
+        let proxy = Binding.construct w.Realm (JsInterop.get w.Realm.Global "Proxy") [ target; handler ]
+        state.StyleSheetList <- Some proxy
+        proxy
 
 // WebIDL ObservableArray<CSSStyleSheet>. A real Array target supplies ordinary
 // reads, iteration, descriptors and enumeration. The mutation traps maintain

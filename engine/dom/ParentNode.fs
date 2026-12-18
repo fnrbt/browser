@@ -30,16 +30,63 @@ let replaceChildren (ctx: VmDom.Context) (self: DomNode) (nodes: JsValue list) =
     Tree.ensurePreInsertionValidity "replaceChildren" node self None
     Tree.replaceAll ctx (Some node) self
 
+/// CSS Syntax Level 3 closes unclosed strings, parentheses, and square brackets at EOF.
+/// Only used when `Query.parseList` rejects the input so genuinely malformed selectors stay invalid.
+let private closeUnclosedSelector (selectors: string) : string option =
+    let mutable quote : char option = None
+    let mutable escaped = false
+    let mutable stack : char list = []
+    for i = 0 to selectors.Length - 1 do
+        let ch = selectors.[i]
+        if escaped then
+            escaped <- false
+        elif ch = '\\' then
+            escaped <- true
+        else
+            match quote with
+            | Some q ->
+                if ch = q then quote <- None
+            | None ->
+                if ch = '"' || ch = '\'' then
+                    quote <- Some ch
+                elif ch = '[' then
+                    stack <- ']' :: stack
+                elif ch = '(' then
+                    stack <- ')' :: stack
+                elif ch = ']' || ch = ')' then
+                    match stack with
+                    | top :: rest when top = ch -> stack <- rest
+                    | _ -> ()
+    if escaped || (quote.IsNone && stack.IsEmpty) then None
+    else
+        let sb = System.Text.StringBuilder(selectors.Length + 4)
+        sb.Append(selectors) |> ignore
+        match quote with
+        | Some q -> sb.Append(q) |> ignore
+        | None -> ()
+        for closeCh in stack do
+            sb.Append(closeCh) |> ignore
+        Some (sb.ToString())
+
+/// Parse selectors with CSS Syntax Level 3 EOF closure fallback.
+let tryParseSelectorList (selectors: string) : Query.Selector list =
+    let direct = Query.parseList selectors
+    if not direct.IsEmpty then direct
+    else
+        match closeUnclosedSelector selectors with
+        | Some closed -> Query.parseList closed
+        | None -> []
+
 /// "Scope-match a selectors string": the selector list, or a SyntaxError.
-let private selectorList (operation: string) (selectors: string) =
-    let parsed = Query.parseList selectors
+let parseSelectorList (iface: string) (operation: string) (selectors: string) : Query.Selector list =
+    let parsed = tryParseSelectorList selectors
     if parsed.IsEmpty then
         Binding.throwDomException<Query.Selector list> "SyntaxError"
-            ("Failed to execute '" + operation + "': '" + selectors + "' is not a valid selector.")
+            ("Failed to execute '" + operation + "' on '" + iface + "': '" + selectors + "' is not a valid selector.")
     else parsed
 
 let querySelector (self: DomNode) (selectors: string) : DomNode option =
-    Query.selectFirst self (selectorList "querySelector" selectors)
+    Query.selectFirst self (parseSelectorList "Document" "querySelector" selectors)
 
 let querySelectorAll (self: DomNode) (selectors: string) : JsValue =
-    Collections.staticNodeList (Query.selectAll self (selectorList "querySelectorAll" selectors))
+    Collections.staticNodeList (Query.selectAll self (parseSelectorList "Document" "querySelectorAll" selectors))

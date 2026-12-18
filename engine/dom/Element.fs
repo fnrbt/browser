@@ -120,15 +120,12 @@ let set_id (ctx: VmDom.Context) (self: DomNode) (value: string) = Attributes.set
 let get_className (self: DomNode) = Attributes.value self "class" |> Option.defaultValue ""
 let set_className (ctx: VmDom.Context) (self: DomNode) (value: string) = Attributes.set ctx self "class" value None
 let get_classList (self: DomNode) = Collections.tokenList self "class"
+let get_part (self: DomNode) = Collections.tokenList self "part"
 
 // ---- selectors and collections ------------------------------------------------------------------
 
 let private selectorList (operation: string) (selectors: string) =
-    let parsed = Query.parseList selectors
-    if parsed.IsEmpty then
-        Binding.throwDomException<Query.Selector list> "SyntaxError"
-            ("Failed to execute '" + operation + "' on 'Element': '" + selectors + "' is not a valid selector.")
-    else parsed
+    ParentNode.parseSelectorList "Element" operation selectors
 
 let matches (self: DomNode) (selectors: string) =
     Query.matchesSelectorList (Some self) self (selectorList "matches" selectors)

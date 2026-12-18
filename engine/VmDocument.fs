@@ -144,6 +144,7 @@ type Document = {
     mutable StyleCache: Cascade.StyleCache option
     mutable StyleCacheSheet: CssParser.StyleSheet option
     mutable CachedCascades: (CssParser.StyleSheet * float * float * Cascade.MediaEnvironment * int * Dictionary<int, Map<string, CssParser.Value>>) option
+    mutable CacheStyleSnapshot: (CssParser.StyleSheet * float * float * Cascade.MediaEnvironment * int * int) option
     TextPrepCache: IncrementalLayout.TextPreparationCache
     FlexMeasurements: Dictionary<int, IncrementalLayout.FlexMeasurement>
     FlexFinalMemo: Dictionary<int, IncrementalLayout.FlexFinalEntry list>
@@ -233,6 +234,7 @@ type Document = {
 let private clearLayoutCache (doc: Document) =
     doc.Cache <- Map.empty
     doc.CacheContents <- Map.empty
+    doc.CacheStyleSnapshot <- None
     doc.FlexMeasurements.Clear()
     doc.FlexFinalMemo.Clear()
     doc.ScrollbarProbe <- None
@@ -571,6 +573,7 @@ let private setFragmentTarget (doc: Document) (target: DomNode option) =
     if not (obj.ReferenceEquals(previous, target)) then
         hooks.fragmentTarget <- target
         hooks.selectorStateVersion <- hooks.selectorStateVersion + 1
+        doc.CacheStyleSnapshot <- None
         let changed node =
             MutableDom.markDirty node
             invalidateLayout doc node
@@ -606,6 +609,8 @@ let private traceNode (node: DomNode) =
 
 let private valueChanged (doc: Document) (node: DomNode) attribute =
     invalidateLayout doc node
+    if attribute <> Some "style" && connected doc node then
+        doc.CacheStyleSnapshot <- None
     if doc.TraceLayout.IsSome && connected doc node then
         doc.LastLayoutChange <- string node.id + ":" + (attribute |> Option.defaultValue "#text")
         if doc.LayoutPass > 0 then
@@ -638,6 +643,8 @@ let rec private evictSubtree (doc: Document) (node: DomNode) =
 /// to light-tree metadata, but a connected shadow mutation still invalidates layout.
 let private childrenChanged (doc: Document) (parent: DomNode) added removed =
     invalidateLayout doc parent
+    if connected doc parent then
+        doc.CacheStyleSnapshot <- None
     if doc.TraceLayout.IsSome && connected doc parent then
         doc.LastLayoutChange <- string parent.id + ":children"
         if doc.LayoutPass > 0 then
@@ -1028,6 +1035,7 @@ let private refreshResourcesCore (doc: Document) =
                                 rebindDocCaches ()
                                 doc.Layout <- None
                                 doc.LastStyleRead <- None
+                                doc.CacheStyleSnapshot <- None
                                 doc.InvalidationVersion <- doc.InvalidationVersion + 1
                                 match doc.TraceLayout with
                                 | Some trace -> trace (sprintf "evict stylesheet-incremental matched=%d subtree=%d moved=%d rules=%d entries=%d" selfNodes.Count subtreeNodes.Count movedSlots.Count deltaRules.Length doc.Cache.Count)
@@ -1218,7 +1226,7 @@ let create (host: Host) url html : Result<Document, string> =
         Refresh = None; Iframes = Map.empty; Resources = resources; Canvases = canvases; Fonts = Fonts.create ()
         WebFontFaces = Dictionary(); PendingWebFonts = HashSet(); PendingFonts = false; OnFontSync = None; Operations = None
         CurrentScript = None; ReadyState = "loading"
-        Cache = Map.empty; CacheContents = Map.empty; StyleCache = None; StyleCacheSheet = None; CachedCascades = None
+        Cache = Map.empty; CacheContents = Map.empty; StyleCache = None; StyleCacheSheet = None; CachedCascades = None; CacheStyleSnapshot = None
         TextPrepCache = IncrementalLayout.createTextPreparationCache ()
         FlexMeasurements = Dictionary()
         FlexFinalMemo = Dictionary()
@@ -1965,6 +1973,7 @@ let private layoutForCore reason (doc: Document) width height =
         doc.Cache <- cache
         doc.CacheContents <- contents
         doc.CachedCascades <- Some (doc.Sheet, width, height, mediaEnv, doc.InvalidationVersion, selectors.Cascades)
+        doc.CacheStyleSnapshot <- Some (doc.Sheet, width, height, mediaEnv, doc.FontVersion, doc.Factory.hooks.selectorStateVersion)
         doc.LayoutPass <- IncrementalLayout.captureLayoutPass()
         doc.Layout <- Some box
         doc.ViewWidth <- width
@@ -2280,6 +2289,7 @@ let documentScrollSize (doc: Document) : float * float =
 type private ReadStyleStep =
     { Computed: Map<string, CssParser.Value>
       HasContainer: bool
+      AncestorDirty: bool
       Next: (Units.Context * Dom.Node list * (Cascade.SiblingContext option * Dom.Node list * Dom.Node list) list * bool) option }
 
 type private ReadStyleMemo =
@@ -2331,7 +2341,21 @@ let private readStylesFor (doc: Document) (deep: bool) =
 
 let private styleForReadChecked (doc: Document) (indexed: Cascade.IndexedStylesheet) layoutCurrent (target: DomNode) : Map<string, CssParser.Value> * bool =
     let deep = Cascade.stylesheetUsesHas doc.Sheet || Cascade.siblingReadsChildren doc.Sheet
-    let memo = if layoutCurrent then Some (readStylesFor doc deep) else None
+    let memo = Some (readStylesFor doc deep)
+    let mediaEnv = Cascade.getMediaEnvironment ()
+    let cacheStyleValid =
+        layoutCurrent
+        || (not doc.Cache.IsEmpty
+            && not doc.ResourcesDirty
+            && not doc.PendingStyles
+            && not (Cascade.stylesheetSelectorFeatures doc.Sheet).UsesStyleAttr
+            && not doc.Factory.hooks.hostContextUsesStyle
+            && match doc.CacheStyleSnapshot with
+               | Some (sheet, w, h, env, fontVer, selVer) ->
+                   obj.ReferenceEquals(sheet, doc.Sheet)
+                   && w = doc.ViewWidth && h = doc.ViewHeight && env = mediaEnv
+                   && fontVer = doc.FontVersion && selVer = doc.Factory.hooks.selectorStateVersion
+               | None -> false)
     let cachedTarget =
         match memo with
         | Some m ->
@@ -2396,8 +2420,8 @@ let private styleForReadChecked (doc: Document) (indexed: Cascade.IndexedStylesh
                 match memo with
                 | Some m ->
                     match m.Steps.TryGetValue node.id with
-                    | true, { Computed = parentComputed; Next = Some (nextCtx, nextLineage, nextAncestorPositions, nextContainer) } ->
-                        Some (parentComputed, nextCtx, nextLineage, nextAncestorPositions, nextContainer), acc
+                    | true, { Computed = parentComputed; AncestorDirty = ancDirty; Next = Some (nextCtx, nextLineage, nextAncestorPositions, nextContainer) } ->
+                        Some (parentComputed, ancDirty, nextCtx, nextLineage, nextAncestorPositions, nextContainer), acc
                     | _ ->
                         match node.parent with
                         | Some parent -> collectUncomputed parent (node :: acc)
@@ -2406,7 +2430,7 @@ let private styleForReadChecked (doc: Document) (indexed: Cascade.IndexedStylesh
                     match node.parent with
                     | Some parent -> collectUncomputed parent (node :: acc)
                     | None -> None, node :: acc
-        let rec compute parentComputed (ctx: Units.Context) lineage ancestorPositions hasContainer nodes =
+        let rec compute parentComputed (ctx: Units.Context) lineage ancestorPositions hasContainer ancestorDirty nodes =
             match nodes with
             | [] -> parentComputed, hasContainer
             | node :: rest ->
@@ -2431,7 +2455,10 @@ let private styleForReadChecked (doc: Document) (indexed: Cascade.IndexedStylesh
                         | Some root -> root.parent |> Option.map project
                         | None -> None
                       AncestorBloom = ValueNone }
-                let cachedBox = if layoutCurrent then Map.tryFind node.id doc.Cache else None
+                let nextAncestorDirty = ancestorDirty || node.dirtyFlags <> 0
+                let cachedBox =
+                    if cacheStyleValid && not nextAncestorDirty then Map.tryFind node.id doc.Cache
+                    else None
                 let computed, cachedStyle =
                     match cachedBox with
                     | Some entry -> entry.box.computed, Some entry.box.style
@@ -2451,27 +2478,31 @@ let private styleForReadChecked (doc: Document) (indexed: Cascade.IndexedStylesh
                         let nextContainer = hasContainer || (style.ContainerType.IsSome && style.ContainerType.Value <> "normal")
                         Some (next, elem :: lineage, (sibling, context.PrecedingSiblings, context.FollowingSiblings) :: ancestorPositions, nextContainer)
                 match memo with
-                | Some m -> m.Steps.[node.id] <- { Computed = computed; HasContainer = hasContainer; Next = nextOpt }
+                | Some m -> m.Steps.[node.id] <- { Computed = computed; HasContainer = hasContainer; AncestorDirty = nextAncestorDirty; Next = nextOpt }
                 | None -> ()
                 match rest, nextOpt with
                 | [], _ -> computed, hasContainer
                 | _, Some (nextCtx, nextLineage, nextAncestorPositions, nextContainer) ->
-                    compute computed nextCtx nextLineage nextAncestorPositions nextContainer rest
+                    compute computed nextCtx nextLineage nextAncestorPositions nextContainer nextAncestorDirty rest
                 | _, None -> computed, hasContainer
         let baseCtx = { Units.Context.defaults with ViewportWidth = doc.ViewWidth; ViewportHeight = doc.ViewHeight; QuirksMode = doc.QuirksMode }
         let startState, path = collectUncomputed target []
         match doc.TraceLayout with
         | Some trace ->
-            let cascades =
-                if layoutCurrent then path |> List.sumBy (fun n -> if Map.containsKey n.id doc.Cache then 0 else 1)
-                else path.Length
+            let initialDirty = match startState with Some (_, d, _, _, _, _) -> d | None -> false
+            let mutable d = initialDirty
+            let mutable cascades = 0
+            for n in path do
+                d <- d || n.dirtyFlags <> 0
+                if not (cacheStyleValid && not d && Map.containsKey n.id doc.Cache) then
+                    cascades <- cascades + 1
             trace ("style-read-path node=" + traceNode target + " cascades=" + string cascades)
         | None -> ()
         match startState with
-        | Some (parentComputed, nextCtx, nextLineage, nextAncestorPositions, nextContainer) ->
-            compute parentComputed nextCtx nextLineage nextAncestorPositions nextContainer path
+        | Some (parentComputed, ancDirty, nextCtx, nextLineage, nextAncestorPositions, nextContainer) ->
+            compute parentComputed nextCtx nextLineage nextAncestorPositions nextContainer ancDirty path
         | None ->
-            compute Map.empty baseCtx [] [] false path
+            compute Map.empty baseCtx [] [] false false path
 
 let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) layoutCurrent (target: DomNode) =
     fst (styleForReadChecked doc indexed layoutCurrent target)
@@ -2555,7 +2586,17 @@ let computedStyle (doc: Document) (node: DomNode) (property: string) =
             | "position" | "z-index" | "overflow" | "overflow-x" | "overflow-y"
             | "pointer-events" | "cursor" | "box-sizing" | "float" | "clear"
             | "white-space" | "text-transform" | "user-select"
-            | "flex-direction" | "flex-wrap" | "justify-content" | "align-items" | "align-self" -> true
+            | "flex-direction" | "flex-wrap" | "justify-content" | "align-items" | "align-self"
+            | "display" | "transform" | "transform-origin" | "translate" | "rotate" | "scale"
+            | "perspective" | "perspective-origin" | "transform-style" | "backface-visibility"
+            | "filter" | "backdrop-filter" | "will-change" | "clip-path" | "mask"
+            | "outline-color" | "outline-style" | "outline-width" | "outline-offset"
+            | "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color"
+            | "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style"
+            | "text-decoration-color" | "text-decoration-line" | "text-decoration-style"
+            | "caret-color" | "accent-color" | "scrollbar-width"
+            | "fill" | "fill-opacity" | "stroke" | "stroke-width" | "stroke-opacity"
+            | "stop-color" | "stop-opacity" -> true
             | _ -> name.StartsWith("--")
         if not (paintOrInherited || paddingSide name) then flush () else
         let indexed = index ()
@@ -2931,6 +2972,7 @@ let private setFocus (doc: Document) (dispatch: DomNode -> DomNode option -> str
     if sameNode doc.Focused node then false
     else
         doc.CachedCascades <- None
+        doc.CacheStyleSnapshot <- None
         let previous = doc.Focused
         doc.Focused <- None
         previous |> Option.iter (commitTextChange doc dispatch)
@@ -2996,6 +3038,7 @@ let private changePointerChain (doc: Document) update keys previous next =
             // published box until then, e.g. for fragment-link default actions.
             doc.InvalidationVersion <- doc.InvalidationVersion + 1
             doc.LastStyleRead <- None
+            doc.CacheStyleSnapshot <- None
 
 let private setHover (doc: Document) node =
     changePointerChain doc MutableDom.updateHovered (fst doc.PointerStateDependencies) doc.Hovered node
@@ -3318,6 +3361,8 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
         if allowDefault && key = "Tab" && not ctrl then
             let seen = System.Collections.Generic.HashSet<int>()
             let rec collect (node: MutableDom.DomNode) =
+                if (MutableDom.getAttribute node "inert").IsSome then []
+                else
                 match Map.tryFind node.id doc.Cache with
                 | None -> []
                 | Some entry when entry.box.style.Display = Style.DisplayNone -> []
