@@ -46,18 +46,141 @@ let faceForPath (path: string) : int option =
         lock registryLock (fun () -> pathHandles.[path] <- handle)
         handle
 
+let private readU16BE (bytes: byte[]) (offset: int) : uint16 =
+    (uint16 bytes.[offset] <<< 8) ||| uint16 bytes.[offset + 1]
+
+let private readU32BE (bytes: byte[]) (offset: int) : uint32 =
+    (uint32 bytes.[offset] <<< 24)
+    ||| (uint32 bytes.[offset + 1] <<< 16)
+    ||| (uint32 bytes.[offset + 2] <<< 8)
+    ||| uint32 bytes.[offset + 3]
+
+let private readUIntBase128 (bytes: byte[]) (pos: byref<int>) : bool =
+    let mutable ok = false
+    let mutable accum = 0u
+    let mutable i = 0
+    let mutable stop = false
+    while i < 5 && not stop do
+        if pos >= bytes.Length then
+            stop <- true
+        else
+            let b = bytes.[pos]
+            pos <- pos + 1
+            if i = 0 && b = 0x80uy then
+                stop <- true
+            elif (accum &&& 0xFE000000u) <> 0u then
+                stop <- true
+            else
+                accum <- (accum <<< 7) ||| uint32 (b &&& 0x7Fuy)
+                if (b &&& 0x80uy) = 0uy then
+                    ok <- true
+                    stop <- true
+        i <- i + 1
+    ok
+
+let private validateWoff (bytes: byte[]) : Result<unit, string> =
+    if bytes.Length < 44 then Error "WOFF header truncated"
+    else
+        let length = readU32BE bytes 8
+        let numTables = int (readU16BE bytes 12)
+        if length < 44u || uint64 length > uint64 bytes.Length then
+            Error (sprintf "WOFF length %u out of range (buffer=%d)" length bytes.Length)
+        elif numTables <= 0 then
+            Error "WOFF has zero tables"
+        elif int64 44 + int64 numTables * 20L > int64 bytes.Length then
+            Error (sprintf "WOFF table directory (%d tables) exceeds buffer (%d)" numTables bytes.Length)
+        else
+            let mutable err : string option = None
+            let mutable i = 0
+            while err.IsNone && i < numTables do
+                let entryOff = 44 + i * 20
+                let offset = readU32BE bytes (entryOff + 4)
+                let compLength = readU32BE bytes (entryOff + 8)
+                if uint64 offset + uint64 compLength > uint64 bytes.Length then
+                    err <- Some (sprintf "WOFF table %d (%u+%u) exceeds buffer (%d)" i offset compLength bytes.Length)
+                i <- i + 1
+            match err with
+            | Some msg -> Error msg
+            | None -> Ok ()
+
+let private validateWoff2 (bytes: byte[]) : Result<unit, string> =
+    if bytes.Length < 48 then Error "WOFF2 header truncated"
+    else
+        let length = readU32BE bytes 8
+        let numTables = int (readU16BE bytes 12)
+        let totalSfntSize = readU32BE bytes 16
+        let totalCompressedSize = readU32BE bytes 20
+        if length < 48u || uint64 length > uint64 bytes.Length then
+            Error (sprintf "WOFF2 length %u out of range (buffer=%d)" length bytes.Length)
+        elif numTables <= 0 then
+            Error "WOFF2 has zero tables"
+        elif totalSfntSize <= 12u then
+            Error (sprintf "WOFF2 totalSfntSize %u too small" totalSfntSize)
+        elif uint64 totalCompressedSize > uint64 (bytes.Length - 48) then
+            Error (sprintf "WOFF2 compressed stream %u exceeds buffer (%d)" totalCompressedSize bytes.Length)
+        else
+            let mutable pos = 48
+            let mutable err : string option = None
+            let mutable i = 0
+            while err.IsNone && i < numTables do
+                if pos >= bytes.Length then
+                    err <- Some (sprintf "WOFF2 table directory truncated at table %d/%d" i numTables)
+                else
+                    let flags = bytes.[pos]
+                    pos <- pos + 1
+                    let tagIdx = int (flags &&& 0x3Fuy)
+                    let transformVersion = int ((flags >>> 6) &&& 0x03uy)
+                    let mutable isGlyfOrLoca = (tagIdx = 10 || tagIdx = 11)
+                    if tagIdx = 63 then
+                        if pos + 4 > bytes.Length then
+                            err <- Some (sprintf "WOFF2 custom tag truncated at table %d" i)
+                        else
+                            let t0, t1, t2, t3 = bytes.[pos], bytes.[pos + 1], bytes.[pos + 2], bytes.[pos + 3]
+                            pos <- pos + 4
+                            isGlyfOrLoca <-
+                                (t0 = byte 'g' && t1 = byte 'l' && t2 = byte 'y' && t3 = byte 'f')
+                                || (t0 = byte 'l' && t1 = byte 'o' && t2 = byte 'c' && t3 = byte 'a')
+                    if err.IsNone then
+                        if not (readUIntBase128 bytes &pos) then
+                            err <- Some (sprintf "WOFF2 invalid origLength at table %d" i)
+                        else
+                            let hasTransformLen =
+                                if isGlyfOrLoca then transformVersion <> 3
+                                else transformVersion <> 0
+                            if hasTransformLen && not (readUIntBase128 bytes &pos) then
+                                err <- Some (sprintf "WOFF2 invalid transformLength at table %d" i)
+                i <- i + 1
+            match err with
+            | Some msg -> Error msg
+            | None ->
+                if uint64 pos + uint64 totalCompressedSize > uint64 bytes.Length then
+                    Error (sprintf "WOFF2 compressed stream (%d+%u) exceeds buffer (%d)" pos totalCompressedSize bytes.Length)
+                else
+                    Ok ()
+
 /// A handle for web font bytes, unwrapped from WOFF or WOFF2 here (decoding, like an image's:
 /// WOFF2 needs Brotli, which the VM does not have), so the handle's bytes are the sfnt both
-/// sides read. None when they do not load (logged, as before).
+/// sides read. None when they do not load (logged under BROWSER_FONT_DEBUG=1).
 let faceForBytes (family: string) (bytes: byte[]) : int option =
     try
-        let sfnt =
-            if Rbt.OpenType.Woff.isWoff bytes then Rbt.OpenType.Woff.decodeWoff bytes
-            elif Rbt.OpenType.Woff.isWoff2 bytes then Rbt.OpenType.Woff.decodeWoff2 bytes
-            else bytes
-        Some (add sfnt (Rbt.Renderer.Text.loadFont sfnt))
+        let validated =
+            if Rbt.OpenType.Woff.isWoff bytes then
+                match validateWoff bytes with
+                | Ok () -> Ok (Rbt.OpenType.Woff.decodeWoff bytes)
+                | Error reason -> Error reason
+            elif Rbt.OpenType.Woff.isWoff2 bytes then
+                match validateWoff2 bytes with
+                | Ok () -> Ok (Rbt.OpenType.Woff.decodeWoff2 bytes)
+                | Error reason -> Error reason
+            else
+                Ok bytes
+        match validated with
+        | Ok sfnt -> Some (add sfnt (Rbt.Renderer.Text.loadFont sfnt))
+        | Error reason ->
+            fdbg (sprintf "[font-face] Skipping malformed %s: %s" family reason)
+            None
     with ex ->
-        eprintfn "[font-face] Failed to load %s: %s" family ex.Message
+        fdbg (sprintf "[font-face] Failed to load %s: %s" family ex.Message)
         None
 
 /// The bytes behind a handle.

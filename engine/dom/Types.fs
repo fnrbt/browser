@@ -365,8 +365,12 @@ type World = {
     mutable CssRuleListTraps: JsValue
     mutable StyleSheetListTraps: JsValue
     mutable AdoptedSheetTraps: JsValue
+    mutable RuleStyleTraps: JsValue
     /// The key under which a collection proxy answers its own state (a symbol of this world).
     mutable CollectionKey: JsValue
+    /// Symbols under which a CSSStyleRule keeps its mutable RuleState and its live style proxy.
+    mutable RuleStateKey: JsValue
+    mutable RuleStyleKey: JsValue
     /// What a protected call returns when the callee threw (after reporting it).
     mutable Failed: JsValue
     mutable ReportAndFail: JsValue

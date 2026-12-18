@@ -288,7 +288,10 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
           CssRuleListTraps = JsInterop.undefined ()
           StyleSheetListTraps = JsInterop.undefined ()
           AdoptedSheetTraps = JsInterop.undefined ()
+          RuleStyleTraps = JsInterop.undefined ()
           CollectionKey = Binding.callWith symbolCtor (JsInterop.undefined ()) [ JsInterop.ofString "collection" ]
+          RuleStateKey = Binding.callWith symbolCtor (JsInterop.undefined ()) [ JsInterop.ofString "cssRuleState" ]
+          RuleStyleKey = Binding.callWith symbolCtor (JsInterop.undefined ()) [ JsInterop.ofString "cssRuleStyle" ]
           Failed = failedMarker; ReportAndFail = reportAndFail
           Window = newTargetState realm.Global false
           FrameTraps = JsInterop.undefined (); FramePrototype = JsInterop.undefined (); WindowNames = JsInterop.undefined ()
@@ -479,7 +482,13 @@ let private installExtras (realm: Binding.Realm) =
     let cssStyleRuleProto = Binding.defineInterface realm "CSSStyleRule" (Some "CSSRule") 0 None
     Binding.attribute realm cssStyleRuleProto "selectorText"
         (fun this -> JsInterop.ofString (Browser.DomImpl.CSSRule.get_selectorText (Binding.receiverOf "CSSStyleRule" Browser.DomImpl.CSSRule.receiver this)))
-        None
+        (Some (fun this value -> Browser.DomImpl.CSSRule.set_selectorText (Binding.receiverOf "CSSStyleRule" Browser.DomImpl.CSSRule.receiver this) (Binding.toDOMString value)))
+    Binding.attribute realm cssStyleRuleProto "style"
+        (fun this -> Browser.DomImpl.CSSRule.get_style (Binding.receiverOf "CSSStyleRule" Browser.DomImpl.CSSRule.receiver this))
+        (Some (fun this value ->
+            let styleObj = Browser.DomImpl.CSSRule.get_style (Binding.receiverOf "CSSStyleRule" Browser.DomImpl.CSSRule.receiver this)
+            if not (JsInterop.isNullOrUndefined styleObj) then
+                JsInterop.set styleObj "cssText" (JsInterop.ofString (Binding.toDOMString value))))
     let styleSheetListProto = Binding.defineInterface realm "StyleSheetList" None 0 None
     Binding.operation1 realm styleSheetListProto "item" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "StyleSheetList" "item" 1 argc

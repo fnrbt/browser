@@ -10144,6 +10144,15 @@ let private testRtlTextDrawnInDisplayOrder () =
         // The shaper shapes logical text right to left into display order.
         let rtl text = shapeIds text Rbt.Shaper.Shaper.RightToLeft
         let ltr text = shapeIds text Rbt.Shaper.Shaper.LeftToRight
+        // Batch 70: Browser.Fonts applies Arabic contextual shaping (GSUB arab init/medi/fina in
+        // DejaVuSans.ttf, or Presentation Forms-B fallback), whereas raw Shaper.shapeCodepoints
+        // returns unshaped base Arabic codepoints. Map the expected contextual forms in visual LTR order:
+        // "مرحبا" -> Alef.fina(FE8E), Beh.medi(FE92), Hah.init(FEA3), Reh.fina(FEAE), Meem.init(FEE3)
+        // "بالعالم" -> Meem.fina(FEE2), Lam.init(FEDF), Alef.fina(FE8E), Ain.medi(FECC), Lam.init(FEDF), Alef.fina(FE8E), Beh.init(FE91)
+        let lookupCps (cps: int list) =
+            cps |> List.map (fun cp -> Rbt.Shaper.OpenType.Types.CmapLookup.lookup parsed.Cmap cp)
+        let marhabaIds = lookupCps [ 0xFE8E; 0xFE92; 0xFEA3; 0xFEAE; 0xFEE3 ]
+        let marhabaBilAlamIds = lookupCps ([ 0xFEE2; 0xFEDF; 0xFE8E; 0xFECC; 0xFEDF; 0xFE8E; 0xFE91 ] @ [ 0xFE8E; 0xFE92; 0xFEA3; 0xFEAE; 0xFEE3 ])
         let drawn (body: string) =
             let ops, _, _ = paintOpsFor ("<html><body style='font-family: \"Sim Bidi Face\"'>" + body + "</body></html>") 800.0
             ops
@@ -10157,8 +10166,8 @@ let private testRtlTextDrawnInDisplayOrder () =
         let cases = [
             "rtl Hebrew", drawn "<p dir='rtl'>שלום עולם</p>", rtl "שלום עולם"
             "ltr Hebrew", drawn "<p>Hebrew שלום עולם end</p>", ltr "Hebrew" @ rtl "שלום עולם" @ ltr "end"
-            "ltr Arabic", drawn "<p>مرحبا بالعالم</p>", rtl "مرحبا بالعالم"
-            "rtl Arabic", drawn "<p dir='rtl'>مرحبا</p>", rtl "مرحبا"
+            "ltr Arabic", drawn "<p>مرحبا بالعالم</p>", marhabaBilAlamIds
+            "rtl Arabic", drawn "<p dir='rtl'>مرحبا</p>", marhabaIds
             "input value", drawn "<input value='שלום' style='font-family: \"Sim Bidi Face\"'>", rtl "שלום" ]
         Browser.FontCache.clearCache ()
         let failures = cases |> List.filter (fun (_, got, expected) -> got <> expected)
@@ -10247,6 +10256,34 @@ let private testWebFontWeightSelection () =
             sprintf "handles for 300/400/500/600/700=%A" got
         finally
             Browser.Fonts.install previous
+    )
+
+let private testMalformedWoff2RejectedGracefully () =
+    test "@font-face: malformed WOFF/WOFF2 headers fail cleanly without out-of-bounds" (fun () ->
+        // Reproduces loc.gov's UTF-8-corrupted OpenSans-Regular.woff2 header (length/numTables mismatch)
+        // and OpenSans-Italic.woff2 oversized totalCompressedSize, plus truncated WOFF/WOFF2 headers.
+        let badWoff2NumTables = Array.zeroCreate<byte> 64
+        badWoff2NumTables.[0] <- byte 'w'; badWoff2NumTables.[1] <- byte 'O'; badWoff2NumTables.[2] <- byte 'F'; badWoff2NumTables.[3] <- byte '2'
+        badWoff2NumTables.[4] <- 0uy; badWoff2NumTables.[5] <- 1uy; badWoff2NumTables.[6] <- 0uy; badWoff2NumTables.[7] <- 0uy
+        badWoff2NumTables.[8] <- 0uy; badWoff2NumTables.[9] <- 0uy; badWoff2NumTables.[10] <- 0uy; badWoff2NumTables.[11] <- 64uy
+        badWoff2NumTables.[12] <- 0x68uy; badWoff2NumTables.[13] <- 0x00uy // numTables = 26624 > buffer
+        badWoff2NumTables.[16] <- 0uy; badWoff2NumTables.[17] <- 1uy // totalSfntSize
+
+        let badWoff2CompSize = Array.zeroCreate<byte> 64
+        System.Array.Copy(badWoff2NumTables, badWoff2CompSize, 12)
+        badWoff2CompSize.[12] <- 0uy; badWoff2CompSize.[13] <- 1uy // numTables = 1
+        badWoff2CompSize.[16] <- 0uy; badWoff2CompSize.[17] <- 1uy // totalSfntSize
+        badWoff2CompSize.[20] <- 0x54uy; badWoff2CompSize.[21] <- 0uy; badWoff2CompSize.[22] <- 0uy; badWoff2CompSize.[23] <- 0x82uy
+
+        let shortWoff2 = [| byte 'w'; byte 'O'; byte 'F'; byte '2'; 0uy; 1uy; 0uy; 0uy |]
+        let shortWoff1 = [| byte 'w'; byte 'O'; byte 'F'; byte 'F'; 0uy; 1uy; 0uy; 0uy |]
+
+        let r1 = Browser.FontCache.faceForBytes "bad-woff2-tables" badWoff2NumTables
+        let r2 = Browser.FontCache.faceForBytes "bad-woff2-comp" badWoff2CompSize
+        let r3 = Browser.FontCache.faceForBytes "short-woff2" shortWoff2
+        let r4 = Browser.FontCache.faceForBytes "short-woff1" shortWoff1
+        r1.IsNone && r2.IsNone && r3.IsNone && r4.IsNone,
+        sprintf "results=%A/%A/%A/%A" r1 r2 r3 r4
     )
 
 let private testMeasurementIndependentOfHistory () =
@@ -15329,6 +15366,7 @@ let runAll () =
     testVariableFaceDrawnAtRequestedWeight()
     testWebFontLoadOrder()
     testWebFontWeightSelection()
+    testMalformedWoff2RejectedGracefully()
     testMeasurementIndependentOfHistory()
     testAutoTableCellKeepsSpacesAndAlignment()
     testAutoTableCellCountsLeadingSpaceOfText()
