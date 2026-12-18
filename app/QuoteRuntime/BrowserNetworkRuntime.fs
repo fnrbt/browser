@@ -6,6 +6,7 @@
 module Js.QuoteLang.BrowserNetworkRuntime
 
 open Microsoft.FSharp.Quotations
+module Float = Js.QuoteLang.Float
 module HostBuffer = Js.QuoteLang.HostBuffer
 module HostEvent = Js.QuoteLang.HostEvent
 module HostFetch = Js.QuoteLang.HostFetch
@@ -3557,6 +3558,106 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
 
         let state = ensureFetchState()
         JsHeap.set state (JsHeap.nameLiteral "intrinsicResponse") (JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Response")) |> ignore
+        let globalObj = JsHeap.globalThis()
+        let functionCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Function")
+        let functionProto = if isObjectLike functionCtor then JsHeap.get functionCtor (JsHeap.nameLiteral "prototype") else JsHeap.undefined()
+        let origFnApply = if isObjectLike functionProto then JsHeap.get functionProto (JsHeap.nameLiteral "apply") else JsHeap.undefined()
+        let reflectObj = JsHeap.get globalObj (JsHeap.nameLiteral "Reflect")
+        let origReflectApply = if isObjectLike reflectObj then JsHeap.get reflectObj (JsHeap.nameLiteral "apply") else JsHeap.undefined()
+        let rec isCallableTarget (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            if kind = JsHeap.ValueKind.function_ then true
+            elif kind = JsHeap.ValueKind.object then
+                let inner = JsHeap.proxyTarget value
+                if JsHeap.kind inner <> JsHeap.ValueKind.undefined then isCallableTarget inner
+                else false
+            else false
+        and toIntegerOr (fallback: int64) (value: JsHeap.Value) =
+            if JsHeap.kind value = JsHeap.ValueKind.undefined then fallback
+            else
+                let bits = JsHeap.float64Bits value
+                let expMask = 9218868437227405312L
+                let exponent = (bits &&& expMask) >>> 52
+                if (bits &&& expMask) = expMask then
+                    if (bits &&& 4503599627370495L) <> 0L then 0L
+                    elif bits < 0L then -9007199254740992L
+                    else 9007199254740992L
+                elif exponent >= 1076L then
+                    (if bits < 0L then -9007199254740992L else 9007199254740992L)
+                else
+                    Float.toInt bits
+        and arrayLikeLength (obj: JsHeap.Value) =
+            let len = toIntegerOr 0L (JsHeap.getInvokingAccessors obj (JsHeap.nameLiteral "length"))
+            if len < 0L then 0L
+            elif len > 9007199254740991L then 9007199254740991L
+            else len
+        and errorValue (ctorName: JsHeap.Name) (message: JsHeap.Value) =
+            let ctor = JsHeap.get globalObj ctorName
+            if isFunction ctor then JsHeap.call1 ctor (JsHeap.undefined()) message else message
+        and applyCallableProxy (target: JsHeap.Value) (thisArgument: JsHeap.Value) (argumentsList: JsHeap.Value) allowEmpty =
+            if allowEmpty && not (usable argumentsList) then
+                JsHeap.call0 target thisArgument
+            elif not (isObjectLike argumentsList) then
+                JsHeap.throwValue (errorValue (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "CreateListFromArrayLike called on non-object"))
+            elif JsHeap.kind argumentsList = JsHeap.ValueKind.array
+                 && JsHeap.hiddenGet argumentsList JsHeap.HiddenSlot.argumentsObject <> JsHeap.int 1L then
+                let len = JsHeap.arrayLength argumentsList
+                if len = 0L then JsHeap.call0 target thisArgument
+                elif len = 1L && JsHeap.arrayHasIndex argumentsList 0L then
+                    JsHeap.call1 target thisArgument (JsHeap.arrayGetIndex argumentsList 0L)
+                elif len = 2L && JsHeap.arrayHasIndex argumentsList 0L && JsHeap.arrayHasIndex argumentsList 1L then
+                    JsHeap.call2 target thisArgument (JsHeap.arrayGetIndex argumentsList 0L) (JsHeap.arrayGetIndex argumentsList 1L)
+                elif len = 3L && JsHeap.arrayHasIndex argumentsList 0L && JsHeap.arrayHasIndex argumentsList 1L && JsHeap.arrayHasIndex argumentsList 2L then
+                    JsHeap.call3 target thisArgument (JsHeap.arrayGetIndex argumentsList 0L) (JsHeap.arrayGetIndex argumentsList 1L) (JsHeap.arrayGetIndex argumentsList 2L)
+                else
+                    JsHeap.call target thisArgument argumentsList
+            else
+                let isArr = JsHeap.kind argumentsList = JsHeap.ValueKind.array
+                let len = arrayLikeLength argumentsList
+                if len >= Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel then
+                    JsHeap.throwValue (errorValue (JsHeap.nameLiteral "RangeError") (JsHeap.stringLiteral "Maximum call argument count exceeded"))
+                else
+                    let list = JsHeap.newArray len
+                    let mutable i = 0L
+                    while i < len do
+                        let elem =
+                            if isArr && JsHeap.arrayHasIndex argumentsList i then
+                                JsHeap.arrayGetIndex argumentsList i
+                            else
+                                JsHeap.getByStringInvokingAccessors argumentsList (JsHeap.toString (JsHeap.int i))
+                        JsHeap.arraySet list i elem |> ignore
+                        i <- i + 1L
+                    if len = 0L then JsHeap.call0 target thisArgument
+                    elif len = 1L then JsHeap.call1 target thisArgument (JsHeap.arrayGetIndex list 0L)
+                    elif len = 2L then JsHeap.call2 target thisArgument (JsHeap.arrayGetIndex list 0L) (JsHeap.arrayGetIndex list 1L)
+                    elif len = 3L then JsHeap.call3 target thisArgument (JsHeap.arrayGetIndex list 0L) (JsHeap.arrayGetIndex list 1L) (JsHeap.arrayGetIndex list 2L)
+                    else JsHeap.call target thisArgument list
+        and installApplyMethod (holder: JsHeap.Value) (fn: JsHeap.Value) (arity: int64) =
+            let meta = JsHeap.newArray 3L
+            JsHeap.arraySet meta 0L fn |> ignore
+            JsHeap.arraySet meta 1L (JsHeap.stringLiteral "apply") |> ignore
+            JsHeap.arraySet meta 2L (JsHeap.int arity) |> ignore
+            JsHeap.functionMetaSet meta |> ignore
+            JsHeap.defineOwnData holder (JsHeap.nameLiteral "apply") fn |> ignore
+            JsHeap.setOwnPropertyFlagsByValue holder (JsHeap.stringLiteral "apply") 5L |> ignore
+        let wrappedFnApply (target: JsHeap.Value) (thisArgument: JsHeap.Value) (argumentsList: JsHeap.Value) =
+            if JsHeap.kind target = JsHeap.ValueKind.object && isCallableTarget target then
+                applyCallableProxy target thisArgument argumentsList true
+            elif isFunction origFnApply then
+                JsHeap.call2 origFnApply target thisArgument argumentsList
+            else
+                JsHeap.throwValue (errorValue (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "Function.prototype.apply was called on a value that is not a function"))
+        let wrappedReflectApply (_thisArg: JsHeap.Value) (target: JsHeap.Value) (thisArgument: JsHeap.Value) (argumentsList: JsHeap.Value) =
+            if JsHeap.kind target = JsHeap.ValueKind.object && isCallableTarget target then
+                applyCallableProxy target thisArgument argumentsList false
+            elif isFunction origReflectApply then
+                JsHeap.call3 origReflectApply reflectObj target thisArgument argumentsList
+            else
+                JsHeap.throwValue (errorValue (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "Reflect.apply target is not callable"))
+        if isObjectLike functionProto && isFunction origFnApply then
+            installApplyMethod functionProto (JsHeap.functionValue wrappedFnApply (JsHeap.nameLiteral "apply")) 2L
+        if isObjectLike reflectObj && isFunction origReflectApply then
+            installApplyMethod reflectObj (JsHeap.functionValue wrappedReflectApply (JsHeap.nameLiteral "apply")) 3L
         let fetchValue = JsHeap.functionValue fetchEntrypoint (JsHeap.nameLiteral "fetch")
         publishReplace (JsHeap.nameLiteral "fetch") fetchValue |> ignore
         HostFetch.setCompleteHandler (JsHeap.functionValue browserFetchComplete (JsHeap.nameLiteral "__browserFetchComplete")) |> ignore

@@ -97,18 +97,22 @@ let rec private baseUrl (ctx: VmDom.Context) parent url =
 /// Document from our own realm may be passed off as their active document.
 let private accessibleSource frame =
     let ctx = (world ()).Ctx
-    if frame.Closed || (frame.Parent |> Option.exists (fun parent -> parent.Closed)) || frame.OpaqueSandbox
-       || (getAttribute frame.Element "srcdoc").IsSome then None
+    if frame.Closed || (frame.Parent |> Option.exists (fun parent -> parent.Closed)) || frame.OpaqueSandbox then None
     else
-        let src = getAttribute frame.Element "src" |> Option.defaultValue "" |> fun value -> value.Trim()
-        if src = "" then Some ("about:blank", None)
-        else
-            let url = baseUrl ctx frame.Parent src
-            if url = "about:blank" || url.StartsWith("about:blank#", System.StringComparison.Ordinal) then Some (url, None)
+        match getAttribute frame.Element "srcdoc" with
+        | Some srcdoc ->
+            let (root, _) = HtmlParser.parseStaticVmDocument srcdoc
+            Some ("about:srcdoc", Some root)
+        | None ->
+            let src = getAttribute frame.Element "src" |> Option.defaultValue "" |> fun value -> value.Trim()
+            if src = "" then Some ("about:blank", None)
             else
-                match ctx.FrameResource url with
-                | Some frameResource when isSameOrigin ctx frameResource.EffectiveUrl -> Some (frameResource.EffectiveUrl, Some frameResource.Dom)
-                | _ -> None
+                let url = baseUrl ctx frame.Parent src
+                if url = "about:blank" || url.StartsWith("about:blank#", System.StringComparison.Ordinal) then Some (url, None)
+                else
+                    match ctx.FrameResource url with
+                    | Some frameResource when isSameOrigin ctx frameResource.EffectiveUrl -> Some (frameResource.EffectiveUrl, Some frameResource.Dom)
+                    | _ -> None
 
 let rec private discard frame =
     frame.Closed <- true
@@ -204,6 +208,7 @@ let private crossOriginLocation (frame: FrameContext) =
             | "replace" -> replaceFn
             | "then" -> JsInterop.undefined ()
             | _ -> securityError ()
+        elif JsInterop.valueKind key = 9 then JsInterop.undefined ()
         else securityError ()))
     JsInterop.set handler "set" (JsInterop.export4 "set" 4 (fun _ _ _ key value _ ->
         if JsInterop.valueKind key = 5 && JsInterop.toString key = "href" then
@@ -384,6 +389,7 @@ let private traps () =
                 | "window" | "self" | "frames" | "parent" | "top" | "closed" | "opener" | "length" | "postMessage" | "focus" | "blur" | "close" | "location" ->
                     descriptor (getProperty frame target key frame.Proxy)
                 | _ -> securityError ()
+            elif JsInterop.valueKind key = 9 then JsInterop.undefined ()
             else securityError ()))
     JsInterop.set handler "ownKeys" (JsInterop.export1 "ownKeys" 1 (fun this _ target ->
         let frame = proxyHandler this

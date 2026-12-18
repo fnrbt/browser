@@ -29,32 +29,33 @@
     try {
         var page = 65536, max = 65536;
         check(!WebAssembly.validate(bytes(1, max + 1, true)), 'wasm32 declared maximum');
-        check(WebAssembly.validate(bytes(385, max, true)), 'validation does not allocate');
-        // Memory size is not a compile-time limit: an exported memory is a JS
-        // ArrayBuffer of the realm's heap budget (two 384-page backings), and
-        // over that budget instantiation is a RangeError that reserves nothing.
-        check(new WebAssembly.Module(bytes(385, max, true)) instanceof WebAssembly.Module, 'large initial exported memory compiles');
+        check(WebAssembly.validate(bytes(4096, max, true)), 'validation does not allocate');
+        // Memory size is not a compile-time limit: a single exported memory is
+        // capped at 4095 pages (268,435,455-byte ArrayBuffer) and the realm's
+        // linear budget is 6144 pages (384 MiB + 1024); over either limit
+        // instantiation is a RangeError that reserves nothing.
+        check(new WebAssembly.Module(bytes(4096, max, true)) instanceof WebAssembly.Module, 'large initial exported memory compiles');
         check(new WebAssembly.Module(bytes(5, max, false)) instanceof WebAssembly.Module, 'private memory compiles');
-        throws(RangeError, function () { instance(800, max); }, 'exported memory over the heap budget');
-        var m = instance(256, max), tail = new Uint8Array(m.buffer, page * 256 - 1, 1);
+        throws(RangeError, function () { instance(4096, max); }, 'single exported memory over ArrayBuffer cap');
+        var m = instance(1024, max), tail = new Uint8Array(m.buffer, page * 1024 - 1, 1);
         tail[0] = 253;
-        check(m.grow(52) === 256 && tail.byteLength === 0, 'decoder first grow detaches');
+        check(m.grow(512) === 1024 && tail.byteLength === 0, 'decoder first grow detaches');
         var v = new Uint8Array(m.buffer);
-        check(v[256 * page - 1] === 253 && v[308 * page - 1] === 0, 'preserved prefix and zero suffix');
-        v[308 * page - 1] = 251;
-        check(m.grow(62) === 308 && m.buffer.byteLength === 370 * page, 'decoder second grow');
-        check(new DataView(m.buffer).getUint8(308 * page - 1) === 251, 'word backing survives growth');
-        check(m.grow(14) === 370 && m.buffer.byteLength === 384 * page, 'effective maximum');
+        check(v[1024 * page - 1] === 253 && v[1536 * page - 1] === 0, 'preserved prefix and zero suffix');
+        v[1536 * page - 1] = 251;
+        check(m.grow(512) === 1536 && m.buffer.byteLength === 2048 * page, 'decoder second grow');
+        check(new DataView(m.buffer).getUint8(1536 * page - 1) === 251, 'word backing survives growth');
+        check(m.grow(2047) === 2048 && m.buffer.byteLength === 4095 * page, 'effective maximum');
         var unchanged = m.buffer;
-        throws(RangeError, function () { m.grow(1); }, 'declared maximum is not the implementation ceiling');
+        throws(RangeError, function () { m.grow(1); }, 'single exported memory ceiling is 4095 pages');
         throws(RangeError, function () { m.grow(4294967295); }, 'delta overflow');
         check(m.buffer === unchanged, 'failed grow keeps backing');
-        var other = instance(320, max), original = other.buffer;
+        var other = instance(2000, max), original = other.buffer;
         throws(RangeError, function () { other.grow(0); }, 'realm counts old and staged even for grow zero');
-        check(other.buffer === original && original.byteLength === 320 * page, 'staging failure leaves buffer live');
-        throws(RangeError, function () { instance(65, max); }, 'realm counts both live instances');
+        check(other.buffer === original && original.byteLength === 2000 * page, 'staging failure leaves buffer live');
+        throws(RangeError, function () { instance(50, max); }, 'realm counts both live instances');
         throws(WebAssembly.RuntimeError, function () { instance(1, max, true); }, 'data failure');
-        check(instance(64, max).buffer.byteLength === 64 * page, 'failed operations release reservations');
+        check(instance(49, max).buffer.byteLength === 49 * page, 'failed operations release reservations');
         result = 'WASM CAPACITY PASS';
     } catch (e) { result = 'WASM CAPACITY FAIL: ' + e; }
     document.title=result;document.getElementById('result').textContent=result;console.log(result);
