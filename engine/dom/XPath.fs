@@ -146,7 +146,7 @@ let private xSameNode (a: XNode) (b: XNode) : bool =
 
 // ---- Document-order comparison & deduplication -----------------------------------------------
 
-type private OrderContext() =
+let private makePathOf () : XNode -> int * int list =
     let siblingIndices = Dictionary<int, int>()
     let populatedParents = HashSet<int>()
     let attrIndices = Dictionary<int, Dictionary<string, int>>()
@@ -170,7 +170,7 @@ type private OrderContext() =
         else
             attrIndices.[owner.id]
 
-    member _.PathOf(xnode: XNode) : int * int list =
+    fun (xnode: XNode) ->
         match xnode with
         | DetachedAttr _ -> (-1, [ 0 ])
         | Attr (owner, q, _) ->
@@ -234,9 +234,9 @@ let private normalizeNodeSet (nodes: XNode list) : XNode list =
         if unique.Count <= 1 then
             unique |> Seq.toList
         else
-            let ctx = OrderContext()
+            let pathOf = makePathOf ()
             unique
-            |> Seq.map (fun n -> n, ctx.PathOf n)
+            |> Seq.map (fun n -> n, pathOf n)
             |> Seq.toList
             |> List.sortWith (fun (_, (ra, pa)) (_, (rb, pb)) ->
                 if ra <> rb then compare ra rb
@@ -534,7 +534,7 @@ let private tokenize (input: string) : Token array =
     tokens.Add TokEof
     tokens.ToArray()
 
-type private Parser(tokens: Token array) =
+let private parseTokens (tokens: Token array) : Expr =
     let mutable pos = 0
 
     let peek () = tokens.[pos]
@@ -764,10 +764,9 @@ type private Parser(tokens: Token array) =
 
     and parseExpr () : Expr = parseOr ()
 
-    member _.Parse() =
-        let expr = parseExpr ()
-        if peek () <> TokEof then syntaxError<unit> "Unexpected trailing tokens"
-        expr
+    let expr = parseExpr ()
+    if peek () <> TokEof then syntaxError<unit> "Unexpected trailing tokens"
+    expr
 
 // ---- Namespace resolution --------------------------------------------------------------------
 
@@ -830,12 +829,15 @@ type private XValue =
     | VNumber of float
     | VString of string
 
+let private isPosInf (n: float) = Double.IsInfinity n && n > 0.0
+let private isNegInf (n: float) = Double.IsInfinity n && n < 0.0
+
 let private xNumberToString (n: float) : string =
     if Double.IsNaN n then "NaN"
     elif n = 0.0 then "0"
-    elif Double.IsPositiveInfinity n then "Infinity"
-    elif Double.IsNegativeInfinity n then "-Infinity"
-    elif n = Math.Truncate n && Math.Abs n < 9007199254740992.0 then
+    elif isPosInf n then "Infinity"
+    elif isNegInf n then "-Infinity"
+    elif n = truncate n && abs n < 9007199254740992.0 then
         string (int64 n)
     else
         string n
@@ -867,7 +869,7 @@ let private xToBoolean (v: XValue) : bool =
 let private xRound (n: float) : float =
     if Double.IsNaN n || Double.IsInfinity n || n = 0.0 then n
     else
-        let r = Math.Floor(n + 0.5)
+        let r = floor (n + 0.5)
         if r = 0.0 && n < 0.0 then -0.0 else r
 
 // ---- XPath 1.0 Evaluator ---------------------------------------------------------------------
@@ -1252,7 +1254,7 @@ and private evalFunc (resolver: JsValue) (htmlDoc: bool) (ctx: EvalCtx) (pfx: st
         let startNum = xRound (xToNumber (evalArg 1))
         if Double.IsNaN startNum then VString ""
         elif args.Length = 2 then
-            let startIdx = if Double.IsNegativeInfinity startNum then 0 else int startNum - 1
+            let startIdx = if isNegInf startNum then 0 else int startNum - 1
             if startIdx >= s.Length then VString ""
             else VString (s.Substring(max 0 startIdx))
         else
@@ -1263,10 +1265,10 @@ and private evalFunc (resolver: JsValue) (htmlDoc: bool) (ctx: EvalCtx) (pfx: st
                 let endPos = startNum + lenNum
                 if Double.IsNaN endPos then VString ""
                 else
-                    let i0 = if Double.IsNegativeInfinity startPos then 0 else max 0 (int startPos - 1)
+                    let i0 = if isNegInf startPos then 0 else max 0 (int startPos - 1)
                     let i1 =
-                        if Double.IsPositiveInfinity endPos then s.Length
-                        elif Double.IsNegativeInfinity endPos then 0
+                        if isPosInf endPos then s.Length
+                        elif isNegInf endPos then 0
                         else min s.Length (max 0 (int endPos - 1))
                     if i1 <= i0 || i0 >= s.Length then VString ""
                     else VString (s.Substring(i0, i1 - i0))
@@ -1339,10 +1341,10 @@ and private evalFunc (resolver: JsValue) (htmlDoc: bool) (ctx: EvalCtx) (pfx: st
         | _ -> syntaxError<XValue> "'sum' expects a node-set"
     | "floor" ->
         need 1 1
-        VNumber (Math.Floor(xToNumber (evalArg 0)))
+        VNumber (floor (xToNumber (evalArg 0)))
     | "ceiling" ->
         need 1 1
-        VNumber (Math.Ceiling(xToNumber (evalArg 0)))
+        VNumber (ceil (xToNumber (evalArg 0)))
     | "round" ->
         need 1 1
         VNumber (xRound (xToNumber (evalArg 0)))
@@ -1388,7 +1390,7 @@ let private contextXNodeOf (value: JsValue) : XNode =
 
 let private compileExpression (exprStr: string) (resolver: JsValue) : XPathExpressionState =
     let tokens = tokenize exprStr
-    let ast = Parser(tokens).Parse()
+    let ast = parseTokens tokens
     validateExprNamespaces resolver ast
     { Ast = ast; Resolver = resolver }
 
