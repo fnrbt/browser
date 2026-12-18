@@ -5016,13 +5016,18 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     JsHeap.set vmOperations (JsHeap.nameLiteral "navigationPending")
         (JsHeap.functionValue navigationPending (JsHeap.nameLiteral "BrowserDom.navigationPending")) |> ignore
 
-    let locationPrototype =
-        JsObjectDef.defineDefault<ThinLocationBrand> []
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "toString") (JsHeap.nameLiteral "Location.toString") locationToString
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "assign") (JsHeap.nameLiteral "Location.assign") locationAssign
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "replace") (JsHeap.nameLiteral "Location.replace") locationReplace
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "reload") (JsHeap.nameLiteral "Location.reload") locationReload
-        |> JsObjectDef.value
+    let locationCtor (_thisArg: JsHeap.Value) =
+        JsHeap.throwValue (typeErrorValue (JsHeap.stringLiteral "Illegal constructor"))
+    let locationClass =
+        JsClass.defineClass<ThinLocationBrand, _> (JsHeap.nameLiteral "Location") locationCtor objectPrototype
+    let locationPrototype = locationClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    JsObjectDef.ofValue<ThinLocationBrand> locationPrototype
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "toString") (JsHeap.nameLiteral "Location.toString") locationToString
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "assign") (JsHeap.nameLiteral "Location.assign") locationAssign
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "replace") (JsHeap.nameLiteral "Location.replace") locationReplace
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "reload") (JsHeap.nameLiteral "Location.reload") locationReload
+    |> JsObjectDef.value
+    |> ignore
     let locationObj =
         JsObjectDef.ofValue<ThinLocationBrand> (JsHeap.newObjectWithPrototype locationPrototype)
         |> JsObjectDef.defineAccessor
@@ -5238,6 +5243,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     publishCtor (JsHeap.nameLiteral "SourceBuffer") (JsClass.classConstructor sourceBufferClass)
     publishCtor (JsHeap.nameLiteral "URL") (JsClass.classConstructor urlClass)
     publishCtor (JsHeap.nameLiteral "URLSearchParams") (JsClass.classConstructor urlSearchParamsClass)
+    publishCtor (JsHeap.nameLiteral "Location") (JsClass.classConstructor locationClass)
     publishCtor (JsHeap.nameLiteral "History") (JsClass.classConstructor historyClass)
     publishCtor (JsHeap.nameLiteral "CustomElementRegistry") (JsClass.classConstructor customElementRegistryClass)
     publishCtor (JsHeap.nameLiteral "MutationObserver") (JsClass.classConstructor mutationObserverClass)

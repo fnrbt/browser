@@ -117,8 +117,8 @@ let private matching (set: FaceSet) (families: string list) weight wantItalic te
                     yield value, face ]
 
 let private invalidate (doc: VmDocument.Document) =
-    VmDocument.invalidateResourceLayout doc
-    doc.InvalidationVersion <- doc.InvalidationVersion + 1
+    VmDocument.invalidateFontLayout doc
+    doc.FontVersion <- doc.FontVersion + 1
 
 let private setRegistration (doc: VmDocument.Document) (face: Face) (handle: int) adding =
     let weights = [face.WeightMin; face.WeightMax; 400; 700] |> List.distinct

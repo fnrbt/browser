@@ -515,7 +515,7 @@ module private DocumentRuntime =
         fonts.Generation <> genBefore
 
     let settleFonts doc =
-        if deliverFonts doc then VmDocument.invalidateResourceLayout doc
+        if deliverFonts doc then VmDocument.invalidateFontLayout doc
 
     /// Deliver the completions that have arrived into the document's store before layout or
     /// at a checkpoint. The store keys URLs as authored; resolve them against the base here.
@@ -537,12 +537,14 @@ module private DocumentRuntime =
                 bumpPaintEpoch ()
                 let neededIntrinsicSize = ResourceStore.pendingIntrinsicSize store url
                 if not fullLayoutClear && neededIntrinsicSize then
-                    match ResourceStore.intrinsicEvictionPaths store url with
-                    | Some paths ->
-                        match imagePaths with
-                        | Some ids -> for id in paths do ids.Add id |> ignore
-                        | None -> imagePaths <- Some paths
-                    | None -> fullLayoutClear <- true
+                    let pathsOpt = ResourceStore.intrinsicEvictionPaths store url
+                    if VmDocument.imageSettlementChangesLayout doc pathsOpt completion then
+                        match pathsOpt with
+                        | Some paths ->
+                            match imagePaths with
+                            | Some ids -> for id in paths do ids.Add id |> ignore
+                            | None -> imagePaths <- Some paths
+                        | None -> fullLayoutClear <- true
                 ResourceStore.deliverImage store url completion
             | None -> ()
         for url in store.Documents.Keys |> Seq.toList do
@@ -561,13 +563,19 @@ module private DocumentRuntime =
                     fullLayoutClear <- true
         let fontsDelivered = deliverFonts doc
         if fontsDelivered then bumpPaintEpoch ()
-        if fullLayoutClear || fontsDelivered then
+        if fullLayoutClear then
             VmDocument.invalidateResourceLayout doc
-            if fullLayoutClear then mark 12
+            mark 12
         else
+            let mutable fullFromImage = false
             match imagePaths with
-            | Some ids -> mark (if VmDocument.invalidateIntrinsicImageLayout doc ids then 11 else 12)
+            | Some ids ->
+                let selective = VmDocument.invalidateIntrinsicImageLayout doc ids
+                if not selective then fullFromImage <- true
+                mark (if selective then 11 else 12)
             | None -> ()
+            if fontsDelivered && not fullFromImage then
+                VmDocument.invalidateFontLayout doc
 
     let extent (root: IncrementalLayout.MLayoutBox) =
         let rec walk ax ay (box: IncrementalLayout.MLayoutBox) =
@@ -1907,8 +1915,9 @@ module private DocumentJs =
                 lifecycle doc (JsInterop.globalThis()) eventType false
         DocumentRuntime.mark 6
         let version = doc.InvalidationVersion
+        let fontVersion = doc.FontVersion
         microtaskCheckpoint doc
-        if version <> doc.InvalidationVersion then { result with LayoutDirty = true; PaintDirty = true }
+        if version <> doc.InvalidationVersion || fontVersion <> doc.FontVersion then { result with LayoutDirty = true; PaintDirty = true }
         elif selection <> doc.Selection || canvasVersion <> CanvasBacking.version doc.Canvases then
             { result with PaintDirty = true }
         else result

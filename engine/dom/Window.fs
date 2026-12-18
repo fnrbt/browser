@@ -254,6 +254,9 @@ let private sameOriginLocation (frame: FrameContext) =
             JsInterop.undefined ())
     JsInterop.set loc "replace" (nav "replace")
     JsInterop.set loc "assign" (nav "assign")
+    let locCtor = JsInterop.get w.Realm.Global "Location"
+    if JsInterop.isCallable locCtor then
+        Binding.setPrototype w.Realm loc (JsInterop.get locCtor "prototype")
     loc
 
 let private proxyHandler (handler: JsValue) = (JsInterop.tryShared<FrameContext> handler).Value

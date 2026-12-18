@@ -111,4 +111,5 @@ Generated/SVG.g.fs
 Generated/All.g.fs
 DedicatedWorker.fs
 FontLoading.fs
+XPath.fs
 Install.fs

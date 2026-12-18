@@ -15005,6 +15005,93 @@ let private testBatch66LayoutOptParity () =
                 flexSkipOk fixedStats.layoutsComputed pctPadStats.layoutsComputed flexSafetyOk matchCtxOk flattenOk
     )
 
+let private testBatch69SelectiveInvalidation () =
+    test "VmDocument: selective font and image settlement preserves cascades and skips invariant relayout" (fun () ->
+        let loadingHost : Browser.VmDocument.Host = {
+            dummyVmHost with
+                Fetch = fun _ -> Error "loading"
+        }
+        let html =
+            """<html><head><style>
+                body { margin: 0; }
+                #sized { width: 120px; height: 80px; }
+                #ratio { width: 100px; aspect-ratio: 2 / 1; }
+            </style></head><body>
+                <img id="sized" src="https://example.invalid/a.png">
+                <img id="ratio" src="https://example.invalid/b.png">
+                <img id="attrImg" width="90" height="45" src="https://example.invalid/c.png">
+                <img id="autoImg" src="https://example.invalid/d.png">
+            </body></html>"""
+        match Browser.VmDocument.create loadingHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            let rec findId (id: string) (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+                | _ -> n.children |> List.tryPick (findId id)
+            let sized = (findId "sized" doc.Root).Value
+            let ratio = (findId "ratio" doc.Root).Value
+            let attrImg = (findId "attrImg" doc.Root).Value
+            let autoImg = (findId "autoImg" doc.Root).Value
+            Browser.ResourceStore.install doc.Resources
+            ignore (Browser.VmDocument.layout doc 800.0 600.0)
+            let singleSet (id: int) =
+                let s = System.Collections.Generic.HashSet<int>()
+                s.Add id |> ignore
+                s
+            let bitmap = Browser.ResourceStore.Decoded { W = 640; H = 480; Pixels = null }
+            let sameFallback = Browser.ResourceStore.Decoded { W = 300; H = 150; Pixels = null }
+            let sizedChanges = Browser.VmDocument.imageSettlementChangesLayout doc (Some (singleSet sized.id)) bitmap
+            let ratioChanges = Browser.VmDocument.imageSettlementChangesLayout doc (Some (singleSet ratio.id)) bitmap
+            let attrChanges = Browser.VmDocument.imageSettlementChangesLayout doc (Some (singleSet attrImg.id)) bitmap
+            let autoPaths =
+                match Browser.ResourceStore.intrinsicEvictionPaths doc.Resources "https://example.invalid/d.png" with
+                | Some p -> p
+                | None -> singleSet autoImg.id
+            let autoChanges = Browser.VmDocument.imageSettlementChangesLayout doc (Some autoPaths) bitmap
+            let autoFallbackSameChanges = Browser.VmDocument.imageSettlementChangesLayout doc (Some autoPaths) sameFallback
+            let unknownChanges = Browser.VmDocument.imageSettlementChangesLayout doc None bitmap
+            Browser.ResourceStore.deliverImage doc.Resources "https://example.invalid/d.png" bitmap
+            ignore (Browser.VmDocument.invalidateIntrinsicImageLayout doc autoPaths)
+            let layoutAfter = Browser.VmDocument.layout doc 800.0 600.0
+            let autoDims =
+                let rec findBox (b: Browser.IncrementalLayout.MLayoutBox) =
+                    if b.nodeId = autoImg.id then Some (b.width, b.height, b.style.Width, b.style.Height, b.style.BoxModel.MaxWidth, b.style.BoxModel.MinWidth)
+                    else b.children |> List.tryPick findBox
+                findBox layoutAfter
+            let autoSettledSameChanges = Browser.VmDocument.imageSettlementChangesLayout doc (Some autoPaths) bitmap
+            let cacheCountBefore = Map.count doc.Cache
+            let cascadeCountBefore =
+                match doc.CachedCascades with
+                | Some (_, _, _, _, _, m) -> m.Count
+                | None -> 0
+            Browser.VmDocument.invalidateFontLayout doc
+            let cascadeCountAfter =
+                match doc.CachedCascades with
+                | Some (_, _, _, _, _, m) -> m.Count
+                | None -> 0
+            let cascadesKept = cascadeCountAfter = cascadeCountBefore && cascadeCountBefore > 0
+            let cacheKept = Map.count doc.Cache = cacheCountBefore && cacheCountBefore > 0
+            let layoutCleared = doc.Layout.IsNone && doc.StyleCache.IsNone
+            let passed =
+                not sizedChanges
+                && not ratioChanges
+                && not attrChanges
+                && autoChanges
+                && not autoFallbackSameChanges
+                && unknownChanges
+                && not autoSettledSameChanges
+                && cascadesKept
+                && cacheKept
+                && layoutCleared
+            passed, sprintf "sized=%b ratio=%b attr=%b auto=%b fbSame=%b unk=%b autoSame=%b(%A) cascades=%b(%d) cache=%b(%d) cleared=%b"
+                        sizedChanges ratioChanges attrChanges autoChanges autoFallbackSameChanges unknownChanges autoSettledSameChanges autoDims
+                        cascadesKept cascadeCountBefore cacheKept cacheCountBefore layoutCleared
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -15520,6 +15607,7 @@ let runAll () =
     testBatch52HostSpeedAndCompat()
     testBatch60WebFontAndOverflowWrap()
     testBatch66LayoutOptParity()
+    testBatch69SelectiveInvalidation()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

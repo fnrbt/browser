@@ -776,7 +776,7 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
                             let bw = ceil maxX + 1.0 - bx
                             let bh = ceil maxY + 1.0 - by
                             Some (rectPath bx by bw bh)
-                        | None -> None
+                        | _ -> None
                     if cmds.HasDynamic then
                         addDynamicNode parent (WrapMask (mask, boundsClip, finishBufferNodes cmds))
                     else

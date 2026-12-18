@@ -162,6 +162,7 @@ type Document = {
     /// eviction unsafe for this document, including later layouts that hit its cache.
     mutable SelectiveImageUnsafe: bool
     mutable InvalidationVersion: int
+    mutable FontVersion: int
     mutable LastStyleRead: StyleReadEntry option
     mutable TraceLayout: (string -> unit) option
     mutable ProfileSelectors: bool
@@ -400,6 +401,7 @@ let private failedWebFontHandles = HashSet<int>()
 /// A face still downloading is registered at a later call (refreshResources asks again while
 /// doc.PendingFonts); one that arrives drops the layout, laid out with the fallback face.
 let private registerFonts (doc: Document) sheet =
+    let mutable registeredAny = false
     for load in Cascade.webFontLoads Some (allFontFaces sheet) do
         if not (doc.RegisteredFonts.Contains load.Key) then
             if doc.PendingWebFonts.Contains load.Url && not (doc.WebFontFaces.ContainsKey load.Url) then
@@ -411,8 +413,7 @@ let private registerFonts (doc: Document) sheet =
                 | FontLoaded (handle, bytes) ->
                     doc.RegisteredFonts.Add load.Key |> ignore
                     if Fonts.registerWebFontAt doc.Fonts load.Rank load.Family load.Weight load.Italic handle bytes then
-                        clearLayoutCache doc
-                        doc.Layout <- None
+                        registeredAny <- true
                     elif failedWebFontHandles.Add handle then
                         let reason =
                             match doc.Fonts.Faces.TryGetValue handle with
@@ -420,6 +421,11 @@ let private registerFonts (doc: Document) sheet =
                             | _ -> "unknown parse failure"
                         eprintfn "[vm-document] webfont registration failed family=%s weight=%d italic=%b handle=%d bytes=%d url=%s: %s"
                             load.Family load.Weight load.Italic handle bytes.Length load.Url reason
+    if registeredAny then
+        if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "font"
+        doc.Layout <- None
+        doc.ClientBoxes <- None
+        doc.StyleCache <- None
 
 /// Retire completed native requests even if a stylesheet was detached during the download.
 let pollOutstandingWebFonts (doc: Document) =
@@ -1221,7 +1227,7 @@ let create (host: Host) url html : Result<Document, string> =
         LastScrollbarWidth = 0.0
         LastScrollbarBottom = 0.0
         LastStyleRead = None
-        Layout = None; InvalidationVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
+        Layout = None; InvalidationVersion = 0; FontVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
         HasScrollStateContainers = false; ScrollStateStuck = Map.empty
         PaintOrder = None
         TraceLayout = None; LastLayoutChange = "open"
@@ -1372,6 +1378,98 @@ let invalidateResourceLayout (doc: Document) =
     match doc.TraceLayout with Some trace -> trace ("evict resource entries=" + string doc.Cache.Count) | None -> ()
     doc.Layout <- None
     clearLayoutCache doc
+
+/// Font answers invalidate the current layout box tree and resolved StyleCache (for `ch`
+/// units) without wiping `doc.Cache`, `FlexMeasurements`, `FlexFinalMemo`, `ScrollbarProbe`,
+/// or `CachedCascades`: `IncrementalLayout` tracks `fontGeneration` + `fontMask` per cached
+/// entry and CSS cascade does not depend on loaded font bytes.
+let invalidateFontLayout (doc: Document) =
+    if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "font"
+    match doc.TraceLayout with Some trace -> trace ("evict font (selective) entries=" + string doc.Cache.Count) | None -> ()
+    doc.Layout <- None
+    doc.ClientBoxes <- None
+    doc.StyleCache <- None
+
+let private positiveAttrFloat (name: string) (attrs: Map<string, string>) =
+    match attrs.TryFind name with
+    | Some s ->
+        let trimmed = s.Trim()
+        if trimmed.EndsWith("%") then None
+        else
+            match System.Double.TryParse(trimmed, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+            | true, v when v > 0.0 -> Some v
+            | _ -> None
+    | None -> None
+
+let private boxSizeInvariantForImage (box: IncrementalLayout.MLayoutBox) (completion: ResourceStore.ImageCompletion) =
+    let s = box.style
+    if box.tag = "video" then
+        (s.Width.IsSome && s.Height.IsSome)
+        || ((s.Width.IsSome || s.Height.IsSome) && s.AspectRatio.IsSome)
+        || ((positiveAttrFloat "width" box.attrs).IsSome && (positiveAttrFloat "height" box.attrs).IsSome)
+    elif box.tag = "img" then
+        let hasWAttr = (positiveAttrFloat "width" box.attrs).IsSome
+        let hasHAttr = (positiveAttrFloat "height" box.attrs).IsSome
+        if s.Width.IsSome && s.Height.IsSome then true
+        elif (s.Width.IsSome || s.Height.IsSome) && s.AspectRatio.IsSome then true
+        elif s.Height.IsNone && hasWAttr && hasHAttr then true
+        else
+            let bm = s.BoxModel
+            let borderH = bm.Border.Left.Width + bm.Border.Right.Width
+            let borderV = bm.Border.Top.Width + bm.Border.Bottom.Width
+            let padH = bm.Padding.Left + bm.Padding.Right
+            let padV = bm.Padding.Top + bm.Padding.Bottom
+            let contentW = max 0.0 (box.width - padH - borderH)
+            let contentH = max 0.0 (box.height - padV - borderV)
+            let intrinsicOpt =
+                match completion with
+                | ResourceStore.Decoded bmp when bmp.W > 0 && bmp.H > 0 ->
+                    Some (float bmp.W, float bmp.H, true)
+                | ResourceStore.Undecoded (ct, text) when ResourceStore.isSvgResponse ct text ->
+                    match ResourceStore.svgIntrinsicSizeAndExplicit text with
+                    | Some (w, h), isExplicit when w > 0 && h > 0 -> Some (float w, float h, isExplicit)
+                    | _ -> None
+                | _ -> None
+            let density =
+                match box.attrs.TryFind ImageSource.densityAttr with
+                | Some t ->
+                    match System.Double.TryParse(t, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    | true, d when d > 0.0 -> d
+                    | _ -> 1.0
+                | None -> 1.0
+            match intrinsicOpt with
+            | None -> false
+            | Some (nw, nh, isExplicit) ->
+                let sw = nw / density
+                let sh = nh / density
+                if s.Width.IsSome && s.Height.IsNone then
+                    bm.MinHeight.IsNone && bm.MaxHeight.IsNone && abs (contentW * sh / sw - contentH) < 0.5
+                elif s.Width.IsNone && s.Height.IsSome then
+                    bm.MinWidth.IsNone && bm.MaxWidth.IsNone && abs (contentH * sw / sh - contentW) < 0.5
+                elif s.Width.IsNone && s.Height.IsNone && s.WidthKeyword.IsNone && s.HeightKeyword.IsNone && not hasWAttr && not hasHAttr then
+                    isExplicit && bm.MinWidth.IsNone && bm.MaxWidth.IsNone && bm.MinHeight.IsNone && bm.MaxHeight.IsNone
+                    && abs (sw - contentW) < 0.5 && abs (sh - contentH) < 0.5
+                else false
+    else false
+
+/// True when delivering `completion` for `pathsOpt` can change an already-laid-out element's box.
+/// When false, the caller only needs to mark paint dirty and skip layout/cascade invalidation.
+let imageSettlementChangesLayout (doc: Document) (pathsOpt: HashSet<int> option) (completion: ResourceStore.ImageCompletion) : bool =
+    match doc.Layout, pathsOpt with
+    | Some root, Some paths when paths.Count > 0 ->
+        let mutable foundTarget = false
+        let mutable canChange = false
+        let rec walk (b: IncrementalLayout.MLayoutBox) =
+            if not canChange then
+                if (b.tag = "img" || b.tag = "video") && paths.Contains b.nodeId then
+                    foundTarget <- true
+                    if not (boxSizeInvariantForImage b completion) then
+                        canChange <- true
+                for child in b.children do
+                    if not canChange then walk child
+        walk root
+        not foundTarget || canChange
+    | _ -> true
 
 /// A decoded intrinsic size invalidates every width of each ancestor cached at the sizing
 /// read. An unowned read or an actual hoisted-content/subgrid dependency keeps the old
@@ -2947,6 +3045,7 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
     ignore (ensureLayout "input" doc)
     layoutReady ()
     let invalidationVersion = doc.InvalidationVersion
+    let fontVersion = doc.FontVersion
     let mutable handled, layoutDirty, paintDirty = false, false, false
     let mutable hoveredLink = href (link doc.Hovered)
     let mutable navigate, scroll, clipboard = None, None, None
@@ -3313,7 +3412,7 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
             | Some n when domActivation -> ignore (dispatch n None "click" true true); handled <- true
             | Some n when dispatch n None "click" true true -> activate target; handled <- true
             | _ -> ()
-    if doc.InvalidationVersion <> invalidationVersion then
+    if doc.InvalidationVersion <> invalidationVersion || doc.FontVersion <> fontVersion then
         layoutDirty <- true
         paintDirty <- true
     // Fragment-only targets stay document-local in the interaction protocol.

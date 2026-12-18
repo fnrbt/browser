@@ -2651,6 +2651,7 @@ let private toStringTagInterfaces =
       "MediaQueryList"; "DOMRect"; "DOMRectReadOnly"
       "XMLHttpRequest"; "Headers"; "Request"; "Response"
       "Performance"; "Storage"; "Crypto"; "DOMException"; "DOMParser"; "ImageData"
+      "XPathEvaluator"; "XPathExpression"; "XPathResult"
       "MediaError"; "MediaSource"; "SourceBuffer"; "TreeWalker"
       "WebSocket"; "RTCPeerConnection"
       "ReadableStream"; "ReadableStreamDefaultController"; "ReadableStreamDefaultReader"
@@ -2770,4 +2771,5 @@ let install (ctx: VmDom.Context) navigationType =
     installLocks realm
     installAudioConstructor realm
     installElementCheckVisibility ctx realm
+    XPath.install ctx realm
     installToStringTags realm
