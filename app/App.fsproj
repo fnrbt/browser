@@ -49,6 +49,7 @@
     <Compile Include="src/EngineDocumentCoordinator.fs" />
     <Compile Include="src/EngineMeasurement.fs" />
     <Compile Include="src/BrowserApp.fs" />
+    <Compile Include="src/ClrCompat.fs" />
     <!-- DOM fixture tests (needs BrowserApp helpers) -->
     <Compile Include="src/Sim/DomFixtureTests.fs" />
     <!-- Chrome feature tests (needs BrowserApp types) -->

@@ -2095,7 +2095,7 @@ let private rootScrollbarGeometry (state: BrowserState) (tab: TabState) =
 let private closeContextMenu (state: BrowserState) =
     state.ContextMenu.Value <- None
 
-let private cullCommandsToViewport (viewX: float) (viewY: float) (viewW: float) (viewH: float)
+let internal cullCommandsToViewport (viewX: float) (viewY: float) (viewW: float) (viewH: float)
                                    (rootTransform: Matrix3x2) (commands: Cmd list) : Cmd list =
     let inline intersect (struct (ax, ay, bx, by)) (struct (cx, cy, dx, dy)) =
         struct (max ax cx, max ay cy, min bx dx, min by dy)
@@ -3653,6 +3653,17 @@ let run (argv: string array) longWasmTest coldWasm =
                 argv |> Array.tryFindIndex ((=) flag) |> Option.bind (fun i -> Array.tryItem (i + 1) argv)
             let dumpPath = argument "--dump-dom"
             dumpPath |> Option.iter dumpDom
+            // --dump-html <file>: post-JS serialized document HTML (for CLR fast-layout replay on SPA sites).
+            argument "--dump-html" |> Option.iter (fun path ->
+                match (getActiveTab state).VmDocument with
+                | Some owner ->
+                    let script =
+                        "(() => { const dt = document.doctype; const d = dt ? '<!DOCTYPE ' + dt.name + (dt.publicId ? ' PUBLIC \"' + dt.publicId + '\"' : '') + (dt.systemId ? ' \"' + dt.systemId + '\"' : '') + '>\\n' : ''; return d + (document.documentElement ? document.documentElement.outerHTML : ''); })()"
+                    let dump = owner.Enqueue((fun session -> session.EvaluateStringAsync script), ignore)
+                    waitFor dump
+                    IO.File.WriteAllText(path, dump.Result)
+                    printfn "Wrote HTML dump %s (%d chars)" path dump.Result.Length
+                | None -> eprintfn "[dump-html] no VM document")
 
             // Exercise the same focus traversal and handlers as a control client.
             match argument "--key" with
