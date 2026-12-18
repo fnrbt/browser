@@ -424,7 +424,7 @@ let private tokenize (input: string) : Token array =
                 else
                     let second = readNCName ()
                     if second = "" then syntaxError<string option * string * bool> "Expected local name after ':'"
-                    Some first, second, false
+                    else Some first, second, false
         else
             None, first, false
 
@@ -766,7 +766,7 @@ type private Parser(tokens: Token array) =
 
     member _.Parse() =
         let expr = parseExpr ()
-        if peek () <> TokEof then syntaxError<Expr> "Unexpected trailing tokens"
+        if peek () <> TokEof then syntaxError<unit> "Unexpected trailing tokens"
         expr
 
 // ---- Namespace resolution --------------------------------------------------------------------
@@ -1169,7 +1169,7 @@ and private evalSteps (resolver: JsValue) (htmlDoc: bool) (startNodes: XNode lis
     current
 
 and private evalFunc (resolver: JsValue) (htmlDoc: bool) (ctx: EvalCtx) (pfx: string option) (name: string) (args: Expr list) : XValue =
-    if pfx.IsSome then syntaxError<XValue> ("Unknown function '" + pfx.Value + ":" + name + "'")
+    if pfx.IsSome then syntaxError<unit> ("Unknown function '" + pfx.Value + ":" + name + "'")
     let need (minArgs: int) (maxArgs: int) =
         if args.Length < minArgs || args.Length > maxArgs then
             syntaxError<unit> ("Wrong number of arguments to '" + name + "'")
