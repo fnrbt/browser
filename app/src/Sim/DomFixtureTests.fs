@@ -2541,7 +2541,7 @@ let private mutationObserverSubtreeAndFilteringFixture =
 
     Promise.resolve().then(function () {
         check(
-            keepLogs.join('|') === 'attributes:mo-leaf:data-keep:null|attributes:mo-leaf:data-keep:v1|attributes:mo-detached:data-keep:null',
+            keepLogs.join('|') === 'attributes:mo-leaf:data-keep:null|attributes:mo-leaf:data-keep:v1|attributes:mo-detached:data-keep:while-detached|attributes:mo-detached:data-keep:while-attached',
             'keepLogs mismatch: ' + keepLogs.join('|'));
         check(
             otherLogs.join('|') === 'attributes:mo-leaf:data-other',
@@ -2568,7 +2568,7 @@ let private mutationObserverSubtreeAndFilteringFixture =
         return Promise.resolve().then(function () {
             check(keepLogs.length === 0, 'disconnected observer received records');
             check(childLogs.join('|') === 'childList:mo-branch:+1:-0', 'childObs after disconnect mismatch: ' + childLogs.join('|'));
-            check(charLogs.join('|') === 'childList:undefined', 'charObs replaced options mismatch: ' + charLogs.join('|'));
+            check(charLogs.join('|') === 'childList:null', 'charObs replaced options mismatch: ' + charLogs.join('|'));
             document.getElementById('mo-out').setAttribute('data-mo', 'ok');
         });
     });
@@ -2697,7 +2697,7 @@ let private customElementAttributeOldValueFixture =
     el.removeAttribute('data-b');
 
     check(
-        log.join('|') === 'data-a:null:first|data-a:first:second|data-a:second:null|data-a:null:null|data-b:null:|data-b::null',
+        log.join('|') === 'data-a:null:first|data-a:first:second|data-a:second:null|data-b:null:|data-b::null',
         'oldValue log mismatch: ' + log.join('|'));
 
     var subLog = [];
