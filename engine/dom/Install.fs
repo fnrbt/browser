@@ -286,6 +286,7 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
           ReactionStack = []; Backup = ResizeArray<DomNode>(); BackupQueued = false; BackupTask = JsInterop.undefined ()
           Version = 0; Prototypes = []; CollectionTraps = JsInterop.undefined ()
           CssRuleListTraps = JsInterop.undefined ()
+          StyleSheetListTraps = JsInterop.undefined ()
           AdoptedSheetTraps = JsInterop.undefined ()
           CollectionKey = Binding.callWith symbolCtor (JsInterop.undefined ()) [ JsInterop.ofString "collection" ]
           Failed = failedMarker; ReportAndFail = reportAndFail
