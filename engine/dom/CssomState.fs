@@ -382,7 +382,9 @@ let splitStyleRuleSource (source: string) : string * string =
         source.Trim(), ""
     else
         let selector = source.Substring(0, openBrace).Trim()
-        let closeBrace = source.LastIndexOf('}')
+        let mutable closeBrace = len - 1
+        while closeBrace > openBrace && source.[closeBrace] <> '}' do
+            closeBrace <- closeBrace - 1
         let body =
             if closeBrace > openBrace then source.Substring(openBrace + 1, closeBrace - openBrace - 1)
             else source.Substring(openBrace + 1)
@@ -397,7 +399,7 @@ let private camelToCssProperty (name: string) =
     if name = "cssFloat" then "float"
     elif name.StartsWith("--", System.StringComparison.Ordinal) then name
     else
-        let sb = System.Text.StringBuilder(name.Length + 4)
+        let sb = System.Text.StringBuilder()
         for i in 0 .. name.Length - 1 do
             let c = name.[i]
             if c >= 'A' && c <= 'Z' then
