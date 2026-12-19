@@ -217,6 +217,7 @@ type Document = {
     mutable StyleKeys: (int * string * bool * string option) list
     mutable StyleEntries: (int * string * bool * string option * bool * CssParser.StyleSheet) list
     mutable FrameSources: string list
+    StylePreloads: ResizeArray<int * string>
     LifecycleEvents: ResizeArray<LifecycleEvent>
     ResourceEvents: ResizeArray<LifecycleEvent>
     mutable ResumeParser: bool
@@ -708,6 +709,7 @@ let private discoverResources (doc: Document) baseUrl =
     let mutable refresh = None
     let styles = ResizeArray<int * string * bool * string option>()
     let frames = ResizeArray<string>()
+    doc.StylePreloads.Clear()
     let rec walk (node: DomNode) =
         match node.kind with
         | ElementNode ("template", _, _, _) -> ()
@@ -720,12 +722,17 @@ let private discoverResources (doc: Document) baseUrl =
                 | None -> ()
             if tag = "link" then
                 let rel = Map.tryFind "rel" attrs |> Option.defaultValue ""
-                if rel.Split([| ' '; '\t'; '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
-                   |> Array.exists (fun part -> part.Equals("stylesheet", System.StringComparison.OrdinalIgnoreCase)) then
+                let tokens = rel.Split([| ' '; '\t'; '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
+                if tokens |> Array.exists (fun part -> part.Equals("stylesheet", System.StringComparison.OrdinalIgnoreCase)) then
                     if not (Map.containsKey "disabled" attrs) then
                         match Map.tryFind "href" attrs with
                         | Some href -> styles.Add(node.id, href, true, Map.tryFind "media" attrs)
                         | None -> ()
+                elif tokens |> Array.exists (fun part -> part.Equals("preload", System.StringComparison.OrdinalIgnoreCase)) then
+                    match Map.tryFind "as" attrs, Map.tryFind "href" attrs with
+                    | Some kind, Some href when href <> "" && kind.Equals("style", System.StringComparison.OrdinalIgnoreCase) ->
+                        doc.StylePreloads.Add(node.id, href)
+                    | _ -> ()
             if tag = "meta" && refresh.IsNone &&
                (Map.tryFind "http-equiv" attrs |> Option.defaultValue "").Equals("refresh", System.StringComparison.OrdinalIgnoreCase) then
                 match Map.tryFind "content" attrs with
@@ -1047,31 +1054,16 @@ let private refreshResourcesCore (doc: Document) =
         if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "stylesheet"
     let mutable preloadPending = false
     if doc.ResourcesDirty || baseChanged || doc.PendingStyles then
-        let rec pollPreloadStyles (node: DomNode) =
-            match node.kind with
-            | ElementNode ("template", _, _, _) -> ()
-            | ElementNode (tag, attrs, _, _) ->
-                if tag = "link" then
-                    let rel = Map.tryFind "rel" attrs |> Option.defaultValue ""
-                    let tokens = rel.Split([| ' '; '\t'; '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
-                    let isPreload = tokens |> Array.exists (fun p -> p.Equals("preload", System.StringComparison.OrdinalIgnoreCase))
-                    let isStylesheet = tokens |> Array.exists (fun p -> p.Equals("stylesheet", System.StringComparison.OrdinalIgnoreCase))
-                    let asVal = Map.tryFind "as" attrs |> Option.defaultValue ""
-                    if isPreload && not isStylesheet && asVal.Equals("style", System.StringComparison.OrdinalIgnoreCase) then
-                        match Map.tryFind "href" attrs with
-                        | Some href when href <> "" ->
-                            let url = doc.Host.Resolve baseUrl href
-                            match doc.SettledStyleLinks.TryGetValue (-node.id) with
-                            | true, prev when prev = url -> ()
-                            | _ ->
-                                match fetchCached doc.StyleSources doc.Host url with
-                                | Ok _ -> settleLink (-node.id) node.id url true
-                                | Error "loading" -> preloadPending <- true
-                                | Error _ -> settleLink (-node.id) node.id url false
-                        | _ -> ()
-                for child in node.children do pollPreloadStyles child
-            | _ -> ()
-        pollPreloadStyles doc.DocumentNode
+        // Keep stylesheet events ahead of preloads, without a second DOM walk.
+        for id, href in doc.StylePreloads do
+            let url = doc.Host.Resolve baseUrl href
+            match doc.SettledStyleLinks.TryGetValue (-id) with
+            | true, prev when prev = url -> ()
+            | _ ->
+                match fetchCached doc.StyleSources doc.Host url with
+                | Ok _ -> settleLink (-id) id url true
+                | Error "loading" -> preloadPending <- true
+                | Error _ -> settleLink (-id) id url false
     if keysChanged || baseChanged || doc.PendingStyles || doc.ResourcesDirty then
         doc.PendingStyles <- pendingStyles || preloadPending
     // Layout and JS share authored resource keys; switch their base before either can read them.
@@ -1254,7 +1246,8 @@ let create (host: Host) url html : Result<Document, string> =
         SeenScripts = HashSet(); ScriptStates = Dictionary(); ScriptSources = Dictionary(); StyleSources = Dictionary(); SettledStyleLinks = Dictionary()
         ImportMap = ImportMap.empty; ImportMapErrors = ResizeArray(); ResolvedModules = ResizeArray()
         IframeDescendants = Dictionary(); RegisteredFonts = HashSet()
-        StyleKeys = []; StyleEntries = []; FrameSources = []; LifecycleEvents = ResizeArray(); ResourceEvents = ResizeArray()
+        StyleKeys = []; StyleEntries = []; FrameSources = []; StylePreloads = ResizeArray()
+        LifecycleEvents = ResizeArray(); ResourceEvents = ResizeArray()
         ResumeParser = false; DomContentLoaded = false
         PendingImages = []; PendingImageIds = HashSet(); PendingMedia = []
         PendingAutoplay = []

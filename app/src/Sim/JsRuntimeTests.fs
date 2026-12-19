@@ -2156,6 +2156,14 @@ let runAll () =
         "'use strict'; function A(){} A.prototype.run=function(v){ return 'A:' + v; }; function B(){} B.prototype.run=function(v){ return 'B:' + v; }; var F=[A,B]; for (let P of F) { let Z = P.prototype.run; P.prototype.run = function(v) { return Z.call(this, v) + '!'; }; } [new A().run('1'), new B().run('2')].join('|')"
         "A:1!|B:2!"
 
+    testStrictBaselineV4DeferredBodies "deferred v4 try loop captures stable values but shares mutable bindings"
+        "'use strict'; function collect(){var fs=[],i=0;let total=0;while(i<3)try{let n=++i;fs.push(()=>{total+=n;return total})}catch(e){throw e}return fs} collect().map(f=>f()).join(':')"
+        "1:3:6"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 catch writes remain visible to sibling closures"
+        "'use strict'; let read,write; do{try{throw 1}catch(e){let n=2;read=()=>e+n;write=()=>{e=3;n=4}}}while(false);write();String(read())"
+        "7"
+
     testStrictBaselineV4DeferredBodies "deferred v4 outer let mutation in loop deferred closure"
         "'use strict'; let z = 0; const fns = []; for (let i of [1, 2, 3]) { fns.push(function() { z += i; }); } fns.forEach(function(fn) { fn(); }); String(z)"
         "6"
