@@ -3060,20 +3060,35 @@ let private fragmentPosition (doc: Document) (target: DomNode) =
 let private focusScrollTarget (doc: Document) (target: DomNode) : float option =
     if doc.ViewHeight <= 0.0 then None
     else
-        let mutable found = None
-        let rec walk ax ay isFixed (box: IncrementalLayout.MLayoutBox) =
-            let fixedHere = isFixed || box.style.Position = Style.Fixed
-            let x, y = ax + box.x, ay + box.y
-            if found.IsNone && box.nodeId = target.id then found <- Some (y, box.height, fixedHere)
-            for child in box.children do walk x y fixedHere child
-        match doc.Layout with Some root -> walk 0.0 0.0 false root | None -> ()
-        match found with
-        | Some (_, _, true) -> None
-        | Some (y, h, false) when y < doc.ScrollY || y + h > doc.ScrollY + doc.ViewHeight ->
-            // Match Chromium's ScrollRectToVisible centering for offscreen focus targets.
-            let centered = y + h * 0.5 - doc.ViewHeight * 0.5
-            Some (max 0.0 centered)
-        | _ -> None
+        match doc.Layout with
+        | None -> None
+        | Some root ->
+            let mutable isFixed = false
+            let mutable cur = Some target
+            while cur.IsSome && not isFixed do
+                let n = cur.Value
+                match Map.tryFind n.id doc.Cache with
+                | Some entry when entry.box.style.Position = Style.Fixed -> isFixed <- true
+                | _ -> ()
+                cur <- n.parent
+            if isFixed then None
+            else
+                // Flattened display:inline elements have no own box in doc.Layout; reuse fragmentsFor
+                // (same viewport-relative bounds as getBoundingClientRect) and convert to document Y.
+                let index = clientBoxes doc root
+                match fragmentsFor doc index target with
+                | true, entry ->
+                    let b = entry.Bounds
+                    if b.width <= 0.0 && b.height <= 0.0 then None
+                    else
+                        let y = b.y + doc.ScrollY
+                        let h = b.height
+                        if y < doc.ScrollY || y + h > doc.ScrollY + doc.ViewHeight then
+                            // Match Chromium's ScrollRectToVisible centering for offscreen focus targets.
+                            let centered = y + h * 0.5 - doc.ViewHeight * 0.5
+                            Some (max 0.0 centered)
+                        else None
+                | _ -> None
 
 /// Follows a link's href: a fragment scrolls (and becomes the URL's fragment), anything else is
 /// a navigation. What it asks of the host: the URL to navigate to, the position to scroll to.
