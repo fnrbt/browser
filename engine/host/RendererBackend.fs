@@ -1120,10 +1120,12 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
         | DrawBoxShadow(x, y, w, h, offsetX, offsetY, blur, spread, color, inset, radius) ->
             let c = applyOpacity state.Opacity (toColor color)
             let cr = radius |> Option.map (fun r -> r * 1.0<R.px>)
-            let shadowCmd = Rbt.Renderer.Cmd.BoxShadow(R.rect x y w h, offsetX, offsetY, int blur, spread * 1.0<R.px>, c, inset, cr)
+            // CSS blur-radius is 2*sigma; Raster/GL 3-pass boxBlur has sigma ~ r + 0.5.
+            let rBlur = if blur <= 0.0 then 0 else max 1 (int (blur * 0.5))
+            let shadowCmd = Rbt.Renderer.Cmd.BoxShadow(R.rect x y w h, offsetX, offsetY, rBlur, spread * 1.0<R.px>, c, inset, cr)
             if not inset && w > 0.0 && h > 0.0 then
                 let clampR (r: float) (bw: float) (bh: float) = max 0.0 (min r (min bw bh / 2.0))
-                let pad = abs offsetX + abs offsetY + max 0.0 blur * 3.0 + max 0.0 spread + 8.0
+                let pad = abs offsetX + abs offsetY + float rBlur * 3.0 + max 0.0 spread + 8.0
                 let outer = rectPath (x - pad) (y - pad) (w + 2.0 * pad) (h + 2.0 * pad)
                 let inner = gradientFillPath x y w h (radius |> Option.map (fun r -> clampR r w h))
                 emit (Rbt.Renderer.Cmd.Clip(outer, R.NonZero, [ Rbt.Renderer.Cmd.Clip(outer @ inner, R.EvenOdd, [ shadowCmd ]) ]))
