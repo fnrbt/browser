@@ -2024,6 +2024,7 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
                 else
                     Browser.DomImpl.Element.removeAttribute ctx node "hidden"))
     | _ -> ()
+    reflectString "HTMLElement" "title" "title"
     reflectUrl "HTMLBaseElement" "href" "href" false
     reflectString "HTMLBaseElement" "target" "target"
     reflectString "HTMLMetaElement" "name" "name"

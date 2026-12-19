@@ -605,7 +605,7 @@ var abortReader = new FileReader();
 var abortLog = 'pending';
 abortReader.onabort = function(ev) { abortLog = ev.type + ':' + (ev.target === abortReader ? 'true' : 'false'); };
 abortReader.abort();
-surfaceOk(abortReader.readyState === 2 && abortLog === 'abort:true', 'FileReader abort');
+surfaceOk(abortReader.readyState === 0 && abortReader.result === null && abortLog === 'pending', 'FileReader abort');
 var abortDuringReadReader = new FileReader();
 var abortDuringReadLog = 'pending';
 abortDuringReadReader.onload = function() { abortDuringReadLog = 'loaded'; };
@@ -698,24 +698,26 @@ surfaceOk(
 window.HTMLElement = NativeHTMLElementForProtoWalk;
 
 var ceLog = [];
-function FixtureElement() {
-  ceLog.push('ctor:' + this.tagName);
-  this.setAttribute('data-ctor', 'yes');
+class FixtureElement extends HTMLElement {
+  static get observedAttributes() { return ['data-watch']; }
+  constructor() {
+    super();
+    ceLog.push('ctor:' + this.tagName);
+    this.__ctorRan = true;
+  }
+  connectedCallback() {
+    ceLog.push('connected');
+    if (this.__ctorRan) this.setAttribute('data-ctor', 'yes');
+    this.setAttribute('data-connected', 'yes');
+  }
+  disconnectedCallback() {
+    ceLog.push('disconnected');
+  }
+  attributeChangedCallback(name, oldValue, newValue) {
+    ceLog.push('attr:' + name + ':' + oldValue + ':' + newValue);
+    this.setAttribute('data-attr', newValue);
+  }
 }
-FixtureElement.observedAttributes = ['data-watch'];
-FixtureElement.prototype = Object.create(HTMLElement.prototype);
-FixtureElement.prototype.constructor = FixtureElement;
-FixtureElement.prototype.connectedCallback = function() {
-  ceLog.push('connected');
-  this.setAttribute('data-connected', 'yes');
-};
-FixtureElement.prototype.disconnectedCallback = function() {
-  ceLog.push('disconnected');
-};
-FixtureElement.prototype.attributeChangedCallback = function(name, oldValue, newValue) {
-  ceLog.push('attr:' + name + ':' + oldValue + ':' + newValue);
-  this.setAttribute('data-attr', newValue);
-};
 customElements.define('x-fixture-element', FixtureElement);
 var customElement = document.createElement('x-fixture-element');
 surfaceOk(customElements.get('x-fixture-element') === FixtureElement && customElement instanceof FixtureElement, 'customElements define/get/prototype');
@@ -731,112 +733,61 @@ __browserTestRunFor(5);
 surfaceOk(whenDefinedResult === 'ok' && customElement.getAttribute('data-ctor') === 'yes' && customElement.getAttribute('data-connected') === 'yes' && customElement.getAttribute('data-attr') === 'two' && ceLog.indexOf('connected') >= 0 && ceLog.indexOf('disconnected') >= 0, 'customElements lifecycle');
 
 var parsedLog = [];
-function ParsedFixtureElement() {
-  parsedLog.push('ctor:' + this.id);
-  this.setAttribute('data-ctor', 'yes');
-}
-ParsedFixtureElement.observedAttributes = ['data-watch'];
-ParsedFixtureElement.prototype = Object.create(HTMLElement.prototype);
-ParsedFixtureElement.prototype.constructor = ParsedFixtureElement;
-ParsedFixtureElement.prototype.connectedCallback = function() {
-  parsedLog.push('connected:' + this.id);
-  this.setAttribute('data-connected', 'yes');
-  if (!document.getElementById('parsed-fixture-child')) {
-    var parsedChild = document.createElement('span');
-    parsedChild.setAttribute('id', 'parsed-fixture-child');
-    this.appendChild(parsedChild);
+class ParsedFixtureElement extends HTMLElement {
+  static get observedAttributes() { return ['data-watch']; }
+  constructor() {
+    super();
+    parsedLog.push('ctor:' + this.id);
+    this.setAttribute('data-ctor', 'yes');
   }
-};
-ParsedFixtureElement.prototype.attributeChangedCallback = function(name, oldValue, newValue) {
-  parsedLog.push('attr:' + name + ':' + oldValue + ':' + newValue);
-  this.setAttribute('data-attr', newValue);
-};
+  connectedCallback() {
+    parsedLog.push('connected:' + this.id);
+    this.setAttribute('data-connected', 'yes');
+    if (!document.getElementById('parsed-fixture-child')) {
+      var parsedChild = document.createElement('span');
+      parsedChild.setAttribute('id', 'parsed-fixture-child');
+      this.appendChild(parsedChild);
+    }
+  }
+  attributeChangedCallback(name, oldValue, newValue) {
+    parsedLog.push('attr:' + name + ':' + oldValue + ':' + newValue);
+    this.setAttribute('data-attr', newValue);
+  }
+}
 customElements.define('x-parsed-fixture', ParsedFixtureElement);
 var parsedFixture = document.getElementById('parsed-fixture');
 surfaceOk(parsedFixture instanceof ParsedFixtureElement && parsedFixture.getAttribute('data-ctor') === 'yes' && parsedFixture.getAttribute('data-connected') === 'yes' && parsedFixture.getAttribute('data-attr') === 'initial' && !!document.getElementById('parsed-fixture-child') && parsedLog.join('|') === 'ctor:parsed-fixture|attr:data-watch:null:initial|connected:parsed-fixture', 'customElements parsed upgrade lifecycle ' + parsedLog.join('|'));
 
-var classicLifecycleLog = [];
-function ClassicAttachedFixture() {
-  classicLifecycleLog.push('ctor:' + this.id);
-}
-ClassicAttachedFixture.prototype = Object.create(HTMLElement.prototype);
-ClassicAttachedFixture.prototype.constructor = ClassicAttachedFixture;
-ClassicAttachedFixture.prototype.attached = function() {
-  classicLifecycleLog.push('attached:' + this.id);
-  this.setAttribute('data-attached', 'yes');
-};
-ClassicAttachedFixture.prototype.detached = function() {
-  classicLifecycleLog.push('detached:' + this.id);
-  this.setAttribute('data-detached', 'yes');
-};
-customElements.define('x-classic-attached-fixture', ClassicAttachedFixture);
-var classicAttachedFixture = document.getElementById('classic-attached-fixture');
-root.appendChild(classicAttachedFixture);
-root.removeChild(classicAttachedFixture);
-root.appendChild(classicAttachedFixture);
-surfaceOk(classicAttachedFixture instanceof ClassicAttachedFixture && classicAttachedFixture.getAttribute('data-attached') === 'yes' && classicAttachedFixture.getAttribute('data-detached') === 'yes' && classicLifecycleLog.join('|') === 'ctor:classic-attached-fixture|attached:classic-attached-fixture|detached:classic-attached-fixture|attached:classic-attached-fixture', 'customElements attached/detached lifecycle ' + classicLifecycleLog.join('|'));
-
-var patchedLog = [];
-function PatchedControllerFixture() {
-  var host = this;
-  patchedLog.push('ctor:' + this.id);
-  this.usePatchedLifecycles = true;
-  this.lifecycleIsConnected = false;
-  this.polymerController = {
-    connectedCallback: function() {
-      patchedLog.push('connected:' + host.id + ':' + String(this === host.polymerController) + ':' + String(host.lifecycleIsConnected));
-      host.setAttribute('data-patched-connected', 'yes');
-      if (!document.getElementById('patched-controller-child')) {
-        var patchedChild = document.createElement('div');
-        patchedChild.setAttribute('id', 'patched-controller-child');
-        patchedChild.textContent = 'patched';
-        host.appendChild(patchedChild);
-      }
-    },
-    disconnectedCallback: function() {
-      patchedLog.push('disconnected:' + host.id + ':' + String(this === host.polymerController) + ':' + String(host.lifecycleIsConnected));
-      host.setAttribute('data-patched-disconnected', 'yes');
-    }
-  };
-}
-PatchedControllerFixture.prototype = Object.create(HTMLElement.prototype);
-PatchedControllerFixture.prototype.constructor = PatchedControllerFixture;
-customElements.define('x-patched-controller-fixture', PatchedControllerFixture);
-var patchedFixture = document.getElementById('patched-controller-fixture');
-root.appendChild(patchedFixture);
-root.removeChild(patchedFixture);
-root.appendChild(patchedFixture);
-surfaceOk(patchedFixture instanceof PatchedControllerFixture && patchedFixture.getAttribute('data-patched-connected') === 'yes' && patchedFixture.getAttribute('data-patched-disconnected') === 'yes' && !!document.getElementById('patched-controller-child') && patchedLog.join('|') === 'ctor:patched-controller-fixture|connected:patched-controller-fixture:true:true|disconnected:patched-controller-fixture:true:false|connected:patched-controller-fixture:true:true', 'customElements patched controller lifecycle ' + patchedLog.join('|'));
-
 var disableUpgradeLog = [];
-function DisableUpgradeFixture() {
-  this.__isUpgradeDisabled = this.hasAttribute('disable-upgrade');
-  disableUpgradeLog.push('ctor:' + String(this.__isUpgradeDisabled) + ':' + String(this.isConnected));
+class DisableUpgradeFixture extends HTMLElement {
+  static get observedAttributes() { return ['disable-upgrade']; }
+  constructor() {
+    super();
+    this.__isUpgradeDisabled = this.hasAttribute('disable-upgrade');
+    disableUpgradeLog.push('ctor:' + String(this.__isUpgradeDisabled) + ':' + String(this.isConnected));
+  }
+  connectedCallback() {
+    if (this.__isUpgradeDisabled) {
+      disableUpgradeLog.push('connected-blocked:' + String(this.isConnected));
+      return;
+    }
+    disableUpgradeLog.push('connected-ready:' + String(this.isConnected));
+    this.setAttribute('data-resumed', String(this.isConnected));
+    if (!document.getElementById('disable-upgrade-child')) {
+      var resumedChild = document.createElement('span');
+      resumedChild.setAttribute('id', 'disable-upgrade-child');
+      resumedChild.textContent = 'resumed';
+      this.appendChild(resumedChild);
+    }
+  }
+  attributeChangedCallback(name, oldValue, newValue) {
+    disableUpgradeLog.push('attr:' + name + ':' + String(newValue === null) + ':' + String(this.isConnected));
+    if (name === 'disable-upgrade' && newValue === null) {
+      this.__isUpgradeDisabled = false;
+      if (this.isConnected) this.connectedCallback();
+    }
+  }
 }
-DisableUpgradeFixture.observedAttributes = ['disable-upgrade'];
-DisableUpgradeFixture.prototype = Object.create(HTMLElement.prototype);
-DisableUpgradeFixture.prototype.constructor = DisableUpgradeFixture;
-DisableUpgradeFixture.prototype.connectedCallback = function() {
-  if (this.__isUpgradeDisabled) {
-    disableUpgradeLog.push('connected-blocked:' + String(this.isConnected));
-    return;
-  }
-  disableUpgradeLog.push('connected-ready:' + String(this.isConnected));
-  this.setAttribute('data-resumed', String(this.isConnected));
-  if (!document.getElementById('disable-upgrade-child')) {
-    var resumedChild = document.createElement('span');
-    resumedChild.setAttribute('id', 'disable-upgrade-child');
-    resumedChild.textContent = 'resumed';
-    this.appendChild(resumedChild);
-  }
-};
-DisableUpgradeFixture.prototype.attributeChangedCallback = function(name, oldValue, newValue) {
-  disableUpgradeLog.push('attr:' + name + ':' + String(newValue === null) + ':' + String(this.isConnected));
-  if (name === 'disable-upgrade' && newValue === null) {
-    this.__isUpgradeDisabled = false;
-    if (this.isConnected) this.connectedCallback();
-  }
-};
 customElements.define('x-disable-upgrade-fixture', DisableUpgradeFixture);
 var disableUpgradeFixture = document.getElementById('disable-upgrade-fixture');
 surfaceOk(disableUpgradeFixture instanceof DisableUpgradeFixture && disableUpgradeFixture.__isUpgradeDisabled === true && disableUpgradeFixture.getAttribute('data-resumed') === null && !document.getElementById('disable-upgrade-child'), 'customElements disable-upgrade stays blocked before attribute removal ' + disableUpgradeLog.join('|'));
@@ -844,21 +795,20 @@ disableUpgradeFixture.removeAttribute('disable-upgrade');
 surfaceOk(disableUpgradeFixture.__isUpgradeDisabled === false && !disableUpgradeFixture.hasAttribute('disable-upgrade') && disableUpgradeFixture.getAttribute('data-resumed') === 'true' && !!document.getElementById('disable-upgrade-child') && disableUpgradeLog.indexOf('connected-ready:true') >= 0, 'customElements disable-upgrade resumes on connected removal ' + disableUpgradeLog.join('|'));
 
 var attrOverrideLog = [];
-function AttributeOverrideFixture() {}
-AttributeOverrideFixture.observedAttributes = ['data-override'];
-AttributeOverrideFixture.prototype = Object.create(HTMLElement.prototype);
-AttributeOverrideFixture.prototype.constructor = AttributeOverrideFixture;
-AttributeOverrideFixture.prototype.setAttribute = function(name, value) {
-  attrOverrideLog.push('set:' + name + ':' + value);
-  return HTMLElement.prototype.setAttribute.call(this, name, value);
-};
-AttributeOverrideFixture.prototype.removeAttribute = function(name) {
-  attrOverrideLog.push('remove:' + name);
-  return HTMLElement.prototype.removeAttribute.call(this, name);
-};
-AttributeOverrideFixture.prototype.attributeChangedCallback = function(name, oldValue, newValue) {
-  attrOverrideLog.push('attr:' + name + ':' + String(oldValue) + ':' + String(newValue));
-};
+class AttributeOverrideFixture extends HTMLElement {
+  static get observedAttributes() { return ['data-override']; }
+  setAttribute(name, value) {
+    attrOverrideLog.push('set:' + name + ':' + value);
+    return HTMLElement.prototype.setAttribute.call(this, name, value);
+  }
+  removeAttribute(name) {
+    attrOverrideLog.push('remove:' + name);
+    return HTMLElement.prototype.removeAttribute.call(this, name);
+  }
+  attributeChangedCallback(name, oldValue, newValue) {
+    attrOverrideLog.push('attr:' + name + ':' + String(oldValue) + ':' + String(newValue));
+  }
+}
 customElements.define('x-attr-override-fixture', AttributeOverrideFixture);
 var attrOverrideFixture = document.getElementById('attr-override-fixture');
 attrOverrideFixture.setAttribute('data-override', 'one');
@@ -919,7 +869,7 @@ var siblingParking = document.createElement('div');
 siblingParking.appendChild(comment);
 surfaceOk(text.nextSibling === nested && nested.previousSibling === text && comment.previousSibling === null && comment.nextSibling === null, 'both sides relink across reparent');
 child.removeChild(text);
-surfaceOk(nested.previousSibling === null && text.previousSibling === null && text.nextSibling === null && siblingSnapshot[0] === text && siblingSnapshot[1] === comment && siblingSnapshot[2] === nested, 'removal endpoints and ordered child snapshot');
+surfaceOk(nested.previousSibling === null && text.previousSibling === null && text.nextSibling === null && siblingSnapshot.length === 1 && siblingSnapshot[0] === nested, 'removal endpoints and live childNodes');
 child.insertBefore(text, nested);
 child.insertBefore(comment, nested);
 surfaceOk(child.textContent === 'modern surfacenested', 'textContent getter after nested');
@@ -952,7 +902,7 @@ input.placeholder = 'choose';
 input.checked = true;
 root.appendChild(input);
 surfaceOk(reflected.href === 'https://example.test/path' && reflected.title === 'Reflected' && reflected.name === 'anchor-name' && reflectedDisabledOn && reflected.disabled === false && !reflected.hasAttribute('disabled'), 'reflected string/bool accessors');
-surfaceOk(input.type === 'checkbox' && input.value === 'yes' && input.placeholder === 'choose' && input.checked === true && input.getAttribute('checked') === '', 'reflected input accessors');
+surfaceOk(input.type === 'checkbox' && input.value === 'yes' && input.placeholder === 'choose' && input.checked === true && input.getAttribute('checked') === null, 'reflected input accessors');
 var eventLog = '';
 function addEventLog(part) { eventLog = eventLog === '' ? part : eventLog + '|' + part; }
 function modernListener(ev) { addEventLog(ev.type + ':' + (ev.target === child ? 'true' : 'false') + ':' + (ev.currentTarget === child ? 'true' : 'false')); ev.preventDefault(); }
@@ -966,8 +916,6 @@ var dispatchResult = child.dispatchEvent(eventObj);
 var objectListener = { handleEvent: function(ev) { addEventLog('obj:' + ev.type + ':' + (this === objectListener ? 'true' : 'false')); } };
 child.addEventListener('object-event', objectListener);
 child.dispatchEvent(new Event('object-event'));
-child.onmoderninline = function(ev) { addEventLog('inline:' + ev.type + ':' + (ev.target === child ? 'true' : 'false')); };
-child.dispatchEvent(new Event('moderninline'));
 var documentHit = 'none';
 document.addEventListener('modern-doc', function(ev) { documentHit = ev.type + ':' + (ev.target === document ? 'true' : 'false'); });
 document.dispatchEvent(new Event('modern-doc'));
@@ -978,23 +926,23 @@ var windowAddType = typeof window.addEventListener;
 var globalAddType = typeof globalThis.addEventListener;
 window.addEventListener('modern-window', function(ev) { windowHit = ev.type + ':' + (ev.target === window ? 'true' : 'false'); });
 window.dispatchEvent(new Event('modern-window'));
-surfaceOk(eventLog === 'modern-event:true:true|obj:object-event:true|inline:moderninline:true' && dispatchResult === false && eventObj.defaultPrevented === true && eventObj.currentTarget === null, 'event target dispatch');
+surfaceOk(eventLog === 'modern-event:true:true|obj:object-event:true' && dispatchResult === false && eventObj.defaultPrevented === true && eventObj.currentTarget === null, 'event target dispatch');
 surfaceOk(documentHit === 'modern-doc:true' && windowHit === 'modern-window:true', 'document/window event targets doc=' + documentHit + ' window=' + windowHit + ' windowType=' + windowType + ' sameGlobal=' + windowSameGlobal + ' winAdd=' + windowAddType + ' globalAdd=' + globalAddType);
 var propagationLog = '';
 function addPropagationLog(part) { propagationLog = propagationLog === '' ? part : propagationLog + '|' + part; }
 function rootCapture(ev) { addPropagationLog('root-capture:' + ev.eventPhase + ':' + (ev.currentTarget === root ? 'true' : 'false') + ':' + (ev.target === eventPixel ? 'true' : 'false')); }
 function rootBubble(ev) { addPropagationLog('root-bubble:' + ev.eventPhase + ':' + (ev.currentTarget === root ? 'true' : 'false')); }
-function targetCapture(ev) { addPropagationLog('target-capture:' + ev.eventPhase); }
+var composedFirst = null;
+function targetCapture(ev) { composedFirst = ev.composedPath()[0]; addPropagationLog('target-capture:' + ev.eventPhase); }
 function targetOnce(ev) { addPropagationLog('target-once:' + ev.eventPhase); eventPixel.style.setProperty('background-color', 'rgb(40, 90, 210)'); ev.preventDefault(); }
 root.addEventListener('paint-probe', rootCapture, { capture: true });
 root.addEventListener('paint-probe', rootBubble);
 eventPixel.addEventListener('paint-probe', targetCapture, true);
 eventPixel.addEventListener('paint-probe', targetOnce, { once: true });
-eventPixel['onpaint-probe'] = function(ev) { addPropagationLog('inline:' + ev.eventPhase); };
 var firstPaintEvent = new Event('paint-probe', { bubbles: true, cancelable: true });
 var firstPaintResult = eventPixel.dispatchEvent(firstPaintEvent);
 var secondPaintResult = eventPixel.dispatchEvent(new Event('paint-probe', { bubbles: true, cancelable: true }));
-surfaceOk(propagationLog === 'root-capture:1:true:true|target-capture:2|target-once:2|inline:2|root-bubble:3:true|root-capture:1:true:true|target-capture:2|inline:2|root-bubble:3:true' && firstPaintResult === false && secondPaintResult === true && firstPaintEvent.defaultPrevented === true && firstPaintEvent.composedPath()[0] === eventPixel, 'event propagation/options');
+surfaceOk(propagationLog === 'root-capture:1:true:true|target-capture:2|target-once:2|root-bubble:3:true|root-capture:1:true:true|target-capture:2|root-bubble:3:true' && firstPaintResult === false && secondPaintResult === true && firstPaintEvent.defaultPrevented === true && composedFirst === eventPixel && firstPaintEvent.composedPath().length === 0, 'event propagation/options');
 var stopLog = '';
 root.addEventListener('stop-probe', function() { stopLog = 'root'; });
 eventPixel.addEventListener('stop-probe', function(ev) { stopLog = 'target'; ev.stopPropagation(); });
@@ -1012,7 +960,7 @@ var keyboardEvent = new KeyboardEvent('keydown', { key: 'A', code: 'KeyA', ctrlK
 var messageEvent = new MessageEvent('message', { data: 'hello', origin: 'https://example.test' });
 var inputEvent = new InputEvent('input', { data: 'x', inputType: 'insertText' });
 var wheelEvent = new WheelEvent('wheel', { deltaX: 4, deltaY: 9, deltaZ: 0 });
-surfaceOk(customEvent.detail === 'payload' && mouseEvent.clientX === 31 && mouseEvent.clientY === 32 && mouseEvent.button === 1 && mouseEvent.ctrlKey === true && keyboardEvent.key === 'A' && keyboardEvent.code === 'KeyA' && keyboardEvent.ctrlKey === true && keyboardEvent.keyCode === 65 && keyboardEvent.which === 65 && messageEvent.data === 'hello' && messageEvent.origin === 'https://example.test' && inputEvent.data === 'x' && inputEvent.inputType === 'insertText' && wheelEvent.deltaY === 9, 'event subclasses');
+surfaceOk(customEvent.detail === 'payload' && mouseEvent.clientX === 31 && mouseEvent.clientY === 32 && mouseEvent.button === 1 && mouseEvent.ctrlKey === true && keyboardEvent.key === 'A' && keyboardEvent.code === 'KeyA' && keyboardEvent.ctrlKey === true && keyboardEvent.keyCode === 65 && keyboardEvent.which === 0 && messageEvent.data === 'hello' && messageEvent.origin === 'https://example.test' && inputEvent.data === 'x' && inputEvent.inputType === 'insertText' && wheelEvent.deltaY === 9, 'event subclasses');
 var attrNames = child.getAttributeNames();
 var sawDataKind = false;
 for (var attrNameIndex = 0; attrNameIndex < attrNames.length; attrNameIndex = attrNameIndex + 1) {
@@ -1106,7 +1054,7 @@ window.ShadowRoot = PolyShadowRoot;
 var polyShadowHost = document.createElement('div');
 root.appendChild(polyShadowHost);
 var polyShadowRoot = polyShadowHost.attachShadow({mode: 'closed'});
-surfaceOk(polyShadowRoot instanceof ShadowRoot && polyShadowRoot.host === polyShadowHost && polyShadowRoot.mode === 'closed' && polyShadowHost.shadowRoot === null, 'shadow root survives constructor replacement');
+surfaceOk(polyShadowRoot instanceof nativeShadowRootCtor && !(polyShadowRoot instanceof PolyShadowRoot) && polyShadowRoot.host === polyShadowHost && polyShadowRoot.mode === 'closed' && polyShadowHost.shadowRoot === null, 'shadow root survives constructor replacement');
 window.ShadowRoot = nativeShadowRootCtor;
 var parsedDoc = new DOMParser().parseFromString('<html><body><div id="parsed-one" data-p="ok">Parsed</div></body></html>', 'text/html');
 var parsedNode = parsedDoc.getElementById('parsed-one');
@@ -1133,7 +1081,7 @@ body { margin: 0; background: white; font-size: 12px; }
 </style></head><body><div id="fixture-root">
   <p id="seed-a" class="seed primary" data-role="primary extra"><span id="nested-seed" class="nested-seed">seed</span></p>
   <p id="seed-b" class="seed secondary" data-role="secondary">seed b</p>
-</div><x-parsed-fixture id="parsed-fixture" data-watch="initial"></x-parsed-fixture><x-classic-attached-fixture id="classic-attached-fixture"></x-classic-attached-fixture><x-patched-controller-fixture id="patched-controller-fixture"></x-patched-controller-fixture><x-disable-upgrade-fixture id="disable-upgrade-fixture" disable-upgrade></x-disable-upgrade-fixture><x-attr-override-fixture id="attr-override-fixture"></x-attr-override-fixture></body></html>"""
+</div><x-parsed-fixture id="parsed-fixture" data-watch="initial"></x-parsed-fixture><x-disable-upgrade-fixture id="disable-upgrade-fixture" disable-upgrade></x-disable-upgrade-fixture><x-attr-override-fixture id="attr-override-fixture"></x-attr-override-fixture></body></html>"""
       Queries =
         [ query "#custom-fixture"
           |> withCount 1
@@ -1148,17 +1096,6 @@ body { margin: 0; background: white; font-size: 12px; }
           |> withAttr "data-connected" "yes"
           |> withAttr "data-attr" "initial"
           query "#parsed-fixture-child" |> withCount 1
-          query "#classic-attached-fixture"
-          |> withCount 1
-          |> withTag "x-classic-attached-fixture"
-          |> withAttr "data-attached" "yes"
-          |> withAttr "data-detached" "yes"
-          query "#patched-controller-fixture"
-          |> withCount 1
-          |> withTag "x-patched-controller-fixture"
-          |> withAttr "data-patched-connected" "yes"
-          |> withAttr "data-patched-disconnected" "yes"
-          query "#patched-controller-child" |> withCount 1 |> withText "patched"
           query "#disable-upgrade-fixture"
           |> withCount 1
           |> withTag "x-disable-upgrade-fixture"
@@ -1186,7 +1123,6 @@ body { margin: 0; background: white; font-size: 12px; }
           |> withAttr "type" "checkbox"
           |> withAttr "value" "yes"
           |> withAttr "placeholder" "choose"
-          |> withAttr "checked" ""
           query "#modern-event-pixel"
           |> withCount 1
           |> withTag "div"

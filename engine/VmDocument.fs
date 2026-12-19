@@ -3057,6 +3057,24 @@ let private fragmentPosition (doc: Document) (target: DomNode) =
     match doc.Layout with Some root -> walk 0.0 0.0 root | None -> ()
     found
 
+let private focusScrollTarget (doc: Document) (target: DomNode) : float option =
+    if doc.ViewHeight <= 0.0 then None
+    else
+        let mutable found = None
+        let rec walk ax ay isFixed (box: IncrementalLayout.MLayoutBox) =
+            let fixedHere = isFixed || box.style.Position = Style.Fixed
+            let x, y = ax + box.x, ay + box.y
+            if found.IsNone && box.nodeId = target.id then found <- Some (y, box.height, fixedHere)
+            for child in box.children do walk x y fixedHere child
+        match doc.Layout with Some root -> walk 0.0 0.0 false root | None -> ()
+        match found with
+        | Some (_, _, true) -> None
+        | Some (y, h, false) when y < doc.ScrollY || y + h > doc.ScrollY + doc.ViewHeight ->
+            // Match Chromium's ScrollRectToVisible centering for offscreen focus targets.
+            let centered = y + h * 0.5 - doc.ViewHeight * 0.5
+            Some (max 0.0 centered)
+        | _ -> None
+
 /// Follows a link's href: a fragment scrolls (and becomes the URL's fragment), anything else is
 /// a navigation. What it asks of the host: the URL to navigate to, the position to scroll to.
 let followHyperlink (doc: Document) (node: DomNode option) : string option * float option =
@@ -3400,7 +3418,11 @@ let inputWithEvents (doc: Document) (layoutReady: unit -> unit) (domActivation: 
                         match index with
                         | None -> if shift then count - 1 else 0
                         | Some i -> if shift then (i + count - 1) % count else (i + 1) % count
-                    changed (setFocus doc dispatch (Some (List.item next nodes)))
+                    let target = List.item next nodes
+                    changed (setFocus doc dispatch (Some target))
+                    match focusScrollTarget doc target with
+                    | Some y -> scroll <- Some y
+                    | None -> ()
                     handled <- true
         elif allowDefault && (doc.Focused |> Option.exists isTextInput) then
             let node = doc.Focused.Value
