@@ -88,8 +88,12 @@ let private offsetCoordinate (ctx: VmDom.Context) (self: DomNode) (horizontal: b
 let get_offsetLeft (ctx: VmDom.Context) (self: DomNode) = offsetCoordinate ctx self true
 let get_offsetTop (ctx: VmDom.Context) (self: DomNode) = offsetCoordinate ctx self false
 
+// Only the border bounds are needed. ElementMetrics also walks the entire
+// visible overflow subtree to compute scrollWidth and scrollHeight.
 let get_offsetWidth (ctx: VmDom.Context) (self: DomNode) =
-    match ctx.ElementMetrics self with Some m -> int (System.Math.Round m.Width) | None -> 0
+    let _, _, width, _ = ctx.Layout self
+    int (System.Math.Round width)
 
 let get_offsetHeight (ctx: VmDom.Context) (self: DomNode) =
-    match ctx.ElementMetrics self with Some m -> int (System.Math.Round m.Height) | None -> 0
+    let _, _, _, height = ctx.Layout self
+    int (System.Math.Round height)

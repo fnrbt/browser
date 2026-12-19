@@ -89,7 +89,9 @@ let private turnQuotation
             JsHeap.undefined()
         let microtaskStepFn = JsHeap.functionValue microtaskStep (JsHeap.nameLiteral "BrowserVm.microtaskCheckpoint")
         let runMicrotaskCheckpoint () =
-            let mutable running = true
+            // The native checkpoint only drains this queue. Avoid entering
+            // a protected JS frame on the empty checks between task sources.
+            let mutable running = HostTimer.microtaskHead() <> empty
             while running do
                 JsHeap.call0Protected microtaskStepFn (JsHeap.undefined()) |> ignore
                 if JsHeap.hasException() then

@@ -1084,7 +1084,9 @@ let private runBatch50BrowserSpeedAndCompat () =
         var log = [];
         var cRoot = setTimeout(function () { log.push('bad-root'); }, 0);
         var cMid = setTimeout(function () { log.push('bad-mid'); }, 15);
-        setTimeout(function () { log.push('t30'); }, 30);
+        setTimeout(function (a, b, c, d, e) {
+            log.push(arguments.length === 5 && b === undefined && d === null ? a + c + e.n : 'bad-args');
+        }, 30, 't', undefined, 3, null, { n: 0 });
         setTimeout(function () { log.push('t10a'); }, 10);
         setTimeout(function () { log.push('t10b'); }, 10);
         var rep = setInterval(function () { log.push('int10'); clearInterval(rep); }, 10);

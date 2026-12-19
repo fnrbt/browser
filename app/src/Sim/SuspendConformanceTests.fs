@@ -31,8 +31,6 @@ let prefix =
 
 let private c cat name script expected =
     { Category = cat; Name = name; Status = Run; Script = script; Expected = expected }
-let private x cat name script expected =
-    { Category = cat; Name = name; Status = Xfail; Script = script; Expected = expected }
 let private skip reason cat name script expected =
     { Category = cat; Name = name; Status = Skip reason; Script = script; Expected = expected }
 
@@ -521,11 +519,9 @@ let cases : Case list =
     // baseline: got '3,3,true:true,{"name":"Error","message":"boom","stack":"Error: boom"}', expected '0,0,true:false,{}'
     c "plain-enumerable" "error-instance-keys" """var e=new Error('boom'); log(Object.keys(e).length); var s=[]; for(var k in e) s.push(k); log(s.length); log(e.hasOwnProperty('message')+':'+e.hasOwnProperty('name')); log(JSON.stringify(e))""" "0,0,true:false,{}"
     c "plain-enumerable" "map-and-set-instance-keys" """var m=new Map([[1,2]]); var t=new Set([1]); log(Object.keys(m).length+':'+Object.keys(t).length); log(m.hasOwnProperty('size')); log(JSON.stringify(m)+JSON.stringify(t)); log(m.size+':'+t.size)""" "0:0,false,{}{},1:1"
-    // baseline: got '4,4', expected '0,0'
-    x "plain-enumerable" "generator-prototype-keys" """function* g(){} var p=Object.getPrototypeOf(g).prototype; log(Object.keys(p).length); var s=[]; for(var k in g()) s.push(k); log(s.length)""" "0,0"
+    c "plain-enumerable" "generator-prototype-keys" """function* g(){} var p=Object.getPrototypeOf(g).prototype; log(Object.keys(p).length); var s=[]; for(var k in g()) s.push(k); log(s.length)""" "0,0"
     c "plain-enumerable" "define-property-defaults-false" """var o={}; Object.defineProperty(o,'a',{value:1}); var d=Object.getOwnPropertyDescriptor(o,'a'); log([d.writable,d.enumerable,d.configurable].join()); o.a=2; log(o.a); log(delete o.a); log(Object.keys(o).length); Object.defineProperty(o,'b',{get(){ return 1 }}); var e=Object.getOwnPropertyDescriptor(o,'b'); log([e.enumerable,e.configurable,typeof e.set].join())""" "false,false,false,1,false,0,false,false,undefined"
-    // baseline: got '0|1,,', expected '0|1,0|1,0|1'
-    x "plain-enumerable" "arguments-and-string-object-keys" """function f(){ return Object.keys(arguments).join('|') } log(f('a','b')); log(Object.keys(new String('ab')).join('|')); var s=[]; for(var k in new String('xy')) s.push(k); log(s.join('|'))""" "0|1,0|1,0|1"
+    c "plain-enumerable" "arguments-and-string-object-keys" """function f(){ return Object.keys(arguments).join('|') } log(f('a','b')); log(Object.keys(new String('ab')).join('|')); var s=[]; for(var k in new String('xy')) s.push(k); log(s.join('|'))""" "0|1,0|1,0|1"
 
     // ---- plain-coercion (expectations from Node; added with the plain-JS baseline fixes) ----
     c "plain-coercion" "array-to-string-concat" """log([1,2]+''); log('a'+[3,[4,5]]); log([]+'|'); log([null,undefined,1]+''); log(String([1,[2,3]])); log(`${[1,2]}`)""" "1,2,a3,4,5,|,,,1,1,2,3,1,2"
@@ -590,8 +586,7 @@ let cases : Case list =
     c "plain-nullish" "optional-chaining-does-not-throw" """var u=undefined; var k='a'; log(u?.[k]); log(u?.a?.b); log(u?.[k]?.()); var o={a:null}; log(o.a?.[k]); log(o?.a?.b?.c)""" "undefined,undefined,undefined,undefined,undefined"
     c "plain-nullish" "nullish-named-write-order" """var u; var seq=[]; function v(){ seq.push('rhs'); return 1 } function tr(f){ try{ f(); return 'no' }catch(e){ return (e instanceof TypeError) } } log(tr(function(){ u.x=v() })); log(seq.join()); log(tr(function(){ null.x=v() })); log(seq.join()); log(tr(function(){ u.x+=v() })); log(seq.join()); var nn=null; log(tr(function(){ nn.x++ })); log(tr(function(){ --nn.x })); log(tr(function(){ delete u.x })); log(tr(function(){ delete nn['k'] })); log(tr(function(){ u.a.b=1 })); log(tr(function(){ nn.x??=1 })); log(tr(function(){ u.x||=v() })); log(seq.join())""" "true,rhs,true,rhs,rhs,true,rhs,rhs,true,true,true,true,true,true,true,rhs,rhs"
     c "plain-nullish" "nullish-computed-write-order" """var u; var seq=[]; function k(){ seq.push('key'); return 'p' } function v(){ seq.push('rhs'); return 1 } function tr(f){ try{ f(); return 'no' }catch(e){ return (e instanceof TypeError) } } log(tr(function(){ u[k()]=v() })); log(seq.join()); seq=[]; log(tr(function(){ u[k()]+=v() })); log(seq.join()); seq=[]; log(tr(function(){ u[k()]++ })); log(seq.join()); seq=[]; log(tr(function(){ delete u[k()] })); log(seq.join()); seq=[]; log(tr(function(){ u.m(v()) })); log(seq.join())""" "true,key,rhs,true,key,true,key,true,key,true,"
-    // observed: 'true,key,rhs' - `u[k](args)` evaluates the arguments before the callee read throws
-    x "plain-nullish" "computed-call-on-nullish-before-arguments" """var u; var seq=[]; function k(){ seq.push('key'); return 'p' } function v(){ seq.push('rhs'); return 1 } try{ u[k()](v()) }catch(e){ log(e instanceof TypeError) } log(seq.join())""" "true,key"
+    c "plain-nullish" "computed-call-on-nullish-before-arguments" """var u; var seq=[]; function k(){ seq.push('key'); return 'p' } function v(){ seq.push('rhs'); return 1 } try{ u[k()](v()) }catch(e){ log(e instanceof TypeError) } log(seq.join())""" "true,key"
     c "plain-params" "destructured-catch-with-defaults-and-rest" """try{ throw {a:1} }catch({a,b=5,...r}){ log(a+':'+b+':'+Object.keys(r).length) } function f(){ try{ throw {v:'in'} }catch({v}){ return v } } log(f()); var v='outer'; try{ throw {v:'x'} }catch({v}){ } log(v)""" "1:5:0,in,outer"
     c "plain-params" "rest-and-default-parameter-combinations" """function f(a,b=a+1,...r){ return a+':'+b+':'+r.join('') } log(f(1)); log(f(1,5,6,7)); log(f(1,undefined,9)); var g=(a=1,{b}={b:2},[c]=[3])=>a+b+c; log(g()); log(g(4,{b:5},[6]))""" "1:2:,1:5:67,1:2:9,6,15"
 
@@ -640,8 +635,7 @@ let cases : Case list =
     c "plain-reported" "class-expression-names" """var A=class{}; log(A.name); var B=class Inner{ static n(){ return Inner.name } }; log(B.name+':'+B.n()); var o={ C: class{} , D: class Named{} }; log(o.C.name+':'+o.D.name); let E=class{ static name(){ return 'own' } }; log(typeof E.name); var arr=[class{}]; log('<'+arr[0].name+'>'); function f(k=class{}){ return k.name } log(f())""" "A,Inner:Inner,C:Named,function,<>,k"
     c "plain-reported" "contextual-class-bindings" """class as { value(){return 7} } const C = class from extends as {}; log(as.name); log(C.name); log(new C().value())""" "as,from,7"
     c "plain-reported" "then-getter-throws-async-and-await" """var t={ get then(){ throw new Error('boom') } }; (async function(){ return t })().then(function(){ log('res') }, function(e){ log('rej:'+e.message) }); (async function(){ try{ await t; log('awaited') }catch(e){ log('caught:'+e.message) } })(); Promise.reject(1).catch(function(){ return t }).then(function(){ log('r3') }, function(e){ log('rej3:'+e.message) })""" "rej:boom,caught:boom,rej3:boom"
-    // observed: 'all' - Promise.all does not resolve its elements through `then`, so a thenable element (and its throwing getter) is taken as a plain value
-    x "plain-reported" "promise-all-throwing-then-getter" """var t={ get then(){ throw new Error('boom') } }; Promise.all([t]).then(function(){ log('all') }, function(e){ log('allrej:'+e.message) })""" "allrej:boom"
+    c "plain-reported" "promise-all-throwing-then-getter" """var t={ get then(){ throw new Error('boom') } }; Promise.all([t]).then(function(){ log('all') }, function(e){ log('allrej:'+e.message) })""" "allrej:boom"
     c "plain-reported" "function-prototype-tostring-requires-function" """function tr(f){ try{ return f() }catch(e){ return 'TypeError:'+(e instanceof TypeError) } } log(tr(function(){ return Function.prototype.toString.call({}) })); log(tr(function(){ return Function.prototype.toString.call(1) })); log(tr(function(){ return Function.prototype.toString.call(undefined) })); log(typeof Function.prototype.toString.call(function(){})); log(typeof String(class A{})); log((function(){ return 1 })+'')""" "TypeError:true,TypeError:true,TypeError:true,string,string,function(){ return 1 }"
     c "plain-reported" "class-methods-are-strict" """class A{ static who(){ return this } inst(){ return this } get g(){ return this } } var f=A.who; log(f()===undefined); var i=new A().inst; log(i()===undefined); var g=Object.getOwnPropertyDescriptor(A.prototype,'g').get; log(g()===undefined); log(A.who()===A); function plain(){ return this } log(plain()===globalThis); class B{ m(a=1){ return this===undefined?'u':typeof this } } var m=new B().m; log(m()+':'+new B().m())""" "true,true,true,true,true,u:object"
     c "plain-reported" "async-arrow-this-in-class-method" """class C{ constructor(){ this.v=7 } m(){ var f=async()=>this.v; return f() } } new C().m().then(function(v){ log(v) }); var o={ v:3, m(){ return (async()=>this.v+arguments.length)() } }; o.m(1,2).then(function(v){ log(v) })""" "7,5"
@@ -683,8 +677,7 @@ let cases : Case list =
     c "iterators-builtin" "typedarray-iter" """var t=new Uint8Array([1,2,3]); log([...t].join()); log([...t.keys()].join()); log([...t.entries()].join('|')); var it=t.values(); log(Object.prototype.toString.call(it)); log(typeof t[Symbol.iterator]); var s=0; for(var x of t) s+=x; log(s)""" "1,2,3,0,1,2,0,1|1,2|2,3,[object Array Iterator],function,6"
     c "iterators-builtin" "matchall-iter" """var it='a1b2'.matchAll(/\d/g); log(Object.prototype.toString.call(it)); log(it[Symbol.iterator]()===it); var o=[]; for(var m of it) o.push(m[0]+'@'+m.index); log(o.join()); log(typeof RegExp.prototype[Symbol.matchAll]); try{ 'a'.matchAll(/a/); log('no') }catch(e){ log(e instanceof TypeError) } log([...'xax'.matchAll('a')].length)""" "[object RegExp String Iterator],true,1@1,2@3,function,true,1"
     c "iterators-builtin" "object-entries-arrays" """log(Array.isArray(Object.entries({a:1}))+':'+Array.isArray(Object.keys({a:1}))+':'+Array.isArray(Object.values({a:1}))); log(Object.fromEntries(new Map([['a',1]]).entries()).a); log(Object.fromEntries([['k','v']].values()).k)""" "true:true:true,1,v"
-    // baseline: Iterator helpers (%IteratorPrototype%.map / toArray, global Iterator) are not implemented
-    x "iterators-builtin" "iter-helpers-present" """var ip=Object.getPrototypeOf(Object.getPrototypeOf([].values())); log(typeof ip.map+':'+typeof ip.toArray+':'+typeof globalThis.Iterator)""" "function:function:function"
+    c "iterators-builtin" "iter-helpers-present" """var ip=Object.getPrototypeOf(Object.getPrototypeOf([].values())); log(typeof ip.map+':'+typeof ip.toArray+':'+typeof globalThis.Iterator)""" "function:function:function"
     c "iterators-builtin" "destructure-from-iter" """var [a,b]=[1,2,3].values(); log(a+':'+b); var [k,...r]=new Set([1,2,3]); log(k+':'+r.join()); var m=new Map([['x',1]]); var [[kk,vv]]=m; log(kk+vv)""" "1:2,1:2,3,x1"
     c "iterators-builtin" "pristine-subclass-own-iterator" """class A extends Array{ *[Symbol.iterator](){ yield 'sub' } } var a=new A(); var o=[]; for(var x of a) o.push(x); log(o.join()); log([...a].join()); var [p]=a; log(p); log(Array.from(a).join()); class B extends Array{} var b=new B(); o=[]; for(var x of b) o.push(x); log(o.length); B.prototype[Symbol.iterator]=function*(){ yield 'late' }; for(var x of b) o.push(x); log(o.join()); o=[]; for(var x of [1,2]) o.push(x); log(o.join())""" "sub,sub,sub,sub,0,late,1,2"
     c "iterators-builtin" "pristine-unrelated-proto-methods" """var s=0; for(var x of [1,2]) s+=x; Array.prototype.zzA=function(){ return 1 }; for(var x of [1,2]) s+=x; Array.prototype.zzB=2; for(var x of [3]) s+=x; delete Array.prototype.zzA; for(var x of [4]) s+=x; delete Array.prototype.zzB; log(s); var orig=Array.prototype[Symbol.iterator]; Array.prototype.zzC=1; Array.prototype[Symbol.iterator]=function*(){ yield 'q' }; var o=[]; for(var x of [1,2]) o.push(x); Array.prototype[Symbol.iterator]=orig; delete Array.prototype.zzC; for(var x of [5]) o.push(x); log(o.join())""" "13,q,5"
@@ -725,8 +718,7 @@ let cases : Case list =
     c "iterators-builtin" "generator-iterator-prototype" """function* g(){ yield 1 } var it=g(); log(it[Symbol.iterator]()===it); var gp=Object.getPrototypeOf(g).prototype; log(gp.hasOwnProperty(Symbol.iterator)+':'+gp.hasOwnProperty('next')+':'+gp[Symbol.toStringTag]); log(Object.getPrototypeOf(gp)===Object.getPrototypeOf(Object.getPrototypeOf([].values()))); log(Object.prototype.toString.call(it)); var ip=Object.getPrototypeOf(gp); ip.myHelper=function(){ return 'h' }; log([].values().myHelper()+new Map().keys().myHelper()+''[Symbol.iterator]().myHelper()+it.myHelper()+''.matchAll(/a/g).myHelper()); delete ip.myHelper""" "true,false:true:Generator,true,[object Generator],hhhhh"
     c "iterators-builtin" "iter-result-and-tostring" """log(Object.prototype.toString.call(new Map())+Object.prototype.toString.call(new Set())+Object.prototype.toString.call([].keys())+Object.prototype.toString.call(new Map().values())+Object.prototype.toString.call(new Set().entries())+Object.prototype.toString.call(''[Symbol.iterator]())); var o={ [Symbol.toStringTag]:'Mine' }; log(Object.prototype.toString.call(o)+String(o)); log(Object.prototype.toString.call({ [Symbol.toStringTag]: 5 })); function K(){} Object.defineProperty(K.prototype,Symbol.toStringTag,{ get:function(){ return 'KK' } }); log(Object.prototype.toString.call(new K())); log(Object.prototype.toString.call([])+Object.prototype.toString.call(null)+Object.prototype.toString.call(function(){}))""" "[object Map][object Set][object Array Iterator][object Map Iterator][object Set Iterator][object String Iterator],[object Mine][object Mine],[object Object],[object KK],[object Array][object Null][object Function]"
     c "iterators-builtin" "map-iter-break-and-reuse" """var m=new Map([['a',1],['b',2],['c',3]]); var it=m.entries(); for(var [k,v] of it){ if(k==='a') break } log(it.next().value.join()); var o=[]; for(var [k,v] of it) o.push(k); log(o.join()); log(it.next().done); for(var x of it) o.push('never'); log(o.length); var s=new Set(['p','q']); var si=s.entries(); var [first]=si; log(first.join()+':'+si.next().value.join()); var [h,...rest]=m.keys(); log(h+':'+rest.join()); var [[k1,v1],[k2]]=m; log(k1+v1+k2)""" "b,2,c,true,1,p,p:q,q,a:b,c,a1b"
-    // baseline: Promise.all / race / allSettled read their argument as an array-like instead of iterating it (BrowserPromiseRuntime)
-    x "iterators-builtin" "promise-all-iterables" """Promise.all(new Set([1,Promise.resolve(2)])).then(function(v){ log(v.join()) }); Promise.all(new Map([[1,2]]).values()).then(function(v){ log(v.join()) }); Promise.race([3,4].values()).then(function(v){ log(v) }); function* g(){ yield 5; yield Promise.resolve(6) } Promise.allSettled(g()).then(function(v){ log(v.length+v[1].status) })""" "1,2,2,3,2fulfilled"
+    c "iterators-builtin" "promise-all-iterables" """Promise.all(new Set([1,Promise.resolve(2)])).then(function(v){ log(v.join()) }); Promise.all(new Map([[1,2]]).values()).then(function(v){ log(v.join()) }); Promise.race([3,4].values()).then(function(v){ log(v) }); function* g(){ yield 5; yield Promise.resolve(6) } Promise.allSettled(g()).then(function(v){ log(v.length+v[1].status) })""" "1,2,2,3,2fulfilled"
     c "iterators-builtin" "gc-map-iter-with-deletes" """var m=new Map(); for(var i=0;i<50;i++) m.set('k'+i,{v:i}); var s=0; for(var [k,v] of m){ gc(); s+=v.v; if(v.v%3===0) m.delete(k); if(v.v===20) m.set('late',{v:1000}) } log(s+':'+m.size); var o=[]; m.forEach(function(v,k){ gc(); if(o.length<3) o.push(k) }); log(o.join())""" "2225:34,k1,k2,k4"
     c "iterators-builtin" "gc-set-iter-compaction" """var s=new Set(); for(var i=0;i<40;i++) s.add({n:i}); var it=s.values(); var t=0; var r=it.next(); while(!r.done){ gc(); t+=r.value.n; if(r.value.n===10){ var d=[...s].slice(0,10); d.forEach(function(x){ s.delete(x) }) } r=it.next() } log(t+':'+s.size); var e=s.entries(); gc(); var p=e.next().value; log(p[0].n+':'+(p[0]===p[1]))""" "780:30,10:true"
     c "iterators-builtin" "gc-array-iter-kinds" """var a=[]; for(var i=0;i<30;i++) a.push({v:i}); var it=a.entries(); var s=0; var r=it.next(); while(!r.done){ gc(); s+=r.value[0]+r.value[1].v; r=it.next() } log(s); var k=0; for(var x of a.keys()){ gc(); k+=x } var v=0; for(var y of a.values()){ gc(); v+=y.v } log(k+':'+v); var bytes=new Uint8Array([1,2,3]); var w=0; for(var [i2,z] of bytes.entries()){ gc(); w+=i2*z } log(w)""" "870,435:435,8"
@@ -1300,24 +1292,18 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     c "polyfill-detection" "corejs-parse-float" """var ws = '\u0009\u000A\u000B\u000C\u000D                　  ﻿'; log(1 / parseFloat(ws + '-0')); try { parseFloat(Object(Symbol.iterator)); log('nothrow') } catch (e) { log(e instanceof TypeError) }""" "-Infinity,true"
     c "polyfill-detection" "corejs-parse-int" """var ws = '\u0009\u000A\u000B\u000C\u000D                　  ﻿'; log(parseInt(ws + '08')); log(parseInt(ws + '0x16')); try { parseInt(Object(Symbol.iterator)); log('nothrow') } catch (e) { log(e instanceof TypeError) }""" "8,22,true"
     c "polyfill-detection" "corejs-number-ctor" """log(Number(' 0o1')); log(Number('0b1')); log(Number('+0x1')); log(Number('0x1f')); log(Number('  12  '))""" "1,1,NaN,31,12"
-    // baseline: got 'match:null,replace:,search:-1,split:'
-    x "polyfill-detection" "corejs-symbol-delegation" """var r = []; ['match','replace','search','split'].forEach(function (KEY) { var O = {}; O[Symbol[KEY]] = function () { return 7; }; r.push(KEY + ':' + ''[KEY](O)) }); log(r.join())""" "match:7,replace:7,search:7,split:7"
-    // baseline: got 'PROBE error: Uncaught JavaScript exception in builtin-access len=478: 0xC628 detail=value=TypeError: Cannot read properties of undefined name=TypeError message=Cannot read properties of undefined missingGlobalName=undefined stack...'
-    x "polyfill-detection" "corejs-symbol-exec-delegation" """var r = []; ['match','replace','search'].forEach(function (KEY) { var execCalled = false; var re = /a/; re.exec = function () { execCalled = true; return null; }; re[Symbol[KEY]](''); r.push(KEY + ':' + execCalled) }); log(r.join())""" "match:true,replace:true,search:true"
-    // baseline: got 'PROBE error: Uncaught JavaScript exception in builtin-access len=544: 0xC628 detail=value=TypeError: Cannot read properties of undefined name=TypeError message=Cannot read properties of undefined missingGlobalName=undefined stack...'
-    x "polyfill-detection" "corejs-split-exec-delegation" """var execCalled = false; var re = /a/; var constructor = {}; constructor[Symbol.species] = function () { return re; }; re = { constructor: constructor, flags: '' }; re[Symbol.split] = /./[Symbol.split]; re.exec = function () { execCalled = true; return null; }; re[Symbol.split](''); log(execCalled)""" "true"
+    c "polyfill-detection" "corejs-symbol-delegation" """var r = []; ['match','replace','search','split'].forEach(function (KEY) { var O = {}; O[Symbol[KEY]] = function () { return 7; }; r.push(KEY + ':' + ''[KEY](O)) }); log(r.join())""" "match:7,replace:7,search:7,split:7"
+    c "polyfill-detection" "corejs-symbol-exec-delegation" """var r = []; ['match','replace','search'].forEach(function (KEY) { var execCalled = false; var re = /a/; re.exec = function () { execCalled = true; return null; }; re[Symbol[KEY]](''); r.push(KEY + ':' + execCalled) }); log(r.join())""" "match:true,replace:true,search:true"
+    c "polyfill-detection" "corejs-split-exec-delegation" """var execCalled = false; var re = /a/; var constructor = {}; constructor[Symbol.species] = function () { return re; }; re = { constructor: constructor, flags: '' }; re[Symbol.split] = /./[Symbol.split]; re.exec = function () { execCalled = true; return null; }; re[Symbol.split](''); log(execCalled)""" "true"
     c "polyfill-detection" "corejs-regexp-exec-lastindex" """var re1 = /a/; var re2 = /b*/g; re1.exec('a'); re2.exec('a'); log(re1.lastIndex + ':' + re2.lastIndex); log(/()??/.exec('')[1] === undefined)""" "0:0,true"
     c "polyfill-detection" "corejs-regexp-sticky" """var re = RegExp('a', 'y'); re.lastIndex = 2; log(re.exec('abcd')); log(RegExp('a', 'y').sticky); var re2 = RegExp('^r', 'gy'); re2.lastIndex = 2; log(re2.exec('str'))""" "null,true,null"
     c "polyfill-detection" "regexp-legacy-numbered-captures" """'use strict'; var m = 'M 1 2'.match(/^([A-Z])(?: ([a-z]))?/); m[1] = 'changed'; RegExp.$1 = 'ignored'; /[z]/.test('x'); log([RegExp.$1, RegExp.$2, RegExp.$9].join(':')); /([a-z])/g.test('x'); log(RegExp.$1); 'a1 b2'.match(/([a-z])([0-9])/g); log(RegExp.$1 + RegExp.$2); /x/.exec('x'); log(RegExp.$1 === '');""" "M::,x,b2,true"
     c "polyfill-detection" "regexp-sticky-cursor" """var re = /\w+/y; re.lastIndex = 2; var m = re.exec('x abc'); var key = ['fl', 'ags'].join(''); log([m.index,re.lastIndex,re.flags,new RegExp('x','ysig')[key]].join(':')); re.lastIndex = 1; log(re.test('x abc')+':'+re.lastIndex); re.lastIndex = 2; log(re.test('x abc')+':'+re.lastIndex); log('x abc'.search(/\w/y)); log('x abc'.search(/abc/y)); var sep=/abc/gy; sep.lastIndex=1; log('x abc abc'.split(sep).join(':')+'|'+sep.lastIndex)""" "2:5:y:gisy,false:0,true:5,0,-1,x : :|1"
     c "polyfill-detection" "corejs-regexp-dotall" """var re = RegExp('.', 's'); log(re.dotAll); log(re.test('\n')); log(re.flags)""" "true,true,s"
     c "polyfill-detection" "corejs-regexp-ncg" """var re = RegExp('(?<a>b)', 'g'); log(re.exec('b').groups.a); log('b'.replace(re, '$<a>c'))""" "b,bc"
-    // baseline: got 'true::'
-    x "polyfill-detection" "corejs-regexp-flags-getter" """var ok = true; try { RegExp('.', 'd') } catch (e) { ok = false } var O = {}; var calls = ''; var pairs = { dotAll: 's', global: 'g', ignoreCase: 'i', multiline: 'm', sticky: 'y' }; if (ok) pairs.hasIndices = 'd'; for (var key in pairs) (function (key, chr) { Object.defineProperty(O, key, { get: function () { calls += chr; return true; } }) })(key, pairs[key]); var result = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(O); log(ok + ':' + result + ':' + calls)""" "true:dgimsy:dgimsy"
-    // baseline: got 'false'
-    x "polyfill-detection" "corejs-regexp-test-exec" """var execCalled = false; var re = /[ac]/; re.exec = function () { execCalled = true; return /./.exec.apply(this, arguments); }; log(re.test('abc') === true && execCalled)""" "true"
-    // baseline: got '/(?:)/,toString'
-    x "polyfill-detection" "corejs-regexp-tostring-generic" """log(/./.toString.call({ source: 'a', flags: 'b' })); log(/./.toString.name)""" "/a/b,toString"
+    c "polyfill-detection" "corejs-regexp-flags-getter" """var ok = true; try { RegExp('.', 'd') } catch (e) { ok = false } var O = {}; var calls = ''; var pairs = { dotAll: 's', global: 'g', ignoreCase: 'i', multiline: 'm', sticky: 'y' }; if (ok) pairs.hasIndices = 'd'; for (var key in pairs) (function (key, chr) { Object.defineProperty(O, key, { get: function () { calls += chr; return true; } }) })(key, pairs[key]); var result = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags').get.call(O); log(ok + ':' + result + ':' + calls)""" "true:dgimsy:dgimsy"
+    c "polyfill-detection" "corejs-regexp-test-exec" """var execCalled = false; var re = /[ac]/; re.exec = function () { execCalled = true; return /./.exec.apply(this, arguments); }; log(re.test('abc') === true && execCalled)""" "true"
+    c "polyfill-detection" "corejs-regexp-tostring-generic" """log(/./.toString.call({ source: 'a', flags: 'b' })); log(/./.toString.name)""" "/a/b,toString"
     c "polyfill-detection" "corejs-json-symbols" """var symbol = Symbol('stringify detection'); log(JSON.stringify([symbol])); log(JSON.stringify({ a: symbol })); log(JSON.stringify(Object(symbol)))""" "[null],{},{}"
     c "polyfill-detection" "corejs-json-ill-formed" """log(JSON.stringify('\uDF06\uD834')); log(JSON.stringify('\uDEAD'))""" "\"\\udf06\\ud834\",\"\\udead\""
     c "polyfill-detection" "corejs-reflect-apply-args" """try { Reflect.apply(function () {}); log('nothrow') } catch (e) { log(e instanceof TypeError) }""" "true"
@@ -1697,8 +1683,6 @@ module HlTierExpectations =
                  "own-iterator-assigned-on-array-instance"
                  "own-iterator-defined-on-array-instance" ]
                |> List.map (fun name -> name, HlXfail unsupportedSuspension)
-        yield! [ "arguments-and-string-object-keys" ]
-               |> List.map (fun name -> name, HlXfail "no 'arguments' object on the HL tier (observed: Variable 'arguments' used but not defined)")
         // ---- end of generated block ----
         // ---- shadowed-intrinsics: gaps of the HL tier itself, none of them in the
         // intrinsic calls (which this tier lowers: JsIRToHL `EIntrinsic`). ----
@@ -1727,8 +1711,6 @@ module HlTierExpectations =
                  "promise-all-iterables"
                  "gc-ctor-from-generators" ]
                |> List.map (fun name -> name, HlXfail unsupportedSuspension)
-        yield! [ "iter-helpers-present" ]
-               |> List.map (fun name -> name, HlXfail "same gap as on baseline (Iterator helpers are not implemented); observed: got 'undefined:undefined:undefined', expected 'function:function:function'")
         // ---- real-site-regressions: gaps of the HL tier itself (each reduced on that tier). ----
         // Cases added with the symbol-identity / spec-gap work.
         yield! [ "arguments-in-nested-async-arrows"
@@ -1736,9 +1718,6 @@ module HlTierExpectations =
                  "then-getter-throws-async-and-await"
                  "async-arrow-this-in-class-method" ]
                |> List.map (fun name -> name, HlXfail unsupportedSuspension)
-        yield! [ "symbol-wrapper-json-stringify"
-                 "promise-all-throwing-then-getter" ]
-               |> List.map (fun name -> name, HlXfail "same gap as on baseline (the case is an xfail there)")
         // function-meta / polyfill-detection (step "what polyfills detect").
         yield! [ "promise-combinators-iterable" ]
                |> List.map (fun name -> name, HlXfail "passes on this tier when run alone (SUSPEND_CATEGORY). In the full run it comes after `same-named-accessor-on-many-objects`: accessors are not invoked on this tier, so that case builds a long string in a loop, which fails once it has caused two collections (tests/repro/string-concat-loop-fails-after-two-collections.js, also on master and on the baseline tier), and every later case in the process then fails with a bare Error. The same happens on master to the cases that followed it there.")
@@ -1746,19 +1725,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "observed: error: UnsupportedJsIrToHl 'suspendable function on HL tier: unsupported (generator function static); suspension is baseline-only'")
         yield! [ "corejs-symbol-ctor" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'true,@@s269912,true,symbol', expected 'true,Symbol(symbol detection),true,object'")
-        yield! [ "corejs-symbol-delegation" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'match:null,replace:,search:-1,split:', expected 'match:7,replace:7,search:7,split:7'")
-        yield! [ "corejs-symbol-exec-delegation"
-                 "corejs-split-exec-delegation" ]
-               |> List.map (fun name -> name, HlXfail "observed: error: Uncaught JavaScript exception in builtin-access detail=value=TypeError: Cannot read properties of undefined name=TypeError m...")
-        yield! [ "corejs-regexp-dotall" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'undefined,true,s', expected 'true,true,s'")
-        yield! [ "corejs-regexp-flags-getter" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'true::', expected 'true:dgimsy:dgimsy'")
-        yield! [ "corejs-regexp-test-exec" ]
-               |> List.map (fun name -> name, HlXfail "observed: error: Variable 'arguments$13' used but not defined in func '<b4-fn-4>$1' (ident=(arguments,13))")
-        yield! [ "corejs-regexp-tostring-generic" ]
-               |> List.map (fun name -> name, HlXfail "observed: got '/(?:)/,toString', expected '/a/b,toString'")
         yield! [ "corejs-json-symbols" ]
                |> List.map (fun name -> name, HlXfail "observed: got '[null],{},undefined', expected '[null],{},{}'")
         yield! [ "fn-tostring-expressions" ]

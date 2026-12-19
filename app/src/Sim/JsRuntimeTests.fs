@@ -3744,6 +3744,80 @@ let runAll () =
         "var it = [10,20][Symbol.iterator](); var a = it.next(); var b = it.next(); var c = it.next(); a.value + ':' + a.done + ':' + b.value + ':' + b.done + ':' + c.value + ':' + c.done + ':' + (it[Symbol.iterator]() === it)"
         "10:false:20:false:undefined:true:true"
 
+    testStrictBaselineV4 "strict v4 lazy iterator helpers close after take"
+        """var trace = [];
+           function* source() { try { yield 1; yield 2; yield 3; } finally { trace.push('closed'); } }
+           var it = source(), h = Iterator.from(it).drop(1).map((v,i) => { trace.push(v); return v+i; })
+             .flatMap((v,i) => [i,v]).filter((v,i) => i%2).take(1);
+           var before = trace.length, first = h.next();
+           [Iterator.from(it) === it, h instanceof Iterator, before, first.value, trace.join(), h.next().done, h.next().done, trace.join()].join(':')"""
+        "true:true:0:2:2:true:true:2,closed"
+
+    testStrictBaselineV4 "strict v4 Iterator.from caches next and forwards return"
+        """var reads = 0, calls = 0, raw = { get next(){ reads++; return function(){ return {value:++calls}; }; } };
+           var w = Iterator.from(raw);
+           raw.return = function(){ return {value:this === raw, done:true}; };
+           [w.next().value, w.next().value, reads, w.return().value, Iterator.from('a\u{1F600}').toArray().length].join(':')"""
+        "1:2:1:true:2"
+
+    testStrictBaselineV4 "strict v4 iterator visitors short circuit and reduce"
+        """var closed = 0, seen = [];
+           function* nums(){ try { yield 2; yield 4; yield 6; } finally { closed++; } }
+           var a = nums().some((v,i) => v+i === 5), b = nums().every(v => v < 4), c = nums().find(v => v > 2);
+           var early = closed, sum = nums().reduce((acc,v,i) => acc+v+i);
+           nums().forEach((v,i) => seen.push(v-i));
+           var empty = [].values().reduce((a,v) => v, undefined);
+           try { [].values().reduce((a,v) => v); } catch (e) { seen.push(e instanceof TypeError); }
+           [a,b,c,early,sum,seen.join(),empty === undefined].join(':')"""
+        "true:false:4:3:15:2,3,4,true:true"
+
+    testStrictBaselineV4 "strict v4 iterator abrupt completion and reentry"
+        """var log = [], it = Iterator.from({ next(){ return {value:1}; }, return(){ log.push('close'); throw 'return'; } });
+           var h = it.map(function(){ try { h.next(); } catch (e) { log.push(e instanceof TypeError); } throw 'map'; });
+           try { h.next(); } catch (e) { log.push(e); }
+           log.push(h.next().done);
+           var bad = {next(){return {get value(){throw 'value';}};}, return(){log.push('wrong');return {};}};
+           try { Iterator.prototype.filter.call(bad, Boolean).next(); } catch (e) { log.push(e); }
+           log.join()"""
+        "true,close,map,true,value"
+
+    testStrictBaselineV4 "strict v4 flatMap closes inner before outer"
+        """var seen = [];
+           function* gen(name){ try { yield name; } finally { seen.push(name); } }
+           var h = gen('outer').flatMap(() => gen('inner'));
+           var first = h.next().value;
+           [first,h.return().done,h.return().done,seen.join()].join(':')"""
+        "inner:true:true:inner,outer"
+
+    testStrictBaselineV4 "strict v4 iterator limits validate before next"
+        """var trace = [], src = { get next(){ trace.push('next'); return function(){ return {value:1}; }; },
+             return(){ trace.push('return'); return {}; } };
+           try { Iterator.prototype.take.call(src, -1); } catch(e){ trace.push(e instanceof RangeError); }
+           try { Iterator.prototype.filter.call(src, null); } catch(e){ trace.push(e instanceof TypeError); }
+           var i = 0, it = {next(){return ++i === 1 ? {get value(){throw 'skipped';}} : {value:i,done:i>3};}};
+           trace.push(Iterator.prototype.drop.call(it, '1.5').take(Infinity).toArray().join('|'));
+           trace.join()"""
+        "return,true,return,true,2|3"
+
+    testStrictBaselineV4 "strict v4 Iterator construction and method brands"
+        """class Counter extends Iterator { next(){ return {value:42}; } }
+           var c = new Counter(), h = c.take(2), seen = [];
+           try { new Iterator(); } catch (e) { seen.push(e instanceof TypeError); }
+           try { h.next.call(c); } catch (e) { seen.push(e instanceof TypeError); }
+           [seen.join(),Object.keys(Iterator.prototype).length,Iterator.from(c) === c,h.toArray().join()].join(':')"""
+        "true,true:0:true:42,42"
+
+    testStrictBaselineV4 "strict v4 string wrapper indices precede ordinary keys"
+        """var s = new String('x\u{1F600}'); s.extra=5; s[6]=6; s[Symbol('z')]=0;
+           [Object.keys(s).join('|'),Object.getOwnPropertyNames(s).join('|'),Object.getOwnPropertySymbols(s).length].join(':')"""
+        "0|1|2|6|extra:0|1|2|6|length|extra:1"
+
+    testStrictBaselineV4 "strict v4 computed null call skips key coercion and args"
+        """var seen = [], k = { toString(){seen.push('coerce');return 'f';} };
+           function test(obj,key){ try { obj[key](seen.push('arg')); } catch(e){seen.push(e instanceof TypeError);} }
+           test(null,k); test(undefined,0); test(null,Symbol.iterator); test({},'missing'); seen.join()"""
+        "true,true,true,arg,true"
+
     testStrictBaselineV4 "strict v4 Array.from maps iterable arrays"
         "var a = Array.from([1,2,3], function(x){ return x * 2; }); a.join(',')"
         "2,4,6"
@@ -3771,6 +3845,69 @@ let runAll () =
     testStrictBaselineV4 "strict v4 RegExp constructor and prototype stay jit-owned"
         "var m = /(\\d+)-(\\d+)/.exec('2024-01'); var re = /a/g; var one = re.exec('ba'); var afterOne = re.lastIndex; var two = re.exec('ba'); m[2] + ':' + /a/i.test('A') + ':' + /a/i.source + ':' + /a/i.flags + ':' + /a/i.toString() + ':' + one[0] + ':' + afterOne + ':' + (two === null) + ':' + re.lastIndex"
         "01:true:a:i:/a/i:a:2:true:0"
+
+    testStrictBaselineV4 "RegExp symbol methods receive the uncoerced string receiver and arguments"
+        """(function(){
+            var receiver = { toString: function(){ throw 'early'; } }, pattern = {}, calls = [];
+            Object.defineProperty(pattern, Symbol.replace, { get: function(){
+                calls.push('get');
+                return function(s, v){ return this === pattern && s === receiver && v === 42; };
+            }});
+            pattern[Symbol.split] = function(s, n){ return this === pattern && s === receiver && n === 3; };
+            calls.push(String.prototype.replace.call(receiver, pattern, 42));
+            calls.push(String.prototype.split.call(receiver, pattern, 3));
+            pattern[Symbol.match] = false;
+            try { 'a'.match(pattern); } catch (e) { calls.push(e instanceof TypeError); }
+            return calls.join(':');
+        })()"""
+        "get:true:true:true"
+
+    testStrictBaselineV4 "RegExpExec validates custom results and restores search before reading index"
+        """(function(){
+            var out = [], rx = {lastIndex: 4, exec: function(s){
+                out.push(this === rx, this.lastIndex, s);
+                this.lastIndex = 8;
+                return {get index(){ return rx.lastIndex + 1; }};
+            }};
+            out.push(RegExp.prototype[Symbol.search].call(rx, 12), rx.lastIndex);
+            rx.exec = function(){ return false; };
+            try { RegExp.prototype.test.call(rx, 'x'); } catch (e) { out.push(e instanceof TypeError); }
+            var real = /b/; real.exec = null;
+            out.push(real.test('abc'));
+            return out.join(':');
+        })()"""
+        "true:0:12:5:4:true:true"
+
+    testStrictBaselineV4 "RegExp replacement collects custom matches before calling the replacer"
+        """(function(){
+            var rx = /x/g, n = 0;
+            rx.exec = function(s) {
+                if (++n > 2) return null;
+                return {0: 'a', 1: n, length: 2, index: n - 1, groups: {x: n}};
+            };
+            return 'aa'.replace(rx, function(m, c, i, s, groups){
+                return [m, typeof c, i, s, groups.x, n].join(':') + ';';
+            });
+        })()"""
+        "a:string:0:aa:1:3;a:string:1:aa:2:3;"
+
+    testStrictBaselineV4 "RegExp split constructs a sticky species and uses its lastIndex and captures"
+        """(function(){
+            var rx = /,/i, seen = [], ctor = {};
+            rx.constructor = ctor;
+            ctor[Symbol.species] = function(pattern, flags){
+                seen.push(pattern === rx, flags);
+                this.exec = function(s){
+                    seen.push(this.lastIndex);
+                    if (s[this.lastIndex] !== ',') return null;
+                    this.lastIndex++;
+                    return {1: 'sep', length: 2};
+                };
+            };
+            var pieces = 'a,b'.split(rx);
+            return pieces.join(':') + '|' + seen.join(':');
+        })()"""
+        "a:sep:b|true:iy:0:1:2"
 
     // --- Regex behavior oracle (lock current semantics before any engine rewrite) ---
     testStrictBaselineV4 "strict v4 regex test anchors alternation"
@@ -3966,6 +4103,97 @@ let runAll () =
         "globalThis.__strict_promise_handled = 'clean'; globalThis.dispatchEvent = function() { globalThis.__strict_promise_handled = 'leaked'; }; Promise.reject('handled').then(null, function(e) { globalThis.__strict_promise_handled = globalThis.__strict_promise_handled + ':' + e; });"
         "__strict_promise_handled"
         "clean:handled"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise combinators interleave iteration and assimilation before reactions"
+        """
+            var trace = [];
+            var items = [0];
+            items[Symbol.iterator] = function() {
+                var n = 0;
+                return { next: function() {
+                    trace.push('next' + n);
+                    if (n++ === 0) return { value: { get then() {
+                        trace.push('get');
+                        return function(ok, fail) { trace.push('call'); ok(7); fail(8); };
+                    } } };
+                    if (n === 2) return { value: { get then() { throw 'boom'; } } };
+                    return { done: true };
+                } };
+            };
+            Promise.allSettled(items).then(function(v) {
+                trace.push(v[0].value + ':' + v[1].reason);
+                globalThis.__combo_order = trace.join(',');
+            });
+            Promise.resolve().then(function() { trace.push('tick'); });
+            trace.push('sync');
+        """
+        "__combo_order"
+        "next0,get,next1,next2,sync,call,tick,7:boom"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise combinators close on subscription failure but not on iterator step failure"
+        """
+            var trace = [];
+            function source(label, item) {
+                var it = {};
+                it[Symbol.iterator] = function() {
+                    var first = true;
+                    return {
+                        next: function() {
+                            trace.push(label);
+                            if (!first) return { done: true };
+                            first = false;
+                            return item;
+                        },
+                        return: function() { trace.push('close:' + label); throw 'secondary'; }
+                    };
+                };
+                return it;
+            }
+            var saved = Promise.resolve;
+            Promise.resolve = function(v) { return { get then() { throw v; } }; };
+            var a = Promise.all(source('A', { value: 'subscription' }));
+            Promise.resolve = saved;
+            var b = Promise.race(source('B', { get value() { throw 'step'; } }));
+            trace.push('sync');
+            a.catch(function(e) { trace.push(e); });
+            b.catch(function(e) { trace.push(e); });
+            Promise.all({0: 1, length: 1}).catch(function(e) {
+                trace.push(e instanceof TypeError);
+                globalThis.__combo_close = trace.join(',');
+            });
+        """
+        "__combo_close"
+        "A,close:A,B,sync,subscription,step,true"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise combinators preserve reaction order for ordinary values"
+        """
+            var trace = [];
+            Promise.race([Promise.resolve('first'), 'second']).then(function(v) { trace.push(v); });
+            Promise.all([1]).then(function(v) { trace.push(v[0]); });
+            Promise.resolve().then(function() { trace.push('tick'); });
+            Promise.any(new Set([Promise.reject('x'), Promise.reject('y')])).catch(function(e) {
+                trace.push(e.errors.join(':'));
+                globalThis.__combo_ticks = trace.join(',');
+            });
+        """
+        "__combo_ticks"
+        "tick,first,1,x:y"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise combinators cache resolve and count synchronous callbacks once"
+        """
+            var saved = Promise.resolve;
+            Promise.resolve = function(v) {
+                this.resolve = saved;
+                return { then: function(ok, fail) { ok(v + 1); fail(9); ok(10); } };
+            };
+            var p = Promise.allSettled([1, 2]);
+            Promise.resolve = saved;
+            p.then(function(v) {
+                globalThis.__combo_once = v[0].value + ':' + v[1].value;
+            });
+        """
+        "__combo_once"
+        "2:3"
 
     testStrictBaselineV4GlobalAfterRun "strict v4 Promise static combinators"
         "var resolveLater; var later = new Promise(function(resolve) { resolveLater = resolve; }); function done() { if (globalThis.__strict_promise_all !== undefined && globalThis.__strict_promise_race !== undefined && globalThis.__strict_promise_allsettled !== undefined && globalThis.__strict_promise_any !== undefined && globalThis.__strict_promise_any_empty !== undefined) globalThis.__strict_promise_combined = globalThis.__strict_promise_all + '|' + globalThis.__strict_promise_race + '|' + globalThis.__strict_promise_allsettled + '|' + globalThis.__strict_promise_any + '|' + globalThis.__strict_promise_any_empty; } Promise.all([Promise.resolve(1), later, 3]).then(function(v) { globalThis.__strict_promise_all = v[0] + ':' + v[1] + ':' + v[2]; done(); }); Promise.race([later, Promise.resolve('fast')]).then(function(v) { globalThis.__strict_promise_race = v; done(); }); Promise.allSettled([Promise.resolve('a'), Promise.reject('b'), 'c']).then(function(v) { globalThis.__strict_promise_allsettled = v[0].status + ':' + v[0].value + ':' + v[1].status + ':' + v[1].reason + ':' + v[2].value; done(); }); Promise.any([Promise.reject('x'), Promise.resolve('y')]).then(function(v) { globalThis.__strict_promise_any = v; done(); }); Promise.any([]).catch(function(e) { globalThis.__strict_promise_any_empty = e.name + ':' + e.message; done(); }); resolveLater(2);"
@@ -4278,6 +4506,22 @@ let runAll () =
         })()
         """
         "Atomics|[object Atomics]|true,true,true,true,false,false,false,false|-5|-5|-3|120|0|165|90|-10|65521|65281|4660|4294967295|-1|-1|42|-10|-10|-7|9223372036854775815|9223372036854775815|99"
+
+    testStrictBaselineV4 "strict v4 Atomics.store returns the coerced Number, not the narrowed element, across GC"
+        """
+        (function(){
+            var view = new Int32Array(new SharedArrayBuffer(8));
+            var large = Atomics.store(view, 0, {valueOf: function(){
+                __forceMinorGC();
+                return 9007199254740994;
+            }});
+            var inf = Atomics.store(view, 1, -Infinity);
+            __forceMinorGC();
+            return [large === 9007199254740994, Atomics.load(view, 0),
+                    inf === -Infinity, Atomics.load(view, 1)].join('|');
+        })()
+        """
+        "true|2|true|0"
 
     testStrictBaselineV4 "strict v4 Atomics wait, notify, pause, and error checks"
         """

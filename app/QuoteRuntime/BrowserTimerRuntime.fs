@@ -386,28 +386,28 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                     best
 
         and selectDueTimer (preferredKind: int64) (now: int64) =
-            // -1 accepts any task; -2 accepts all task sources except rAF.
-            let selected =
-                if preferredKind = 3L then dueRoot (browserHeap()) now
-                elif preferredKind = 1L then dueRoot (rafHeap()) now
-                elif preferredKind = 2L then dueRoot (idleHeap()) now
-                elif preferredKind = -2L then
-                    pickEarlierRec
-                        (pickEarlierRec (dueRoot (regularHeap()) now) (dueRoot (browserHeap()) now))
-                        (dueExpiredIdle (idleHeap()) now)
-                elif preferredKind = -1L then
-                    let first = pickEarlierRec (dueRoot (regularHeap()) now) (dueRoot (rafHeap()) now)
-                    let nonIdle =
-                        pickEarlierRec
-                            (pickEarlierRec first (dueRoot (browserHeap()) now))
-                            (dueExpiredIdle (idleHeap()) now)
-                    if not (isUndefined nonIdle) then nonIdle
-                    else dueRoot (idleHeap()) now
+            // The heap holds the live record itself. No page code runs between
+            // selection and dispatch, so there is no need to look its id up again.
+            if preferredKind = 3L then dueRoot (browserHeap()) now
+            elif preferredKind = 1L then dueRoot (rafHeap()) now
+            elif preferredKind = 2L then dueRoot (idleHeap()) now
+            elif preferredKind < 0L then
+                let nonRafFirst = JsHeap.get (timerState()) (JsHeap.nameLiteral "preferNonRaf") = JsHeap.bool true
+                let raf = dueRoot (rafHeap()) now
+                if not nonRafFirst && not (isUndefined raf) then raf
                 else
-                    let candidate = dueRoot (regularHeap()) now
-                    if not (isUndefined candidate) && recKind candidate = preferredKind then candidate
-                    else JsHeap.undefined()
-            if isUndefined selected then 0L else recId selected
+                    let idle = idleHeap()
+                    let nonRaf =
+                        pickEarlierRec
+                            (pickEarlierRec (dueRoot (regularHeap()) now) (dueRoot (browserHeap()) now))
+                            (dueExpiredIdle idle now)
+                    if not (isUndefined nonRaf) then nonRaf
+                    elif not (isUndefined raf) then raf
+                    else dueRoot idle now
+            else
+                let candidate = dueRoot (regularHeap()) now
+                if not (isUndefined candidate) && recKind candidate = preferredKind then candidate
+                else JsHeap.undefined()
 
         and markBrowserTask (arrowThis: JsHeap.Value) (idValue: JsHeap.Value) =
             let id = numberOrZero idValue
@@ -424,33 +424,36 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
             (arg3: JsHeap.Value)
             (arg4: JsHeap.Value)
             =
-            let args = JsHeap.newArray 0L
-            if hasTimerArg arg0 || hasTimerArg arg1 || hasTimerArg arg2 || hasTimerArg arg3 || hasTimerArg arg4 then
-                JsHeap.arrayPush args arg0 |> ignore
-            if hasTimerArg arg1 || hasTimerArg arg2 || hasTimerArg arg3 || hasTimerArg arg4 then
-                JsHeap.arrayPush args arg1 |> ignore
-            if hasTimerArg arg2 || hasTimerArg arg3 || hasTimerArg arg4 then
-                JsHeap.arrayPush args arg2 |> ignore
-            if hasTimerArg arg3 || hasTimerArg arg4 then
-                JsHeap.arrayPush args arg3 |> ignore
-            if hasTimerArg arg4 then
-                JsHeap.arrayPush args arg4 |> ignore
-            args
+            let count =
+                if hasTimerArg arg4 then 5L
+                elif hasTimerArg arg3 then 4L
+                elif hasTimerArg arg2 then 3L
+                elif hasTimerArg arg1 then 2L
+                elif hasTimerArg arg0 then 1L
+                else 0L
+            if count = 0L then JsHeap.undefined()
+            else
+                let args = JsHeap.newArray count
+                JsHeap.arraySet args 0L arg0 |> ignore
+                if count > 1L then JsHeap.arraySet args 1L arg1 |> ignore
+                if count > 2L then JsHeap.arraySet args 2L arg2 |> ignore
+                if count > 3L then JsHeap.arraySet args 3L arg3 |> ignore
+                if count > 4L then JsHeap.arraySet args 4L arg4 |> ignore
+                args
 
-        and clearByNumericId (timerIdToClear: int64) =
-            if timerIdToClear > 0L then
-                let map = records()
-                let recVal = getById map timerIdToClear
-                if JsHeap.kind recVal = JsHeap.ValueKind.array then
-                    let hk = recHeapKind recVal
-                    if hk >= 0L then
-                        heapRemove (heapForKind hk) recVal
-                        publishHints()
-                    putById map timerIdToClear (JsHeap.undefined())
-            JsHeap.undefined()
+        and clearTimerEntry (recVal: JsHeap.Value) =
+            let hk = recHeapKind recVal
+            if hk >= 0L then
+                heapRemove (heapForKind hk) recVal
+                publishHints()
+            putById (records()) (recId recVal) (JsHeap.undefined())
 
         and clearById (arrowThis: JsHeap.Value) (idValue: JsHeap.Value) =
-            clearByNumericId (numberOrZero idValue)
+            let id = numberOrZero idValue
+            if id > 0L then
+                let recVal = getById (records()) id
+                if JsHeap.kind recVal = JsHeap.ValueKind.array then clearTimerEntry recVal
+            JsHeap.undefined()
 
         and parseIdleTimeout (options: JsHeap.Value) =
             if isObjectLike options then
@@ -539,11 +542,11 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
             schedule cb delayValue true false false 0L (argList5 arg0 arg1 arg2 arg3 arg4)
 
         and requestAnimationFrameFn (arrowThis: JsHeap.Value) (cb: JsHeap.Value) =
-            schedule cb (JsHeap.int 0L) false true false 0L (JsHeap.newArray 0L)
+            schedule cb (JsHeap.int 0L) false true false 0L (JsHeap.undefined())
 
         and requestIdleCallbackFn (arrowThis: JsHeap.Value) (cb: JsHeap.Value) (options: JsHeap.Value) =
             let timeoutMs = parseIdleTimeout options
-            schedule cb (JsHeap.int 0L) false false true timeoutMs (JsHeap.newArray 0L)
+            schedule cb (JsHeap.int 0L) false false true timeoutMs (JsHeap.undefined())
 
         and queueMicrotaskFn (arrowThis: JsHeap.Value) (cb: JsHeap.Value) =
             if isFunction cb then
@@ -557,9 +560,6 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
         and drainMicrotasksUnlessHostAsyncReady () =
             if HostTimer.asyncReady() > 0L then 0L
             else drainMicrotasksOnce()
-
-        and clearTimerEntry (timerIdToClear: int64) =
-            clearByNumericId timerIdToClear |> ignore
 
         and appendDeferredCallbackMicrotasks (head: JsHeap.Value) (tail: JsHeap.Value) =
             let empty = HostTimer.microtaskEmpty()
@@ -595,9 +595,9 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
             if vmTurn && HostTimer.vmYieldActive() > 0L then
                 deferCallbackMicrotasks headAtEnter tailAtEnter
 
-        and runDueTimer (timerId: int64) =
-            let recVal = getById (records()) timerId
-            if JsHeap.kind recVal = JsHeap.ValueKind.array then
+        and runDueTimer (recVal: JsHeap.Value) (alternate: bool) =
+            if not (isUndefined recVal) then
+                let timerId = recId recVal
                 let cb = JsHeap.arrayGetIndex recVal 1L
                 if isFunction cb then
                     let now = (%clockExpr)
@@ -612,12 +612,15 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                         let hasTimeout = (flags &&& 8L) <> 0L
                         let didTimeout = hasTimeout && time <= now
                         let timerKind = recKind recVal
-                        let delay = recDelay recVal
+                        // A single callback can consume the whole turn. Give
+                        // the other task source first opportunity next time.
+                        if alternate then
+                            JsHeap.set (timerState()) (JsHeap.nameLiteral "preferNonRaf") (JsHeap.bool raf) |> ignore
                         if repeat then
-                            let due = now + delay
+                            let due = now + recDelay recVal
                             updateActiveTimer recVal due timerKind
                         else
-                            clearTimerEntry timerId
+                            clearTimerEntry recVal
                         let vmTurn = JsHeap.get (timerState()) (JsHeap.nameLiteral "__vmTurn") = JsHeap.bool true
                         let headAtEnter =
                             if vmTurn then HostTimer.microtaskHead() else HostTimer.microtaskEmpty()
@@ -666,7 +669,7 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                     else
                         0L
                 else
-                    clearTimerEntry timerId
+                    clearTimerEntry recVal
                     0L
             else
                 0L
@@ -704,23 +707,7 @@ let timerGlobalsWithClockQuotation (clockExpr: Expr<int64>) : Expr<JsHeap.Value>
                         keepGoing <- false
                     else
                         let now = (%clockExpr)
-                        let id =
-                            if preferredKind >= 0L then selectDueTimer preferredKind now
-                            else
-                                // Alternate the first opportunity across turns too: a single
-                                // callback can consume the entire turn, in either task source.
-                                let nonRafFirst =
-                                    JsHeap.get (timerState()) (JsHeap.nameLiteral "preferNonRaf") = JsHeap.bool true
-                                let first = selectDueTimer (if nonRafFirst then -2L else 1L) now
-                                if first > 0L then first else selectDueTimer -1L now
-                        let ranNow =
-                            if id <= 0L then 0L
-                            else
-                                if preferredKind < 0L then
-                                    let recVal = getById (records()) id
-                                    let ranRaf = JsHeap.kind recVal = JsHeap.ValueKind.array && recKind recVal = 1L
-                                    JsHeap.set (timerState()) (JsHeap.nameLiteral "preferNonRaf") (JsHeap.bool ranRaf) |> ignore
-                                runDueTimer id
+                        let ranNow = runDueTimer (selectDueTimer preferredKind now) (preferredKind < 0L)
                         ran <- ran + ranNow
                         let didRun = ranNow > 0L
 
