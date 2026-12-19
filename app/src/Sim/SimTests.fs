@@ -15204,6 +15204,96 @@ let private testBatch78TabFocusScroll () =
             passed, sprintf "focused1=%A scroll1=%A focused2=%A scroll2=%A" focused1 res1.ScrollY focused2 res2.ScrollY
     )
 
+let private testBatch79FragmentScrollInline () =
+    test "VmDocument: fragment navigation scrolls to flattened inline targets using document Y" (fun () ->
+        let html = """<!doctype html><html><body style="margin:0">
+            <a id="jump" href="#sec">Jump</a>
+            <a id="top" href="#">Top</a>
+            <div style="height:1600px"></div>
+            <p style="margin:0">See <a id="sec" href="/pages/css/"><abbr title="CSS">CSS</abbr> Guide</a> for details.</p>
+        </body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            ignore (Browser.VmDocument.layout doc 390.0 844.0)
+            let jump = Browser.MutableDom.getElementById doc.Root "jump"
+            let top = Browser.MutableDom.getElementById doc.Root "top"
+            let nav1, scroll1 = Browser.VmDocument.followHyperlink doc jump
+            doc.ScrollY <- 400.0
+            ignore (Browser.VmDocument.layout doc 390.0 844.0)
+            let nav2, scroll2 = Browser.VmDocument.followHyperlink doc jump
+            let navTop, scrollTop = Browser.VmDocument.followHyperlink doc top
+            let ok =
+                match scroll1, scroll2 with
+                | Some y1, Some y2 ->
+                    nav1.IsNone && nav2.IsNone && navTop.IsNone
+                    && y1 > 1550.0 && y1 < 1700.0
+                    && abs (y2 - y1) < 1.0
+                    && scrollTop = Some 0.0
+                | _ -> false
+            Browser.VmDocument.dispose doc
+            ok, sprintf "scroll1=%A scroll2=%A scrollTop=%A url=%s" scroll1 scroll2 scrollTop doc.Url
+    )
+
+    test "ImageLoader: data:image/svg+xml decodes in memory without writing cache file" (fun () ->
+        let oldSyncMode = Browser.ImageLoader.syncMode
+        try
+            Platform.ImageDecode.init ignore
+            let cacheDir =
+                System.IO.Path.Combine(
+                    System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile),
+                    ".cache",
+                    "browser-browser")
+            let cachePathFor (u: string) =
+                use sha = System.Security.Cryptography.SHA256.Create()
+                let hash =
+                    sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(u))
+                    |> Array.map (fun b -> b.ToString("x2"))
+                    |> System.String.Concat
+                System.IO.Path.Combine(cacheDir, hash + ".data")
+            let svgSync = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"11\" height=\"13\"><rect width=\"11\" height=\"13\"/></svg>"
+            let urlSync = "data:image/svg+xml," + System.Uri.EscapeDataString(svgSync)
+            let svgAsync = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"17\" height=\"19\"><rect width=\"17\" height=\"19\"/></svg>"
+            let urlAsync = "data:image/svg+xml;charset=utf-8;base64," + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(svgAsync))
+            let urlBad = "data:image/svg+xml-no-comma"
+
+            Browser.ImageLoader.syncMode <- true
+            let resSync = Browser.ImageLoader.tryLoadImageResource urlSync
+            let resBad = Browser.ImageLoader.tryLoadImageResource urlBad
+            let syncOk =
+                match resSync with
+                | Some (Browser.ImageLoader.UndecodedImage (ct, bytes)) ->
+                    ct = "image/svg+xml" && System.Text.Encoding.UTF8.GetString(bytes) = svgSync
+                | _ -> false
+            let badOk =
+                match resBad with
+                | Some (Browser.ImageLoader.FailedImage reason) -> reason.StartsWith("download failed:")
+                | _ -> false
+
+            Browser.ImageLoader.syncMode <- false
+            let mutable resAsync = Browser.ImageLoader.tryLoadImageResource urlAsync
+            let mutable spins = 0
+            while resAsync.IsNone && spins < 200 do
+                System.Threading.Thread.Sleep(5)
+                resAsync <- Browser.ImageLoader.tryLoadImageResource urlAsync
+                spins <- spins + 1
+            let asyncOk =
+                match resAsync with
+                | Some (Browser.ImageLoader.UndecodedImage (ct, bytes)) ->
+                    ct = "image/svg+xml;charset=utf-8" && System.Text.Encoding.UTF8.GetString(bytes) = svgAsync
+                | _ -> false
+
+            let noDiskSync = not (System.IO.File.Exists(cachePathFor urlSync))
+            let noDiskAsync = not (System.IO.File.Exists(cachePathFor urlAsync))
+            let ok = syncOk && badOk && asyncOk && noDiskSync && noDiskAsync
+            ok, sprintf "syncOk=%b badOk=%b asyncOk=%b noDiskSync=%b noDiskAsync=%b spins=%d resAsync=%A" syncOk badOk asyncOk noDiskSync noDiskAsync spins (Option.map (function Browser.ImageLoader.UndecodedImage (ct, _) -> ct | Browser.ImageLoader.FailedImage e -> "err:" + e | Browser.ImageLoader.LoadedImage _ -> "loaded") resAsync)
+        finally
+            Browser.ImageLoader.syncMode <- oldSyncMode
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -15723,6 +15813,7 @@ let runAll () =
     testBatch69SelectiveInvalidation()
     testBatch70CompatAndPerf()
     testBatch78TabFocusScroll()
+    testBatch79FragmentScrollInline()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

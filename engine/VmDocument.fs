@@ -3049,13 +3049,15 @@ let private setActive (doc: Document) node =
     doc.Active <- node
 
 let private fragmentPosition (doc: Document) (target: DomNode) =
-    let mutable found = None
-    let rec walk ax ay (box: IncrementalLayout.MLayoutBox) =
-        let x, y = ax + box.x, ay + box.y
-        if found.IsNone && box.nodeId = target.id then found <- Some y
-        for child in box.children do walk x y child
-    match doc.Layout with Some root -> walk 0.0 0.0 root | None -> ()
-    found
+    match doc.Layout with
+    | None -> None
+    | Some root ->
+        // Flattened display:inline elements have no own box in doc.Layout; reuse fragmentsFor
+        // (same viewport-relative bounds as getBoundingClientRect) and convert to document Y.
+        let index = clientBoxes doc root
+        match fragmentsFor doc index target with
+        | true, entry -> Some (entry.Bounds.y + doc.ScrollY)
+        | _ -> None
 
 let private focusScrollTarget (doc: Document) (target: DomNode) : float option =
     if doc.ViewHeight <= 0.0 then None

@@ -157,6 +157,35 @@ let getImageSize (url: string) : (int * int) option =
 /// Optional filter function — set by BrowserApp to check adblock before image fetch
 let mutable imageFilter : (string -> bool) option = None
 
+let private decodeSvgDataUrl (url: string) : Result<string * byte[], string> =
+    let comma = url.IndexOf(',')
+    if comma < 0 then Error "download failed: Invalid data URL"
+    else
+        try
+            let metadata = url.Substring("data:".Length, comma - "data:".Length)
+            let payload = url.Substring(comma + 1)
+            let parts = metadata.Split([| ';' |], StringSplitOptions.None)
+            let isBase64 =
+                parts
+                |> Array.exists (fun part -> part.Equals("base64", StringComparison.OrdinalIgnoreCase))
+            let firstPart = if parts.Length > 0 then parts.[0] else ""
+            let parameters =
+                parts
+                |> Array.skip (if parts.Length > 0 then 1 else 0)
+                |> Array.filter (fun part ->
+                    not (String.IsNullOrWhiteSpace part)
+                    && not (part.Equals("base64", StringComparison.OrdinalIgnoreCase)))
+            let contentTypeParts =
+                if String.IsNullOrWhiteSpace firstPart then [| "image/svg+xml" |]
+                else Array.append [| firstPart |] parameters
+            let decodedPayload = Uri.UnescapeDataString(payload)
+            let bytes =
+                if isBase64 then Convert.FromBase64String(decodedPayload)
+                else Text.Encoding.UTF8.GetBytes(decodedPayload)
+            Ok (String.Join(";", contentTypeParts), bytes)
+        with ex ->
+            Error (sprintf "download failed: %s" ex.Message)
+
 /// Load image from URL or file path (async-aware with cache).
 let private loadImageLive (url: string) : Result<Framebuffer, string> =
     // Check adblock filter before loading
@@ -177,9 +206,26 @@ let private loadImageLive (url: string) : Result<Framebuffer, string> =
             // First request — start async decode
             printfn "Loading image: %s" url
             let isHttp = url.StartsWith("http://") || url.StartsWith("https://")
+            let isSvgDataUrl = url.StartsWith("data:image/svg+xml", StringComparison.OrdinalIgnoreCase)
             if isHttp && not syncMode then
                 startHttpLoad url
                 Error "loading"
+            elif isSvgDataUrl && not syncMode then
+                match decodeSvgDataUrl url with
+                | Error reason ->
+                    let result = Error reason
+                    cache.[url] <- result
+                    result
+                | Ok (contentType, bytes) ->
+                    let rememberResponse () =
+                        undecoded.[url] <- Ok (contentType, bytes)
+                    if Platform.ImageDecode.requestDecodeBytes url bytes rememberResponse then
+                        cache.[url] <- Error "loading"
+                    else
+                        // The decoder already cached its initialization error.
+                        rememberResponse()
+                        onLoadSettled url
+                    Error "loading"
             elif syncMode then
                 try
                     let result =
@@ -190,6 +236,15 @@ let private loadImageLive (url: string) : Result<Framebuffer, string> =
                             | Ok _ -> ()
                             | Error _ -> undecoded.[url] <- Ok (defaultArg contentType "", bytes)
                             decoded
+                        elif isSvgDataUrl then
+                            match decodeSvgDataUrl url with
+                            | Error reason -> Error reason
+                            | Ok (contentType, bytes) ->
+                                let decoded = Platform.ImageDecode.decodeBytesToFramebuffer bytes
+                                match decoded with
+                                | Ok _ -> ()
+                                | Error _ -> undecoded.[url] <- Ok (contentType, bytes)
+                                decoded
                         else
                             let path = HttpFetch.fetchToFile url
                             if String.IsNullOrEmpty(path) then Error "download failed"
