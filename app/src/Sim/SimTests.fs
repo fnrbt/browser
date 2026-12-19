@@ -10219,14 +10219,17 @@ let private testWebFontLoadOrder () =
         let resolve (url: string) = if url.Contains "blocked" then None else Some ("https://f.example/" + url)
         let loads = Browser.Cascade.webFontLoads resolve faces
         let got = loads |> List.map (fun l -> sprintf "%s %s %d #%d" l.Family l.Url l.Weight l.Rank)
+        // B72-8 (Cascade.webFontLoads): retain distinct URLs for identical unicode-range and
+        // prioritize later CSS @font-face rules (-srcIdx) per CSS cascade/fallback order.
         let expected = [
-            "Web https://f.example/web-latin.woff2 400 #0"
-            "Web https://f.example/web-cyrillic.woff2 400 #1"
+            "Web https://f.example/web-latin-copy.woff2 400 #0"
+            "Web https://f.example/web-latin.woff2 400 #1"
             "Var https://f.example/var.ttf 100 #2"
             "Var https://f.example/var.ttf 900 #3"
             "Var https://f.example/var.ttf 400 #4"
             "Var https://f.example/var.ttf 700 #5"
-            "Web https://f.example/web-latin-ext.woff2 400 #6" ]
+            "Web https://f.example/web-cyrillic.woff2 400 #6"
+            "Web https://f.example/web-latin-ext.woff2 400 #7" ]
         // Registered out of order (background loads finish in any order): the rank decides.
         let bytes = System.IO.File.ReadAllBytes dejaVuSansPath
         let store = Browser.Fonts.installed ()

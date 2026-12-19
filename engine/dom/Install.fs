@@ -612,6 +612,155 @@ let private installBlobFetch (realm: Binding.Realm) =
                 else JsInterop.invoke original this args)
         JsInterop.set realm.Global "fetch" wrapped
 
+/// ES2025 Iterator.prototype helper consumer methods (ECMA-262 §27.1.4).
+/// Only installs each method if absent so native runtime implementations take precedence.
+let private installIteratorHelpers (realm: Binding.Realm) (iteratorPrototype: JsValue) =
+    if JsInterop.valueKind iteratorPrototype >= 6 then
+        let closeIterator (it: JsValue) =
+            let ret = JsInterop.get it "return"
+            if not (Binding.isUndefined ret) && not (JsInterop.strictEquals ret (JsInterop.nullValue ())) then
+                if not (JsInterop.isCallable ret) then
+                    Binding.typeError<unit> "Iterator return is not a function"
+                Binding.callWith ret it [] |> ignore
+        let requireIterDirect (this: JsValue) =
+            if JsInterop.valueKind this < 6 then
+                Binding.typeError<JsValue> "Iterator method called on non-object"
+            else
+                let nextMethod = JsInterop.get this "next"
+                if not (JsInterop.isCallable nextMethod) then
+                    Binding.typeError<JsValue> "Iterator next is not a function"
+                else nextMethod
+        let requireCallable (it: JsValue) (fn: JsValue) (name: string) =
+            if not (JsInterop.isCallable fn) then
+                closeIterator it
+                Binding.typeError<unit> (name + " is not a function")
+        let defineIfMissing (name: string) (fn: JsValue) =
+            if Binding.isUndefined (JsInterop.get iteratorPrototype name) then
+                Binding.defineValue realm iteratorPrototype name fn true false true
+        let runFind (mode: int) =
+            let name =
+                if mode = 0 then "find"
+                elif mode = 1 then "some"
+                else "every"
+            JsInterop.export1 name 1 (fun this _ predicate ->
+                let nextMethod = requireIterDirect this
+                requireCallable this predicate name
+                let mutable shouldClose = false
+                let mutable doneFlag = false
+                let mutable counter = 0
+                let mutable result =
+                    if mode = 0 then JsInterop.undefined ()
+                    elif mode = 1 then JsInterop.ofBoolean false
+                    else JsInterop.ofBoolean true
+                try
+                    while not doneFlag do
+                        let step = Binding.callWith nextMethod this []
+                        if JsInterop.valueKind step < 6 then
+                            Binding.typeError<unit> "Iterator result is not an object"
+                        elif JsInterop.toBoolean (JsInterop.get step "done") then
+                            doneFlag <- true
+                        else
+                            let value = JsInterop.get step "value"
+                            shouldClose <- true
+                            let matched = JsInterop.toBoolean (Binding.callWith predicate (JsInterop.undefined ()) [ value; JsInterop.ofInt counter ])
+                            if mode = 0 && matched then
+                                result <- value
+                                doneFlag <- true
+                            elif mode = 1 && matched then
+                                result <- JsInterop.ofBoolean true
+                                doneFlag <- true
+                            elif mode = 2 && not matched then
+                                result <- JsInterop.ofBoolean false
+                                doneFlag <- true
+                            else
+                                shouldClose <- false
+                                counter <- counter + 1
+                finally
+                    if shouldClose then closeIterator this
+                result)
+        defineIfMissing "find" (runFind 0)
+        defineIfMissing "some" (runFind 1)
+        defineIfMissing "every" (runFind 2)
+        defineIfMissing "forEach"
+            (JsInterop.export1 "forEach" 1 (fun this _ fn ->
+                let nextMethod = requireIterDirect this
+                requireCallable this fn "forEach"
+                let mutable shouldClose = false
+                let mutable doneFlag = false
+                let mutable counter = 0
+                try
+                    while not doneFlag do
+                        let step = Binding.callWith nextMethod this []
+                        if JsInterop.valueKind step < 6 then
+                            Binding.typeError<unit> "Iterator result is not an object"
+                        elif JsInterop.toBoolean (JsInterop.get step "done") then
+                            doneFlag <- true
+                        else
+                            let value = JsInterop.get step "value"
+                            shouldClose <- true
+                            Binding.callWith fn (JsInterop.undefined ()) [ value; JsInterop.ofInt counter ] |> ignore
+                            shouldClose <- false
+                            counter <- counter + 1
+                finally
+                    if shouldClose then closeIterator this
+                JsInterop.undefined ()))
+        defineIfMissing "toArray"
+            (JsInterop.export0 "toArray" 0 (fun this _ ->
+                let nextMethod = requireIterDirect this
+                let items = ResizeArray<JsValue>()
+                let mutable doneFlag = false
+                while not doneFlag do
+                    let step = Binding.callWith nextMethod this []
+                    if JsInterop.valueKind step < 6 then
+                        Binding.typeError<unit> "Iterator result is not an object"
+                    elif JsInterop.toBoolean (JsInterop.get step "done") then
+                        doneFlag <- true
+                    else
+                        items.Add (JsInterop.get step "value")
+                let arr = JsInterop.newArray items.Count
+                let mutable i = 0
+                while i < items.Count do
+                    JsInterop.setIndex arr i items.[i]
+                    i <- i + 1
+                arr))
+        defineIfMissing "reduce"
+            (JsInterop.export "reduce" 1 (fun this args ->
+                let nextMethod = requireIterDirect this
+                let argc = JsInterop.arrayLength args
+                let reducer = Binding.arg args 0
+                requireCallable this reducer "reduce"
+                let mutable hasAcc = argc >= 2
+                let mutable acc = if hasAcc then Binding.arg args 1 else JsInterop.undefined ()
+                let mutable counter = 0
+                if not hasAcc then
+                    let first = Binding.callWith nextMethod this []
+                    if JsInterop.valueKind first < 6 then
+                        Binding.typeError<unit> "Iterator result is not an object"
+                    elif JsInterop.toBoolean (JsInterop.get first "done") then
+                        Binding.typeError<unit> "Reduce of empty iterator with no initial value"
+                    else
+                        acc <- JsInterop.get first "value"
+                        hasAcc <- true
+                        counter <- 1
+                let mutable shouldClose = false
+                let mutable doneFlag = false
+                try
+                    while not doneFlag do
+                        let step = Binding.callWith nextMethod this []
+                        if JsInterop.valueKind step < 6 then
+                            Binding.typeError<unit> "Iterator result is not an object"
+                        elif JsInterop.toBoolean (JsInterop.get step "done") then
+                            doneFlag <- true
+                        else
+                            let value = JsInterop.get step "value"
+                            shouldClose <- true
+                            acc <- Binding.callWith reducer (JsInterop.undefined ()) [ acc; value; JsInterop.ofInt counter ]
+                            shouldClose <- false
+                            counter <- counter + 1
+                finally
+                    if shouldClose then closeIterator this
+                acc))
+
 let private installUrlExtras (realm: Binding.Realm) =
     let symbol = JsInterop.get realm.Global "Symbol"
     let iteratorKey = JsInterop.get symbol "iterator"
@@ -623,6 +772,7 @@ let private installUrlExtras (realm: Binding.Realm) =
         Binding.callWith values (JsInterop.newArray 0) []
     let iteratorPrototype =
         Binding.callWith getPrototypeOf realm.ObjectCtor [ Binding.callWith getPrototypeOf realm.ObjectCtor [ arrayIterator ] ]
+    installIteratorHelpers realm iteratorPrototype
     let prototype = JsInterop.newObject ()
     Binding.setPrototype realm prototype iteratorPrototype
     Binding.defineValueKey realm prototype realm.ToStringTag (JsInterop.ofString "URLSearchParams Iterator") false false true
