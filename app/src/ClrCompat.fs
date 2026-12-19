@@ -412,7 +412,7 @@ let private renderDocumentCore backend (archive: SeedArchive) (url: string) (htm
             let layoutPaintMs = lpSw.Elapsed.TotalMilliseconds
 
             let rasterSw = Stopwatch.StartNew()
-            let scrollable = Browser.RenderService.translateScrollable ops
+            let scrollable = Browser.RenderService.translateScrollable 1.0 ops
             let cmds =
                 Browser.RenderService.resolveForComposition 0.0 0.0 scrollable
                 |> App.BrowserApp.cullCommandsToViewport 0.0 0.0 vw vh Matrix3x2.identity

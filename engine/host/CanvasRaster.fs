@@ -273,7 +273,7 @@ type Session() =
         | Some p ->
             [ for run in runs do
                 let outline =
-                    match Browser.FontCache.instanceOutline run.Face run.Weight with
+                    match Browser.FontCache.instanceOutline run.Face run.Weight run.FontSize with
                     | Some outline -> Some outline
                     | None -> Browser.FontCache.defaultOutline run.Face
                 match outline with

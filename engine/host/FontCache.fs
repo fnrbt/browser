@@ -195,25 +195,22 @@ let fontData (handle: int) : Rbt.Renderer.Text.FontData option =
 // Variable faces drawn away from their default instance
 // ---------------------------------------------------------------------------
 
-/// Per (handle, wght): the face's Rbt.OpenType font with the avar maps read right
-/// (Browser.Fonts.avarMaps), cached weight coordinate map, and unitsPerEm, or None
-/// when the weight leaves the face at its default instance.
-let private instances = System.Collections.Concurrent.ConcurrentDictionary<struct (int * int), (Rbt.OpenType.Font.Font * Map<string, float> * float) option>()
-let private instanceOutlines = System.Collections.Concurrent.ConcurrentDictionary<struct (int * int * int), Rbt.Renderer.Types.PathSeg list>()
+/// Resolve a variable font once per face. Sizes that clamp to the same optical
+/// coordinate share both their variation map and their unscaled outlines.
+let private variableFaces = System.Collections.Concurrent.ConcurrentDictionary<int, (Rbt.OpenType.Font.Font * Rbt.OpenType.Variation.VariationAxis[] * Rbt.OpenType.Variation.VariationAxis option) option>()
+let private instances = System.Collections.Concurrent.ConcurrentDictionary<struct (int * int * float), Map<string, float>>()
+let private instanceOutlines = System.Collections.Concurrent.ConcurrentDictionary<struct (int * int * float * int), Rbt.Renderer.Types.PathSeg list>()
 
-let private instanceOf (handle: int) (weight: int) : (Rbt.OpenType.Font.Font * Map<string, float> * float) option =
-    instances.GetOrAdd(struct (handle, weight), fun _ ->
-        match fontData handle |> Option.bind Rbt.Renderer.Text.tryOpenTypeFont with
+let private variableFace handle =
+    variableFaces.GetOrAdd(handle, fun h ->
+        match fontData h |> Option.bind Rbt.Renderer.Text.tryOpenTypeFont with
         | Some font ->
             match font.Variation with
             | Some variation ->
-                match Browser.Fonts.weightCoordinate variation.Fvar.Axes weight with
-                | Some coordinate ->
-                    let avar = Browser.Fonts.avarMaps font.Data variation.Fvar.Axes.Length
-                    let coords = Map.ofList [ "wght", coordinate ]
-                    let upem = float font.Head.UnitsPerEm
-                    Some ({ font with Variation = Some { variation with Avar = avar } }, coords, upem)
-                | None -> None
+                let axes = variation.Fvar.Axes
+                let avar = Browser.Fonts.avarMaps font.Data axes.Length
+                let optical = axes |> Array.tryFind (fun a -> a.Tag = "opsz")
+                Some ({ font with Variation = Some { variation with Avar = avar } }, axes, optical)
             | None -> None
         | None -> None)
 
@@ -228,22 +225,30 @@ let private rendererOutline font glyph coords =
             yield Rbt.Renderer.Types.CubicTo (Rbt.Renderer.Types.vec2 cx1 (-cy1), Rbt.Renderer.Types.vec2 cx2 (-cy2), Rbt.Renderer.Types.vec2 x (-y))
         | Rbt.OpenType.Outline.Close -> yield Rbt.Renderer.Types.Close ]
 
-/// The unitsPerEm and outlines of a variable face drawn at a CSS weight, without
-/// re-acquiring registryLock or re-allocating coords maps per DrawGlyphs op.
-let tryInstanceInfo (handle: int) (weight: int) : (float * (int -> Rbt.Renderer.Types.PathSeg list)) option =
-    match instanceOf handle weight with
-    | Some (font, coords, upem) ->
-        Some (upem, fun glyph ->
-            instanceOutlines.GetOrAdd(struct (handle, weight, glyph), fun _ -> rendererOutline font glyph coords))
+/// Draw at the same weight and optical size that supplied the HVAR advances.
+let tryInstanceInfo (handle: int) (weight: int) (fontSize: float) =
+    match variableFace handle with
     | None -> None
+    | Some (font, axes, optical) ->
+        let w = Browser.Fonts.weightCoordinate axes weight
+        let o = Browser.Fonts.opticalCoordinate optical fontSize
+        if w.IsNone && o.IsNone then None
+        else
+            let size = defaultArg o 0.0
+            let key = struct (handle, weight, size)
+            let coords =
+                match instances.TryGetValue key with
+                | true, cached -> cached
+                | _ ->
+                    let values =
+                        [ match w with Some v -> yield "wght", v | None -> ()
+                          match o with Some v -> yield "opsz", v | None -> () ]
+                    instances.GetOrAdd(key, Map.ofList values)
+            Some (float font.Head.UnitsPerEm, fun glyph ->
+                instanceOutlines.GetOrAdd(struct (handle, weight, size, glyph), fun _ -> rendererOutline font glyph coords))
 
-/// The outlines of a variable face drawn at a CSS weight (the display list's DrawGlyphs weight):
-/// glyph id -> path in font units, y down, at the face's wght coordinate
-/// (Browser.Fonts.weightCoordinate, the instance the engine measured). None when the face is not
-/// variable or the weight is its default instance: the renderer draws it as it is (Rbt.Renderer
-/// 0.1.4 draws a variable face's default instance only; Noto Sans JP's is Thin).
-let instanceOutline (handle: int) (weight: int) : (int -> Rbt.Renderer.Types.PathSeg list) option =
-    tryInstanceInfo handle weight |> Option.map snd
+let instanceOutline handle weight fontSize =
+    tryInstanceInfo handle weight fontSize |> Option.map snd
 
 let defaultOutline handle =
     fontData handle |> Option.bind Rbt.Renderer.Text.tryOpenTypeFont

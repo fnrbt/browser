@@ -7959,7 +7959,7 @@ let private testCanvasRasterSampling () =
         let source = canvas.Resolve 1
         let bitmap = Browser.ImageHandles.ofFramebuffer source
         let draw = Browser.DrawOp.DrawImage(2., 3., float w, float h, bitmap)
-        let content = Browser.RenderService.translateScrollable [ draw ]
+        let content = Browser.RenderService.translateScrollable 1.0 [ draw ]
         let original = [ Cmd.DrawImage(source, rect 0. 0. (float w) (float h), rect 2. 3. (float w) (float h), true) ]
         let raster m cmds =
             let frame = Scene.render (Raster.create()) 48 40 [ Cmd.Clear Color.white; Cmd.Group(m, 1., cmds) ]
@@ -10056,7 +10056,7 @@ let private tableBytes (build: (int -> unit) -> (int -> unit) -> (int -> unit) -
 /// is the lightest, with an avar map (0.375 -> 0.5), and one glyph ("A", glyph 1): a 400x600 square
 /// at x 100 with advance 600, which the axis moves 200 units right (gvar) and widens by 200 (HVAR)
 /// at 900. At weight 400: normalized 0.375, 0.5 after avar, so +100 (0.375 and +75 without avar).
-let private variableTestFont () : byte[] =
+let private variableTestFont axisTag minSize maxSize : byte[] =
     let f2dot14 (v: float) = int (System.Math.Round(v * 16384.0)) &&& 0xFFFF
     assembleSfnt [
         "cmap", tableBytes (fun _ u16 u32 ->
@@ -10085,7 +10085,7 @@ let private variableTestFont () : byte[] =
             for dy in [ 0; 0; 600; 0 ] do u16 dy)
         "fvar", tableBytes (fun _ u16 u32 ->
             u16 1; u16 0; u16 16; u16 2; u16 1; u16 20; u16 0; u16 8
-            u32 0x77676874; u32 (100 <<< 16); u32 (100 <<< 16); u32 (900 <<< 16); u16 0; u16 256)
+            u32 axisTag; u32 (minSize <<< 16); u32 (minSize <<< 16); u32 (maxSize <<< 16); u16 0; u16 256)
         "avar", tableBytes (fun _ u16 _ ->
             u16 1; u16 0; u16 0; u16 1
             u16 4
@@ -10174,10 +10174,41 @@ let private testRtlTextDrawnInDisplayOrder () =
         failures |> List.map (fun (name, got, expected) -> sprintf "%s: got %A expected %A" name got expected) |> String.concat "; "
     )
 
+let private testVariableOpticalSize () =
+    test "text: automatic optical size clamps and separates measured and painted instances" (fun () ->
+        let family = "Sim Optical Face"
+        Browser.FontCache.registerWebFont family 400 false (variableTestFont 0x6f70737a 10 50)
+        try
+            let handle = Browser.Fonts.resolvedFace [family] 400 false |> Option.get
+            let sample size =
+                let style = { Browser.Style.Style.defaults with FontFamily = [family]; FontSize = size }
+                let width = Browser.TextMetrics.measureTextForStyle style "A"
+                let x =
+                    match Browser.FontCache.instanceOutline handle 400 size with
+                    | None -> None
+                    | Some outline ->
+                        match outline 1 with
+                        | Rbt.Renderer.Types.MoveTo p :: _ -> Some (float p.X)
+                        | _ -> failwith "expected first contour"
+                round (width * 1000.0 / size), x
+            let samples = [25.0; 8.0; 60.0; 25.0] |> List.map sample
+            let glyph = Browser.DrawOp.DrawGlyphs([|1us|], [|0.0, 20.0|], handle, 25.0, 400, false, "A")
+            let cmds =
+                Browser.RenderService.translateScrollable 2.0
+                    [ Browser.DrawOp.SetFillColor { R=0uy; G=0uy; B=0uy; A=255uy }; glyph ]
+                |> Browser.RenderService.resolveForComposition 0.0 0.0
+            let frame = Scene.render (Raster.create()) 48 48 [ Cmd.Clear Color.white; Cmd.Group(Matrix3x2.scale 2.0 2.0, 1.0, cmds) ]
+            // The square at (5,5)..(15,20) must cover (25,15) at 2x zoom.
+            let pixels = frame.Px.Span
+            let zoomed = pixels.[15 * frame.W + 25] &&& 255u = 0u && pixels.[15 * frame.W + 35] &&& 255u = 255u
+            zoomed && samples = [700.0, Some 200.0; 600.0, None; 800.0, Some 300.0; 700.0, Some 200.0],
+            sprintf "optical advances and outline origins: %A, zoomed=%b" samples zoomed
+        finally Browser.FontCache.clearCache ())
+
 let private testVariableFaceDrawnAtRequestedWeight () =
     test "text: a variable face is measured and drawn at the requested weight" (fun () ->
         // As a weight range registers (Cascade.webFontLoads): at 400 and 700, so bold is not synthesized.
-        let font = variableTestFont ()
+        let font = variableTestFont 0x77676874 100 900
         Browser.FontCache.registerWebFont "Sim Variable Face" 400 false font
         Browser.FontCache.registerWebFont "Sim Variable Face" 700 false font
         let width weight =
@@ -10186,7 +10217,7 @@ let private testVariableFaceDrawnAtRequestedWeight () =
         let widths = [ 100; 400; 700; 900 ] |> List.map width
         let handle = Browser.Fonts.resolvedFace [ "Sim Variable Face" ] 400 false
         let firstX weight =
-            match handle |> Option.bind (fun h -> Browser.FontCache.instanceOutline h weight) with
+            match handle |> Option.bind (fun h -> Browser.FontCache.instanceOutline h weight 100.0) with
             | Some outline ->
                 match outline 1 with
                 | Rbt.Renderer.Types.MoveTo p :: _ -> Some (float p.X)
@@ -15485,6 +15516,7 @@ let runAll () =
     testGlyphOffsetsArePens()
     testRtlTextDrawnInDisplayOrder()
     testVariableFaceDrawnAtRequestedWeight()
+    testVariableOpticalSize()
     testWebFontLoadOrder()
     testWebFontWeightSelection()
     testMalformedWoff2RejectedGracefully()

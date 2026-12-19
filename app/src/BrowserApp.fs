@@ -1054,12 +1054,16 @@ let private commitVmFrameCore (state: BrowserState) (tab: TabState) generation
     if tab.VmGeneration = generation then
         tab.VmWakeAt <- Int64.MaxValue
         if measurementInputs.IsSome then measurementOps <- Some frame.Ops
+        let zoomChanged =
+            match tab.VmView with
+            | Some (_, _, oldZoom, _, _) -> oldZoom <> zoom
+            | None -> true
         tab.VmView <- Some (width, height, zoom, scrollX, scrollY)
         if translateDisplayList then
-            if not frame.OpsUnchanged then
+            if zoomChanged || not frame.OpsUnchanged then
                 tab.ContentScrollable <-
                     App.EngineAttribution.time "detail.ui.translate" (fun () ->
-                        Browser.RenderService.translateScrollable frame.Ops)
+                        Browser.RenderService.translateScrollable zoom frame.Ops)
             tab.ContentCmds <- Browser.RenderService.resolveForComposition (scrollX / zoom) (scrollY / zoom) tab.ContentScrollable
         tab.ContentHeight <- max (float height / zoom) frame.ContentHeight
         tab.ContentWidth <- max (float width / zoom) frame.ContentWidth

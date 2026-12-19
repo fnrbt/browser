@@ -372,7 +372,7 @@ let private glyphOutlineBounds (segs: R.PathSeg list) (scale: float) (ox: float)
 /// outlines at the weight's coordinate (Browser.FontCache.tryInstanceInfo); None for every other
 /// face, which the renderer draws as glyphs.
 let private instanceGlyphPath (face: int) (weight: int) (fontSize: float) (glyphIds: uint16[]) (positions: (float * float)[]) : R.PathSeg list option =
-    match Browser.FontCache.tryInstanceInfo face weight with
+    match Browser.FontCache.tryInstanceInfo face weight fontSize with
     | Some (upem, outline) ->
         let scale = fontSize / upem
         Some [ for i in 0 .. glyphIds.Length - 1 do
@@ -389,7 +389,7 @@ let private tryEmitCachedVariableGlyphs
        || fontSize <= 0.0 || fontSize > 48.0 then
         false
     else
-        match Browser.FontCache.tryInstanceInfo face weight with
+        match Browser.FontCache.tryInstanceInfo face weight fontSize with
         | None -> false
         | Some (upem, outline) ->
             if color.A = 0uy then true
@@ -687,8 +687,8 @@ let private currentLinearTransform (scopes: CommandScope list) : R.Matrix3x2 =
         | _ :: rest -> loop acc rest
     loop R.Matrix3x2.identity scopes
 
-/// Translate a list of DrawOps into a scroll-resolved ScrollableCmds tree
-let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
+/// Page zoom is applied at composition, outside the local transform stack.
+let rec translateScrollable (zoom: float) (ops: DrawOp list) : ScrollableCmds =
     let mutable state = createState()
     let mutable cmds = newBuffer()
     let mutable scopes : CommandScope list = []
@@ -887,11 +887,11 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
             push (MaskGroup (mask, unionBounds, copyState state, cmds))
 
         | SaveMask maskOps ->
-            let maskCmds = translate maskOps
+            let maskCmds = translateScrollable zoom maskOps |> resolveForComposition 0.0 0.0
             push (MaskGroup (maskCmds, None, copyState state, cmds))
 
         | SaveMaskLuminance maskOps ->
-            let innerCmds = translate maskOps
+            let innerCmds = translateScrollable zoom maskOps |> resolveForComposition 0.0 0.0
             let maskCmds =
                 if innerCmds.IsEmpty then []
                 else [ Rbt.Renderer.Cmd.Filtered([ R.Custom luminanceToAlphaPass ], innerCmds) ]
@@ -1016,7 +1016,8 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
 
         | DrawOp.DrawGlyphs(glyphIds, positions, face, fontSize, weight, _italic, _fallback) ->
           let color = applyOpacity state.Opacity state.FillColor
-          if not (tryEmitCachedVariableGlyphs face weight fontSize glyphIds positions color (currentLinearTransform scopes) emit) then
+          // Blit moves a cached bitmap's origin but never scales its pixels.
+          if zoom <> 1.0 || not (tryEmitCachedVariableGlyphs face weight fontSize glyphIds positions color (currentLinearTransform scopes) emit) then
             match instanceGlyphPath face weight fontSize glyphIds positions with
             | Some path -> emit (Rbt.Renderer.Cmd.FillPath(path, R.Solid color, R.NonZero))
             | None ->
@@ -1235,7 +1236,7 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
 
         | FillPathWithPattern(pathData, fillRule, patternOps, patternWidth, patternHeight) ->
             let segs = parseSvgPath pathData
-            let patternCmds = translate patternOps
+            let patternCmds = translateScrollable zoom patternOps |> resolveForComposition 0.0 0.0
             let backend = Rbt.Renderer.Raster.create()
             let pw = max 1 (int (System.Math.Round patternWidth))
             let ph = max 1 (int (System.Math.Round patternHeight))
@@ -1256,7 +1257,7 @@ let rec translateScrollable (ops: DrawOp list) : ScrollableCmds =
     { Nodes = nodes; HasScrollLayers = cmds.HasDynamic }
 
 and translateAt (scrollX: float) (scrollY: float) (ops: DrawOp list) : Rbt.Renderer.Cmd list =
-    translateScrollable ops |> resolveForComposition scrollX scrollY
+    translateScrollable 1.0 ops |> resolveForComposition scrollX scrollY
 
 and translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
     translateAt 0.0 0.0 ops
