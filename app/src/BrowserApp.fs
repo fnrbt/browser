@@ -3356,33 +3356,24 @@ let run (argv: string array) longWasmTest coldWasm =
                     let generation = tab.VmGeneration
                     tab.VmFrameCurrent <- false
                     tab.VmPumpPending <- true
-                    let zoom = state.ZoomLevel
-                    let scrollX, scrollY = tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
-                    let view = width, height, zoom, scrollX, scrollY
                     owner.EnqueueCoalesced(
                         "pump",
                         true,
                         (fun session -> task {
+                            // Pump only: the sole caller (pumpVmBurstAndEnsureFrame) always follows
+                            // with ensureVmFrameAsync, so rendering a frame here would pay for a
+                            // redundant full layout+paint whenever the frame is not yet ready.
                             if session.HasPendingWork then
                                 do! session.PumpBurstAsync(maxTurns, maxMs)
-                                do! owner.OnDriverAsync(fun () ->
-                                    if tab.VmGeneration = generation then processVmWindowCommands state tab session)
-                                if tab.VmGeneration = generation then
-                                    let! frame = session.FrameAsync(float width / zoom, float height / zoom, zoom, scrollX / zoom, scrollY / zoom)
-                                    return Some frame
-                                else
-                                    return None
                             else
-                                let! frame = session.PumpFrameAsync(float width / zoom, float height / zoom, zoom, scrollX / zoom, scrollY / zoom)
-                                return Some frame
+                                do! session.PumpAsync()
+                            do! owner.OnDriverAsync(fun () ->
+                                if tab.VmGeneration = generation then processVmWindowCommands state tab session)
                         }),
-                        (fun frame ->
+                        (fun () ->
                             if tab.VmGeneration = generation then
                                 tab.VmPumpPending <- false
                                 tab.VmWakeAt <- Int64.MaxValue
-                                match frame with
-                                | Some frame -> commitFoldedVmFrame state tab generation view frame
-                                | None -> ()
                                 state.WakeDriver()),
                         onSuperseded = (fun _ ->
                             if tab.VmGeneration = generation then

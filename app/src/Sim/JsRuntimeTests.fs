@@ -1330,34 +1330,44 @@ let private testJsIrNonScopingSeqKeepsClassDesugarInFunctionScope () =
                 | _ -> None)
         let isSenderDecl = function
             | JIR.SFunctionDecl("Sender", _) -> true
+            | JIR.SVarDecl decls ->
+                decls |> List.exists (fun d ->
+                    d.Name = "Sender" || d.Name.StartsWith("$bc$lex_Sender_", System.StringComparison.Ordinal))
+            | _ -> false
+        let isClassDefineMembers = function
+            | JIR.SExpr(JIR.ECall(JIR.EIntrinsic Js.Lang.Ast.ClassDefineMembers, _, _, _, _)) -> true
             | _ -> false
         match optionalFn with
         | Some fn ->
             let hasArtificialSenderBlock =
                 fn.Body
                 |> List.exists (function
-                    | JIR.SBlock body -> body |> List.exists isSenderDecl
+                    | JIR.SBlock body -> body |> List.exists (fun s -> isSenderDecl s || isClassDefineMembers s)
                     | _ -> false)
             let hasSameScopeSender =
                 fn.Body |> List.exists isSenderDecl
+            let hasSameScopeClassDefineMembers =
+                fn.Body |> List.exists isClassDefineMembers
             let hasLaterResultDecl =
                 fn.Body
                 |> List.exists (function
                     | JIR.SVarDecl decls -> decls |> List.exists (fun decl -> decl.Name = "result")
                     | _ -> false)
-            if hasSameScopeSender && hasLaterResultDecl && not hasArtificialSenderBlock then
+            if hasSameScopeSender && hasSameScopeClassDefineMembers && hasLaterResultDecl && not hasArtificialSenderBlock then
                 results <- results @ [{ Name = name; Passed = true; Message = "" }]
                 printfn "PASS"
             else
                 let message =
                     sprintf
-                        "expected Sender and result at function scope, got sameScope=%b result=%b artificialBlock=%b body=%A"
+                        "expected Sender, ClassDefineMembers, and result at function scope, got sameScope=%b classDefineMembers=%b result=%b artificialBlock=%b body=%A"
                         hasSameScopeSender
+                        hasSameScopeClassDefineMembers
                         hasLaterResultDecl
                         hasArtificialSenderBlock
                         (fn.Body |> List.map (function
                             | JIR.SFunctionDecl(n, _) -> "fn:" + n
                             | JIR.SVarDecl decls -> "var:" + (decls |> List.map (fun d -> d.Name) |> String.concat ",")
+                            | JIR.SExpr(JIR.ECall(JIR.EIntrinsic i, _, _, _, _)) -> sprintf "intrinsic:%A" i
                             | JIR.SBlock body -> sprintf "block:%d" body.Length
                             | other -> sprintf "%A" other))
                 results <- results @ [{ Name = name; Passed = false; Message = message }]
@@ -2563,6 +2573,9 @@ let runAll () =
         "__deferred_done"
         "done"
 
+    // Isolate realm so top-level `class Deferred` does not collide with the
+    // previous test's global `function Deferred()`.
+    Js.Program.resetEngineForTesting()
     testGlobalAfterPageScript "promise executor arrow captures constructor this resolver"
         "class Deferred { constructor(){ this.promise = new Promise((resolve, reject) => { this.resolve = resolve; this.reject = reject; }); } } var d = new Deferred(); var surface = typeof d.resolve + ':' + typeof d.reject; d.promise.then(function(value){ globalThis.__arrow_deferred_done = surface + ':' + value; }); d.resolve('ok');"
         "__arrow_deferred_done"

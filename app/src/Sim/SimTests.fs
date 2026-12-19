@@ -3635,11 +3635,10 @@ let private testHtmlParserNullAndDuplicateAttrCase () =
         | Some div ->
             let attrs = Browser.Dom.Node.attrs div
             let texts = Browser.Dom.Node.children div |> List.choose Browser.Dom.Node.textContent
-            let idFirst = attrs |> List.contains ("ID", "first")
-            let idSecondDropped = not (attrs |> List.exists (fun (k, v) -> k = "id" && v = "second"))
-            let classKept = attrs |> List.contains ("ClAsS", "hot")
+            // HTML5 §13.2.5.33 lowercases ASCII attribute names; duplicate keeps the first value.
+            let idFirst = attrs = [("id", "first"); ("class", "hot")]
             let nulReplaced = texts = ["a\uFFFDb"]
-            idFirst && idSecondDropped && classKept && nulReplaced,
+            idFirst && nulReplaced,
             sprintf "attrs=%A texts=%A" attrs texts
         | None ->
             false, "missing div"

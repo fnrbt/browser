@@ -225,7 +225,12 @@ let private runVmFixture fixture (script: string option) afterScript =
             let at = fixture.Html.LastIndexOf("</body>", System.StringComparison.OrdinalIgnoreCase)
             if at >= 0 then fixture.Html.Insert(at, tag) else fixture.Html + tag
     let w, h = float fixture.Width, float fixture.Height
-    match App.EngineVm.tryOpenDocumentWithViewport(fixture.Url, html, w, h, 1.0) with
+    let previousTestReport = App.BrowserDomBridge.vmTestReportRuntime
+    let opened =
+        App.BrowserDomBridge.vmTestReportRuntime <- true
+        try App.EngineVm.tryOpenDocumentWithViewport(fixture.Url, html, w, h, 1.0)
+        finally App.BrowserDomBridge.vmTestReportRuntime <- previousTestReport
+    match opened with
     | Error why -> false, sprintf "VM document refused: %s" why
     | Ok doc ->
         try
