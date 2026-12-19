@@ -523,7 +523,7 @@ var paramValues = params.values();
 surfaceOk(params.size === 4 && params.getAll('b').length === 1 && paramsForEach.indexOf('encoded:a+b;') >= 0, 'URLSearchParams mutation');
 surfaceOk(paramEntries.length === 4 && paramEntries[0][0] === 'a' && paramKeys[0] === 'a' && paramValues[0] === '1', 'URLSearchParams entries');
 surfaceOk(params.toString() === 'a=1&b=4&c=see&encoded=a%2Bb', 'URLSearchParams toString');
-var parsedUrl = new URL('/watch?v=abc&x=1#frag');
+var parsedUrl = new URL('/watch?v=abc&x=1#frag', 'https://example.test/');
 surfaceOk(parsedUrl.pathname === '/watch' && parsedUrl.search === '?v=abc&x=1' && parsedUrl.hash === '#frag' && parsedUrl.searchParams.get('v') === 'abc', 'URL searchParams');
 var fd = new FormData();
 fd.append('a', '1');

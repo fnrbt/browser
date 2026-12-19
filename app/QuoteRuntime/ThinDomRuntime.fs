@@ -2055,6 +2055,8 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             if stringValueEquals prop (JsHeap.stringLiteral "cssText") then
                 let value = attributeValueOrNullNode (styleNode target) (JsHeap.stringLiteral "style")
                 if usable value then value else JsHeap.stringLiteral ""
+            elif stringValueEquals prop (JsHeap.stringLiteral "then") then
+                JsHeap.undefined ()
             else thinStyleGetPropertyValue target prop
         else direct
 
@@ -2069,8 +2071,10 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             else JsHeap.setByValue target prop value |> ignore
             JsHeap.bool true
 
-    let thinStyleHas (_thisArg: JsHeap.Value) (_target: JsHeap.Value) (_prop: JsHeap.Value) =
-        JsHeap.bool true
+    let thinStyleHas (_thisArg: JsHeap.Value) (target: JsHeap.Value) (prop: JsHeap.Value) =
+        if JsHeap.kind prop = JsHeap.ValueKind.string && stringValueEquals prop (JsHeap.stringLiteral "then") then
+            JsHeap.bool (usable (JsHeap.getByValue target prop))
+        else JsHeap.bool true
 
     let thinCssStyleDeclarationCtor (thisArg: JsHeap.Value) = thisArg
     let cssStyleDeclarationClass =
