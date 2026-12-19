@@ -15175,6 +15175,35 @@ let private testBatch70CompatAndPerf () =
                         layoutCleared noRelayout zeroCascadesOnSibling opB toB trB tlB dpB colA colChild
     )
 
+let private testBatch78TabFocusScroll () =
+    test "VmDocument: Tab focus scrolls flattened inline links into view and ignores fixed links" (fun () ->
+        let html = """<!doctype html><html><body style="margin:0">
+            <div style="height:1600px"></div>
+            <p style="margin:0">Please see the <a id="inlineLink" href="/pages/resources/"><abbr title="CSS">CSS</abbr> Resource Guide</a> for details.</p>
+            <a id="fixedLink" href="/fixed" style="position:fixed;top:950px;left:0">Fixed</a>
+        </body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            let mutable steps = 0
+            while steps < 64 && (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do
+                steps <- steps + 1
+            ignore (Browser.VmDocument.layout doc 390.0 844.0)
+            let res1 = Browser.VmDocument.input doc (Browser.VmWire.KeyDown("Tab", false, false))
+            let focused1 = doc.Focused |> Option.bind (fun n -> Browser.MutableDom.getAttribute n "id")
+            let res2 = Browser.VmDocument.input doc (Browser.VmWire.KeyDown("Tab", false, false))
+            let focused2 = doc.Focused |> Option.bind (fun n -> Browser.MutableDom.getAttribute n "id")
+            let scrolledInline =
+                match res1.ScrollY with
+                | Some y -> y > 1000.0 && y < 1400.0
+                | None -> false
+            let passed =
+                res1.Handled && focused1 = Some "inlineLink" && scrolledInline
+                && res2.Handled && focused2 = Some "fixedLink" && res2.ScrollY.IsNone
+            Browser.VmDocument.dispose doc
+            passed, sprintf "focused1=%A scroll1=%A focused2=%A scroll2=%A" focused1 res1.ScrollY focused2 res2.ScrollY
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -15693,6 +15722,7 @@ let runAll () =
     testBatch66LayoutOptParity()
     testBatch69SelectiveInvalidation()
     testBatch70CompatAndPerf()
+    testBatch78TabFocusScroll()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
