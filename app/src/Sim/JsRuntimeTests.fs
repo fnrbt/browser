@@ -4557,6 +4557,29 @@ let runAll () =
         """
         "not-equal|timed-out|not-equal|timed-out|0|0|true|true|TypeError,TypeError,TypeError,TypeError,TypeError,RangeError,RangeError,RangeError,RangeError,TypeError"
 
+    testStrictBaselineV4 "strict v4 sparse array retains aliases and tail references across promotion and dirty cards"
+        """
+        (function(){
+            function populate(a, n) {
+                a[0] = {v:n};
+                a[63] = a[0];
+                a[64] = {v:n+1};
+                a[255] = a[64];
+                a[384] = {v:n+2};
+            }
+            var a = new Array(385);
+            populate(a, 10);
+            __forceMinorGC();
+            __forceMinorGC();
+            var first = a[0].v + a[255].v + a[384].v;
+            populate(a, 20);
+            __forceMinorGC();
+            __forceMinorGC();
+            return [first, a[0] === a[63], a[64] === a[255], a[63].v, a[64].v, a[384].v].join('|');
+        })()
+        """
+        "33|true|true|20|21|22"
+
     testNativeString "Atomics.wait throws TypeError when agent cannot block"
         (fun () ->
             Js.Runtime.SharedBuffer.setAgentCanBlock false

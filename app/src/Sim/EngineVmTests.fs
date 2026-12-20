@@ -5262,6 +5262,26 @@ let runReplay () =
             <script>document.title='continued';
             fetch('/reject').then(function(){document.title='incorrectly-resolved';},
                                   function(){document.title='rejected';});
+            window.addEventListener('unhandledrejection', () => { document.title += '|unhandled'; });
+            var calls = [], caught;
+            var wrapped = new Proxy(fetch('/wrapped'), {
+                get(target, key) {
+                    if (key !== 'then') return target[key];
+                    return new Proxy(new Proxy(target.then, {
+                        apply(fn, receiver, args) {
+                            calls.push(receiver === wrapped ? 'apply' : 'wrong receiver');
+                            return Reflect.apply(fn, target, args);
+                        }
+                    }), {});
+                }
+            });
+            try { Promise.prototype.then.call(wrapped); }
+            catch (e) { calls.push(e.name); }
+            wrapped.catch(e => { caught = e; });
+            (async function () {
+                try { await wrapped; document.title += '|incorrectly-resolved'; }
+                catch (e) { document.title += '|' + calls.join(',') + '|' + (caught === e) + ':' + e.name; }
+            })();
             </script>""" failedInputs
         try
             observe "failed parser resource is pending"
@@ -5277,6 +5297,12 @@ let runReplay () =
                 (failedInputs.TryComplete(rejected.Id, Error "recorded fetch failure"))
             failed.Pump()
             observe "failed fetch rejects its promise" "rejected" (frame failed).Title
+            let wrapped = pendingFetch failedInputs "https://replay.invalid/wrapped"
+            check "deliver wrapped fetch failure" true
+                (failedInputs.TryComplete(wrapped.Id, Error "recorded wrapped failure"))
+            failed.Pump()
+            observe "catch and await call proxied then with the wrapper and handle the same rejection"
+                "rejected|TypeError,apply,apply|true:TypeError" (frame failed).Title
             observe "failed resources no longer pending" [] (requests failedInputs)
         finally failed.Dispose()
         let urlA = "https://replay.invalid/a/page.html"
