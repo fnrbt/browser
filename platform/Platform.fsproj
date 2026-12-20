@@ -8,6 +8,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="src/MediaWorker.fs" />
     <Compile Include="src/ImageDecode.fs" />
     <Compile Include="src/LiveVideoCodec.fs" />
     <Compile Include="src/LiveAudioEngine.fs" />
@@ -31,4 +32,18 @@
     <ProjectReference Include="../../rbt-webrtc/Rbt.WebRtc.fsproj" Condition="'$(RbtWebRtcProject)' == '' And !Exists('../rbt-webrtc/Rbt.WebRtc.fsproj')" />
     <ProjectReference Include="$(RbtWebRtcProject)" Condition="'$(RbtWebRtcProject)' != ''" />
   </ItemGroup>
+  <!-- Engine-only consumers can still build without the native media toolchain.
+       Ship the worker with the app, including when publishing via ProjectReference. -->
+  <Target Name="BuildMediaWorker" BeforeTargets="AssignTargetPaths"
+          Condition="$([MSBuild]::IsOSPlatform('Linux')) and '$(DesignTimeBuild)' != 'true'">
+    <Exec Command="make -s -C ../media available &gt;/dev/null 2&gt;&amp;1" IgnoreExitCode="true">
+      <Output TaskParameter="ExitCode" PropertyName="MediaBuildUnavailable" />
+    </Exec>
+    <Exec Command="make -C ../media rbt-media" Condition="'$(MediaBuildUnavailable)' == '0'" />
+    <Message Importance="high" Condition="!Exists('../media/rbt-media')"
+             Text="No rbt-media: AVIF, JPEG XL and video playback disabled. Install make, a C compiler and FFmpeg 6+ development libraries (avformat, avcodec, avutil, swscale, swresample), or run 'make -C media bootstrap' from the repository root on Ubuntu." />
+    <ItemGroup Condition="Exists('../media/rbt-media')">
+      <Content Include="../media/rbt-media" Link="rbt-media" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
 </Project>

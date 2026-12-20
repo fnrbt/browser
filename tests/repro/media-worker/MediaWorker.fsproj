@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Program.fs" />
+    <Content Include="../../../app/assets/test-images/kimono.avif" Link="kimono.avif" CopyToOutputDirectory="PreserveNewest" />
+    <ProjectReference Include="../../../platform/Platform.fsproj" />
+  </ItemGroup>
+</Project>
