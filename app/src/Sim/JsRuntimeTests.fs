@@ -2266,6 +2266,69 @@ let runAll () =
         "function churn(){var junk=[]; for(var i=0;i<4096;i=i+1) junk.push({v:i}); return junk.length;} var store=new WeakMap(); store.set({},new Map()); __forceMinorGC(); function setMeta(k,v,target,prop){var targetMap=store.get(target); if(!targetMap){targetMap=new Map(); store.set(target,targetMap);} var propMap=targetMap.get(prop); if(!propMap){propMap=new Map(); targetMap.set(prop,propMap);} propMap.set(k,v);} function getMeta(k,target,prop){var targetMap=store.get(target); var propMap=targetMap&&targetMap.get(prop); return propMap&&propMap.get(k);} var proto={}; function Type(){} setMeta('design:type',Type,proto,'field'); __forceMinorGC(); churn(); __forceMinorGC(); churn(); __forceMinorGC(); var got=getMeta('design:type',proto,'field'); [got===Type,typeof got].join(':')"
         "true:function"
 
+    testStrictBaselineV4 "Map insert callback sees canonical key and may replace the table"
+        "var m=new Map([[1,undefined]]),n=0; m.getOrInsertComputed(1,()=>++n); var r=m.getOrInsertComputed(-0,k=>{m.clear();m.set(k,4);m.set(2,5);return 1/k}); [r,m.size,m.get(0),n,m.getOrInsert(2,9)].join()"
+        "Infinity,2,Infinity,0,5"
+    testStrictBaselineV4 "Weak inserts preserve symbol keys beyond the object index threshold"
+        "var w=new WeakMap(),s=Symbol(),t=new WeakSet([s]),caught=0; w.getOrInsert(s,3); for(var i=0;i<12;i++)w.set({},i); try{w.getOrInsertComputed(Symbol.for('bad'),()=>1)}catch(e){caught=e instanceof TypeError} [w.getOrInsertComputed(s,()=>4),w.delete(s),w.has(s),t.has(s),caught].join()"
+        "3,true,false,true,true"
+    testStrictBaselineV4 "groupBy interleaves keys with iteration and closes on key conversion failure"
+        """
+        var trace=[], fail={}, sym=Symbol();
+        var items={*[Symbol.iterator](){try{trace.push('a');yield 1;trace.push('b');yield 2;}finally{trace.push('close');}}};
+        try { Object.groupBy(items,()=>({[Symbol.toPrimitive](){throw fail;}})); }
+        catch(e) { trace.push(e===fail); }
+        var m=Map.groupBy(items,(x,i)=>{trace.push(i);return sym;});
+        trace.push(m.get(sym).join(''));
+        trace.join(':')
+        """
+        "a:close:true:a:0:b:1:close:12"
+
+    testStrictBaselineV4 "set composition snapshots difference, follows live intersection and closes early"
+        """
+        var a=new Set([1,2]), b={size:3,has(v){a.delete(2);a.add(3);return v===1;},keys(){throw 1;}};
+        var diff=[...a.difference(b)], seen=[];
+        b.has=function(v){seen.push(v);if(v===1)a.add(4);return v!==1;};
+        var inter=[...a.intersection(b)], closed=0;
+        var c={size:1,has(){throw 2;},keys(){return {next(){return {value:3,done:false};},return(){closed++;return {};}};}};
+        [diff,inter,seen,a.isDisjointFrom(c),closed].join(':')
+        """
+        "2:3,4:1,3,4:false:1"
+
+    testStrictBaselineV4 "collection constructors require new and clear cannot rebrand a receiver"
+        """
+        var errors=0, m=new Map([[1,2]]), s=new Set([3]);
+        for(var C of [Map,Set,WeakMap,WeakSet]) {
+          try { C.call(m); } catch(e) { if(e instanceof TypeError) errors++; }
+        }
+        try { m.clear.call(s); } catch(e) { if(e instanceof TypeError) errors++; }
+        try { s.clear.call(m); } catch(e) { if(e instanceof TypeError) errors++; }
+        [errors,m.get(1),s.has(3),new (class extends Map {})([[4,5]]).get(4)].join(':')
+        """
+        "6:2:true:5"
+
+    testStrictBaselineV4 "weak collection brand checks precede primitive key misses"
+        """
+        var w=new WeakMap(), s=new WeakSet(), errors=0;
+        for (var f of [w.get,w.has,w.delete,s.has,s.delete]) {
+          for (var obj of [null,{},new Proxy(w,{}),new Proxy(s,{})]) {
+            try { f.call(obj,42); } catch(e) { if(e instanceof TypeError) errors++; }
+          }
+        }
+        [errors,w.has(42),s.has(42)].join(':')
+        """
+        "20:false:false"
+
+    testStrictBaselineV4 "iterator disposal ignores return value and propagates getter failure"
+        """
+        var d=Iterator.prototype[Symbol.dispose], calls=0;
+        var x={return(){if(this===x && arguments.length===0) calls++; return 42;}};
+        var result=d.call(x);
+        try { d.call({get return(){throw x;}}); } catch(e){if(e===x) calls++;}
+        [calls,result===undefined,d.call({return:null})===undefined].join(':')
+        """
+        "2:true:true"
+
     testStrictBaselineV4 "strict v4 WeakMap object index tracks overwrite delete and GC"
         "function churn(){var junk=[]; for(var i=0;i<4096;i=i+1) junk.push({v:i}); return junk.length;} var wm=new WeakMap(); var keys=[]; for(var i=0;i<96;i=i+1){keys[i]={i:i}; wm.set(keys[i],'v'+i);} wm.set(keys[25],'x25'); wm.delete(keys[2]); wm.delete(keys[25]); wm.set(keys[25],'y25'); __forceMinorGC(); churn(); __forceMinorGC(); [wm.get(keys[95]), wm.has(keys[2]), wm.get(keys[25]), wm.get({}) === undefined].join(':')"
         "v95:false:y25:true"
@@ -2777,9 +2840,57 @@ let runAll () =
         "var s = Symbol('x'); var obj = {}; obj[s] = 'hello'; var syms = Object.getOwnPropertySymbols(obj); obj[syms[0]]"
         "hello"
 
+    test "Object.entries interleaves proxy descriptors and reads without revisiting the key list"
+        "var log=[]; var o={a:1,b:2,c:3}; Object.defineProperty(o,'b',{enumerable:false}); var p=new Proxy(o,{ownKeys:function(){log.push('keys');return ['a',Symbol(), 'b','c'];},getOwnPropertyDescriptor:function(t,k){log.push('d'+k);return Object.getOwnPropertyDescriptor(t,k);},get:function(t,k){log.push('g'+k);if(k==='a'){Object.defineProperty(t,'b',{enumerable:true});delete t.c;}return t[k];}}); Object.entries(p).join('|')+':'+log.join(',')"
+        "a,1|b,2:keys,da,ga,db,gb,dc"
+
+    test "Object.values includes newly enumerable snapshot keys and string wrapper indices"
+        "var o={get x(){Object.defineProperty(this,'y',{enumerable:true});this.z=4;return 1;}};Object.defineProperty(o,'y',{value:2,configurable:true});[Object.values(o).join(','),Object.entries('ab').join('|'),Object.values(new String('cd')).join('')].join(':')"
+        "1,2:0,a|1,b:cd"
+
+    test "Object.fromEntries closes after both entry reads and preserves a key conversion failure"
+        "var log=[],err={};var entry={get 0(){log.push(0);return {toString:function(){log.push('key');throw err;}};},get 1(){log.push(1);return 2;}};var it={[Symbol.iterator]:function(){return this;},next:function(){return {value:entry};},return:function(){log.push('close');throw 42;}};try{Object.fromEntries(it);}catch(e){log.push(e===err);}log.join(',')"
+        "0,1,key,close,true"
+
+    test "Object.fromEntries defines proto as data and reads boxed strings and symbol keys"
+        "var s=Symbol();var r=Object.fromEntries([['__proto__',17],new String('ab'),[{[Symbol.toPrimitive]:function(){return s;}},3]]);[Object.getPrototypeOf(r)===Object.prototype,r.__proto__,r.a,r[s]].join(':')"
+        "true:17:b:3"
+
+    test "Array enumeration merges descriptor indices and dense elements in numeric order"
+        "var a=[1,2,3];Object.defineProperty(a,'0',{enumerable:false});Object.defineProperty(a,'1',{get:function(){return this.length;},enumerable:true});[Object.keys(a).join(','),Object.values(a).join(','),a[0],a[1]].join(':')"
+        "1,2:3,3:1:3"
+
+    test "Object.create rechecks own enumerability without invoking hidden getters"
+        "var s=Symbol(), bag=Object.create({inherited:{value:1}}); Object.defineProperty(bag,'hidden',{get:function(){throw 1;}}); Object.defineProperty(bag,'a',{enumerable:true,get:function(){Object.defineProperty(bag,'b',{enumerable:true});bag.extra={value:4};return {value:2};}}); Object.defineProperty(bag,'b',{configurable:true,value:{value:3}});bag[s]={value:5};var o=Object.create(null,bag);[Object.getOwnPropertyNames(o).join(','),o.a,o.b,o[s]].join(':')"
+        "a,b:2:3:5"
+
+    test "Object.defineProperties converts inherited fields once before any definition"
+        "var log=[],target={},d=Object.create({get writable(){log.push('write');return this.allow;}});d.allow=1;d.value=2;var bag={first:d,get second(){log.push('first' in target);d.value=9;return {value:4};}};Object.defineProperty(bag,'hidden',{value:null});Object.defineProperties(target,bag);target.first++;[log.join(','),target.first,target.second,'hidden' in target].join(':')"
+        "write,false:3:4:false"
+
+    test "Object.defineProperties stops conversion on an invalid getter without applying earlier records"
+        "var target={},log=[],d=new Proxy({enumerable:1,get:0,set:undefined},{has:function(t,k){log.push(k);return k in t;},get:function(t,k){log.push('read-'+k);return t[k];}});try{Object.defineProperties(target,{x:{value:1},y:d});}catch(e){log.push(e instanceof TypeError);}log.push('x' in target);log.join(',')"
+        "enumerable,read-enumerable,configurable,value,writable,get,read-get,true,false"
+
+    test "Object.defineProperties applies records in order and stops on the first rejection"
+        "var o={};Object.defineProperty(o,'b',{value:0});try{Object.defineProperties(o,{a:{value:1},b:{value:2},c:{value:3}});}catch(e){var failed=e instanceof TypeError;}[failed,o.a,o.b,'c' in o].join(':')"
+        "true:1:0:false"
+
+    test "Enumerable non-writable array elements preserve omitted attributes when redefined"
+        "var a=[1];Object.defineProperty(a,'0',{writable:false});var d=Object.getOwnPropertyDescriptor(a,'0');var ok=Reflect.defineProperty(a,'0',{value:3});[d.value,d.writable,d.enumerable,d.configurable,ok,a[0]].join(':')"
+        "1:false:true:true:true:3"
+
     test "Object.keys excludes symbol properties"
         "var s = Symbol('x'); var obj = { a: 1 }; obj[s] = 2; Object.keys(obj).join(',')"
         "a"
+
+    test "Array holes resolve inherited getters but enumeration includes only own indices"
+        "var a=[,2], p=Object.create(Array.prototype); Object.defineProperty(p,'0',{get:function(){return this.length+1;},enumerable:true}); Object.setPrototypeOf(a,p); [a[0],0 in a,Object.entries(a).join('|')].join(':')"
+        "3:true:1,2"
+
+    test "Enumerable function metadata retains its position until deleted"
+        "function f(x){} f.extra=3; Object.defineProperty(f,'name',{enumerable:true,configurable:true}); Object.defineProperty(f,'length',{enumerable:true}); var before=Object.keys(f).join(','); delete f.name; Object.defineProperty(f,'name',{value:'new',enumerable:true}); before+':'+Object.keys(f).join(',')"
+        "length,name,extra:length,extra,name"
 
     test "Object.keys preserves internal-looking string keys"
         "var obj = {}; obj['@@s123'] = 1; Object.keys(obj).join(',')"
@@ -3269,8 +3380,8 @@ let runAll () =
         "true:true:true:object:[object Object]:1:2:3:5:6:7"
 
     testStrictBaselineV4 "strict v4 Object keys values entries stay jit-owned"
-        "var o = { a: 1, b: 2 }; Object.defineProperty(o, 'hidden', { value: 3, enumerable: false }); var keys = Object.keys(o); var values = Object.values(o); var entries = Object.entries(o); keys.join(',') + '|' + values.join(',') + '|' + entries[0][0] + ':' + entries[0][1] + ':' + entries[1][0] + ':' + entries[1][1] + ':' + Object.keys(null).length"
-        "a,b|1,2|a:1:b:2:0"
+        "var o = { a: 1, b: 2 }; Object.defineProperty(o, 'hidden', { value: 3, enumerable: false }); var keys = Object.keys(o); var values = Object.values(o); var entries = Object.entries(o); var threw = false; try { Object.keys(null) } catch(e) { threw = e instanceof TypeError } keys.join(',') + '|' + values.join(',') + '|' + entries[0][0] + ':' + entries[0][1] + ':' + entries[1][0] + ':' + entries[1][1] + ':' + threw"
+        "a,b|1,2|a:1:b:2:true"
 
     testStrictBaselineV4 "strict v4 template substitution coerces before method read"
         "function f(z){var D=[];if(z)for(let [Q,T]of Object.entries(z)){z=Q;var E=T;if(E===void 0)continue;E=typeof E==='boolean'?`${+E}`:`${E}`.replace(/[:,=]/g,'_');D.push(`${z}.${E}`)}return D.join(';')} f({a:0,b:'x:y=z',c:true,d:void 0})"
@@ -3480,6 +3591,65 @@ let runAll () =
         "(function(x){var alias=eval,probe={toString:function(){throw 'coerced';}};var direct=eval('arguments[0]+x');var indirect=alias('typeof x');return [direct,indirect,alias(probe)===probe,(0,eval)('globalThis.__eval_ran=3'),globalThis.__eval_ran].join(':');})(21)"
         "42:undefined:true:3:3"
 
+    testStrictBaselineV4 "strict v4 intrinsic methods reject new and Reflect.construct without gaining a prototype"
+        """(function(){
+            var methods = [Object.keys, Object.entries, Promise.all, Iterator.from,
+                RegExp.prototype.test, String.prototype.codePointAt, ArrayBuffer.isView];
+            function C() {}
+            function rejected(f) {
+                var n = 0;
+                try { new f({}); } catch (e) { if (e instanceof TypeError) n++; }
+                try { Reflect.construct(f, []); } catch (e) { if (e instanceof TypeError) n++; }
+                try { Reflect.construct(C, [], f); } catch (e) { if (e instanceof TypeError) n++; }
+                return n === 3;
+            }
+            for (var i = 0; i < methods.length; ++i) {
+                var f = methods[i];
+                if (!rejected(f) || f.prototype !== undefined || Object.hasOwn(f, 'prototype') ||
+                    Object.getOwnPropertyDescriptor(f, 'prototype') !== undefined) return i;
+            }
+            var k = Object.keys;
+            k.prototype = {};
+            return [rejected(k), rejected(k.bind(null)), rejected(Symbol), rejected(BigInt),
+                    Object.keys({a: 1})[0]].join(':');
+        })()"""
+        "true:true:true:true:a"
+
+    testStrictBaselineV4 "strict v4 Reflect.construct checks both constructors before reading arguments or proxy properties"
+        """(function(){
+            var reads = 0, calls = 0, rejected = 0;
+            var args = {get length(){ ++reads; return 0; }};
+            function C(){ ++calls; }
+            var proxy = new Proxy(Object.keys, {get(){ ++reads; }, construct(){ ++calls; return {}; }});
+            function check(target, nt) {
+                try { Reflect.construct(target, args, nt); }
+                catch (e) { if (e instanceof TypeError) rejected++; }
+            }
+            check(proxy, C); check(C, proxy); check(C, undefined);
+            check(C, () => {}); check(C, ({m(){}}).m); check(C, function*(){});
+            try { new proxy(...[]); } catch (e) { if (e instanceof TypeError) rejected++; }
+            return [reads, calls, rejected].join(':');
+        })()"""
+        "0:0:7"
+
+    testStrictBaselineV4 "strict v4 construction preserves intrinsic, bound and custom newTarget identity"
+        """(function(){
+            function Base(x){ this.x=x; this.target=new.target; }
+            class Other {}
+            var Bound=Base.bind(null, 9);
+            var direct=new Bound(), custom=Reflect.construct(Bound, [], Other);
+            var viaProxy=Reflect.construct(Base, [4], new Proxy(Other, {}));
+            var methods=[Object, Function, Array, Number, String, Boolean, Date, RegExp,
+                         ArrayBuffer, Uint8Array, Map, Promise, Iterator, Proxy];
+            for (var i=0; i<methods.length; ++i) {
+                var C=methods[i];
+                if (Reflect.construct(Base, [], C).target !== C) return i;
+            }
+            return [direct.target===Base, direct instanceof Base, custom.target===Other,
+                    custom instanceof Other, custom.x, viaProxy instanceof Other, Array.length].join(':');
+        })()"""
+        "true:true:true:true:9:true:1"
+
     testStrictBaselineV4 "strict v4 bound constructors from bind.apply allocate target receiver"
         "function C(a,b){ this.a = a; this.b = b; } var B = Function.prototype.bind.apply(C, [null, 1]); var o = new B(2); [o instanceof C, Object.getPrototypeOf(o) === C.prototype, o.a, o.b].join(':')"
         "true:true:1:2"
@@ -3558,6 +3728,73 @@ let runAll () =
     testStrictBaselineV4 "strict v4 sparse array callbacks skip holes"
         "var calls = 0, seen = ''; var a = Array(3); var m = a.map(function(v, i) { calls++; seen += i + ':' + v + ';'; return 1; }); var fe = 0; a.forEach(function() { fe++; }); var f = a.filter(function() { calls += 100; return true; }); var some = a.some(function() { calls += 1000; return true; }); var every = a.every(function() { calls += 10000; return false; }); [calls, seen, m.length, Object.keys(m).join(','), fe, f.length, some, every, Object.keys(a).join(',')].join(':')"
         "0::3::0:0:false:true:"
+
+    testStrictBaselineV4 "strict v4 Array species redefines configurable indices instead of setting or appending"
+        """
+        (function () {
+            var source = [5], target, out = [];
+            function C() {
+                target = [];
+                Object.defineProperty(target, '0', { value: 0, configurable: true });
+                return target;
+            }
+            source.constructor = { [Symbol.species]: C };
+            function check(result) {
+                var d = Object.getOwnPropertyDescriptor(result, '0');
+                out.push(result === target && result.length === 1 && d.writable && d.enumerable &&
+                         d.configurable && d.value === result[0] ? d.value : 'bad');
+            }
+            check(source.map(function (x) { return x + 1; }));
+            check(source.slice());
+            check(source.filter(function () { return true; }));
+            check(source.flat());
+            check(source.flatMap(function (x) { return [x + 2]; }));
+            check(source.concat());
+            check(source.splice(0));
+            check(Array.of.call(C, 8));
+            check(Array.from.call(C, [9]));
+            return out.join(':');
+        })()
+        """
+        "6:5:5:5:7:5:5:8:9"
+
+    testStrictBaselineV4 "strict v4 Array species preserves object results and throws on rejected definitions"
+        """
+        (function () {
+            var source = [1, 2], target = { length: 9 }, out = [];
+            source.constructor = { [Symbol.species]: function () { return target; } };
+            var result = source.flatMap(function (x) { return [, x, x + 10]; });
+            out.push(result === target, result.length, result[0], result[1], result[2], result[3]);
+            target = new Proxy({}, {
+                defineProperty: function (t, key, d) {
+                    out.push(key, d.value, d.writable && d.enumerable && d.configurable);
+                    return false;
+                },
+                set: function () { out.push('set'); return true; }
+            });
+            try { source.splice(0); } catch (e) { out.push(e instanceof TypeError); }
+            out.push(source.join(','));
+            target = Object.preventExtensions({});
+            try { source.map(function (x) { return x; }); } catch (e) { out.push(e instanceof TypeError); }
+            return out.join(':');
+        })()
+        """
+        "true:9:1:11:2:12:0:1:true:true:1,2:true"
+
+    testStrictBaselineV4 "concat and splice check safe length before indexed access"
+        """
+        var trace = [], source = {
+            get [Symbol.isConcatSpreadable]() { trace.push('spread'); return true; },
+            get length() { trace.push('length'); return Number.MAX_SAFE_INTEGER; },
+            get 0() { throw 'first'; }
+        };
+        try { [1].concat(source); } catch (e) { trace.push(e instanceof TypeError); }
+        try { [].concat(source); } catch (e) { trace.push(e); }
+        try { Array.prototype.splice.call({length:Infinity},0,0,1); }
+        catch (e) { trace.push(e instanceof TypeError); }
+        trace.join(':')
+        """
+        "spread:length:true:spread:length:first:true"
 
     testStrictBaselineV4 "strict v4 sparse concat map preserves holes"
         "var calls = 0, seen = ''; var a = Array(3).concat('x'); var r = a.map(function(v, i) { calls++; seen += i + ':' + v + ';'; return v + '!'; }); calls + ':' + seen + ':' + a.length + ':' + Object.keys(a).join(',') + ':' + Object.keys(r).join(',') + ':' + r[3]"
@@ -3753,6 +3990,52 @@ let runAll () =
            [Iterator.from(it) === it, h instanceof Iterator, before, first.value, trace.join(), h.next().done, h.next().done, trace.join()].join(':')"""
         "true:true:0:2:2:true:true:2,closed"
 
+    testStrictBaselineV4 "strict v4 Iterator.concat snapshots methods but opens only the active input"
+        """var log = [];
+           function part(n) { return { get [Symbol.iterator]() { log.push('get'+n); return function(){
+             log.push('open'+n);
+             return { next(){ return {value:n}; }, return(){ log.push('close'+n); return {}; } };
+           }; } }; }
+           var h = Iterator.concat([],part(1),part(2));
+           log.push(h.next().value); log.push(h.return().done,h.next().done); log.join()"""
+        "get1,get2,open1,1,close1,true,true"
+
+    testStrictBaselineV4 "strict v4 zip closes acquired inputs in reverse before the outer iterator"
+        """var log = [];
+           function src(n) { return { return(){ log.push(n); throw n; } }; }
+           function* inputs(){ try { yield src(1); yield src(2); yield {get next(){throw 'bad';}}; }
+                               finally { log.push('outer'); } }
+           try { Iterator.zip(inputs()); } catch(e) { log.push(e); }
+           log.join()"""
+        "2,1,outer,bad"
+
+    testStrictBaselineV4 "strict v4 strict zip checks remaining done without reading value"
+        """var log = [], second = {
+             next(){ return {get value(){throw 'value';}}; },
+             return(){ log.push('second'); throw 'close'; }
+           }, third = { next(){throw 'next';}, return(){log.push('third');return {};} };
+           var h = Iterator.zip([[],second,third], {mode:'strict'});
+           try { h.next(); } catch(e) { log.push(e instanceof TypeError); }
+           log.push(h.next().done); log.join()"""
+        "third,second,true,true"
+
+    testStrictBaselineV4 "strict v4 zip return reentry distinguishes suspended start and yield"
+        """var log = [], h, it = { next(){return {value:1};}, return(){
+             try { log.push(h.next().done); } catch(e){ log.push(e instanceof TypeError ? 'running' : 'wrong'); }
+             return {};
+           } };
+           h = Iterator.zip([it]); h.return();
+           h = Iterator.zip([it]); h.next(); h.return(); log.join()"""
+        "true,running"
+
+    testStrictBaselineV4 "strict v4 zipKeyed pads exhausted symbol inputs and skips undefined"
+        """var key = Symbol('k'), obj = {a:[1,2], skip:undefined, [key]:[3]}, pad = {[key]:4};
+           var h = Iterator.zipKeyed(obj, {mode:'longest', padding:pad});
+           pad[key] = 5;
+           var x = h.next().value, y = h.next().value;
+           [Object.getPrototypeOf(x)===null, 'skip' in x, x.a, x[key], y.a, y[key], h.next().done].join()"""
+        "true,false,1,3,2,4,true"
+
     testStrictBaselineV4 "strict v4 Iterator.from caches next and forwards return"
         """var reads = 0, calls = 0, raw = { get next(){ reads++; return function(){ return {value:++calls}; }; } };
            var w = Iterator.from(raw);
@@ -3788,6 +4071,37 @@ let runAll () =
            var first = h.next().value;
            [first,h.return().done,h.return().done,seen.join()].join(':')"""
         "inner:true:true:inner,outer"
+
+    testStrictBaselineV4 "strict v4 windows retain private overlap and omit trailing partials"
+        """var it = [1,2,3,4,5,6,7].values().windows(3, 'allow-partial');
+           var first = it.next().value;
+           first[1] = 99;
+           first.length = 2;
+           [it.map(a => a.join('')).toArray().join('|'),
+            [1,2].values().windows(4294967295).next().done,
+            [1,2].values().windows(4294967295, 'allow-partial').next().value.join()].join(':')"""
+        "234|345|456|567:true:1,2"
+
+    testStrictBaselineV4 "strict v4 chunks stop stepping and closing after a partial result"
+        """var calls = 0, closed = 0;
+           var src = { next(){ ++calls; return {value:calls, done:calls % 4 === 0}; },
+                       return(){ ++closed; return {}; } };
+           var it = Iterator.prototype.chunks.call(src, 2);
+           var a = it.next().value, b = it.next().value, done = it.next().done;
+           var other = Iterator.prototype.chunks.call(src, 4294967295);
+           var c = other.next().value;
+           [a.join(),b.join(),done,c.join(),other.return().done,calls,closed].join(':')"""
+        "1,2:3:true:5,6,7:true:8:0"
+
+    testStrictBaselineV4 "strict v4 grouping validates before next and masks close errors"
+        """var trace = [], src = { get next(){ trace.push('next'); },
+             return(){ trace.push('close'); throw 'close'; } };
+           var bad = {valueOf(){ trace.push('coerced'); return 1; }};
+           try { Iterator.prototype.chunks.call(src, bad); } catch(e){ trace.push(e instanceof TypeError); }
+           try { Iterator.prototype.windows.call(src, -0, bad); } catch(e){ trace.push(e instanceof RangeError); }
+           try { Iterator.prototype.windows.call(src, 1, bad); } catch(e){ trace.push(e instanceof TypeError); }
+           trace.join()"""
+        "close,true,close,true,close,true"
 
     testStrictBaselineV4 "strict v4 iterator limits validate before next"
         """var trace = [], src = { get next(){ trace.push('next'); return function(){ return {value:1}; }; },
@@ -4224,6 +4538,125 @@ let runAll () =
         "globalThis.__combo_any_member = 'unset'; Promise.any([Promise.reject('x'), Promise.resolve('y')]).then(function(v) { globalThis.__combo_any_member = v; });"
         "__combo_any_member"
         "y"
+
+    testStrictBaselineV4 "strict v4 AggregateError coerces once before cause and iteration"
+        """
+        (function () {
+            var trace = [], reason = {}, source = [reason], options = Object.create({
+                get cause() { trace.push('cause'); return reason; }
+            });
+            var errors = {
+                [Symbol.iterator]() { trace.push('iterate'); return source[Symbol.iterator](); }
+            };
+            var err = AggregateError.call({}, errors, {
+                toString() { trace.push('message'); return 'failed'; }
+            }, options);
+            var desc = Object.getOwnPropertyDescriptor(err, 'errors');
+            source[0] = null;
+            return [trace.join(','), Object.getPrototypeOf(AggregateError) === Error,
+                err instanceof AggregateError, err instanceof Error, Object.prototype.toString.call(err),
+                String(err), err.cause === reason, desc.value[0] === reason,
+                desc.writable, desc.configurable, desc.enumerable, Object.keys(err).length].join('|');
+        })()
+        """
+        "message,cause,iterate|true|true|true|[object Error]|AggregateError: failed|true|true|true|true|false|0"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise.any preserves the intrinsic error and input order"
+        """
+        (function () {
+            var A = AggregateError, first = {}, second = {}, pending = Promise.withResolvers();
+            var combined = Promise.any([pending.promise, Promise.reject(second)]);
+            globalThis.AggregateError = function () { throw 'not the intrinsic'; };
+            pending.reject(first);
+            combined.catch(function (e) {
+                globalThis.AggregateError = A;
+                var desc = Object.getOwnPropertyDescriptor(e, 'errors');
+                globalThis.__any_ordered_errors = [Object.getPrototypeOf(e) === A.prototype,
+                    e instanceof Error, Error.isError(e), Error.isError(Object.create(e)), desc.enumerable,
+                    e.errors.length, e.errors[0] === first, e.errors[1] === second].join('|');
+            });
+        })();
+        """
+        "__any_ordered_errors"
+        "true|true|true|false|false|2|true|true"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 poisoned array iterator rejects Promise.any with the original reason"
+        """
+        (function () {
+            var values = [], reason = {}, count = 0;
+            Object.defineProperty(values, Symbol.iterator, {
+                get: function () { count++; throw this === values ? reason : null; }
+            });
+            values.push(1, 2, 3);
+            var caught;
+            try { new AggregateError(values); } catch (e) { caught = e; }
+            Promise.any(values).catch(function (e) {
+                globalThis.__any_iterator_error = [caught === reason, e === reason,
+                    count, values.length, values[2]].join('|');
+            });
+        })();
+        """
+        "__any_iterator_error"
+        "true|true|2|3|3"
+
+    testStrictBaselineV4 "strict v4 Promise.any invokes a throwing reject capability only once"
+        """
+        (function () {
+            var calls = [], marker = {}, caught;
+            function C(executor) {
+                var reject = new Proxy(function (e) { calls.push(e); throw marker; }, {});
+                executor(function () {}, reject);
+            }
+            C.resolve = function (x) { return x; };
+            try { Promise.any.call(C, []); } catch (e) { caught = e; }
+            return [calls.length, calls[0] instanceof AggregateError, calls[0].errors.length,
+                    caught === marker].join('|');
+        })()
+        """
+        "1|true|0|true"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise resolution locks before a reentrant then getter"
+        """
+        (function () {
+            var cap = Promise.withResolvers(), reason = {};
+            var source = new Promise(function (resolve, reject) {
+                resolve({ get then() {
+                    reject('too late');
+                    return function (ok) { ok('first'); };
+                } });
+                throw 'ignored';
+            });
+            cap.resolve({ then: function (_, reject) { reject(reason); } });
+            cap.reject('also too late');
+            Promise.allSettled([source, cap.promise]).then(function (r) {
+                globalThis.__resolution_lock = [r[0].value, r[1].reason === reason].join('|');
+            });
+        })();
+        """
+        "__resolution_lock"
+        "first|true"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise rejection passes through custom capabilities in the reaction turn"
+        """
+        (function () {
+            var marker = {}, trace = [], result = {};
+            function C(executor) {
+                executor(function () { trace.push('resolved'); }, function (e) { trace.push(e === marker ? 'reason' : 'wrong'); });
+                return result;
+            }
+            trace.push(Promise.reject.call(C, marker) === result);
+            C.reject = function () { throw 'must not look up reject'; };
+            trace.push(Promise.try.call(C, function () { throw marker; }) === result);
+            var source = Promise.reject(marker);
+            source.constructor = { [Symbol.species]: C };
+            trace.push(source.then() === result);
+            Promise.resolve().then(function () {
+                globalThis.__promise_reject_cap = trace.join('|');
+            });
+        })();
+        """
+        "__promise_reject_cap"
+        "reason|true|reason|true|true|reason"
 
     testPromiseBatch65Reactions()
 

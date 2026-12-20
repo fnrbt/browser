@@ -241,7 +241,7 @@ let private installDomException (realm: Binding.Realm) =
         let prototype = JsInterop.newObject ()
         Binding.setPrototype realm prototype (JsInterop.get (JsInterop.get realm.Global "Error") "prototype")
         let ctor =
-            JsInterop.export "DOMException" 0 (fun _ args ->
+            JsInterop.exportConstructor "DOMException" 0 (fun _ args ->
                 let message = Binding.arg args 0
                 let name = Binding.arg args 1
                 let name = if Binding.isUndefined name then "Error" else JsInterop.toString name
@@ -432,7 +432,7 @@ let private installSelect (realm: Binding.Realm) =
         true true true
     let optionPrototype = Binding.prototypeOf realm "HTMLOptionElement"
     let option =
-        JsInterop.export "Option" 0 (fun this args ->
+        JsInterop.exportConstructor "Option" 0 (fun this args ->
             if JsInterop.valueKind this < 6 || JsInterop.strictEquals this realm.Global then
                 Binding.typeError<unit> "Failed to construct 'Option': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
             let w = world ()
@@ -526,7 +526,7 @@ let private installCustomElements (realm: Binding.Realm) =
     let replace (name: string) (htmlElement: bool) (parent: JsValue) =
         let existing = JsInterop.get realm.Global name
         let prototype = JsInterop.get existing "prototype"
-        let ctor = JsInterop.export name 0 (fun this _ -> Reactions.htmlElementConstructor htmlElement this)
+        let ctor = JsInterop.exportConstructor name 0 (fun this _ -> Reactions.htmlElementConstructor htmlElement this)
         Binding.defineValue realm ctor "prototype" prototype false false false
         Binding.defineValue realm prototype "constructor" ctor true false true
         Binding.setPrototype realm ctor parent
@@ -2339,7 +2339,7 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
 let private installAudioConstructor (realm: Binding.Realm) =
     let audioPrototype = Binding.prototypeOf realm "HTMLAudioElement"
     let audio =
-        JsInterop.export "Audio" 0 (fun this args ->
+        JsInterop.exportConstructor "Audio" 0 (fun this args ->
             if JsInterop.valueKind this < 6 || JsInterop.strictEquals this realm.Global then
                 Binding.typeError<JsValue> "Failed to construct 'Audio': Please use the 'new' operator, this DOM object constructor cannot be called as a function."
             else

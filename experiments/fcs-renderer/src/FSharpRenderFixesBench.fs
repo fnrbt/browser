@@ -528,6 +528,8 @@ let stringArraySeparatorSplitBench (iterations: int) =
                 total <- total * 7L + shape (text.Split("", options))
                 total <- total * 7L + shape (text.Split(",", 2, options))
                 total <- total * 7L + shape (text.Split([| '-'; ',' |], 2, options))
+                total <- total * 7L + shape (("a>??b\u00a0," + text).Split([| '>'; ','; '\000' |], 3, options))
+                total <- total * 7L + shape (("a>??b\u00a0," + text).Split([| '>'; '?'; '\u00a0' |], 3, options))
                 total <- total * 7L + shape (text.Split([| ','; ' ' |], options))
                 total <- total * 7L + shape (text.Split(',', options))
                 total <- total * 7L + shape (text.Split(' ', 2, options))

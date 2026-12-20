@@ -653,6 +653,11 @@ let private scoreGradientStops stops =
     |> List.mapi (fun index stop -> scoreGradientStop (index + 1) stop)
     |> List.sum
 
+let private scoreRadialExtent extent =
+    match extent with
+    | CssParser.RadialPx px -> 2L * scaled px
+    | CssParser.RadialPct pct -> 2L * scaled pct + 1L
+
 let private scoreGradientValueDetailed value =
     match value with
     | CssParser.LinearGradientValue (angle, stops, repeating) ->
@@ -660,13 +665,17 @@ let private scoreGradientValueDetailed value =
         + scaled angle * 1013L
         + scoreGradientStops stops * 1019L
         + (if repeating then 1021L else 0L)
-    | CssParser.RadialGradientValue (isCircle, atX, atY, sizeKeyword, radiusPx, stops, repeating) ->
+    | CssParser.RadialGradientValue (isCircle, atX, atY, sizeKeyword, radii, stops, repeating) ->
+        let radiusScore =
+            match radii with
+            | None -> 0L
+            | Some (x, y) -> 1L + scoreRadialExtent x * 31L + scoreRadialExtent y
         2003L
         + (if isCircle then 20011L else 0L)
         + scaled atX * 2011L
         + scaled atY * 2017L
         + scoreString sizeKeyword * 2027L
-        + scoreFloatOption radiusPx * 2029L
+        + radiusScore * 2029L
         + scoreGradientStops stops * 2039L
         + (if repeating then 2053L else 0L)
     | CssParser.ConicGradientValue (fromAngle, atX, atY, stops, repeating) ->
@@ -1099,24 +1108,11 @@ let private rootMatchContext (root: MutableDom.DomNode) =
     }
 
 let private rootUnitsContext viewportWidth viewportHeight : Units.Context =
-    {
-        RootFontSize = 16.0
-        FontSize = 16.0
-        LineHeight = 18.4
-        RootLineHeight = 18.4
+    { Units.Context.defaults with
         ViewportWidth = viewportWidth
         ViewportHeight = viewportHeight
         ContainingWidth = Some viewportWidth
-        ContainingHeight = Some viewportHeight
-        PositionedContainingSize = ValueNone
-        QueryContainerWidth = None
-        QueryContainerHeight = None
-        ChRatio = 0.5
-        ExRatio = 0.5
-        CapRatio = 0.7
-        IcRatio = 1.0
-        QuirksMode = 0
-    }
+        ContainingHeight = Some viewportHeight }
 
 let private rootStyleInputs html viewportWidth viewportHeight =
     let parsed = HtmlParser.parse html

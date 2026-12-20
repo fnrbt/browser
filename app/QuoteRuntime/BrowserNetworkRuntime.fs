@@ -2516,7 +2516,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.namedMethod (JsHeap.nameLiteral "@@1") (JsHeap.nameLiteral "[Symbol.iterator]") headersEntries
             ]
             |> JsObjectDef.value
-        let headersCtorValue = JsHeap.functionValue headersCtor (JsHeap.nameLiteral "Headers")
+        let headersCtorValue = JsHeap.constructorValue headersCtor (JsHeap.nameLiteral "Headers")
         JsHeap.defineOwnData headersCtorValue (JsHeap.nameLiteral "prototype") headersProto |> ignore
         JsHeap.defineOwnData headersProto (JsHeap.nameLiteral "constructor") headersCtorValue |> ignore
         publish (JsHeap.nameLiteral "Headers") headersCtorValue |> ignore
@@ -2540,7 +2540,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.defineGetter (JsHeap.nameLiteral "bodyUsed")
                 (JsHeap.functionValue requestBodyUsedGetter (JsHeap.nameLiteral "get bodyUsed")) true true
             |> JsObjectDef.value
-        let requestCtorValue = JsHeap.functionValue requestCtor (JsHeap.nameLiteral "Request")
+        let requestCtorValue = JsHeap.constructorValue requestCtor (JsHeap.nameLiteral "Request")
         JsHeap.defineOwnData requestCtorValue (JsHeap.nameLiteral "prototype") requestProto |> ignore
         JsHeap.defineOwnData requestProto (JsHeap.nameLiteral "constructor") requestCtorValue |> ignore
         publish (JsHeap.nameLiteral "Request") requestCtorValue |> ignore
@@ -2552,7 +2552,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.method_ (JsHeap.nameLiteral "releaseLock") readableStreamReaderReleaseLock
             ]
             |> JsObjectDef.value
-        let readableStreamReaderCtorValue = JsHeap.functionValue readableStreamDefaultReaderCtor (JsHeap.nameLiteral "ReadableStreamDefaultReader")
+        let readableStreamReaderCtorValue = JsHeap.constructorValue readableStreamDefaultReaderCtor (JsHeap.nameLiteral "ReadableStreamDefaultReader")
         JsHeap.defineOwnData readableStreamReaderCtorValue (JsHeap.nameLiteral "prototype") readableStreamReaderProto |> ignore
         JsHeap.defineOwnData readableStreamReaderProto (JsHeap.nameLiteral "constructor") readableStreamReaderCtorValue |> ignore
         publish (JsHeap.nameLiteral "ReadableStreamDefaultReader") readableStreamReaderCtorValue |> ignore
@@ -2566,7 +2566,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.defineGetter (JsHeap.nameLiteral "desiredSize")
                 (JsHeap.functionValue readableStreamControllerDesiredSize (JsHeap.nameLiteral "get desiredSize")) true true
             |> JsObjectDef.value
-        let readableStreamControllerCtorValue = JsHeap.functionValue readableStreamDefaultControllerCtor (JsHeap.nameLiteral "ReadableStreamDefaultController")
+        let readableStreamControllerCtorValue = JsHeap.constructorValue readableStreamDefaultControllerCtor (JsHeap.nameLiteral "ReadableStreamDefaultController")
         JsHeap.defineOwnData readableStreamControllerCtorValue (JsHeap.nameLiteral "prototype") readableStreamControllerProto |> ignore
         JsHeap.defineOwnData readableStreamControllerProto (JsHeap.nameLiteral "constructor") readableStreamControllerCtorValue |> ignore
         publish (JsHeap.nameLiteral "ReadableStreamDefaultController") readableStreamControllerCtorValue |> ignore
@@ -2580,7 +2580,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.method_ (JsHeap.nameLiteral "pipeThrough") readableStreamPipeThrough
             ]
             |> JsObjectDef.value
-        let readableStreamCtorValue = JsHeap.functionValue readableStreamCtor (JsHeap.nameLiteral "ReadableStream")
+        let readableStreamCtorValue = JsHeap.constructorValue readableStreamCtor (JsHeap.nameLiteral "ReadableStream")
         JsHeap.defineOwnData readableStreamCtorValue (JsHeap.nameLiteral "prototype") readableStreamProto |> ignore
         JsHeap.defineOwnData readableStreamProto (JsHeap.nameLiteral "constructor") readableStreamCtorValue |> ignore
         publish (JsHeap.nameLiteral "ReadableStream") readableStreamCtorValue |> ignore
@@ -2597,7 +2597,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.defineGetter (JsHeap.nameLiteral "closed")
                 (JsHeap.functionValue writableStreamWriterClosed (JsHeap.nameLiteral "get closed")) true true
             |> JsObjectDef.value
-        let writableStreamWriterCtorValue = JsHeap.functionValue writableStreamDefaultWriterCtor (JsHeap.nameLiteral "WritableStreamDefaultWriter")
+        let writableStreamWriterCtorValue = JsHeap.constructorValue writableStreamDefaultWriterCtor (JsHeap.nameLiteral "WritableStreamDefaultWriter")
         JsHeap.defineOwnData writableStreamWriterCtorValue (JsHeap.nameLiteral "prototype") writableStreamWriterProto |> ignore
         JsHeap.defineOwnData writableStreamWriterProto (JsHeap.nameLiteral "constructor") writableStreamWriterCtorValue |> ignore
         publish (JsHeap.nameLiteral "WritableStreamDefaultWriter") writableStreamWriterCtorValue |> ignore
@@ -2609,7 +2609,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.method_ (JsHeap.nameLiteral "abort") writableStreamAbort
             ]
             |> JsObjectDef.value
-        let writableStreamCtorValue = JsHeap.functionValue writableStreamCall (JsHeap.nameLiteral "WritableStream")
+        let writableStreamCtorValue = JsHeap.constructorValue writableStreamCall (JsHeap.nameLiteral "WritableStream")
         JsHeap.hiddenSet writableStreamCtorValue JsHeap.HiddenSlot.constructImplementation
             (JsHeap.functionValue writableStreamCtor (JsHeap.nameLiteral "WritableStream.construct")) |> ignore
         JsHeap.defineOwnData writableStreamCtorValue (JsHeap.nameLiteral "prototype") writableStreamProto |> ignore
@@ -2625,7 +2625,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.defineGetter (JsHeap.nameLiteral "desiredSize")
                 (JsHeap.functionValue transformControllerDesiredSize (JsHeap.nameLiteral "get desiredSize")) true true
             |> JsObjectDef.value
-        let transformControllerCtorValue = JsHeap.functionValue transformStreamDefaultControllerCtor (JsHeap.nameLiteral "TransformStreamDefaultController")
+        let transformControllerCtorValue = JsHeap.constructorValue transformStreamDefaultControllerCtor (JsHeap.nameLiteral "TransformStreamDefaultController")
         JsHeap.defineOwnData transformControllerCtorValue (JsHeap.nameLiteral "prototype") transformControllerProto |> ignore
         JsHeap.defineOwnData transformControllerProto (JsHeap.nameLiteral "constructor") transformControllerCtorValue |> ignore
         publish (JsHeap.nameLiteral "TransformStreamDefaultController") transformControllerCtorValue |> ignore
@@ -2637,7 +2637,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.defineGetter (JsHeap.nameLiteral "writable")
                 (JsHeap.functionValue transformStreamWritableGetter (JsHeap.nameLiteral "get writable")) true true
             |> JsObjectDef.value
-        let transformStreamCtorValue = JsHeap.functionValue transformStreamCall (JsHeap.nameLiteral "TransformStream")
+        let transformStreamCtorValue = JsHeap.constructorValue transformStreamCall (JsHeap.nameLiteral "TransformStream")
         JsHeap.hiddenSet transformStreamCtorValue JsHeap.HiddenSlot.constructImplementation
             (JsHeap.functionValue transformStreamCtor (JsHeap.nameLiteral "TransformStream.construct")) |> ignore
         JsHeap.defineOwnData transformStreamCtorValue (JsHeap.nameLiteral "prototype") transformStreamProto |> ignore
@@ -2657,7 +2657,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.defineGetter (JsHeap.nameLiteral "ignoreBOM")
                 (JsHeap.functionValue textDecoderStreamIgnoreBOM (JsHeap.nameLiteral "get ignoreBOM")) true true
             |> JsObjectDef.value
-        let textDecoderStreamCtorValue = JsHeap.functionValue textDecoderStreamCall (JsHeap.nameLiteral "TextDecoderStream")
+        let textDecoderStreamCtorValue = JsHeap.constructorValue textDecoderStreamCall (JsHeap.nameLiteral "TextDecoderStream")
         JsHeap.hiddenSet textDecoderStreamCtorValue JsHeap.HiddenSlot.constructImplementation
             (JsHeap.functionValue textDecoderStreamCtor (JsHeap.nameLiteral "TextDecoderStream.construct")) |> ignore
         JsHeap.defineOwnData textDecoderStreamCtorValue (JsHeap.nameLiteral "prototype") textDecoderStreamProto |> ignore
@@ -2673,7 +2673,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.defineGetter (JsHeap.nameLiteral "encoding")
                 (JsHeap.functionValue textEncoderStreamEncoding (JsHeap.nameLiteral "get encoding")) true true
             |> JsObjectDef.value
-        let textEncoderStreamCtorValue = JsHeap.functionValue textEncoderStreamCall (JsHeap.nameLiteral "TextEncoderStream")
+        let textEncoderStreamCtorValue = JsHeap.constructorValue textEncoderStreamCall (JsHeap.nameLiteral "TextEncoderStream")
         JsHeap.hiddenSet textEncoderStreamCtorValue JsHeap.HiddenSlot.constructImplementation
             (JsHeap.functionValue textEncoderStreamCtor (JsHeap.nameLiteral "TextEncoderStream.construct")) |> ignore
         JsHeap.defineOwnData textEncoderStreamCtorValue (JsHeap.nameLiteral "prototype") textEncoderStreamProto |> ignore
@@ -2686,7 +2686,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.method_ (JsHeap.nameLiteral "removeEventListener") xhrRemoveEventListener
             ]
             |> JsObjectDef.value
-        let abortSignalCtorValue = JsHeap.functionValue abortSignalCtor (JsHeap.nameLiteral "AbortSignal")
+        let abortSignalCtorValue = JsHeap.constructorValue abortSignalCtor (JsHeap.nameLiteral "AbortSignal")
         JsHeap.defineOwnData abortSignalCtorValue (JsHeap.nameLiteral "prototype") abortSignalProto |> ignore
         JsHeap.defineOwnData abortSignalProto (JsHeap.nameLiteral "constructor") abortSignalCtorValue |> ignore
         JsHeap.defineOwnData abortSignalCtorValue (JsHeap.nameLiteral "abort") (JsHeap.functionValue abortSignalAbortStatic (JsHeap.nameLiteral "AbortSignal.abort")) |> ignore
@@ -2698,7 +2698,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.method_ (JsHeap.nameLiteral "abort") abortControllerAbort
             ]
             |> JsObjectDef.value
-        let abortControllerCtorValue = JsHeap.functionValue abortControllerCtor (JsHeap.nameLiteral "AbortController")
+        let abortControllerCtorValue = JsHeap.constructorValue abortControllerCtor (JsHeap.nameLiteral "AbortController")
         JsHeap.defineOwnData abortControllerCtorValue (JsHeap.nameLiteral "prototype") abortControllerProto |> ignore
         JsHeap.defineOwnData abortControllerProto (JsHeap.nameLiteral "constructor") abortControllerCtorValue |> ignore
         publish (JsHeap.nameLiteral "AbortController") abortControllerCtorValue |> ignore
@@ -2714,7 +2714,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.defineGetter (JsHeap.nameLiteral "ignoreBOM")
                 (JsHeap.functionValue textDecoderIgnoreBOM (JsHeap.nameLiteral "get ignoreBOM")) false true
             |> JsObjectDef.value
-        let textDecoderCtorValue = JsHeap.functionValue textDecoderCall (JsHeap.nameLiteral "TextDecoder")
+        let textDecoderCtorValue = JsHeap.constructorValue textDecoderCall (JsHeap.nameLiteral "TextDecoder")
         JsHeap.hiddenSet textDecoderCtorValue JsHeap.HiddenSlot.constructImplementation
             (JsHeap.functionValue textDecoderCtor (JsHeap.nameLiteral "TextDecoder.construct")) |> ignore
         JsHeap.defineOwnData textDecoderCtorValue (JsHeap.nameLiteral "prototype") textDecoderProto |> ignore
@@ -2731,7 +2731,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.method_ (JsHeap.nameLiteral "clone") responseClone
             ]
             |> JsObjectDef.value
-        let responseCtorValue = JsHeap.functionValue responseCtor (JsHeap.nameLiteral "Response")
+        let responseCtorValue = JsHeap.constructorValue responseCtor (JsHeap.nameLiteral "Response")
         JsHeap.defineOwnData responseCtorValue (JsHeap.nameLiteral "prototype") responseProto |> ignore
         JsHeap.defineOwnData responseProto (JsHeap.nameLiteral "constructor") responseCtorValue |> ignore
         publish (JsHeap.nameLiteral "Response") responseCtorValue |> ignore
@@ -2749,7 +2749,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.method_ (JsHeap.nameLiteral "send") xhrSend
             ]
             |> JsObjectDef.value
-        let xhrCtorValue = JsHeap.functionValue xhrCtor (JsHeap.nameLiteral "XMLHttpRequest")
+        let xhrCtorValue = JsHeap.constructorValue xhrCtor (JsHeap.nameLiteral "XMLHttpRequest")
         JsHeap.defineOwnData xhrCtorValue (JsHeap.nameLiteral "prototype") xhrProto |> ignore
         JsHeap.defineOwnData xhrProto (JsHeap.nameLiteral "constructor") xhrCtorValue |> ignore
         JsHeap.defineOwnData xhrCtorValue (JsHeap.nameLiteral "UNSENT") (JsHeap.int 0L) |> ignore
@@ -3990,7 +3990,7 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.method_ (JsHeap.nameLiteral "close") wsClose
             ]
             |> JsObjectDef.value
-        let wsCtorValue = JsHeap.functionValue webSocketCtor (JsHeap.nameLiteral "WebSocket")
+        let wsCtorValue = JsHeap.constructorValue webSocketCtor (JsHeap.nameLiteral "WebSocket")
         JsHeap.defineOwnData wsCtorValue (JsHeap.nameLiteral "prototype") wsProto |> ignore
         JsHeap.defineOwnData wsProto (JsHeap.nameLiteral "constructor") wsCtorValue |> ignore
         JsHeap.defineOwnData wsCtorValue (JsHeap.nameLiteral "CONNECTING") (JsHeap.int 0L) |> ignore

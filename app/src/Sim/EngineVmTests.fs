@@ -3100,6 +3100,13 @@ let runDomEvents () =
             return [typeof EventTarget, typeof CustomEvent, Object.getPrototypeOf(Node.prototype) === EventTarget.prototype,
                 new MouseEvent('x') instanceof UIEvent, new UIEvent('x') instanceof Event, window instanceof EventTarget,
                 document instanceof EventTarget, Event.AT_TARGET].join(); });
+        t('interface constructors versus exported operations', 'true,true,true,true', function () {
+            function constructible(f) {
+                try { Reflect.construct(Object, [], f); return true; }
+                catch (e) { if (!(e instanceof TypeError)) throw e; return false; }
+            }
+            return [constructible(Event), constructible(Option), !constructible(Event.prototype.preventDefault),
+                    !constructible(HTMLSelectElement.prototype.remove)].join(); });
         t('event defaults', 'x,false,false,false,false,0,null,null,true,false,number,false', function () { var e = new Event('x');
             return [e.type, e.bubbles, e.cancelable, e.composed, e.defaultPrevented, e.eventPhase, String(e.target), String(e.currentTarget),
                 e.returnValue, e.isTrusted, typeof e.timeStamp, e.cancelBubble].join(); });

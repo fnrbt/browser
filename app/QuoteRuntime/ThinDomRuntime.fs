@@ -5276,6 +5276,7 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     let htmlElementProto = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "HTMLElement")) (JsHeap.nameLiteral "prototype")
     let table = JsHeap.newObject ()
     let linkInterface (ctor: JsHeap.Value) =
+        JsHeap.setConstructor ctor true |> ignore
         let proto = JsHeap.newObjectWithPrototype htmlElementProto
         JsHeap.defineOwnData ctor (JsHeap.nameLiteral "prototype") proto |> ignore
         JsHeap.defineOwnData proto (JsHeap.nameLiteral "constructor") ctor |> ignore

@@ -114,7 +114,7 @@ let defineInterface (realm: Realm) (name: string) (parent: string option) (lengt
                     (construct: (JsValue -> JsValue -> JsValue) option) : JsValue =
     let existing = JsInterop.get realm.Global name
     let makeCtor () =
-        JsInterop.export name length (fun this args ->
+        JsInterop.exportConstructor name length (fun this args ->
             match construct with
             | Some make -> make this args
             | None -> typeError<JsValue> "Illegal constructor")

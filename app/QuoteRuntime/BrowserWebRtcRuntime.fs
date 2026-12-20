@@ -376,7 +376,7 @@ let webRtcGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.method_ (JsHeap.nameLiteral "close") pcClose
             ]
             |> JsObjectDef.value
-        let pcCtorValue = JsHeap.functionValue rtcPeerConnectionCtor (JsHeap.nameLiteral "RTCPeerConnection")
+        let pcCtorValue = JsHeap.constructorValue rtcPeerConnectionCtor (JsHeap.nameLiteral "RTCPeerConnection")
         JsHeap.defineOwnData pcCtorValue (JsHeap.nameLiteral "prototype") pcProto |> ignore
         JsHeap.defineOwnData pcProto (JsHeap.nameLiteral "constructor") pcCtorValue |> ignore
         JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.webRtcRegistry (JsHeap.newObject()) |> ignore
