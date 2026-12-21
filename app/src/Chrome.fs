@@ -7,6 +7,37 @@ open Wisp.Layout
 open App.Shell.TextField
 open App.Shell.Controls
 
+/// One history per document tab, shared by both shell hosts.
+type NavigationHistory = {
+    BackStack: string list
+    ForwardStack: string list
+    Current: string
+}
+
+module NavigationHistory =
+    let empty = { BackStack = []; ForwardStack = []; Current = "" }
+
+    let push (url: string) (h: NavigationHistory) : NavigationHistory =
+        if h.Current = "" then
+            { h with Current = url; ForwardStack = [] }
+        else
+            { BackStack = h.Current :: h.BackStack; ForwardStack = []; Current = url }
+
+    let goBack (h: NavigationHistory) : NavigationHistory option =
+        match h.BackStack with
+        | prev :: rest ->
+            Some { BackStack = rest; ForwardStack = h.Current :: h.ForwardStack; Current = prev }
+        | [] -> None
+
+    let goForward (h: NavigationHistory) : NavigationHistory option =
+        match h.ForwardStack with
+        | next :: rest ->
+            Some { BackStack = h.Current :: h.BackStack; ForwardStack = rest; Current = next }
+        | [] -> None
+
+    let canGoBack (h: NavigationHistory) : bool = not h.BackStack.IsEmpty
+    let canGoForward (h: NavigationHistory) : bool = not h.ForwardStack.IsEmpty
+
 type TabInfo = {
     Id: int
     Title: string
@@ -46,6 +77,13 @@ type ChromeState = {
 }
 
 let defaultSearchEngine = "https://www.google.com/search?q=%s"
+
+let searchEnginePresets = [
+    ("Google", defaultSearchEngine)
+    ("DuckDuckGo", "https://duckduckgo.com/?q=%s")
+    ("Bing", "https://www.bing.com/search?q=%s")
+    ("Brave", "https://search.brave.com/search?q=%s")
+]
 
 let createChromeState () =
     let tabs = [ { Id = 0; Title = "New Tab"; Url = "" } ]
@@ -97,15 +135,50 @@ let defaultCallbacks = {
     OnOpenSettings = fun () -> ()
 }
 
+#if RBT
+let private trim (s: string) =
+    let mutable i = 0
+    let mutable j = s.Length
+    while i < j && Rbt.Stdlib.Text.isWhiteSpace s.[i] do i <- i + 1
+    while j > i && Rbt.Stdlib.Text.isWhiteSpace s.[j-1] do j <- j - 1
+    if i = 0 && j = s.Length then s else s.Substring(i, j - i)
+
+// RBT has no Uri class. Percent-encode UTF-8, treating a surrogate pair
+// as a single scalar. Don't walk the whole prefix for every UTF-8 byte.
+let private escapeQuery (s: string) =
+    let hex = "0123456789ABCDEF"
+    let result = System.Text.StringBuilder()
+    let encode b =
+        result.Append('%').Append(hex.[b >>> 4]).Append(hex.[b &&& 15]) |> ignore
+    let mutable i = 0
+    while i < s.Length do
+        let c = s.[i]
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+           c = '-' || c = '.' || c = '_' || c = '~' then
+            result.Append(c) |> ignore
+            i <- i + 1
+        elif int c < 128 then
+            encode (int c)
+            i <- i + 1
+        else
+            let pair = int c >= 0xD800 && int c < 0xDC00 && i + 1 < s.Length &&
+                       int s.[i+1] >= 0xDC00 && int s.[i+1] < 0xE000
+            let n = if pair then 2 else 1
+            let unitText = s.Substring(i, n)
+            for j = 0 to int (strByteLen unitText) - 1 do encode (strByteAt unitText j)
+            i <- i + n
+    result.ToString()
+#else
+let private trim (s: string) = s.Trim()
+let private escapeQuery (s: string) = System.Uri.EscapeDataString(s)
+#endif
+
 let private normalizeUrl (rawUrl: string) (searchEngine: string) =
-    let url = rawUrl.Trim()
+    let url = trim rawUrl
     if url = "" then ""
     elif url.StartsWith("http://") || url.StartsWith("https://") || url.StartsWith("file://") || url.StartsWith("browser://") then url
     elif url.Contains(".") && not (url.Contains(" ")) then "https://" + url
-    else
-        // Search query — encode and build search URL
-        let encoded = System.Uri.EscapeDataString(url)
-        searchEngine.Replace("%s", encoded)
+    else searchEngine.Replace("%s", escapeQuery url)
 
 let private tabBarHeight = 28.0
 let private toolbarHeight = 34.0
@@ -118,6 +191,41 @@ let currentHeight (state: ChromeState) =
 let private shortTitle (title: string) =
     if title.Length > 20 then title.Substring(0, 17) + "..." else title
 
+#if RBT
+// The embedded Noto Sans PCF has no arrows, stars or gear. Use device-pixel
+// strokes inside the same Atrium icon buttons rather than missing glyphs.
+let private toolButton (label: unit -> string) enabled active action =
+    let glyph x y w h color =
+        let ink = if enabled () then color else theme.Mute
+        let p u v = vec2 (x + w / 2.0 + u) (y + h / 2.0 + v)
+        let line a b c d = Line(p a b, p c d, ink, 1.5<px>)
+        match label () with
+        | "←" | "→" as arrow ->
+            let d = if arrow = "←" then 1.0 else -1.0
+            [ line -7.0 0.0 7.0 0.0
+              line (-7.0*d) 0.0 (-1.0*d) -6.0
+              line (-7.0*d) 0.0 (-1.0*d) 6.0 ]
+        | "↻" ->
+            [ line 5.0 -3.0 2.0 -6.0; line 2.0 -6.0 -3.0 -6.0
+              line -3.0 -6.0 -6.0 -3.0; line -6.0 -3.0 -6.0 3.0
+              line -6.0 3.0 -3.0 6.0; line -3.0 6.0 3.0 6.0; line 3.0 6.0 6.0 3.0
+              FillTri(p 7.0 -8.0, p 7.0 -1.0, p 0.0 -1.0, ink) ]
+        | "★" | "☆" as star ->
+            let path =
+                [ MoveTo(p 0.0 -8.0); LineTo(p 2.0 -2.0); LineTo(p 8.0 -2.0)
+                  LineTo(p 3.0 2.0); LineTo(p 5.0 8.0); LineTo(p 0.0 4.0)
+                  LineTo(p -5.0 8.0); LineTo(p -3.0 2.0); LineTo(p -8.0 -2.0)
+                  LineTo(p -2.0 -2.0); Close ]
+            if star = "★" then [ FillPath(path, Solid ink, NonZero) ]
+            else
+                [ StrokePath(path, { Width = 1.5<px>; Cap = Round; Join = RoundJoin; Paint = Solid ink
+                                     DashArray = []; DashOffset = 0.0<px>; MiterLimit = 4.0 }) ]
+        | _ ->
+            [ line -7.0 -5.0 7.0 -5.0; line -7.0 0.0 7.0 0.0; line -7.0 5.0 7.0 5.0
+              FillCircle(p -3.0 -5.0, 2.0<px>, ink); FillCircle(p 3.0 0.0, 2.0<px>, ink)
+              FillCircle(p -2.0 5.0, 2.0<px>, ink) ]
+    button enabled action (iconButton glyph active)
+#else
 let private toolButton (label: unit -> string) enabled active action =
     let mutable cachedLabel = ""
     let mutable cached = struct ([], 0.0, 0.0)
@@ -135,6 +243,7 @@ let private toolButton (label: unit -> string) enabled active action =
         [ DrawGlyphs(vec2 (x + (w - width) / 2.0) (y + h / 2.0 + midline), runs,
                      Solid(if enabled () then color else theme.Mute)) ]
     button enabled action (iconButton glyph active)
+#endif
 
 let rec private sameTabLabels (left: TabInfo list) (right: TabInfo list) =
     match left, right with

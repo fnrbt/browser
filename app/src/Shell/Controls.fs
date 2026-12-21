@@ -88,6 +88,16 @@ let private focusRing focused child =
     backgroundf (fun () -> if focused () then theme.Accent else Color.rgba 0uy 0uy 0uy 0uy)
         (padding 1.0 child)
 
+type private ButtonSink(activate: unit -> unit) =
+    interface IRawInputSink with
+        member _.KeyDown(keycode, _, _, ctrl, alt) =
+            if keycode = 9 then Focus.blur (); true
+            elif not ctrl && not alt && (keycode = 36 || keycode = 104 || keycode = 65) then activate (); true
+            else false
+        member _.KeyUp(_, _, _, _, _) = ()
+        member _.TextInput(_) = ()
+        member _.Blur() = ()
+
 /// Use the toolkit's pointer state while making activation require a matching release:
 /// some Wisp widgets invoke on press and others invoke on release even outside.
 let button enabled action (make: (unit -> unit) -> Element) =
@@ -108,15 +118,7 @@ let button enabled action (make: (unit -> unit) -> Element) =
             input kind x y
             if requested && x >= 0.0 && x < widget.Size.W && y >= 0.0 && y < widget.Size.H then activate ()
         | Up -> ())
-    let sink =
-        { new IRawInputSink with
-            member _.KeyDown(keycode, _, _, ctrl, alt) =
-                if keycode = 9 then Focus.blur (); true
-                elif not ctrl && not alt && (keycode = 36 || keycode = 104 || keycode = 65) then activate (); true
-                else false
-            member _.KeyUp(_, _, _, _, _) = ()
-            member _.TextInput(_) = ()
-            member _.Blur() = () }
+    let sink = ButtonSink(activate)
     let focused () = Focus.isFocused id
     let element = focusRing focused widget
     element.TabFocus <- Some(id, fun () ->

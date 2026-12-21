@@ -278,40 +278,6 @@ let private createWindow (title: string) (width: int) (height: int) : IWindow =
         createX11Window title width height
 
 // =============================================================================
-// Navigation history
-// =============================================================================
-
-type NavigationHistory = {
-    BackStack: string list
-    ForwardStack: string list
-    Current: string
-}
-
-module NavigationHistory =
-    let empty = { BackStack = []; ForwardStack = []; Current = "" }
-
-    let push (url: string) (h: NavigationHistory) : NavigationHistory =
-        if h.Current = "" then
-            { h with Current = url; ForwardStack = [] }
-        else
-            { BackStack = h.Current :: h.BackStack; ForwardStack = []; Current = url }
-
-    let goBack (h: NavigationHistory) : NavigationHistory option =
-        match h.BackStack with
-        | prev :: rest ->
-            Some { BackStack = rest; ForwardStack = h.Current :: h.ForwardStack; Current = prev }
-        | [] -> None
-
-    let goForward (h: NavigationHistory) : NavigationHistory option =
-        match h.ForwardStack with
-        | next :: rest ->
-            Some { BackStack = h.Current :: h.BackStack; ForwardStack = rest; Current = next }
-        | [] -> None
-
-    let canGoBack (h: NavigationHistory) : bool = not h.BackStack.IsEmpty
-    let canGoForward (h: NavigationHistory) : bool = not h.ForwardStack.IsEmpty
-
-// =============================================================================
 // Per-tab state
 // =============================================================================
 
@@ -559,13 +525,6 @@ let private renderDevToolsPanel (dt: DevToolsState) : Element =
 // =============================================================================
 // Settings panel
 // =============================================================================
-
-let searchEnginePresets = [
-    ("Google", "https://www.google.com/search?q=%s")
-    ("DuckDuckGo", "https://duckduckgo.com/?q=%s")
-    ("Bing", "https://www.bing.com/search?q=%s")
-    ("Brave", "https://search.brave.com/search?q=%s")
-]
 
 type ContentBounds = { X: float; Y: float; Width: float; Height: float }
 
