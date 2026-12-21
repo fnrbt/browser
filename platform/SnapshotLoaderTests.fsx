@@ -504,7 +504,7 @@ match parseSnapshot valid15 with
     | SnapOk (regions, entryVa, mappings) ->
         verifyRegions "synth15" regions
         let expectedShimVa = planTrampVa - int64 pageSize
-        checkEq "synth15 region count" 14 regions.Length
+        checkEq "synth15 region count" 53 regions.Length
         checkEq "synth15 entryVa is entryShimVa" expectedShimVa entryVa
         check "synth15 entryVa inside RX entry shim" (isInsideRx regions entryVa)
         checkEq "synth15 mappings count" 3 mappings.Length
@@ -563,6 +563,22 @@ match parseSnapshot valid15 with
         check "synth15 nursery shifted RW at 0x500000003000" (findRegionAt regions 0x500000003000L |> Option.exists (fun r -> r.Writable && r.Pages = runtimeNurseryPages))
         check "synth15 stack RW" (findRegionAt regions runtimeStackBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = runtimeStackPages))
         check "synth15 FuncTable RW" (findRegionAt regions runtimeFuncTableBaseVa |> Option.exists (fun r -> r.Writable))
+        check "synth15 FuncTableMeta RW" (findRegionAt regions runtimeFuncTableMetaBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 1))
+        match findRegionAt regions execIntervalCountBaseVa with
+        | Some r ->
+            check "synth15 execIntervalCount is RW 1 page" (r.Writable && r.Pages = 1)
+            checkEq "synth15 execIntervalCount = 3" 3L (BitConverter.ToInt64(r.Bytes, 0))
+        | None -> check "synth15 execIntervalCount present" false
+        match findRegionAt regions execIntervalTableBaseVa with
+        | Some r ->
+            check "synth15 execIntervalTable is RW 1 page" (r.Writable && r.Pages = 1)
+            checkEq "synth15 interval[0] start" (int64 synthBase) (BitConverter.ToInt64(r.Bytes, 0))
+            checkEq "synth15 interval[0] end" (int64 synthBase + 64L) (BitConverter.ToInt64(r.Bytes, 8))
+            checkEq "synth15 interval[1] start (shim)" expectedShimVa (BitConverter.ToInt64(r.Bytes, 16))
+            checkEq "synth15 interval[1] end (shim)" (expectedShimVa + int64 pageSize) (BitConverter.ToInt64(r.Bytes, 24))
+            checkEq "synth15 interval[2] start (tramp)" planTrampVa (BitConverter.ToInt64(r.Bytes, 32))
+            checkEq "synth15 interval[2] end (tramp)" (planTrampVa + int64 pageSize) (BitConverter.ToInt64(r.Bytes, 40))
+        | None -> check "synth15 execIntervalTable present" false
         check "synth15 ShapeTable RW" (findRegionAt regions runtimeShapeTableBaseVa |> Option.exists (fun r -> r.Writable))
         check "synth15 ValidityCells RW" (findRegionAt regions runtimeValidityCellsBaseVa |> Option.exists (fun r -> r.Writable))
         check "synth15 CardTable RW" (findRegionAt regions runtimeCardTableBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = runtimeCardTablePages))
@@ -575,7 +591,9 @@ match parseSnapshot valid14 with
     | SnapErr e -> check ("planVmLayout synth v14: " + e) false
     | SnapOk (regions, entryVa, mappings) ->
         verifyRegions "synth14" regions
-        checkEq "synth14 region count (no RuntimeExt)" 3 regions.Length
+        checkEq "synth14 region count (no RuntimeExt)" 5 regions.Length
+        checkEq "synth14 execIntervalCount = 2" 2L (findRegionAt regions execIntervalCountBaseVa |> Option.map (fun r -> BitConverter.ToInt64(r.Bytes, 0)) |> Option.defaultValue -1L)
+        check "synth14 execIntervalTable present RW" (findRegionAt regions execIntervalTableBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 1))
         checkEq "synth14 entryVa = 0" 0L entryVa
         checkEq "synth14 mappings count" 3 mappings.Length
 
@@ -674,7 +692,7 @@ if File.Exists realDispatchSnapPath then
                 printfn "    VA=0x%012X pages=%5d %s bytes=%d" r.UserVa r.Pages (if r.Writable then "RW" else "RX") r.Bytes.Length
             verifyRegions "real" regions
             let expectedShimVa = planTrampVa - int64 pageSize
-            checkEq "real region count" 14 regions.Length
+            checkEq "real region count" 53 regions.Length
             checkEq "real entryVa is entryShimVa" expectedShimVa entryVa
             check "real entryVa inside RX entry shim" (isInsideRx regions entryVa)
             checkEq "real trampoline slot count" 134 mappings.Length
@@ -726,6 +744,13 @@ if File.Exists realDispatchSnapPath then
                 checkEq "real context ValidityCellBase" (uint64 runtimeValidityCellsBaseVa) (BitConverter.ToUInt64(r.Bytes, 144))
                 checkEq "real context EntryRBP" 0UL (BitConverter.ToUInt64(r.Bytes, 168))
                 checkEq "real context ConsoleOutputBase" 0UL (BitConverter.ToUInt64(r.Bytes, 176))
+                let mutable staleHostPtrs = 0
+                for off = 0 to r.Bytes.Length - 8 do
+                    if off % 8 = 0 then
+                        let v = BitConverter.ToUInt64(r.Bytes, off)
+                        if v >= 0x700000000000UL && v <= 0x7FFFFFFFFFFFUL then
+                            staleHostPtrs <- staleHostPtrs + 1
+                checkEq "real context has zero stale Linux 0x7xxx pointers" 0 staleHostPtrs
                 checkEq "real context ConsoleOutputPos" 0UL (BitConverter.ToUInt64(r.Bytes, 184))
                 checkEq "real context NativeRootTableBase" 0UL (BitConverter.ToUInt64(r.Bytes, 360))
                 checkEq "real context NativeRootCount" 0UL (BitConverter.ToUInt64(r.Bytes, 368))
@@ -740,6 +765,22 @@ if File.Exists realDispatchSnapPath then
             check "real heap old-space RW at 0x500008000000" (findRegionAt regions 0x500008000000L |> Option.exists (fun r -> r.Writable && r.Pages = 15))
             check "real permanent RW at 0x50007A800000" (findRegionAt regions 0x50007A800000L |> Option.exists (fun r -> r.Writable && r.Pages = 185))
             check "real FuncTable RW at 0x520000000000" (findRegionAt regions runtimeFuncTableBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 17))
+            check "real FuncTableMeta RW at 0x528000000000" (findRegionAt regions runtimeFuncTableMetaBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 33))
+            match findRegionAt regions execIntervalCountBaseVa with
+            | Some r ->
+                check "real execIntervalCount RW 1 page" (r.Writable && r.Pages = 1)
+                checkEq "real execIntervalCount = 3" 3L (BitConverter.ToInt64(r.Bytes, 0))
+            | None -> check "real execIntervalCount present" false
+            match findRegionAt regions execIntervalTableBaseVa with
+            | Some r ->
+                check "real execIntervalTable RW 1 page" (r.Writable && r.Pages = 1)
+                checkEq "real interval[0] start" (int64 img.Segments.[0].ExecBase) (BitConverter.ToInt64(r.Bytes, 0))
+                checkEq "real interval[0] end" (int64 img.Segments.[0].ExecBase + int64 img.Segments.[0].Code.Length) (BitConverter.ToInt64(r.Bytes, 8))
+                checkEq "real interval[1] start (shim)" expectedShimVa (BitConverter.ToInt64(r.Bytes, 16))
+                checkEq "real interval[1] end (shim)" (expectedShimVa + int64 pageSize) (BitConverter.ToInt64(r.Bytes, 24))
+                checkEq "real interval[2] start (tramp)" planTrampVa (BitConverter.ToInt64(r.Bytes, 32))
+                checkEq "real interval[2] end (tramp)" (planTrampVa + int64 pageSize) (BitConverter.ToInt64(r.Bytes, 40))
+            | None -> check "real execIntervalTable present" false
             check "real ShapeTable RW at 0x540000000000" (findRegionAt regions runtimeShapeTableBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 313))
             check "real ValidityCells RW at 0x550000000000" (findRegionAt regions runtimeValidityCellsBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 16))
             check "real CardTable RW at 0x550001000000" (findRegionAt regions runtimeCardTableBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = runtimeCardTablePages))

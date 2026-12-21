@@ -222,6 +222,18 @@ let runtimeHeapBaseVa = 0x500000000620L
 [<Literal>]
 let runtimeFuncTableBaseVa = 0x520000000000L
 
+/// Canonical FuncTable metadata base VA (js/Runtime/FuncTable.fs:104).
+[<Literal>]
+let runtimeFuncTableMetaBaseVa = 0x528000000000L
+
+/// Canonical JIT exec-interval count cell VA (compiler/Asm/Jit.fs:40).
+[<Literal>]
+let execIntervalCountBaseVa = 0x530000000000L
+
+/// Canonical JIT exec-interval table VA (compiler/Asm/Jit.fs:41).
+[<Literal>]
+let execIntervalTableBaseVa = 0x530000100000L
+
 /// Canonical ShapeTable base VA (js/Compile/Compile.fs:190).
 [<Literal>]
 let runtimeShapeTableBaseVa = 0x540000000000L
@@ -264,6 +276,34 @@ let runtimeCardSummaryBaseVa = 0x550001400000L
 /// Size of the RW card summary in pages (1 page = 4 KiB).
 [<Literal>]
 let runtimeCardSummaryPages = 1
+
+/// Auxiliary native side-tables and scratch buffers referenced by RuntimeContext (PML4 slot 172).
+[<Literal>]
+let runtimeShapeTransBucketsBaseVa = 0x560000000000L
+[<Literal>]
+let runtimeShapeTransEntriesBaseVa = 0x560010000000L
+[<Literal>]
+let runtimeHiddenTransBucketsBaseVa = 0x560020000000L
+[<Literal>]
+let runtimeHiddenShapeEntriesBaseVa = 0x560030000000L
+[<Literal>]
+let runtimeHiddenShapeTransOffset = 0x02000000L // (1 <<< 20) * 32 bytes
+[<Literal>]
+let runtimeHiddenSlotICBaseVa = 0x560040000000L
+[<Literal>]
+let runtimeAccessorOverflowBucketsBaseVa = 0x560050000000L
+[<Literal>]
+let runtimeAccessorOverflowEntriesBaseVa = 0x560060000000L
+[<Literal>]
+let runtimeICDataBaseVa = 0x560070000000L
+[<Literal>]
+let runtimeRegexScratchBaseVa = 0x560080000000L
+[<Literal>]
+let runtimeNameTableBaseVa = 0x560090000000L
+[<Literal>]
+let runtimeNameMapBaseVa = 0x5600A0000000L
+[<Literal>]
+let runtimeUcdBaseVa = 0x5600B0000000L
 
 /// Default RW stack base VA inside PML4[1] (umUserWindowBase .. defaultStackVa).
 [<Literal>]
@@ -1859,6 +1899,9 @@ let buildEntryShimPage (stackTop16: int64) (contextBaseVa: int64) (dispatchVa: i
 ///   - RX `ImportSlots` syscall trampoline page at `trampolineBaseVa`
 ///   - RW `ImportSlots` pointer table at `importSlotsTableBase` (0x530000400000L),
 ///     populated with little-endian trampoline VAs at `slot * 8`
+///   - RW `execIntervalCountPtr` at `execIntervalCountBaseVa` (0x530000000000L, 1 page)
+///   - RW `execIntervalTable` at `execIntervalTableBaseVa` (0x530000100000L, `(start, end)` pairs
+///     covering all RX code segments, entry shim if present, and trampoline page)
 ///   - When `RuntimeExtension` is present:
 ///       * RX entry shim page at `trampolineBaseVa - 0x1000L` (when `engine-document-dispatch` exists)
 ///       * RW stack region at `runtimeStackBaseVa` (0x8000020000L, 256 pages = 1 MiB)
@@ -1876,6 +1919,7 @@ let buildEntryShimPage (stackTop16: int64) (contextBaseVa: int64) (dispatchVa: i
 ///       * RW `HeapBytes` at `0x500000000620L + HeapBytesOffset` (page-aligned down)
 ///       * RW `PermanentBytes` at `0x500000000620L + PermanentBytesOffset` (if non-empty)
 ///       * RW `FuncTable` at 0x520000000000L
+///       * RW `FuncTableMeta` at 0x528000000000L (16 bytes/slot, zero-initialized)
 ///       * RW `ShapeTable` at 0x540000000000L
 ///       * RW `ValidityCells` at 0x550000000000L
 ///       * RW `CardTable` at 0x550001000000L (1024 pages = 4 MiB)
@@ -1917,6 +1961,7 @@ let planVmLayout
                 let (slotIdx, stubVa) = trampMappings.[i]
                 wrU64 tableBuf (slotIdx * 8) (uint64 stubVa)
             let mutable regions : MaterializedRegion list = []
+            let mutable execIntervals : (int64 * int64) list = []
             // 1. RX code segments
             for i = 0 to image.Segments.Length - 1 do
                 let seg = image.Segments.[i]
@@ -1924,8 +1969,11 @@ let planVmLayout
                 let total = int (pageAlign64 (int64 raw))
                 let buf = Array.create total 0xCCuy
                 blitInto buf 0 seg.Code
+                let segBase = int64 seg.ExecBase
+                if seg.Code.Length > 0 then
+                    execIntervals <- (segBase, segBase + int64 seg.Code.Length) :: execIntervals
                 regions <-
-                    { UserVa = int64 seg.ExecBase
+                    { UserVa = segBase
                       Pages = total / pageSize
                       Writable = false
                       Bytes = buf } :: regions
@@ -1934,17 +1982,40 @@ let planVmLayout
             let stackTop16 = runtimeStackBaseVa + int64 (stackBytes - 16)
             if dispatchVa <> 0L then
                 let shimPage = buildEntryShimPage stackTop16 runtimeContextBaseVa dispatchVa
+                execIntervals <- (entryShimVa, entryShimVa + int64 pageSize) :: execIntervals
                 regions <-
                     { UserVa = entryShimVa
                       Pages = 1
                       Writable = false
                       Bytes = shimPage } :: regions
             // 3. RX ImportSlots trampoline page
+            execIntervals <- (trampolineBaseVa, trampolineBaseVa + int64 trampPage.Length) :: execIntervals
             regions <-
                 { UserVa = trampolineBaseVa
                   Pages = trampPage.Length / pageSize
                   Writable = false
                   Bytes = trampPage } :: regions
+            // 3b. RW JIT exec-interval count & table (0x530000000000L / 0x530000100000L)
+            let intervalArr = Array.ofList (List.rev execIntervals)
+            let countBuf = Array.zeroCreate<byte> pageSize
+            wrI64 countBuf 0 (int64 intervalArr.Length)
+            regions <-
+                { UserVa = execIntervalCountBaseVa
+                  Pages = 1
+                  Writable = true
+                  Bytes = countBuf } :: regions
+            let intervalRaw = max pageSize (intervalArr.Length * 16)
+            let intervalLen = int (pageAlign64 (int64 intervalRaw))
+            let intervalBuf = Array.zeroCreate<byte> intervalLen
+            for i = 0 to intervalArr.Length - 1 do
+                let (lo, hi) = intervalArr.[i]
+                wrI64 intervalBuf (i * 16) lo
+                wrI64 intervalBuf (i * 16 + 8) hi
+            regions <-
+                { UserVa = execIntervalTableBaseVa
+                  Pages = intervalLen / pageSize
+                  Writable = true
+                  Bytes = intervalBuf } :: regions
             // 4. RW ImportSlots pointer table
             regions <-
                 { UserVa = importSlotsTableBase
@@ -2044,6 +2115,152 @@ let planVmLayout
                 if rt.ContextBytes.Length >= 1464 then
                     wrU64 ctxBuf 1448 0UL                                                          // GcObjectBitsBase
                     wrU64 ctxBuf 1456 0UL                                                          // GcObjectCoverBase
+                // Native side-tables & auxiliary scratch buffers (0x5600xxxxxxxx).
+                // Rebase all host pointers captured in RuntimeContext so zero stale Linux
+                // addresses remain inside the guest image.
+                let shapeTransBucketCap = 1048576
+                let shapeTransEntryCap = 131072 // 4 MiB @ 32 bytes/entry
+                let hiddenTransBucketCap = 262144
+                let hiddenShapeEntryCap = 1048576 // offset stride matching HiddenShapeLayout.EntryCapacity
+                let hiddenSlotICEntryCap = 65536
+                let accOverflowBucketCap = 262144
+                let accOverflowEntryCap = 26214 // 1 MiB @ 40 bytes/entry
+                let icDataBytes = 4 * 1024 * 1024
+                let regexScratchBytes = 1024 * 1024
+                let ucdBytes = 1024 * 1024
+
+                let writeBucketHeads (buf: byte[]) (bucketCap: int) (heads: int64[]) =
+                    let mutable h = 0
+                    while h + 1 < heads.Length do
+                        let b = int heads.[h]
+                        let head = heads.[h + 1]
+                        if b >= 0 && b < bucketCap then
+                            wrI64 buf (b * 8) head
+                        h <- h + 2
+
+                let makeNativeRegion (va: int64) (minBytes: int) (src: byte[]) =
+                    let need = max pageSize (max minBytes src.Length)
+                    let aligned = int (pageAlign64 (int64 need))
+                    let buf = Array.zeroCreate<byte> aligned
+                    if src.Length > 0 then blitInto buf 0 src
+                    { UserVa = va
+                      Pages = aligned / pageSize
+                      Writable = true
+                      Bytes = buf }
+
+                let ntHiddenShapes =
+                    if rt.NativeTables.Length > 0 then rt.NativeTables.[0]
+                    else { Count = 1L; Entries = [||]; BucketHeads = [||] }
+                let ntHiddenTrans =
+                    if rt.NativeTables.Length > 1 then rt.NativeTables.[1]
+                    else { Count = 0L; Entries = [||]; BucketHeads = [||] }
+                let ntShapeTrans =
+                    if rt.NativeTables.Length > 2 then rt.NativeTables.[2]
+                    else { Count = 0L; Entries = [||]; BucketHeads = [||] }
+                let ntAccOverflow =
+                    if rt.NativeTables.Length > 3 then rt.NativeTables.[3]
+                    else { Count = 0L; Entries = [||]; BucketHeads = [||] }
+
+                // Buckets (8 MiB) + DescriptorMissCache (64 KiB) + ShapePropDir (4 MiB) + ShapePropPool (2 MiB)
+                let shapeTransBucketsLen = 14 * 1024 * 1024 + 64 * 1024
+                let shapeTransBucketsBuf = Array.zeroCreate<byte> shapeTransBucketsLen
+                writeBucketHeads shapeTransBucketsBuf shapeTransBucketCap ntShapeTrans.BucketHeads
+                regions <-
+                    { UserVa = runtimeShapeTransBucketsBaseVa
+                      Pages = shapeTransBucketsLen / pageSize
+                      Writable = true
+                      Bytes = shapeTransBucketsBuf } :: regions
+                regions <- makeNativeRegion runtimeShapeTransEntriesBaseVa (shapeTransEntryCap * 32) ntShapeTrans.Entries :: regions
+
+                let hiddenTransBucketsBuf = Array.zeroCreate<byte> (hiddenTransBucketCap * 8)
+                writeBucketHeads hiddenTransBucketsBuf hiddenTransBucketCap ntHiddenTrans.BucketHeads
+                regions <-
+                    { UserVa = runtimeHiddenTransBucketsBaseVa
+                      Pages = hiddenTransBucketsBuf.Length / pageSize
+                      Writable = true
+                      Bytes = hiddenTransBucketsBuf } :: regions
+                regions <- makeNativeRegion runtimeHiddenShapeEntriesBaseVa (1024 * 1024) ntHiddenShapes.Entries :: regions
+                regions <- makeNativeRegion (runtimeHiddenShapeEntriesBaseVa + runtimeHiddenShapeTransOffset) (1024 * 1024) ntHiddenTrans.Entries :: regions
+                regions <- makeNativeRegion runtimeHiddenSlotICBaseVa (hiddenSlotICEntryCap * 24) [||] :: regions
+
+                let accBucketsBuf = Array.zeroCreate<byte> (accOverflowBucketCap * 8)
+                writeBucketHeads accBucketsBuf accOverflowBucketCap ntAccOverflow.BucketHeads
+                regions <-
+                    { UserVa = runtimeAccessorOverflowBucketsBaseVa
+                      Pages = accBucketsBuf.Length / pageSize
+                      Writable = true
+                      Bytes = accBucketsBuf } :: regions
+                regions <- makeNativeRegion runtimeAccessorOverflowEntriesBaseVa (1024 * 1024) ntAccOverflow.Entries :: regions
+
+                regions <- makeNativeRegion runtimeICDataBaseVa icDataBytes [||] :: regions
+                regions <- makeNativeRegion runtimeRegexScratchBaseVa regexScratchBytes [||] :: regions
+                let nameTableBytes = max (rt.NameSymbols.Capacity * 16) rt.NameSymbols.TableBytes.Length
+                let nameMapBytes = max (rt.NameSymbols.MapCapacity * 16) rt.NameSymbols.MapBytes.Length
+                regions <- makeNativeRegion runtimeNameTableBaseVa nameTableBytes rt.NameSymbols.TableBytes :: regions
+                regions <- makeNativeRegion runtimeNameMapBaseVa nameMapBytes rt.NameSymbols.MapBytes :: regions
+                regions <- makeNativeRegion runtimeUcdBaseVa ucdBytes [||] :: regions
+
+                if rt.ContextBytes.Length >= 568 then
+                    wrU64 ctxBuf 32 (uint64 runtimeICDataBaseVa)                                   // ICDataBase
+                    wrU64 ctxBuf 328 (uint64 runtimeUcdBaseVa)                                     // UcdBaseAddr
+                    wrU64 ctxBuf 408 (uint64 runtimeRegexScratchBaseVa)                            // RegexScratchBase
+                    wrU64 ctxBuf 416 (uint64 regexScratchBytes)                                    // RegexScratchSize
+                    wrU64 ctxBuf 512 (uint64 runtimeNameTableBaseVa)                               // NameTableBase
+                    wrU64 ctxBuf 520 (uint64 rt.NameSymbols.Count)                                 // NameTableCount
+                    wrU64 ctxBuf 528 (uint64 rt.NameSymbols.Capacity)                              // NameTableCapacity
+                    wrU64 ctxBuf 536 (uint64 runtimeNameMapBaseVa)                                 // NameMapBase
+                    wrU64 ctxBuf 544 (uint64 rt.NameSymbols.MapCapacity)                           // NameMapCapacity
+                if rt.ContextBytes.Length >= 904 then
+                    wrU64 ctxBuf 680 (uint64 runtimeShapeTransBucketsBaseVa)                       // ShapeTransitionBucketsBase
+                    wrU64 ctxBuf 688 (uint64 shapeTransBucketCap)                                  // ShapeTransitionBucketCapacity
+                    wrU64 ctxBuf 696 (uint64 runtimeShapeTransEntriesBaseVa)                       // ShapeTransitionEntriesBase
+                    wrU64 ctxBuf 704 (uint64 shapeTransEntryCap)                                   // ShapeTransitionEntryCapacity
+                    wrU64 ctxBuf 712 (uint64 ntShapeTrans.Count)                                   // ShapeTransitionCount
+                    wrU64 ctxBuf 744 (uint64 runtimeHiddenTransBucketsBaseVa)                      // HiddenShapeTransitionBucketsBase
+                    wrU64 ctxBuf 752 (uint64 ntHiddenTrans.Count)                                  // HiddenShapeTransitionCount
+                    wrU64 ctxBuf 760 (uint64 runtimeHiddenShapeEntriesBaseVa)                      // HiddenShapeEntriesBase
+                    wrU64 ctxBuf 768 (uint64 hiddenShapeEntryCap)                                  // HiddenShapeEntryCapacity
+                    wrU64 ctxBuf 776 (uint64 ntHiddenShapes.Count)                                 // HiddenShapeCount
+                    wrU64 ctxBuf 784 (uint64 runtimeHiddenSlotICBaseVa)                            // HiddenSlotICEntriesBase
+                    wrU64 ctxBuf 792 (uint64 hiddenSlotICEntryCap)                                 // HiddenSlotICEntryCapacity
+                    wrU64 ctxBuf 864 (uint64 runtimeAccessorOverflowBucketsBaseVa)                 // AccessorSetterOverflowBucketsBase
+                    wrU64 ctxBuf 872 (uint64 accOverflowBucketCap)                                 // AccessorSetterOverflowBucketCapacity
+                    wrU64 ctxBuf 880 (uint64 runtimeAccessorOverflowEntriesBaseVa)                 // AccessorSetterOverflowEntriesBase
+                    wrU64 ctxBuf 888 (uint64 accOverflowEntryCap)                                  // AccessorSetterOverflowEntryCapacity
+                    wrU64 ctxBuf 896 (uint64 ntAccOverflow.Count)                                  // AccessorSetterOverflowCount
+
+                // Fixed 0x5001xxxxxxxx runtime diagnostic/cache/legacy-cell pages (zero-initialized RW).
+                let fixedZeroPages : (int64 * int)[] =
+                    [| (0x500100000000L, 16)   // TypeErrorDiag
+                       (0x500100010000L, 1)    // TypeErrorDiagCount
+                       (0x500100011000L, 1)    // TypeErrorAbortCount
+                       (0x500100012000L, 1)    // IcAbortFallthroughCount
+                       (0x500100013000L, 1)    // ThrowWithUnwindCount
+                       (0x500100014000L, 1)    // FuncTableActivationCount
+                       (0x500100015000L, 1)    // LazyCompileCounter
+                       (0x500100800000L, 1)    // BuiltinPerfSlots (189 * 8 B)
+                       (0x500101000000L, 1024) // NamedShapeParentFanout (4 MiB)
+                       (0x500102000000L, 1)    // BuiltinRegistry cell
+                       (0x500102010000L, 1)    // BuiltinRegistry cell
+                       (0x500102100000L, 1)    // BuiltinRegistry cell
+                       (0x500104000000L, 1)    // Builtins cell
+                       (0x50010E000000L, 1)    // ArrayIterPristine
+                       (0x50010F000000L, 1)    // FnMetaCell
+                       (0x500110000000L, 1)    // NumFormatCell
+                       (0x500120000000L, 129)  // GcPauseRing (4097 * 16 * 8 B)
+                       (0x500121000000L, 17)   // IcYoungDirtyRegion (16 + 16384 * 4 B)
+                       (0x500122000000L, 1)    // TypedArrayFastCache
+                       (0x500130000000L, 1)    // DomRingHeader
+                       (0x500132000000L, 256)  // DomWeakTable
+                       (0x500133000000L, 1024) // DomDropRing
+                       (0x500140000000L, 256) |] // DomRingBuffer (legacy)
+                for (va, pages) in fixedZeroPages do
+                    regions <-
+                        { UserVa = va
+                          Pages = pages
+                          Writable = true
+                          Bytes = Array.zeroCreate<byte> (pages * pageSize) } :: regions
+
                 regions <-
                     { UserVa = runtimeContextBaseVa
                       Pages = ctxLen / pageSize
@@ -2051,6 +2268,14 @@ let planVmLayout
                       Bytes = ctxBuf } :: regions
                 // FuncTable (0x520000000000L)
                 regions <- makeZeroRegion runtimeFuncTableBaseVa ext.FuncTableBytes :: regions
+                // FuncTableMeta (0x528000000000L, 16 bytes/slot, zero-initialized)
+                let metaRaw = max (int64 pageSize) (int64 ext.FuncTableCount * 16L)
+                let metaLen = int (pageAlign64 metaRaw)
+                regions <-
+                    { UserVa = runtimeFuncTableMetaBaseVa
+                      Pages = metaLen / pageSize
+                      Writable = true
+                      Bytes = Array.zeroCreate<byte> metaLen } :: regions
                 // ShapeTable (0x540000000000L)
                 regions <- makeZeroRegion runtimeShapeTableBaseVa rt.ShapeBytes :: regions
                 // ValidityCells (0x550000000000L)
