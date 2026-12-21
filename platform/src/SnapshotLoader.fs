@@ -233,6 +233,60 @@ let runtimeShapeTableBaseVa = 0x540000000000L
 [<Literal>]
 let runtimeValidityCellsBaseVa = 0x550000000000L
 
+/// Default RW nursery base VA immediately after the RuntimeContext page.
+[<Literal>]
+let runtimeNurseryBaseVa = 0x500000001000L
+
+/// Default RW nursery size in pages (512 pages = 2 MiB).
+[<Literal>]
+let runtimeNurseryPages = 512
+
+/// Default RW nursery size in bytes (2 MiB).
+[<Literal>]
+let runtimeNurserySize = 2097152L
+
+/// Nursery reserve bytes matching Js.Runtime.Context.nurseryReserveBytes (64 KiB).
+[<Literal>]
+let runtimeNurseryReserve = 65536L
+
+/// Canonical RW card table base VA (covers 2 GiB heap at 512 bytes/card = 4 MiB).
+[<Literal>]
+let runtimeCardTableBaseVa = 0x550001000000L
+
+/// Size of the RW card table in pages (1024 pages = 4 MiB).
+[<Literal>]
+let runtimeCardTablePages = 1024
+
+/// Canonical RW card summary base VA (covers 2 GiB heap at 2 MiB/byte = 1 KiB).
+[<Literal>]
+let runtimeCardSummaryBaseVa = 0x550001400000L
+
+/// Size of the RW card summary in pages (1 page = 4 KiB).
+[<Literal>]
+let runtimeCardSummaryPages = 1
+
+/// Default RW stack base VA inside PML4[1] (umUserWindowBase .. defaultStackVa).
+[<Literal>]
+let runtimeStackBaseVa = 0x8000020000L
+
+/// Default RW stack size in pages (256 pages = 1 MiB).
+/// Note: engine-document-dispatch's entry prologue alone reserves 52,344 bytes (~51.1 KiB)
+/// of stack space (12 x `sub rsp, 0x1000` + `sub rsp, 0x0C78`), so 1 MiB gives ~970 KiB
+/// of call-tree headroom while costing 0 bytes in trimmed RVM1 packs.
+[<Literal>]
+let runtimeStackPages = 256
+
+/// Stack guard margin below which ContextOffsets.StackLimit triggers RangeError.
+[<Literal>]
+let runtimeStackGuardBytes = 4096L
+
+/// RVM1 wire format magic ("RVM1") and version.
+[<Literal>]
+let rvm1Magic = "RVM1"
+
+[<Literal>]
+let rvm1Version = 1u
+
 // ============================================================================
 // Pure-F# little-endian & UTF-8 helpers (bounds-checked, no System.IO/Text)
 // ============================================================================
@@ -267,6 +321,62 @@ let private wrI32 (buf: byte[]) (off: int) (v: int32) = wrU32 buf off (uint32 v)
 let private wrU64 (buf: byte[]) (off: int) (v: uint64) =
     wrU32 buf off (uint32 (v &&& 0xFFFFFFFFUL))
     wrU32 buf (off + 4) (uint32 (v >>> 32))
+
+let private wrI64 (buf: byte[]) (off: int) (v: int64) = wrU64 buf off (uint64 v)
+
+let private encodeUtf8 (s: string) : byte[] =
+    let mutable outLen = 0
+    let mutable i = 0
+    while i < s.Length do
+        let c = int s.[i]
+        if c < 0x80 then
+            outLen <- outLen + 1
+            i <- i + 1
+        elif c < 0x800 then
+            outLen <- outLen + 2
+            i <- i + 1
+        elif c >= 0xD800 && c <= 0xDBFF && i + 1 < s.Length && int s.[i + 1] >= 0xDC00 && int s.[i + 1] <= 0xDFFF then
+            outLen <- outLen + 4
+            i <- i + 2
+        else
+            outLen <- outLen + 3
+            i <- i + 1
+    let buf = Array.zeroCreate<byte> outLen
+    let mutable o = 0
+    i <- 0
+    while i < s.Length do
+        let c = int s.[i]
+        if c < 0x80 then
+            buf.[o] <- byte c
+            o <- o + 1
+            i <- i + 1
+        elif c < 0x800 then
+            buf.[o] <- byte (0xC0 ||| (c >>> 6))
+            buf.[o + 1] <- byte (0x80 ||| (c &&& 0x3F))
+            o <- o + 2
+            i <- i + 1
+        elif c >= 0xD800 && c <= 0xDBFF && i + 1 < s.Length && int s.[i + 1] >= 0xDC00 && int s.[i + 1] <= 0xDFFF then
+            let lo = int s.[i + 1]
+            let cp = 0x10000 + (((c - 0xD800) <<< 10) ||| (lo - 0xDC00))
+            buf.[o] <- byte (0xF0 ||| (cp >>> 18))
+            buf.[o + 1] <- byte (0x80 ||| ((cp >>> 12) &&& 0x3F))
+            buf.[o + 2] <- byte (0x80 ||| ((cp >>> 6) &&& 0x3F))
+            buf.[o + 3] <- byte (0x80 ||| (cp &&& 0x3F))
+            o <- o + 4
+            i <- i + 2
+        else
+            buf.[o] <- byte (0xE0 ||| (c >>> 12))
+            buf.[o + 1] <- byte (0x80 ||| ((c >>> 6) &&& 0x3F))
+            buf.[o + 2] <- byte (0x80 ||| (c &&& 0x3F))
+            o <- o + 3
+            i <- i + 1
+    buf
+
+let private trimmedZeroLen (bytes: byte[]) : int =
+    let mutable len = bytes.Length
+    while len > 0 && bytes.[len - 1] = 0uy do
+        len <- len - 1
+    len
 
 let private copySlice (src: byte[]) (srcOff: int) (len: int) : byte[] =
     if len <= 0 then [||]
@@ -1720,35 +1830,67 @@ let private sortRegionsByVa (arr: MaterializedRegion[]) =
             j <- j - 1
         arr.[j + 1] <- key
 
+/// Emit a 1-page RX entry shim (tail padded with INT3 = 0xCC) that sets up a
+/// 16-byte-aligned stack top, passes `contextBaseVa` in RDI, calls `dispatchVa`,
+/// and exits ring-3 via syscall 60 with RAX as the exit status in RDI:
+///   movabs rsp, <stackTop16>    ; 48 BC <imm64>
+///   movabs rdi, <contextBaseVa> ; 48 BF <imm64>
+///   movabs rax, <dispatchVa>    ; 48 B8 <imm64>
+///   call rax                    ; FF D0
+///   mov rdi, rax                ; 48 89 C7
+///   mov eax, 60                 ; B8 3C 00 00 00
+///   syscall                     ; 0F 05
+///   hlt                         ; F4
+let buildEntryShimPage (stackTop16: int64) (contextBaseVa: int64) (dispatchVa: int64) : byte[] =
+    let page = Array.create pageSize 0xCCuy
+    page.[0] <- 0x48uy; page.[1] <- 0xBCuy; wrU64 page 2 (uint64 stackTop16)
+    page.[10] <- 0x48uy; page.[11] <- 0xBFuy; wrU64 page 12 (uint64 contextBaseVa)
+    page.[20] <- 0x48uy; page.[21] <- 0xB8uy; wrU64 page 22 (uint64 dispatchVa)
+    page.[30] <- 0xFFuy; page.[31] <- 0xD0uy
+    page.[32] <- 0x48uy; page.[33] <- 0x89uy; page.[34] <- 0xC7uy
+    page.[35] <- 0xB8uy; page.[36] <- 0x3Cuy; page.[37] <- 0x00uy; page.[38] <- 0x00uy; page.[39] <- 0x00uy
+    page.[40] <- 0x0Fuy; page.[41] <- 0x05uy
+    page.[42] <- 0xF4uy
+    page
+
 /// Plan the complete page-aligned RX/RW virtual memory layout for booting a parsed
 /// BLV4SNAP image without relocating its code segments:
 ///   - RX code segments at their saved `ExecBase` (tail padded with INT3 = 0xCC)
 ///   - RX `ImportSlots` syscall trampoline page at `trampolineBaseVa`
 ///   - RW `ImportSlots` pointer table at `importSlotsTableBase` (0x530000400000L),
 ///     populated with little-endian trampoline VAs at `slot * 8`
-///   - When `RuntimeExtension` is present, RW regions for:
-///       * `RuntimeContext` at 0x500000000000L (Size 1568 = 0x620; patches
-///         `ShapeTableBase` [+16], `HeapBase` [+48], `ValidityCellBase` [+144],
-///         and `ValidityCellLimit` [+560] when context is full-sized)
-///       * `HeapBytes` at `0x500000000620L + HeapBytesOffset` (page-aligned down)
-///       * `PermanentBytes` at `0x500000000620L + PermanentBytesOffset` (if non-empty)
-///       * `FuncTable` at 0x520000000000L
-///       * `ShapeTable` at 0x540000000000L
-///       * `ValidityCells` at 0x550000000000L
+///   - When `RuntimeExtension` is present:
+///       * RX entry shim page at `trampolineBaseVa - 0x1000L` (when `engine-document-dispatch` exists)
+///       * RW stack region at `runtimeStackBaseVa` (0x8000020000L, 256 pages = 1 MiB)
+///       * RW `RuntimeContext` at 0x500000000000L (Size 1568 = 0x620; patches
+///         `AllocPtr` [+0], `AllocEnd` [+8], `ShapeTableBase` [+16], `CardTableBase` [+40],
+///         `HeapBase` [+48], `YoungFromBase` [+64], `YoungToBase` [+72], `YoungSize` [+80],
+///         `ExceptionHandlerChain` [+112], `ValidityCellBase` [+144], `EntryRBP` [+168],
+///         `ConsoleOutputBase/Pos` [+176/+184], `ExceptionValue` [+192], accessor/proxy
+///         scratch slots, `NativeRootTableBase/Count` [+360/+368], `CardSummaryBase` [+376],
+///         `GcRootSpillBase/Count` [+392/+400], `ValidityCellLimit` [+560], `StackLimit` [+576],
+///         `GcYoungSurvivorEnd` [+584], `CurrentBaselineSite` [+904], and clears stale host
+///         `GcObjectBitsBase/CoverBase` [+1448/+1456])
+///       * RW nursery region (512 pages = 2 MiB at 0x500000001000L, shifted past any
+///         overlapping snapshot heap/perm region for synthetic tests)
+///       * RW `HeapBytes` at `0x500000000620L + HeapBytesOffset` (page-aligned down)
+///       * RW `PermanentBytes` at `0x500000000620L + PermanentBytesOffset` (if non-empty)
+///       * RW `FuncTable` at 0x520000000000L
+///       * RW `ShapeTable` at 0x540000000000L
+///       * RW `ValidityCells` at 0x550000000000L
+///       * RW `CardTable` at 0x550001000000L (1024 pages = 4 MiB)
+///       * RW `CardSummary` at 0x550001400000L (1 page = 4 KiB)
 ///
-/// Note: process-local side tables (`NameSymbols`, `ICDataBase`, `CardTableBase`,
-/// `NativeTables`) are not assigned fixed snapshot VAs by the compiler and are
-/// materialized separately by the host if required for full JS execution.
-///
-/// Returns `(regionsSortedByVa, dispatchEntryVa, trampolineMappings)`.
+/// Returns `(regionsSortedByVa, entryShimVa, trampolineMappings)`. When no
+/// `engine-document-dispatch` thunk is present, `entryShimVa` is `0L`.
 let planVmLayout
     (image: SnapImage)
     (trampolineBaseVa: int64)
     : SnapResult<MaterializedRegion[] * int64 * (int * int64)[]> =
     if image.Segments.Length = 0 then
         SnapErr "snapshot contains no code segments"
-    elif trampolineBaseVa <= 0L || trampolineBaseVa % int64 pageSize <> 0L then
-        SnapErr "trampolineBaseVa must be positive and page-aligned"
+    elif trampolineBaseVa <= int64 pageSize || trampolineBaseVa % int64 pageSize <> 0L then
+        SnapErr "trampolineBaseVa must be greater than one page and page-aligned"
     else
         let mutable slotErr = None
         let mutable maxSlot = -1
@@ -1761,6 +1903,12 @@ let planVmLayout
         match slotErr with
         | Some e -> SnapErr e
         | None ->
+            let dispatchVa =
+                match findThunk image engineDispatchLabel with
+                | Some t -> int64 t.EntryValue
+                | None -> 0L
+            let entryShimVa =
+                if dispatchVa <> 0L then trampolineBaseVa - int64 pageSize else 0L
             let trampPage, trampMappings = buildTrampolinePage image.ImportSlots trampolineBaseVa
             let tableRaw = max pageSize ((maxSlot + 1) * 8)
             let tableLen = int (pageAlign64 (int64 tableRaw))
@@ -1781,37 +1929,33 @@ let planVmLayout
                       Pages = total / pageSize
                       Writable = false
                       Bytes = buf } :: regions
-            // 2. RX ImportSlots trampoline page
+            // 2. RX entry shim page (when dispatch thunk is present)
+            let stackBytes = runtimeStackPages * pageSize
+            let stackTop16 = runtimeStackBaseVa + int64 (stackBytes - 16)
+            if dispatchVa <> 0L then
+                let shimPage = buildEntryShimPage stackTop16 runtimeContextBaseVa dispatchVa
+                regions <-
+                    { UserVa = entryShimVa
+                      Pages = 1
+                      Writable = false
+                      Bytes = shimPage } :: regions
+            // 3. RX ImportSlots trampoline page
             regions <-
                 { UserVa = trampolineBaseVa
                   Pages = trampPage.Length / pageSize
                   Writable = false
                   Bytes = trampPage } :: regions
-            // 3. RW ImportSlots pointer table
+            // 4. RW ImportSlots pointer table
             regions <-
                 { UserVa = importSlotsTableBase
                   Pages = tableLen / pageSize
                   Writable = true
                   Bytes = tableBuf } :: regions
-            // 4. RW RuntimeImage regions (if present)
+            // 5. RW RuntimeImage regions + nursery + stack + card tables (if present)
             match image.RuntimeExtension with
             | None -> ()
             | Some ext ->
                 let rt = ext.RuntimeImage
-                // Context (0x500000000000L)
-                let ctxLen = int (pageAlign64 (int64 (max runtimeContextSize rt.ContextBytes.Length)))
-                let ctxBuf = Array.zeroCreate<byte> ctxLen
-                blitInto ctxBuf 0 rt.ContextBytes
-                if rt.ContextBytes.Length >= 568 then
-                    wrU64 ctxBuf 16 (uint64 runtimeShapeTableBaseVa)
-                    wrU64 ctxBuf 48 (uint64 runtimeHeapBaseVa)
-                    wrU64 ctxBuf 144 (uint64 runtimeValidityCellsBaseVa)
-                    wrU64 ctxBuf 560 (uint64 rt.ValidityBytes.Length)
-                regions <-
-                    { UserVa = runtimeContextBaseVa
-                      Pages = ctxLen / pageSize
-                      Writable = true
-                      Bytes = ctxBuf } :: regions
                 // Heap old-space & permanent-space (placed at runtimeHeapBaseVa + offset)
                 let heapOpt = makePlacedRwRegion (runtimeHeapBaseVa + rt.HeapBytesOffset) rt.HeapBytes
                 let permOpt = makePlacedRwRegion (runtimeHeapBaseVa + rt.PermanentBytesOffset) rt.PermanentBytes
@@ -1826,12 +1970,103 @@ let planVmLayout
                 | Some h, None -> regions <- h :: regions
                 | None, Some p -> regions <- p :: regions
                 | None, None -> ()
+                // Fresh RW nursery (2 MiB). Place at runtimeNurseryBaseVa when vacant;
+                // shift past any overlapping heap/perm region for compact synthetic snapshots.
+                let mutable nurseryBase = runtimeNurseryBaseVa
+                let mutable shifted = true
+                while shifted do
+                    shifted <- false
+                    let nEnd = nurseryBase + runtimeNurserySize
+                    match heapOpt with
+                    | Some h ->
+                        let hEnd = h.UserVa + int64 h.Bytes.Length
+                        if nurseryBase < hEnd && h.UserVa < nEnd then
+                            nurseryBase <- pageAlign64 hEnd
+                            shifted <- true
+                    | None -> ()
+                    match permOpt with
+                    | Some p ->
+                        let pEnd = p.UserVa + int64 p.Bytes.Length
+                        if nurseryBase < pEnd && p.UserVa < nEnd then
+                            nurseryBase <- pageAlign64 pEnd
+                            shifted <- true
+                    | None -> ()
+                regions <-
+                    { UserVa = nurseryBase
+                      Pages = runtimeNurseryPages
+                      Writable = true
+                      Bytes = Array.zeroCreate<byte> (int runtimeNurserySize) } :: regions
+                // Fresh RW stack (1 MiB inside PML4[1])
+                regions <-
+                    { UserVa = runtimeStackBaseVa
+                      Pages = runtimeStackPages
+                      Writable = true
+                      Bytes = Array.zeroCreate<byte> stackBytes } :: regions
+                // RuntimeContext (0x500000000000L)
+                let ctxLen = int (pageAlign64 (int64 (max runtimeContextSize rt.ContextBytes.Length)))
+                let ctxBuf = Array.zeroCreate<byte> ctxLen
+                blitInto ctxBuf 0 rt.ContextBytes
+                if rt.ContextBytes.Length >= 568 then
+                    wrU64 ctxBuf 0 (uint64 (nurseryBase + 8L))                                     // AllocPtr
+                    wrU64 ctxBuf 8 (uint64 (nurseryBase + runtimeNurserySize - runtimeNurseryReserve)) // AllocEnd
+                    wrU64 ctxBuf 16 (uint64 runtimeShapeTableBaseVa)                               // ShapeTableBase
+                    wrU64 ctxBuf 40 (uint64 runtimeCardTableBaseVa)                                // CardTableBase
+                    wrU64 ctxBuf 48 (uint64 runtimeHeapBaseVa)                                     // HeapBase
+                    wrU64 ctxBuf 64 (uint64 nurseryBase)                                           // YoungFromBase
+                    wrU64 ctxBuf 72 (uint64 (nurseryBase + runtimeNurserySize))                    // YoungToBase
+                    wrU64 ctxBuf 80 (uint64 runtimeNurserySize)                                    // YoungSize
+                    wrU64 ctxBuf 112 0UL                                                           // ExceptionHandlerChain
+                    wrU64 ctxBuf 144 (uint64 runtimeValidityCellsBaseVa)                           // ValidityCellBase
+                    wrU64 ctxBuf 168 0UL                                                           // EntryRBP
+                    wrU64 ctxBuf 176 0UL                                                           // ConsoleOutputBase
+                    wrU64 ctxBuf 184 0UL                                                           // ConsoleOutputPos
+                    wrU64 ctxBuf 192 0UL                                                           // ExceptionValue
+                    wrU64 ctxBuf 256 0UL                                                           // AccessorGetterFn
+                    wrU64 ctxBuf 264 0UL                                                           // AccessorThisObj
+                    wrU64 ctxBuf 280 0UL                                                           // AccessorSetterFn
+                    wrU64 ctxBuf 288 0UL                                                           // AccessorSetterThisObj
+                    wrU64 ctxBuf 296 0UL                                                           // AccessorSetterValue
+                    wrU64 ctxBuf 304 0UL                                                           // ProxyTarget
+                    wrU64 ctxBuf 312 0UL                                                           // ProxyPropKey
+                    wrU64 ctxBuf 320 0UL                                                           // ProxyReceiver
+                    wrU64 ctxBuf 360 0UL                                                           // NativeRootTableBase
+                    wrU64 ctxBuf 368 0UL                                                           // NativeRootCount
+                    wrU64 ctxBuf 376 (uint64 runtimeCardSummaryBaseVa)                             // CardSummaryBase
+                    wrU64 ctxBuf 392 0UL                                                           // GcRootSpillBase
+                    wrU64 ctxBuf 400 0UL                                                           // GcRootSpillCount
+                    wrU64 ctxBuf 560 (uint64 rt.ValidityBytes.Length)                              // ValidityCellLimit
+                if rt.ContextBytes.Length >= 584 then
+                    wrU64 ctxBuf 576 (uint64 (runtimeStackBaseVa + runtimeStackGuardBytes))        // StackLimit
+                if rt.ContextBytes.Length >= 592 then
+                    wrU64 ctxBuf 584 (uint64 (nurseryBase + 8L))                                   // GcYoungSurvivorEnd
+                if rt.ContextBytes.Length >= 912 then
+                    wrI64 ctxBuf 904 -1L                                                           // CurrentBaselineSite
+                if rt.ContextBytes.Length >= 1464 then
+                    wrU64 ctxBuf 1448 0UL                                                          // GcObjectBitsBase
+                    wrU64 ctxBuf 1456 0UL                                                          // GcObjectCoverBase
+                regions <-
+                    { UserVa = runtimeContextBaseVa
+                      Pages = ctxLen / pageSize
+                      Writable = true
+                      Bytes = ctxBuf } :: regions
                 // FuncTable (0x520000000000L)
                 regions <- makeZeroRegion runtimeFuncTableBaseVa ext.FuncTableBytes :: regions
                 // ShapeTable (0x540000000000L)
                 regions <- makeZeroRegion runtimeShapeTableBaseVa rt.ShapeBytes :: regions
                 // ValidityCells (0x550000000000L)
                 regions <- makeZeroRegion runtimeValidityCellsBaseVa rt.ValidityBytes :: regions
+                // CardTable (0x550001000000L, 4 MiB)
+                regions <-
+                    { UserVa = runtimeCardTableBaseVa
+                      Pages = runtimeCardTablePages
+                      Writable = true
+                      Bytes = Array.zeroCreate<byte> (runtimeCardTablePages * pageSize) } :: regions
+                // CardSummary (0x550001400000L, 4 KiB)
+                regions <-
+                    { UserVa = runtimeCardSummaryBaseVa
+                      Pages = runtimeCardSummaryPages
+                      Writable = true
+                      Bytes = Array.zeroCreate<byte> (runtimeCardSummaryPages * pageSize) } :: regions
             let arr = Array.ofList regions
             sortRegionsByVa arr
             // Validate alignment and strict non-overlap across all planned regions.
@@ -1851,9 +2086,99 @@ let planVmLayout
                 k <- k + 1
             match checkErr with
             | Some e -> SnapErr e
-            | None ->
-                let dispatchVa =
-                    match findThunk image engineDispatchLabel with
-                    | Some t -> int64 t.EntryValue
-                    | None -> 0L
-                SnapOk (arr, dispatchVa, trampMappings)
+            | None -> SnapOk (arr, entryShimVa, trampMappings)
+
+// ============================================================================
+// Pure-F# VmWire StaticOracleRequest encoder & RVM1 pack exporter
+// ============================================================================
+
+/// Encode a `VmWire.StaticOracleRequest` (tag 0) in pure F# matching
+/// `App.EngineVm.runStaticOracle` and `Browser.VmWire`:
+///   byte(0) | i32(width) | i32(height) | utf16le_str(html) | utf16le_str(css)
+let encodeStaticOracleRequest (html: string) (css: string) (width: int) (height: int) : byte[] =
+    let total = 1 + 4 + 4 + 4 + html.Length * 2 + 4 + css.Length * 2
+    let buf = Array.zeroCreate<byte> total
+    buf.[0] <- 0uy
+    wrI32 buf 1 width
+    wrI32 buf 5 height
+    let mutable off = 9
+    wrI32 buf off html.Length
+    off <- off + 4
+    for i = 0 to html.Length - 1 do
+        let cu = int html.[i]
+        buf.[off] <- byte (cu &&& 0xFF)
+        buf.[off + 1] <- byte ((cu >>> 8) &&& 0xFF)
+        off <- off + 2
+    wrI32 buf off css.Length
+    off <- off + 4
+    for i = 0 to css.Length - 1 do
+        let cu = int css.[i]
+        buf.[off] <- byte (cu &&& 0xFF)
+        buf.[off + 1] <- byte ((cu >>> 8) &&& 0xFF)
+        off <- off + 2
+    buf
+
+/// Serialize materialized VM regions, entry/stack VAs, import slot metadata,
+/// and the initial `engineInput` bytes into a compact `RVM1` binary pack.
+/// Trailing zero bytes are trimmed from each region's payload so zero-filled
+/// RW spaces (nursery, stack, card table, card summary, table tails) take 0 bytes.
+let exportRvm1Pack
+    (regions: MaterializedRegion[])
+    (entryVa: int64)
+    (stackVa: int64)
+    (importSlots: SnapImportSlot[])
+    (inputRequest: byte[])
+    : byte[] =
+    let regionTrimLens = Array.zeroCreate<int> regions.Length
+    let mutable total = 4 + 4 + 8 + 8 + 4
+    for i = 0 to regions.Length - 1 do
+        let dlen = trimmedZeroLen regions.[i].Bytes
+        regionTrimLens.[i] <- dlen
+        total <- total + 8 + 4 + 4 + 4 + dlen
+    let slotKeyBytes = Array.zeroCreate<byte[]> importSlots.Length
+    total <- total + 4
+    for i = 0 to importSlots.Length - 1 do
+        let kb = encodeUtf8 importSlots.[i].Key
+        slotKeyBytes.[i] <- kb
+        total <- total + 4 + 4 + kb.Length
+    total <- total + 4 + inputRequest.Length
+    let out = Array.zeroCreate<byte> total
+    // Header: magic, version, entryVa, stackVa, regionCount
+    out.[0] <- byte 'R'
+    out.[1] <- byte 'V'
+    out.[2] <- byte 'M'
+    out.[3] <- byte '1'
+    wrU32 out 4 rvm1Version
+    wrI64 out 8 entryVa
+    wrI64 out 16 stackVa
+    wrU32 out 24 (uint32 regions.Length)
+    let mutable off = 28
+    for i = 0 to regions.Length - 1 do
+        let r = regions.[i]
+        let dlen = regionTrimLens.[i]
+        wrI64 out off r.UserVa
+        wrI32 out (off + 8) r.Pages
+        wrI32 out (off + 12) (if r.Writable then 1 else 0)
+        wrI32 out (off + 16) dlen
+        off <- off + 20
+        if dlen > 0 then
+#if !RBT
+            System.Buffer.BlockCopy(r.Bytes, 0, out, off, dlen)
+#else
+            for j = 0 to dlen - 1 do
+                out.[off + j] <- r.Bytes.[j]
+#endif
+            off <- off + dlen
+    wrU32 out off (uint32 importSlots.Length)
+    off <- off + 4
+    for i = 0 to importSlots.Length - 1 do
+        let kb = slotKeyBytes.[i]
+        wrI32 out off importSlots.[i].Slot
+        wrI32 out (off + 4) kb.Length
+        off <- off + 8
+        blitInto out off kb
+        off <- off + kb.Length
+    wrI32 out off inputRequest.Length
+    off <- off + 4
+    blitInto out off inputRequest
+    out
