@@ -4,7 +4,7 @@
     <RbtStdlibVersion Condition="'$(RbtStdlibVersion)' == ''">0.2.37</RbtStdlibVersion>
     <RbtHtmlEngineVersion Condition="'$(RbtHtmlEngineVersion)' == ''">0.1.40</RbtHtmlEngineVersion>
     <RbtTlsVersion Condition="'$(RbtTlsVersion)' == ''">0.3.0</RbtTlsVersion>
-    <RbtHttpVersion Condition="'$(RbtHttpVersion)' == ''">0.2.0</RbtHttpVersion>
+    <RbtHttpVersion Condition="'$(RbtHttpVersion)' == ''">0.2.1</RbtHttpVersion>
     <RbtWebRtcVersion Condition="'$(RbtWebRtcVersion)' == ''">0.1.0</RbtWebRtcVersion>
     <FSharpCoreImplicitPackageVersion>10.1.403</FSharpCoreImplicitPackageVersion>
   </PropertyGroup>
