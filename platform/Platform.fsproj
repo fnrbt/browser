@@ -9,6 +9,7 @@
   <ItemGroup>
     <Compile Include="src/SnapshotLoader.fs" />
     <Compile Include="src/BrowserPlatform.fs" />
+    <Compile Include="src/RbtOsBrowserHost.fs" />
     <Compile Include="src/MediaWorker.fs" />
     <Compile Include="src/ImageDecode.fs" />
     <Compile Include="src/LiveVideoCodec.fs" />
@@ -22,6 +23,7 @@
     <Compile Include="src/WebRtcManager.fs" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="..\storage\Storage.fsproj" />
     <PackageReference Include="Rbt.Tls" Version="$(RbtTlsVersion)" Condition="'$(RbtTlsProject)' == ''" />
     <ProjectReference Include="$(RbtTlsProject)" Condition="'$(RbtTlsProject)' != ''" />
     <PackageReference Include="Rbt.Http" Version="$(RbtHttpVersion)" Condition="'$(RbtHttpProject)' == ''" />

@@ -17,6 +17,7 @@ open Storage.WebStorage
 type StorageEngine = {
     BaseDir: string
     BlobStore: BlockBlobStore option
+    NowMs: unit -> int64
     mutable Databases: Map<string, Database>        // "origin/dbname" → open database
     mutable LocalStores: Map<string, LocalStorage>   // origin → localStorage
     mutable CookieJar: CookieJar
@@ -25,6 +26,16 @@ type StorageEngine = {
     mutable Bookmarks: BookmarkStore                 // bookmarks
     QuotaPerOrigin: int64                            // Default: 50 MB
 }
+
+let private defaultNowMs () : int64 =
+#if !RBT
+    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+#else
+    0L
+#endif
+
+let private tryParseInt32 (s: string) : int option =
+    Storage.StorageKey.tryParseInt32 s
 
 // =========================================================================
 // Pure-F# encoding / parsing helpers (shared by file & IBlockDevice paths)
@@ -57,7 +68,7 @@ let private splitLines (text: string) : string[] =
 let private joinLines (lines: string[]) : string =
     String.concat "\n" lines
 
-let private parseCookies (lines: string[]) : CookieJar =
+let private parseCookies (nowMs: int64) (lines: string[]) : CookieJar =
     let mutable jar = emptyCookieJar
     for line in lines do
         // Format: name|value|domain|path|expires|secure|httponly|samesite
@@ -70,11 +81,8 @@ let private parseCookies (lines: string[]) : CookieJar =
                 Path = parts.[3]
                 Expires =
                     match Rbt.Stdlib.Calendar.tryParseIso8601 parts.[4] with
-                    | Some ms -> Some (DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
-                    | None ->
-                        match Rbt.Stdlib.Calendar.tryParseHttpDate parts.[4] with
-                        | Some ms -> Some (DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
-                        | None -> None
+                    | Some ms -> Some ms
+                    | None -> Rbt.Stdlib.Calendar.tryParseHttpDate parts.[4]
                 MaxAge = None
                 Secure = parts.[5] = "1"
                 HttpOnly = parts.[6] = "1"
@@ -85,14 +93,14 @@ let private parseCookies (lines: string[]) : CookieJar =
                     | _ -> Lax
             }
             jar <- setCookie jar cookie
-    expireStale jar DateTime.UtcNow
+    expireStale jar nowMs
 
 let private formatCookies (jar: CookieJar) : string[] =
     BPlusTree.toSeq jar.Tree
     |> Seq.map (fun (_, c) ->
         let expires =
             match c.Expires with
-            | Some dt -> Rbt.Stdlib.Calendar.formatIso8601 (DateTimeOffset(dt.ToUniversalTime()).ToUnixTimeMilliseconds())
+            | Some ms -> Rbt.Stdlib.Calendar.formatIso8601 ms
             | None -> ""
         let secure = if c.Secure then "1" else "0"
         let httpOnly = if c.HttpOnly then "1" else "0"
@@ -123,8 +131,7 @@ let private parseHistory (lines: string[]) : HistoryStore =
         if parts.Length >= 3 then
             match Rbt.Stdlib.Calendar.tryParseIso8601 parts.[0] with
             | Some ms ->
-                let ts = DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime
-                let entry : HistoryEntry = { Url = parts.[1]; Title = parts.[2]; Timestamp = ts }
+                let entry : HistoryEntry = { Url = parts.[1]; Title = parts.[2]; Timestamp = ms }
                 h <- { h with Tree = BPlusTree.insert parts.[0] entry h.Tree }
             | None -> ()
     h
@@ -132,7 +139,7 @@ let private parseHistory (lines: string[]) : HistoryStore =
 let private formatHistory (history: HistoryStore) : string[] =
     BPlusTree.toSeq history.Tree
     |> Seq.map (fun (_, e: HistoryEntry) ->
-        sprintf "%s\t%s\t%s" (Rbt.Stdlib.Calendar.formatIso8601 (DateTimeOffset(e.Timestamp.ToUniversalTime()).ToUnixTimeMilliseconds())) e.Url e.Title)
+        sprintf "%s\t%s\t%s" (Rbt.Stdlib.Calendar.formatIso8601 e.Timestamp) e.Url e.Title)
     |> Seq.toArray
 
 let private parseBookmarks (lines: string[]) : BookmarkStore =
@@ -143,9 +150,8 @@ let private parseBookmarks (lines: string[]) : BookmarkStore =
         if parts.Length >= 4 then
             match Rbt.Stdlib.Calendar.tryParseIso8601 parts.[3] with
             | Some ms ->
-                let ts = DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime
                 let bookmark : Bookmark = {
-                    Folder = parts.[0]; Url = parts.[1]; Title = parts.[2]; AddedAt = ts
+                    Folder = parts.[0]; Url = parts.[1]; Title = parts.[2]; AddedAt = ms
                 }
                 bm <- { bm with Tree = BPlusTree.insert (sprintf "%s\t%s" parts.[0] parts.[1]) bookmark bm.Tree }
             | None -> ()
@@ -154,7 +160,7 @@ let private parseBookmarks (lines: string[]) : BookmarkStore =
 let private formatBookmarks (bookmarks: BookmarkStore) : string[] =
     BPlusTree.toSeq bookmarks.Tree
     |> Seq.map (fun (_, bm: Bookmark) ->
-        sprintf "%s|%s|%s|%s" bm.Folder bm.Url bm.Title (Rbt.Stdlib.Calendar.formatIso8601 (DateTimeOffset(bm.AddedAt.ToUniversalTime()).ToUnixTimeMilliseconds())))
+        sprintf "%s|%s|%s|%s" bm.Folder bm.Url bm.Title (Rbt.Stdlib.Calendar.formatIso8601 bm.AddedAt))
     |> Seq.toArray
 
 /// Encode localStorage as UTF-16 code units (preserves newlines and unmatched surrogates).
@@ -215,8 +221,8 @@ let private decodeLocalStorage (origin: string) (buf: byte[]) : LocalStorage =
             let colon = text.IndexOf(':', pos)
             if colon < 0 then failwith "Missing localStorage field length"
             let numStr = text.Substring(pos, colon - pos)
-            match Int32.TryParse(numStr) with
-            | true, n when n >= 0 && n <= text.Length - colon - 1 ->
+            match tryParseInt32 numStr with
+            | Some n when n >= 0 && n <= text.Length - colon - 1 ->
                 pos <- colon + 1 + n
                 text.Substring(colon + 1, n)
             | _ -> failwith "Invalid localStorage field length"
@@ -295,13 +301,13 @@ let private loadIdbFromBlob (blobs: BlockBlobStore) (origin: string) (dbName: st
 // Initialization
 // =========================================================================
 
-/// Initialize a storage engine backed strictly by an IBlockDevice (zero System.IO).
-let initWithDevice (dev: IBlockDevice) : StorageEngine =
+/// Initialize a storage engine backed strictly by an IBlockDevice with an explicit clock (zero System.IO).
+let initWithDeviceAndClock (dev: IBlockDevice) (nowMs: unit -> int64) : StorageEngine =
     let blobs = BlockBlobStore(dev)
 
     let cookieJar =
         match readBlobLines blobs CookiesBlobKey with
-        | Some lines -> (try parseCookies lines with _ -> emptyCookieJar)
+        | Some lines -> (try parseCookies (nowMs ()) lines with _ -> emptyCookieJar)
         | None -> emptyCookieJar
 
     let prefs =
@@ -322,6 +328,7 @@ let initWithDevice (dev: IBlockDevice) : StorageEngine =
     {
         BaseDir = ""
         BlobStore = Some blobs
+        NowMs = nowMs
         Databases = Map.empty
         LocalStores = Map.empty
         CookieJar = cookieJar
@@ -330,6 +337,10 @@ let initWithDevice (dev: IBlockDevice) : StorageEngine =
         Bookmarks = bookmarks
         QuotaPerOrigin = 50L * 1024L * 1024L
     }
+
+/// Initialize a storage engine backed strictly by an IBlockDevice (zero System.IO).
+let initWithDevice (dev: IBlockDevice) : StorageEngine =
+    initWithDeviceAndClock dev defaultNowMs
 
 #if !RBT
 /// The profile's storage directory: BROWSER_STORAGE_DIR when set, else
@@ -355,7 +366,7 @@ let init () : StorageEngine =
     let cookieJar =
         let cookiePath = Path.Combine(baseDir, "_cookies.dat")
         if File.Exists(cookiePath) then
-            try parseCookies (File.ReadAllLines(cookiePath))
+            try parseCookies (defaultNowMs ()) (File.ReadAllLines(cookiePath))
             with _ -> emptyCookieJar
         else emptyCookieJar
 
@@ -383,6 +394,7 @@ let init () : StorageEngine =
     {
         BaseDir = baseDir
         BlobStore = None
+        NowMs = defaultNowMs
         Databases = Map.empty
         LocalStores = Map.empty
         CookieJar = cookieJar
@@ -398,6 +410,7 @@ let initWithDir (baseDir: string) : StorageEngine =
     {
         BaseDir = baseDir
         BlobStore = None
+        NowMs = defaultNowMs
         Databases = Map.empty
         LocalStores = Map.empty
         CookieJar = emptyCookieJar
@@ -539,7 +552,7 @@ let setPreferences (engine: StorageEngine) (prefs: Preferences) =
 
 /// Add a history entry and persist.
 let addHistoryEntry (engine: StorageEngine) (url: string) (title: string) =
-    engine.History <- addHistory engine.History url title
+    engine.History <- addHistoryAt engine.History (engine.NowMs ()) url title
     saveHistory engine
 
 /// Get the N most recent history entries (newest first).
@@ -553,7 +566,7 @@ let clearBrowsingHistory (engine: StorageEngine) =
 
 /// Add a bookmark and persist.
 let addBookmarkEntry (engine: StorageEngine) (url: string) (title: string) (folder: string) =
-    engine.Bookmarks <- addBookmark engine.Bookmarks url title folder
+    engine.Bookmarks <- addBookmarkAt engine.Bookmarks (engine.NowMs ()) url title folder
     saveBookmarks engine
 
 /// Remove a bookmark and persist.

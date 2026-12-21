@@ -48,6 +48,123 @@ let private compareOrdinal (a: string) (b: string) : int =
     elif a.Length > b.Length then 1
     else 0
 
+/// Pure-F# whitespace trimming helpers (avoid BCL Trim / TrimStart on RBT).
+let private isWs (c: char) : bool =
+    c = ' ' || c = '\t' || c = '\r' || c = '\n'
+
+let internal trimWs (s: string) : string =
+    let mutable a = 0
+    let mutable b = s.Length
+    while a < b && isWs s.[a] do a <- a + 1
+    while b > a && isWs s.[b - 1] do b <- b - 1
+    if a = 0 && b = s.Length then s else s.Substring(a, b - a)
+
+let internal trimStartWs (s: string) : string =
+    let mutable a = 0
+    while a < s.Length && isWs s.[a] do a <- a + 1
+    if a = 0 then s else s.Substring(a)
+
+let internal trimChar (ch: char) (s: string) : string =
+    let mutable a = 0
+    let mutable b = s.Length
+    while a < b && s.[a] = ch do a <- a + 1
+    while b > a && s.[b - 1] = ch do b <- b - 1
+    if a = 0 && b = s.Length then s else s.Substring(a, b - a)
+
+let internal trimStartChar (ch: char) (s: string) : string =
+    let mutable a = 0
+    while a < s.Length && s.[a] = ch do a <- a + 1
+    if a = 0 then s else s.Substring(a)
+
+/// Pure-F# signed 32-bit decimal integer parser (avoids Int32.TryParse on RBT).
+let internal tryParseInt32 (s: string) : int option =
+    let s = trimWs s
+    if s.Length = 0 then None
+    else
+        let mutable i = 0
+        let mutable neg = false
+        if s.[0] = '-' then
+            neg <- true
+            i <- 1
+        elif s.[0] = '+' then
+            i <- 1
+        if i >= s.Length then None
+        else
+            let mutable acc = 0L
+            let mutable ok = true
+            while ok && i < s.Length do
+                let c = s.[i]
+                if c >= '0' && c <= '9' then
+                    acc <- acc * 10L + int64 (int c - int '0')
+                    if (not neg && acc > 2147483647L) || (neg && acc > 2147483648L) then
+                        ok <- false
+                    i <- i + 1
+                else
+                    ok <- false
+            if not ok then None
+            elif neg then Some (int -acc)
+            else Some (int acc)
+
+/// Pure-F# decimal floating-point parser (avoids Double.TryParse on RBT).
+let internal tryParseFloat (s: string) : float option =
+    let s = trimWs s
+    if s.Length = 0 then None
+    else
+        let mutable i = 0
+        let mutable neg = false
+        if s.[0] = '-' then
+            neg <- true
+            i <- 1
+        elif s.[0] = '+' then
+            i <- 1
+        let mutable intPart = 0.0
+        let mutable digits = 0
+        while i < s.Length && s.[i] >= '0' && s.[i] <= '9' do
+            intPart <- intPart * 10.0 + float (int s.[i] - int '0')
+            digits <- digits + 1
+            i <- i + 1
+        let mutable fracPart = 0.0
+        let mutable fracScale = 1.0
+        if i < s.Length && s.[i] = '.' then
+            i <- i + 1
+            while i < s.Length && s.[i] >= '0' && s.[i] <= '9' do
+                fracPart <- fracPart * 10.0 + float (int s.[i] - int '0')
+                fracScale <- fracScale * 10.0
+                digits <- digits + 1
+                i <- i + 1
+        if digits = 0 then None
+        else
+            let mutable value = intPart + fracPart / fracScale
+            let mutable ok = true
+            if i < s.Length && (s.[i] = 'e' || s.[i] = 'E') then
+                i <- i + 1
+                let mutable expNeg = false
+                if i < s.Length && s.[i] = '-' then
+                    expNeg <- true
+                    i <- i + 1
+                elif i < s.Length && s.[i] = '+' then
+                    i <- i + 1
+                let mutable expVal = 0
+                let mutable expDigits = 0
+                while i < s.Length && s.[i] >= '0' && s.[i] <= '9' do
+                    if expVal < 400 then expVal <- expVal * 10 + (int s.[i] - int '0')
+                    expDigits <- expDigits + 1
+                    i <- i + 1
+                if expDigits = 0 then ok <- false
+                else
+                    let mutable pow = 1.0
+                    let mutable base10 = 10.0
+                    let mutable e = expVal
+                    while e > 0 do
+                        if (e &&& 1) <> 0 then pow <- pow * base10
+                        e <- e >>> 1
+                        if e > 0 then base10 <- base10 * base10
+                    if expNeg then value <- value / pow
+                    else value <- value * pow
+            if not ok || i <> s.Length then None
+            elif neg then Some -value
+            else Some value
+
 /// Pure-F# UTF-8 encoder/decoder (avoids System.Text.Encoding.UTF8 on RBT).
 let internal utf8Encode (s: string) : byte[] =
     let n = s.Length
@@ -208,6 +325,10 @@ let private tagString : byte = 2uy
 let private tagBinary : byte = 3uy
 let private tagArray : byte = 4uy
 
+let private copyBytes (src: byte array) (srcOff: int) (dst: byte array) (dstOff: int) (len: int) =
+    for i = 0 to len - 1 do
+        dst.[dstOff + i] <- src.[srcOff + i]
+
 /// Flip sign bit for byte-comparable float ordering.
 /// IEEE 754: positive floats already sort correctly in big-endian.
 /// Negative floats need all bits flipped. Positive need only sign bit flipped.
@@ -216,14 +337,21 @@ let private encodeFloat (v: float) : byte array =
     let encoded =
         if bits < 0L then ~~~bits  // negative: flip all bits
         else bits ^^^ Int64.MinValue  // positive: flip sign bit
-    let bytes = BitConverter.GetBytes(encoded)
-    if BitConverter.IsLittleEndian then Array.Reverse(bytes)
-    bytes
+    let u = uint64 encoded
+    [| byte (u >>> 56); byte (u >>> 48); byte (u >>> 40); byte (u >>> 32)
+       byte (u >>> 24); byte (u >>> 16); byte (u >>> 8); byte u |]
 
 let private decodeFloat (bytes: byte array) (offset: int) : float =
-    let buf = Array.init 8 (fun i -> bytes.[offset + i])
-    if BitConverter.IsLittleEndian then Array.Reverse(buf)
-    let encoded = BitConverter.ToInt64(buf, 0)
+    let u =
+        (uint64 bytes.[offset] <<< 56)
+        ||| (uint64 bytes.[offset + 1] <<< 48)
+        ||| (uint64 bytes.[offset + 2] <<< 40)
+        ||| (uint64 bytes.[offset + 3] <<< 32)
+        ||| (uint64 bytes.[offset + 4] <<< 24)
+        ||| (uint64 bytes.[offset + 5] <<< 16)
+        ||| (uint64 bytes.[offset + 6] <<< 8)
+        ||| uint64 bytes.[offset + 7]
+    let encoded = int64 u
     let bits =
         if encoded < 0L then encoded ^^^ Int64.MinValue  // was positive
         else ~~~encoded  // was negative
@@ -231,15 +359,17 @@ let private decodeFloat (bytes: byte array) (offset: int) : float =
 
 /// Write a 4-byte big-endian int
 let private writeInt32BE (v: int) : byte array =
-    let bytes = BitConverter.GetBytes(v)
-    if BitConverter.IsLittleEndian then Array.Reverse(bytes)
-    bytes
+    let u = uint32 v
+    [| byte (u >>> 24); byte (u >>> 16); byte (u >>> 8); byte u |]
 
 /// Read a 4-byte big-endian int
 let private readInt32BE (bytes: byte array) (offset: int) : int =
-    let buf = Array.init 4 (fun i -> bytes.[offset + i])
-    if BitConverter.IsLittleEndian then Array.Reverse(buf)
-    BitConverter.ToInt32(buf, 0)
+    int (
+        (uint32 bytes.[offset] <<< 24)
+        ||| (uint32 bytes.[offset + 1] <<< 16)
+        ||| (uint32 bytes.[offset + 2] <<< 8)
+        ||| uint32 bytes.[offset + 3]
+    )
 
 /// Serialize a DbKey to byte array
 let rec serialize (key: DbKey) : byte array =
@@ -253,15 +383,15 @@ let rec serialize (key: DbKey) : byte array =
         let result = Array.zeroCreate (1 + 4 + strBytes.Length)
         result.[0] <- tagString
         let lenBytes = writeInt32BE strBytes.Length
-        Array.Copy(lenBytes, 0, result, 1, 4)
-        Array.Copy(strBytes, 0, result, 5, strBytes.Length)
+        copyBytes lenBytes 0 result 1 4
+        copyBytes strBytes 0 result 5 strBytes.Length
         result
     | BinaryKey b ->
         let result = Array.zeroCreate (1 + 4 + b.Length)
         result.[0] <- tagBinary
         let lenBytes = writeInt32BE b.Length
-        Array.Copy(lenBytes, 0, result, 1, 4)
-        Array.Copy(b, 0, result, 5, b.Length)
+        copyBytes lenBytes 0 result 1 4
+        copyBytes b 0 result 5 b.Length
         result
     | ArrayKey items ->
         let parts = items |> List.map serialize
@@ -269,10 +399,10 @@ let rec serialize (key: DbKey) : byte array =
         let result = Array.zeroCreate (1 + 4 + totalLen)
         result.[0] <- tagArray
         let countBytes = writeInt32BE items.Length
-        Array.Copy(countBytes, 0, result, 1, 4)
+        copyBytes countBytes 0 result 1 4
         let mutable pos = 5
         for part in parts do
-            Array.Copy(part, 0, result, pos, part.Length)
+            copyBytes part 0 result pos part.Length
             pos <- pos + part.Length
         result
 

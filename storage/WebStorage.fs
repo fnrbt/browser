@@ -71,13 +71,67 @@ let localLength (store: LocalStorage) : int =
 
 type SameSitePolicy = Strict | Lax | NoneSS
 
+let private tryParseInt32 (s: string) : int option =
+    Storage.StorageKey.tryParseInt32 s
+
+/// Pure-F# ASCII lowercase helper.
+let private toLowerAscii (s: string) : string =
+    let chars = Array.zeroCreate<char> s.Length
+    for i = 0 to s.Length - 1 do
+        let c = s.[i]
+        chars.[i] <- if c >= 'A' && c <= 'Z' then char (int c + 32) else c
+    System.String(chars)
+
+/// Pure-F# URL host & path extractor (avoids System.Uri on RBT).
+let private tryParseHttpHostPath (url: string) : (string * string) option =
+    let schemeEnd = url.IndexOf("://")
+    if schemeEnd <= 0 then None
+    else
+        let afterScheme = schemeEnd + 3
+        let mutable authEnd = afterScheme
+        while authEnd < url.Length && url.[authEnd] <> '/' && url.[authEnd] <> '?' && url.[authEnd] <> '#' do
+            authEnd <- authEnd + 1
+        if authEnd <= afterScheme then None
+        else
+            let authority = url.Substring(afterScheme, authEnd - afterScheme)
+            // Strip optional userinfo@
+            let mutable atIdx = -1
+            for i = authority.Length - 1 downto 0 do
+                if atIdx < 0 && authority.[i] = '@' then atIdx <- i
+            let hostPort = if atIdx >= 0 then authority.Substring(atIdx + 1) else authority
+            let host =
+                if hostPort.Length > 0 && hostPort.[0] = '[' then
+                    let closeIdx = hostPort.IndexOf(']')
+                    if closeIdx > 0 then hostPort.Substring(0, closeIdx + 1) else hostPort
+                else
+                    let colonIdx = hostPort.IndexOf(':')
+                    if colonIdx >= 0 then hostPort.Substring(0, colonIdx) else hostPort
+            if host.Length = 0 then None
+            else
+                let path =
+                    if authEnd >= url.Length || url.[authEnd] <> '/' then "/"
+                    else
+                        let mutable pathEnd = authEnd
+                        while pathEnd < url.Length && url.[pathEnd] <> '?' && url.[pathEnd] <> '#' do
+                            pathEnd <- pathEnd + 1
+                        url.Substring(authEnd, pathEnd - authEnd)
+                Some (toLowerAscii host, path)
+
+/// Current UTC epoch milliseconds (returns 0L under RBT; callers should pass explicit clock).
+let private utcNowMs () : int64 =
+#if !RBT
+    System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+#else
+    0L
+#endif
+
 /// Cookie with all standard attributes.
 type Cookie = {
     Name: string
     Value: string
     Domain: string
     Path: string
-    Expires: System.DateTime option
+    Expires: int64 option
     MaxAge: int option
     Secure: bool
     HttpOnly: bool
@@ -94,7 +148,7 @@ let emptyCookieJar : CookieJar = {
 }
 
 let private cookieKey (domain: string) (path: string) (name: string) : string =
-    sprintf "%s|%s|%s" (domain.ToLowerInvariant()) path name
+    sprintf "%s|%s|%s" (toLowerAscii domain) path name
 
 /// Set or update a cookie.
 let setCookie (jar: CookieJar) (cookie: Cookie) : CookieJar =
@@ -104,18 +158,15 @@ let setCookie (jar: CookieJar) (cookie: Cookie) : CookieJar =
 /// Get all cookies matching a URL.
 /// Filters by domain suffix match, path prefix match, secure flag, httpOnly flag.
 let getCookies (jar: CookieJar) (url: string) (secure: bool) (httpOnly: bool) : Cookie list =
-    let uri = try Some (System.Uri(url)) with _ -> None
-    match uri with
+    match tryParseHttpHostPath url with
     | None -> []
-    | Some uri ->
-        let host = uri.Host.ToLowerInvariant()
-        let path = uri.AbsolutePath
+    | Some (host, path) ->
         BPlusTree.toSeq jar.Tree
         |> Seq.map snd
         |> Seq.filter (fun c ->
             // Domain matching: cookie domain must be suffix of host
             let domainMatch =
-                let cd = c.Domain.ToLowerInvariant().TrimStart('.')
+                let cd = Storage.StorageKey.trimStartChar '.' (toLowerAscii c.Domain)
                 host = cd || host.EndsWith("." + cd)
             // Path matching: cookie path must be prefix of request path
             let pathMatch = path.StartsWith(c.Path)
@@ -132,12 +183,12 @@ let deleteCookie (jar: CookieJar) (domain: string) (path: string) (name: string)
     { jar with Tree = BPlusTree.delete key jar.Tree }
 
 /// Remove expired cookies.
-let expireStale (jar: CookieJar) (now: System.DateTime) : CookieJar =
+let expireStale (jar: CookieJar) (nowMs: int64) : CookieJar =
     let toRemove =
         BPlusTree.toSeq jar.Tree
         |> Seq.filter (fun (_, c) ->
             match c.Expires with
-            | Some exp -> exp < now
+            | Some exp -> exp < nowMs
             | None ->
                 match c.MaxAge with
                 | Some 0 -> true
@@ -153,20 +204,20 @@ let formatCookieHeader (cookies: Cookie list) : string =
     |> List.map (fun c -> sprintf "%s=%s" c.Name c.Value)
     |> String.concat "; "
 
-/// Parse a Set-Cookie header into a Cookie using the supplied UTC clock for Max-Age.
-let parseSetCookieAt (now: System.DateTime) (header: string) (requestDomain: string) (requestPath: string) : Cookie option =
-    let parts = header.Split(';') |> Array.map (fun s -> s.Trim())
+/// Parse a Set-Cookie header into a Cookie using the supplied UTC epoch ms clock for Max-Age.
+let parseSetCookieAt (nowMs: int64) (header: string) (requestDomain: string) (requestPath: string) : Cookie option =
+    let parts = header.Split(';') |> Array.map Storage.StorageKey.trimWs
     if parts.Length = 0 then None
     else
         let nameValue = parts.[0]
         let eqIdx = nameValue.IndexOf('=')
         if eqIdx < 0 then None
         else
-            let name = nameValue.Substring(0, eqIdx).Trim()
-            let value = nameValue.Substring(eqIdx + 1).Trim()
+            let name = Storage.StorageKey.trimWs (nameValue.Substring(0, eqIdx))
+            let value = Storage.StorageKey.trimWs (nameValue.Substring(eqIdx + 1))
             let mutable domain = requestDomain
             let mutable path = requestPath
-            let mutable expires : System.DateTime option = None
+            let mutable expires : int64 option = None
             let mutable maxAge : int option = None
             let mutable secure = false
             let mutable httpOnly = false
@@ -177,27 +228,27 @@ let parseSetCookieAt (now: System.DateTime) (header: string) (requestDomain: str
                 let eqPos = attr.IndexOf('=')
                 let (attrName, attrValue) =
                     if eqPos >= 0 then
-                        (attr.Substring(0, eqPos).Trim().ToLowerInvariant(), attr.Substring(eqPos + 1).Trim())
+                        (toLowerAscii (Storage.StorageKey.trimWs (attr.Substring(0, eqPos))), Storage.StorageKey.trimWs (attr.Substring(eqPos + 1)))
                     else
-                        (attr.Trim().ToLowerInvariant(), "")
+                        (toLowerAscii (Storage.StorageKey.trimWs attr), "")
                 match attrName with
-                | "domain" -> domain <- attrValue.TrimStart('.')
+                | "domain" -> domain <- Storage.StorageKey.trimStartChar '.' attrValue
                 | "path" -> path <- attrValue
                 | "expires" ->
                     match Rbt.Stdlib.Calendar.tryParseHttpDate attrValue with
-                    | Some ms -> expires <- Some (System.DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
+                    | Some ms -> expires <- Some ms
                     | None ->
                         match Rbt.Stdlib.Calendar.tryParseIso8601 attrValue with
-                        | Some ms -> expires <- Some (System.DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
+                        | Some ms -> expires <- Some ms
                         | None -> ()
                 | "max-age" ->
-                    match System.Int32.TryParse(attrValue) with
-                    | true, ma -> maxAge <- Some ma
-                    | _ -> ()
+                    match tryParseInt32 attrValue with
+                    | Some ma -> maxAge <- Some ma
+                    | None -> ()
                 | "secure" -> secure <- true
                 | "httponly" -> httpOnly <- true
                 | "samesite" ->
-                    match attrValue.ToLowerInvariant() with
+                    match toLowerAscii attrValue with
                     | "strict" -> sameSite <- Strict
                     | "none" -> sameSite <- NoneSS
                     | _ -> sameSite <- Lax
@@ -206,8 +257,7 @@ let parseSetCookieAt (now: System.DateTime) (header: string) (requestDomain: str
             // Calculate expiry from max-age if no expires
             let actualExpires =
                 match maxAge with
-                | Some ma ->
-                    Some (now.AddSeconds(float ma))
+                | Some ma -> Some (nowMs + int64 ma * 1000L)
                 | None -> expires
 
             Some {
@@ -224,7 +274,7 @@ let parseSetCookieAt (now: System.DateTime) (header: string) (requestDomain: str
 
 /// Parse a Set-Cookie header into a Cookie.
 let parseSetCookie (header: string) (requestDomain: string) (requestPath: string) : Cookie option =
-    parseSetCookieAt System.DateTime.UtcNow header requestDomain requestPath
+    parseSetCookieAt (utcNowMs ()) header requestDomain requestPath
 
 // =========================================================================
 // Browser preferences
@@ -259,7 +309,7 @@ let allPrefs (prefs: Preferences) : (string * string) list =
 type HistoryEntry = {
     Url: string
     Title: string
-    Timestamp: System.DateTime
+    Timestamp: int64
 }
 
 /// Persistent browsing history store.
@@ -272,12 +322,15 @@ let emptyHistory : HistoryStore = {
     Tree = BPlusTree.empty stringCompare
 }
 
+/// Add a history entry using an explicit UTC epoch ms timestamp.
+let addHistoryAt (store: HistoryStore) (nowMs: int64) (url: string) (title: string) : HistoryStore =
+    let key = Rbt.Stdlib.Calendar.formatIso8601 nowMs  // ISO 8601 — sorts chronologically
+    let entry = { Url = url; Title = title; Timestamp = nowMs }
+    { store with Tree = BPlusTree.insert key entry store.Tree }
+
 /// Add a history entry (keyed by ISO timestamp for chronological order).
 let addHistory (store: HistoryStore) (url: string) (title: string) : HistoryStore =
-    let now = System.DateTime.UtcNow
-    let key = Rbt.Stdlib.Calendar.formatIso8601 (System.DateTimeOffset(now).ToUnixTimeMilliseconds())  // ISO 8601 — sorts chronologically
-    let entry = { Url = url; Title = title; Timestamp = now }
-    { store with Tree = BPlusTree.insert key entry store.Tree }
+    addHistoryAt store (utcNowMs ()) url title
 
 /// Get the N most recent history entries (newest first).
 let recentHistory (store: HistoryStore) (count: int) : HistoryEntry list =
@@ -306,7 +359,7 @@ type Bookmark = {
     Url: string
     Title: string
     Folder: string        // "" for root, or folder name
-    AddedAt: System.DateTime
+    AddedAt: int64
 }
 
 type BookmarkStore = {
@@ -320,10 +373,13 @@ let emptyBookmarks : BookmarkStore = {
 let private bookmarkKey (folder: string) (url: string) : string =
     sprintf "%s\t%s" folder url
 
-let addBookmark (store: BookmarkStore) (url: string) (title: string) (folder: string) : BookmarkStore =
+let addBookmarkAt (store: BookmarkStore) (nowMs: int64) (url: string) (title: string) (folder: string) : BookmarkStore =
     let key = bookmarkKey folder url
-    let bm = { Url = url; Title = title; Folder = folder; AddedAt = System.DateTime.UtcNow }
+    let bm = { Url = url; Title = title; Folder = folder; AddedAt = nowMs }
     { store with Tree = BPlusTree.insert key bm store.Tree }
+
+let addBookmark (store: BookmarkStore) (url: string) (title: string) (folder: string) : BookmarkStore =
+    addBookmarkAt store (utcNowMs ()) url title folder
 
 let removeBookmark (store: BookmarkStore) (url: string) (folder: string) : BookmarkStore =
     let key = bookmarkKey folder url

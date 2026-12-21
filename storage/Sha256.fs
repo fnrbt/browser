@@ -101,7 +101,7 @@ let updateSlice (s: State) (data: byte[]) (offset: int) (count: int) =
         let mutable rem = count
         if s.BufLen > 0 then
             let take = min (64 - s.BufLen) rem
-            Buffer.BlockCopy(data, pos, s.Buffer, s.BufLen, take)
+            for i = 0 to take - 1 do s.Buffer.[s.BufLen + i] <- data.[pos + i]
             s.BufLen <- s.BufLen + take
             pos <- pos + take
             rem <- rem - take
@@ -113,7 +113,7 @@ let updateSlice (s: State) (data: byte[]) (offset: int) (count: int) =
             pos <- pos + 64
             rem <- rem - 64
         if rem > 0 then
-            Buffer.BlockCopy(data, pos, s.Buffer, 0, rem)
+            for i = 0 to rem - 1 do s.Buffer.[i] <- data.[pos + i]
             s.BufLen <- rem
 
 let update (s: State) (data: byte[]) =
@@ -134,10 +134,10 @@ let finalize (s: State) : byte[] =
     s.Buffer.[s.BufLen] <- 0x80uy
     s.BufLen <- s.BufLen + 1
     if s.BufLen > 56 then
-        Array.Clear(s.Buffer, s.BufLen, 64 - s.BufLen)
+        for i = s.BufLen to 63 do s.Buffer.[i] <- 0uy
         compress s s.Buffer 0
         s.BufLen <- 0
-    Array.Clear(s.Buffer, s.BufLen, 56 - s.BufLen)
+    for i = s.BufLen to 55 do s.Buffer.[i] <- 0uy
     writeBE32 s.Buffer 56 (uint32 (bitLen >>> 32))
     writeBE32 s.Buffer 60 (uint32 bitLen)
     compress s s.Buffer 0

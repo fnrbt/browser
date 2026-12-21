@@ -493,22 +493,23 @@ let private testParseSetCookie () =
 let private testCookieExpiry () =
     test "WebStorage: expired cookies are removed" (fun () ->
         let jar = emptyCookieJar
+        let nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         let expired = {
             Name = "old"; Value = "v"
             Domain = "example.com"; Path = "/"
-            Expires = Some (DateTime.UtcNow.AddHours(-1.0))
+            Expires = Some (nowMs - 3_600_000L)
             MaxAge = None
             Secure = false; HttpOnly = false; SameSite = Lax
         }
         let fresh = {
             Name = "new"; Value = "v"
             Domain = "example.com"; Path = "/"
-            Expires = Some (DateTime.UtcNow.AddHours(1.0))
+            Expires = Some (nowMs + 3_600_000L)
             MaxAge = None
             Secure = false; HttpOnly = false; SameSite = Lax
         }
         let jar = setCookie (setCookie jar expired) fresh
-        let jar = expireStale jar DateTime.UtcNow
+        let jar = expireStale jar nowMs
         let cookies = getCookies jar "http://example.com/" false false
         cookies.Length = 1 && cookies.[0].Name = "new",
         sprintf "remaining=%d" cookies.Length
@@ -1244,7 +1245,7 @@ let private testStorageEngineDeviceRoundTrip () =
             Value = "tok-999"
             Domain = "site-a.example"
             Path = "/"
-            Expires = Some (DateTime.UtcNow.AddDays(1.0))
+            Expires = Some (DateTimeOffset.UtcNow.AddDays(1.0).ToUnixTimeMilliseconds())
             MaxAge = None
             Secure = true
             HttpOnly = true

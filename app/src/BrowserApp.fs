@@ -1676,7 +1676,7 @@ let private renderBookmarksPage (state: BrowserState) : string =
             bookmarks
             |> List.sortByDescending (fun bm -> bm.AddedAt)
             |> List.map (fun bm ->
-                let ts = bm.AddedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
+                let ts = DateTimeOffset.FromUnixTimeMilliseconds(bm.AddedAt).ToLocalTime().ToString("yyyy-MM-dd HH:mm")
                 let escapedTitle = bm.Title.Replace("&", "&amp;").Replace("<", "&lt;")
                 let escapedUrl = bm.Url.Replace("&", "&amp;").Replace("<", "&lt;").Replace("\"", "&quot;")
                 let folder = if bm.Folder = "" then "" else sprintf " <span style='color:#666;font-size:11px'>[%s]</span>" (bm.Folder.Replace("<", "&lt;"))
@@ -1695,7 +1695,7 @@ let private renderHistoryPage (state: BrowserState) : string =
         let rows =
             entries
             |> List.map (fun e ->
-                let ts = e.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
+                let ts = DateTimeOffset.FromUnixTimeMilliseconds(e.Timestamp).ToLocalTime().ToString("yyyy-MM-dd HH:mm")
                 let escapedTitle = e.Title.Replace("&", "&amp;").Replace("<", "&lt;")
                 let escapedUrl = e.Url.Replace("&", "&amp;").Replace("<", "&lt;").Replace("\"", "&quot;")
                 sprintf "<tr><td style='padding:4px 12px;color:#888;font-size:12px;white-space:nowrap'>%s</td><td style='padding:4px 12px'><a href=\"%s\" style='color:#4a9eff'>%s</a><div style='font-size:11px;color:#888'>%s</div></td></tr>"

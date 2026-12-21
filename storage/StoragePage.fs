@@ -494,9 +494,9 @@ let deserializeMeta (json: string) : DbMeta =
                 let mutable endIdx = start
                 while endIdx < json.Length && (Char.IsDigit(json.[endIdx]) || json.[endIdx] = '-') do
                     endIdx <- endIdx + 1
-                match Int32.TryParse(json.Substring(start, endIdx - start)) with
-                | true, v -> v
-                | _ -> 0
+                match StorageKey.tryParseInt32 (json.Substring(start, endIdx - start)) with
+                | Some v -> v
+                | None -> 0
             else 0
 
         // Extract store names
@@ -508,7 +508,7 @@ let deserializeMeta (json: string) : DbMeta =
                 if endIdx > start then
                     let content = json.Substring(start, endIdx - start)
                     content.Split(',')
-                    |> Array.map (fun s -> s.Trim().Trim('"'))
+                    |> Array.map (fun s -> StorageKey.trimChar '"' (StorageKey.trimWs s))
                     |> Array.filter (fun s -> s <> "")
                     |> Array.toList
                 else []
@@ -522,16 +522,16 @@ let deserializeMeta (json: string) : DbMeta =
                 let endIdx = json.IndexOf("}", start)
                 if endIdx > start then
                     let content = json.Substring(start, endIdx - start)
-                    if content.Trim() = "" then Map.empty
+                    if StorageKey.trimWs content = "" then Map.empty
                     else
                         content.Split(',')
                         |> Array.choose (fun pair ->
                             let parts = pair.Split(':')
                             if parts.Length = 2 then
-                                let key = parts.[0].Trim().Trim('"')
-                                match Int32.TryParse(parts.[1].Trim()) with
-                                | true, v -> Some (key, v)
-                                | _ -> None
+                                let key = StorageKey.trimChar '"' (StorageKey.trimWs parts.[0])
+                                match StorageKey.tryParseInt32 parts.[1] with
+                                | Some v -> Some (key, v)
+                                | None -> None
                             else None)
                         |> Map.ofArray
                 else Map.empty
@@ -545,16 +545,16 @@ let deserializeMeta (json: string) : DbMeta =
                 let endIdx = json.IndexOf("}", start)
                 if endIdx > start then
                     let content = json.Substring(start, endIdx - start)
-                    if content.Trim() = "" then Map.empty
+                    if StorageKey.trimWs content = "" then Map.empty
                     else
                         content.Split(',')
                         |> Array.choose (fun pair ->
                             let parts = pair.Split(':')
                             if parts.Length = 2 then
-                                let key = parts.[0].Trim().Trim('"')
-                                match Double.TryParse(parts.[1].Trim()) with
-                                | true, v -> Some (key, v)
-                                | _ -> None
+                                let key = StorageKey.trimChar '"' (StorageKey.trimWs parts.[0])
+                                match StorageKey.tryParseFloat parts.[1] with
+                                | Some v -> Some (key, v)
+                                | None -> None
                             else None)
                         |> Map.ofArray
                 else Map.empty
@@ -568,14 +568,14 @@ let deserializeMeta (json: string) : DbMeta =
                 let endIdx = json.IndexOf("}", start)
                 if endIdx > start then
                     let content = json.Substring(start, endIdx - start)
-                    if content.Trim() = "" then Map.empty
+                    if StorageKey.trimWs content = "" then Map.empty
                     else
                         content.Split(',')
                         |> Array.choose (fun pair ->
                             let parts = pair.Split(':')
                             if parts.Length = 2 then
-                                let key = parts.[0].Trim().Trim('"')
-                                let value = parts.[1].Trim().Trim('"')
+                                let key = StorageKey.trimChar '"' (StorageKey.trimWs parts.[0])
+                                let value = StorageKey.trimChar '"' (StorageKey.trimWs parts.[1])
                                 Some (key, value)
                             else None)
                         |> Map.ofArray
@@ -590,13 +590,13 @@ let deserializeMeta (json: string) : DbMeta =
                 let endIdx = json.IndexOf("}", start)
                 if endIdx > start then
                     let content = json.Substring(start, endIdx - start)
-                    if content.Trim() = "" then Map.empty
+                    if StorageKey.trimWs content = "" then Map.empty
                     else
                         content.Split(',')
                         |> Array.choose (fun pair ->
                             let parts = pair.Split(':')
                             if parts.Length = 2 then
-                                let key = parts.[0].Trim().Trim('"')
+                                let key = StorageKey.trimChar '"' (StorageKey.trimWs parts.[0])
                                 Some (key, true)
                             else None)
                         |> Map.ofArray

@@ -62,16 +62,16 @@ let private searchKeysUpper (cmp: 'K -> 'K -> int) (keys: 'K array) (count: int)
 /// Insert into an array at position, shifting elements right.
 let private arrayInsert (arr: 'T array) (count: int) (pos: int) (value: 'T) : 'T array =
     let newArr = Array.zeroCreate (count + 1)
-    if pos > 0 then System.Array.Copy(arr, 0, newArr, 0, pos)
+    for i = 0 to pos - 1 do newArr.[i] <- arr.[i]
     newArr.[pos] <- value
-    if pos < count then System.Array.Copy(arr, pos, newArr, pos + 1, count - pos)
+    for i = pos to count - 1 do newArr.[i + 1] <- arr.[i]
     newArr
 
 /// Remove from an array at position, shifting elements left.
 let private arrayRemove (arr: 'T array) (count: int) (pos: int) : 'T array =
     let newArr = Array.zeroCreate (max 1 (count - 1))
-    if pos > 0 then System.Array.Copy(arr, 0, newArr, 0, pos)
-    if pos < count - 1 then System.Array.Copy(arr, pos + 1, newArr, pos, count - 1 - pos)
+    for i = 0 to pos - 1 do newArr.[i] <- arr.[i]
+    for i = pos + 1 to count - 1 do newArr.[i - 1] <- arr.[i]
     newArr
 
 // =========================================================================

@@ -67,7 +67,7 @@ let extractKeyPath (keyPath: string) (value: byte array) : DbKey option =
                 | -1 -> None
                 | i ->
                     let start = i + pattern.Length
-                    let trimmed = s.Substring(start).TrimStart()
+                    let trimmed = StorageKey.trimStartWs (s.Substring(start))
                     if trimmed.Length = 0 then None
                     elif trimmed.[0] = '"' then
                         // String value
@@ -105,7 +105,7 @@ let extractKeyPath (keyPath: string) (value: byte array) : DbKey option =
                         let mutable endIdx = 0
                         while endIdx < trimmed.Length && trimmed.[endIdx] <> ',' && trimmed.[endIdx] <> '}' && trimmed.[endIdx] <> ']' do
                             endIdx <- endIdx + 1
-                        let numStr = trimmed.Substring(0, endIdx).Trim()
+                        let numStr = StorageKey.trimWs (trimmed.Substring(0, endIdx))
                         if pathIdx = parts.Length - 1 then Some numStr
                         else None
 
@@ -113,9 +113,9 @@ let extractKeyPath (keyPath: string) (value: byte array) : DbKey option =
         | None -> None
         | Some strVal ->
             // Try to parse as number first
-            match System.Double.TryParse(strVal, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-            | true, n -> Some (NumberKey n)
-            | _ ->
+            match StorageKey.tryParseFloat strVal with
+            | Some n -> Some (NumberKey n)
+            | None ->
                 if strVal = "true" || strVal = "false" || strVal = "null" then None
                 else Some (StringKey strVal)
     with _ -> None
@@ -125,16 +125,16 @@ let extractArrayElements (keyPath: string) (value: byte array) : DbKey list =
     match extractKeyPath keyPath value with
     | Some (StringKey s) when s.StartsWith("[") ->
         // Parse simple JSON array of strings/numbers
-        let inner = s.Substring(1, s.Length - 2).Trim()
+        let inner = StorageKey.trimWs (s.Substring(1, s.Length - 2))
         if inner = "" then []
         else
             inner.Split(',')
             |> Array.toList
             |> List.choose (fun elem ->
-                let trimmed = elem.Trim().Trim('"')
-                match System.Double.TryParse(trimmed, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-                | true, n -> Some (NumberKey n)
-                | _ -> Some (StringKey trimmed))
+                let trimmed = StorageKey.trimChar '"' (StorageKey.trimWs elem)
+                match StorageKey.tryParseFloat trimmed with
+                | Some n -> Some (NumberKey n)
+                | None -> Some (StringKey trimmed))
     | Some key -> [key]
     | None -> []
 
@@ -225,16 +225,19 @@ let private updateIndexesDelete (indexes: Map<string, IndexState>) (pk: DbKey) (
 let insertRecord (store: ObjectStoreState) (key: DbKey) (value: StoredValue) : Result<ObjectStoreState, string> =
     // Check unique index constraints
     let uniqueViolation =
-        store.Indexes |> Map.tryPick (fun name idx ->
-            if idx.Def.Unique then
-                match extractKeyPath idx.Def.KeyPath value with
-                | Some indexKey ->
-                    match BPlusTree.tryFind indexKey idx.Tree with
-                    | Some existingPk when StorageKey.compare existingPk key <> 0 ->
-                        Some (sprintf "Unique constraint violation on index '%s'" name)
-                    | _ -> None
-                | None -> None
-            else None)
+        store.Indexes |> Map.fold (fun acc name idx ->
+            match acc with
+            | Some _ -> acc
+            | None ->
+                if idx.Def.Unique then
+                    match extractKeyPath idx.Def.KeyPath value with
+                    | Some indexKey ->
+                        match BPlusTree.tryFind indexKey idx.Tree with
+                        | Some existingPk when StorageKey.compare existingPk key <> 0 ->
+                            Some (sprintf "Unique constraint violation on index '%s'" name)
+                        | _ -> None
+                    | None -> None
+                else None) None
     match uniqueViolation with
     | Some err -> Error err
     | None ->
