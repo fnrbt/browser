@@ -72,9 +72,12 @@ let init () : StorageEngine =
                             Domain = parts.[2]
                             Path = parts.[3]
                             Expires =
-                                match DateTime.TryParse(parts.[4]) with
-                                | true, dt -> Some dt
-                                | _ -> None
+                                match Rbt.Stdlib.Calendar.tryParseIso8601 parts.[4] with
+                                | Some ms -> Some (DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
+                                | None ->
+                                    match Rbt.Stdlib.Calendar.tryParseHttpDate parts.[4] with
+                                    | Some ms -> Some (DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
+                                    | None -> None
                             MaxAge = None
                             Secure = parts.[5] = "1"
                             HttpOnly = parts.[6] = "1"
@@ -118,11 +121,12 @@ let init () : StorageEngine =
                     // Format: timestamp\turl\ttitle
                     let parts = line.Split('\t')
                     if parts.Length >= 3 then
-                        match DateTime.TryParse(parts.[0]) with
-                        | true, ts ->
+                        match Rbt.Stdlib.Calendar.tryParseIso8601 parts.[0] with
+                        | Some ms ->
+                            let ts = DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime
                             let entry : HistoryEntry = { Url = parts.[1]; Title = parts.[2]; Timestamp = ts }
                             h <- { h with Tree = BPlusTree.insert parts.[0] entry h.Tree }
-                        | _ -> ()
+                        | None -> ()
                 h
             with _ -> emptyHistory
         else emptyHistory
@@ -138,13 +142,14 @@ let init () : StorageEngine =
                     // Format: folder|url|title|timestamp
                     let parts = line.Split('|')
                     if parts.Length >= 4 then
-                        match DateTime.TryParse(parts.[3]) with
-                        | true, ts ->
+                        match Rbt.Stdlib.Calendar.tryParseIso8601 parts.[3] with
+                        | Some ms ->
+                            let ts = DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime
                             let bookmark : Bookmark = {
                                 Folder = parts.[0]; Url = parts.[1]; Title = parts.[2]; AddedAt = ts
                             }
                             bm <- { bm with Tree = BPlusTree.insert (sprintf "%s\t%s" parts.[0] parts.[1]) bookmark bm.Tree }
-                        | _ -> ()
+                        | None -> ()
                 bm
             with _ -> emptyBookmarks
         else emptyBookmarks
@@ -185,7 +190,10 @@ let private saveCookies (engine: StorageEngine) =
     let lines =
         BPlusTree.toSeq engine.CookieJar.Tree
         |> Seq.map (fun (_, c) ->
-            let expires = match c.Expires with Some dt -> dt.ToString("o") | None -> ""
+            let expires =
+                match c.Expires with
+                | Some dt -> Rbt.Stdlib.Calendar.formatIso8601 (DateTimeOffset(dt.ToUniversalTime()).ToUnixTimeMilliseconds())
+                | None -> ""
             let secure = if c.Secure then "1" else "0"
             let httpOnly = if c.HttpOnly then "1" else "0"
             let sameSite = match c.SameSite with Strict -> "strict" | NoneSS -> "none" | Lax -> "lax"
@@ -210,7 +218,7 @@ let private saveHistory (engine: StorageEngine) =
     let lines =
         BPlusTree.toSeq engine.History.Tree
         |> Seq.map (fun (_, e: HistoryEntry) ->
-            sprintf "%s\t%s\t%s" (e.Timestamp.ToString("o")) e.Url e.Title)
+            sprintf "%s\t%s\t%s" (Rbt.Stdlib.Calendar.formatIso8601 (DateTimeOffset(e.Timestamp.ToUniversalTime()).ToUnixTimeMilliseconds())) e.Url e.Title)
         |> Seq.toArray
     File.WriteAllLines(histPath, lines)
 
@@ -222,7 +230,7 @@ let private saveBookmarks (engine: StorageEngine) =
         BPlusTree.toSeq engine.Bookmarks.Tree
         |> Seq.map (fun (_, bm: Bookmark) ->
             // folder|url|title|timestamp
-            sprintf "%s|%s|%s|%s" bm.Folder bm.Url bm.Title (bm.AddedAt.ToString("o")))
+            sprintf "%s|%s|%s|%s" bm.Folder bm.Url bm.Title (Rbt.Stdlib.Calendar.formatIso8601 (DateTimeOffset(bm.AddedAt.ToUniversalTime()).ToUnixTimeMilliseconds())))
         |> Seq.toArray
     File.WriteAllLines(bmPath, lines)
 

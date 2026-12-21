@@ -162,12 +162,15 @@ let private serializeEntry (e: CacheEntry) : string =
     match e.Expires with
     | Some ex -> sb.AppendFormat(",\"Expires\":\"{0}\"", escapeJson ex) |> ignore
     | None -> ()
-    sb.AppendFormat(",\"DateCached\":\"{0}\"", e.DateCached.ToString("o")) |> ignore
+    let formatIso (dt: DateTime) =
+        let ms = DateTimeOffset(dt.ToUniversalTime()).ToUnixTimeMilliseconds()
+        Rbt.Stdlib.Calendar.formatIso8601 ms
+    sb.AppendFormat(",\"DateCached\":\"{0}\"", formatIso e.DateCached) |> ignore
     match e.ResponseDate with
     | Some rd -> sb.AppendFormat(",\"ResponseDate\":\"{0}\"", escapeJson rd) |> ignore
     | None -> ()
     sb.AppendFormat(",\"Size\":{0}", e.Size) |> ignore
-    sb.AppendFormat(",\"LastAccessed\":\"{0}\"", e.LastAccessed.ToString("o")) |> ignore
+    sb.AppendFormat(",\"LastAccessed\":\"{0}\"", formatIso e.LastAccessed) |> ignore
     sb.Append("}") |> ignore
     sb.ToString()
 
@@ -223,17 +226,25 @@ let private jsonBool (json: string) (key: string) : bool =
     let pattern = sprintf "\"%s\":true" key
     json.Contains(pattern)
 
+let private tryParseStdlibDate (s: string) : DateTime option =
+    match Rbt.Stdlib.Calendar.tryParseHttpDate s with
+    | Some ms -> Some (DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
+    | None ->
+        match Rbt.Stdlib.Calendar.tryParseIso8601 s with
+        | Some ms -> Some (DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
+        | None -> None
+
 let private deserializeEntry (json: string) : CacheEntry option =
     match jsonString json "Url" with
     | None -> None
     | Some url ->
         let dateCached =
             match jsonString json "DateCached" with
-            | Some s -> match DateTime.TryParse(s) with true, d -> d | _ -> DateTime.UtcNow
+            | Some s -> tryParseStdlibDate s |> Option.defaultValue DateTime.UtcNow
             | None -> DateTime.UtcNow
         let lastAccessed =
             match jsonString json "LastAccessed" with
-            | Some s -> match DateTime.TryParse(s) with true, d -> d | _ -> dateCached
+            | Some s -> tryParseStdlibDate s |> Option.defaultValue dateCached
             | None -> dateCached
         Some {
             Url = url
@@ -397,23 +408,23 @@ let private isFresh (entry: CacheEntry) : bool =
                     // Try Expires header
                     match entry.Expires, entry.ResponseDate with
                     | Some expires, Some responseDate ->
-                        match DateTime.TryParse(expires), DateTime.TryParse(responseDate) with
-                        | (true, exp), (true, resp) -> Some (exp - resp).TotalSeconds
-                        | (true, exp), _ -> Some (exp - entry.DateCached).TotalSeconds
+                        match tryParseStdlibDate expires, tryParseStdlibDate responseDate with
+                        | Some exp, Some resp -> Some (exp - resp).TotalSeconds
+                        | Some exp, None -> Some (exp - entry.DateCached).TotalSeconds
                         | _ -> None
                     | Some expires, None ->
-                        match DateTime.TryParse(expires) with
-                        | true, exp -> Some (exp - entry.DateCached).TotalSeconds
-                        | _ -> None
+                        match tryParseStdlibDate expires with
+                        | Some exp -> Some (exp - entry.DateCached).TotalSeconds
+                        | None -> None
                     | _ ->
                         // Heuristic: 10% of (now - Last-Modified), capped at 24h
                         match entry.LastModified with
                         | Some lm ->
-                            match DateTime.TryParse(lm) with
-                            | true, lastMod ->
+                            match tryParseStdlibDate lm with
+                            | Some lastMod ->
                                 let age = (DateTime.UtcNow - lastMod).TotalSeconds
                                 Some (min (age * 0.1) 86400.0)
-                            | _ -> None
+                            | None -> None
                         | None -> None
 
             match freshnessLifetime with

@@ -171,9 +171,12 @@ let parseSetCookieAt (now: System.DateTime) (header: string) (requestDomain: str
                 | "domain" -> domain <- attrValue.TrimStart('.')
                 | "path" -> path <- attrValue
                 | "expires" ->
-                    match System.DateTime.TryParse(attrValue) with
-                    | true, dt -> expires <- Some (dt.ToUniversalTime())
-                    | _ -> ()
+                    match Rbt.Stdlib.Calendar.tryParseHttpDate attrValue with
+                    | Some ms -> expires <- Some (System.DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
+                    | None ->
+                        match Rbt.Stdlib.Calendar.tryParseIso8601 attrValue with
+                        | Some ms -> expires <- Some (System.DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
+                        | None -> ()
                 | "max-age" ->
                     match System.Int32.TryParse(attrValue) with
                     | true, ma -> maxAge <- Some ma
@@ -259,7 +262,7 @@ let emptyHistory : HistoryStore = {
 /// Add a history entry (keyed by ISO timestamp for chronological order).
 let addHistory (store: HistoryStore) (url: string) (title: string) : HistoryStore =
     let now = System.DateTime.UtcNow
-    let key = now.ToString("o")  // ISO 8601 — sorts chronologically
+    let key = Rbt.Stdlib.Calendar.formatIso8601 (System.DateTimeOffset(now).ToUnixTimeMilliseconds())  // ISO 8601 — sorts chronologically
     let entry = { Url = url; Title = title; Timestamp = now }
     { store with Tree = BPlusTree.insert key entry store.Tree }
 

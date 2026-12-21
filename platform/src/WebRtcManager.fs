@@ -5,8 +5,8 @@ open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Net
 open System.Text
-open System.Text.Json
 open System.Threading
+open Rbt.Stdlib
 open Rbt.Renderer
 open Rbt.WebRtc
 open Rbt.WebRtc.Ice
@@ -147,32 +147,31 @@ let private parseIceServersFromStrings (entries: string list) : ParsedIceConfig 
         if not (String.IsNullOrWhiteSpace entry) then
             let t = entry.Trim()
             if t.StartsWith("{", StringComparison.Ordinal) || t.StartsWith("[", StringComparison.Ordinal) then
-                try
-                    use doc = JsonDocument.Parse(t)
-                    let handleObj (el: JsonElement) =
-                        if el.ValueKind = JsonValueKind.Object then
-                            let user =
-                                let mutable p = Unchecked.defaultof<JsonElement>
-                                if el.TryGetProperty("username", &p) && p.ValueKind = JsonValueKind.String then p.GetString() else ""
-                            let cred =
-                                let mutable p = Unchecked.defaultof<JsonElement>
-                                if el.TryGetProperty("credential", &p) && p.ValueKind = JsonValueKind.String then p.GetString() else ""
-                            let mutable urls = Unchecked.defaultof<JsonElement>
-                            if el.TryGetProperty("urls", &urls) then
-                                if urls.ValueKind = JsonValueKind.String then
-                                    parseIceUrl (urls.GetString()) user cred stuns turns
-                                elif urls.ValueKind = JsonValueKind.Array then
-                                    for u in urls.EnumerateArray() do
-                                        if u.ValueKind = JsonValueKind.String then
-                                            parseIceUrl (u.GetString()) user cred stuns turns
-                    if doc.RootElement.ValueKind = JsonValueKind.Object then
-                        handleObj doc.RootElement
-                    elif doc.RootElement.ValueKind = JsonValueKind.Array then
-                        for item in doc.RootElement.EnumerateArray() do
-                            if item.ValueKind = JsonValueKind.String then
-                                parseIceUrl (item.GetString()) "" "" stuns turns
-                            else handleObj item
-                with _ -> ()
+                match Json.parse t with
+                | Ok root ->
+                    let handleObj (el: Json.JsonValue) =
+                        match el with
+                        | Json.Object _ ->
+                            let user = Json.tryProp "username" el |> Option.bind Json.tryString |> Option.defaultValue ""
+                            let cred = Json.tryProp "credential" el |> Option.bind Json.tryString |> Option.defaultValue ""
+                            match Json.tryProp "urls" el with
+                            | Some (Json.String s) -> parseIceUrl s user cred stuns turns
+                            | Some (Json.Array arr) ->
+                                for u in arr do
+                                    match u with
+                                    | Json.String s -> parseIceUrl s user cred stuns turns
+                                    | _ -> ()
+                            | _ -> ()
+                        | _ -> ()
+                    match root with
+                    | Json.Object _ -> handleObj root
+                    | Json.Array arr ->
+                        for item in arr do
+                            match item with
+                            | Json.String s -> parseIceUrl s "" "" stuns turns
+                            | _ -> handleObj item
+                    | _ -> ()
+                | Error _ -> ()
             else
                 parseIceUrl t "" "" stuns turns
     { StunServers = List.ofSeq stuns; TurnServers = List.ofSeq turns }
@@ -283,38 +282,29 @@ let private sdpTypeStr = function
     | PrAnswer -> "pranswer"
     | Rollback -> "rollback"
 
-let private jsonStr (obj: obj) = JsonSerializer.Serialize(obj)
+let private jObj fields = Json.stringify (Json.Object fields)
+let private jStr (s: string) = if isNull s then Json.Null else Json.String s
+let private jInt (n: int) = Json.Number (float n)
+let private jNum (n: float) = Json.Number n
+let private jBool (b: bool) = Json.Bool b
+let private jStrArr (xs: string[]) = Json.Array [ for s in xs -> jStr s ]
 
-let private tryGetProp (el: JsonElement) (name: string) =
-    let mutable prop = Unchecked.defaultof<JsonElement>
-    if el.ValueKind = JsonValueKind.Object && el.TryGetProperty(name, &prop) then Some prop
-    else None
+let private tryGetProp (el: Json.JsonValue) (name: string) =
+    Json.tryProp name el
 
-let private tryGetString (el: JsonElement) (name: string) =
-    match tryGetProp el name with
-    | Some p when p.ValueKind = JsonValueKind.String -> Some (p.GetString())
-    | _ -> None
+let private tryGetString (el: Json.JsonValue) (name: string) =
+    Json.tryProp name el |> Option.bind Json.tryString
 
-let private tryGetBool (el: JsonElement) (name: string) =
-    match tryGetProp el name with
-    | Some p when p.ValueKind = JsonValueKind.True -> Some true
-    | Some p when p.ValueKind = JsonValueKind.False -> Some false
-    | _ -> None
+let private tryGetBool (el: Json.JsonValue) (name: string) =
+    Json.tryProp name el |> Option.bind Json.tryBool
 
-let private tryGetInt (el: JsonElement) (name: string) =
-    match tryGetProp el name with
-    | Some p when p.ValueKind = JsonValueKind.Number ->
-        let mutable v = 0
-        if p.TryGetInt32(&v) then Some v else None
-    | _ -> None
+let private tryGetInt (el: Json.JsonValue) (name: string) =
+    Json.tryProp name el |> Option.bind Json.tryInt
 
-let private tryGetStringList (el: JsonElement) (name: string) =
-    match tryGetProp el name with
-    | Some p when p.ValueKind = JsonValueKind.Array ->
-        [ for item in p.EnumerateArray() do
-            if item.ValueKind = JsonValueKind.String then
-                yield item.GetString() ]
-    | _ -> []
+let private tryGetStringList (el: Json.JsonValue) (name: string) =
+    Json.tryProp name el
+    |> Option.bind Json.tryStringList
+    |> Option.defaultValue []
 
 // ============================================================================
 // Session
@@ -333,21 +323,21 @@ let private toJsonEvent (pcId: int) (kind: RtcEventKind) : string option =
     match kind with
     | RtcJsonEvent j -> Some j
     | RtcIceCandidate(cand, mid, idx) ->
-        Some (jsonStr {| pcId = pcId; kind = "icecandidate"; candidate = cand; sdpMid = mid; sdpMLineIndex = idx |})
+        Some (jObj [ "pcId", jInt pcId; "kind", jStr "icecandidate"; "candidate", jStr cand; "sdpMid", jStr mid; "sdpMLineIndex", jInt idx ])
     | RtcConnectionStateChange st ->
-        Some (jsonStr {| pcId = pcId; kind = "connectionstatechange"; state = st |})
+        Some (jObj [ "pcId", jInt pcId; "kind", jStr "connectionstatechange"; "state", jStr st ])
     | RtcIceConnectionStateChange st ->
-        Some (jsonStr {| pcId = pcId; kind = "iceconnectionstatechange"; state = st |})
+        Some (jObj [ "pcId", jInt pcId; "kind", jStr "iceconnectionstatechange"; "state", jStr st ])
     | RtcDataChannelOpen(dcId, label) ->
-        Some (jsonStr {| pcId = pcId; kind = "datachannel"; dcId = dcId; label = label; protocol = "" |})
+        Some (jObj [ "pcId", jInt pcId; "kind", jStr "datachannel"; "dcId", jInt dcId; "label", jStr label; "protocol", jStr "" ])
     | RtcDataChannelMessage(dcId, data, isBinary) ->
-        Some (jsonStr {| pcId = pcId; kind = "dcmessage"; dcId = dcId; data = data; isBinary = isBinary |})
+        Some (jObj [ "pcId", jInt pcId; "kind", jStr "dcmessage"; "dcId", jInt dcId; "data", jStr data; "isBinary", jBool isBinary ])
     | RtcDataChannelClose dcId ->
-        Some (jsonStr {| pcId = pcId; kind = "dcclose"; dcId = dcId |})
+        Some (jObj [ "pcId", jInt pcId; "kind", jStr "dcclose"; "dcId", jInt dcId ])
     | RtcTrack(k, trackId, streamId) ->
-        Some (jsonStr {| pcId = pcId; kind = "track"; mediaKind = k; mid = "0"; trackId = trackId; streamIds = [| streamId |] |})
+        Some (jObj [ "pcId", jInt pcId; "kind", jStr "track"; "mediaKind", jStr k; "mid", jStr "0"; "trackId", jStr trackId; "streamIds", jStrArr [| streamId |] ])
     | RtcError msg ->
-        Some (jsonStr {| pcId = pcId; kind = "error"; message = msg |})
+        Some (jObj [ "pcId", jInt pcId; "kind", jStr "error"; "message", jStr msg ])
 
 let serializeEventToJson (pcId: int) (kind: RtcEventKind) : string option =
     toJsonEvent pcId kind
@@ -466,35 +456,35 @@ type Session(?onReady: unit -> unit) =
         let peer = recd.Peer
 
         peer.OnIceCandidate <- fun (candSdp, mid) ->
-            enqueue pcId (RtcJsonEvent (jsonStr {| pcId = pcId; kind = "icecandidate"; candidate = candSdp; sdpMid = mid; sdpMLineIndex = 0 |})) true
+            enqueue pcId (RtcJsonEvent (jObj [ "pcId", jInt pcId; "kind", jStr "icecandidate"; "candidate", jStr candSdp; "sdpMid", jStr mid; "sdpMLineIndex", jInt 0 ])) true
 
         peer.OnConnectionStateChange <- fun st ->
-            enqueue pcId (RtcJsonEvent (jsonStr {| pcId = pcId; kind = "connectionstatechange"; state = connectionStateStr st |})) true
+            enqueue pcId (RtcJsonEvent (jObj [ "pcId", jInt pcId; "kind", jStr "connectionstatechange"; "state", jStr (connectionStateStr st) ])) true
 
         peer.OnIceConnectionStateChange <- fun st ->
-            enqueue pcId (RtcJsonEvent (jsonStr {| pcId = pcId; kind = "iceconnectionstatechange"; state = iceStateStr st |})) true
+            enqueue pcId (RtcJsonEvent (jObj [ "pcId", jInt pcId; "kind", jStr "iceconnectionstatechange"; "state", jStr (iceStateStr st) ])) true
 
         peer.OnIceGatheringStateChange <- fun st ->
-            enqueue pcId (RtcJsonEvent (jsonStr {| pcId = pcId; kind = "icegatheringstatechange"; state = iceGatheringStr st |})) true
+            enqueue pcId (RtcJsonEvent (jObj [ "pcId", jInt pcId; "kind", jStr "icegatheringstatechange"; "state", jStr (iceGatheringStr st) ])) true
 
         peer.OnSignalingStateChange <- fun st ->
-            enqueue pcId (RtcJsonEvent (jsonStr {| pcId = pcId; kind = "signalingstatechange"; state = signalingStateStr st |})) true
+            enqueue pcId (RtcJsonEvent (jObj [ "pcId", jInt pcId; "kind", jStr "signalingstatechange"; "state", jStr (signalingStateStr st) ])) true
 
         peer.OnNegotiationNeeded <- fun () ->
-            enqueue pcId (RtcJsonEvent (jsonStr {| pcId = pcId; kind = "negotiationneeded" |})) true
+            enqueue pcId (RtcJsonEvent (jObj [ "pcId", jInt pcId; "kind", jStr "negotiationneeded" ])) true
 
         peer.OnDataChannelOpen <- fun (dcId, label, proto) ->
             recd.DataChannelLabels.[dcId] <- label
-            enqueue pcId (RtcJsonEvent (jsonStr {| pcId = pcId; kind = "datachannel"; dcId = int dcId; label = label; protocol = proto |})) true
+            enqueue pcId (RtcJsonEvent (jObj [ "pcId", jInt pcId; "kind", jStr "datachannel"; "dcId", jInt (int dcId); "label", jStr label; "protocol", jStr proto ])) true
 
         peer.OnDataChannelMessage <- fun (dcId, data, isBinary) ->
             let payload =
                 if isBinary then Convert.ToBase64String(data)
                 else Encoding.UTF8.GetString(data)
-            enqueue pcId (RtcJsonEvent (jsonStr {| pcId = pcId; kind = "dcmessage"; dcId = int dcId; data = payload; isBinary = isBinary |})) true
+            enqueue pcId (RtcJsonEvent (jObj [ "pcId", jInt pcId; "kind", jStr "dcmessage"; "dcId", jInt (int dcId); "data", jStr payload; "isBinary", jBool isBinary ])) true
 
         peer.OnDataChannelClose <- fun dcId ->
-            enqueue pcId (RtcJsonEvent (jsonStr {| pcId = pcId; kind = "dcclose"; dcId = int dcId |})) true
+            enqueue pcId (RtcJsonEvent (jObj [ "pcId", jInt pcId; "kind", jStr "dcclose"; "dcId", jInt (int dcId) ])) true
 
         peer.OnTrack <- fun transceiver ->
             let mid = transceiver.Mid |> Option.defaultValue "0"
@@ -531,7 +521,7 @@ type Session(?onReady: unit -> unit) =
                         AudioTrack = audioTrack
                         AudioDecoder = audioDec
                     })
-            enqueue pcId (RtcJsonEvent (jsonStr {| pcId = pcId; kind = "track"; mediaKind = kindStr; mid = mid; trackId = trackId; streamIds = streamIds |})) true
+            enqueue pcId (RtcJsonEvent (jObj [ "pcId", jInt pcId; "kind", jStr "track"; "mediaKind", jStr kindStr; "mid", jStr mid; "trackId", jStr trackId; "streamIds", jStrArr streamIds ])) true
 
         peer.OnVideoFrame <- fun (mid, codec, frameBytes, ts, isKf) ->
             let rtOpt =
@@ -851,10 +841,11 @@ type Session(?onReady: unit -> unit) =
     /// Rich JSON RPC entrypoint for full W3C WebRTC + MediaDevices control.
     member _.HandleRpc(pcId: int, op: string, argJson: string) : string =
         try
-            use doc =
+            let root =
                 let text = if String.IsNullOrWhiteSpace argJson then "{}" else argJson
-                JsonDocument.Parse(text)
-            let root = doc.RootElement
+                match Json.parse text with
+                | Ok v -> v
+                | Error err -> failwithf "Invalid JSON: %s" err
             let peerRec () =
                 match peers.TryGetValue(pcId) with
                 | true, r -> Some r
@@ -863,74 +854,74 @@ type Session(?onReady: unit -> unit) =
             | "createPeerConnection" ->
                 let servers =
                     match tryGetProp root "iceServers" with
-                    | Some arr when arr.ValueKind = JsonValueKind.Array -> [ arr.GetRawText() ]
+                    | Some (Json.Array _ as arr) -> [ Json.stringify arr ]
                     | _ -> []
                 let newId = createPeerInternal servers
-                jsonStr {| ok = true; pcId = newId |}
+                jObj [ "ok", jBool true; "pcId", jInt newId ]
 
             | "createOffer" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; error = "InvalidStateError: PeerConnection not found" |}
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
                 | Some recd ->
                     let iceRestart = tryGetBool root "iceRestart" |> Option.defaultValue false
                     match recd.Peer.CreateOffer(iceRestart) with
-                    | Ok d -> jsonStr {| ok = true; ``type`` = sdpTypeStr d.Type; sdp = d.Sdp |}
-                    | Error e -> jsonStr {| ok = false; error = $"%A{e}" |}
+                    | Ok d -> jObj [ "ok", jBool true; "type", jStr (sdpTypeStr d.Type); "sdp", jStr d.Sdp ]
+                    | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "createAnswer" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; error = "InvalidStateError: PeerConnection not found" |}
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
                 | Some recd ->
                     match recd.Peer.CreateAnswer() with
-                    | Ok d -> jsonStr {| ok = true; ``type`` = sdpTypeStr d.Type; sdp = d.Sdp |}
-                    | Error e -> jsonStr {| ok = false; error = $"%A{e}" |}
+                    | Ok d -> jObj [ "ok", jBool true; "type", jStr (sdpTypeStr d.Type); "sdp", jStr d.Sdp ]
+                    | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "setLocalDescription" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; error = "InvalidStateError: PeerConnection not found" |}
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
                 | Some recd ->
                     let kind = tryGetString root "type" |> Option.defaultValue "offer"
                     let sdp = tryGetString root "sdp" |> Option.defaultValue ""
                     match parseSdpType kind with
-                    | Error e -> jsonStr {| ok = false; error = e |}
+                    | Error e -> jObj [ "ok", jBool false; "error", jStr e ]
                     | Ok st ->
                         match recd.Peer.SetLocalDescription(st, sdp) with
-                        | Ok () -> jsonStr {| ok = true; signalingState = signalingStateStr recd.Peer.SignalingState |}
-                        | Error e -> jsonStr {| ok = false; error = $"%A{e}" |}
+                        | Ok () -> jObj [ "ok", jBool true; "signalingState", jStr (signalingStateStr recd.Peer.SignalingState) ]
+                        | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "setRemoteDescription" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; error = "InvalidStateError: PeerConnection not found" |}
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
                 | Some recd ->
                     let kind = tryGetString root "type" |> Option.defaultValue "answer"
                     let sdp = tryGetString root "sdp" |> Option.defaultValue ""
                     match parseSdpType kind with
-                    | Error e -> jsonStr {| ok = false; error = e |}
+                    | Error e -> jObj [ "ok", jBool false; "error", jStr e ]
                     | Ok st ->
                         match recd.Peer.SetRemoteDescription(st, sdp) with
-                        | Ok () -> jsonStr {| ok = true; signalingState = signalingStateStr recd.Peer.SignalingState |}
-                        | Error e -> jsonStr {| ok = false; error = $"%A{e}" |}
+                        | Ok () -> jObj [ "ok", jBool true; "signalingState", jStr (signalingStateStr recd.Peer.SignalingState) ]
+                        | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "addIceCandidate" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; error = "InvalidStateError: PeerConnection not found" |}
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
                 | Some recd ->
                     let cand = tryGetString root "candidate" |> Option.defaultValue ""
                     let mid = tryGetString root "sdpMid" |> Option.defaultValue "0"
                     match recd.Peer.AddIceCandidate(cand, mid) with
-                    | Ok () -> jsonStr {| ok = true |}
-                    | Error e -> jsonStr {| ok = false; error = $"%A{e}" |}
+                    | Ok () -> jObj [ "ok", jBool true ]
+                    | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "restartIce" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; error = "InvalidStateError: PeerConnection not found" |}
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
                 | Some recd ->
                     recd.Peer.RestartIce()
-                    jsonStr {| ok = true |}
+                    jObj [ "ok", jBool true ]
 
             | "addTransceiver" | "addTrack" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; error = "InvalidStateError: PeerConnection not found" |}
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
                 | Some recd ->
                     let kindStr = tryGetString root "kind" |> Option.defaultValue "video"
                     let kind = parseMediaKind kindStr
@@ -946,12 +937,12 @@ type Session(?onReady: unit -> unit) =
                             if lt.Kind = "video" then startLocalVideoLoop lt
                             else startLocalAudioLoop lt
                         | _ -> ()
-                        jsonStr {| ok = true; mid = mid; trackId = trackId |}
-                    | Error e -> jsonStr {| ok = false; error = $"%A{e}" |}
+                        jObj [ "ok", jBool true; "mid", jStr mid; "trackId", jStr trackId ]
+                    | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "removeTrack" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; error = "InvalidStateError: PeerConnection not found" |}
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
                 | Some recd ->
                     let mid = tryGetString root "mid" |> Option.defaultValue "0"
                     for kv in localTracks do
@@ -959,25 +950,27 @@ type Session(?onReady: unit -> unit) =
                         | true, (_, m, _) when m = mid -> kv.Value.AttachedPeers.TryRemove(pcId) |> ignore
                         | _ -> ()
                     match recd.Peer.RemoveTrack(mid) with
-                    | Ok () -> jsonStr {| ok = true |}
-                    | Error e -> jsonStr {| ok = false; error = $"%A{e}" |}
+                    | Ok () -> jObj [ "ok", jBool true ]
+                    | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "getTransceivers" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; transceivers = [||] |}
+                | None -> jObj [ "ok", jBool false; "transceivers", Json.Array [] ]
                 | Some recd ->
                     let arr =
-                        [| for t in recd.Peer.GetTransceivers() ->
-                            {| mid = t.Mid |> Option.defaultValue ""
-                               kind = (match t.Kind with MediaKind.Audio -> "audio" | MediaKind.Application -> "application" | _ -> "video")
-                               direction = TransceiverDirection.toSdpString t.Direction
-                               currentDirection = t.CurrentDirection |> Option.map TransceiverDirection.toSdpString |> Option.defaultValue ""
-                               stopped = t.Stopped |} |]
-                    jsonStr {| ok = true; transceivers = arr |}
+                        [ for t in recd.Peer.GetTransceivers() ->
+                            Json.Object [
+                                "mid", jStr (t.Mid |> Option.defaultValue "")
+                                "kind", jStr (match t.Kind with MediaKind.Audio -> "audio" | MediaKind.Application -> "application" | _ -> "video")
+                                "direction", jStr (TransceiverDirection.toSdpString t.Direction)
+                                "currentDirection", jStr (t.CurrentDirection |> Option.map TransceiverDirection.toSdpString |> Option.defaultValue "")
+                                "stopped", jBool t.Stopped
+                            ] ]
+                    jObj [ "ok", jBool true; "transceivers", Json.Array arr ]
 
             | "createDataChannel" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; error = "InvalidStateError: PeerConnection not found" |}
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
                 | Some recd ->
                     let label = tryGetString root "label" |> Option.defaultValue ""
                     let opts : DataChannelOptions = {
@@ -991,68 +984,72 @@ type Session(?onReady: unit -> unit) =
                     match recd.Peer.CreateDataChannel(label, opts) with
                     | Ok dcId ->
                         recd.DataChannelLabels.[dcId] <- label
-                        jsonStr {| ok = true; dcId = int dcId; label = label |}
-                    | Error e -> jsonStr {| ok = false; error = $"%A{e}" |}
+                        jObj [ "ok", jBool true; "dcId", jInt (int dcId); "label", jStr label ]
+                    | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "sendDataChannel" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; error = "InvalidStateError: PeerConnection not found" |}
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
                 | Some recd ->
                     let dcId = uint16 (tryGetInt root "dcId" |> Option.defaultValue 0)
                     let isBin = tryGetBool root "isBinary" |> Option.defaultValue false
                     let payload = tryGetString root "data" |> Option.defaultValue ""
                     let bytes = if isBin then Convert.FromBase64String(payload) else Encoding.UTF8.GetBytes(payload)
                     match recd.Peer.SendDataChannel(dcId, bytes, isBin) with
-                    | Ok () -> jsonStr {| ok = true |}
-                    | Error e -> jsonStr {| ok = false; error = $"%A{e}" |}
+                    | Ok () -> jObj [ "ok", jBool true ]
+                    | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "closeDataChannel" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; error = "InvalidStateError: PeerConnection not found" |}
+                | None -> jObj [ "ok", jBool false; "error", jStr "InvalidStateError: PeerConnection not found" ]
                 | Some recd ->
                     let dcId = uint16 (tryGetInt root "dcId" |> Option.defaultValue 0)
                     match recd.Peer.CloseDataChannel(dcId) with
-                    | Ok () -> jsonStr {| ok = true |}
-                    | Error e -> jsonStr {| ok = false; error = $"%A{e}" |}
+                    | Ok () -> jObj [ "ok", jBool true ]
+                    | Error e -> jObj [ "ok", jBool false; "error", jStr $"%A{e}" ]
 
             | "getBufferedAmount" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; bufferedAmount = 0 |}
+                | None -> jObj [ "ok", jBool false; "bufferedAmount", jInt 0 ]
                 | Some recd ->
                     let dcId = uint16 (tryGetInt root "dcId" |> Option.defaultValue 0)
                     let amt = recd.Peer.GetDataChannelBufferedAmount(dcId)
-                    jsonStr {| ok = true; bufferedAmount = amt |}
+                    jObj [ "ok", jBool true; "bufferedAmount", jNum (float amt) ]
 
             | "getStats" ->
                 match peerRec () with
-                | None -> jsonStr {| ok = false; stats = [||] |}
+                | None -> jObj [ "ok", jBool false; "stats", Json.Array [] ]
                 | Some recd ->
                     let snap = recd.Peer.GetStats()
-                    let items = ResizeArray<obj>()
+                    let items = ResizeArray<Json.JsonValue>()
                     for x in snap.InboundRtp do
-                        items.Add(box {| id = x.Id; ``type`` = "inbound-rtp"; timestamp = x.TimestampMs; ssrc = x.Ssrc
-                                         kind = (if x.Kind = MediaKind.Audio then "audio" else "video")
-                                         packetsReceived = x.PacketsReceived; bytesReceived = x.BytesReceived
-                                         packetsLost = x.PacketsLost; jitter = x.JitterSeconds
-                                         framesDecoded = x.FramesDecoded; keyFramesDecoded = x.KeyFramesDecoded |})
+                        items.Add(Json.Object [
+                            "id", jStr x.Id; "type", jStr "inbound-rtp"; "timestamp", jNum (float x.TimestampMs); "ssrc", jNum (float x.Ssrc)
+                            "kind", jStr (if x.Kind = MediaKind.Audio then "audio" else "video")
+                            "packetsReceived", jNum (float x.PacketsReceived); "bytesReceived", jNum (float x.BytesReceived)
+                            "packetsLost", jNum (float x.PacketsLost); "jitter", jNum x.JitterSeconds
+                            "framesDecoded", jNum (float x.FramesDecoded); "keyFramesDecoded", jNum (float x.KeyFramesDecoded) ])
                     for x in snap.OutboundRtp do
-                        items.Add(box {| id = x.Id; ``type`` = "outbound-rtp"; timestamp = x.TimestampMs; ssrc = x.Ssrc
-                                         kind = (if x.Kind = MediaKind.Audio then "audio" else "video")
-                                         packetsSent = x.PacketsSent; bytesSent = x.BytesSent
-                                         framesEncoded = x.FramesEncoded; keyFramesEncoded = x.KeyFramesEncoded |})
+                        items.Add(Json.Object [
+                            "id", jStr x.Id; "type", jStr "outbound-rtp"; "timestamp", jNum (float x.TimestampMs); "ssrc", jNum (float x.Ssrc)
+                            "kind", jStr (if x.Kind = MediaKind.Audio then "audio" else "video")
+                            "packetsSent", jNum (float x.PacketsSent); "bytesSent", jNum (float x.BytesSent)
+                            "framesEncoded", jNum (float x.FramesEncoded); "keyFramesEncoded", jNum (float x.KeyFramesEncoded) ])
                     for x in snap.CandidatePairs do
-                        items.Add(box {| id = x.Id; ``type`` = "candidate-pair"; timestamp = x.TimestampMs
-                                         state = x.State; nominated = x.Nominated; bytesSent = x.BytesSent; bytesReceived = x.BytesReceived |})
+                        items.Add(Json.Object [
+                            "id", jStr x.Id; "type", jStr "candidate-pair"; "timestamp", jNum (float x.TimestampMs)
+                            "state", jStr x.State; "nominated", jBool x.Nominated; "bytesSent", jNum (float x.BytesSent); "bytesReceived", jNum (float x.BytesReceived) ])
                     for x in snap.DataChannels do
-                        items.Add(box {| id = x.Id; ``type`` = "data-channel"; timestamp = x.TimestampMs
-                                         label = x.Label; dataChannelIdentifier = x.DataChannelIdentifier; state = x.State
-                                         messagesSent = x.MessagesSent; bytesSent = x.BytesSent
-                                         messagesReceived = x.MessagesReceived; bytesReceived = x.BytesReceived |})
-                    jsonStr {| ok = true; stats = items.ToArray() |}
+                        items.Add(Json.Object [
+                            "id", jStr x.Id; "type", jStr "data-channel"; "timestamp", jNum (float x.TimestampMs)
+                            "label", jStr x.Label; "dataChannelIdentifier", jNum (float x.DataChannelIdentifier); "state", jStr x.State
+                            "messagesSent", jNum (float x.MessagesSent); "bytesSent", jNum (float x.BytesSent)
+                            "messagesReceived", jNum (float x.MessagesReceived); "bytesReceived", jNum (float x.BytesReceived) ])
+                    jObj [ "ok", jBool true; "stats", Json.Array (List.ofSeq items) ]
 
             | "close" ->
                 closePeerInternal pcId true
-                jsonStr {| ok = true |}
+                jObj [ "ok", jBool true ]
 
             | "bindVideoTrack" ->
                 let trackId = tryGetString root "trackId" |> Option.defaultValue ""
@@ -1073,25 +1070,25 @@ type Session(?onReady: unit -> unit) =
                                 Platform.VideoDecode.rebindVideoNode lt.PreviewVideoSessionId nodeId
                             lt.PreviewNodeId <- nodeId
                         | _ -> ()
-                jsonStr {| ok = true |}
+                jObj [ "ok", jBool true ]
 
             | "enumerateDevices" ->
                 let devs = Platform.MediaCapture.enumerateDevices()
-                let out = [|
+                let out = [
                     for d in devs do
                         let kindStr =
                             match d.Kind with
                             | Platform.MediaCapture.VideoInput -> "videoinput"
                             | Platform.MediaCapture.AudioInput -> "audioinput"
                             | Platform.MediaCapture.AudioOutput -> "audiooutput"
-                        yield {| deviceId = d.DeviceId; kind = kindStr; label = d.Label; groupId = d.Driver |}
-                |]
-                jsonStr {| ok = true; devices = out |}
+                        yield Json.Object [ "deviceId", jStr d.DeviceId; "kind", jStr kindStr; "label", jStr d.Label; "groupId", jStr d.Driver ]
+                ]
+                jObj [ "ok", jBool true; "devices", Json.Array out ]
 
             | "getUserMedia" | "getDisplayMedia" ->
                 let isDisplay = (op = "getDisplayMedia")
-                let wantVideo = isDisplay || (match tryGetProp root "video" with Some v when v.ValueKind <> JsonValueKind.False && v.ValueKind <> JsonValueKind.Null -> true | _ -> false)
-                let wantAudio = (not isDisplay) && (match tryGetProp root "audio" with Some v when v.ValueKind <> JsonValueKind.False && v.ValueKind <> JsonValueKind.Null -> true | _ -> false)
+                let wantVideo = isDisplay || (match tryGetProp root "video" with Some v when v <> Json.Bool false && v <> Json.Null -> true | _ -> false)
+                let wantAudio = (not isDisplay) && (match tryGetProp root "audio" with Some v when v <> Json.Bool false && v <> Json.Null -> true | _ -> false)
                 let allDevs = Platform.MediaCapture.enumerateDevices()
                 let cams = allDevs |> List.filter (fun d -> d.Kind = Platform.MediaCapture.VideoInput)
                 let mics = allDevs |> List.filter (fun d -> d.Kind = Platform.MediaCapture.AudioInput)
@@ -1100,7 +1097,7 @@ type Session(?onReady: unit -> unit) =
                     || Environment.GetEnvironmentVariable("BROWSER_WEBRTC_SYNTHETIC_MEDIA") = "1"
                     || (cams.IsEmpty && mics.IsEmpty)
                 let streamId = $"local-stream-{Interlocked.Increment(&nextLocalId)}"
-                let tracksOut = ResizeArray<obj>()
+                let tracksOut = ResizeArray<Json.JsonValue>()
                 if wantVideo then
                     let tid = $"local-video-{Interlocked.Increment(&nextLocalId)}"
                     let devId = if isDisplay then "display" elif not useSynthetic && not cams.IsEmpty then cams.[0].DeviceId else "synthetic-video"
@@ -1117,7 +1114,7 @@ type Session(?onReady: unit -> unit) =
                     localTracks.[tid] <- lt
                     if not (lt.Screen && not lt.Synthetic) then
                         () // starts lazily on bind or addTrack
-                    tracksOut.Add(box {| id = tid; kind = "video"; label = (if isDisplay then "Screen Capture" else "Camera"); enabled = true |})
+                    tracksOut.Add(Json.Object [ "id", jStr tid; "kind", jStr "video"; "label", jStr (if isDisplay then "Screen Capture" else "Camera"); "enabled", jBool true ])
                 if wantAudio then
                     let tid = $"local-audio-{Interlocked.Increment(&nextLocalId)}"
                     let lt = {
@@ -1131,15 +1128,15 @@ type Session(?onReady: unit -> unit) =
                         Worker = None; Camera = None; Mic = None; AudioEncoder = None
                     }
                     localTracks.[tid] <- lt
-                    tracksOut.Add(box {| id = tid; kind = "audio"; label = "Microphone"; enabled = true |})
-                jsonStr {| ok = true; streamId = streamId; tracks = tracksOut.ToArray() |}
+                    tracksOut.Add(Json.Object [ "id", jStr tid; "kind", jStr "audio"; "label", jStr "Microphone"; "enabled", jBool true ])
+                jObj [ "ok", jBool true; "streamId", jStr streamId; "tracks", Json.Array (List.ofSeq tracksOut) ]
 
             | "stopTrack" ->
                 let tid = tryGetString root "trackId" |> Option.defaultValue ""
                 match localTracks.TryRemove(tid) with
                 | true, lt -> stopLocalTrack lt
                 | _ -> ()
-                jsonStr {| ok = true |}
+                jObj [ "ok", jBool true ]
 
             | "setTrackEnabled" ->
                 let tid = tryGetString root "trackId" |> Option.defaultValue ""
@@ -1147,12 +1144,12 @@ type Session(?onReady: unit -> unit) =
                 match localTracks.TryGetValue(tid) with
                 | true, lt -> lt.Enabled <- enabled
                 | _ -> ()
-                jsonStr {| ok = true |}
+                jObj [ "ok", jBool true ]
 
             | other ->
-                jsonStr {| ok = false; error = $"Unknown WebRTC RPC op '{other}'" |}
+                jObj [ "ok", jBool false; "error", jStr $"Unknown WebRTC RPC op '{other}'" ]
         with ex ->
-            jsonStr {| ok = false; error = ex.Message |}
+            jObj [ "ok", jBool false; "error", jStr ex.Message ]
 
     member _.Dispose() =
         lock eventLock (fun () ->

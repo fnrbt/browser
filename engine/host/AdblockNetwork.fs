@@ -4,41 +4,9 @@
 module Browser.AdblockNetwork
 
 open System.Collections.Generic
-open System.Text.RegularExpressions
 open Browser.AdblockFilter
 
-// ============================================================================
-// LRU Regex Cache (bounded, unlike Brave's unbounded cache)
-// ============================================================================
-
-type RegexCache(maxSize: int) =
-    let cache = Dictionary<string, Regex>()
-    let order = LinkedList<string>()
-    let gate = obj()
-
-    member _.Get(pattern: string) : Regex =
-        lock gate (fun () ->
-            match cache.TryGetValue(pattern) with
-            | true, regex ->
-                // Move to front (most recently used)
-                order.Remove(pattern) |> ignore
-                order.AddFirst(pattern) |> ignore
-                regex
-            | false, _ ->
-                // Compile and cache
-                let regex =
-                    try Regex(pattern, RegexOptions.Compiled ||| RegexOptions.IgnoreCase, System.TimeSpan.FromMilliseconds(50.0))
-                    with _ -> Regex("(?!)")  // Never-match fallback
-                if cache.Count >= maxSize && order.Last <> null then
-                    // Evict least recently used
-                    let last = order.Last.Value
-                    order.RemoveLast()
-                    cache.Remove(last) |> ignore
-                cache.[pattern] <- regex
-                order.AddFirst(pattern) |> ignore
-                regex)
-
-let private regexCache = RegexCache(512)
+// Regex rules are disabled (no System.Text.RegularExpressions dependency).
 
 // ============================================================================
 // Token index for fast filter lookup
@@ -140,10 +108,7 @@ let private matchPattern (pattern: NetworkPattern) (url: string) (urlLower: stri
                 else pos <- idx + needle.Length
         ok
 
-    | RegexPattern regexStr ->
-        let regex = regexCache.Get(regexStr)
-        try regex.IsMatch(url)
-        with :? RegexMatchTimeoutException -> false
+    | RegexPattern _ -> false
 
     | DomainAnchor (domain, pathOpt) ->
         // Domain must match at a domain boundary in the URL

@@ -146,24 +146,8 @@ let writePng (path: string) (fb: Framebuffer) =
             rawData.[off] <- Pixel.r px
             rawData.[off + 1] <- Pixel.g px
             rawData.[off + 2] <- Pixel.b px
-    // Compress with zlib (deflate with 2-byte header + 4-byte adler32)
-    use ms = new System.IO.MemoryStream()
-    ms.WriteByte(0x78uy)  // zlib header: CM=8, CINFO=7
-    ms.WriteByte(0x01uy)  // FLG: FCHECK=1
-    use deflate = new System.IO.Compression.DeflateStream(ms, System.IO.Compression.CompressionLevel.Fastest, true)
-    deflate.Write(rawData, 0, rawData.Length)
-    deflate.Close()
-    // Adler32
-    let mutable a = 1u
-    let mutable b = 0u
-    for i = 0 to rawData.Length - 1 do
-        a <- (a + uint32 rawData.[i]) % 65521u
-        b <- (b + a) % 65521u
-    let adler = (b <<< 16) ||| a
-    let adlerBuf = Array.zeroCreate 4
-    writeU32BE adler adlerBuf 0
-    ms.Write(adlerBuf, 0, 4)
-    writeChunk "IDAT" (ms.ToArray())
+    // Compress with zlib (RFC 1950 via Rbt.Stdlib.Compression)
+    writeChunk "IDAT" (Rbt.Stdlib.Compression.deflateZlib rawData)
 
     // IEND
     writeChunk "IEND" [||]
@@ -223,22 +207,7 @@ let writePngToBytes (fb: Framebuffer) : byte[] =
             rawData.[off] <- Pixel.r px
             rawData.[off + 1] <- Pixel.g px
             rawData.[off + 2] <- Pixel.b px
-    use ms = new System.IO.MemoryStream()
-    ms.WriteByte(0x78uy)
-    ms.WriteByte(0x01uy)
-    use deflate = new System.IO.Compression.DeflateStream(ms, System.IO.Compression.CompressionLevel.Fastest, true)
-    deflate.Write(rawData, 0, rawData.Length)
-    deflate.Close()
-    let mutable a = 1u
-    let mutable b = 0u
-    for i = 0 to rawData.Length - 1 do
-        a <- (a + uint32 rawData.[i]) % 65521u
-        b <- (b + a) % 65521u
-    let adler = (b <<< 16) ||| a
-    let adlerBuf = Array.zeroCreate 4
-    writeU32BE adler adlerBuf 0
-    ms.Write(adlerBuf, 0, 4)
-    writeChunk "IDAT" (ms.ToArray())
+    writeChunk "IDAT" (Rbt.Stdlib.Compression.deflateZlib rawData)
 
     writeChunk "IEND" [||]
     output.ToArray()

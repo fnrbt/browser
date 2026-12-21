@@ -398,8 +398,8 @@ type ShmRingChannel private (ringMemfd: int, controlSockFd: int, basePtr: native
                             if payloadBytes.Length <> 12 || receivedFds.Length < 1 then
                                 closeAllFds receivedFds receivedFds.Length
                                 invalidOp "Corrupt bulk memfd descriptor"
-                            let origKind = byte (BinaryPrimitives.ReadUInt32LittleEndian(payloadBytes.AsSpan(0, 4)))
-                            let origLen = BinaryPrimitives.ReadInt64LittleEndian(payloadBytes.AsSpan(4, 8))
+                            let origKind = byte (Rbt.Stdlib.BitConverter.ReadUInt32LittleEndian(payloadBytes, 0))
+                            let origLen = Rbt.Stdlib.BitConverter.ReadInt64LittleEndian(payloadBytes, 4)
                             let bulkFd = receivedFds.[receivedFds.Length - 1]
                             let userFds =
                                 if receivedFds.Length = 1 then [||]

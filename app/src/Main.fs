@@ -19,17 +19,37 @@ let private parseInteractiveResult (path: string) : App.EngineMeasurement.RunRes
     let file = System.IO.FileInfo path
     if not file.Exists || file.Length = 0L || file.Length > 16L * 1024L * 1024L then
         failwithf "Worker result missing, empty, or larger than 16 MiB: %s" path
-    use json = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllText path)
-    let property (element: System.Text.Json.JsonElement) (name: string) = element.GetProperty name
-    let text element name = (property element name).GetString()
-    let number element name = (property element name).GetDouble()
-    let integer element name = (property element name).GetInt64()
+    let root =
+        match Rbt.Stdlib.Json.parse (System.IO.File.ReadAllText path) with
+        | Ok v -> v
+        | Error err -> failwithf "Invalid interactive worker JSON %s: %s" path err
+    let property element name =
+        match Rbt.Stdlib.Json.tryProp name element with
+        | Some v -> v
+        | None -> failwithf "Missing JSON property '%s' in %s" name path
+    let text element name =
+        match Rbt.Stdlib.Json.tryString (property element name) with
+        | Some s -> s
+        | None -> failwithf "Expected string property '%s' in %s" name path
+    let number element name =
+        match Rbt.Stdlib.Json.tryFloat (property element name) with
+        | Some n -> n
+        | None -> failwithf "Expected number property '%s' in %s" name path
+    let integer element name =
+        match Rbt.Stdlib.Json.tryInt64 (property element name) with
+        | Some n -> n
+        | None -> failwithf "Expected integer property '%s' in %s" name path
     let strings element name =
-        (property element name).EnumerateArray() |> Seq.map (fun x -> x.GetString()) |> Seq.toArray
-    let root = json.RootElement
+        match Rbt.Stdlib.Json.tryStringList (property element name) with
+        | Some xs -> List.toArray xs
+        | None -> failwithf "Expected string array property '%s' in %s" name path
+    let arr element name =
+        match Rbt.Stdlib.Json.tryArray (property element name) with
+        | Some xs -> xs
+        | None -> failwithf "Expected array property '%s' in %s" name path
     let samples =
-        (property root "Samples").EnumerateArray()
-        |> Seq.map (fun sample ->
+        arr root "Samples"
+        |> List.map (fun sample ->
             let checkpoint = property sample "Checkpoint"
             let checkpoint: App.EngineMeasurement.Checkpoint =
                 { Display = text checkpoint "Display"
@@ -47,14 +67,14 @@ let private parseInteractiveResult (path: string) : App.EngineMeasurement.RunRes
                   MinorCollections = integer sample "MinorCollections"
                   FullCollections = integer sample "FullCollections"
                   Buckets =
-                      (property sample "Buckets").EnumerateArray()
-                      |> Seq.map (fun b ->
+                      arr sample "Buckets"
+                      |> List.map (fun b ->
                           ({ Name = text b "Name"; Ms = number b "Ms"; Count = integer b "Count"; Bytes = integer b "Bytes" }
                            : App.EngineAttribution.Bucket))
-                      |> Seq.toArray
+                      |> List.toArray
                   Checkpoint = checkpoint }
             item)
-        |> Seq.toArray
+        |> List.toArray
     { Scenario = text root "Scenario"; Samples = samples; Diagnostics = strings root "Diagnostics" }
 
 let private runInteractiveWorker (scenarioName: string) (outputFile: string) =
@@ -72,7 +92,45 @@ let private runInteractiveWorker (scenarioName: string) (outputFile: string) =
         let file = System.IO.Path.GetFullPath outputFile
         System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName file) |> ignore
         let staging = file + "." + System.Guid.NewGuid().ToString("N") + ".tmp"
-        let json = System.Text.Json.JsonSerializer.Serialize result
+        let json =
+            let jStr s = Rbt.Stdlib.Json.String s
+            let jNum n = Rbt.Stdlib.Json.Number n
+            let jInt64 n = Rbt.Stdlib.Json.Number (float n)
+            let jStrings xs = Rbt.Stdlib.Json.Array [ for s in xs -> jStr s ]
+            Rbt.Stdlib.Json.stringify (
+                Rbt.Stdlib.Json.Object [
+                    "Scenario", jStr result.Scenario
+                    "Samples", Rbt.Stdlib.Json.Array [
+                        for sample in result.Samples ->
+                            Rbt.Stdlib.Json.Object [
+                                "Phase", jStr sample.Phase
+                                "ElapsedMs", jNum sample.ElapsedMs
+                                "ParentManagedAllocatedBytes", jInt64 sample.ParentManagedAllocatedBytes
+                                "ChildManagedAllocatedBytes", jInt64 sample.ChildManagedAllocatedBytes
+                                "MinorCollections", jInt64 sample.MinorCollections
+                                "FullCollections", jInt64 sample.FullCollections
+                                "Buckets", Rbt.Stdlib.Json.Array [
+                                    for b in sample.Buckets ->
+                                        Rbt.Stdlib.Json.Object [
+                                            "Name", jStr b.Name
+                                            "Ms", jNum b.Ms
+                                            "Count", jInt64 b.Count
+                                            "Bytes", jInt64 b.Bytes
+                                        ]
+                                ]
+                                "Checkpoint", Rbt.Stdlib.Json.Object [
+                                    "Display", jStr sample.Checkpoint.Display
+                                    "Pixels", jStr sample.Checkpoint.Pixels
+                                    "Title", jStr sample.Checkpoint.Title
+                                    "ContentWidth", jNum sample.Checkpoint.ContentWidth
+                                    "ContentHeight", jNum sample.Checkpoint.ContentHeight
+                                    "Background", jStr sample.Checkpoint.Background
+                                    "ShellEffects", jStrings sample.Checkpoint.ShellEffects
+                                ]
+                            ]
+                    ]
+                    "Diagnostics", jStrings result.Diagnostics
+                ])
         if System.Text.Encoding.UTF8.GetByteCount json > 16 * 1024 * 1024 then
             failwithf "Interactive worker result exceeds 16 MiB: %s" scenarioName
         try

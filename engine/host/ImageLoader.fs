@@ -279,14 +279,50 @@ let loadImage url =
 /// Used so an <img src="*.svg"> derives its auto dimension from the SVG's aspect
 /// ratio (the raster bitmap cache knows nothing about SVGs).
 let private svgIntrinsicSize (svgText: string) : (int * int) option =
-    let rx pat input =
-        let m = System.Text.RegularExpressions.Regex.Match(input, pat, System.Text.RegularExpressions.RegexOptions.IgnoreCase)
-        if m.Success then Some m.Groups.[1].Value else None
-    match rx "<svg\\b([^>]*)>" svgText with
+    let isWs (c: char) = c = ' ' || c = '\t' || c = '\r' || c = '\n' || c = '\f'
+    let isWordChar (c: char) = System.Char.IsLetterOrDigit(c) || c = '_'
+    let rec findSvgTag (pos: int) =
+        let idx = svgText.IndexOf("<svg", pos, System.StringComparison.OrdinalIgnoreCase)
+        if idx < 0 then None
+        else
+            let after = idx + 4
+            if after >= svgText.Length || not (isWordChar svgText.[after]) then
+                let closeIdx = svgText.IndexOf('>', after)
+                if closeIdx >= after then Some (svgText.Substring(after, closeIdx - after)) else None
+            else
+                findSvgTag after
+    let tryAttr (attrStr: string) (name: string) : string option =
+        let mutable pos = 0
+        let mutable found = None
+        while found.IsNone && pos < attrStr.Length do
+            let idx = attrStr.IndexOf(name, pos, System.StringComparison.OrdinalIgnoreCase)
+            if idx < 0 then
+                pos <- attrStr.Length
+            else
+                let leftOk = idx = 0 || isWs attrStr.[idx - 1]
+                let mutable p = idx + name.Length
+                while p < attrStr.Length && isWs attrStr.[p] do p <- p + 1
+                if leftOk && p < attrStr.Length && attrStr.[p] = '=' then
+                    p <- p + 1
+                    while p < attrStr.Length && isWs attrStr.[p] do p <- p + 1
+                    if p < attrStr.Length && (attrStr.[p] = '"' || attrStr.[p] = '\'') then
+                        let q = attrStr.[p]
+                        let vStart = p + 1
+                        let vEnd = attrStr.IndexOf(q, vStart)
+                        if vEnd >= vStart then
+                            found <- Some (attrStr.Substring(vStart, vEnd - vStart))
+                        else
+                            pos <- attrStr.Length
+                    else
+                        pos <- idx + name.Length
+                else
+                    pos <- idx + name.Length
+        found
+    match findSvgTag 0 with
     | None -> None
     | Some attrStr ->
         let px name =
-            rx (name + "\\s*=\\s*[\"']([^\"']*)[\"']") attrStr
+            tryAttr attrStr name
             |> Option.bind (fun v ->
                 match System.Double.TryParse(v.Trim().Replace("px", "")) with
                 | true, n when n > 0.0 -> Some n
@@ -294,7 +330,7 @@ let private svgIntrinsicSize (svgText: string) : (int * int) option =
         match px "width", px "height" with
         | Some w, Some h -> Some (int (round w), int (round h))
         | _ ->
-            rx "viewBox\\s*=\\s*[\"']([^\"']*)[\"']" attrStr
+            tryAttr attrStr "viewBox"
             |> Option.bind Browser.Svg.parseViewBox
             |> Option.bind (fun vb ->
                 if vb.Width > 0.0 && vb.Height > 0.0 then Some (int (round vb.Width), int (round vb.Height)) else None)

@@ -3965,9 +3965,15 @@ let run (argv: string array) longWasmTest coldWasm =
                 // replace the verified media frame before the recorder sees it.
                 heldCapture <- ValueSome commands
                 let commit = contentCommit
-                let reply = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes {|
-                    frame = index; ptsUs = frame.PtsUs; fpsNum = frame.FpsNum; fpsDen = frame.FpsDen; commit = commit
-                |}
+                let reply =
+                    Rbt.Stdlib.Json.toUtf8 (
+                        Rbt.Stdlib.Json.Object [
+                            "frame", Rbt.Stdlib.Json.Number (float index)
+                            "ptsUs", Rbt.Stdlib.Json.Number (float frame.PtsUs)
+                            "fpsNum", Rbt.Stdlib.Json.Number (float frame.FpsNum)
+                            "fpsDen", Rbt.Stdlib.Json.Number (float frame.FpsDen)
+                            "commit", Rbt.Stdlib.Json.Number (float commit)
+                        ])
                 // The Wayland adapter runs this timer only after raster and commit.
                 // The recorder additionally fences on the compositor's ordinal,
                 // because the FIFO response and Wayland request use different fds.
@@ -4076,16 +4082,47 @@ let run (argv: string array) longWasmTest coldWasm =
             when frame.Root.Size.W = float state.Width && frame.Root.Size.H = float state.Height ->
             let tab = getActiveTab state
             let maxY = max 0.0 (tab.ContentHeight * state.ZoomLevel - content.Height)
-            Some (System.Text.Json.JsonSerializer.SerializeToUtf8Bytes {|
-                tabStrip = chrome.tabStrip
-                newTab = chrome.newTab
-                tabs = chrome.tabs
-                toolbar = chrome.toolbar
-                content = {| x = content.X; y = content.Y; width = content.Width; height = content.Height |}
-                scroll = {| y = max 0.0 (min maxY (tab.ContentScrollY.Peek())); maxY = maxY |}
-                loading = state.Chrome.IsLoading.Peek()
-                frameReady = tab.VmFrameReady || tab.PdfViewer.IsSome
-            |})
+            let jsonRect (r: {| x: float; y: float; width: float; height: float |}) =
+                Rbt.Stdlib.Json.Object [
+                    "x", Rbt.Stdlib.Json.Number r.x
+                    "y", Rbt.Stdlib.Json.Number r.y
+                    "width", Rbt.Stdlib.Json.Number r.width
+                    "height", Rbt.Stdlib.Json.Number r.height
+                ]
+            Some (Rbt.Stdlib.Json.toUtf8 (
+                Rbt.Stdlib.Json.Object [
+                    "tabStrip", jsonRect chrome.tabStrip
+                    "newTab", jsonRect chrome.newTab
+                    "tabs", Rbt.Stdlib.Json.Array [
+                        for t in chrome.tabs ->
+                            Rbt.Stdlib.Json.Object [
+                                "id", Rbt.Stdlib.Json.Number (float t.id)
+                                "active", Rbt.Stdlib.Json.Bool t.active
+                                "select", jsonRect t.select
+                                "close", jsonRect t.close
+                            ]
+                    ]
+                    "toolbar", Rbt.Stdlib.Json.Object [
+                        "back", jsonRect chrome.toolbar.back
+                        "forward", jsonRect chrome.toolbar.forward
+                        "reload", jsonRect chrome.toolbar.reload
+                        "address", jsonRect chrome.toolbar.address
+                        "bookmark", jsonRect chrome.toolbar.bookmark
+                        "settings", jsonRect chrome.toolbar.settings
+                    ]
+                    "content", Rbt.Stdlib.Json.Object [
+                        "x", Rbt.Stdlib.Json.Number content.X
+                        "y", Rbt.Stdlib.Json.Number content.Y
+                        "width", Rbt.Stdlib.Json.Number content.Width
+                        "height", Rbt.Stdlib.Json.Number content.Height
+                    ]
+                    "scroll", Rbt.Stdlib.Json.Object [
+                        "y", Rbt.Stdlib.Json.Number (max 0.0 (min maxY (tab.ContentScrollY.Peek())))
+                        "maxY", Rbt.Stdlib.Json.Number maxY
+                    ]
+                    "loading", Rbt.Stdlib.Json.Bool (state.Chrome.IsLoading.Peek())
+                    "frameReady", Rbt.Stdlib.Json.Bool (tab.VmFrameReady || tab.PdfViewer.IsSome)
+                ]))
         | _ -> None)
     controlServer.ClickHandler <- Some (fun (x, y) ->
         clickContentAtAsync state x y)

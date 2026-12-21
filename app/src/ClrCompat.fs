@@ -9,7 +9,7 @@ open System.Diagnostics
 open System.IO
 open System.Security.Cryptography
 open System.Text
-open System.Text.Json
+open Rbt.Stdlib
 open Rbt.Renderer
 
 type private RecordedEntry =
@@ -70,22 +70,17 @@ type private SeedArchive(seedDir: string option) =
         let dataPath = Path.Combine(dir, hash + ".data")
         if not (File.Exists metaPath && File.Exists dataPath) then None
         else
-            try
-                use doc = JsonDocument.Parse(File.ReadAllText metaPath)
-                let root = doc.RootElement
+            match Json.parse (File.ReadAllText metaPath) with
+            | Ok root ->
                 let getStr (name: string) =
-                    let mutable prop = Unchecked.defaultof<JsonElement>
-                    if root.TryGetProperty(name, &prop) && prop.ValueKind = JsonValueKind.String then Some (prop.GetString())
-                    else None
+                    Json.tryProp name root |> Option.bind Json.tryString
                 let status =
-                    let mutable prop = Unchecked.defaultof<JsonElement>
-                    if root.TryGetProperty("StatusCode", &prop) && prop.ValueKind = JsonValueKind.Number then prop.GetInt32()
-                    else 200
+                    Json.tryProp "StatusCode" root |> Option.bind Json.tryInt |> Option.defaultValue 200
                 let effective = getStr "EffectiveUrl" |> Option.defaultValue lookupUrl
                 let ct = getStr "ContentType"
                 let bytes = File.ReadAllBytes dataPath
                 Some { Url = lookupUrl; EffectiveUrl = effective; StatusCode = status; ContentType = ct; Bytes = bytes }
-            with _ -> None
+            | Error _ -> None
 
     member _.TryLookup(url: string) : RecordedEntry option =
         match cache.TryGetValue url with
@@ -483,25 +478,21 @@ let private readCaptureUrl (recordingDir: string) : string option =
     if not (File.Exists capPath) then None
     else
         try
-            use doc = JsonDocument.Parse(File.ReadAllText capPath)
-            let mutable prop = Unchecked.defaultof<JsonElement>
-            if doc.RootElement.TryGetProperty("url", &prop) && prop.ValueKind = JsonValueKind.String then
-                Some (prop.GetString())
-            else None
+            match Json.parse (File.ReadAllText capPath) with
+            | Ok root -> Json.tryProp "url" root |> Option.bind Json.tryString
+            | Error _ -> None
         with _ -> None
 
 let private readBrowserJsonDiff (path: string) : float option =
     if not (File.Exists path) then None
     else
         try
-            use doc = JsonDocument.Parse(File.ReadAllText path)
-            let mutable dp = Unchecked.defaultof<JsonElement>
-            let mutable init = Unchecked.defaultof<JsonElement>
-            if doc.RootElement.TryGetProperty("diff_pct", &dp)
-               && dp.TryGetProperty("initial", &init)
-               && init.ValueKind = JsonValueKind.Number then
-                Some (init.GetDouble())
-            else None
+            match Json.parse (File.ReadAllText path) with
+            | Ok root ->
+                Json.tryProp "diff_pct" root
+                |> Option.bind (Json.tryProp "initial")
+                |> Option.bind Json.tryFloat
+            | Error _ -> None
         with _ -> None
 
 let private loadInitialDocument (archive: SeedArchive) (url: string) (htmlOverridePath: string option) : string * string =
@@ -711,29 +702,38 @@ let runCompat (args: string list) : int =
                             (fmtPct clrVsChrome) (fmtPct browseVsChrome) (fmtPct clrVsBrowse)
                             m.CssRules m.DrawOps m.CacheHits m.CacheMisses
                         okCount <- okCount + 1
+                        let optFloat = function Some v -> Json.Number v | None -> Json.Null
                         let jsonObj =
-                            {| site = site
-                               width = w
-                               height = h
-                               status = "ok"
-                               total_ms = Math.Round(m.TotalMs, 2)
-                               parse_ms = Math.Round(m.ParseMs, 2)
-                               layout_paint_ms = Math.Round(m.LayoutPaintMs, 2)
-                               raster_ms = Math.Round(m.RasterMs, 2)
-                               clr_vs_chrome_pct = clrVsChrome |> Option.toNullable
-                               browse_vs_chrome_pct = browseVsChrome |> Option.toNullable
-                               clr_vs_browse_pct = clrVsBrowse |> Option.toNullable
-                               css_rules = m.CssRules
-                               draw_ops = m.DrawOps
-                               cache_hits = m.CacheHits
-                               cache_misses = m.CacheMisses
-                               out_png = clrPngPath |}
-                        jsonLines.Add(JsonSerializer.Serialize jsonObj)
+                            Json.Object [
+                                "site", Json.String site
+                                "width", Json.Number (float w)
+                                "height", Json.Number (float h)
+                                "status", Json.String "ok"
+                                "total_ms", Json.Number (Math.Round(m.TotalMs, 2))
+                                "parse_ms", Json.Number (Math.Round(m.ParseMs, 2))
+                                "layout_paint_ms", Json.Number (Math.Round(m.LayoutPaintMs, 2))
+                                "raster_ms", Json.Number (Math.Round(m.RasterMs, 2))
+                                "clr_vs_chrome_pct", optFloat clrVsChrome
+                                "browse_vs_chrome_pct", optFloat browseVsChrome
+                                "clr_vs_browse_pct", optFloat clrVsBrowse
+                                "css_rules", Json.Number (float m.CssRules)
+                                "draw_ops", Json.Number (float m.DrawOps)
+                                "cache_hits", Json.Number (float m.CacheHits)
+                                "cache_misses", Json.Number (float m.CacheMisses)
+                                "out_png", Json.String clrPngPath
+                            ]
+                        jsonLines.Add(Json.stringify jsonObj)
                     with ex ->
                         errCount <- errCount + 1
                         eprintfn "[clr-compat] %s (%d): ERROR %s" site w ex.Message
-                        let jsonObj = {| site = site; width = w; status = "error"; error = ex.Message |}
-                        jsonLines.Add(JsonSerializer.Serialize jsonObj)
+                        let jsonObj =
+                            Json.Object [
+                                "site", Json.String site
+                                "width", Json.Number (float w)
+                                "status", Json.String "error"
+                                "error", Json.String ex.Message
+                            ]
+                        jsonLines.Add(Json.stringify jsonObj)
 
         printfn "%s" (String.replicate 108 "-")
         printfn "[clr-compat] rendered %d job(s) (%d error(s)) in %.2fs -> %s"

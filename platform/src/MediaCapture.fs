@@ -7,7 +7,6 @@
 module Platform.MediaCapture
 
 open System
-open System.Buffers.Binary
 open System.Diagnostics
 open System.IO
 open System.Runtime.InteropServices
@@ -86,8 +85,8 @@ let private tryQueryV4l2Device (path: string) : MediaDeviceInfo option =
             else
                 let driver = readCString cap 0 16
                 let card = readCString cap 16 32
-                let caps = BinaryPrimitives.ReadUInt32LittleEndian(cap.AsSpan(84, 4))
-                let devCaps = BinaryPrimitives.ReadUInt32LittleEndian(cap.AsSpan(88, 4))
+                let caps = Rbt.Stdlib.BitConverter.ReadUInt32LittleEndian(cap, 84)
+                let devCaps = Rbt.Stdlib.BitConverter.ReadUInt32LittleEndian(cap, 88)
                 let effectiveCaps =
                     if (caps &&& V4L2_CAP_DEVICE_CAPS) <> 0u then devCaps else caps
                 if (effectiveCaps &&& V4L2_CAP_VIDEO_CAPTURE) = 0u then None
@@ -243,11 +242,11 @@ type V4l2CameraCapture(devicePath: string, width: int, height: int) =
                 else
                     // struct v4l2_format = 208 bytes; type @ 0; fmt.pix @ 8
                     let fmt = Array.zeroCreate<byte> 208
-                    BinaryPrimitives.WriteUInt32LittleEndian(fmt.AsSpan(0, 4), V4L2_BUF_TYPE_VIDEO_CAPTURE)
-                    BinaryPrimitives.WriteUInt32LittleEndian(fmt.AsSpan(8, 4), uint32 width)
-                    BinaryPrimitives.WriteUInt32LittleEndian(fmt.AsSpan(12, 4), uint32 height)
-                    BinaryPrimitives.WriteUInt32LittleEndian(fmt.AsSpan(16, 4), V4L2_PIX_FMT_YUYV)
-                    BinaryPrimitives.WriteUInt32LittleEndian(fmt.AsSpan(20, 4), V4L2_FIELD_NONE)
+                    Rbt.Stdlib.BitConverter.WriteUInt32LittleEndian(fmt, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                    Rbt.Stdlib.BitConverter.WriteUInt32LittleEndian(fmt, 8, uint32 width)
+                    Rbt.Stdlib.BitConverter.WriteUInt32LittleEndian(fmt, 12, uint32 height)
+                    Rbt.Stdlib.BitConverter.WriteUInt32LittleEndian(fmt, 16, V4L2_PIX_FMT_YUYV)
+                    Rbt.Stdlib.BitConverter.WriteUInt32LittleEndian(fmt, 20, V4L2_FIELD_NONE)
 
                     let pin = GCHandle.Alloc(fmt, GCHandleType.Pinned)
                     let rc =
@@ -259,10 +258,10 @@ type V4l2CameraCapture(devicePath: string, width: int, height: int) =
                         Libc.close_fd(opened) |> ignore
                         Error (sprintf "VIDIOC_S_FMT failed on %s (errno=%d)" devicePath err)
                     else
-                        let w = int (BinaryPrimitives.ReadUInt32LittleEndian(fmt.AsSpan(8, 4)))
-                        let h = int (BinaryPrimitives.ReadUInt32LittleEndian(fmt.AsSpan(12, 4)))
-                        let pixFmt = BinaryPrimitives.ReadUInt32LittleEndian(fmt.AsSpan(16, 4))
-                        let sizeImg = int (BinaryPrimitives.ReadUInt32LittleEndian(fmt.AsSpan(28, 4)))
+                        let w = int (Rbt.Stdlib.BitConverter.ReadUInt32LittleEndian(fmt, 8))
+                        let h = int (Rbt.Stdlib.BitConverter.ReadUInt32LittleEndian(fmt, 12))
+                        let pixFmt = Rbt.Stdlib.BitConverter.ReadUInt32LittleEndian(fmt, 16)
+                        let sizeImg = int (Rbt.Stdlib.BitConverter.ReadUInt32LittleEndian(fmt, 28))
                         if pixFmt <> V4L2_PIX_FMT_YUYV || w <= 0 || h <= 0 then
                             Libc.close_fd(opened) |> ignore
                             Error (sprintf "Device %s negotiated unsupported pixel format 0x%08X" devicePath pixFmt)

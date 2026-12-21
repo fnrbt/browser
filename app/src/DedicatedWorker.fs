@@ -3,7 +3,6 @@
 module App.DedicatedWorker
 
 open System
-open System.Buffers.Binary
 open System.Collections.Concurrent
 open System.Collections.Generic
 open System.IO
@@ -927,7 +926,7 @@ let run (endpoint: string) (session: string) =
                         max 0.0 (double (Diagnostics.Stopwatch.GetTimestamp() - workerStartTimestamp) * 1000.0 / double Diagnostics.Stopwatch.Frequency)
                     if count = 8L then
                         let buf = Array.zeroCreate<byte> 8
-                        BinaryPrimitives.WriteDoubleLittleEndian(buf.AsSpan(), elapsedMs)
+                        Rbt.Stdlib.BitConverter.WriteInt64LittleEndian(buf, 0, System.BitConverter.DoubleToInt64Bits elapsedMs)
                         pin buf (fun p -> int64 (App.BrowserWasm.copyNativeToTypedArray (int32 view) p 8))
                     else
                         let elapsedUs = int64 (elapsedMs * 1000.0)
@@ -956,7 +955,7 @@ let run (endpoint: string) (session: string) =
                         1L
                 | 17L when count = 8L ->
                     let buf = Array.zeroCreate<byte> 8
-                    BinaryPrimitives.WriteDoubleLittleEndian(buf.AsSpan(), workerTimeOriginMs)
+                    Rbt.Stdlib.BitConverter.WriteInt64LittleEndian(buf, 0, System.BitConverter.DoubleToInt64Bits workerTimeOriginMs)
                     pin buf (fun p -> int64 (App.BrowserWasm.copyNativeToTypedArray (int32 view) p 8))
                 | _ -> 0L
             with :? IOException -> closed <- true; 0L

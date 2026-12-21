@@ -2,7 +2,6 @@
 module App.EngineProcessTransport
 
 open System
-open System.Buffers.Binary
 open System.IO
 open System.IO.MemoryMappedFiles
 open System.IO.Pipes
@@ -116,24 +115,24 @@ type Message =
 let private validKind (kind: int) = kind >= 1 && kind <= 5
 
 let private encodeHeader (session: Guid) (message: Message) (hasFds: bool) (header: byte[]) =
-    BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0, 4), Magic)
-    BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(4, 4), 1)
+    Rbt.Stdlib.BitConverter.WriteUInt32LittleEndian(header, 0, Magic)
+    Rbt.Stdlib.BitConverter.WriteInt32LittleEndian(header, 4, 1)
     if not (session.TryWriteBytes(header.AsSpan(8, 16))) then
         invalidOp "Could not encode transport session"
     let kindField = int message.Kind ||| (if hasFds then KindHasFdsFlag else 0)
-    BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(24, 4), kindField)
-    BinaryPrimitives.WriteInt64LittleEndian(header.AsSpan(28, 8), message.RequestId)
-    BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(36, 4), message.Payload.Length)
+    Rbt.Stdlib.BitConverter.WriteInt32LittleEndian(header, 24, kindField)
+    Rbt.Stdlib.BitConverter.WriteInt64LittleEndian(header, 28, message.RequestId)
+    Rbt.Stdlib.BitConverter.WriteInt32LittleEndian(header, 36, message.Payload.Length)
 
 let private decodeHeader (session: Guid) (header: byte[]) =
-    let magic = BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan<byte>(header, 0, 4))
-    let version = BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan<byte>(header, 4, 4))
+    let magic = Rbt.Stdlib.BitConverter.ReadUInt32LittleEndian(header, 0)
+    let version = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(header, 4)
     let receivedSession = Guid(ReadOnlySpan<byte>(header, 8, 16))
-    let rawKind = BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan<byte>(header, 24, 4))
+    let rawKind = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(header, 24)
     let hasFds = (rawKind &&& KindHasFdsFlag) <> 0
     let kind = rawKind &&& ~~~KindHasFdsFlag
-    let requestId = BinaryPrimitives.ReadInt64LittleEndian(ReadOnlySpan<byte>(header, 28, 8))
-    let length = BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan<byte>(header, 36, 4))
+    let requestId = Rbt.Stdlib.BitConverter.ReadInt64LittleEndian(header, 28)
+    let length = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(header, 36)
     if magic <> Magic || version <> 1 || receivedSession <> session ||
        not (validKind kind) || requestId <= 0L || length < 0 || length > MaxPayloadBytes then
         raise (InvalidDataException("Invalid transport header"))
@@ -207,7 +206,7 @@ type Connection(stream: Stream, session: Guid) =
                     let sock = socketOpt.Value
                     let countBuf = Array.zeroCreate<byte> 4
                     let arr = fds.Value
-                    BinaryPrimitives.WriteInt32LittleEndian(countBuf.AsSpan(), arr.Length)
+                    Rbt.Stdlib.BitConverter.WriteInt32LittleEndian(countBuf, 0, arr.Length)
                     let sent = LinuxIpc.sendMsgWithFds (int sock.Handle) (ReadOnlySpan<byte>(countBuf)) (ReadOnlySpan<int>(arr))
                     if sent <= 0 then
                         raise (IOException("Failed to send transport file descriptors"))
@@ -226,7 +225,7 @@ type Connection(stream: Stream, session: Guid) =
                 raise (InvalidDataException("Unexpected EOF receiving transport file descriptors"))
             if bytesRead < 4 then
                 readExact countBuf bytesRead (4 - bytesRead) false |> ignore
-            let fdCount = BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan<byte>(countBuf))
+            let fdCount = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(countBuf, 0)
             if fdCount <= 0 || fdCount <> fdsRead then
                 raise (InvalidDataException("Mismatched transport file descriptor count"))
             fdsOut.[0 .. fdsRead - 1]

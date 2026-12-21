@@ -55,18 +55,52 @@ let private resolveUrls (baseUrl: string) (node: Browser.MutableDom.DomNode) =
         | _ -> ()
     walk node
 
+let private isCssWs (c: char) = c = ' ' || c = '\t' || c = '\r' || c = '\n' || c = '\f'
+
 /// Resolve relative url() references in CSS text against a base URL
 let private resolveCssUrls (cssBaseUrl: string) (cssText: string) : string =
     if cssBaseUrl = "" then cssText
     else
-        let re = System.Text.RegularExpressions.Regex("""url\(\s*["']?([^"')]+)["']?\s*\)""")
-        re.Replace(cssText, fun m ->
-            let url = m.Groups.[1].Value.Trim()
-            if Browser.UrlService.isAbsoluteUrl url || url.StartsWith("data:") then
-                m.Value
+        let sb = System.Text.StringBuilder(cssText.Length)
+        let mutable pos = 0
+        while pos < cssText.Length do
+            let idx = cssText.IndexOf("url(", pos, System.StringComparison.Ordinal)
+            if idx < 0 then
+                sb.Append(cssText, pos, cssText.Length - pos) |> ignore
+                pos <- cssText.Length
             else
-                let resolved = Browser.UrlService.resolve cssBaseUrl url
-                sprintf "url(\"%s\")" resolved)
+                sb.Append(cssText, pos, idx - pos) |> ignore
+                let mutable p = idx + 4
+                while p < cssText.Length && isCssWs cssText.[p] do p <- p + 1
+                let mutable quote = '\000'
+                if p < cssText.Length && (cssText.[p] = '"' || cssText.[p] = '\'') then
+                    quote <- cssText.[p]
+                    p <- p + 1
+                let uStart = p
+                let mutable ok = true
+                while p < cssText.Length && ok do
+                    let ch = cssText.[p]
+                    if quote <> '\000' then
+                        if ch = quote then ok <- false
+                        else p <- p + 1
+                    elif ch = ')' || ch = '"' || ch = '\'' then ok <- false
+                    else p <- p + 1
+                let uEnd = p
+                let url = cssText.Substring(uStart, uEnd - uStart).Trim()
+                if quote <> '\000' && p < cssText.Length && cssText.[p] = quote then p <- p + 1
+                while p < cssText.Length && isCssWs cssText.[p] do p <- p + 1
+                if url <> "" && p < cssText.Length && cssText.[p] = ')' then
+                    let fullEnd = p + 1
+                    if Browser.UrlService.isAbsoluteUrl url || url.StartsWith("data:") then
+                        sb.Append(cssText, idx, fullEnd - idx) |> ignore
+                    else
+                        let resolved = Browser.UrlService.resolve cssBaseUrl url
+                        sb.Append("url(\"").Append(resolved).Append("\")") |> ignore
+                    pos <- fullEnd
+                else
+                    sb.Append(cssText, idx, 4) |> ignore
+                    pos <- idx + 4
+        sb.ToString()
 
 /// Convert a file:// URL to a local file path, stripping query strings
 let private toLocalPath (url: string) : string =
@@ -86,30 +120,10 @@ let private toLocalPath (url: string) : string =
 let rec private resolveImports (cssText: string) (baseUrl: string) (depth: int) : string =
     if depth > 3 then cssText
     else
-        let importRe = System.Text.RegularExpressions.Regex("""@import\s+(?:url\(\s*["']?([^"')]+)["']?\s*\)|["']([^"']+)["'])\s*([^;]*);""")
-        let mutable result = cssText
-        let mutable m = importRe.Match(result)
-        while m.Success do
-            let url =
-                let urlValue = m.Groups.[1].Value.Trim()
-                if urlValue <> "" then urlValue else m.Groups.[2].Value.Trim()
-            // @import media query: wrap the inlined sheet in @media <query> {…}
-            // so the existing media-rule evaluation gates it (CSS Cascade §3.1).
-            let importLayer, mediaQuery = Browser.PageResourceService.parseImportPrelude m.Groups.[3].Value
-            let imported =
-                let resolvedUrl =
-                    if Browser.UrlService.isAbsoluteUrl url then url
-                    else Browser.UrlService.resolve baseUrl url
-                let css =
-                    try
-                        let css = Browser.NetworkService.fetchString resolvedUrl
-                        resolveImports css resolvedUrl (depth + 1)
-                    with _ -> ""
-                if css = "" then css
-                else Browser.PageResourceService.wrapImportedCss importLayer mediaQuery css
-            result <- result.Substring(0, m.Index) + imported + result.Substring(m.Index + m.Length)
-            m <- importRe.Match(result, m.Index + imported.Length)
-        result
+        Browser.PageResourceService.inlineCssImports
+            (fun resolvedUrl -> Browser.NetworkService.fetchString resolvedUrl)
+            cssText
+            baseUrl
 
 /// Load external stylesheets referenced by <link rel="stylesheet"> and resolve their URLs
 let private loadExternalCss (baseUrl: string) (dom: Browser.Dom.Node) : string =

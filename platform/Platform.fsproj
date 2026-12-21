@@ -1,7 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RbtImageVersion Condition="'$(RbtImageVersion)' == ''">0.1.6</RbtImageVersion>
-    <RbtTlsVersion Condition="'$(RbtTlsVersion)' == ''">0.2.0</RbtTlsVersion>
     <RbtRendererVersion Condition="'$(RbtRendererVersion)' == ''">0.1.17</RbtRendererVersion>
     <OutputType>Library</OutputType>
     <TargetFramework>net10.0</TargetFramework>
@@ -21,20 +20,18 @@
     <Compile Include="src/WebRtcManager.fs" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="Rbt.Tls" Version="$(RbtTlsVersion)" Condition="'$(RbtTlsProject)' == ''" />
     <ProjectReference Include="$(RbtTlsProject)" Condition="'$(RbtTlsProject)' != ''" />
-    <ProjectReference Include="../rbt-tls/src/Rbt.Tls.fsproj" Condition="'$(RbtTlsProject)' == '' And Exists('../rbt-tls/src/Rbt.Tls.fsproj')" />
-    <ProjectReference Include="../../rbt-tls/src/Rbt.Tls.fsproj" Condition="'$(RbtTlsProject)' == '' And !Exists('../rbt-tls/src/Rbt.Tls.fsproj') And Exists('../../rbt-tls/src/Rbt.Tls.fsproj')" />
-    <PackageReference Include="Rbt.Tls" Version="$(RbtTlsVersion)" Condition="'$(RbtTlsProject)' == '' And !Exists('../rbt-tls/src/Rbt.Tls.fsproj') And !Exists('../../rbt-tls/src/Rbt.Tls.fsproj')" />
+    <PackageReference Include="Rbt.Http" Version="$(RbtHttpVersion)" Condition="'$(RbtHttpProject)' == ''" />
     <ProjectReference Include="$(RbtHttpProject)" Condition="'$(RbtHttpProject)' != ''" />
-    <ProjectReference Include="../rbt-http/src/Rbt.Http.fsproj" Condition="'$(RbtHttpProject)' == '' And Exists('../rbt-http/src/Rbt.Http.fsproj')" />
-    <ProjectReference Include="../../rbt-http/src/Rbt.Http.fsproj" Condition="'$(RbtHttpProject)' == '' And !Exists('../rbt-http/src/Rbt.Http.fsproj') And Exists('../../rbt-http/src/Rbt.Http.fsproj')" />
+    <PackageReference Include="Rbt.WebRtc" Version="$(RbtWebRtcVersion)" Condition="'$(RbtWebRtcProject)' == ''" />
+    <ProjectReference Include="$(RbtWebRtcProject)" Condition="'$(RbtWebRtcProject)' != ''" />
+    <PackageReference Include="Rbt.Stdlib" Version="$(RbtStdlibVersion)" Condition="'$(RbtStdlibProject)' == ''" />
+    <ProjectReference Include="$(RbtStdlibProject)" Condition="'$(RbtStdlibProject)' != ''" />
     <PackageReference Include="Rbt.EventLoop" Version="0.2.0" />
     <PackageReference Include="Rbt.Renderer" Version="$(RbtRendererVersion)" Condition="'$(RbtRendererProject)' == ''" />
     <ProjectReference Include="$(RbtRendererProject)" Condition="'$(RbtRendererProject)' != ''" />
     <PackageReference Include="Rbt.Image" Version="$(RbtImageVersion)" />
-    <ProjectReference Include="../rbt-webrtc/Rbt.WebRtc.fsproj" Condition="'$(RbtWebRtcProject)' == '' And Exists('../rbt-webrtc/Rbt.WebRtc.fsproj')" />
-    <ProjectReference Include="../../rbt-webrtc/Rbt.WebRtc.fsproj" Condition="'$(RbtWebRtcProject)' == '' And !Exists('../rbt-webrtc/Rbt.WebRtc.fsproj')" />
-    <ProjectReference Include="$(RbtWebRtcProject)" Condition="'$(RbtWebRtcProject)' != ''" />
   </ItemGroup>
   <!-- Engine-only consumers can still build without the native media toolchain.
        Ship the worker with the app, including when publishing via ProjectReference. -->

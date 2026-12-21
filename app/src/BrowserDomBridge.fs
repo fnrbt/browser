@@ -509,17 +509,45 @@ let private traceFetchResponseSummary (id: int) (status: int) (message: string) 
                 System.Buffer.BlockCopy(segment.Array, segment.Offset, bytes, offset, count)
                 offset <- offset + count
         let text = System.Text.Encoding.UTF8.GetString(bytes, 0, offset)
-        let countKey key =
-            System.Text.RegularExpressions.Regex.Matches(text, "\"" + System.Text.RegularExpressions.Regex.Escape(key) + "\"").Count
-        let stringField key =
-            let m =
-                System.Text.RegularExpressions.Regex.Match(
-                    text,
-                    "\"" + System.Text.RegularExpressions.Regex.Escape(key) + "\"\\s*:\\s*\"([^\"]{0,240})\"")
-            if m.Success then m.Groups.[1].Value else ""
+        let countKey (key: string) =
+            let needle = "\"" + key + "\""
+            let mutable count = 0
+            let mutable pos = 0
+            while pos < text.Length do
+                let idx = text.IndexOf(needle, pos, System.StringComparison.Ordinal)
+                if idx < 0 then pos <- text.Length
+                else
+                    count <- count + 1
+                    pos <- idx + needle.Length
+            count
+        let stringField (key: string) =
+            let needle = "\"" + key + "\""
+            let mutable pos = 0
+            let mutable found = ""
+            let mutable doneSearch = false
+            while not doneSearch && pos < text.Length do
+                let idx = text.IndexOf(needle, pos, System.StringComparison.Ordinal)
+                if idx < 0 then doneSearch <- true
+                else
+                    let mutable p = idx + needle.Length
+                    while p < text.Length && System.Char.IsWhiteSpace text.[p] do p <- p + 1
+                    if p < text.Length && text.[p] = ':' then
+                        p <- p + 1
+                        while p < text.Length && System.Char.IsWhiteSpace text.[p] do p <- p + 1
+                        if p < text.Length && text.[p] = '"' then
+                            let vStart = p + 1
+                            let vEnd = text.IndexOf('"', vStart)
+                            if vEnd >= vStart && vEnd - vStart <= 240 then
+                                found <- text.Substring(vStart, vEnd - vStart)
+                                doneSearch <- true
+                    pos <- idx + needle.Length
+            found
         let requestTarget =
-            let m = System.Text.RegularExpressions.Regex.Match(message, "BRHTTP2\\n\\d+\\n[A-Z]+(\\d+)\\n([^\\n]+)")
-            if m.Success then m.Groups.[2].Value else ""
+            let idx = message.IndexOf("BRHTTP2\n", System.StringComparison.Ordinal)
+            if idx < 0 then ""
+            else
+                let lines = message.Substring(idx).Split('\n')
+                if lines.Length >= 4 then lines.[3] else ""
         eprintfn
             "[fetch-response] id=%d status=%d bytes=%d sampled=%d target=%s ct=%A playability=%s reason=%s streamingData=%d formats=%d adaptiveFormats=%d hls=%d dash=%d mediaUrls=%d title=%s"
             id
@@ -1639,20 +1667,22 @@ let private parseIceServers (chainId: int) : string list =
     let json = takeUtf8ChainString chainId
     if System.String.IsNullOrWhiteSpace(json) then []
     else
-        try
-            let doc = System.Text.Json.JsonDocument.Parse(json)
-            [for el in doc.RootElement.EnumerateArray() do
-                if el.ValueKind = System.Text.Json.JsonValueKind.String then
-                    yield el.GetString()
-                elif el.ValueKind = System.Text.Json.JsonValueKind.Object then
-                    let mutable urls = Unchecked.defaultof<System.Text.Json.JsonElement>
-                    if el.TryGetProperty("urls", &urls) then
-                        if urls.ValueKind = System.Text.Json.JsonValueKind.String then
-                            yield urls.GetString()
-                        elif urls.ValueKind = System.Text.Json.JsonValueKind.Array then
-                            for u in urls.EnumerateArray() do
-                                yield u.GetString() ]
-        with _ -> []
+        match Rbt.Stdlib.Json.parse json with
+        | Ok (Rbt.Stdlib.Json.Array items) ->
+            [ for el in items do
+                match el with
+                | Rbt.Stdlib.Json.String s -> yield s
+                | Rbt.Stdlib.Json.Object _ ->
+                    match Rbt.Stdlib.Json.tryProp "urls" el with
+                    | Some (Rbt.Stdlib.Json.String s) -> yield s
+                    | Some (Rbt.Stdlib.Json.Array arr) ->
+                        for u in arr do
+                            match u with
+                            | Rbt.Stdlib.Json.String s -> yield s
+                            | _ -> ()
+                    | _ -> ()
+                | _ -> () ]
+        | _ -> []
 
 let private rtcCreatePeerConnection (iceServersChainId: int) : int =
     let servers = parseIceServers iceServersChainId

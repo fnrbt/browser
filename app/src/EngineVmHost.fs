@@ -4,7 +4,6 @@
 module App.EngineVmHost
 
 open System
-open System.Buffers.Binary
 open System.Collections.Generic
 open System.IO
 open System.Threading
@@ -372,7 +371,7 @@ let private closeFds (fds: int[]) =
 
 let private encodeStringPayload (text: string) =
     let bytes = Array.zeroCreate<byte> (4 + text.Length * 2)
-    BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(0, 4), text.Length)
+    Rbt.Stdlib.BitConverter.WriteInt32LittleEndian(bytes, 0, text.Length)
     for i = 0 to text.Length - 1 do
         let u = int text.[i]
         bytes.[4 + i * 2] <- byte (u &&& 255)
@@ -529,7 +528,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
                 Buffer.BlockCopy(err, 0, p, 1, err.Length)
                 { Payload = p; Body = None }
             else
-                let id = BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan<byte>(bytes, 2, 4))
+                let id = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(bytes, 2)
                 let chOpt =
                     lock localWorkersGate (fun () ->
                         match localWorkers.TryGetValue id with
@@ -590,7 +589,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
             let payload = Array.zeroCreate<byte> (6 + body.Length)
             payload.[0] <- 9uy
             payload.[1] <- kind
-            BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(2, 4), id)
+            Rbt.Stdlib.BitConverter.WriteInt32LittleEndian(payload, 2, id)
             if body.Length > 0 then Buffer.BlockCopy(body, 0, payload, 6, body.Length)
             { Payload = payload; Body = None }
     member _.ValidateResourceBytes(length: int64) =
@@ -1278,25 +1277,19 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             if inputLen < 0 || inputLen > Wire.MaxDecompressOutputBytes then failwith "Invalid decompress input length"
             let input = Array.zeroCreate<byte> inputLen
             for i in 0 .. inputLen - 1 do input.[i] <- byte (reader.Byte())
-            use src = new System.IO.MemoryStream(input, false)
-            use stream : System.IO.Stream =
+            let decompressed =
                 match format.Trim().ToLowerInvariant() with
-                | "gzip" -> new System.IO.Compression.GZipStream(src, System.IO.Compression.CompressionMode.Decompress) :> System.IO.Stream
-                | "deflate" -> new System.IO.Compression.ZLibStream(src, System.IO.Compression.CompressionMode.Decompress) :> System.IO.Stream
-                | "deflate-raw" -> new System.IO.Compression.DeflateStream(src, System.IO.Compression.CompressionMode.Decompress) :> System.IO.Stream
+                | "gzip" -> Rbt.Stdlib.Compression.inflateGzip Wire.MaxDecompressOutputBytes input
+                | "deflate" -> Rbt.Stdlib.Compression.inflateZlib Wire.MaxDecompressOutputBytes input
+                | "deflate-raw" -> Rbt.Stdlib.Compression.inflateDeflate Wire.MaxDecompressOutputBytes input
+                | "br" | "brotli" -> Rbt.Stdlib.Compression.decompressBrotli Wire.MaxDecompressOutputBytes input
                 | other -> failwithf "Unsupported decompression format: %s" other
-            use dst = new System.IO.MemoryStream()
-            let buf = Array.zeroCreate<byte> 16384
-            let mutable total = 0
-            let mutable read = stream.Read(buf, 0, buf.Length)
-            while read > 0 do
-                total <- total + read
-                if total > Wire.MaxDecompressOutputBytes then failwith "Decompressed output exceeded limit"
-                dst.Write(buf, 0, read)
-                read <- stream.Read(buf, 0, buf.Length)
-            writer.Byte 10
-            body <- Some [ ArraySegment<byte>(dst.ToArray()) ]
-            Wire.writeInt writer 0
+            match decompressed with
+            | Error err -> failwith err
+            | Ok bytes ->
+                writer.Byte 10
+                body <- Some [ ArraySegment<byte>(bytes) ]
+                Wire.writeInt writer 0
         | 15 ->
             let url = Wire.readString reader
             let ready =
@@ -1415,7 +1408,7 @@ let private query (requestChain: int) : int =
                 let res = remote bytes
                 let fds = takePendingReceivedFds ()
                 if res.Payload.Length >= 5 && res.Payload.[0] = 9uy && fds.Length = 2 then
-                    let workerId = BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan<byte>(res.Payload, 1, 4))
+                    let workerId = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(res.Payload, 1)
                     owner.AttachLocalWorker(workerId, fds.[0], fds.[1])
                 else
                     closeFds fds
@@ -1423,7 +1416,7 @@ let private query (requestChain: int) : int =
             | 2 -> owner.LocalWorkerPostMessage(bytes)
             | 3 ->
                 if bytes.Length = 6 then
-                    let workerId = BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan<byte>(bytes, 2, 4))
+                    let workerId = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(bytes, 2)
                     owner.TerminateLocalWorker(workerId)
                 App.EngineAttribution.Child.pendingQueryTag <- int bytes.[0]
                 remote bytes

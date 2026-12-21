@@ -6,7 +6,6 @@ module Browser.CanvasRaster
 open System
 open System.Collections.Generic
 open System.IO
-open System.IO.Compression
 open System.Runtime.Intrinsics
 open System.Runtime.Intrinsics.X86
 open Microsoft.FSharp.NativeInterop
@@ -114,24 +113,20 @@ let encodePng (width: int) (height: int) (frame: Framebuffer option) : byte[] =
     ihdr.[8] <- 8uy // bit depth
     ihdr.[9] <- 6uy // color type RGBA
     writeChunk output "IHDR" ihdr ihdr.Length
-    use idatBuffer = new MemoryStream()
-    let row = Array.zeroCreate<byte> (1 + width * 4)
-    use zlib = new ZLibStream(idatBuffer, CompressionLevel.Fastest, leaveOpen = true)
+    let stride = 1 + width * 4
+    let raw = Array.zeroCreate<byte> (height * stride)
     match frame with
     | Some fb when fb.W = width && fb.H = height ->
         let px = fb.Px.Span
         for y = 0 to height - 1 do
-            row.[0] <- 0uy
+            let rowOff = y * stride
+            raw.[rowOff] <- 0uy
             let srcRow = y * width
             for x = 0 to width - 1 do
-                writeUnpremulRgba px.[srcRow + x] row (1 + x * 4)
-            zlib.Write(row, 0, row.Length)
-    | _ ->
-        for _ = 0 to height - 1 do
-            zlib.Write(row, 0, row.Length)
-    zlib.Dispose()
-    let idatBytes = idatBuffer.GetBuffer()
-    writeChunk output "IDAT" idatBytes (int idatBuffer.Length)
+                writeUnpremulRgba px.[srcRow + x] raw (rowOff + 1 + x * 4)
+    | _ -> ()
+    let idatBytes = Rbt.Stdlib.Compression.deflateZlib raw
+    writeChunk output "IDAT" idatBytes idatBytes.Length
     writeChunk output "IEND" [||] 0
     output.ToArray()
 

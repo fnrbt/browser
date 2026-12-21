@@ -13,4 +13,8 @@
     <Compile Include="StorageEngine.fs" />
     <Compile Include="StorageTests.fs" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Rbt.Stdlib" Version="$(RbtStdlibVersion)" Condition="'$(RbtStdlibProject)' == ''" />
+    <ProjectReference Include="$(RbtStdlibProject)" Condition="'$(RbtStdlibProject)' != ''" />
+  </ItemGroup>
 </Project>

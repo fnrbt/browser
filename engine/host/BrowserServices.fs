@@ -54,20 +54,30 @@ module PageResourceService =
             cssText
             |> Browser.CssParser.CssScan.rewriteUrls (Browser.UrlResolver.resolve cssBaseUrl)
 
+    let private isWs (c: char) = c = ' ' || c = '\t' || c = '\r' || c = '\n' || c = '\f'
+
     let parseImportPrelude (prelude: string) : Browser.CssParser.ImportLayer option * string option =
         let text = prelude.Trim()
         if text = "" then
             None, None
         else
-            let layerRe = System.Text.RegularExpressions.Regex("""^\s*layer(?=\s|\(|$)\s*(?:\(\s*([^)]+?)\s*\))?\s*(.*)$""")
-            let m = layerRe.Match(text)
             let layer, media =
-                if m.Success then
-                    let name = m.Groups.[1].Value.Trim()
-                    let layer =
-                        if name = "" then Browser.CssParser.AnonymousImportLayer
-                        else Browser.CssParser.NamedImportLayer name
-                    Some layer, m.Groups.[2].Value.Trim()
+                if text.StartsWith("layer", System.StringComparison.Ordinal)
+                   && (text.Length = 5 || isWs text.[5] || text.[5] = '(') then
+                    let mutable i = 5
+                    while i < text.Length && isWs text.[i] do i <- i + 1
+                    if i < text.Length && text.[i] = '(' then
+                        let closeIdx = text.IndexOf(')', i + 1)
+                        if closeIdx > i then
+                            let name = text.Substring(i + 1, closeIdx - i - 1).Trim()
+                            let layer =
+                                if name = "" then Browser.CssParser.AnonymousImportLayer
+                                else Browser.CssParser.NamedImportLayer name
+                            Some layer, text.Substring(closeIdx + 1).Trim()
+                        else
+                            None, text
+                    else
+                        Some Browser.CssParser.AnonymousImportLayer, text.Substring(i).Trim()
                 else
                     None, text
             layer, if media = "" then None else Some media
@@ -82,23 +92,79 @@ module PageResourceService =
         | Some media when media.Trim() <> "" -> sprintf "@media %s {\n%s\n}" (media.Trim()) layered
         | _ -> layered
 
+    /// Scan for `@import (url(...) | "..." | '...') <prelude>;` without Regex.
+    let private tryMatchImport (text: string) (startFrom: int) : (int * int * string * string) option =
+        let mutable search = startFrom
+        let mutable found : (int * int * string * string) option = None
+        while found.IsNone && search < text.Length do
+            let idx = text.IndexOf("@import", search, System.StringComparison.Ordinal)
+            if idx < 0 then
+                search <- text.Length
+            else
+                let mutable i = idx + 7
+                if i < text.Length && isWs text.[i] then
+                    while i < text.Length && isWs text.[i] do i <- i + 1
+                    let urlOpt =
+                        if i + 4 <= text.Length && text.Substring(i, 4) = "url(" then
+                            let mutable p = i + 4
+                            while p < text.Length && isWs text.[p] do p <- p + 1
+                            let mutable quote = '\000'
+                            if p < text.Length && (text.[p] = '"' || text.[p] = '\'') then
+                                quote <- text.[p]
+                                p <- p + 1
+                            let uStart = p
+                            let mutable ok = true
+                            while p < text.Length && ok do
+                                let ch = text.[p]
+                                if quote <> '\000' then
+                                    if ch = quote then ok <- false
+                                    else p <- p + 1
+                                elif ch = ')' || ch = '"' || ch = '\'' then ok <- false
+                                else p <- p + 1
+                            let uEnd = p
+                            let url = text.Substring(uStart, uEnd - uStart).Trim()
+                            if quote <> '\000' && p < text.Length && text.[p] = quote then p <- p + 1
+                            while p < text.Length && isWs text.[p] do p <- p + 1
+                            if url <> "" && p < text.Length && text.[p] = ')' then Some (url, p + 1) else None
+                        elif i < text.Length && (text.[i] = '"' || text.[i] = '\'') then
+                            let quote = text.[i]
+                            let uStart = i + 1
+                            let qEnd = text.IndexOf(quote, uStart)
+                            if qEnd > uStart then
+                                Some (text.Substring(uStart, qEnd - uStart).Trim(), qEnd + 1)
+                            else None
+                        else None
+                    match urlOpt with
+                    | Some (url, afterUrl) ->
+                        let mutable p = afterUrl
+                        while p < text.Length && isWs text.[p] do p <- p + 1
+                        let semi = text.IndexOf(';', p)
+                        if semi >= p then
+                            let prelude = text.Substring(p, semi - p)
+                            found <- Some (idx, semi + 1 - idx, url, prelude)
+                        else
+                            search <- idx + 7
+                    | None ->
+                        search <- idx + 7
+                else
+                    search <- idx + 7
+        found
+
     let inlineCssImports (fetchString: string -> string) (cssText: string) (baseUrl: string) : string =
         let rec resolveImports (text: string) (currentBaseUrl: string) (depth: int) =
             if depth > 3 then text
             else
-                let importRe = System.Text.RegularExpressions.Regex("""@import\s+(?:url\(\s*["']?([^"')]+)["']?\s*\)|["']([^"']+)["'])\s*([^;]*);""")
                 let mutable result = text
-                let mutable m = importRe.Match(result)
-                while m.Success do
-                    let url =
-                        let urlValue = m.Groups.[1].Value.Trim()
-                        if urlValue <> "" then urlValue else m.Groups.[2].Value.Trim()
+                let mutable pos = 0
+                let mutable next = tryMatchImport result pos
+                while next.IsSome do
+                    let idx, len, url, prelude = next.Value
                     // CSS Cascade §3.1: an @import with a media query applies the
                     // imported sheet only when the query matches. Wrap the inlined
                     // CSS in @media <query> { … } and let the existing media-rule
                     // evaluation gate it (so `print`, `(prefers-color-scheme: dark)`,
                     // width conditions, etc. are all honored rather than always-on).
-                    let importLayer, mediaQuery = parseImportPrelude m.Groups.[3].Value
+                    let importLayer, mediaQuery = parseImportPrelude prelude
                     let imported =
                         let resolvedUrl = Browser.UrlResolver.resolve currentBaseUrl url
                         let css =
@@ -108,8 +174,9 @@ module PageResourceService =
                             with _ -> ""
                         if css = "" then css
                         else wrapImportedCss importLayer mediaQuery css
-                    result <- result.Substring(0, m.Index) + imported + result.Substring(m.Index + m.Length)
-                    m <- importRe.Match(result, m.Index + imported.Length)
+                    result <- result.Substring(0, idx) + imported + result.Substring(idx + len)
+                    pos <- idx + imported.Length
+                    next <- tryMatchImport result pos
                 result
         resolveImports cssText baseUrl 0
 
