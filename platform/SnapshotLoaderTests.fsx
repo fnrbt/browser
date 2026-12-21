@@ -463,5 +463,142 @@ match bootWithOps mockOps valid15 0x530000800000L with
     checkEq "patched imm64 target" (relocatedBase + 16UL) (BitConverter.ToUInt64(wdata, 2))
     check "slot 0 installed at 0x530000900000" (List.exists (fun (i, va) -> i = 0 && va = 0x530000900000UL) installedSlots)
 
+// ============================================================================
+// 7. planVmLayout (synthetic v14/v15 + real 50.8 MB .snap)
+// ============================================================================
+printfn "[test] 7. planVmLayout..."
+let private verifyRegions (label: string) (regions: MaterializedRegion[]) =
+    check (label + " non-empty") (regions.Length > 0)
+    for i = 0 to regions.Length - 1 do
+        let r = regions.[i]
+        check (sprintf "%s region[%d] page-aligned VA 0x%X" label i r.UserVa) (r.UserVa > 0L && r.UserVa % int64 pageSize = 0L)
+        check (sprintf "%s region[%d] pages > 0 & len match" label i) (r.Pages > 0 && r.Bytes.Length = r.Pages * pageSize)
+        if i > 0 then
+            let prev = regions.[i - 1]
+            let prevEnd = prev.UserVa + int64 prev.Bytes.Length
+            check (sprintf "%s region[%d] non-overlapping (0x%X >= 0x%X)" label i r.UserVa prevEnd) (r.UserVa >= prevEnd)
+
+let private findRegionAt (regions: MaterializedRegion[]) (va: int64) : MaterializedRegion option =
+    regions |> Array.tryFind (fun r -> r.UserVa = va)
+
+let private isInsideRx (regions: MaterializedRegion[]) (va: int64) : bool =
+    regions |> Array.exists (fun r -> not r.Writable && va >= r.UserVa && va < r.UserVa + int64 r.Bytes.Length)
+
+let planTrampVa = importSlotsTableBase - int64 pageSize
+match parseSnapshot valid15 with
+| SnapErr e -> check ("planVmLayout synth v15 parse: " + e) false
+| SnapOk img15 ->
+    // Reject bad trampoline base VAs
+    match planVmLayout img15 0L with
+    | SnapErr _ -> check "planVmLayout rejects zero trampVA" true
+    | SnapOk _ -> check "planVmLayout rejects zero trampVA" false
+    match planVmLayout img15 (planTrampVa + 16L) with
+    | SnapErr _ -> check "planVmLayout rejects unaligned trampVA" true
+    | SnapOk _ -> check "planVmLayout rejects unaligned trampVA" false
+    match planVmLayout img15 importSlotsTableBase with
+    | SnapErr _ -> check "planVmLayout rejects colliding trampVA" true
+    | SnapOk _ -> check "planVmLayout rejects colliding trampVA" false
+
+    match planVmLayout img15 planTrampVa with
+    | SnapErr e -> check ("planVmLayout synth v15: " + e) false
+    | SnapOk (regions, entryVa, mappings) ->
+        verifyRegions "synth15" regions
+        checkEq "synth15 region count" 9 regions.Length
+        checkEq "synth15 entryVa" (int64 synthBase + 16L) entryVa
+        check "synth15 entryVa inside RX code seg" (isInsideRx regions entryVa)
+        checkEq "synth15 mappings count" 3 mappings.Length
+        match findRegionAt regions (int64 synthBase) with
+        | Some r -> check "synth15 code seg is RX" (not r.Writable)
+        | None -> check "synth15 code seg present" false
+        match findRegionAt regions planTrampVa with
+        | Some r ->
+            check "synth15 trampoline page is RX" (not r.Writable)
+            checkEq "synth15 trampoline 1 page" 1 r.Pages
+        | None -> check "synth15 trampoline page present" false
+        match findRegionAt regions importSlotsTableBase with
+        | Some r ->
+            check "synth15 importSlots table is RW" r.Writable
+            for (slotIdx, stubVa) in mappings do
+                checkEq (sprintf "synth15 slot[%d] table entry" slotIdx) (uint64 stubVa) (BitConverter.ToUInt64(r.Bytes, slotIdx * 8))
+        | None -> check "synth15 importSlots table present" false
+        match findRegionAt regions runtimeContextBaseVa with
+        | Some r ->
+            check "synth15 context is RW" r.Writable
+            checkEq "synth15 context byte 0" 9uy r.Bytes.[0]
+        | None -> check "synth15 context present" false
+        match findRegionAt regions 0x500000001000L with
+        | Some r ->
+            check "synth15 heap is RW" r.Writable
+            checkEq "synth15 heap payload at 0x620" 0xDEuy r.Bytes.[0x620]
+            checkEq "synth15 heap payload at 0x623" 0xEFuy r.Bytes.[0x623]
+        | None -> check "synth15 heap present" false
+        match findRegionAt regions 0x500000002000L with
+        | Some r ->
+            check "synth15 perm is RW" r.Writable
+            checkEq "synth15 perm payload at 0x620" 3uy r.Bytes.[0x620]
+        | None -> check "synth15 perm present" false
+        check "synth15 FuncTable RW" (findRegionAt regions runtimeFuncTableBaseVa |> Option.exists (fun r -> r.Writable))
+        check "synth15 ShapeTable RW" (findRegionAt regions runtimeShapeTableBaseVa |> Option.exists (fun r -> r.Writable))
+        check "synth15 ValidityCells RW" (findRegionAt regions runtimeValidityCellsBaseVa |> Option.exists (fun r -> r.Writable))
+
+match parseSnapshot valid14 with
+| SnapErr e -> check ("planVmLayout synth v14 parse: " + e) false
+| SnapOk img14 ->
+    match planVmLayout img14 planTrampVa with
+    | SnapErr e -> check ("planVmLayout synth v14: " + e) false
+    | SnapOk (regions, entryVa, mappings) ->
+        verifyRegions "synth14" regions
+        checkEq "synth14 region count (no RuntimeExt)" 3 regions.Length
+        checkEq "synth14 entryVa = 0" 0L entryVa
+        checkEq "synth14 mappings count" 3 mappings.Length
+
+let realDispatchSnapPath = "/home/dave/Dev/browser/app/bin/Debug/net10.0/js-runtime-blv4.fsharp+javascript.snap"
+if File.Exists realDispatchSnapPath then
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let bytes = File.ReadAllBytes realDispatchSnapPath
+    match parseSnapshot bytes with
+    | SnapErr e -> check ("real planVmLayout parse: " + e) false
+    | SnapOk img ->
+        match planVmLayout img planTrampVa with
+        | SnapErr e -> check ("real planVmLayout: " + e) false
+        | SnapOk (regions, entryVa, mappings) ->
+            sw.Stop()
+            printfn "  [layout] %d regions planned in %dms (entryVa=0x%X, slots=%d):" regions.Length sw.ElapsedMilliseconds entryVa mappings.Length
+            for r in regions do
+                printfn "    VA=0x%012X pages=%5d %s bytes=%d" r.UserVa r.Pages (if r.Writable then "RW" else "RX") r.Bytes.Length
+            verifyRegions "real" regions
+            checkEq "real region count" 9 regions.Length
+            check "real entryVa > 0" (entryVa > 0L)
+            check "real entryVa inside RX code seg" (isInsideRx regions entryVa)
+            checkEq "real trampoline slot count" 134 mappings.Length
+            match findRegionAt regions planTrampVa with
+            | Some r ->
+                check "real trampoline page is RX" (not r.Writable)
+                for (_, stubVa) in mappings do
+                    check "real stubVa inside trampoline page" (stubVa >= r.UserVa && stubVa < r.UserVa + int64 r.Bytes.Length)
+            | None -> check "real trampoline page present" false
+            match findRegionAt regions importSlotsTableBase with
+            | Some r ->
+                check "real importSlots table is RW" r.Writable
+                checkEq "real importSlots table 1 page" 1 r.Pages
+                for (slotIdx, stubVa) in mappings do
+                    checkEq (sprintf "real slot[%d] pointer" slotIdx) (uint64 stubVa) (BitConverter.ToUInt64(r.Bytes, slotIdx * 8))
+            | None -> check "real importSlots table present" false
+            match findRegionAt regions runtimeContextBaseVa with
+            | Some r ->
+                check "real context is RW" r.Writable
+                checkEq "real context ShapeTableBase" (uint64 runtimeShapeTableBaseVa) (BitConverter.ToUInt64(r.Bytes, 16))
+                checkEq "real context HeapBase" (uint64 runtimeHeapBaseVa) (BitConverter.ToUInt64(r.Bytes, 48))
+                checkEq "real context ValidityCellBase" (uint64 runtimeValidityCellsBaseVa) (BitConverter.ToUInt64(r.Bytes, 144))
+                checkEq "real context ValidityCellLimit" 65536UL (BitConverter.ToUInt64(r.Bytes, 560))
+            | None -> check "real context present" false
+            check "real heap old-space RW at 0x500008000000" (findRegionAt regions 0x500008000000L |> Option.exists (fun r -> r.Writable && r.Pages = 15))
+            check "real permanent RW at 0x50007A800000" (findRegionAt regions 0x50007A800000L |> Option.exists (fun r -> r.Writable && r.Pages = 185))
+            check "real FuncTable RW at 0x520000000000" (findRegionAt regions runtimeFuncTableBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 17))
+            check "real ShapeTable RW at 0x540000000000" (findRegionAt regions runtimeShapeTableBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 313))
+            check "real ValidityCells RW at 0x550000000000" (findRegionAt regions runtimeValidityCellsBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 16))
+else
+    printfn "  [skip] missing %s" realDispatchSnapPath
+
 printfn "=== SnapshotLoaderTests: %d passed, %d failed ===" passed failed
 if failed > 0 then exit 1

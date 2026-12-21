@@ -3,12 +3,17 @@
 /// Wires together:
 ///   - Platform.BrowserPlatform (IBrowserEnvironment, IBrowserWindow, BlockDeviceOps)
 ///   - Storage.BlockDevice / Storage.StorageEngine / Storage.WebStorage (zero System.IO)
+///   - Rbt.Tls (Fsssl.Connection / Fsssl.X509) for verified TLS 1.2 / 1.3 HTTPS
 ///   - Rbt.Http.SyncClient (synchronous HTTP/1.1 + redirects + decompression)
 ///   - Platform.SnapshotLoader (BLV4SNAP boot, relocation, trampoline & syscall dispatch)
 ///
 /// Contains ZERO System.IO, ZERO task { }, ZERO Linux Rbt.Platform, ZERO Rbt.EventLoop.
 module Platform.RbtOsBrowserHost
 
+open Fsssl
+open Fsssl.Constants
+open Fsssl.Crypto
+open Fsssl.Connection
 open Platform.BrowserPlatform
 open Platform.SnapshotLoader
 open Rbt.Http.SyncClient
@@ -60,6 +65,387 @@ let private strStartsWith (s: string) (prefix: string) : bool =
             if s.[i] <> prefix.[i] then ok <- false
             i <- i + 1
         ok
+
+let private fmtInt (n: int) : string =
+    if n = 0 then "0"
+    else
+        let neg = n < 0
+        let mutable v = if neg then -int64 n else int64 n
+        let tmp = Array.zeroCreate<char> 16
+        let mutable len = 0
+        while v > 0L do
+            tmp.[len] <- char (int '0' + int (v % 10L))
+            v <- v / 10L
+            len <- len + 1
+        let total = if neg then len + 1 else len
+        let out = Array.zeroCreate<char> total
+        let mutable d = 0
+        if neg then
+            out.[0] <- '-'
+            d <- 1
+        for i = 0 to len - 1 do
+            out.[d + i] <- tmp.[len - 1 - i]
+        System.String(out)
+
+let private copyBytesSlice (src: byte[]) (off: int) (len: int) : byte[] =
+    if len <= 0 then Array.empty<byte>
+    else
+        let dst = Array.zeroCreate<byte> len
+        for i = 0 to len - 1 do
+            dst.[i] <- src.[off + i]
+        dst
+
+let private bytesEq (a: byte[]) (b: byte[]) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable i = 0
+        let mutable eq = true
+        while eq && i < a.Length do
+            if a.[i] <> b.[i] then eq <- false
+            i <- i + 1
+        eq
+
+// =========================================================================
+// Pure-F# Rbt.Tls (v0.3.0) SyncConnector (verified TLS 1.2 / 1.3)
+// =========================================================================
+
+type RawTcpTransport = {
+    Send: byte[] -> int -> int -> Result<int, string>
+    Recv: byte[] -> int -> int -> Result<int, string>
+    Close: unit -> unit
+}
+
+type RawTcpConnector = string -> int -> int -> Result<RawTcpTransport, string>
+
+let private tlsSupportedSuites =
+    [ CipherSuite.TLS_AES_128_GCM_SHA256
+      CipherSuite.TLS_AES_256_GCM_SHA384
+      CipherSuite.TLS_CHACHA20_POLY1305_SHA256 ] @ tls12CipherSuites
+
+let private tlsSupportedGroups =
+    [ NamedGroup.x25519
+      NamedGroup.secp256r1
+      NamedGroup.secp384r1 ]
+
+let private tlsSupportedSchemes =
+    [ SignatureScheme.ecdsa_secp256r1_sha256
+      SignatureScheme.ecdsa_secp384r1_sha384
+      SignatureScheme.ecdsa_secp521r1_sha512
+      SignatureScheme.rsa_pss_rsae_sha256
+      SignatureScheme.rsa_pss_rsae_sha384
+      SignatureScheme.rsa_pss_rsae_sha512
+      SignatureScheme.rsa_pkcs1_sha256
+      SignatureScheme.rsa_pkcs1_sha384
+      SignatureScheme.rsa_pkcs1_sha512 ]
+
+let private pubKeyEq (a: X509.PublicKey) (b: X509.PublicKey) : bool =
+    match a, b with
+    | X509.Rsa (ma, ea), X509.Rsa (mb, eb) -> ea = eb && bytesEq ma mb
+    | X509.Ec (oa, pa), X509.Ec (ob, pb) -> oa = ob && bytesEq pa pb
+    | _ -> false
+
+let private sigAlgToScheme (pub: X509.PublicKey) (alg: X509.SigAlg) : int option =
+    match pub, alg with
+    | X509.Rsa _, X509.RsaPkcs1Sha256 -> Some SignatureScheme.rsa_pkcs1_sha256
+    | X509.Rsa _, X509.RsaPkcs1Sha384 -> Some SignatureScheme.rsa_pkcs1_sha384
+    | X509.Rsa _, X509.RsaPkcs1Sha512 -> Some SignatureScheme.rsa_pkcs1_sha512
+    | X509.Rsa _, X509.RsaPssSha256 -> Some SignatureScheme.rsa_pss_rsae_sha256
+    | X509.Rsa _, X509.RsaPssSha384 -> Some SignatureScheme.rsa_pss_rsae_sha384
+    | X509.Rsa _, X509.RsaPssSha512 -> Some SignatureScheme.rsa_pss_rsae_sha512
+    | X509.Ec (oid, _), X509.EcdsaSha256 when oid = X509.oidP256 -> Some SignatureScheme.ecdsa_secp256r1_sha256
+    | X509.Ec (oid, _), X509.EcdsaSha384 when oid = X509.oidP384 -> Some SignatureScheme.ecdsa_secp384r1_sha384
+    | X509.Ec (oid, _), X509.EcdsaSha512 when oid = X509.oidP521 -> Some SignatureScheme.ecdsa_secp521r1_sha512
+    | _ -> None
+
+let private loadTrustAnchors (pemBytes: byte[]) : Result<X509.Certificate list, string> =
+    if pemBytes.Length = 0 then
+        Error "TLS: empty trust anchor bundle"
+    else
+        match X509.parsePemBundle pemBytes with
+        | Error err -> Error ("TLS: trust anchor PEM parse failed: " + err)
+        | Ok ders ->
+            if List.isEmpty ders then
+                Error "TLS: no certificates in trust anchor bundle"
+            else
+                let rec parseAll (remaining: byte[] list) (acc: X509.Certificate list) =
+                    match remaining with
+                    | [] -> Ok (List.rev acc)
+                    | der :: rest ->
+                        match X509.parseCertificate der with
+                        | Error err -> Error ("TLS: trust anchor cert parse failed: " + err)
+                        | Ok cert ->
+                            match cert.BasicConstraints with
+                            | Some { IsCa = true } -> parseAll rest (cert :: acc)
+                            | _ -> Error "TLS: trust anchor bundle contains non-CA certificate"
+                parseAll ders []
+
+let private verifyCertChainWithCrypto
+    (crypto: CryptoProvider)
+    (anchors: X509.Certificate list)
+    (nowUnixSec: int64)
+    (host: string)
+    (derChain: byte[] list)
+    : Result<int64, string> =
+    // Collect (PublicKey, DER) pairs for all trust anchors and chain certs so
+    // X509.verifyChain's signature callback can delegate directly to
+    // crypto.VerifySignature (no ambient trust store, no bypassed signatures).
+    let mutable keyDers : (X509.PublicKey * byte[]) list = []
+    for a in anchors do
+        keyDers <- (a.PublicKey, a.Raw) :: keyDers
+    for der in derChain do
+        match X509.parseCertificate der with
+        | Ok cert -> keyDers <- (cert.PublicKey, der) :: keyDers
+        | Error _ -> ()
+    let findDer (pub: X509.PublicKey) : byte[] option =
+        let rec loop xs =
+            match xs with
+            | [] -> None
+            | (k, d) :: rest -> if pubKeyEq k pub then Some d else loop rest
+        loop keyDers
+    let verifySig (pub: X509.PublicKey) (alg: X509.SigAlg) (tbs: byte[]) (signature: byte[]) : bool =
+        match findDer pub, sigAlgToScheme pub alg with
+        | Some certDer, Some scheme -> crypto.VerifySignature certDer scheme tbs signature
+        | _ -> false
+    X509.verifyChain verifySig anchors nowUnixSec (Some host) derChain
+
+type private TlsConnState = {
+    Raw: RawTcpTransport
+    Tls: TlsConnection
+    RecvBuf: byte[]
+    mutable PendingFront: byte[] list
+    mutable PendingBack: byte[] list
+    mutable PendingOff: int
+    mutable Connected: bool
+    mutable PeerClosed: bool
+    mutable Failed: bool
+    mutable LastError: string
+}
+
+let private rawSendAll (raw: RawTcpTransport) (data: byte[]) : Result<unit, string> =
+    let mutable off = 0
+    let mutable err : string option = None
+    while err.IsNone && off < data.Length do
+        match raw.Send data off (data.Length - off) with
+        | Ok n when n > 0 -> off <- off + n
+        | Ok _ -> err <- Some "TLS: transport send returned 0 bytes"
+        | Error e -> err <- Some e
+    match err with
+    | Some e -> Error e
+    | None -> Ok ()
+
+let private enqueuePending (st: TlsConnState) (chunk: byte[]) =
+    if chunk.Length > 0 then
+        st.PendingBack <- chunk :: st.PendingBack
+
+let private drainPending (st: TlsConnState) (dst: byte[]) (off: int) (len: int) : int =
+    let mutable copied = 0
+    let mutable go = true
+    while go && copied < len do
+        match st.PendingFront with
+        | [] ->
+            match st.PendingBack with
+            | [] -> go <- false
+            | back ->
+                st.PendingFront <- List.rev back
+                st.PendingBack <- []
+                st.PendingOff <- 0
+        | head :: rest ->
+            let avail = head.Length - st.PendingOff
+            let n = if avail < len - copied then avail else len - copied
+            for i = 0 to n - 1 do
+                dst.[off + copied + i] <- head.[st.PendingOff + i]
+            copied <- copied + n
+            st.PendingOff <- st.PendingOff + n
+            if st.PendingOff >= head.Length then
+                st.PendingFront <- rest
+                st.PendingOff <- 0
+    copied
+
+let private processTlsEvents (st: TlsConnState) (res: IoResult) =
+    if res.Send.Length > 0 then
+        match rawSendAll st.Raw res.Send with
+        | Ok () -> ()
+        | Error e ->
+            st.Failed <- true
+            if st.LastError.Length = 0 then st.LastError <- e
+    for ev in res.Events do
+        match ev with
+        | HandshakeComplete -> st.Connected <- true
+        | ApplicationData d -> enqueuePending st d
+        | PeerClosed -> st.PeerClosed <- true
+        | LocalFatalAlert code ->
+            st.Failed <- true
+            if st.LastError.Length = 0 then
+                st.LastError <- "TLS local fatal alert " + fmtInt code
+        | PeerAlert (level, code) ->
+            if level = AlertLevel.fatal || code <> Alert.userCanceled then
+                st.Failed <- true
+                if st.LastError.Length = 0 then
+                    st.LastError <- "TLS peer alert " + fmtInt level + "/" + fmtInt code
+        | _ -> ()
+
+let private makeTlsTransport (st: TlsConnState) : SyncTransport =
+    { Send = fun buf off len ->
+          if st.Failed || not st.Connected then
+              Error (if st.LastError.Length > 0 then st.LastError else "TLS connection not open")
+          elif len < 0 || off < 0 || off > buf.Length - len then
+              Error "TLS send buffer range out of bounds"
+          elif len = 0 then
+              Ok 0
+          else
+              let mutable sent = 0
+              let mutable err : string option = None
+              while err.IsNone && sent < len do
+                  let rem = len - sent
+                  let n = if rem > 16384 then 16384 else rem
+                  let chunk = copyBytesSlice buf (off + sent) n
+                  let wire = st.Tls.Send chunk
+                  match rawSendAll st.Raw wire with
+                  | Ok () -> sent <- sent + n
+                  | Error e ->
+                      st.Failed <- true
+                      st.LastError <- e
+                      err <- Some e
+              match err with
+              | Some e -> Error e
+              | None -> Ok sent
+      Recv = fun buf off len ->
+          if len < 0 || off < 0 || off > buf.Length - len then
+              Error "TLS recv buffer range out of bounds"
+          elif len = 0 then
+              Ok 0
+          else
+              let first = drainPending st buf off len
+              if first > 0 then Ok first
+              elif st.PeerClosed then Ok 0
+              elif st.Failed then
+                  Error (if st.LastError.Length > 0 then st.LastError else "TLS connection failed")
+              else
+                  let mutable result : Result<int, string> option = None
+                  while result.IsNone do
+                      match st.Raw.Recv st.RecvBuf 0 st.RecvBuf.Length with
+                      | Error e ->
+                          st.Failed <- true
+                          st.LastError <- e
+                          result <- Some (Error e)
+                      | Ok 0 ->
+                          // TCP EOF without authenticated TLS close_notify must fail closed.
+                          st.Failed <- true
+                          let msg = "TLS connection closed without close_notify"
+                          st.LastError <- msg
+                          result <- Some (Error msg)
+                      | Ok n ->
+                          let chunk = copyBytesSlice st.RecvBuf 0 n
+                          let res = st.Tls.Receive chunk
+                          processTlsEvents st res
+                          let got = drainPending st buf off len
+                          if got > 0 then result <- Some (Ok got)
+                          elif st.PeerClosed then result <- Some (Ok 0)
+                          elif st.Failed then
+                              result <- Some (Error (if st.LastError.Length > 0 then st.LastError else "TLS receive failed"))
+                  match result with
+                  | Some r -> r
+                  | None -> Error "TLS receive aborted"
+      Close = fun () ->
+          if st.Connected && not st.Failed then
+              let wire = st.Tls.Close()
+              if wire.Length > 0 then
+                  match rawSendAll st.Raw wire with
+                  | Ok () -> ()
+                  | Error _ -> ()
+          st.Failed <- true
+          st.Raw.Close () }
+
+/// Build a pure-F# `Rbt.Http.SyncClient.SyncConnector` backed by `RawTcpConnector`
+/// and `Rbt.Tls` (`Fsssl.Connection`).
+///   - For `useTls = false`: wraps `RawTcpTransport` directly.
+///   - For `useTls = true`: performs a full TLS 1.2 / 1.3 client handshake with
+///     SNI and strict X.509 certificate verification against `trustAnchorsPem ()`
+///     and `nowSec ()`. Fails closed on any error — never falls back to plaintext.
+let makeTlsSyncConnector
+    (tcp: RawTcpConnector)
+    (crypto: CryptoProvider)
+    (trustAnchorsPem: unit -> byte[])
+    (nowSec: unit -> int64)
+    : SyncConnector =
+    fun (host: string) (port: int) (useTls: bool) (timeoutMs: int) ->
+        match tcp host port timeoutMs with
+        | Error e -> Error e
+        | Ok raw ->
+            if not useTls then
+                Ok { Send = raw.Send; Recv = raw.Recv; Close = raw.Close }
+            elif host.Length = 0 || host.Length > 253 then
+                raw.Close ()
+                Error "TLS: invalid server hostname"
+            else
+                let now = nowSec ()
+                if now <= 0L then
+                    raw.Close ()
+                    Error "TLS: invalid wall-clock timestamp"
+                else
+                    match loadTrustAnchors (trustAnchorsPem ()) with
+                    | Error e ->
+                        raw.Close ()
+                        Error e
+                    | Ok anchors ->
+                        let mutable verifyErr = ""
+                        let cfg : ClientConfig = {
+                            ServerName = Some host
+                            CipherSuites = tlsSupportedSuites
+                            SupportedGroups = tlsSupportedGroups
+                            SupportedSignatureSchemes = tlsSupportedSchemes
+                            VerifyCertificate = fun chain ->
+                                match verifyCertChainWithCrypto crypto anchors now host chain with
+                                | Ok _ -> true
+                                | Error msg ->
+                                    verifyErr <- msg
+                                    false
+                            ClientCertificate = None
+                            KeyShareGroups = Some [ NamedGroup.x25519 ]
+                            Resume = None
+                            EarlyData = None
+                        }
+                        let tls = TlsConnection.CreateClient(crypto, cfg, applicationProtocols = [ "http/1.1" ])
+                        let st : TlsConnState = {
+                            Raw = raw
+                            Tls = tls
+                            RecvBuf = Array.zeroCreate<byte> 16384
+                            PendingFront = []
+                            PendingBack = []
+                            PendingOff = 0
+                            Connected = false
+                            PeerClosed = false
+                            Failed = false
+                            LastError = ""
+                        }
+                        let hello = tls.Start()
+                        match rawSendAll raw hello with
+                        | Error e ->
+                            raw.Close ()
+                            Error e
+                        | Ok () ->
+                            while not st.Connected && not st.Failed && not st.PeerClosed do
+                                match raw.Recv st.RecvBuf 0 st.RecvBuf.Length with
+                                | Error e ->
+                                    st.Failed <- true
+                                    if st.LastError.Length = 0 then st.LastError <- e
+                                | Ok 0 ->
+                                    st.Failed <- true
+                                    if st.LastError.Length = 0 then
+                                        st.LastError <- "TLS: connection closed during handshake"
+                                | Ok n ->
+                                    let chunk = copyBytesSlice st.RecvBuf 0 n
+                                    let res = tls.Receive chunk
+                                    processTlsEvents st res
+                            if st.Connected && not st.Failed then
+                                Ok (makeTlsTransport st)
+                            else
+                                raw.Close ()
+                                let err =
+                                    if verifyErr.Length > 0 then "TLS: certificate rejected: " + verifyErr
+                                    elif st.LastError.Length > 0 then st.LastError
+                                    else "TLS handshake failed"
+                                Error err
 
 // =========================================================================
 // BlockDeviceOps <-> IBlockDevice adapter (RAM fallback for Private Browser)

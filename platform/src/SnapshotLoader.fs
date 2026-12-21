@@ -198,6 +198,41 @@ type BootedVm = {
     DispatchEntryVa: uint64
 }
 
+/// A single page-aligned virtual memory region produced by `planVmLayout`.
+type MaterializedRegion = {
+    UserVa: int64
+    Pages: int
+    Writable: bool
+    Bytes: byte[]
+}
+
+/// Canonical RuntimeContext base VA (js/Runtime/Heap.fs:89).
+[<Literal>]
+let runtimeContextBaseVa = 0x500000000000L
+
+/// Size of RuntimeContext struct in bytes (compiler/IR/RuntimeContextLayout.fs:6).
+[<Literal>]
+let runtimeContextSize = 1568
+
+/// Canonical JS Heap base VA immediately following RuntimeContext (js/Runtime/Heap.fs:93).
+[<Literal>]
+let runtimeHeapBaseVa = 0x500000000620L
+
+/// Canonical FuncTable base VA (js/Runtime/FuncTable.fs:32).
+[<Literal>]
+let runtimeFuncTableBaseVa = 0x520000000000L
+
+/// Canonical ShapeTable base VA (js/Compile/Compile.fs:190).
+[<Literal>]
+let runtimeShapeTableBaseVa = 0x540000000000L
+
+/// Canonical ValidityCells base VA. Dynamically allocated via AllocHGlobal in
+/// js/Runtime/Context.fs (rewritten on reload by Program.fs); placed here inside
+/// the compiler's fixed-reservation range (0x400000000000..0x560000000000) and
+/// non-overlapping with RuntimeContext/Heap/FuncTable/FuncTableMeta/ImportSlots/ShapeTable.
+[<Literal>]
+let runtimeValidityCellsBaseVa = 0x550000000000L
+
 // ============================================================================
 // Pure-F# little-endian & UTF-8 helpers (bounds-checked, no System.IO/Text)
 // ============================================================================
@@ -1632,3 +1667,193 @@ let bootWithOps (ops: VmHostOps) (snapBytes: byte[]) (preferredTrampolineVa: int
                                     TrampolineMappings = finalMappings
                                     DispatchEntryVa = dispatchVa
                                 }
+
+// ============================================================================
+// Pure-F# VM memory layout planner (RX code + trampoline + RW tables/image)
+// ============================================================================
+
+let private blitInto (dst: byte[]) (dstOff: int) (src: byte[]) =
+    if src.Length > 0 then
+#if !RBT
+        System.Buffer.BlockCopy(src, 0, dst, dstOff, src.Length)
+#else
+        for i = 0 to src.Length - 1 do
+            dst.[dstOff + i] <- src.[i]
+#endif
+
+let private makeZeroRegion (va: int64) (payload: byte[]) : MaterializedRegion =
+    let raw = max pageSize payload.Length
+    let total = int (pageAlign64 (int64 raw))
+    let buf = Array.zeroCreate<byte> total
+    blitInto buf 0 payload
+    { UserVa = va; Pages = total / pageSize; Writable = true; Bytes = buf }
+
+let private makePlacedRwRegion (va: int64) (payload: byte[]) : MaterializedRegion option =
+    if payload.Length = 0 then None
+    else
+        let p = int64 pageSize
+        let pageBase = va &&& ~~~(p - 1L)
+        let lead = int (va - pageBase)
+        let total = int (pageAlign64 (int64 (lead + payload.Length)))
+        let buf = Array.zeroCreate<byte> total
+        blitInto buf lead payload
+        Some { UserVa = pageBase; Pages = total / pageSize; Writable = true; Bytes = buf }
+
+let private mergeTwoRw (a: MaterializedRegion) (b: MaterializedRegion) : MaterializedRegion =
+    let aEnd = a.UserVa + int64 a.Bytes.Length
+    let bEnd = b.UserVa + int64 b.Bytes.Length
+    let lo = if a.UserVa < b.UserVa then a.UserVa else b.UserVa
+    let hi = if aEnd > bEnd then aEnd else bEnd
+    let total = int (hi - lo)
+    let buf = Array.zeroCreate<byte> total
+    blitInto buf (int (a.UserVa - lo)) a.Bytes
+    blitInto buf (int (b.UserVa - lo)) b.Bytes
+    { UserVa = lo; Pages = total / pageSize; Writable = true; Bytes = buf }
+
+let private sortRegionsByVa (arr: MaterializedRegion[]) =
+    // Insertion sort: pure F#, zero BCL comparer dependencies under RBT.
+    for i = 1 to arr.Length - 1 do
+        let key = arr.[i]
+        let mutable j = i - 1
+        while j >= 0 && arr.[j].UserVa > key.UserVa do
+            arr.[j + 1] <- arr.[j]
+            j <- j - 1
+        arr.[j + 1] <- key
+
+/// Plan the complete page-aligned RX/RW virtual memory layout for booting a parsed
+/// BLV4SNAP image without relocating its code segments:
+///   - RX code segments at their saved `ExecBase` (tail padded with INT3 = 0xCC)
+///   - RX `ImportSlots` syscall trampoline page at `trampolineBaseVa`
+///   - RW `ImportSlots` pointer table at `importSlotsTableBase` (0x530000400000L),
+///     populated with little-endian trampoline VAs at `slot * 8`
+///   - When `RuntimeExtension` is present, RW regions for:
+///       * `RuntimeContext` at 0x500000000000L (Size 1568 = 0x620; patches
+///         `ShapeTableBase` [+16], `HeapBase` [+48], `ValidityCellBase` [+144],
+///         and `ValidityCellLimit` [+560] when context is full-sized)
+///       * `HeapBytes` at `0x500000000620L + HeapBytesOffset` (page-aligned down)
+///       * `PermanentBytes` at `0x500000000620L + PermanentBytesOffset` (if non-empty)
+///       * `FuncTable` at 0x520000000000L
+///       * `ShapeTable` at 0x540000000000L
+///       * `ValidityCells` at 0x550000000000L
+///
+/// Note: process-local side tables (`NameSymbols`, `ICDataBase`, `CardTableBase`,
+/// `NativeTables`) are not assigned fixed snapshot VAs by the compiler and are
+/// materialized separately by the host if required for full JS execution.
+///
+/// Returns `(regionsSortedByVa, dispatchEntryVa, trampolineMappings)`.
+let planVmLayout
+    (image: SnapImage)
+    (trampolineBaseVa: int64)
+    : SnapResult<MaterializedRegion[] * int64 * (int * int64)[]> =
+    if image.Segments.Length = 0 then
+        SnapErr "snapshot contains no code segments"
+    elif trampolineBaseVa <= 0L || trampolineBaseVa % int64 pageSize <> 0L then
+        SnapErr "trampolineBaseVa must be positive and page-aligned"
+    else
+        let mutable slotErr = None
+        let mutable maxSlot = -1
+        for i = 0 to image.ImportSlots.Length - 1 do
+            let idx = image.ImportSlots.[i].Slot
+            if idx < 0 || idx >= importSlotsCapacity then
+                slotErr <- Some ("import slot index out of bounds: " + fmtInt (int64 idx))
+            elif idx > maxSlot then
+                maxSlot <- idx
+        match slotErr with
+        | Some e -> SnapErr e
+        | None ->
+            let trampPage, trampMappings = buildTrampolinePage image.ImportSlots trampolineBaseVa
+            let tableRaw = max pageSize ((maxSlot + 1) * 8)
+            let tableLen = int (pageAlign64 (int64 tableRaw))
+            let tableBuf = Array.zeroCreate<byte> tableLen
+            for i = 0 to trampMappings.Length - 1 do
+                let (slotIdx, stubVa) = trampMappings.[i]
+                wrU64 tableBuf (slotIdx * 8) (uint64 stubVa)
+            let mutable regions : MaterializedRegion list = []
+            // 1. RX code segments
+            for i = 0 to image.Segments.Length - 1 do
+                let seg = image.Segments.[i]
+                let raw = max pageSize seg.Code.Length
+                let total = int (pageAlign64 (int64 raw))
+                let buf = Array.create total 0xCCuy
+                blitInto buf 0 seg.Code
+                regions <-
+                    { UserVa = int64 seg.ExecBase
+                      Pages = total / pageSize
+                      Writable = false
+                      Bytes = buf } :: regions
+            // 2. RX ImportSlots trampoline page
+            regions <-
+                { UserVa = trampolineBaseVa
+                  Pages = trampPage.Length / pageSize
+                  Writable = false
+                  Bytes = trampPage } :: regions
+            // 3. RW ImportSlots pointer table
+            regions <-
+                { UserVa = importSlotsTableBase
+                  Pages = tableLen / pageSize
+                  Writable = true
+                  Bytes = tableBuf } :: regions
+            // 4. RW RuntimeImage regions (if present)
+            match image.RuntimeExtension with
+            | None -> ()
+            | Some ext ->
+                let rt = ext.RuntimeImage
+                // Context (0x500000000000L)
+                let ctxLen = int (pageAlign64 (int64 (max runtimeContextSize rt.ContextBytes.Length)))
+                let ctxBuf = Array.zeroCreate<byte> ctxLen
+                blitInto ctxBuf 0 rt.ContextBytes
+                if rt.ContextBytes.Length >= 568 then
+                    wrU64 ctxBuf 16 (uint64 runtimeShapeTableBaseVa)
+                    wrU64 ctxBuf 48 (uint64 runtimeHeapBaseVa)
+                    wrU64 ctxBuf 144 (uint64 runtimeValidityCellsBaseVa)
+                    wrU64 ctxBuf 560 (uint64 rt.ValidityBytes.Length)
+                regions <-
+                    { UserVa = runtimeContextBaseVa
+                      Pages = ctxLen / pageSize
+                      Writable = true
+                      Bytes = ctxBuf } :: regions
+                // Heap old-space & permanent-space (placed at runtimeHeapBaseVa + offset)
+                let heapOpt = makePlacedRwRegion (runtimeHeapBaseVa + rt.HeapBytesOffset) rt.HeapBytes
+                let permOpt = makePlacedRwRegion (runtimeHeapBaseVa + rt.PermanentBytesOffset) rt.PermanentBytes
+                match heapOpt, permOpt with
+                | Some h, Some p ->
+                    let hEnd = h.UserVa + int64 h.Bytes.Length
+                    let pEnd = p.UserVa + int64 p.Bytes.Length
+                    if h.UserVa < pEnd && p.UserVa < hEnd then
+                        regions <- mergeTwoRw h p :: regions
+                    else
+                        regions <- h :: p :: regions
+                | Some h, None -> regions <- h :: regions
+                | None, Some p -> regions <- p :: regions
+                | None, None -> ()
+                // FuncTable (0x520000000000L)
+                regions <- makeZeroRegion runtimeFuncTableBaseVa ext.FuncTableBytes :: regions
+                // ShapeTable (0x540000000000L)
+                regions <- makeZeroRegion runtimeShapeTableBaseVa rt.ShapeBytes :: regions
+                // ValidityCells (0x550000000000L)
+                regions <- makeZeroRegion runtimeValidityCellsBaseVa rt.ValidityBytes :: regions
+            let arr = Array.ofList regions
+            sortRegionsByVa arr
+            // Validate alignment and strict non-overlap across all planned regions.
+            let mutable checkErr = None
+            let mutable k = 0
+            while checkErr.IsNone && k < arr.Length do
+                let r = arr.[k]
+                if r.UserVa <= 0L || r.UserVa % int64 pageSize <> 0L then
+                    checkErr <- Some ("region VA not page-aligned: " + fmtInt r.UserVa)
+                elif r.Pages <= 0 || r.Bytes.Length <> r.Pages * pageSize then
+                    checkErr <- Some ("region size mismatch at VA " + fmtInt r.UserVa)
+                elif k > 0 then
+                    let prev = arr.[k - 1]
+                    let prevEnd = prev.UserVa + int64 prev.Bytes.Length
+                    if r.UserVa < prevEnd then
+                        checkErr <- Some ("overlapping VM regions at VA " + fmtInt r.UserVa + " (prevEnd=" + fmtInt prevEnd + ")")
+                k <- k + 1
+            match checkErr with
+            | Some e -> SnapErr e
+            | None ->
+                let dispatchVa =
+                    match findThunk image engineDispatchLabel with
+                    | Some t -> int64 t.EntryValue
+                    | None -> 0L
+                SnapOk (arr, dispatchVa, trampMappings)
