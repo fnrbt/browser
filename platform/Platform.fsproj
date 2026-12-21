@@ -16,14 +16,18 @@
     <Compile Include="src/VideoDecode.fs" />
     <Compile Include="src/OpusCodec.fs" />
     <Compile Include="src/AudioPlayback.fs" />
-    <Compile Include="src/ProxyTunnel.fs" />
     <Compile Include="src/BrowserHttp.fs" />
     <Compile Include="src/LiveKitSignaling.fs" />
     <Compile Include="src/WebRtcManager.fs" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Rbt.Tls" Version="$(RbtTlsVersion)" Condition="'$(RbtTlsProject)' == ''" />
     <ProjectReference Include="$(RbtTlsProject)" Condition="'$(RbtTlsProject)' != ''" />
+    <ProjectReference Include="../rbt-tls/src/Rbt.Tls.fsproj" Condition="'$(RbtTlsProject)' == '' And Exists('../rbt-tls/src/Rbt.Tls.fsproj')" />
+    <ProjectReference Include="../../rbt-tls/src/Rbt.Tls.fsproj" Condition="'$(RbtTlsProject)' == '' And !Exists('../rbt-tls/src/Rbt.Tls.fsproj') And Exists('../../rbt-tls/src/Rbt.Tls.fsproj')" />
+    <PackageReference Include="Rbt.Tls" Version="$(RbtTlsVersion)" Condition="'$(RbtTlsProject)' == '' And !Exists('../rbt-tls/src/Rbt.Tls.fsproj') And !Exists('../../rbt-tls/src/Rbt.Tls.fsproj')" />
+    <ProjectReference Include="$(RbtHttpProject)" Condition="'$(RbtHttpProject)' != ''" />
+    <ProjectReference Include="../rbt-http/src/Rbt.Http.fsproj" Condition="'$(RbtHttpProject)' == '' And Exists('../rbt-http/src/Rbt.Http.fsproj')" />
+    <ProjectReference Include="../../rbt-http/src/Rbt.Http.fsproj" Condition="'$(RbtHttpProject)' == '' And !Exists('../rbt-http/src/Rbt.Http.fsproj') And Exists('../../rbt-http/src/Rbt.Http.fsproj')" />
     <PackageReference Include="Rbt.EventLoop" Version="0.2.0" />
     <PackageReference Include="Rbt.Renderer" Version="$(RbtRendererVersion)" Condition="'$(RbtRendererProject)' == ''" />
     <ProjectReference Include="$(RbtRendererProject)" Condition="'$(RbtRendererProject)' != ''" />

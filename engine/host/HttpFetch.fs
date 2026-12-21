@@ -5,12 +5,11 @@ module Browser.HttpFetch
 open System
 open System.Globalization
 open System.IO
-open System.Net
-open System.Net.Http
 open System.Security.Cryptography
 open System.Text
 open System.Threading
 open System.Threading.Tasks
+open Rbt.Http
 
 type AbstractHttpRequestBody =
     | AbstractTextBody of string
@@ -33,31 +32,6 @@ type HttpRequest = {
     Headers: (string * string) list
     Body: RequestBody option
 }
-
-type private SegmentedByteArrayContent(segments: ArraySegment<byte> list) =
-    inherit HttpContent()
-
-    let writeSegments (stream: Stream) (cancellationToken: CancellationToken) =
-        task {
-            for segment in segments do
-                cancellationToken.ThrowIfCancellationRequested()
-                if not (isNull segment.Array) && segment.Count > 0 then
-                    do! stream.WriteAsync(segment.Array.AsMemory(segment.Offset, segment.Count), cancellationToken)
-            cancellationToken.ThrowIfCancellationRequested()
-        } :> System.Threading.Tasks.Task
-
-    override _.SerializeToStream(stream: Stream, _context: TransportContext, cancellationToken: CancellationToken) =
-        writeSegments stream cancellationToken |> fun write -> write.GetAwaiter().GetResult()
-
-    override _.SerializeToStreamAsync(stream: Stream, _context: TransportContext) =
-        writeSegments stream CancellationToken.None
-
-    override _.SerializeToStreamAsync(stream: Stream, _context: TransportContext, cancellationToken: CancellationToken) =
-        writeSegments stream cancellationToken
-
-    override _.TryComputeLength(length: byref<int64>) =
-        length <- segments |> List.sumBy (fun segment -> int64 segment.Count)
-        true
 
 let private maxAbstractHttpMessageChars = 64 * 1024 * 1024
 let private maxAbstractHttpHeaderCount = 4096
@@ -597,32 +571,39 @@ let setDocumentCookie (url: string) (text: string) =
             | _ -> ())
     | _ -> ()
 
+let private hasCtxHeader (headers: ResizeArray<string * string>) (name: string) =
+    let mutable found = false
+    for i in 0 .. headers.Count - 1 do
+        if not found && (fst headers.[i]).Equals(name, StringComparison.OrdinalIgnoreCase) then
+            found <- true
+    found
+
 /// Add Cookie header to a request from the jar
-let private addCookieHeader (request: HttpRequestMessage) =
-    let url = request.RequestUri.AbsoluteUri
+let private addCookieHeader (ctx: RequestContext) =
+    let url = ctx.Uri.AbsoluteUri
     match Environment.GetEnvironmentVariable("BROWSER_NAVIGATION_REFERER") with
     | null | "" -> ()
     | referer ->
-        if not (request.Headers.Contains("Referer")) then
-            request.Headers.TryAddWithoutValidation("Referer", referer) |> ignore
+        if not (hasCtxHeader ctx.Headers "Referer") then
+            ctx.Headers.Add("Referer", referer)
     lock cookieJarGate (fun () ->
         match cookieJar with
         | None -> ()
         | Some jar ->
-            let secure = url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            let secure = ctx.Uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)
             let cookies = Storage.WebStorage.getCookies (Storage.WebStorage.expireStale jar (cookieNowUtc ())) url secure true
             if not cookies.IsEmpty then
                 let header = Storage.WebStorage.formatCookieHeader cookies
-                request.Headers.TryAddWithoutValidation("Cookie", header) |> ignore)
+                ctx.Headers.Add("Cookie", header))
 
-/// Process Set-Cookie headers from a response
-let private processSetCookieHeaders (response: HttpResponseMessage) =
-    if response.Headers.Contains("Set-Cookie") then
-        let uri = response.RequestMessage.RequestUri
+/// Process Set-Cookie headers from a response (runs immediately on parsed headers,
+/// even if the body is later refused by a byte bound).
+let private processSetCookieHeaders (uri: Uri) (_status: int) (headers: HeaderBlock) =
+    let mutable hasSetCookie = false
+    headers.IterValues(HeaderNames.SetCookie(), fun _ -> hasSetCookie <- true)
+    if hasSetCookie then
         let domain = uri.Host
         let path = defaultCookiePath uri
-        // Each response applies to the latest immutable jar; concurrent sibling fetches
-        // must not overwrite each other's Set-Cookie updates.
         lock cookieJarGate (fun () ->
             match cookieJar with
             | None -> ()
@@ -630,44 +611,29 @@ let private processSetCookieHeaders (response: HttpResponseMessage) =
                 let now = cookieNowUtc ()
                 let mutable updatedJar = jar
                 let mutable found = false
-                for header in response.Headers do
-                    if header.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) then
-                        for value in header.Value do
-                            match Storage.WebStorage.parseSetCookieAt now value domain path with
-                            | Some cookie when cookieAcceptable uri cookie ->
-                                updatedJar <- storeCookie now updatedJar cookie
-                                found <- true
-                            | _ -> ()
+                headers.IterValues(HeaderNames.SetCookie(), fun value ->
+                    let text = value.ToAsciiString()
+                    match Storage.WebStorage.parseSetCookieAt now text domain path with
+                    | Some cookie when cookieAcceptable uri cookie ->
+                        updatedJar <- storeCookie now updatedJar cookie
+                        found <- true
+                    | _ -> ())
                 if found then cookieJar <- Some updatedJar)
 
-// BrowserHttp invokes beforeSend on every hop, before adding cookies or contacting
-// the next server. A worker script must not follow a cross-origin redirect.
-let private scriptOrigin = HttpRequestOptionsKey<Uri>("browser.worker-origin")
-
-let private beforeSend (request: HttpRequestMessage) =
-    match request.Options.TryGetValue(scriptOrigin) with
-    | true, origin ->
-        let target = request.RequestUri
-        if target.Scheme <> origin.Scheme || target.IdnHost <> origin.IdnHost || target.Port <> origin.Port
-           || target.UserInfo <> "" then
-            raise (HttpRequestException("Blocked cross-origin worker script"))
-    | _ -> ()
-    addCookieHeader request
+let private beforeHop (ctx: RequestContext) : Result<unit, string> =
+    addCookieHeader ctx
+    Ok ()
 
 let private createHttpClient () =
-    let proxy =
-        match proxyConfig with
-        | Some (ptype, host, port) -> WebProxy(UriBuilder(ptype, host, port).Uri) :> IWebProxy
-        | None -> null
-    let decompress = DecompressionMethods.GZip ||| DecompressionMethods.Deflate ||| DecompressionMethods.Brotli
-    let c = Platform.BrowserHttp.createClientWithCookies proxy decompress beforeSend processSetCookieHeaders
-    c.Timeout <- TimeSpan.FromSeconds(15.0)
-    c.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", desktopUserAgent) |> ignore
-    c.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9") |> ignore
-    c
+    let proxy = Platform.BrowserHttp.proxyConfigFromTuple proxyConfig
+    let defaults = [
+        "User-Agent", desktopUserAgent
+        "Accept-Language", "en-US,en;q=0.9"
+    ]
+    Platform.BrowserHttp.createClientWithHooks proxy true defaults (Some (TimeSpan.FromSeconds(15.0))) beforeHop processSetCookieHeaders
 
 let private clientGate = obj()
-let mutable private currentClient : HttpClient option = None
+let mutable private currentClient : FetchClient option = None
 
 let private getHttpClient () =
     lock clientGate (fun () ->
@@ -682,7 +648,7 @@ let private getHttpClient () =
 let resetHttpClient () =
     lock clientGate (fun () ->
         match currentClient with
-        | Some c -> c.Dispose()
+        | Some c -> (c :> IDisposable).Dispose()
         | None -> ()
         currentClient <- None)
 
@@ -790,10 +756,34 @@ let private ensureWithinBound (url: string) (maxBytes: int64) (length: int64) =
 let private ensureFileWithinBound (url: string) (maxBytes: int64) (path: string) =
     if maxBytes < unbounded then ensureWithinBound url maxBytes (FileInfo(path).Length)
 
-let private ensureDeclaredLengthWithinBound (url: string) (maxBytes: int64) (response: HttpResponseMessage) =
-    if maxBytes < unbounded then
-        let declared = response.Content.Headers.ContentLength
-        if declared.HasValue then ensureWithinBound url maxBytes declared.Value
+let private raiseFetchError (url: string) (err: FetchError) =
+    match err with
+    | ResponseTooLarge(u, m) -> raise (ResponseTooLargeException((if String.IsNullOrEmpty u then url else u), m))
+    | Cancelled -> raise (OperationCanceledException())
+    | other -> raise (FetchException other)
+
+let private sendRbtAsync (req: FetchRequest) (ct: CancellationToken) : Task<FetchResponse> =
+    task {
+        match! getHttpClient().SendAsync(req, ct) with
+        | Ok resp -> return resp
+        | Error err -> return raiseFetchError req.Url.AbsoluteUri err
+    }
+
+let private ensureSuccessStatus (resp: FetchResponse) =
+    if not resp.IsSuccess then
+        raise (HttpStatusException(resp.Status, resp.Reason.ToAsciiString(), resp.EffectiveUrl.AbsoluteUri))
+
+let private readResponseBytesBoundedAsync (url: string) (maxBytes: int64) (resp: FetchResponse) (ct: CancellationToken) : Task<byte[]> =
+    task {
+        match! Body.readBytesAsync url maxBytes resp.Body ct with
+        | Ok bytes -> return bytes
+        | Error err -> return raiseFetchError url err
+    }
+
+let private readResponseSegmentsBounded (url: string) (maxBytes: int64) (resp: FetchResponse) (ct: CancellationToken) : ArraySegment<byte> list =
+    match (Body.readSegmentsAsync url maxBytes resp.Body ct).GetAwaiter().GetResult() with
+    | Ok segs -> segs
+    | Error err -> raiseFetchError url err
 
 let private readStreamSegmentsBounded (url: string) (maxBytes: int64) (stream: Stream) (cancellationToken: CancellationToken) : ArraySegment<byte> list =
     let segments = ResizeArray<ArraySegment<byte>>()
@@ -864,44 +854,28 @@ let private cacheMissOffline url =
     traceCache "miss" url
     invalidOp (sprintf "HTTP cache miss in BROWSER_HTTP_CACHE_MODE=%s for %s" (cacheMode()) url)
 
-let private cacheControlForResponse (response: HttpResponseMessage) =
-    if response.Headers.CacheControl <> null then
-        parseCacheControl (response.Headers.CacheControl.ToString())
-    else
-        { MaxAge = None; NoStore = false; NoCache = false; MustRevalidate = false; Immutable = false }
+let private cacheControlForResponse (response: FetchResponse) =
+    match response.Headers.TryGetString(HeaderNames.CacheControl()) with
+    | Some cc -> parseCacheControl cc
+    | None -> { MaxAge = None; NoStore = false; NoCache = false; MustRevalidate = false; Immutable = false }
 
-let private responseContentType (response: HttpResponseMessage) =
-    if response.Content.Headers.ContentType <> null then
-        Some response.Content.Headers.ContentType.MediaType
-    else None
+let private responseContentType (response: FetchResponse) =
+    response.ContentType
 
-let private responseEffectiveUrl (url: string) (response: HttpResponseMessage) =
-    match response.RequestMessage with
-    | null -> url
-    | request when isNull request.RequestUri -> url
-    | request -> request.RequestUri.AbsoluteUri
+let private responseEffectiveUrl (url: string) (response: FetchResponse) =
+    if isNull response.EffectiveUrl then url else response.EffectiveUrl.AbsoluteUri
 
-let private rememberEffectiveUrl url response =
+let private rememberEffectiveUrl url (response: FetchResponse) =
     let effective = responseEffectiveUrl url response
     effectiveUrlCache.[url] <- effective
     effective
 
-let private cacheEntryFromResponse (url: string) (statusCode: int) (contentType: string option) (bytesLength: int) (response: HttpResponseMessage) (cc: CacheDirectives) =
+let private cacheEntryFromResponse (url: string) (statusCode: int) (contentType: string option) (bytesLength: int) (response: FetchResponse) (cc: CacheDirectives) =
     let effectiveUrl = rememberEffectiveUrl url response
-    let etag =
-        if response.Headers.ETag <> null then Some (response.Headers.ETag.ToString())
-        else None
-    let lastModified =
-        if response.Content.Headers.LastModified.HasValue then
-            Some (response.Content.Headers.LastModified.Value.ToString("R"))
-        else None
-    let expires =
-        if response.Content.Headers.Expires.HasValue then
-            Some (response.Content.Headers.Expires.Value.ToString("R"))
-        else None
-    let responseDate =
-        if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
-        else None
+    let etag = response.Headers.TryGetString(HeaderNames.ETag())
+    let lastModified = response.Headers.TryGetString(HeaderNames.LastModified())
+    let expires = response.Headers.TryGetString(HeaderNames.Expires())
+    let responseDate = response.Headers.TryGetString(HeaderNames.Date())
     { Url = url
       EffectiveUrl = Some effectiveUrl
       StatusCode = statusCode
@@ -1270,56 +1244,44 @@ let private httpFetchBoundedAsync (maxBytes: int64) acceptHttpErrors (url: strin
                     let! bytes = File.ReadAllBytesAsync(dataPath hash, cancellationToken)
                     return finish entry.StatusCode bytes entry.ContentType entry.EffectiveUrl
                 }
-                let readBody (response: HttpResponseMessage) = task {
-                    if maxBytes = unbounded then
-                        return! response.Content.ReadAsByteArrayAsync(cancellationToken)
-                    else
-                        ensureDeclaredLengthWithinBound url maxBytes response
-                        use! stream = response.Content.ReadAsStreamAsync(cancellationToken)
-                        return segmentsToBytes (readStreamSegmentsBounded url maxBytes stream cancellationToken)
-                }
-                let readResponse (response: HttpResponseMessage) = task {
-                    if not acceptHttpErrors then response.EnsureSuccessStatusCode() |> ignore
-                    let! bytes = readBody response
+                let readResponse (response: FetchResponse) = task {
+                    if not acceptHttpErrors then ensureSuccessStatus response
+                    let! bytes = readResponseBytesBoundedAsync url maxBytes response cancellationToken
                     let ct = responseContentType response
-                    let status = int response.StatusCode
+                    let status = response.Status
                     let effectiveUrl =
-                        if response.IsSuccessStatusCode then
+                        if response.IsSuccess then
                             let cc = cacheControlForResponse response
                             let entry = cacheEntryFromResponse url status ct bytes.Length response cc
                             writeCachedBytes hash bytes entry cc
                             contentTypeCache.[url] <- ct
                             entry.EffectiveUrl
                         else
-                            // A document can display a failed response, but shared
-                            // resource caches must not start serving it as a hit.
                             Some (responseEffectiveUrl url response)
                     return finish status bytes ct effectiveUrl
                 }
-                let send (request: HttpRequestMessage) =
-                    getHttpClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
                 match readMetaWithCancellation hash cancellationToken with
                 | Some entry when File.Exists(dataPath hash) && isFresh entry ->
                     touchAccess hash entry
                     return! readCachedBody entry
                 | Some entry when File.Exists(dataPath hash) ->
-                    use request = new HttpRequestMessage(HttpMethod.Get, url)
+                    let mutable req = Request.get (Uri url)
                     match entry.ETag with
-                    | Some etag -> request.Headers.TryAddWithoutValidation("If-None-Match", etag) |> ignore
+                    | Some etag -> req <- req |> Request.withHeader "If-None-Match" etag
                     | None -> ()
                     match entry.LastModified with
-                    | Some lm -> request.Headers.TryAddWithoutValidation("If-Modified-Since", lm) |> ignore
+                    | Some lm -> req <- req |> Request.withHeader "If-Modified-Since" lm
                     | None -> ()
                     try
-                        use! response = send request
-                        if not acceptHttpErrors && response.StatusCode <> Net.HttpStatusCode.NotModified then
+                        use! response = sendRbtAsync req cancellationToken
+                        if not acceptHttpErrors && response.Status <> 304 then
                             rememberEffectiveUrl url response |> ignore
-                        if response.StatusCode = Net.HttpStatusCode.NotModified then
+                        if response.Status = 304 then
                             let effectiveUrl = rememberEffectiveUrl url response
                             let cc = cacheControlForResponse response
                             let responseDate =
-                                if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
-                                else entry.ResponseDate
+                                response.Headers.TryGetString(HeaderNames.Date())
+                                |> Option.orElse entry.ResponseDate
                             let updated =
                                 { entry with
                                     EffectiveUrl = Some effectiveUrl
@@ -1340,8 +1302,7 @@ let private httpFetchBoundedAsync (maxBytes: int64) acceptHttpErrors (url: strin
                         touchAccess hash entry
                         return! readCachedBody entry
                 | _ ->
-                    use request = new HttpRequestMessage(HttpMethod.Get, url)
-                    use! response = send request
+                    use! response = sendRbtAsync (Request.get (Uri url)) cancellationToken
                     return! readResponse response
     }
 
@@ -1466,26 +1427,25 @@ let private traceFetchRequestSummary (url: string) (httpMethod: string) (headers
             (clean (headerValue "Accept"))
             (clean url)
 
-let private attachRequestBody (request: HttpRequestMessage) (headers: (string * string) list) (body: RequestBody option) : unit =
+let private buildRbtBody (headers: (string * string) list) (body: RequestBody option) : Rbt.Http.RequestBody =
     match body with
+    | None -> Rbt.Http.Empty
     | Some (TextRequestBody text) ->
-        request.Content <- new StringContent(text, Encoding.UTF8, requestContentType headers |> Option.defaultValue "text/plain")
+        let ct = requestContentType headers |> Option.defaultValue "text/plain"
+        Rbt.Http.Utf8Text(text, ValueSome ct)
     | Some (SegmentedRequestBody segments) ->
-        let content = new SegmentedByteArrayContent(segments)
-        match requestContentType headers with
-        | Some mediaType when not (String.IsNullOrWhiteSpace mediaType) ->
-            content.Headers.TryAddWithoutValidation("Content-Type", mediaType) |> ignore
-        | _ -> ()
-        request.Content <- content
-    | None -> ()
+        let mems =
+            segments
+            |> List.choose (fun seg ->
+                if isNull seg.Array || seg.Count <= 0 then None
+                else Some (ReadOnlyMemory<byte>(seg.Array, seg.Offset, seg.Count)))
+        Rbt.Http.Segments mems
 
-let private createRequestWithBody (url: string) (httpMethod: string) (headers: (string * string) list) (body: RequestBody option) =
+let private createRequestWithBody (url: string) (httpMethod: string) (headers: (string * string) list) (body: RequestBody option) : FetchRequest =
     traceFetchRequestSummary url httpMethod headers body
-    let request = new HttpRequestMessage(new HttpMethod(httpMethod), url)
-    for (k, v) in headers do
-        request.Headers.TryAddWithoutValidation(k, v) |> ignore
-    attachRequestBody request headers body
-    request
+    Request.create (HttpMethod.Parse httpMethod) (Uri url)
+    |> Request.withHeaders headers
+    |> Request.withBody (buildRbtBody headers body)
 
 let private fetchBytesWithRequestBody (url: string) (httpMethod: string) (headers: (string*string) list) (body: RequestBody option) : int * byte[] * string option =
     match tryDecodeDataUrl url with
@@ -1517,25 +1477,25 @@ let private fetchBytesWithRequestBody (url: string) (httpMethod: string) (header
                     finish 204 Array.empty<byte> (Some "text/plain")
                 | None when cacheOfflineOnly() -> cacheMissOffline url
                 | None ->
-                    use request = createRequestWithBody url httpMethod headers body
-                    use response = getHttpClient().Send(request)
+                    let request = createRequestWithBody url httpMethod headers body
+                    use response = (sendRbtAsync request CancellationToken.None).GetAwaiter().GetResult()
                     rememberEffectiveUrl url response |> ignore
-                    let bytes = response.Content.ReadAsByteArrayAsync().Result
+                    let bytes = (readResponseBytesBoundedAsync url unbounded response CancellationToken.None).GetAwaiter().GetResult()
                     let contentType = responseContentType response
                     let cc = cacheControlForResponse response
-                    let status = int response.StatusCode
+                    let status = response.Status
                     if status >= 200 && status < 400 then
                         let entry = cacheEntryFromResponse url status contentType bytes.Length response cc
                         for cacheHash in forcedCacheHashes do
                             writeCachedBytes cacheHash bytes entry cc
                     finish status bytes contentType
             | [] ->
-                use request = createRequestWithBody url httpMethod headers body
-                use response = getHttpClient().Send(request)
+                let request = createRequestWithBody url httpMethod headers body
+                use response = (sendRbtAsync request CancellationToken.None).GetAwaiter().GetResult()
                 rememberEffectiveUrl url response |> ignore
-                let bytes = response.Content.ReadAsByteArrayAsync().Result
+                let bytes = (readResponseBytesBoundedAsync url unbounded response CancellationToken.None).GetAwaiter().GetResult()
                 let contentType = responseContentType response
-                finish (int response.StatusCode) bytes contentType
+                finish response.Status bytes contentType
 
 let private fetchResponseSegmentsWithRequestBodyBounded (maxBytes: int64) (url: string) (httpMethod: string) (headers: (string*string) list) (body: RequestBody option) (cancellationToken: CancellationToken) =
     cancellationToken.ThrowIfCancellationRequested()
@@ -1580,18 +1540,16 @@ let private fetchResponseSegmentsWithRequestBodyBounded (maxBytes: int64) (url: 
                     | None when cacheOfflineOnly() -> cacheMissOffline url
                     | None ->
                         cancellationToken.ThrowIfCancellationRequested()
-                        use request = createRequestWithBody url httpMethod headers body
-                        use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                        let request = createRequestWithBody url httpMethod headers body
+                        use response = (sendRbtAsync request cancellationToken).GetAwaiter().GetResult()
                         cancellationToken.ThrowIfCancellationRequested()
                         let effectiveUrl = rememberEffectiveUrl url response
                         let contentType = responseContentType response
-                        ensureDeclaredLengthWithinBound url maxBytes response
-                        use stream = response.Content.ReadAsStreamAsync(cancellationToken).GetAwaiter().GetResult()
-                        let segments = readStreamSegmentsBounded url maxBytes stream cancellationToken
+                        let segments = readResponseSegmentsBounded url maxBytes response cancellationToken
                         let bytes = segmentsToBytes segments
                         cancellationToken.ThrowIfCancellationRequested()
                         let cc = cacheControlForResponse response
-                        let status = int response.StatusCode
+                        let status = response.Status
                         if status >= 200 && status < 400 then
                             let entry = cacheEntryFromResponse url status contentType bytes.Length response cc
                             for cacheHash in forcedCacheHashes do
@@ -1600,14 +1558,13 @@ let private fetchResponseSegmentsWithRequestBodyBounded (maxBytes: int64) (url: 
                         finish status segments contentType (Some effectiveUrl)
                 | [] ->
                     cancellationToken.ThrowIfCancellationRequested()
-                    use request = createRequestWithBody url httpMethod headers body
-                    use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                    let request = createRequestWithBody url httpMethod headers body
+                    use response = (sendRbtAsync request cancellationToken).GetAwaiter().GetResult()
                     cancellationToken.ThrowIfCancellationRequested()
                     let effectiveUrl = rememberEffectiveUrl url response
                     let contentType = responseContentType response
-                    ensureDeclaredLengthWithinBound url maxBytes response
-                    use stream = response.Content.ReadAsStreamAsync(cancellationToken).GetAwaiter().GetResult()
-                    finish (int response.StatusCode) (readStreamSegmentsBounded url maxBytes stream cancellationToken) contentType (Some effectiveUrl)
+                    let segments = readResponseSegmentsBounded url maxBytes response cancellationToken
+                    finish response.Status segments contentType (Some effectiveUrl)
 
 let private fetchResponseSegmentsWithRequestBody (url: string) (httpMethod: string) (headers: (string*string) list) (body: RequestBody option) (cancellationToken: CancellationToken) =
     fetchResponseSegmentsWithRequestBodyBounded unbounded url httpMethod headers body cancellationToken
@@ -1801,15 +1758,19 @@ let fetchWorkerScript (owner: Uri) (url: string) (maxBytes: int64) (token: Cance
             segmentsToBytes segments, contentType, url
         | _ -> cacheMissOffline url
     else
-    use request = new HttpRequestMessage(HttpMethod.Get, url)
-    request.Options.Set(scriptOrigin, owner)
-    request.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "worker") |> ignore
-    request.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "same-origin") |> ignore
-    use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead, token)
-    response.EnsureSuccessStatusCode() |> ignore
-    ensureDeclaredLengthWithinBound url maxBytes response
-    use stream = response.Content.ReadAsStreamAsync(token).GetAwaiter().GetResult()
-    let bytes = readStreamSegmentsBounded url maxBytes stream token |> segmentsToBytes
+    let request =
+        Request.get (Uri url)
+        |> Request.withHeader "Sec-Fetch-Dest" "worker"
+        |> Request.withHeader "Sec-Fetch-Mode" "same-origin"
+        |> Request.withBeforeHop (fun ctx ->
+            let target = ctx.Uri
+            if target.Scheme <> owner.Scheme || target.IdnHost <> owner.IdnHost || target.Port <> owner.Port
+               || target.UserInfo <> "" then
+                Error "Blocked cross-origin worker script"
+            else Ok ())
+    use response = (sendRbtAsync request token).GetAwaiter().GetResult()
+    ensureSuccessStatus response
+    let bytes = (readResponseBytesBoundedAsync url maxBytes response token).GetAwaiter().GetResult()
     bytes, responseContentType response, responseEffectiveUrl url response
 
 let fetchByteSegmentsWithContentType (url: string) =
@@ -1830,21 +1791,19 @@ let private fetchByteSegmentsWithEffectiveUrlCore acceptHttpErrors (url: string)
         | None ->
             if cacheOfflineOnly() || httpTraceReplayEnabled() then
                 failwithf "Cannot determine final URL for cached resource %s while offline" url
-            use request = new HttpRequestMessage(HttpMethod.Get, url)
-            use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-            if not acceptHttpErrors then response.EnsureSuccessStatusCode() |> ignore
+            use response = (sendRbtAsync (Request.get (Uri url)) cancellationToken).GetAwaiter().GetResult()
+            if not acceptHttpErrors then ensureSuccessStatus response
             let effective =
-                if response.IsSuccessStatusCode then rememberEffectiveUrl url response
+                if response.IsSuccess then rememberEffectiveUrl url response
                 else responseEffectiveUrl url response
             let ct = responseContentType response
-            use stream = response.Content.ReadAsStreamAsync(cancellationToken).GetAwaiter().GetResult()
-            let freshSegments = readStreamSegments stream cancellationToken
+            let freshSegments = readResponseSegmentsBounded url unbounded response cancellationToken
             let cc = cacheControlForResponse response
-            if response.IsSuccessStatusCode && (not cc.NoStore || forceCacheReads()) then
+            if response.IsSuccess && (not cc.NoStore || forceCacheReads()) then
                 let bytes = segmentsToBytes freshSegments
-                let entry = cacheEntryFromResponse url (int response.StatusCode) ct bytes.Length response cc
+                let entry = cacheEntryFromResponse url response.Status ct bytes.Length response cc
                 writeCachedBytes (hashUrl url) bytes entry cc
-            int response.StatusCode, freshSegments, ct, effective
+            response.Status, freshSegments, ct, effective
 
 /// A resource's final URL is the base for its relative references after HTTP
 /// redirects. Older cache entries without that metadata are refreshed once.

@@ -13,7 +13,6 @@ open System.Diagnostics
 open System.IO
 open System.IO.Compression
 open System.Net
-open System.Net.Http
 open System.Net.Sockets
 open System.Text
 open System.Threading
@@ -128,7 +127,7 @@ let run () =
         let result = if pending.IsFaulted then Error pending.Exception.InnerExceptions.[0] else Ok pending.Result
         result, clock.Elapsed
     let bounded name target = outcome name (fun () -> HttpFetch.fetchByteSegmentsBounded target bound CancellationToken.None)
-    let joined (segments: ArraySegment<byte> list) = segments |> Seq.collect id |> Seq.toArray
+    let joined (segments: ArraySegment<byte> list) = segments |> List.map (fun s -> s.ToArray()) |> Array.concat
     let expectBytes name target (expected: byte[]) =
         match bounded name target with
         | Ok (segments, _), _ when joined segments = expected -> printfn "PASS %s" name
@@ -173,7 +172,7 @@ let run () =
         printfn "PASS the cached body was refused without a second request"
         // A live HTTP error fails the fetch, as the media path's previous fetch did.
         match bounded "HTTP 404" (url "missing" "1") with
-        | Error (:? HttpRequestException), _ -> printfn "PASS HTTP 404 fails the fetch"
+        | Error (:? Rbt.Http.HttpStatusException as ex), _ when ex.Status = 404 -> printfn "PASS HTTP 404 fails the fetch"
         | other, _ -> failwithf "FAIL HTTP 404: %A" other
         // The cookie jar is consulted, and a refused response's Set-Cookie still applies.
         let jarCookie =

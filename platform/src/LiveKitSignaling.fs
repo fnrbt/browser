@@ -4,11 +4,11 @@ module Platform.LiveKitSignaling
 
 open System
 open System.IO
-open System.Net.WebSockets
 open System.Text
 open System.Threading
 open System.Threading.Tasks
 open System.Security.Cryptography
+open Rbt.Http.WebSocket
 
 // ============================================================================
 // Minimal protobuf wire format (byte[] based, no Span)
@@ -225,23 +225,41 @@ let generateToken (apiKey: string) (apiSecret: string) (room: string) (identity:
 // WebSocket connection
 // ============================================================================
 
-let connectWs (url: string) (token: string) (ct: CancellationToken) : Task<ClientWebSocket> =
+let connectWs (url: string) (token: string) (ct: CancellationToken) : Task<WsClient> =
     task {
-        let ws = new ClientWebSocket()
         let uri = Uri($"{url}/rtc?access_token={token}&auto_subscribe=1&protocol=9")
-        do! Platform.BrowserHttp.connectWebSocket ws uri ct
-        return ws
+        match! Platform.BrowserHttp.connectWebSocket uri [] [] ct with
+        | Ok ws -> return ws
+        | Error err -> return raise (Rbt.Http.FetchException err)
     }
 
-let receiveMsg (ws: ClientWebSocket) (ct: CancellationToken) : Task<LkSignalResponse option> =
+let receiveMsg (ws: WsClient) (ct: CancellationToken) : Task<LkSignalResponse option> =
     task {
-        let buf = Array.zeroCreate<byte> 65536
         try
-            let! result = ws.ReceiveAsync(ArraySegment<byte>(buf), ct)
-            if result.MessageType = WebSocketMessageType.Binary && result.Count > 0 then
-                let data = buf.[..result.Count - 1]
+            let chunks = ResizeArray<byte[]>()
+            let mutable total = 0
+            let mutable doneMsg = false
+            let mutable valid = true
+            while not doneMsg && valid do
+                match! ws.ReceiveFrameAsync(ct) with
+                | Ok (WsFrame.Data(WsOpcode.Binary, payload, fin)) ->
+                    if payload.Length > 0 then
+                        chunks.Add(payload.ToArray())
+                        total <- total + payload.Length
+                    if fin then doneMsg <- true
+                | _ ->
+                    valid <- false
+            if valid && total > 0 then
+                let data =
+                    if chunks.Count = 1 then chunks.[0]
+                    else
+                        let joined = Array.zeroCreate<byte> total
+                        let mutable off = 0
+                        for c in chunks do
+                            Array.Copy(c, 0, joined, off, c.Length)
+                            off <- off + c.Length
+                        joined
                 let parsed = parseSignalResponse data
-                // Log raw field numbers for debugging
                 let fields = Protobuf.iterFields data 0 data.Length
                 let fieldNums = fields |> List.map (fun (f,_,_) -> string f) |> String.concat ","
                 eprintfn "[LK-raw] %d bytes fields=[%s] → %A" data.Length fieldNums parsed
@@ -250,5 +268,9 @@ let receiveMsg (ws: ClientWebSocket) (ct: CancellationToken) : Task<LkSignalResp
         with _ -> return None
     }
 
-let sendMsg (ws: ClientWebSocket) (data: byte[]) (ct: CancellationToken) : Task =
-    task { do! ws.SendAsync(ArraySegment<byte>(data), WebSocketMessageType.Binary, true, ct) }
+let sendMsg (ws: WsClient) (data: byte[]) (ct: CancellationToken) : Task =
+    task {
+        match! ws.SendAsync(WsOpcode.Binary, ReadOnlyMemory<byte>(data), true, ct) with
+        | Ok () -> ()
+        | Error err -> return raise (Rbt.Http.FetchException err)
+    }

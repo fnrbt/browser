@@ -754,8 +754,17 @@ let private loadCase (dir: string) (defaultWidth: int) (defaultHeight: int) : Ca
 
 let private userAgent = "Mozilla/5.0 (X11; Linux x86_64) browser-engine-oracle"
 
-let private fetchText (client: Net.Http.HttpClient) (url: string) : string =
-    client.GetStringAsync(url).GetAwaiter().GetResult()
+let private fetchText (client: Rbt.Http.FetchClient) (url: string) : string =
+    match (client.SendAsync(Rbt.Http.Request.get (Uri url), Threading.CancellationToken.None)).GetAwaiter().GetResult() with
+    | Error err -> raise (Rbt.Http.FetchException err)
+    | Ok resp ->
+        use resp = resp
+        if not resp.IsSuccess then
+            raise (Rbt.Http.HttpStatusException(resp.Status, resp.Reason.ToAsciiString(), resp.EffectiveUrl.AbsoluteUri))
+        let ct = resp.Headers.TryGetFirst(Rbt.Http.HeaderNames.ContentType())
+        match (Rbt.Http.Body.readTextAsync url Int64.MaxValue ct resp.Body Threading.CancellationToken.None).GetAwaiter().GetResult() with
+        | Ok text -> text
+        | Error err -> raise (Rbt.Http.FetchException err)
 
 let private renderDotNet (case: Case) : string * float =
     Browser.StaticRender.installOracleHost ()
@@ -857,8 +866,7 @@ let engineDiff (args: string list) : int =
         let case =
             if Directory.Exists source then loadCase source width height
             elif source.StartsWith("http://") || source.StartsWith("https://") then
-                use client = Platform.BrowserHttp.createClient Net.Http.HttpClient.DefaultProxy Net.DecompressionMethods.None
-                client.DefaultRequestHeaders.UserAgent.ParseAdd userAgent
+                use client = Platform.BrowserHttp.createSimpleClient Rbt.Http.SystemEnvironment false [ "User-Agent", userAgent ]
                 { Name = source; Html = fetchText client source; Css = ""; Width = width; Height = height }
             else { Name = source; Html = File.ReadAllText source; Css = ""; Width = width; Height = height }
         match compareCase case with
@@ -980,8 +988,7 @@ let engineRecord (args: string list) : int =
             match rest with
             | w :: h :: _ -> int w, int h
             | _ -> 1024, 768
-        use client = Platform.BrowserHttp.createClient Net.Http.HttpClient.DefaultProxy Net.DecompressionMethods.None
-        client.DefaultRequestHeaders.UserAgent.ParseAdd userAgent
+        use client = Platform.BrowserHttp.createSimpleClient Rbt.Http.SystemEnvironment false [ "User-Agent", userAgent ]
         let html = fetchText client url
         let baseUri = Uri url
         let sheets =

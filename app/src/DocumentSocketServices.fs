@@ -2,10 +2,9 @@ module App.DocumentSocketServices
 
 open System
 open System.Collections.Generic
-open System.IO
-open System.Net.WebSockets
 open System.Threading
 open System.Threading.Tasks
+open Rbt.Http.WebSocket
 
 /// Events contain only parent-owned data, never document heap values.
 type Event =
@@ -20,7 +19,7 @@ type private Outgoing =
 
 type private Connection = {
     Id: int
-    Socket: ClientWebSocket
+    mutable Socket: WsClient option
     Cancellation: CancellationTokenSource
     Outgoing: Queue<Outgoing>
     mutable Sending: bool
@@ -29,17 +28,15 @@ type private Connection = {
     mutable IncomingBytes: int
 }
 
-/// Owns all native WebSockets and their event and send buffers for one document.
+/// Owns all native WebSockets (Rbt.Http WsClient over Rbt.Tls) and their event
+/// and send buffers for one document.
 type Session(?onReady: unit -> unit) =
     let gate = obj()
     let connections = Dictionary<int, Connection>()
     let events = Queue<int * Event>()
-    // Terminal events wait here when the bounded event queue is full. Each failed
-    // connection contributes at most one pair, and cannot generate more events.
     let terminals = Queue<int * Event>()
     let maxBytes = 16 * 1024 * 1024
     let maxEvents = 64
-    // Bound deferred terminal events even if the consumer stops polling.
     let maxConnectionsAndDeferredEvents = 64
     let maxSends = 64
     let mutable pendingBytes = 0
@@ -73,8 +70,15 @@ type Session(?onReady: unit -> unit) =
 
     let stop (conn: Connection) =
         try conn.Cancellation.Cancel() with _ -> ()
-        try conn.Socket.Abort() with _ -> ()
-        try conn.Socket.Dispose() with _ -> ()
+        let sock = lock gate (fun () ->
+            let s = conn.Socket
+            conn.Socket <- None
+            s)
+        match sock with
+        | Some ws ->
+            try ws.Abort() with _ -> ()
+            try (ws :> IDisposable).Dispose() with _ -> ()
+        | None -> ()
         try conn.Cancellation.Dispose() with _ -> ()
 
     let finish (conn: Connection) (terminalEvents: Event list) =
@@ -112,8 +116,6 @@ type Session(?onReady: unit -> unit) =
         elif result = 2 then fail conn "WebSocket event queue limit exceeded"
         result = 1
 
-    // Reserve before assembling fragments; completed messages keep the same
-    // reservation until their event is taken by the consumer.
     let reserveIncoming (conn: Connection) count =
         lock gate (fun () ->
             if disposed || conn.Finished then 0
@@ -125,8 +127,6 @@ type Session(?onReady: unit -> unit) =
                 1)
 
     let startTask (work: unit -> Task) =
-        // Every worker handles its own failures; the continuation observes even
-        // unexpected faults (including faults in cleanup).
         let running = Task.Run(Func<Task>(work))
         running.ContinueWith(Action<Task>(fun t -> if t.IsFaulted then ignore t.Exception), TaskContinuationOptions.ExecuteSynchronously) |> ignore
 
@@ -136,25 +136,35 @@ type Session(?onReady: unit -> unit) =
                 try
                     let mutable running = true
                     while running do
-                        let next =
+                        let next, sock =
                             lock gate (fun () ->
                                 if disposed || conn.Finished || conn.Outgoing.Count = 0 then
                                     conn.Sending <- false
-                                    None
-                                else Some(conn.Outgoing.Dequeue()))
-                        match next with
-                        | None -> running <- false
-                        | Some(SendMessage(opcode, bytes)) ->
+                                    None, None
+                                else
+                                    match conn.Socket with
+                                    | Some ws -> Some(conn.Outgoing.Dequeue()), Some ws
+                                    | None ->
+                                        conn.Sending <- false
+                                        None, None)
+                        match next, sock with
+                        | None, _ | _, None -> running <- false
+                        | Some(SendMessage(opcode, bytes)), Some ws ->
                             try
-                                let kind = if opcode = 2 then WebSocketMessageType.Binary else WebSocketMessageType.Text
-                                do! conn.Socket.SendAsync(ArraySegment<byte>(bytes), kind, true, conn.Cancellation.Token)
+                                let kind = if opcode = 2 then WsOpcode.Binary else WsOpcode.Text
+                                match! ws.SendAsync(kind, ReadOnlyMemory<byte>(bytes), true, conn.Cancellation.Token) with
+                                | Result.Ok () -> ()
+                                | Result.Error Rbt.Http.Cancelled when conn.Cancellation.IsCancellationRequested -> running <- false
+                                | Result.Error err ->
+                                    fail conn (err.ToString())
+                                    running <- false
                             finally
                                 lock gate (fun () ->
                                     pendingBytes <- pendingBytes - bytes.Length
                                     pendingSends <- pendingSends - 1)
-                        | Some(SendClose code) ->
-                            let status = enum<WebSocketCloseStatus>(if code > 0 then code else 1000)
-                            do! conn.Socket.CloseOutputAsync(status, "", conn.Cancellation.Token)
+                        | Some(SendClose code), Some ws ->
+                            let c = if code > 0 then uint16 code else 1000us
+                            do! ws.CloseAsync(c, "", conn.Cancellation.Token)
                 with
                 | :? OperationCanceledException when conn.Cancellation.IsCancellationRequested -> ()
                 | ex -> fail conn ex.Message
@@ -164,39 +174,68 @@ type Session(?onReady: unit -> unit) =
         startTask (fun () ->
             task {
                 try
-                    for protocol in protocols do
-                        let p = protocol.Trim()
-                        if p <> "" then conn.Socket.Options.AddSubProtocol p
-                    do! Platform.BrowserHttp.connectWebSocket conn.Socket (Uri url) conn.Cancellation.Token
-                    let protocol = if isNull conn.Socket.SubProtocol then "" else conn.Socket.SubProtocol
-                    if enqueue conn (Open protocol) then
-                        let buffer = Array.zeroCreate<byte> 65536
-                        use message = new MemoryStream()
-                        let mutable running = true
-                        while running do
-                            let! result = conn.Socket.ReceiveAsync(ArraySegment<byte>(buffer), conn.Cancellation.Token)
-                            if result.MessageType = WebSocketMessageType.Close then
-                                let code = if conn.Socket.CloseStatus.HasValue then int conn.Socket.CloseStatus.Value else 1000
-                                let reason = if isNull conn.Socket.CloseStatusDescription then "" else conn.Socket.CloseStatusDescription
-                                finish conn [Close(code, reason)]
-                                running <- false
-                            else
-                                match reserveIncoming conn result.Count with
-                                | 0 -> running <- false
-                                | 2 ->
-                                    fail conn "WebSocket incoming message exceeds 16 MiB limit"
-                                    running <- false
-                                | 3 ->
-                                    fail conn "WebSocket incoming byte budget exceeded"
-                                    running <- false
-                                | _ ->
-                                    message.Write(buffer, 0, result.Count)
-                                    if result.EndOfMessage then
-                                        let opcode = if result.MessageType = WebSocketMessageType.Binary then 2 else 1
-                                        let bytes = message.ToArray()
-                                        message.SetLength(0L)
-                                        message.Capacity <- 0
-                                        if not (enqueue conn (Message(opcode, bytes))) then running <- false
+                    let cleanProtocols =
+                        protocols |> List.map (fun p -> p.Trim()) |> List.filter (fun p -> p <> "")
+                    match! Platform.BrowserHttp.connectWebSocket (Uri url) cleanProtocols [] conn.Cancellation.Token with
+                    | Result.Error Rbt.Http.Cancelled when conn.Cancellation.IsCancellationRequested -> ()
+                    | Result.Error err -> fail conn (err.ToString())
+                    | Result.Ok ws ->
+                        let attached, kickSender =
+                            lock gate (fun () ->
+                                if disposed || conn.Finished then false, false
+                                else
+                                    conn.Socket <- Some ws
+                                    let kick = conn.Outgoing.Count > 0 && not conn.Sending
+                                    if kick then conn.Sending <- true
+                                    true, kick)
+                        if not attached then
+                            ws.Abort()
+                            (ws :> IDisposable).Dispose()
+                        else
+                            if kickSender then startSender conn
+                            let protocol = defaultArg ws.Subprotocol ""
+                            if enqueue conn (Open protocol) then
+                                let fragments = ResizeArray<byte[]>()
+                                let mutable fragTotal = 0
+                                let mutable running = true
+                                while running do
+                                    match! ws.ReceiveFrameAsync(conn.Cancellation.Token) with
+                                    | Result.Error Rbt.Http.Cancelled when conn.Cancellation.IsCancellationRequested ->
+                                        running <- false
+                                    | Result.Error err ->
+                                        fail conn (err.ToString())
+                                        running <- false
+                                    | Result.Ok (WsFrame.Close(code, reason)) ->
+                                        finish conn [Close(int code, reason)]
+                                        running <- false
+                                    | Result.Ok (WsFrame.Data(opcode, payload, fin)) ->
+                                        match reserveIncoming conn payload.Length with
+                                        | 0 -> running <- false
+                                        | 2 ->
+                                            fail conn "WebSocket incoming message exceeds 16 MiB limit"
+                                            running <- false
+                                        | 3 ->
+                                            fail conn "WebSocket incoming byte budget exceeded"
+                                            running <- false
+                                        | _ ->
+                                            let opInt = match opcode with WsOpcode.Binary -> 2 | WsOpcode.Text -> 1
+                                            if fin && fragments.Count = 0 then
+                                                // Fast path: single-frame message copied once directly out of SlabBuffer.
+                                                let bytes = if payload.IsEmpty then Array.empty<byte> else payload.ToArray()
+                                                if not (enqueue conn (Message(opInt, bytes))) then running <- false
+                                            else
+                                                if not payload.IsEmpty then
+                                                    fragments.Add(payload.ToArray())
+                                                    fragTotal <- fragTotal + payload.Length
+                                                if fin then
+                                                    let bytes = Array.zeroCreate<byte> fragTotal
+                                                    let mutable off = 0
+                                                    for chunk in fragments do
+                                                        Array.Copy(chunk, 0, bytes, off, chunk.Length)
+                                                        off <- off + chunk.Length
+                                                    fragments.Clear()
+                                                    fragTotal <- 0
+                                                    if not (enqueue conn (Message(opInt, bytes))) then running <- false
                 with
                 | :? OperationCanceledException when conn.Cancellation.IsCancellationRequested -> ()
                 | ex -> fail conn ex.Message
@@ -207,7 +246,7 @@ type Session(?onReady: unit -> unit) =
         else
             let conn = {
                 Id = id
-                Socket = new ClientWebSocket()
+                Socket = None
                 Cancellation = new CancellationTokenSource()
                 Outgoing = Queue<Outgoing>()
                 Sending = false
@@ -221,15 +260,9 @@ type Session(?onReady: unit -> unit) =
                     connections.Add(id, conn)
                     true)
             if accepted then startReceive conn url protocols
-            else
-                conn.Socket.Dispose()
-                conn.Cancellation.Dispose()
+            else conn.Cancellation.Dispose()
             accepted
 
-    /// A true result means the request was processed, not necessarily sent:
-    /// invalid sends and resource overflow produce Error and Close events.
-    /// When queued, ownership of bytes transfers to the session; the caller
-    /// must not mutate it after this method returns.
     member _.Send(id: int, opcode: int, bytes: byte[]) : bool =
         let mutable toStart = None
         let mutable toFail = None
@@ -246,7 +279,7 @@ type Session(?onReady: unit -> unit) =
                     pendingBytes <- pendingBytes + bytes.Length
                     pendingSends <- pendingSends + 1
                     conn.Outgoing.Enqueue(SendMessage(opcode, bytes))
-                    if not conn.Sending then
+                    if conn.Socket.IsSome && not conn.Sending then
                         conn.Sending <- true
                         toStart <- Some conn
                 true
@@ -263,7 +296,7 @@ type Session(?onReady: unit -> unit) =
                 if not conn.Closing then
                     conn.Closing <- true
                     conn.Outgoing.Enqueue(SendClose code)
-                    if not conn.Sending then
+                    if conn.Socket.IsSome && not conn.Sending then
                         conn.Sending <- true
                         toStart <- Some conn
                 true

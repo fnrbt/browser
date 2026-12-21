@@ -10296,8 +10296,8 @@ let private testHttpErrorDocumentNavigation () =
             try
                 Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url System.Threading.CancellationToken.None |> ignore
                 false
-            with :? System.Net.Http.HttpRequestException as ex ->
-                ex.StatusCode = System.Nullable(System.Net.HttpStatusCode.Forbidden)
+            with :? Rbt.Http.HttpStatusException as ex ->
+                ex.Status = 403
         displayed && recorded && resourceRejected,
         sprintf "displayed=%b, request=%A, resource rejected=%b" displayed completed resourceRejected)
 

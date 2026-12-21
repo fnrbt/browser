@@ -4,10 +4,11 @@ module Browser.WasmHost
 
 open System
 open System.Collections.Generic
-open System.Net.Http
 open System.Runtime.InteropServices
+open System.Threading
 open System.Threading.Tasks
 open Browser.SharedMemory
+open Rbt.Http
 
 /// WASM instance state
 type WasmInstance = {
@@ -32,7 +33,7 @@ type CompileResult =
 /// WASM host manages all instances
 type WasmHost() =
     let instances = Dictionary<int, WasmInstance>()
-    let httpClient = Platform.BrowserHttp.createClient HttpClient.DefaultProxy Net.DecompressionMethods.None
+    let httpClient = Platform.BrowserHttp.createSimpleClient SystemEnvironment false []
     let mutable nextInstanceId = 1
 
     /// Reserve 4GB virtual memory for WASM linear memory (guard page technique)
@@ -96,6 +97,20 @@ type WasmHost() =
         with ex ->
             Error ex.Message
 
+    member private this.DownloadWasmAsync(url: string) : Task<Result<byte[], string>> =
+        task {
+            match! httpClient.SendAsync(Request.get (Uri url), CancellationToken.None) with
+            | Result.Error err -> return Result.Error (err.ToString())
+            | Result.Ok response ->
+                use response = response
+                if not response.IsSuccess then
+                    return Result.Error $"HTTP {response.Status} {response.Reason.ToAsciiString()} for {url}"
+                else
+                    match! Body.readBytesAsync url Int64.MaxValue response.Body CancellationToken.None with
+                    | Result.Error err -> return Result.Error (err.ToString())
+                    | Result.Ok bytes -> return Result.Ok bytes
+        }
+
     /// Instantiate WASM from URL (async, streams bytes)
     member this.InstantiateFromUrl(url: string) : Task<int * CompileResult> =
         task {
@@ -103,20 +118,15 @@ type WasmHost() =
             nextInstanceId <- nextInstanceId + 1
 
             try
-                // Download WASM bytes
-                let! response = httpClient.GetAsync(url)
-                response.EnsureSuccessStatusCode() |> ignore
-                let! wasmBytes = response.Content.ReadAsByteArrayAsync()
-
-                // Compile
-                let result = this.CompileWasm(wasmBytes, instanceId)
-
-                match result with
-                | Success instance ->
-                    instances.[instanceId] <- instance
-                | Error _ -> ()
-
-                return (instanceId, result)
+                match! this.DownloadWasmAsync(url) with
+                | Result.Error msg -> return (instanceId, Error msg)
+                | Result.Ok wasmBytes ->
+                    let result = this.CompileWasm(wasmBytes, instanceId)
+                    match result with
+                    | Success instance ->
+                        instances.[instanceId] <- instance
+                    | Error _ -> ()
+                    return (instanceId, result)
             with ex ->
                 return (instanceId, Error ex.Message)
         }
@@ -172,22 +182,19 @@ type WasmHost() =
     member this.InstantiateFromUrlWithId(instanceId: int, url: string) : Task<Result<nativeint * nativeint, string>> =
         task {
             try
-                let! response = httpClient.GetAsync(url)
-                response.EnsureSuccessStatusCode() |> ignore
-                let! wasmBytes = response.Content.ReadAsByteArrayAsync()
-
-                let result = this.CompileWasm(wasmBytes, instanceId)
-
-                match result with
-                | Success instance ->
-                    instances.[instanceId] <- instance
-                    // Return func table pointer and memory pointer
-                    let funcTablePtr =
-                        if instance.FuncTable.Length > 0 then instance.FuncTable.[0]
-                        else 0n
-                    return Ok (funcTablePtr, instance.MemoryPtr)
-                | Error msg ->
-                    return Result.Error msg
+                match! this.DownloadWasmAsync(url) with
+                | Result.Error msg -> return Result.Error msg
+                | Result.Ok wasmBytes ->
+                    let result = this.CompileWasm(wasmBytes, instanceId)
+                    match result with
+                    | Success instance ->
+                        instances.[instanceId] <- instance
+                        let funcTablePtr =
+                            if instance.FuncTable.Length > 0 then instance.FuncTable.[0]
+                            else 0n
+                        return Result.Ok (funcTablePtr, instance.MemoryPtr)
+                    | Error msg ->
+                        return Result.Error msg
             with ex ->
                 return Result.Error ex.Message
         }
@@ -224,4 +231,4 @@ type WasmHost() =
             for kvp in instances do
                 kvp.Value.MemoryHandle.Free()
             instances.Clear()
-            httpClient.Dispose()
+            (httpClient :> IDisposable).Dispose()
