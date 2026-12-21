@@ -6,6 +6,7 @@
     <Compile Include="StorageKey.fs" />
     <Compile Include="Sha256.fs" />
     <Compile Include="BPlusTree.fs" />
+    <Compile Include="BlockDevice.fs" />
     <Compile Include="StoragePage.fs" />
     <Compile Include="ObjectStore.fs" />
     <Compile Include="IdbLog.fs" />

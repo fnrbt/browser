@@ -7,6 +7,7 @@ open Storage.StorageKey
 open Storage.BPlusTree
 open Storage.ObjectStore
 open Storage.WebStorage
+open Storage.BlockDevice
 
 // =============================================================================
 // Test infrastructure
@@ -1097,6 +1098,210 @@ let private testIdbLogOddNames () =
             ok && wrongName, "names not preserved"))
 
 // =============================================================================
+// IBlockDevice / BlockBlobStore / Device-backed engine tests
+// =============================================================================
+
+let private testBlockBlobStoreRoundTrip () =
+    test "BlockBlobStore: multi-block, shrink/grow, append, delete, reopen" (fun () ->
+        let dev = MemoryBlockDevice(0)
+        let store = BlockBlobStore(dev)
+
+        // Multi-block write (> 3 blocks)
+        let big = Array.init (4096 * 3 + 517) (fun i -> byte ((i * 31 + 7) &&& 0xFF))
+        store.Write("big", big)
+
+        // Key larger than one block
+        let longKey = String.replicate 600 "long-key-0"
+        let longKeyVal = System.Text.Encoding.UTF8.GetBytes("value-for-long-key")
+        store.Write(longKey, longKeyVal)
+
+        // Empty blob
+        store.Write("empty", [||])
+
+        // Overwrite grow then shrink across block boundaries
+        let small1 = [| 1uy; 2uy; 3uy |]
+        let grown = Array.init 9000 (fun i -> byte (i &&& 0xFF))
+        let shrunk = [| 9uy; 8uy; 7uy; 6uy |]
+        store.Write("morph", small1)
+        store.Write("morph", grown)
+        let grownOk = store.Read("morph") = Some grown
+        store.Write("morph", shrunk)
+        let shrunkOk = store.Read("morph") = Some shrunk
+
+        // Append: create missing, partial tail, exact block boundary, multi-block
+        let p1 = Array.init 100 (fun i -> byte (i + 1))
+        let p2 = Array.init (4096 - 100) (fun i -> byte (i + 11)) // lands on exact 4096 boundary
+        let p3 = Array.init 5000 (fun i -> byte (i + 23))         // crosses 2 blocks from boundary
+        store.Append("log", p1)
+        store.Append("log", p2)
+        store.Append("log", p3)
+        let expectedLog = Array.concat [p1; p2; p3]
+
+        // Delete one key
+        store.Write("temp", [| 42uy |])
+        store.Delete("temp")
+        store.Delete("does-not-exist")
+        store.Flush()
+
+        // Reopen fresh BlockBlobStore on the SAME MemoryBlockDevice
+        let store2 = BlockBlobStore(dev)
+        let keys = store2.ListKeys() |> Array.sort
+        let expectedKeys = [| "big"; "empty"; "log"; longKey; "morph" |] |> Array.sort
+        let ok =
+            grownOk
+            && shrunkOk
+            && keys = expectedKeys
+            && store2.Read("big") = Some big
+            && store2.Read(longKey) = Some longKeyVal
+            && store2.Read("empty") = Some [||]
+            && store2.Read("morph") = Some shrunk
+            && store2.Read("log") = Some expectedLog
+            && store2.Read("temp") = None
+        ok, sprintf "grown=%b shrunk=%b keysMatch=%b big=%b longKey=%b log=%b"
+                grownOk shrunkOk (keys = expectedKeys)
+                (store2.Read("big") = Some big)
+                (store2.Read(longKey) = Some longKeyVal)
+                (store2.Read("log") = Some expectedLog))
+
+let private testBlockBlobStoreQuota () =
+    test "BlockBlobStore: quota enforcement preserves committed data" (fun () ->
+        let dev = MemoryBlockDevice(0, maxBlocks = 6)
+        let store = BlockBlobStore(dev)
+        let initial = Array.init 2000 (fun i -> byte (i &&& 0xFF))
+        store.Write("keep", initial)
+        let genBefore = store.Generation
+        let rejected =
+            try
+                store.Write("too-big", Array.zeroCreate (4096 * 10))
+                false
+            with _ -> true
+        let store2 = BlockBlobStore(dev)
+        let ok =
+            rejected
+            && store2.Generation = genBefore
+            && store2.Read("keep") = Some initial
+            && store2.Read("too-big") = None
+        ok, sprintf "rejected=%b gen=%d/%d keep=%b" rejected store2.Generation genBefore (store2.Read("keep") = Some initial))
+
+let private testStoragePageDeviceRoundTrip () =
+    test "StoragePage: openDevice B+ tree save/reopen on MemoryBlockDevice" (fun () ->
+        let dev = MemoryBlockDevice(0)
+        let mutable tree = BPlusTree.empty StorageKey.compare
+        for i in 1 .. 100 do
+            let key = NumberKey (float i)
+            let value = System.Text.Encoding.UTF8.GetBytes(sprintf """{"id":%d}""" i)
+            tree <- BPlusTree.insert key value tree
+
+        let sf1 = StoragePage.openDevice dev
+        let rootPid = StoragePage.persistTree sf1 None tree
+        StoragePage.closeFile sf1
+
+        let sf2 = StoragePage.openDevice dev
+        let loaded = StoragePage.loadTree sf2 rootPid
+        StoragePage.closeFile sf2
+
+        let mutable allOk = true
+        for i in 1 .. 100 do
+            match BPlusTree.tryFind (NumberKey (float i)) loaded with
+            | Some v ->
+                if System.Text.Encoding.UTF8.GetString(v) <> sprintf """{"id":%d}""" i then
+                    allOk <- false
+            | None -> allOk <- false
+        allOk && loaded.Count = 100, sprintf "allOk=%b count=%d" allOk loaded.Count)
+
+let private testIdbLogBlobRoundTrip () =
+    test "IdbLog: open/commit/compact/list/delete on BlockBlobStore" (fun () ->
+        let dev = MemoryBlockDevice(0)
+        let blobs = BlockBlobStore(dev)
+        let db = IdbLog.openOrCreateOnBlob blobs "https://app.example" "notes"
+        IdbLog.commitBlob db [ IdbLog.SetVersion 2L; IdbLog.CreateStore (idbStoreDef "items") ]
+        for i in 1 .. 25 do
+            IdbLog.commitBlob db [ IdbLog.Put ("items", NumberKey (float i), [| byte i |]) ]
+        IdbLog.compactBlob db
+        let db2 = IdbLog.openOrCreateOnBlob blobs "https://app.example" "notes"
+        let st = IdbLog.stateBlob db2
+        let list1 = IdbLog.listOnBlob blobs "https://app.example"
+        IdbLog.deleteOnBlob blobs "https://app.example" "notes"
+        let list2 = IdbLog.listOnBlob blobs "https://app.example"
+        let ok =
+            st.Version = 2L
+            && st.Stores.["items"].Records.Count = 25
+            && BPlusTree.tryFind (NumberKey 17.0) st.Stores.["items"].Records = Some [| 17uy |]
+            && list1 = [ ("notes", 2L) ]
+            && list2 = []
+        ok, sprintf "ver=%d list1=%A list2=%A" st.Version list1 list2)
+
+let private testStorageEngineDeviceRoundTrip () =
+    test "StorageEngine: initWithDevice persists all stores across reopen" (fun () ->
+        let dev = MemoryBlockDevice(0)
+        let originA = "https://site-a.example"
+        let originB = "https://site-b.example"
+
+        // Session 1
+        let e1 = StorageEngine.initWithDevice dev
+        let cookie : Cookie = {
+            Name = "sid"
+            Value = "tok-999"
+            Domain = "site-a.example"
+            Path = "/"
+            Expires = Some (DateTime.UtcNow.AddDays(1.0))
+            MaxAge = None
+            Secure = true
+            HttpOnly = true
+            SameSite = Strict
+        }
+        StorageEngine.setCookieJar e1 (setCookie (StorageEngine.getCookieJar e1) cookie)
+        StorageEngine.setPreferences e1 (setPref (setPref (StorageEngine.getPreferences e1) "theme" "dark") "zoom" "1.25")
+        StorageEngine.addHistoryEntry e1 "https://site-a.example/home" "Site A Home"
+        StorageEngine.addBookmarkEntry e1 "https://site-a.example/docs" "Docs" "work"
+
+        let lsVal = "line1\nline2\uD800end"
+        let lsA = StorageEngine.getLocalStorage e1 originA |> fun s -> localSet s "k" lsVal
+        let lsB = StorageEngine.getLocalStorage e1 originB |> fun s -> localSet s "k" "other"
+        StorageEngine.setLocalStorage e1 originA lsA
+        StorageEngine.setLocalStorage e1 originB lsB
+
+        let v1 = System.Text.Encoding.UTF8.GetBytes("""{"id":1,"name":"Alice"}""")
+        let v2 = System.Text.Encoding.UTF8.GetBytes("""{"id":2,"name":"Bob"}""")
+        match StorageEngine.openIndexedDb e1 originA "appdb" 3 with
+        | Error err -> false, err
+        | Ok (db, needsUpgrade) ->
+            if not needsUpgrade then false, "expected needsUpgrade=true"
+            else
+                let tx1 = IndexedDb.startTransaction db [] IndexedDb.VersionChange
+                IndexedDb.createObjectStore tx1 "users" (Some "id") false |> ignore
+                IndexedDb.commit tx1 |> ignore
+                let tx2 = IndexedDb.startTransaction db ["users"] IndexedDb.ReadWrite
+                IndexedDb.put tx2 "users" (Some (NumberKey 1.0)) v1 |> ignore
+                IndexedDb.put tx2 "users" (Some (NumberKey 2.0)) v2 |> ignore
+                IndexedDb.commit tx2 |> ignore
+                StorageEngine.closeDatabase e1 originA "appdb"
+
+                // Session 2: completely fresh StorageEngine on the SAME MemoryBlockDevice
+                let e2 = StorageEngine.initWithDevice dev
+                let cookies = getCookies (StorageEngine.getCookieJar e2) "https://site-a.example/" true true
+                let cookiesOk = cookies.Length = 1 && cookies.[0].Value = "tok-999" && cookies.[0].SameSite = Strict
+                let prefsOk =
+                    getPref (StorageEngine.getPreferences e2) "theme" = Some "dark"
+                    && getPref (StorageEngine.getPreferences e2) "zoom" = Some "1.25"
+                let hist = StorageEngine.getRecentHistory e2 10
+                let histOk = hist.Length = 1 && hist.[0].Url = "https://site-a.example/home" && hist.[0].Title = "Site A Home"
+                let bmOk = StorageEngine.isUrlBookmarked e2 "https://site-a.example/docs"
+                let lsAOk = localGet (StorageEngine.getLocalStorage e2 originA) "k" = Some lsVal
+                let lsBOk = localGet (StorageEngine.getLocalStorage e2 originB) "k" = Some "other"
+                let idbOk =
+                    match StorageEngine.openIndexedDb e2 originA "appdb" 3 with
+                    | Ok (db2, upgrade2) ->
+                        let tx3 = IndexedDb.startTransaction db2 ["users"] IndexedDb.ReadOnly
+                        let r1 = IndexedDb.get tx3 "users" (NumberKey 1.0)
+                        let r2 = IndexedDb.get tx3 "users" (NumberKey 2.0)
+                        not upgrade2 && r1 = Ok (Some v1) && r2 = Ok (Some v2)
+                    | Error _ -> false
+                let ok = cookiesOk && prefsOk && histOk && bmOk && lsAOk && lsBOk && idbOk
+                ok, sprintf "cookies=%b prefs=%b hist=%b bm=%b lsA=%b lsB=%b idb=%b"
+                        cookiesOk prefsOk histOk bmOk lsAOk lsBOk idbOk)
+
+// =============================================================================
 // Runner
 // =============================================================================
 
@@ -1193,6 +1398,15 @@ let runAll () : bool =
     testIdbLogFailedCommit()
     testIdbLogListDelete()
     testIdbLogOddNames()
+
+    printfn ""
+    printfn "BlockDevice"
+    printfn "-----------"
+    testBlockBlobStoreRoundTrip()
+    testBlockBlobStoreQuota()
+    testStoragePageDeviceRoundTrip()
+    testIdbLogBlobRoundTrip()
+    testStorageEngineDeviceRoundTrip()
 
     runBenchmarks()
 

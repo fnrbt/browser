@@ -1,11 +1,14 @@
 /// Page-based persistence with write-ahead log for crash safety.
-/// Serializes B+ trees to disk and recovers them.
+/// Serializes B+ trees to disk or any IBlockDevice and recovers them.
 module Storage.StoragePage
 
 open System
+#if !RBT
 open System.IO
+#endif
 open Storage.StorageKey
 open Storage.BPlusTree
+open Storage.BlockDevice
 
 // =========================================================================
 // Constants and types
@@ -24,8 +27,10 @@ type PageType =
 
 type StorageFile = {
     FilePath: string
+    Device: IBlockDevice
+    OwnsDevice: bool
     mutable PageCount: int
-    mutable Stream: FileStream option
+    mutable Closed: bool
 }
 
 /// Write-ahead log entry
@@ -35,9 +40,44 @@ type WalEntry =
     | Checkpoint
 
 // =========================================================================
-// File operations
+// Pure-F# little-endian helpers (shared by .NET and RBT)
 // =========================================================================
 
+let private writeU16LE (buf: ResizeArray<byte>) (v: uint16) =
+    buf.Add(byte (v &&& 0xFFus))
+    buf.Add(byte ((v >>> 8) &&& 0xFFus))
+
+let private writeI32LE (buf: ResizeArray<byte>) (v: int) =
+    buf.Add(byte (v &&& 0xFF))
+    buf.Add(byte ((v >>> 8) &&& 0xFF))
+    buf.Add(byte ((v >>> 16) &&& 0xFF))
+    buf.Add(byte ((v >>> 24) &&& 0xFF))
+
+let private writeBytes (buf: ResizeArray<byte>) (src: byte[]) =
+    for i in 0 .. src.Length - 1 do
+        buf.Add(src.[i])
+
+let private readU16LE (data: byte[]) (pos: int) : uint16 =
+    uint16 data.[pos] ||| (uint16 data.[pos + 1] <<< 8)
+
+let private readI32LE (data: byte[]) (pos: int) : int =
+    int data.[pos]
+    ||| (int data.[pos + 1] <<< 8)
+    ||| (int data.[pos + 2] <<< 16)
+    ||| (int data.[pos + 3] <<< 24)
+
+// =========================================================================
+// Device / File operations
+// =========================================================================
+
+/// Open a storage handle backed directly by a caller-owned IBlockDevice.
+/// closeFile flushes the device without disposing it so the caller can reopen it.
+let openDevice (dev: IBlockDevice) : StorageFile =
+    if dev.BlockSize <> PageSize then
+        failwithf "StoragePage: expected block size %d, got %d" PageSize dev.BlockSize
+    { FilePath = ""; Device = dev; OwnsDevice = false; PageCount = dev.BlockCount; Closed = false }
+
+#if !RBT
 let private ensureDir (path: string) =
     let dir = Path.GetDirectoryName(path)
     if dir <> null && dir <> "" && not (Directory.Exists(dir)) then
@@ -45,52 +85,47 @@ let private ensureDir (path: string) =
 
 /// Open or create a storage file.
 let openFile (path: string) : StorageFile =
-    ensureDir path
-    let exists = File.Exists(path)
-    let stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read)
-    let pageCount = if exists then int (stream.Length / int64 PageSize) else 0
-    { FilePath = path; PageCount = pageCount; Stream = Some stream }
+    let dev = new FileBlockDevice(path)
+    { FilePath = path; Device = dev; OwnsDevice = true; PageCount = dev.BlockCount; Closed = false }
+#endif
 
-/// Close a storage file.
+/// Close a storage file or device handle (disposes owned devices; only flushes borrowed devices).
 let closeFile (file: StorageFile) =
-    match file.Stream with
-    | Some s -> s.Dispose(); file.Stream <- None
-    | None -> ()
+    if not file.Closed then
+        file.Device.Flush()
+        if file.OwnsDevice then
+            file.Device.Dispose()
+        file.Closed <- true
 
-/// Read a page from disk.
+/// Read a page from the backing device.
 let readPage (file: StorageFile) (pageId: PageId) : byte array =
-    match file.Stream with
-    | None -> failwith "StorageFile is closed"
-    | Some stream ->
-        let buf = Array.zeroCreate PageSize
-        stream.Seek(int64 pageId * int64 PageSize, SeekOrigin.Begin) |> ignore
-        let mutable totalRead = 0
-        while totalRead < PageSize do
-            let n = stream.Read(buf, totalRead, PageSize - totalRead)
-            if n = 0 then
-                // EOF — zero-fill rest
-                totalRead <- PageSize
-            else
-                totalRead <- totalRead + n
-        buf
+    if file.Closed then failwith "StorageFile is closed"
+    let buf = Array.zeroCreate PageSize
+    if pageId >= 0 && pageId < file.Device.BlockCount then
+        file.Device.ReadBlock pageId buf 0
+    buf
 
-/// Write a page to disk.
+/// Write a page to the backing device.
 let writePage (file: StorageFile) (pageId: PageId) (data: byte array) =
-    match file.Stream with
-    | None -> failwith "StorageFile is closed"
-    | Some stream ->
-        stream.Seek(int64 pageId * int64 PageSize, SeekOrigin.Begin) |> ignore
-        stream.Write(data, 0, min data.Length PageSize)
-        // Zero-pad if data is shorter than page
-        if data.Length < PageSize then
-            let pad = Array.zeroCreate (PageSize - data.Length)
-            stream.Write(pad, 0, pad.Length)
+    if file.Closed then failwith "StorageFile is closed"
+    if pageId >= file.Device.BlockCount then
+        file.Device.Resize(pageId + 1)
+    if data.Length = PageSize then
+        file.Device.WriteBlock pageId data 0
+    else
+        let buf = Array.zeroCreate PageSize
+        let n = min data.Length PageSize
+        Array.blit data 0 buf 0 n
+        file.Device.WriteBlock pageId buf 0
 
-/// Allocate a new page at end of file.
+/// Allocate a new page at end of device.
 let allocPage (file: StorageFile) : PageId =
+    if file.Closed then failwith "StorageFile is closed"
     let id = file.PageCount
     file.PageCount <- file.PageCount + 1
-    // Write an empty page to extend file
+    if file.PageCount > file.Device.BlockCount then
+        file.Device.Resize(file.PageCount)
+    // Write an empty page to extend device
     writePage file id (Array.zeroCreate PageSize)
     id
 
@@ -99,9 +134,10 @@ let freePage (file: StorageFile) (pageId: PageId) =
     writePage file pageId (Array.zeroCreate PageSize)
 
 // =========================================================================
-// WAL operations
+// WAL operations (.NET file-backed storage)
 // =========================================================================
 
+#if !RBT
 let private walMagic = [| 0x57uy; 0x41uy; 0x4Cuy; 0x31uy |] // "WAL1"
 
 let private writeInt (s: Stream) (v: int) =
@@ -191,21 +227,20 @@ let walReplay (walPath: string) (file: StorageFile) =
         | WritePages pages -> pendingWrites <- pendingWrites @ pages
         | Commit ->
             for (pid, data) in pendingWrites do
-                // Extend file if needed
+                // Extend device if needed
                 while file.PageCount <= pid do
                     allocPage file |> ignore
                 writePage file pid data
             pendingWrites <- []
         | Checkpoint -> ()
-    // Sync main file
-    match file.Stream with
-    | Some s -> s.Flush()
-    | None -> ()
+    // Sync main device
+    file.Device.Flush()
 
 /// Checkpoint: truncate WAL after all entries have been applied.
 let walCheckpoint (walPath: string) (_file: StorageFile) =
     if File.Exists(walPath) then
         File.Delete(walPath)
+#endif
 
 // =========================================================================
 // Node serialization
@@ -228,18 +263,17 @@ let private pageTypeTag (t: PageType) : byte =
 let serializeNode (node: Node<DbKey, byte array>) : byte array list =
     match node with
     | Leaf(keys, values, count) ->
-        use ms = new MemoryStream()
-        ms.WriteByte(pageTypeTag LeafPage)
-        // Count: 2 bytes LE
-        ms.Write(BitConverter.GetBytes(uint16 count), 0, 2)
+        let buf = ResizeArray<byte>()
+        buf.Add(pageTypeTag LeafPage)
+        writeU16LE buf (uint16 count)
         for i in 0 .. count - 1 do
             let keyBytes = StorageKey.serialize keys.[i]
-            ms.Write(BitConverter.GetBytes(uint16 keyBytes.Length), 0, 2)
-            ms.Write(keyBytes, 0, keyBytes.Length)
+            writeU16LE buf (uint16 keyBytes.Length)
+            writeBytes buf keyBytes
             let valBytes = values.[i]
-            ms.Write(BitConverter.GetBytes(int32 valBytes.Length), 0, 4)
-            ms.Write(valBytes, 0, valBytes.Length)
-        let data = ms.ToArray()
+            writeI32LE buf valBytes.Length
+            writeBytes buf valBytes
+        let data = buf.ToArray()
         // Split into page-sized chunks
         if data.Length <= PageSize then [data]
         else
@@ -256,31 +290,31 @@ let serializeNode (node: Node<DbKey, byte array>) : byte array list =
     | Internal(keys, _children, count) ->
         // Internal nodes store keys and child page IDs
         // Child page IDs are set separately during persistence
-        use ms = new MemoryStream()
-        ms.WriteByte(pageTypeTag InternalPage)
-        ms.Write(BitConverter.GetBytes(uint16 count), 0, 2)
+        let buf = ResizeArray<byte>()
+        buf.Add(pageTypeTag InternalPage)
+        writeU16LE buf (uint16 count)
         // Placeholder for child page IDs (count+1 * 4 bytes)
         for _ in 0 .. count do
-            ms.Write(BitConverter.GetBytes(0), 0, 4)
+            writeI32LE buf 0
         for i in 0 .. count - 1 do
             let keyBytes = StorageKey.serialize keys.[i]
-            ms.Write(BitConverter.GetBytes(uint16 keyBytes.Length), 0, 2)
-            ms.Write(keyBytes, 0, keyBytes.Length)
-        [ms.ToArray()]
+            writeU16LE buf (uint16 keyBytes.Length)
+            writeBytes buf keyBytes
+        [buf.ToArray()]
 
 /// Deserialize a B+ tree leaf node from page data.
 let deserializeLeaf (data: byte array) : DbKey array * byte array array * int =
-    let count = int (BitConverter.ToUInt16(data, 1))
+    let count = int (readU16LE data 1)
     let keys = Array.zeroCreate count
     let values : byte array array = Array.zeroCreate count
     let mutable pos = 3
     for i in 0 .. count - 1 do
-        let keyLen = int (BitConverter.ToUInt16(data, pos))
+        let keyLen = int (readU16LE data pos)
         pos <- pos + 2
         let (key, _) = StorageKey.deserialize data pos
         keys.[i] <- key
         pos <- pos + keyLen
-        let valLen = BitConverter.ToInt32(data, pos)
+        let valLen = readI32LE data pos
         pos <- pos + 4
         let value = Array.init valLen (fun j -> data.[pos + j])
         values.[i] <- value
@@ -290,12 +324,12 @@ let deserializeLeaf (data: byte array) : DbKey array * byte array array * int =
 /// Deserialize a B+ tree internal node from page data.
 /// Returns (keys, childPageIds, count).
 let deserializeInternal (data: byte array) : DbKey array * PageId array * int =
-    let count = int (BitConverter.ToUInt16(data, 1))
-    let childIds = Array.init (count + 1) (fun i -> BitConverter.ToInt32(data, 3 + i * 4))
+    let count = int (readU16LE data 1)
+    let childIds = Array.init (count + 1) (fun i -> readI32LE data (3 + i * 4))
     let keys = Array.zeroCreate count
     let mutable pos = 3 + (count + 1) * 4
     for i in 0 .. count - 1 do
-        let keyLen = int (BitConverter.ToUInt16(data, pos))
+        let keyLen = int (readU16LE data pos)
         pos <- pos + 2
         let (key, _) = StorageKey.deserialize data pos
         keys.[i] <- key
@@ -318,7 +352,7 @@ let deserializeNode (data: byte array) : Node<DbKey, byte array> =
 // Tree persistence
 // =========================================================================
 
-/// Load entire tree from disk, starting from a root page.
+/// Load entire tree from backing device, starting from a root page.
 let loadTree (file: StorageFile) (rootPageId: PageId) : BPlusTree<DbKey, byte array> =
     let rec loadNode (pid: PageId) : Node<DbKey, byte array> =
         let data = readPage file pid
@@ -344,10 +378,9 @@ let loadTree (file: StorageFile) (rootPageId: PageId) : BPlusTree<DbKey, byte ar
     let root = loadNode rootPageId
     { Root = Some root; Count = countEntries root; Compare = StorageKey.compare }
 
-/// Persist a tree to disk using WAL. Returns the root page ID.
-/// Writes all nodes (full tree serialization).
+/// Persist a tree to the backing device (using WAL for file-backed handles).
+/// Returns the root page ID.
 let persistTree (file: StorageFile) (_oldRoot: PageId option) (newTree: BPlusTree<DbKey, byte array>) : PageId =
-    let walPath = file.FilePath + ".wal"
     let pageWrites = ResizeArray<PageId * byte array>()
 
     let rec writeNode (node: Node<DbKey, byte array>) : PageId =
@@ -364,33 +397,40 @@ let persistTree (file: StorageFile) (_oldRoot: PageId option) (newTree: BPlusTre
             let childPids = Array.init (count + 1) (fun i -> writeNode children.[i])
             // Now serialize internal node with actual child page IDs
             let pid = allocPage file
-            use ms = new MemoryStream()
-            ms.WriteByte(pageTypeTag InternalPage)
-            ms.Write(BitConverter.GetBytes(uint16 count), 0, 2)
+            let buf = ResizeArray<byte>()
+            buf.Add(pageTypeTag InternalPage)
+            writeU16LE buf (uint16 count)
             for i in 0 .. count do
-                ms.Write(BitConverter.GetBytes(childPids.[i]), 0, 4)
+                writeI32LE buf childPids.[i]
             for i in 0 .. count - 1 do
                 let keyBytes = StorageKey.serialize keys.[i]
-                ms.Write(BitConverter.GetBytes(uint16 keyBytes.Length), 0, 2)
-                ms.Write(keyBytes, 0, keyBytes.Length)
-            let data = ms.ToArray()
-            pageWrites.Add((pid, data))
+                writeU16LE buf (uint16 keyBytes.Length)
+                writeBytes buf keyBytes
+            pageWrites.Add((pid, buf.ToArray()))
             pid
 
     match newTree.Root with
     | None -> -1
     | Some root ->
         let rootPid = writeNode root
-        // Write all pages through WAL
-        walAppend walPath (WritePages (pageWrites |> Seq.toList))
-        walAppend walPath Commit
-        // Apply to main file
+        #if !RBT
+        if file.FilePath <> "" then
+            let walPath = file.FilePath + ".wal"
+            walAppend walPath (WritePages (pageWrites |> Seq.toList))
+            walAppend walPath Commit
+            for (pid, data) in pageWrites do
+                writePage file pid data
+            file.Device.Flush()
+            walCheckpoint walPath file
+        else
+            for (pid, data) in pageWrites do
+                writePage file pid data
+            file.Device.Flush()
+        #else
         for (pid, data) in pageWrites do
             writePage file pid data
-        match file.Stream with
-        | Some s -> s.Flush()
-        | None -> ()
-        walCheckpoint walPath file
+        file.Device.Flush()
+        #endif
         rootPid
 
 // =========================================================================
@@ -566,6 +606,7 @@ let deserializeMeta (json: string) : DbMeta =
         { Version = version; StoreNames = stores; RootPageIds = roots; AutoIncrementKeys = autoKeys; KeyPaths = keyPaths; AutoIncrementFlags = autoIncFlags }
     with _ -> defaultMeta
 
+#if !RBT
 /// Read metadata from a .meta file.
 let readMeta (metaPath: string) : DbMeta =
     if File.Exists(metaPath) then
@@ -577,3 +618,4 @@ let readMeta (metaPath: string) : DbMeta =
 let writeMeta (metaPath: string) (meta: DbMeta) =
     ensureDir metaPath
     File.WriteAllText(metaPath, serializeMeta meta)
+#endif

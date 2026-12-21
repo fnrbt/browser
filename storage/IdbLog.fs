@@ -16,10 +16,13 @@
 module Storage.IdbLog
 
 open System
+#if !RBT
 open System.IO
+#endif
 open System.Text
 open Storage.StorageKey
 open Storage.BPlusTree
+open Storage.BlockDevice
 
 /// How a store derives its keys from values.
 type KeyPathSpec =
@@ -100,7 +103,7 @@ let apply (state: DbState) (op: Op) : DbState =
         withStore name { s with NextKey = n }
 
 // =========================================================================
-// Encoding
+// Pure-F# little-endian encoding & CRC-32
 // =========================================================================
 
 let private crcTable =
@@ -117,68 +120,120 @@ let private crc32 (buf: byte[]) (off: int) (len: int) : uint32 =
         c <- crcTable.[int ((c ^^^ uint32 buf.[i]) &&& 0xFFu)] ^^^ (c >>> 8)
     c ^^^ 0xFFFFFFFFu
 
+let private readI32LE (buf: byte[]) (pos: int) : int =
+    int buf.[pos]
+    ||| (int buf.[pos + 1] <<< 8)
+    ||| (int buf.[pos + 2] <<< 16)
+    ||| (int buf.[pos + 3] <<< 24)
+
+let private readU32LE (buf: byte[]) (pos: int) : uint32 =
+    uint32 buf.[pos]
+    ||| (uint32 buf.[pos + 1] <<< 8)
+    ||| (uint32 buf.[pos + 2] <<< 16)
+    ||| (uint32 buf.[pos + 3] <<< 24)
+
+let private readI64LE (buf: byte[]) (pos: int) : int64 =
+    let mutable v = 0L
+    for i in 0 .. 7 do
+        v <- v ||| (int64 buf.[pos + i] <<< (i * 8))
+    v
+
+let private patchI32LE (buf: byte[]) (pos: int) (v: int) =
+    buf.[pos] <- byte (v &&& 0xFF)
+    buf.[pos + 1] <- byte ((v >>> 8) &&& 0xFF)
+    buf.[pos + 2] <- byte ((v >>> 16) &&& 0xFF)
+    buf.[pos + 3] <- byte ((v >>> 24) &&& 0xFF)
+
+let private patchU32LE (buf: byte[]) (pos: int) (v: uint32) =
+    buf.[pos] <- byte (v &&& 0xFFu)
+    buf.[pos + 1] <- byte ((v >>> 8) &&& 0xFFu)
+    buf.[pos + 2] <- byte ((v >>> 16) &&& 0xFFu)
+    buf.[pos + 3] <- byte ((v >>> 24) &&& 0xFFu)
+
 let private magic = Encoding.ASCII.GetBytes "IDBL"
 let private formatVersion = 1
 
-let private putBytes (w: BinaryWriter) (b: byte[]) =
-    w.Write(b.Length)
-    w.Write(b)
+let private writeByte (w: ResizeArray<byte>) (b: byte) = w.Add(b)
+let private writeBool (w: ResizeArray<byte>) (b: bool) = w.Add(if b then 1uy else 0uy)
 
-let private putStr (w: BinaryWriter) (s: string) = putBytes w (Encoding.UTF8.GetBytes s)
-let private putKey (w: BinaryWriter) (k: DbKey) = putBytes w (StorageKey.serialize k)
+let private writeI32 (w: ResizeArray<byte>) (v: int) =
+    w.Add(byte (v &&& 0xFF))
+    w.Add(byte ((v >>> 8) &&& 0xFF))
+    w.Add(byte ((v >>> 16) &&& 0xFF))
+    w.Add(byte ((v >>> 24) &&& 0xFF))
 
-let private putKeyPath (w: BinaryWriter) (kp: KeyPathSpec) =
+let private writeU32 (w: ResizeArray<byte>) (v: uint32) =
+    w.Add(byte (v &&& 0xFFu))
+    w.Add(byte ((v >>> 8) &&& 0xFFu))
+    w.Add(byte ((v >>> 16) &&& 0xFFu))
+    w.Add(byte ((v >>> 24) &&& 0xFFu))
+
+let private writeI64 (w: ResizeArray<byte>) (v: int64) =
+    for i in 0 .. 7 do
+        w.Add(byte ((v >>> (i * 8)) &&& 0xFFL))
+
+let private writeFloat (w: ResizeArray<byte>) (v: float) =
+    writeI64 w (BitConverter.DoubleToInt64Bits(v))
+
+let private writeRaw (w: ResizeArray<byte>) (b: byte[]) =
+    for i in 0 .. b.Length - 1 do
+        w.Add(b.[i])
+
+let private putBytes (w: ResizeArray<byte>) (b: byte[]) =
+    writeI32 w b.Length
+    writeRaw w b
+
+let private putStr (w: ResizeArray<byte>) (s: string) = putBytes w (Encoding.UTF8.GetBytes s)
+let private putKey (w: ResizeArray<byte>) (k: DbKey) = putBytes w (StorageKey.serialize k)
+
+let private putKeyPath (w: ResizeArray<byte>) (kp: KeyPathSpec) =
     match kp with
-    | NoPath -> w.Write(0uy)
-    | PathOf p -> w.Write(1uy); putStr w p
+    | NoPath -> writeByte w 0uy
+    | PathOf p -> writeByte w 1uy; putStr w p
     | PathsOf ps ->
-        w.Write(2uy)
-        w.Write(List.length ps)
+        writeByte w 2uy
+        writeI32 w (List.length ps)
         for p in ps do putStr w p
 
-let private putRange (w: BinaryWriter) (r: KeyRange) =
+let private putRange (w: ResizeArray<byte>) (r: KeyRange) =
     match r with
-    | Only k -> w.Write(0uy); putKey w k
-    | LowerBound (k, o) -> w.Write(1uy); putKey w k; w.Write(o)
-    | UpperBound (k, o) -> w.Write(2uy); putKey w k; w.Write(o)
+    | Only k -> writeByte w 0uy; putKey w k
+    | LowerBound (k, o) -> writeByte w 1uy; putKey w k; writeBool w o
+    | UpperBound (k, o) -> writeByte w 2uy; putKey w k; writeBool w o
     | Bound (l, u, lo, uo) ->
-        w.Write(3uy); putKey w l; putKey w u; w.Write(lo); w.Write(uo)
-    | All -> w.Write(4uy)
+        writeByte w 3uy; putKey w l; putKey w u; writeBool w lo; writeBool w uo
+    | All -> writeByte w 4uy
 
-let private putOp (w: BinaryWriter) (op: Op) =
+let private putOp (w: ResizeArray<byte>) (op: Op) =
     match op with
-    | SetVersion v -> w.Write(1uy); w.Write(v)
+    | SetVersion v -> writeByte w 1uy; writeI64 w v
     | CreateStore d ->
-        w.Write(2uy); putStr w d.Name; putKeyPath w d.KeyPath; w.Write(d.AutoIncrement)
-    | DeleteStore n -> w.Write(3uy); putStr w n
-    | Put (n, k, v) -> w.Write(4uy); putStr w n; putKey w k; putBytes w v
-    | DeleteRange (n, r) -> w.Write(5uy); putStr w n; putRange w r
-    | Clear n -> w.Write(6uy); putStr w n
-    | SetNextKey (n, x) -> w.Write(7uy); putStr w n; w.Write(x)
+        writeByte w 2uy; putStr w d.Name; putKeyPath w d.KeyPath; writeBool w d.AutoIncrement
+    | DeleteStore n -> writeByte w 3uy; putStr w n
+    | Put (n, k, v) -> writeByte w 4uy; putStr w n; putKey w k; putBytes w v
+    | DeleteRange (n, r) -> writeByte w 5uy; putStr w n; putRange w r
+    | Clear n -> writeByte w 6uy; putStr w n
+    | SetNextKey (n, x) -> writeByte w 7uy; putStr w n; writeFloat w x
 
 /// A framed record (length, checksum, payload) holding the ops.
 let private encodeRecord (ops: Op list) : byte[] =
-    use ms = new MemoryStream()
-    use w = new BinaryWriter(ms)
-    w.Write(0)
-    w.Write(0u)
-    w.Write(List.length ops)
+    let w = ResizeArray<byte>()
+    writeI32 w 0
+    writeU32 w 0u
+    writeI32 w (List.length ops)
     for op in ops do putOp w op
-    w.Flush()
-    let buf = ms.ToArray()
+    let buf = w.ToArray()
     let payloadLen = buf.Length - 8
-    BitConverter.TryWriteBytes(Span<byte>(buf, 0, 4), payloadLen) |> ignore
-    BitConverter.TryWriteBytes(Span<byte>(buf, 4, 4), crc32 buf 8 payloadLen) |> ignore
+    patchI32LE buf 0 payloadLen
+    patchU32LE buf 4 (crc32 buf 8 payloadLen)
     buf
 
 let private encodeHeader (name: string) : byte[] =
-    use ms = new MemoryStream()
-    use w = new BinaryWriter(ms)
-    w.Write(magic)
-    w.Write(formatVersion)
+    let w = ResizeArray<byte>()
+    writeRaw w magic
+    writeI32 w formatVersion
     putStr w name
-    w.Flush()
-    ms.ToArray()
+    w.ToArray()
 
 /// Bounds-checked reader over a byte range; raises FormatException past the end.
 type private Reader(buf: byte[], start: int, limit: int) =
@@ -193,12 +248,12 @@ type private Reader(buf: byte[], start: int, limit: int) =
         b
     member r.Int32() : int =
         r.Need 4
-        let v = BitConverter.ToInt32(buf, pos)
+        let v = readI32LE buf pos
         pos <- pos + 4
         v
     member r.Int64() : int64 =
         r.Need 8
-        let v = BitConverter.ToInt64(buf, pos)
+        let v = readI64LE buf pos
         pos <- pos + 8
         v
     member r.Float() : float = BitConverter.Int64BitsToDouble(r.Int64())
@@ -277,8 +332,8 @@ let private replay (buf: byte[]) (start: int) : DbState * int =
     while go do
         if buf.Length - pos < 8 then go <- false
         else
-            let len = BitConverter.ToInt32(buf, pos)
-            let crc = BitConverter.ToUInt32(buf, pos + 4)
+            let len = readI32LE buf pos
+            let crc = readU32LE buf (pos + 4)
             if len < 4 || len > buf.Length - pos - 8 || crc32 buf (pos + 8) len <> crc then go <- false
             else
                 let ops =
@@ -296,10 +351,135 @@ let private replay (buf: byte[]) (start: int) : DbState * int =
                 pos <- pos + 8 + len
     (state, pos)
 
+/// Ops that recreate a state from nothing.
+let private snapshotOps (st: DbState) : Op list =
+    [ yield SetVersion st.Version
+      for KeyValue (_, s) in st.Stores do
+          yield CreateStore s.Def
+          yield SetNextKey (s.Def.Name, s.NextKey)
+          for (k, v) in BPlusTree.toSeq s.Records do
+              yield Put (s.Def.Name, k, v) ]
+
+/// Rough size of the snapshot record of a state.
+let private estimateSnapshotBytes (st: DbState) : int64 =
+    let mutable total = 64L
+    for KeyValue (n, s) in st.Stores do
+        total <- total + 64L + int64 (Encoding.UTF8.GetByteCount n)
+        for (k, v) in BPlusTree.toSeq s.Records do
+            total <- total + 32L + int64 (StorageKey.serialize k).Length + int64 v.Length
+    total
+
+/// Encode a complete database snapshot (header + single atomic record).
+let encodeSnapshot (name: string) (st: DbState) : byte[] =
+    let header = encodeHeader name
+    let record = encodeRecord (snapshotOps st)
+    Array.append header record
+
+/// Replay a complete log buffer for a named database; returns (state, validEndOffset).
+let replayBuffer (name: string) (buf: byte[]) : DbState * int =
+    let (stored, start) = parseHeader buf
+    if stored <> name then
+        failwithf "IdbLog: log is for database '%s', not '%s'" stored name
+    replay buf start
+
+let private hex (bytes: byte[]) (chars: int) =
+    Storage.Sha256.toHexLower(bytes).Substring(0, chars)
+
+let private minCompactBytes = 1024L * 1024L
+
 // =========================================================================
-// Database handle
+// BlockBlobStore-backed database handle (portable: .NET & RBT)
 // =========================================================================
 
+/// Blob key for a database log inside a BlockBlobStore.
+let blobKeyFor (origin: string) (name: string) : string =
+    let h (s: string) = Storage.Sha256.hashUtf8 s
+    sprintf "%s/%s.idbl" (hex (h origin) 16) (hex (h name) 32)
+
+/// True if the database's log blob exists in the BlockBlobStore.
+let existsOnBlob (blobs: BlockBlobStore) (origin: string) (name: string) : bool =
+    (blobs.Read(blobKeyFor origin name)).IsSome
+
+/// Delete a database's log blob from the BlockBlobStore.
+let deleteOnBlob (blobs: BlockBlobStore) (origin: string) (name: string) : unit =
+    blobs.Delete(blobKeyFor origin name)
+
+/// Name and version of every readable database of an origin in a BlockBlobStore.
+let listOnBlob (blobs: BlockBlobStore) (origin: string) : (string * int64) list =
+    let prefix = hex (Storage.Sha256.hashUtf8 origin) 16 + "/"
+    [ for k in blobs.ListKeys() do
+          if k.StartsWith(prefix) && k.EndsWith(".idbl") then
+              match blobs.Read(k) with
+              | Some buf ->
+                  let entry =
+                      try
+                          let (n, start) = parseHeader buf
+                          let (st, _) = replay buf start
+                          Some (n, st.Version)
+                      with _ -> None
+                  match entry with
+                  | Some e -> yield e
+                  | None -> ()
+              | None -> () ]
+
+/// An open database backed by a BlockBlobStore (zero System.IO).
+type BlobDatabase =
+    private
+        { DbName: string
+          BlobKey: string
+          Blobs: BlockBlobStore
+          mutable State: DbState
+          mutable ByteLen: int64
+          mutable NextCompactCheck: int64 }
+
+let nameBlob (db: BlobDatabase) : string = db.DbName
+let stateBlob (db: BlobDatabase) : DbState = db.State
+
+/// Open (or create) a database log in a BlockBlobStore.
+let openOrCreateOnBlob (blobs: BlockBlobStore) (origin: string) (name: string) : BlobDatabase =
+    let key = blobKeyFor origin name
+    let header = encodeHeader name
+    match blobs.Read(key) with
+    | None ->
+        blobs.Write(key, header)
+        { DbName = name; BlobKey = key; Blobs = blobs; State = emptyState; ByteLen = int64 header.Length; NextCompactCheck = minCompactBytes }
+    | Some buf ->
+        let isFresh =
+            buf.Length < header.Length
+            && Array.forall2 (=) buf (Array.sub header 0 buf.Length)
+        if isFresh then
+            blobs.Write(key, header)
+            { DbName = name; BlobKey = key; Blobs = blobs; State = emptyState; ByteLen = int64 header.Length; NextCompactCheck = minCompactBytes }
+        else
+            let (st, validEnd) = replayBuffer name buf
+            if validEnd < buf.Length then
+                blobs.Write(key, Array.sub buf 0 validEnd)
+            { DbName = name; BlobKey = key; Blobs = blobs; State = st; ByteLen = int64 validEnd; NextCompactCheck = minCompactBytes }
+
+/// Rewrite a blob-backed log as header plus one snapshot record.
+let compactBlob (db: BlobDatabase) : unit =
+    let snap = encodeSnapshot db.DbName db.State
+    db.Blobs.Write(db.BlobKey, snap)
+    db.ByteLen <- int64 snap.Length
+    db.NextCompactCheck <- minCompactBytes
+
+/// Validate ops against the state, append as one checksummed record to the blob, then update state.
+let commitBlob (db: BlobDatabase) (ops: Op list) : unit =
+    if not ops.IsEmpty then
+        let next = List.fold apply db.State ops
+        let record = encodeRecord ops
+        db.Blobs.Append(db.BlobKey, record)
+        db.State <- next
+        db.ByteLen <- db.ByteLen + int64 record.Length
+        if db.ByteLen > minCompactBytes && db.ByteLen >= db.NextCompactCheck then
+            if db.ByteLen > 4L * estimateSnapshotBytes next then compactBlob db
+            else db.NextCompactCheck <- db.ByteLen + db.ByteLen / 2L
+
+// =========================================================================
+// File-backed database handle (.NET / Linux)
+// =========================================================================
+
+#if !RBT
 /// An open database: its log file and the state replayed from it.
 type Database =
     private
@@ -314,9 +494,6 @@ let name (db: Database) : string = db.DbName
 
 /// The current state.
 let state (db: Database) : DbState = db.State
-
-let private hex (bytes: byte[]) (chars: int) =
-    Convert.ToHexString(bytes).ToLowerInvariant().Substring(0, chars)
 
 /// Log file path of a database; names and origins are hashed, never used raw.
 let pathFor (baseDir: string) (origin: string) (name: string) : string =
@@ -337,8 +514,6 @@ let private readAll (fs: FileStream) : byte[] =
         if n = 0 then failwith "IdbLog: unexpected end of file"
         got <- got + n
     buf
-
-let private minCompactBytes = 1024L * 1024L
 
 /// Open (or create) the log: verify the header, replay, cut a torn tail.
 let openOrCreate (baseDir: string) (origin: string) (name: string) : Database =
@@ -372,24 +547,6 @@ let openOrCreate (baseDir: string) (origin: string) (name: string) : Database =
     with _ ->
         fs.Dispose()
         reraise ()
-
-/// Ops that recreate a state from nothing.
-let private snapshotOps (st: DbState) : Op list =
-    [ yield SetVersion st.Version
-      for KeyValue (_, s) in st.Stores do
-          yield CreateStore s.Def
-          yield SetNextKey (s.Def.Name, s.NextKey)
-          for (k, v) in BPlusTree.toSeq s.Records do
-              yield Put (s.Def.Name, k, v) ]
-
-/// Rough size of the snapshot record of a state.
-let private estimateSnapshotBytes (st: DbState) : int64 =
-    let mutable total = 64L
-    for KeyValue (n, s) in st.Stores do
-        total <- total + 64L + int64 (Encoding.UTF8.GetByteCount n)
-        for (k, v) in BPlusTree.toSeq s.Records do
-            total <- total + 32L + int64 (StorageKey.serialize k).Length + int64 v.Length
-    total
 
 /// Rewrite the log as header plus one record recreating the current state.
 let compact (db: Database) : unit =
@@ -453,3 +610,4 @@ let list (baseDir: string) (origin: string) : (string * int64) list =
               match entry with
               | Some e -> yield e
               | None -> () ]
+#endif

@@ -2,7 +2,12 @@
 module Storage.StorageEngine
 
 open System
+open System.Text
+#if !RBT
 open System.IO
+#endif
+open Storage.BlockDevice
+open Storage.ObjectStore
 open Storage.IndexedDb
 open Storage.WebStorage
 
@@ -12,6 +17,7 @@ open Storage.WebStorage
 
 type StorageEngine = {
     BaseDir: string
+    BlobStore: BlockBlobStore option
     mutable Databases: Map<string, Database>        // "origin/dbname" → open database
     mutable LocalStores: Map<string, LocalStorage>   // origin → localStorage
     mutable CookieJar: CookieJar
@@ -22,9 +28,311 @@ type StorageEngine = {
 }
 
 // =========================================================================
+// Pure-F# encoding / parsing helpers (shared by file & IBlockDevice paths)
+// =========================================================================
+
+[<Literal>]
+let private CookiesBlobKey = "_cookies"
+[<Literal>]
+let private PrefsBlobKey = "_prefs"
+[<Literal>]
+let private HistoryBlobKey = "_history"
+[<Literal>]
+let private BookmarksBlobKey = "_bookmarks"
+
+/// Hash an origin string to a filesystem/blob-safe identifier.
+let private hashOrigin (origin: string) : string =
+    let bytes = Storage.Sha256.hashUtf8 origin
+    Storage.Sha256.toHexLower(bytes).Substring(0, 16)
+
+let private localBlobKey (origin: string) : string =
+    hashOrigin origin + "/_local"
+
+let private splitLines (text: string) : string[] =
+    if String.IsNullOrEmpty(text) then [||]
+    else
+        text.Split('\n')
+        |> Array.map (fun l -> if l.EndsWith("\r") then l.Substring(0, l.Length - 1) else l)
+        |> Array.filter (fun l -> l.Length > 0)
+
+let private joinLines (lines: string[]) : string =
+    String.concat "\n" lines
+
+let private parseCookies (lines: string[]) : CookieJar =
+    let mutable jar = emptyCookieJar
+    for line in lines do
+        // Format: name|value|domain|path|expires|secure|httponly|samesite
+        let parts = line.Split('|')
+        if parts.Length >= 8 then
+            let cookie : Cookie = {
+                Name = parts.[0]
+                Value = parts.[1]
+                Domain = parts.[2]
+                Path = parts.[3]
+                Expires =
+                    match Rbt.Stdlib.Calendar.tryParseIso8601 parts.[4] with
+                    | Some ms -> Some (DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
+                    | None ->
+                        match Rbt.Stdlib.Calendar.tryParseHttpDate parts.[4] with
+                        | Some ms -> Some (DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
+                        | None -> None
+                MaxAge = None
+                Secure = parts.[5] = "1"
+                HttpOnly = parts.[6] = "1"
+                SameSite =
+                    match parts.[7] with
+                    | "strict" -> Strict
+                    | "none" -> NoneSS
+                    | _ -> Lax
+            }
+            jar <- setCookie jar cookie
+    expireStale jar DateTime.UtcNow
+
+let private formatCookies (jar: CookieJar) : string[] =
+    BPlusTree.toSeq jar.Tree
+    |> Seq.map (fun (_, c) ->
+        let expires =
+            match c.Expires with
+            | Some dt -> Rbt.Stdlib.Calendar.formatIso8601 (DateTimeOffset(dt.ToUniversalTime()).ToUnixTimeMilliseconds())
+            | None -> ""
+        let secure = if c.Secure then "1" else "0"
+        let httpOnly = if c.HttpOnly then "1" else "0"
+        let sameSite = match c.SameSite with Strict -> "strict" | NoneSS -> "none" | Lax -> "lax"
+        sprintf "%s|%s|%s|%s|%s|%s|%s|%s" c.Name c.Value c.Domain c.Path expires secure httpOnly sameSite)
+    |> Seq.toArray
+
+let private parsePrefs (lines: string[]) : Preferences =
+    let mutable p = emptyPreferences
+    for line in lines do
+        let eqIdx = line.IndexOf('=')
+        if eqIdx > 0 then
+            let key = line.Substring(0, eqIdx)
+            let value = line.Substring(eqIdx + 1)
+            p <- setPref p key value
+    p
+
+let private formatPrefs (prefs: Preferences) : string[] =
+    BPlusTree.toSeq prefs.Tree
+    |> Seq.map (fun (k, v) -> sprintf "%s=%s" k v)
+    |> Seq.toArray
+
+let private parseHistory (lines: string[]) : HistoryStore =
+    let mutable h = emptyHistory
+    for line in lines do
+        // Format: timestamp\turl\ttitle
+        let parts = line.Split('\t')
+        if parts.Length >= 3 then
+            match Rbt.Stdlib.Calendar.tryParseIso8601 parts.[0] with
+            | Some ms ->
+                let ts = DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime
+                let entry : HistoryEntry = { Url = parts.[1]; Title = parts.[2]; Timestamp = ts }
+                h <- { h with Tree = BPlusTree.insert parts.[0] entry h.Tree }
+            | None -> ()
+    h
+
+let private formatHistory (history: HistoryStore) : string[] =
+    BPlusTree.toSeq history.Tree
+    |> Seq.map (fun (_, e: HistoryEntry) ->
+        sprintf "%s\t%s\t%s" (Rbt.Stdlib.Calendar.formatIso8601 (DateTimeOffset(e.Timestamp.ToUniversalTime()).ToUnixTimeMilliseconds())) e.Url e.Title)
+    |> Seq.toArray
+
+let private parseBookmarks (lines: string[]) : BookmarkStore =
+    let mutable bm = emptyBookmarks
+    for line in lines do
+        // Format: folder|url|title|timestamp
+        let parts = line.Split('|')
+        if parts.Length >= 4 then
+            match Rbt.Stdlib.Calendar.tryParseIso8601 parts.[3] with
+            | Some ms ->
+                let ts = DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime
+                let bookmark : Bookmark = {
+                    Folder = parts.[0]; Url = parts.[1]; Title = parts.[2]; AddedAt = ts
+                }
+                bm <- { bm with Tree = BPlusTree.insert (sprintf "%s\t%s" parts.[0] parts.[1]) bookmark bm.Tree }
+            | None -> ()
+    bm
+
+let private formatBookmarks (bookmarks: BookmarkStore) : string[] =
+    BPlusTree.toSeq bookmarks.Tree
+    |> Seq.map (fun (_, bm: Bookmark) ->
+        sprintf "%s|%s|%s|%s" bm.Folder bm.Url bm.Title (Rbt.Stdlib.Calendar.formatIso8601 (DateTimeOffset(bm.AddedAt.ToUniversalTime()).ToUnixTimeMilliseconds())))
+    |> Seq.toArray
+
+/// Encode localStorage as UTF-16 code units (preserves newlines and unmatched surrogates).
+let private encodeLocalStorage (store: LocalStorage) : byte[] =
+    let pairs = BPlusTree.toSeq store.Tree |> Seq.toArray
+    let mutable totalLen = 1
+    for (k, v) in pairs do
+        totalLen <- totalLen + 4 + k.Length * 2 + 4 + v.Length * 2
+    let buf = Array.zeroCreate totalLen
+    buf.[0] <- 0xffuy
+    let mutable pos = 1
+    let putStr (s: string) =
+        let n = s.Length
+        buf.[pos] <- byte (n &&& 0xFF)
+        buf.[pos + 1] <- byte ((n >>> 8) &&& 0xFF)
+        buf.[pos + 2] <- byte ((n >>> 16) &&& 0xFF)
+        buf.[pos + 3] <- byte ((n >>> 24) &&& 0xFF)
+        pos <- pos + 4
+        for i in 0 .. n - 1 do
+            let ch = int s.[i]
+            buf.[pos] <- byte (ch &&& 0xFF)
+            buf.[pos + 1] <- byte ((ch >>> 8) &&& 0xFF)
+            pos <- pos + 2
+    for (k, v) in pairs do
+        putStr k
+        putStr v
+    buf
+
+let private decodeLocalStorage (origin: string) (buf: byte[]) : LocalStorage =
+    let mutable store = createLocalStorage origin
+    if buf.Length > 0 && buf.[0] = 0xffuy then
+        let mutable pos = 1
+        let getStr () =
+            if pos + 4 > buf.Length then
+                failwith "Invalid localStorage string length"
+            let n =
+                int buf.[pos]
+                ||| (int buf.[pos + 1] <<< 8)
+                ||| (int buf.[pos + 2] <<< 16)
+                ||| (int buf.[pos + 3] <<< 24)
+            pos <- pos + 4
+            if n < 0 || n > (buf.Length - pos) / 2 then
+                failwith "Invalid localStorage string length"
+            let chars = Array.zeroCreate<char> n
+            for i in 0 .. n - 1 do
+                let code = int buf.[pos] ||| (int buf.[pos + 1] <<< 8)
+                chars.[i] <- char code
+                pos <- pos + 2
+            String(chars)
+        while pos < buf.Length do
+            let k = getStr ()
+            store <- localSet store k (getStr ())
+    elif buf.Length > 0 then
+        // Legacy UTF-8 "keyLen:keyvalueLen:value" format
+        let text = Encoding.UTF8.GetString(buf)
+        let mutable pos = 0
+        let get () =
+            let colon = text.IndexOf(':', pos)
+            if colon < 0 then failwith "Missing localStorage field length"
+            let numStr = text.Substring(pos, colon - pos)
+            match Int32.TryParse(numStr) with
+            | true, n when n >= 0 && n <= text.Length - colon - 1 ->
+                pos <- colon + 1 + n
+                text.Substring(colon + 1, n)
+            | _ -> failwith "Invalid localStorage field length"
+        while pos < text.Length do
+            let k = get ()
+            store <- localSet store k (get ())
+            while pos < text.Length && (text.[pos] = '\r' || text.[pos] = '\n') do
+                pos <- pos + 1
+    store
+
+let private readBlobLines (blobs: BlockBlobStore) (key: string) : string[] option =
+    blobs.Read(key) |> Option.map (fun bytes -> splitLines (Encoding.UTF8.GetString(bytes)))
+
+let private writeBlobLines (blobs: BlockBlobStore) (key: string) (lines: string[]) =
+    blobs.Write(key, Encoding.UTF8.GetBytes(joinLines lines))
+
+let private dbToIdbLogState (db: IndexedDb.Database) : IdbLog.DbState =
+    let stores =
+        db.Stores
+        |> Map.map (fun _ st ->
+            let kp =
+                match st.Def.KeyPath with
+                | None -> IdbLog.NoPath
+                | Some p -> IdbLog.PathOf p
+            {
+                IdbLog.StoreState.Def = {
+                    IdbLog.StoreDef.Name = st.Def.Name
+                    IdbLog.StoreDef.KeyPath = kp
+                    IdbLog.StoreDef.AutoIncrement = st.Def.AutoIncrement
+                }
+                IdbLog.StoreState.Records = st.Tree
+                IdbLog.StoreState.NextKey = st.NextAutoKey
+            })
+    { IdbLog.DbState.Version = int64 db.Meta.Version; IdbLog.DbState.Stores = stores }
+
+let private saveIdbToBlob (blobs: BlockBlobStore) (origin: string) (dbName: string) (db: IndexedDb.Database) =
+    let key = IdbLog.blobKeyFor origin dbName
+    let snap = IdbLog.encodeSnapshot dbName (dbToIdbLogState db)
+    blobs.Write(key, snap)
+
+let private loadIdbFromBlob (blobs: BlockBlobStore) (origin: string) (dbName: string) : IndexedDb.Database option =
+    let key = IdbLog.blobKeyFor origin dbName
+    match blobs.Read(key) with
+    | None -> None
+    | Some buf ->
+        let (st, _) = IdbLog.replayBuffer dbName buf
+        let stores =
+            st.Stores
+            |> Map.map (fun _ s ->
+                let kp =
+                    match s.Def.KeyPath with
+                    | IdbLog.NoPath -> None
+                    | IdbLog.PathOf p -> Some p
+                    | IdbLog.PathsOf ps -> Some (String.concat "," ps)
+                let def : ObjectStoreDef = {
+                    Name = s.Def.Name
+                    KeyPath = kp
+                    AutoIncrement = s.Def.AutoIncrement
+                }
+                { Def = def; Tree = s.Records; Indexes = Map.empty; NextAutoKey = s.NextKey })
+        let meta : DatabaseMeta = {
+            Name = dbName
+            Version = int st.Version
+            ObjectStores = stores |> Map.map (fun _ s -> s.Def)
+            Indexes = Map.empty
+        }
+        Some {
+            Meta = meta
+            Stores = stores
+            StorageFile = None
+            MetaPath = ""
+            SaveOverride = Some (saveIdbToBlob blobs origin dbName)
+        }
+
+// =========================================================================
 // Initialization
 // =========================================================================
 
+/// Initialize a storage engine backed strictly by an IBlockDevice (zero System.IO).
+let initWithDevice (dev: IBlockDevice) : StorageEngine =
+    let blobs = BlockBlobStore(dev)
+
+    let cookieJar =
+        match readBlobLines blobs CookiesBlobKey with
+        | Some lines -> (try parseCookies lines with _ -> emptyCookieJar)
+        | None -> emptyCookieJar
+
+    let prefs =
+        match readBlobLines blobs PrefsBlobKey with
+        | Some lines -> (try parsePrefs lines with _ -> emptyPreferences)
+        | None -> emptyPreferences
+
+    let history =
+        match readBlobLines blobs HistoryBlobKey with
+        | Some lines -> (try parseHistory lines with _ -> emptyHistory)
+        | None -> emptyHistory
+
+    let bookmarks =
+        match readBlobLines blobs BookmarksBlobKey with
+        | Some lines -> (try parseBookmarks lines with _ -> emptyBookmarks)
+        | None -> emptyBookmarks
+
+    {
+        BaseDir = ""
+        BlobStore = Some blobs
+        Databases = Map.empty
+        LocalStores = Map.empty
+        CookieJar = cookieJar
+        Preferences = prefs
+        History = history
+        Bookmarks = bookmarks
+        QuotaPerOrigin = 50L * 1024L * 1024L
+    }
+
+#if !RBT
 /// The profile's storage directory: BROWSER_STORAGE_DIR when set, else
 /// ~/.local/share/browser-browser/storage. Everything a profile keeps on disk lives under it.
 let baseDirectory () =
@@ -40,121 +348,42 @@ let private ensureDir (dir: string) =
     if not (Directory.Exists(dir)) then
         Directory.CreateDirectory(dir) |> ignore
 
-/// Hash an origin string to a filesystem-safe directory name.
-let private hashOrigin (origin: string) : string =
-    let bytes = Storage.Sha256.hashUtf8 origin
-    let sb = Text.StringBuilder(16)
-    for i in 0 .. 7 do
-        sb.AppendFormat("{0:x2}", bytes.[i]) |> ignore
-    sb.ToString()
-
 /// Initialize the storage engine.
 let init () : StorageEngine =
     let baseDir = defaultBaseDir()
     ensureDir baseDir
 
-    // Load persistent cookie jar
     let cookieJar =
         let cookiePath = Path.Combine(baseDir, "_cookies.dat")
         if File.Exists(cookiePath) then
-            try
-                let lines = File.ReadAllLines(cookiePath)
-                let mutable jar = emptyCookieJar
-                let mutable i = 0
-                while i < lines.Length do
-                    // Format: name|value|domain|path|expires|secure|httponly|samesite
-                    let parts = lines.[i].Split('|')
-                    if parts.Length >= 8 then
-                        let cookie : Cookie = {
-                            Name = parts.[0]
-                            Value = parts.[1]
-                            Domain = parts.[2]
-                            Path = parts.[3]
-                            Expires =
-                                match Rbt.Stdlib.Calendar.tryParseIso8601 parts.[4] with
-                                | Some ms -> Some (DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
-                                | None ->
-                                    match Rbt.Stdlib.Calendar.tryParseHttpDate parts.[4] with
-                                    | Some ms -> Some (DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime)
-                                    | None -> None
-                            MaxAge = None
-                            Secure = parts.[5] = "1"
-                            HttpOnly = parts.[6] = "1"
-                            SameSite =
-                                match parts.[7] with
-                                | "strict" -> Strict
-                                | "none" -> NoneSS
-                                | _ -> Lax
-                        }
-                        jar <- setCookie jar cookie
-                    i <- i + 1
-                expireStale jar DateTime.UtcNow
+            try parseCookies (File.ReadAllLines(cookiePath))
             with _ -> emptyCookieJar
         else emptyCookieJar
 
-    // Load preferences
     let prefs =
         let prefsPath = Path.Combine(baseDir, "_prefs.dat")
         if File.Exists(prefsPath) then
-            try
-                let lines = File.ReadAllLines(prefsPath)
-                let mutable p = emptyPreferences
-                for line in lines do
-                    let eqIdx = line.IndexOf('=')
-                    if eqIdx > 0 then
-                        let key = line.Substring(0, eqIdx)
-                        let value = line.Substring(eqIdx + 1)
-                        p <- setPref p key value
-                p
+            try parsePrefs (File.ReadAllLines(prefsPath))
             with _ -> emptyPreferences
         else emptyPreferences
 
-    // Load browsing history
     let history =
         let histPath = Path.Combine(baseDir, "_history.dat")
         if File.Exists(histPath) then
-            try
-                let lines = File.ReadAllLines(histPath)
-                let mutable h = emptyHistory
-                for line in lines do
-                    // Format: timestamp\turl\ttitle
-                    let parts = line.Split('\t')
-                    if parts.Length >= 3 then
-                        match Rbt.Stdlib.Calendar.tryParseIso8601 parts.[0] with
-                        | Some ms ->
-                            let ts = DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime
-                            let entry : HistoryEntry = { Url = parts.[1]; Title = parts.[2]; Timestamp = ts }
-                            h <- { h with Tree = BPlusTree.insert parts.[0] entry h.Tree }
-                        | None -> ()
-                h
+            try parseHistory (File.ReadAllLines(histPath))
             with _ -> emptyHistory
         else emptyHistory
 
-    // Load bookmarks
     let bookmarks =
         let bmPath = Path.Combine(baseDir, "_bookmarks.dat")
         if File.Exists(bmPath) then
-            try
-                let lines = File.ReadAllLines(bmPath)
-                let mutable bm = emptyBookmarks
-                for line in lines do
-                    // Format: folder|url|title|timestamp
-                    let parts = line.Split('|')
-                    if parts.Length >= 4 then
-                        match Rbt.Stdlib.Calendar.tryParseIso8601 parts.[3] with
-                        | Some ms ->
-                            let ts = DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime
-                            let bookmark : Bookmark = {
-                                Folder = parts.[0]; Url = parts.[1]; Title = parts.[2]; AddedAt = ts
-                            }
-                            bm <- { bm with Tree = BPlusTree.insert (sprintf "%s\t%s" parts.[0] parts.[1]) bookmark bm.Tree }
-                        | None -> ()
-                bm
+            try parseBookmarks (File.ReadAllLines(bmPath))
             with _ -> emptyBookmarks
         else emptyBookmarks
 
     {
         BaseDir = baseDir
+        BlobStore = None
         Databases = Map.empty
         LocalStores = Map.empty
         CookieJar = cookieJar
@@ -169,6 +398,7 @@ let initWithDir (baseDir: string) : StorageEngine =
     ensureDir baseDir
     {
         BaseDir = baseDir
+        BlobStore = None
         Databases = Map.empty
         LocalStores = Map.empty
         CookieJar = emptyCookieJar
@@ -177,120 +407,100 @@ let initWithDir (baseDir: string) : StorageEngine =
         Bookmarks = emptyBookmarks
         QuotaPerOrigin = 50L * 1024L * 1024L
     }
+#endif
 
 // =========================================================================
 // Persistence helpers
 // =========================================================================
 
-/// Save cookies to disk.
 let private saveCookies (engine: StorageEngine) =
-    let cookiePath = Path.Combine(engine.BaseDir, "_cookies.dat")
-    ensureDir engine.BaseDir
-    let lines =
-        BPlusTree.toSeq engine.CookieJar.Tree
-        |> Seq.map (fun (_, c) ->
-            let expires =
-                match c.Expires with
-                | Some dt -> Rbt.Stdlib.Calendar.formatIso8601 (DateTimeOffset(dt.ToUniversalTime()).ToUnixTimeMilliseconds())
-                | None -> ""
-            let secure = if c.Secure then "1" else "0"
-            let httpOnly = if c.HttpOnly then "1" else "0"
-            let sameSite = match c.SameSite with Strict -> "strict" | NoneSS -> "none" | Lax -> "lax"
-            sprintf "%s|%s|%s|%s|%s|%s|%s|%s" c.Name c.Value c.Domain c.Path expires secure httpOnly sameSite)
-        |> Seq.toArray
-    File.WriteAllLines(cookiePath, lines)
+    let lines = formatCookies engine.CookieJar
+    match engine.BlobStore with
+    | Some blobs -> writeBlobLines blobs CookiesBlobKey lines
+    | None ->
+#if !RBT
+        let cookiePath = Path.Combine(engine.BaseDir, "_cookies.dat")
+        ensureDir engine.BaseDir
+        File.WriteAllLines(cookiePath, lines)
+#else
+        failwith "StorageEngine: no BlobStore configured"
+#endif
 
-/// Save preferences to disk.
 let private savePreferences (engine: StorageEngine) =
-    let prefsPath = Path.Combine(engine.BaseDir, "_prefs.dat")
-    ensureDir engine.BaseDir
-    let lines =
-        BPlusTree.toSeq engine.Preferences.Tree
-        |> Seq.map (fun (k, v) -> sprintf "%s=%s" k v)
-        |> Seq.toArray
-    File.WriteAllLines(prefsPath, lines)
+    let lines = formatPrefs engine.Preferences
+    match engine.BlobStore with
+    | Some blobs -> writeBlobLines blobs PrefsBlobKey lines
+    | None ->
+#if !RBT
+        let prefsPath = Path.Combine(engine.BaseDir, "_prefs.dat")
+        ensureDir engine.BaseDir
+        File.WriteAllLines(prefsPath, lines)
+#else
+        failwith "StorageEngine: no BlobStore configured"
+#endif
 
-/// Save browsing history to disk.
 let private saveHistory (engine: StorageEngine) =
-    let histPath = Path.Combine(engine.BaseDir, "_history.dat")
-    ensureDir engine.BaseDir
-    let lines =
-        BPlusTree.toSeq engine.History.Tree
-        |> Seq.map (fun (_, e: HistoryEntry) ->
-            sprintf "%s\t%s\t%s" (Rbt.Stdlib.Calendar.formatIso8601 (DateTimeOffset(e.Timestamp.ToUniversalTime()).ToUnixTimeMilliseconds())) e.Url e.Title)
-        |> Seq.toArray
-    File.WriteAllLines(histPath, lines)
+    let lines = formatHistory engine.History
+    match engine.BlobStore with
+    | Some blobs -> writeBlobLines blobs HistoryBlobKey lines
+    | None ->
+#if !RBT
+        let histPath = Path.Combine(engine.BaseDir, "_history.dat")
+        ensureDir engine.BaseDir
+        File.WriteAllLines(histPath, lines)
+#else
+        failwith "StorageEngine: no BlobStore configured"
+#endif
 
-/// Save bookmarks to disk.
 let private saveBookmarks (engine: StorageEngine) =
-    let bmPath = Path.Combine(engine.BaseDir, "_bookmarks.dat")
-    ensureDir engine.BaseDir
-    let lines =
-        BPlusTree.toSeq engine.Bookmarks.Tree
-        |> Seq.map (fun (_, bm: Bookmark) ->
-            // folder|url|title|timestamp
-            sprintf "%s|%s|%s|%s" bm.Folder bm.Url bm.Title (Rbt.Stdlib.Calendar.formatIso8601 (DateTimeOffset(bm.AddedAt.ToUniversalTime()).ToUnixTimeMilliseconds())))
-        |> Seq.toArray
-    File.WriteAllLines(bmPath, lines)
+    let lines = formatBookmarks engine.Bookmarks
+    match engine.BlobStore with
+    | Some blobs -> writeBlobLines blobs BookmarksBlobKey lines
+    | None ->
+#if !RBT
+        let bmPath = Path.Combine(engine.BaseDir, "_bookmarks.dat")
+        ensureDir engine.BaseDir
+        File.WriteAllLines(bmPath, lines)
+#else
+        failwith "StorageEngine: no BlobStore configured"
+#endif
 
-/// DOMStrings can contain newlines and unmatched surrogates. Store their UTF-16 code
-/// units directly, not through a line reader or a Unicode scalar encoder.
 let private saveLocalStorage (engine: StorageEngine) (origin: string) (store: LocalStorage) =
-    let dir = Path.Combine(engine.BaseDir, hashOrigin origin)
-    ensureDir dir
-    let path = Path.Combine(dir, "_localstorage.dat")
-    let temporary = Path.Combine(dir, Path.GetRandomFileName())
-    let write () =
-        use file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-        use writer = new BinaryWriter(file)
-        let put (s: string) =
-            writer.Write(s.Length)
-            file.Write(Runtime.InteropServices.MemoryMarshal.AsBytes(s.AsSpan()))
-        writer.Write(0xffuy)
-        for k, v in BPlusTree.toSeq store.Tree do
-            put k
-            put v
-    try
-        write ()
-        File.Move(temporary, path, true)
-    finally
-        File.Delete temporary
+    match engine.BlobStore with
+    | Some blobs ->
+        blobs.Write(localBlobKey origin, encodeLocalStorage store)
+    | None ->
+#if !RBT
+        let dir = Path.Combine(engine.BaseDir, hashOrigin origin)
+        ensureDir dir
+        let path = Path.Combine(dir, "_localstorage.dat")
+        let temporary = Path.Combine(dir, Path.GetRandomFileName())
+        let bytes = encodeLocalStorage store
+        try
+            File.WriteAllBytes(temporary, bytes)
+            File.Move(temporary, path, true)
+        finally
+            if File.Exists temporary then File.Delete temporary
+#else
+        failwith "StorageEngine: no BlobStore configured"
+#endif
 
 let private loadLocalStorage (engine: StorageEngine) (origin: string) : LocalStorage =
-    let path = Path.Combine(engine.BaseDir, hashOrigin origin, "_localstorage.dat")
-    let mutable store = createLocalStorage origin
-    if File.Exists path then
-        use file = File.OpenRead path
-        if file.ReadByte() = 0xff then
-            use reader = new BinaryReader(file)
-            let get () =
-                let n = reader.ReadInt32()
-                if n < 0 || int64 n > (file.Length - file.Position) / 2L then
-                    raise (EndOfStreamException("Invalid localStorage string length"))
-                String.Create(n, file, Buffers.SpanAction<char, FileStream>(fun chars source ->
-                    source.ReadExactly(Runtime.InteropServices.MemoryMarshal.AsBytes(chars))))
-            while file.Position < file.Length do
-                let key = get ()
-                store <- localSet store key (get ())
+    match engine.BlobStore with
+    | Some blobs ->
+        match blobs.Read(localBlobKey origin) with
+        | Some bytes -> decodeLocalStorage origin bytes
+        | None -> createLocalStorage origin
+    | None ->
+#if !RBT
+        let path = Path.Combine(engine.BaseDir, hashOrigin origin, "_localstorage.dat")
+        if File.Exists path then
+            decodeLocalStorage origin (File.ReadAllBytes path)
         else
-            // Existing profiles used UTF-8 "keyLen:keyvalueLen:value" records.
-            file.Position <- 0L
-            use reader = new StreamReader(file)
-            let text = reader.ReadToEnd()
-            let mutable pos = 0
-            let get () =
-                let colon = text.IndexOf(':', pos)
-                if colon < 0 then raise (InvalidDataException("Missing localStorage field length"))
-                match Int32.TryParse(text.AsSpan(pos, colon - pos)) with
-                | true, n when n >= 0 && n <= text.Length - colon - 1 ->
-                    pos <- colon + 1 + n
-                    text.Substring(colon + 1, n)
-                | _ -> raise (InvalidDataException("Invalid localStorage field length"))
-            while pos < text.Length do
-                let key = get ()
-                store <- localSet store key (get ())
-                while pos < text.Length && (text.[pos] = '\r' || text.[pos] = '\n') do pos <- pos + 1
-    store
+            createLocalStorage origin
+#else
+        createLocalStorage origin
+#endif
 
 // =========================================================================
 // Public API
@@ -372,33 +582,50 @@ let openIndexedDb (engine: StorageEngine) (origin: string) (name: string) (versi
         if db.Meta.Version = version then
             Ok (db, false)
         elif version > db.Meta.Version then
-            // Upgrade needed
             Ok (db, true)
         else
             Error (sprintf "Cannot downgrade database from version %d to %d" db.Meta.Version version)
     | None ->
-        let originDir = hashOrigin origin
-        match IndexedDb.loadDatabase engine.BaseDir originDir name with
-        | Some db ->
-            engine.Databases <- Map.add dbKey db engine.Databases
-            if db.Meta.Version = version then
-                Ok (db, false)
-            elif version > db.Meta.Version then
+        match engine.BlobStore with
+        | Some blobs ->
+            match loadIdbFromBlob blobs origin name with
+            | Some db ->
+                engine.Databases <- Map.add dbKey db engine.Databases
+                if db.Meta.Version = version then
+                    Ok (db, false)
+                elif version > db.Meta.Version then
+                    Ok (db, true)
+                else
+                    Error (sprintf "Cannot downgrade database from version %d to %d" db.Meta.Version version)
+            | None ->
+                let db = IndexedDb.createCustomDatabase name version (saveIdbToBlob blobs origin name)
+                engine.Databases <- Map.add dbKey db engine.Databases
                 Ok (db, true)
-            else
-                Error (sprintf "Cannot downgrade database from version %d to %d" db.Meta.Version version)
         | None ->
+#if !RBT
             let originDir = hashOrigin origin
-            let db = IndexedDb.createDatabase engine.BaseDir originDir name version
-            engine.Databases <- Map.add dbKey db engine.Databases
-            Ok (db, true) // New database always needs upgrade
+            match IndexedDb.loadDatabase engine.BaseDir originDir name with
+            | Some db ->
+                engine.Databases <- Map.add dbKey db engine.Databases
+                if db.Meta.Version = version then
+                    Ok (db, false)
+                elif version > db.Meta.Version then
+                    Ok (db, true)
+                else
+                    Error (sprintf "Cannot downgrade database from version %d to %d" db.Meta.Version version)
+            | None ->
+                let db = IndexedDb.createDatabase engine.BaseDir originDir name version
+                engine.Databases <- Map.add dbKey db engine.Databases
+                Ok (db, true)
+#else
+            Error "StorageEngine: no BlobStore configured"
+#endif
 
 /// Close a database.
 let closeDatabase (engine: StorageEngine) (origin: string) (name: string) =
     let dbKey = sprintf "%s/%s" origin name
     match Map.tryFind dbKey engine.Databases with
     | Some db ->
-        // Save before closing
         IndexedDb.saveDatabase db
         match db.StorageFile with
         | Some sf -> StoragePage.closeFile sf
@@ -409,15 +636,27 @@ let closeDatabase (engine: StorageEngine) (origin: string) (name: string) =
 /// Delete a database.
 let deleteDatabase (engine: StorageEngine) (origin: string) (name: string) : Result<unit, string> =
     closeDatabase engine origin name
-    let originDir = hashOrigin origin
-    let dir = Path.Combine(engine.BaseDir, originDir)
-    try
-        let dbPath = Path.Combine(dir, name + ".db")
-        let metaPath = Path.Combine(dir, name + ".meta")
-        let walPath = Path.Combine(dir, name + ".db.wal")
-        if File.Exists(dbPath) then File.Delete(dbPath)
-        if File.Exists(metaPath) then File.Delete(metaPath)
-        if File.Exists(walPath) then File.Delete(walPath)
-        Ok ()
-    with ex ->
-        Error ex.Message
+    match engine.BlobStore with
+    | Some blobs ->
+        try
+            IdbLog.deleteOnBlob blobs origin name
+            Ok ()
+        with ex ->
+            Error ex.Message
+    | None ->
+#if !RBT
+        let originDir = hashOrigin origin
+        let dir = Path.Combine(engine.BaseDir, originDir)
+        try
+            let dbPath = Path.Combine(dir, name + ".db")
+            let metaPath = Path.Combine(dir, name + ".meta")
+            let walPath = Path.Combine(dir, name + ".db.wal")
+            if File.Exists(dbPath) then File.Delete(dbPath)
+            if File.Exists(metaPath) then File.Delete(metaPath)
+            if File.Exists(walPath) then File.Delete(walPath)
+            Ok ()
+        with ex ->
+            Error ex.Message
+#else
+        Error "StorageEngine: no BlobStore configured"
+#endif

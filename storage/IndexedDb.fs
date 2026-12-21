@@ -24,6 +24,7 @@ type Database = {
     mutable Stores: Map<string, ObjectStoreState>
     StorageFile: StoragePage.StorageFile option
     MetaPath: string
+    SaveOverride: (Database -> unit) option
 }
 
 /// Transaction mode
@@ -68,6 +69,17 @@ let private createDbMeta (name: string) (version: int) : DatabaseMeta = {
     Indexes = Map.empty
 }
 
+/// Create a database backed by a custom persistence callback (e.g., BlockBlobStore).
+let createCustomDatabase (name: string) (version: int) (saveFn: Database -> unit) : Database =
+    {
+        Meta = createDbMeta name version
+        Stores = Map.empty
+        StorageFile = None
+        MetaPath = ""
+        SaveOverride = Some saveFn
+    }
+
+#if !RBT
 /// Load a database from disk.
 let loadDatabase (baseDir: string) (origin: string) (name: string) : Database option =
     let dir = System.IO.Path.Combine(baseDir, origin)
@@ -103,7 +115,7 @@ let loadDatabase (baseDir: string) (origin: string) (name: string) : Database op
             ObjectStores = stores |> Map.map (fun _ s -> s.Def)
             Indexes = Map.empty
         }
-        Some { Meta = meta; Stores = stores; StorageFile = storageFile; MetaPath = metaPath }
+        Some { Meta = meta; Stores = stores; StorageFile = storageFile; MetaPath = metaPath; SaveOverride = None }
     else
         None
 
@@ -116,46 +128,55 @@ let createDatabase (baseDir: string) (origin: string) (name: string) (version: i
         Stores = Map.empty
         StorageFile = None
         MetaPath = metaPath
+        SaveOverride = None
     }
+#endif
 
-/// Save database state to disk.
+/// Save database state (delegates to SaveOverride for device-backed databases).
 let saveDatabase (db: Database) =
-    let dir = System.IO.Path.GetDirectoryName(db.MetaPath)
-    if dir <> null && dir <> "" && not (System.IO.Directory.Exists(dir)) then
-        System.IO.Directory.CreateDirectory(dir) |> ignore
-    let dbPath = System.IO.Path.Combine(dir, db.Meta.Name + ".db")
-    let storageFile =
-        match db.StorageFile with
-        | Some sf -> sf
-        | None -> StoragePage.openFile dbPath
+    match db.SaveOverride with
+    | Some saveFn -> saveFn db
+    | None ->
+#if !RBT
+        let dir = System.IO.Path.GetDirectoryName(db.MetaPath)
+        if dir <> null && dir <> "" && not (System.IO.Directory.Exists(dir)) then
+            System.IO.Directory.CreateDirectory(dir) |> ignore
+        let dbPath = System.IO.Path.Combine(dir, db.Meta.Name + ".db")
+        let storageFile =
+            match db.StorageFile with
+            | Some sf -> sf
+            | None -> StoragePage.openFile dbPath
 
-    let mutable rootPageIds = Map.empty
-    let mutable autoKeys = Map.empty
+        let mutable rootPageIds = Map.empty
+        let mutable autoKeys = Map.empty
 
-    for (storeName, store) in db.Stores |> Map.toSeq do
-        if store.Tree.Count > 0 then
-            let rootPid = StoragePage.persistTree storageFile None store.Tree
-            rootPageIds <- Map.add storeName rootPid rootPageIds
-        autoKeys <- Map.add storeName store.NextAutoKey autoKeys
+        for (storeName, store) in db.Stores |> Map.toSeq do
+            if store.Tree.Count > 0 then
+                let rootPid = StoragePage.persistTree storageFile None store.Tree
+                rootPageIds <- Map.add storeName rootPid rootPageIds
+            autoKeys <- Map.add storeName store.NextAutoKey autoKeys
 
-    let keyPaths =
-        db.Stores |> Map.toSeq
-        |> Seq.choose (fun (name, store) -> store.Def.KeyPath |> Option.map (fun kp -> name, kp))
-        |> Map.ofSeq
-    let autoIncFlags =
-        db.Stores |> Map.toSeq
-        |> Seq.filter (fun (_, store) -> store.Def.AutoIncrement)
-        |> Seq.map (fun (name, _) -> name, true)
-        |> Map.ofSeq
-    let pageMeta : StoragePage.DbMeta = {
-        Version = db.Meta.Version
-        StoreNames = db.Stores |> Map.toList |> List.map fst
-        RootPageIds = rootPageIds
-        AutoIncrementKeys = autoKeys
-        KeyPaths = keyPaths
-        AutoIncrementFlags = autoIncFlags
-    }
-    StoragePage.writeMeta db.MetaPath pageMeta
+        let keyPaths =
+            db.Stores |> Map.toSeq
+            |> Seq.choose (fun (name, store) -> store.Def.KeyPath |> Option.map (fun kp -> name, kp))
+            |> Map.ofSeq
+        let autoIncFlags =
+            db.Stores |> Map.toSeq
+            |> Seq.filter (fun (_, store) -> store.Def.AutoIncrement)
+            |> Seq.map (fun (name, _) -> name, true)
+            |> Map.ofSeq
+        let pageMeta : StoragePage.DbMeta = {
+            Version = db.Meta.Version
+            StoreNames = db.Stores |> Map.toList |> List.map fst
+            RootPageIds = rootPageIds
+            AutoIncrementKeys = autoKeys
+            KeyPaths = keyPaths
+            AutoIncrementFlags = autoIncFlags
+        }
+        StoragePage.writeMeta db.MetaPath pageMeta
+#else
+        failwith "IndexedDb.saveDatabase: no persistence backend configured"
+#endif
 
 // =========================================================================
 // Schema operations (only during VersionChange transactions)
