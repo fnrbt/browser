@@ -55,7 +55,7 @@ type ObjectStoreState = {
 /// Returns the value as a DbKey if found.
 let extractKeyPath (keyPath: string) (value: byte array) : DbKey option =
     try
-        let json = System.Text.Encoding.UTF8.GetString(value)
+        let json = Storage.StorageKey.utf8Decode value 0 value.Length
         let parts = keyPath.Split('.')
 
         let rec findValue (s: string) (pathIdx: int) : string option =

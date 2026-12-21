@@ -2,7 +2,6 @@
 module Storage.StorageEngine
 
 open System
-open System.Text
 #if !RBT
 open System.IO
 #endif
@@ -210,7 +209,7 @@ let private decodeLocalStorage (origin: string) (buf: byte[]) : LocalStorage =
             store <- localSet store k (getStr ())
     elif buf.Length > 0 then
         // Legacy UTF-8 "keyLen:keyvalueLen:value" format
-        let text = Encoding.UTF8.GetString(buf)
+        let text = Storage.StorageKey.utf8Decode buf 0 buf.Length
         let mutable pos = 0
         let get () =
             let colon = text.IndexOf(':', pos)
@@ -229,10 +228,10 @@ let private decodeLocalStorage (origin: string) (buf: byte[]) : LocalStorage =
     store
 
 let private readBlobLines (blobs: BlockBlobStore) (key: string) : string[] option =
-    blobs.Read(key) |> Option.map (fun bytes -> splitLines (Encoding.UTF8.GetString(bytes)))
+    blobs.Read(key) |> Option.map (fun bytes -> splitLines (Storage.StorageKey.utf8Decode bytes 0 bytes.Length))
 
 let private writeBlobLines (blobs: BlockBlobStore) (key: string) (lines: string[]) =
-    blobs.Write(key, Encoding.UTF8.GetBytes(joinLines lines))
+    blobs.Write(key, Storage.StorageKey.utf8Encode (joinLines lines))
 
 let private dbToIdbLogState (db: IndexedDb.Database) : IdbLog.DbState =
     let stores =

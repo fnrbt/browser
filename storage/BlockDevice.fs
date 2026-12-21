@@ -4,7 +4,6 @@
 module Storage.BlockDevice
 
 open System
-open System.Text
 #if !RBT
 open System.IO
 #endif
@@ -343,7 +342,7 @@ type BlockBlobStore(dev: IBlockDevice) =
     let serializeDirectory (map: Map<string, BlobEntry>) : byte[] * int =
         let pairs =
             Map.toList map
-            |> List.map (fun (k, e) -> (Encoding.UTF8.GetBytes k, e))
+            |> List.map (fun (k, e) -> (Storage.StorageKey.utf8Encode k, e))
         let mutable totalLen = 0
         for (kb, e) in pairs do
             totalLen <- totalLen + 4 + kb.Length + 4 + 4 + e.BlockIds.Length * 4
@@ -405,7 +404,7 @@ type BlockBlobStore(dev: IBlockDevice) =
                     let keyLen = readI32 dirBuf pos
                     pos <- pos + 4
                     if keyLen < 0 || pos + keyLen + 8 > dirBuf.Length then failwith "BlockBlobStore: corrupt directory key"
-                    let key = Encoding.UTF8.GetString(dirBuf, pos, keyLen)
+                    let key = Storage.StorageKey.utf8Decode dirBuf pos keyLen
                     pos <- pos + keyLen
                     let dataLen = readI32 dirBuf pos
                     pos <- pos + 4

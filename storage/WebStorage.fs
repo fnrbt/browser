@@ -16,7 +16,20 @@ type LocalStorage = {
     Units: int
 }
 
-let private stringCompare (a: string) (b: string) = System.String.Compare(a, b, System.StringComparison.Ordinal)
+let private stringCompare (a: string) (b: string) : int =
+    let len = if a.Length < b.Length then a.Length else b.Length
+    let mutable i = 0
+    let mutable result = 0
+    while i < len && result = 0 do
+        let ca = int a.[i]
+        let cb = int b.[i]
+        if ca < cb then result <- -1
+        elif ca > cb then result <- 1
+        i <- i + 1
+    if result <> 0 then result
+    elif a.Length < b.Length then -1
+    elif a.Length > b.Length then 1
+    else 0
 
 /// Create an empty localStorage for an origin.
 let createLocalStorage (origin: string) : LocalStorage = {

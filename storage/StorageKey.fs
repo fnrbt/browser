@@ -32,6 +32,140 @@ let private compareBytes (a: byte array) (b: byte array) =
     if result <> 0 then result
     else compare a.Length b.Length
 
+/// Compare two strings by ordinal UTF-16 code unit order (pure F#, no StringComparison.Ordinal).
+let private compareOrdinal (a: string) (b: string) : int =
+    let len = if a.Length < b.Length then a.Length else b.Length
+    let mutable i = 0
+    let mutable result = 0
+    while i < len && result = 0 do
+        let ca = int a.[i]
+        let cb = int b.[i]
+        if ca < cb then result <- -1
+        elif ca > cb then result <- 1
+        i <- i + 1
+    if result <> 0 then result
+    elif a.Length < b.Length then -1
+    elif a.Length > b.Length then 1
+    else 0
+
+/// Pure-F# UTF-8 encoder/decoder (avoids System.Text.Encoding.UTF8 on RBT).
+let internal utf8Encode (s: string) : byte[] =
+    let n = s.Length
+    let tmp = Array.zeroCreate<byte> (n * 3)
+    let mutable o = 0
+    let mutable i = 0
+    while i < n do
+        let c = int s.[i]
+        if c < 0x80 then
+            tmp.[o] <- byte c
+            o <- o + 1
+            i <- i + 1
+        elif c < 0x800 then
+            tmp.[o] <- byte (0xC0 ||| (c >>> 6))
+            tmp.[o + 1] <- byte (0x80 ||| (c &&& 0x3F))
+            o <- o + 2
+            i <- i + 1
+        elif c >= 0xD800 && c <= 0xDBFF && i + 1 < n then
+            let c2 = int s.[i + 1]
+            if c2 >= 0xDC00 && c2 <= 0xDFFF then
+                let cp = 0x10000 + (((c - 0xD800) <<< 10) ||| (c2 - 0xDC00))
+                tmp.[o] <- byte (0xF0 ||| (cp >>> 18))
+                tmp.[o + 1] <- byte (0x80 ||| ((cp >>> 12) &&& 0x3F))
+                tmp.[o + 2] <- byte (0x80 ||| ((cp >>> 6) &&& 0x3F))
+                tmp.[o + 3] <- byte (0x80 ||| (cp &&& 0x3F))
+                o <- o + 4
+                i <- i + 2
+            else
+                tmp.[o] <- 0xEFuy; tmp.[o + 1] <- 0xBFuy; tmp.[o + 2] <- 0xBDuy
+                o <- o + 3
+                i <- i + 1
+        elif c >= 0xDC00 && c <= 0xDFFF then
+            tmp.[o] <- 0xEFuy; tmp.[o + 1] <- 0xBFuy; tmp.[o + 2] <- 0xBDuy
+            o <- o + 3
+            i <- i + 1
+        else
+            tmp.[o] <- byte (0xE0 ||| (c >>> 12))
+            tmp.[o + 1] <- byte (0x80 ||| ((c >>> 6) &&& 0x3F))
+            tmp.[o + 2] <- byte (0x80 ||| (c &&& 0x3F))
+            o <- o + 3
+            i <- i + 1
+    if o = tmp.Length then tmp
+    else
+        let out = Array.zeroCreate<byte> o
+        for j in 0 .. o - 1 do out.[j] <- tmp.[j]
+        out
+
+let internal utf8Decode (buf: byte[]) (off: int) (len: int) : string =
+    if len <= 0 then ""
+    else
+        let chars = Array.zeroCreate<char> len
+        let stop = off + len
+        let mutable i = off
+        let mutable o = 0
+        while i < stop do
+            let b0 = int buf.[i]
+            if b0 < 0x80 then
+                chars.[o] <- char b0
+                o <- o + 1
+                i <- i + 1
+            elif (b0 &&& 0xE0) = 0xC0 && i + 1 < stop then
+                let b1 = int buf.[i + 1]
+                chars.[o] <- char (((b0 &&& 0x1F) <<< 6) ||| (b1 &&& 0x3F))
+                o <- o + 1
+                i <- i + 2
+            elif (b0 &&& 0xF0) = 0xE0 && i + 2 < stop then
+                let b1 = int buf.[i + 1]
+                let b2 = int buf.[i + 2]
+                chars.[o] <- char (((b0 &&& 0x0F) <<< 12) ||| ((b1 &&& 0x3F) <<< 6) ||| (b2 &&& 0x3F))
+                o <- o + 1
+                i <- i + 3
+            elif (b0 &&& 0xF8) = 0xF0 && i + 3 < stop then
+                let b1 = int buf.[i + 1]
+                let b2 = int buf.[i + 2]
+                let b3 = int buf.[i + 3]
+                let cp = ((b0 &&& 0x07) <<< 18) ||| ((b1 &&& 0x3F) <<< 12) ||| ((b2 &&& 0x3F) <<< 6) ||| (b3 &&& 0x3F)
+                let adj = cp - 0x10000
+                chars.[o] <- char (0xD800 + ((adj >>> 10) &&& 0x3FF))
+                o <- o + 1
+                if o < chars.Length then
+                    chars.[o] <- char (0xDC00 + (adj &&& 0x3FF))
+                    o <- o + 1
+                i <- i + 4
+            else
+                chars.[o] <- '\uFFFD'
+                o <- o + 1
+                i <- i + 1
+        if o = chars.Length then String(chars)
+        else
+            let trimmed = Array.zeroCreate<char> o
+            for j in 0 .. o - 1 do trimmed.[j] <- chars.[j]
+            String(trimmed)
+
+let internal utf8ByteCount (s: string) : int =
+    let n = s.Length
+    let mutable count = 0
+    let mutable i = 0
+    while i < n do
+        let c = int s.[i]
+        if c < 0x80 then
+            count <- count + 1
+            i <- i + 1
+        elif c < 0x800 then
+            count <- count + 2
+            i <- i + 1
+        elif c >= 0xD800 && c <= 0xDBFF && i + 1 < n then
+            let c2 = int s.[i + 1]
+            if c2 >= 0xDC00 && c2 <= 0xDFFF then
+                count <- count + 4
+                i <- i + 2
+            else
+                count <- count + 3
+                i <- i + 1
+        else
+            count <- count + 3
+            i <- i + 1
+    count
+
 /// Total ordering: Number < Date < String < Binary < Array
 /// Within same type: natural ordering
 /// Arrays: lexicographic element-by-element comparison
@@ -48,7 +182,7 @@ let rec compare (a: DbKey) (b: DbKey) : int =
             elif Double.IsNaN y then 1
             else Operators.compare x y
         | DateKey x, DateKey y -> Operators.compare x y
-        | StringKey x, StringKey y -> String.Compare(x, y, StringComparison.Ordinal)
+        | StringKey x, StringKey y -> compareOrdinal x y
         | BinaryKey x, BinaryKey y -> compareBytes x y
         | ArrayKey xs, ArrayKey ys ->
             let mutable i = 0
@@ -115,7 +249,7 @@ let rec serialize (key: DbKey) : byte array =
     | DateKey v ->
         Array.append [| tagDate |] (encodeFloat v)
     | StringKey s ->
-        let strBytes = Text.Encoding.UTF8.GetBytes(s)
+        let strBytes = utf8Encode s
         let result = Array.zeroCreate (1 + 4 + strBytes.Length)
         result.[0] <- tagString
         let lenBytes = writeInt32BE strBytes.Length
@@ -152,7 +286,7 @@ let rec deserialize (bytes: byte array) (offset: int) : DbKey * int =
         (DateKey (decodeFloat bytes (offset + 1)), offset + 9)
     elif tag = tagString then
         let len = readInt32BE bytes (offset + 1)
-        let s = Text.Encoding.UTF8.GetString(bytes, offset + 5, len)
+        let s = utf8Decode bytes (offset + 5) len
         (StringKey s, offset + 5 + len)
     elif tag = tagBinary then
         let len = readInt32BE bytes (offset + 1)

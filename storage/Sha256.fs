@@ -2,7 +2,6 @@
 module Storage.Sha256
 
 open System
-open System.Text
 
 let private k = [|
     0x428a2f98u; 0x71374491u; 0xb5c0fbcfu; 0xe9b5dba5u; 0x3956c25bu; 0x59f111f1u; 0x923f82a4u; 0xab1c5ed5u
@@ -122,7 +121,7 @@ let update (s: State) (data: byte[]) =
 
 let updateText (s: State) (text: string) =
     if text.Length > 0 then
-        update s (Encoding.UTF8.GetBytes text)
+        update s (Storage.StorageKey.utf8Encode text)
 
 let private writeBE32 (dst: byte[]) (offset: int) (v: uint32) =
     dst.[offset] <- byte (v >>> 24)
@@ -159,7 +158,7 @@ let hash (data: byte[]) : byte[] =
     finalize s
 
 let hashUtf8 (text: string) : byte[] =
-    hash (Encoding.UTF8.GetBytes text)
+    hash (Storage.StorageKey.utf8Encode text)
 
 let toHexLower (bytes: byte[]) : string =
     let hexChars = "0123456789abcdef"

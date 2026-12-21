@@ -19,7 +19,6 @@ open System
 #if !RBT
 open System.IO
 #endif
-open System.Text
 open Storage.StorageKey
 open Storage.BPlusTree
 open Storage.BlockDevice
@@ -150,7 +149,7 @@ let private patchU32LE (buf: byte[]) (pos: int) (v: uint32) =
     buf.[pos + 2] <- byte ((v >>> 16) &&& 0xFFu)
     buf.[pos + 3] <- byte ((v >>> 24) &&& 0xFFu)
 
-let private magic = Encoding.ASCII.GetBytes "IDBL"
+let private magic = [| 0x49uy; 0x44uy; 0x42uy; 0x4Cuy |] // "IDBL"
 let private formatVersion = 1
 
 let private writeByte (w: ResizeArray<byte>) (b: byte) = w.Add(b)
@@ -183,7 +182,7 @@ let private putBytes (w: ResizeArray<byte>) (b: byte[]) =
     writeI32 w b.Length
     writeRaw w b
 
-let private putStr (w: ResizeArray<byte>) (s: string) = putBytes w (Encoding.UTF8.GetBytes s)
+let private putStr (w: ResizeArray<byte>) (s: string) = putBytes w (Storage.StorageKey.utf8Encode s)
 let private putKey (w: ResizeArray<byte>) (k: DbKey) = putBytes w (StorageKey.serialize k)
 
 let private putKeyPath (w: ResizeArray<byte>) (kp: KeyPathSpec) =
@@ -264,7 +263,9 @@ type private Reader(buf: byte[], start: int, limit: int) =
         let b = Array.sub buf pos n
         pos <- pos + n
         b
-    member r.Str() : string = Encoding.UTF8.GetString(r.Bytes())
+    member r.Str() : string =
+        let b = r.Bytes()
+        Storage.StorageKey.utf8Decode b 0 b.Length
     member r.Key() : DbKey =
         let b = r.Bytes()
         let (k, next) = StorageKey.deserialize b 0
@@ -364,7 +365,7 @@ let private snapshotOps (st: DbState) : Op list =
 let private estimateSnapshotBytes (st: DbState) : int64 =
     let mutable total = 64L
     for KeyValue (n, s) in st.Stores do
-        total <- total + 64L + int64 (Encoding.UTF8.GetByteCount n)
+        total <- total + 64L + int64 (Storage.StorageKey.utf8ByteCount n)
         for (k, v) in BPlusTree.toSeq s.Records do
             total <- total + 32L + int64 (StorageKey.serialize k).Length + int64 v.Length
     total
