@@ -1093,10 +1093,7 @@ let private compileImportEntry jit =
     let address = compileIRToMachineCode backend jit ir
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(address)
 
-let private source = lazy (
-    use stream = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("Browser.WebAssembly.js")
-    use reader = new IO.StreamReader(stream)
-    reader.ReadToEnd())
+let private source = lazy Browser.EmbeddedScripts.webAssembly
 
 let mutable private nextSerial = 0
 let mutable private registeredJit: Js.Asm.Jit.JitCompiler option = None

@@ -34,7 +34,10 @@ let inferResourceType (url: string) (tag: string) : ResourceType =
     | "font" -> Font
     | _ ->
         // Infer from URL extension
-        let path = try System.Uri(url).AbsolutePath.ToLowerInvariant() with _ -> url.ToLowerInvariant()
+        let path =
+            match Browser.WhatwgUrl.parse url None with
+            | Some r -> (Browser.WhatwgUrl.getPathname r).ToLowerInvariant()
+            | None -> url.ToLowerInvariant()
         if path.EndsWith(".js") then Script
         elif path.EndsWith(".css") then Stylesheet
         elif path.EndsWith(".png") || path.EndsWith(".jpg") || path.EndsWith(".jpeg") ||

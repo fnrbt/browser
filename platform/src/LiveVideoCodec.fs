@@ -3,7 +3,6 @@
 module Platform.LiveVideoCodec
 
 open System
-open System.Buffers.Binary
 open System.Diagnostics
 open System.IO
 open System.Runtime.InteropServices
@@ -260,17 +259,17 @@ module private Container =
 
     let private writeU32 (ms: MemoryStream) (v: uint32) =
         let buf = Array.zeroCreate<byte> 4
-        BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(), v)
+        Rbt.Stdlib.BitConverter.WriteUInt32LittleEndian(buf, 0, v)
         ms.Write(buf, 0, 4)
 
     let private writeU16 (ms: MemoryStream) (v: uint16) =
         let buf = Array.zeroCreate<byte> 2
-        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(), v)
+        Rbt.Stdlib.BitConverter.WriteUInt16LittleEndian(buf, 0, v)
         ms.Write(buf, 0, 2)
 
     let private writeI16 (ms: MemoryStream) (v: int16) =
         let buf = Array.zeroCreate<byte> 2
-        BinaryPrimitives.WriteInt16LittleEndian(buf.AsSpan(), v)
+        Rbt.Stdlib.BitConverter.WriteInt16LittleEndian(buf, 0, v)
         ms.Write(buf, 0, 2)
 
     /// Minimal 220-byte streaming AVI header declaring an H.264 Annex-B video stream.
@@ -358,7 +357,7 @@ module private Container =
         out.[1] <- byte '0'
         out.[2] <- byte 'd'
         out.[3] <- byte 'c'
-        BinaryPrimitives.WriteUInt32LittleEndian(out.AsSpan(4, 4), uint32 payload.Length)
+        Rbt.Stdlib.BitConverter.WriteUInt32LittleEndian(out, 4, uint32 payload.Length)
         Buffer.BlockCopy(payload, 0, out, 8, payload.Length)
         out
 
@@ -397,7 +396,7 @@ module private Container =
                     let skip4 = Array.zeroCreate<byte> 4
                     if not (PipeIo.readExact stream skip4 0 4) then more <- false
                 else
-                    let size = BinaryPrimitives.ReadUInt32LittleEndian(hdr.AsSpan(4, 4))
+                    let size = Rbt.Stdlib.BitConverter.ReadUInt32LittleEndian(hdr, 4)
                     let payload = Array.zeroCreate<byte> (int size)
                     if not (PipeIo.readExact stream payload 0 payload.Length) then
                         more <- false
@@ -414,20 +413,20 @@ module private Container =
     let makeIvfHeader (width: int) (height: int) (fps: int) : byte[] =
         let hdr = Array.zeroCreate<byte> 32
         hdr.[0] <- byte 'D'; hdr.[1] <- byte 'K'; hdr.[2] <- byte 'I'; hdr.[3] <- byte 'F'
-        BinaryPrimitives.WriteUInt16LittleEndian(hdr.AsSpan(4, 2), 0us)  // version
-        BinaryPrimitives.WriteUInt16LittleEndian(hdr.AsSpan(6, 2), 32us) // header length
+        Rbt.Stdlib.BitConverter.WriteUInt16LittleEndian(hdr, 4, 0us)  // version
+        Rbt.Stdlib.BitConverter.WriteUInt16LittleEndian(hdr, 6, 32us) // header length
         hdr.[8] <- byte 'V'; hdr.[9] <- byte 'P'; hdr.[10] <- byte '8'; hdr.[11] <- byte '0'
-        BinaryPrimitives.WriteUInt16LittleEndian(hdr.AsSpan(12, 2), uint16 width)
-        BinaryPrimitives.WriteUInt16LittleEndian(hdr.AsSpan(14, 2), uint16 height)
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr.AsSpan(16, 4), uint32 (max 1 fps))
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr.AsSpan(20, 4), 1u)
-        BinaryPrimitives.WriteUInt32LittleEndian(hdr.AsSpan(24, 4), 0u)
+        Rbt.Stdlib.BitConverter.WriteUInt16LittleEndian(hdr, 12, uint16 width)
+        Rbt.Stdlib.BitConverter.WriteUInt16LittleEndian(hdr, 14, uint16 height)
+        Rbt.Stdlib.BitConverter.WriteUInt32LittleEndian(hdr, 16, uint32 (max 1 fps))
+        Rbt.Stdlib.BitConverter.WriteUInt32LittleEndian(hdr, 20, 1u)
+        Rbt.Stdlib.BitConverter.WriteUInt32LittleEndian(hdr, 24, 0u)
         hdr
 
     let wrapIvfFrame (frameIndex: int64) (payload: byte[]) : byte[] =
         let out = Array.zeroCreate<byte> (12 + payload.Length)
-        BinaryPrimitives.WriteUInt32LittleEndian(out.AsSpan(0, 4), uint32 payload.Length)
-        BinaryPrimitives.WriteUInt64LittleEndian(out.AsSpan(4, 8), uint64 frameIndex)
+        Rbt.Stdlib.BitConverter.WriteUInt32LittleEndian(out, 0, uint32 payload.Length)
+        Rbt.Stdlib.BitConverter.WriteUInt64LittleEndian(out, 4, uint64 frameIndex)
         Buffer.BlockCopy(payload, 0, out, 12, payload.Length)
         out
 
@@ -435,7 +434,7 @@ module private Container =
         let fhdr = Array.zeroCreate<byte> 12
         if not (PipeIo.readExact stream fhdr 0 12) then None
         else
-            let size = BinaryPrimitives.ReadUInt32LittleEndian(fhdr.AsSpan(0, 4))
+            let size = Rbt.Stdlib.BitConverter.ReadUInt32LittleEndian(fhdr, 0)
             PipeIo.readExactAlloc stream (int size)
 
 // ============================================================================

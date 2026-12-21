@@ -629,11 +629,6 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
 
 // JS-only child. Only this trusted prelude is compiled with builtin access.
 // The user script is a separate ordinary classic script with its own globals.
-let private script name =
-    use stream = Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream(name: string)
-    use reader = new StreamReader(stream)
-    reader.ReadToEnd()
-
 let private dispatchEntry jit =
     let dispatch =
         <@ Heap.call1Protected (Heap.runtimeScratchRoot0()) (Heap.undefined()) (Heap.runtimeScratchRoot1()) |> ignore
@@ -973,9 +968,9 @@ let run (endpoint: string) (session: string) =
             (fun src -> Js.Program.withoutExecutionBudget (fun () -> Js.Program.compilePageScriptForNativeExecution jit src))
             (fun () -> Js.Program.beginBaselineExecutionTimeout "worker-import-script")
             Js.Program.endBaselineExecutionTimeout
-        let install = compileWithBuiltinAccess true jit (script "Browser.DedicatedWorker.js")
+        let install = compileWithBuiltinAccess true jit Browser.EmbeddedScripts.dedicatedWorker
         App.BrowserWasm.install jit
-        Js.Program.runPageScriptForEffects (script "Browser.TextCoding.js")
+        Js.Program.runPageScriptForEffects Browser.EmbeddedScripts.textCoding
         send MessageKind.Response 1L [||]
         let first, initFds = receiveWithFds MessageKind.Request 2L
         if OperatingSystem.IsLinux() && initFds.Length = 2 then

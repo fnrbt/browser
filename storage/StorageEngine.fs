@@ -42,8 +42,7 @@ let private ensureDir (dir: string) =
 
 /// Hash an origin string to a filesystem-safe directory name.
 let private hashOrigin (origin: string) : string =
-    use sha = Security.Cryptography.SHA256.Create()
-    let bytes = sha.ComputeHash(Text.Encoding.UTF8.GetBytes(origin))
+    let bytes = Storage.Sha256.hashUtf8 origin
     let sb = Text.StringBuilder(16)
     for i in 0 .. 7 do
         sb.AppendFormat("{0:x2}", bytes.[i]) |> ignore

@@ -18,7 +18,6 @@ module Storage.IdbLog
 open System
 open System.IO
 open System.Text
-open System.Security.Cryptography
 open Storage.StorageKey
 open Storage.BPlusTree
 
@@ -321,7 +320,7 @@ let private hex (bytes: byte[]) (chars: int) =
 
 /// Log file path of a database; names and origins are hashed, never used raw.
 let pathFor (baseDir: string) (origin: string) (name: string) : string =
-    let h (s: string) = SHA256.HashData(Encoding.UTF8.GetBytes s)
+    let h (s: string) = Storage.Sha256.hashUtf8 s
     Path.Combine(baseDir, hex (h origin) 16, hex (h name) 32 + ".idblog")
 
 /// True if the database's log file exists.

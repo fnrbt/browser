@@ -58,7 +58,10 @@ let private guessExtension (url: string) (contentType: string option) : string =
     | Some ct when ct.Contains("bmp") -> ".bmp"
     | _ ->
         // Fall back to URL path extension
-        let path = try System.Uri(url).AbsolutePath with _ -> url
+        let path =
+            match Browser.WhatwgUrl.parse url None with
+            | Some r -> Browser.WhatwgUrl.getPathname r
+            | None -> url
         if path.EndsWith(".png", System.StringComparison.OrdinalIgnoreCase) then ".png"
         elif path.EndsWith(".jpg", System.StringComparison.OrdinalIgnoreCase) || path.EndsWith(".jpeg", System.StringComparison.OrdinalIgnoreCase) then ".jpg"
         elif path.EndsWith(".gif", System.StringComparison.OrdinalIgnoreCase) then ".gif"
@@ -108,7 +111,10 @@ let private startHttpLoad (url: string) =
 let isSvgUrl (url: string) : bool =
     if url.StartsWith("data:image/svg+xml", System.StringComparison.OrdinalIgnoreCase) then true
     else
-        let path = try System.Uri(url).AbsolutePath with _ -> url
+        let path =
+            match Browser.WhatwgUrl.parse url None with
+            | Some r -> Browser.WhatwgUrl.getPathname r
+            | None -> url
         path.EndsWith(".svg", System.StringComparison.OrdinalIgnoreCase)
 
 /// Cache for SVG text content

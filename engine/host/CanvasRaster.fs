@@ -6,8 +6,10 @@ module Browser.CanvasRaster
 open System
 open System.Collections.Generic
 open System.IO
+#if !RBT
 open System.Runtime.Intrinsics
 open System.Runtime.Intrinsics.X86
+#endif
 open Microsoft.FSharp.NativeInterop
 open Browser.CanvasBacking
 open Rbt.Renderer
@@ -23,15 +25,18 @@ let inline private encodePremul (r: byte) (g: byte) (b: byte) (a: byte) : uint32
         ||| (uint32 ((int g * ai + 127) / 255) <<< 8)
         ||| uint32 ((int b * ai + 127) / 255)
 
+#if !RBT
 let private bgraShuffleMask =
     Vector256.Create(
         2uy, 1uy, 0uy, 3uy, 6uy, 5uy, 4uy, 7uy, 10uy, 9uy, 8uy, 11uy, 14uy, 13uy, 12uy, 15uy,
         2uy, 1uy, 0uy, 3uy, 6uy, 5uy, 4uy, 7uy, 10uy, 9uy, 8uy, 11uy, 14uy, 13uy, 12uy, 15uy)
 
 let private opaqueAlphaMask = Vector256.Create(0xFF000000u).AsByte()
+#endif
 
 let private copyRgbaToPremulBgra (src: nativeptr<byte>) (dst: nativeptr<uint32>) (count: int) =
     let mutable i = 0
+#if !RBT
     if Avx2.IsSupported && count >= 8 then
         let simdLimit = count - 8
         let mask = opaqueAlphaMask
@@ -51,6 +56,7 @@ let private copyRgbaToPremulBgra (src: nativeptr<byte>) (dst: nativeptr<uint32>)
                             (NativePtr.get src (si + 3)))
                     si <- si + 4
             i <- i + 8
+#endif
     while i < count do
         let si = i * 4
         NativePtr.set dst i

@@ -2678,16 +2678,10 @@ let enqueueVmFormSubmission (httpMethod: string) (url: string) (contentType: str
     else enqueueVmWindowCommand (VmNavigate(1, url))
 
 /// TextEncoder and TextDecoder for the VM window.
-let private textCodingScript = lazy (
-    use stream = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("Browser.TextCoding.js")
-    use reader = new IO.StreamReader(stream)
-    reader.ReadToEnd())
+let private textCodingScript = lazy Browser.EmbeddedScripts.textCoding
 
 /// Full W3C WebRTC + MediaDevices runtime for the VM window.
-let private webRtcScript = lazy (
-    use stream = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("Browser.WebRtc.js")
-    use reader = new IO.StreamReader(stream)
-    reader.ReadToEnd())
+let private webRtcScript = lazy Browser.EmbeddedScripts.webRtc
 
 /// Test documents additionally expose `__browserTestReport`.
 let mutable vmTestReportRuntime = false

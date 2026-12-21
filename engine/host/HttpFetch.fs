@@ -5,7 +5,6 @@ module Browser.HttpFetch
 open System
 open System.Globalization
 open System.IO
-open System.Security.Cryptography
 open System.Text
 open System.Threading
 open System.Threading.Tasks
@@ -277,12 +276,7 @@ let private ensureCacheDir () =
         Directory.CreateDirectory(cacheDir) |> ignore
 
 let private hashUrl (url: string) : string =
-    use sha = SHA256.Create()
-    let bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(url))
-    let sb = StringBuilder(bytes.Length * 2)
-    for b in bytes do
-        sb.AppendFormat("{0:x2}", b) |> ignore
-    sb.ToString()
+    Storage.Sha256.hashUtf8Hex url
 
 let private dataPath (hash: string) = Path.Combine(cacheDir, hash + ".data")
 let private metaPath (hash: string) = Path.Combine(cacheDir, hash + ".meta")
@@ -511,21 +505,27 @@ let mutable private cookieJar : Storage.WebStorage.CookieJar option = Some Stora
 let setCookieJar jar = lock cookieJarGate (fun () -> cookieJar <- Some jar)
 
 /// The default path of a cookie (RFC 6265 §5.1.4): the request path up to its last "/".
-let private defaultCookiePath (uri: Uri) =
-    let path = uri.AbsolutePath
+let private defaultCookiePathFromPath (path: string) =
     if not (path.StartsWith "/") then "/"
     else
         match path.LastIndexOf '/' with
         | 0 -> "/"
         | i -> path.Substring(0, i)
 
-/// A cookie the response or script for `uri` may set (RFC 6265 §5.3): its Domain attribute
-/// domain-matches the host, and a Secure cookie comes from a secure origin.
-let private cookieAcceptable (uri: Uri) (cookie: Storage.WebStorage.Cookie) =
-    let host = uri.Host.ToLowerInvariant()
+/// A cookie the response or script for `(scheme, host)` may set (RFC 6265 §5.3): its Domain
+/// attribute domain-matches the host, and a Secure cookie comes from a secure origin.
+let private cookieAcceptableFor (scheme: string) (host: string) (cookie: Storage.WebStorage.Cookie) =
+    let hostLower = host.ToLowerInvariant()
     let domain = cookie.Domain.ToLowerInvariant()
-    (host = domain || host.EndsWith("." + domain))
-    && (not cookie.Secure || uri.Scheme = "https")
+    (hostLower = domain || hostLower.EndsWith("." + domain))
+    && (not cookie.Secure || scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+
+let private tryHttpUrl (url: string) : WhatwgUrl.UrlRecord option =
+    if String.IsNullOrWhiteSpace url then None
+    else
+        match WhatwgUrl.parse url None with
+        | Some u when u.Scheme = "http" || u.Scheme = "https" -> Some u
+        | _ -> None
 
 let mutable private cookieReplayAnchor : (string * DateTime * System.Diagnostics.Stopwatch) option = None
 let private cookieNowUtc () : DateTime =
@@ -552,26 +552,28 @@ let private isHttpUri (uri: Uri) = uri.Scheme = "http" || uri.Scheme = "https"
 /// document.cookie's getter (HTML §3.1.5, RFC 6265 §5.4 for a "non-HTTP" API): the unexpired,
 /// not HttpOnly cookies of the document's URL. A document whose URL is not HTTP(S) has none.
 let documentCookies (url: string) : string =
-    match Uri.TryCreate(url, UriKind.Absolute) with
-    | true, uri when isHttpUri uri ->
+    match tryHttpUrl url with
+    | Some parsed ->
         lock cookieJarGate (fun () ->
             match cookieJar with
             | Some jar ->
                 let live = Storage.WebStorage.expireStale jar (cookieNowUtc ())
-                Storage.WebStorage.getCookies live url (uri.Scheme = "https") false
+                Storage.WebStorage.getCookies live url (parsed.Scheme = "https") false
                 |> Storage.WebStorage.formatCookieHeader
             | None -> "")
-    | _ -> ""
+    | None -> ""
 
 /// document.cookie's setter: the string is a Set-Cookie value for the document's URL; a script
 /// cannot set (or replace) an HttpOnly cookie.
 let setDocumentCookie (url: string) (text: string) =
-    match Uri.TryCreate(url, UriKind.Absolute) with
-    | true, uri when isHttpUri uri ->
+    match tryHttpUrl url with
+    | Some parsed ->
+        let host = WhatwgUrl.getHostname parsed
+        let defaultPath = defaultCookiePathFromPath (WhatwgUrl.getPathname parsed)
         lock cookieJarGate (fun () ->
             let now = cookieNowUtc ()
-            match Storage.WebStorage.parseSetCookieAt now text uri.Host (defaultCookiePath uri) with
-            | Some cookie when not cookie.HttpOnly && cookieAcceptable uri cookie ->
+            match Storage.WebStorage.parseSetCookieAt now text host defaultPath with
+            | Some cookie when not cookie.HttpOnly && cookieAcceptableFor parsed.Scheme host cookie ->
                 match cookieJar with
                 | Some jar ->
                     let existingHttpOnly =
@@ -580,7 +582,7 @@ let setDocumentCookie (url: string) (text: string) =
                     if not existingHttpOnly then cookieJar <- Some (storeCookie now jar cookie)
                 | None -> ()
             | _ -> ())
-    | _ -> ()
+    | None -> ()
 
 let private hasCtxHeader (headers: ResizeArray<string * string>) (name: string) =
     let mutable found = false
@@ -614,7 +616,7 @@ let private processSetCookieHeaders (uri: Uri) (_status: int) (headers: HeaderBl
     headers.IterValues(HeaderNames.SetCookie(), fun _ -> hasSetCookie <- true)
     if hasSetCookie then
         let domain = uri.Host
-        let path = defaultCookiePath uri
+        let path = defaultCookiePathFromPath uri.AbsolutePath
         lock cookieJarGate (fun () ->
             match cookieJar with
             | None -> ()
@@ -625,7 +627,7 @@ let private processSetCookieHeaders (uri: Uri) (_status: int) (headers: HeaderBl
                 headers.IterValues(HeaderNames.SetCookie(), fun value ->
                     let text = value.ToAsciiString()
                     match Storage.WebStorage.parseSetCookieAt now text domain path with
-                    | Some cookie when cookieAcceptable uri cookie ->
+                    | Some cookie when cookieAcceptableFor uri.Scheme domain cookie ->
                         updatedJar <- storeCookie now updatedJar cookie
                         found <- true
                     | _ -> ())
@@ -916,15 +918,15 @@ let private requestCacheHash (url: string) (httpMethod: string) (headers: (strin
     if headers.IsEmpty && body.IsNone && httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) then
         hashUrl url
     else
-        use sha = SHA256.Create()
+        let sha = Storage.Sha256.create ()
         let addBytes (bytes: byte[]) =
             if bytes.Length > 0 then
-                sha.TransformBlock(bytes, 0, bytes.Length, null, 0) |> ignore
+                Storage.Sha256.update sha bytes
         let addText (text: string) =
             addBytes (Encoding.UTF8.GetBytes text)
         let addSegment (segment: ArraySegment<byte>) =
             if not (isNull segment.Array) && segment.Count > 0 then
-                sha.TransformBlock(segment.Array, segment.Offset, segment.Count, null, 0) |> ignore
+                Storage.Sha256.updateSlice sha segment.Array segment.Offset segment.Count
         let headerText =
             headers
             |> List.map (fun (k, v) -> k.Trim().ToLowerInvariant(), v.Trim())
@@ -948,12 +950,7 @@ let private requestCacheHash (url: string) (httpMethod: string) (headers: (strin
             addText "body:segments\n"
             for segment in segments do
                 addSegment segment
-        sha.TransformFinalBlock(Array.empty<byte>, 0, 0) |> ignore
-        let digest = sha.Hash
-        let sb = StringBuilder(digest.Length * 2)
-        for b in digest do
-            sb.AppendFormat("{0:x2}", b) |> ignore
-        sb.ToString()
+        Storage.Sha256.toHexLower (Storage.Sha256.finalize sha)
 
 let private isGoogleVideoPlaybackUrl (url: string) =
     url.IndexOf("googlevideo.com/videoplayback", StringComparison.OrdinalIgnoreCase) >= 0
@@ -1344,40 +1341,29 @@ let private requestBodyKind (body: RequestBody option) =
     | Some (SegmentedRequestBody _) -> "bytes"
     | None -> "none"
 
-let private tryHttpUri (url: string) =
-    if String.IsNullOrWhiteSpace url then None
-    else
-        let mutable uri = Unchecked.defaultof<Uri>
-        if Uri.TryCreate(url, UriKind.Absolute, &uri)
-           && (uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase)
-               || uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) then
-            Some uri
-        else
-            None
+let private urlOrigin (url: WhatwgUrl.UrlRecord) =
+    WhatwgUrl.origin url
 
-let private uriOrigin (uri: Uri) =
-    uri.GetLeftPart(UriPartial.Authority)
-
-let private sameOrigin (a: Uri) (b: Uri) =
-    a.Scheme.Equals(b.Scheme, StringComparison.OrdinalIgnoreCase)
-    && a.Host.Equals(b.Host, StringComparison.OrdinalIgnoreCase)
+let private sameOrigin (a: WhatwgUrl.UrlRecord) (b: WhatwgUrl.UrlRecord) =
+    a.Scheme = b.Scheme
+    && WhatwgUrl.getHostname a = WhatwgUrl.getHostname b
     && a.Port = b.Port
 
-let private normalizedHost (uri: Uri) =
-    uri.Host.TrimEnd('.').ToLowerInvariant()
+let private normalizedHost (url: WhatwgUrl.UrlRecord) =
+    (WhatwgUrl.getHostname url).TrimEnd('.').ToLowerInvariant()
 
-let private sameSiteHost (a: Uri) (b: Uri) =
+let private sameSiteHost (a: WhatwgUrl.UrlRecord) (b: WhatwgUrl.UrlRecord) =
     let ah = normalizedHost a
     let bh = normalizedHost b
     ah = bh || ah.EndsWith("." + bh, StringComparison.Ordinal) || bh.EndsWith("." + ah, StringComparison.Ordinal)
 
-let private fetchSiteHeader (baseUri: Uri) (targetUri: Uri) =
-    if sameOrigin baseUri targetUri then "same-origin"
-    elif baseUri.Scheme.Equals(targetUri.Scheme, StringComparison.OrdinalIgnoreCase) && sameSiteHost baseUri targetUri then "same-site"
+let private fetchSiteHeader (baseUrl: WhatwgUrl.UrlRecord) (targetUrl: WhatwgUrl.UrlRecord) =
+    if sameOrigin baseUrl targetUrl then "same-origin"
+    elif baseUrl.Scheme = targetUrl.Scheme && sameSiteHost baseUrl targetUrl then "same-site"
     else "cross-site"
 
-let private referrerWithoutFragment (uri: Uri) =
-    uri.GetLeftPart(UriPartial.Path) + uri.Query
+let private referrerWithoutFragment (url: WhatwgUrl.UrlRecord) =
+    WhatwgUrl.serialize url true
 
 let private hasHeader (headers: (string * string) list) (name: string) =
     headers |> List.exists (fun (k, _) -> k.Equals(name, StringComparison.OrdinalIgnoreCase))
@@ -1387,24 +1373,23 @@ let private addHeaderIfMissing (headers: (string * string) list) (name: string) 
     else headers @ [ name, value ]
 
 let private augmentBrowserFetchHeaders (baseUrl: string option) (url: string) (httpMethod: string) (headers: (string * string) list) =
-    match baseUrl |> Option.bind tryHttpUri, tryHttpUri url with
-    | Some baseUri, Some targetUri ->
+    match baseUrl |> Option.bind tryHttpUrl, tryHttpUrl url with
+    | Some baseParsed, Some targetParsed ->
         let methodText = if isNull httpMethod then "" else httpMethod
         let mutable result = headers
         result <- addHeaderIfMissing result "Accept" "*/*"
         result <- addHeaderIfMissing result "Sec-Fetch-Dest" "empty"
         result <- addHeaderIfMissing result "Sec-Fetch-Mode" "cors"
-        result <- addHeaderIfMissing result "Sec-Fetch-Site" (fetchSiteHeader baseUri targetUri)
+        result <- addHeaderIfMissing result "Sec-Fetch-Site" (fetchSiteHeader baseParsed targetParsed)
         if not (methodText.Equals("GET", StringComparison.OrdinalIgnoreCase))
            && not (methodText.Equals("HEAD", StringComparison.OrdinalIgnoreCase)) then
-            result <- addHeaderIfMissing result "Origin" (uriOrigin baseUri)
-        if not (targetUri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase)
-                && baseUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) then
+            result <- addHeaderIfMissing result "Origin" (urlOrigin baseParsed)
+        if not (targetParsed.Scheme = "http" && baseParsed.Scheme = "https") then
             let referer =
-                if sameOrigin baseUri targetUri then
-                    referrerWithoutFragment baseUri
+                if sameOrigin baseParsed targetParsed then
+                    referrerWithoutFragment baseParsed
                 else
-                    uriOrigin baseUri + "/"
+                    urlOrigin baseParsed + "/"
             result <- addHeaderIfMissing result "Referer" referer
         result
     | _ -> headers

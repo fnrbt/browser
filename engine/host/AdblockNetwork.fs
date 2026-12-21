@@ -151,14 +151,17 @@ let private matchPattern (pattern: NetworkPattern) (url: string) (urlLower: stri
 /// Check if a URL is third-party relative to the source URL
 let private isThirdParty (url: string) (sourceUrl: string) : bool =
     let extractDomain (u: string) =
-        try
-            let host = System.Uri(u).Host
+        let host =
+            match Browser.WhatwgUrl.parse u None with
+            | Some r -> Browser.WhatwgUrl.getHostname r
+            | None -> ""
+        if host = "" then ""
+        else
             // Get registrable domain (last two parts for simplicity)
             let parts = host.Split('.')
             if parts.Length >= 2 then
                 parts.[parts.Length - 2] + "." + parts.[parts.Length - 1]
             else host
-        with _ -> ""
     let urlDomain = extractDomain url
     let srcDomain = extractDomain sourceUrl
     urlDomain <> "" && srcDomain <> "" && urlDomain <> srcDomain
@@ -193,7 +196,10 @@ let private matchOptions (opts: FilterOptions) (url: string) (sourceUrl: string)
     let domOk =
         if opts.Domains.IsEmpty then true
         else
-            let host = try System.Uri(sourceUrl).Host with _ -> ""
+            let host =
+                match Browser.WhatwgUrl.parse sourceUrl None with
+                | Some r -> Browser.WhatwgUrl.getHostname r
+                | None -> ""
             matchesDomains opts.Domains host
 
     typeOk && tpOk && domOk
