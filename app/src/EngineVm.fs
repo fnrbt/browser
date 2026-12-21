@@ -79,7 +79,8 @@ let private engineSources (repoRoot: string) =
            Path.Combine(repoRoot, "engine", "Engine.fsproj")
            Path.Combine(repoRoot, "engine", "vm", "VmDom.fs") |]
         domSources
-        [| Path.Combine(repoRoot, "engine", "vm", "VmEntry.fs") |] ]
+        [| Path.Combine(repoRoot, "engine", "vm", "JsFallbackInterp.fs")
+           Path.Combine(repoRoot, "engine", "vm", "VmEntry.fs") |] ]
 
 /// Both packs, before the runtime is initialized: the VM engine's snapshot is keyed on them (the
 /// JS pack is otherwise installed by the runtime's initialization, after the snapshot is chosen).

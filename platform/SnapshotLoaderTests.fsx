@@ -504,7 +504,7 @@ match parseSnapshot valid15 with
     | SnapOk (regions, entryVa, mappings) ->
         verifyRegions "synth15" regions
         let expectedShimVa = planTrampVa - int64 pageSize
-        checkEq "synth15 region count" 53 regions.Length
+        checkEq "synth15 region count" 55 regions.Length
         checkEq "synth15 entryVa is entryShimVa" expectedShimVa entryVa
         check "synth15 entryVa inside RX entry shim" (isInsideRx regions entryVa)
         checkEq "synth15 mappings count" 3 mappings.Length
@@ -520,18 +520,24 @@ match parseSnapshot valid15 with
             checkEq "synth15 shim movabs rsp opcode" 0x48uy r.Bytes.[0]
             checkEq "synth15 shim movabs rsp mod" 0xBCuy r.Bytes.[1]
             checkEq "synth15 shim stackTop16" (uint64 expectedStackTop16) (BitConverter.ToUInt64(r.Bytes, 2))
-            checkEq "synth15 shim movabs rdi opcode" 0x48uy r.Bytes.[10]
-            checkEq "synth15 shim movabs rdi mod" 0xBFuy r.Bytes.[11]
-            checkEq "synth15 shim rdi ctx" (uint64 runtimeContextBaseVa) (BitConverter.ToUInt64(r.Bytes, 12))
-            checkEq "synth15 shim movabs rax opcode" 0x48uy r.Bytes.[20]
-            checkEq "synth15 shim movabs rax mod" 0xB8uy r.Bytes.[21]
-            checkEq "synth15 shim rax dispatchVa" (synthBase + 16UL) (BitConverter.ToUInt64(r.Bytes, 22))
-            checkEq "synth15 shim call rax" [| 0xFFuy; 0xD0uy |] r.Bytes.[30..31]
-            checkEq "synth15 shim mov rdi, rax" [| 0x48uy; 0x89uy; 0xC7uy |] r.Bytes.[32..34]
-            checkEq "synth15 shim mov eax, 60" [| 0xB8uy; 0x3Cuy; 0x00uy; 0x00uy; 0x00uy |] r.Bytes.[35..39]
-            checkEq "synth15 shim syscall" [| 0x0Fuy; 0x05uy |] r.Bytes.[40..41]
-            checkEq "synth15 shim hlt" 0xF4uy r.Bytes.[42]
-            checkEq "synth15 shim tail INT3" 0xCCuy r.Bytes.[43]
+            checkEq "synth15 shim xor rbp, rbp" [| 0x48uy; 0x31uy; 0xEDuy |] r.Bytes.[10..12]
+            checkEq "synth15 shim movabs rdi opcode" 0x48uy r.Bytes.[13]
+            checkEq "synth15 shim movabs rdi mod" 0xBFuy r.Bytes.[14]
+            checkEq "synth15 shim rdi ctx" (uint64 runtimeContextBaseVa) (BitConverter.ToUInt64(r.Bytes, 15))
+            // emitResetEntryCtx (114 bytes at [13..126]), then emitCall dispatchVa ([127..148]), emitYield ([149..158]), jmp rel32 ([159..163])
+            checkEq "synth15 shim movabs rax opcode" 0x48uy r.Bytes.[137]
+            checkEq "synth15 shim movabs rax mod" 0xB8uy r.Bytes.[138]
+            checkEq "synth15 shim rax dispatchVa" (synthBase + 16UL) (BitConverter.ToUInt64(r.Bytes, 139))
+            checkEq "synth15 shim call rax" [| 0xFFuy; 0xD0uy |] r.Bytes.[147..148]
+            checkEq "synth15 shim mov rdi, rax" [| 0x48uy; 0x89uy; 0xC7uy |] r.Bytes.[149..151]
+            checkEq "synth15 shim mov eax, 0xFFFF" [| 0xB8uy; 0xFFuy; 0xFFuy; 0x00uy; 0x00uy |] r.Bytes.[152..156]
+            checkEq "synth15 shim syscall" [| 0x0Fuy; 0x05uy |] r.Bytes.[157..158]
+            // With 1 installer thunk (quotelang-timer-install):
+            // [13..158] Call 1 + Yield 1; [159..294] installer; loopStart = 295; [295..440] Call 2 + Yield 2; [441..445] jmp rel32 295
+            checkEq "synth15 shim jmp rel32 opcode" 0xE9uy r.Bytes.[441]
+            let jmpTarget = 446 + BitConverter.ToInt32(r.Bytes, 442)
+            checkEq "synth15 shim jmp target is .loop (295)" 295 jmpTarget
+            checkEq "synth15 shim tail INT3" 0xCCuy r.Bytes.[446]
         | None -> check "synth15 entry shim present" false
         match findRegionAt regions planTrampVa with
         | Some r ->
@@ -554,13 +560,10 @@ match parseSnapshot valid15 with
             check "synth15 heap is RW" r.Writable
             checkEq "synth15 heap payload at 0x620" 0xDEuy r.Bytes.[0x620]
             checkEq "synth15 heap payload at 0x623" 0xEFuy r.Bytes.[0x623]
+            // OldGen is expanded to >= 16 MiB, so perm at +0x1000 merges into the heap region.
+            checkEq "synth15 merged perm payload at 0x1620" 3uy r.Bytes.[0x1620]
         | None -> check "synth15 heap present" false
-        match findRegionAt regions 0x500000002000L with
-        | Some r ->
-            check "synth15 perm is RW" r.Writable
-            checkEq "synth15 perm payload at 0x620" 3uy r.Bytes.[0x620]
-        | None -> check "synth15 perm present" false
-        check "synth15 nursery shifted RW at 0x500000003000" (findRegionAt regions 0x500000003000L |> Option.exists (fun r -> r.Writable && r.Pages = runtimeNurseryPages))
+        check "synth15 nursery shifted RW at 0x500001001000" (findRegionAt regions 0x500001001000L |> Option.exists (fun r -> r.Writable && r.Pages = 2 * runtimeNurseryPages))
         check "synth15 stack RW" (findRegionAt regions runtimeStackBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = runtimeStackPages))
         check "synth15 FuncTable RW" (findRegionAt regions runtimeFuncTableBaseVa |> Option.exists (fun r -> r.Writable))
         check "synth15 FuncTableMeta RW" (findRegionAt regions runtimeFuncTableMetaBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 1))
@@ -620,6 +623,38 @@ checkEq "oracle req css text" oracleCss (Encoding.Unicode.GetString(req, cssOff 
 let reqUni = encodeStaticOracleRequest "<p>é</p>" "" 10 20
 checkEq "oracle unicode html len" 8 (BitConverter.ToInt32(reqUni, 9))
 checkEq "oracle unicode html text" "<p>é</p>" (Encoding.Unicode.GetString(reqUni, 13, 16))
+
+// OpenDocument (op=1): byte(1) | str(url) | str(html) | f64(w) | f64(h) | f64(scale)
+let openUrl = "https://example.test/page"
+let openHtml = "<h1>Hi é</h1>"
+let openReq = encodeOpenDocument openUrl openHtml 800.0 600.0 1.5
+checkEq "open doc len" (1 + 4 + openUrl.Length * 2 + 4 + openHtml.Length * 2 + 24) openReq.Length
+checkEq "open doc tag" 1uy openReq.[0]
+let oUrlLen = BitConverter.ToInt32(openReq, 1)
+checkEq "open doc url len" openUrl.Length oUrlLen
+checkEq "open doc url text" openUrl (Encoding.Unicode.GetString(openReq, 5, oUrlLen * 2))
+let oHtmlOff = 5 + oUrlLen * 2
+let oHtmlLen = BitConverter.ToInt32(openReq, oHtmlOff)
+checkEq "open doc html len" openHtml.Length oHtmlLen
+checkEq "open doc html text" openHtml (Encoding.Unicode.GetString(openReq, oHtmlOff + 4, oHtmlLen * 2))
+let oFloatOff = oHtmlOff + 4 + oHtmlLen * 2
+checkEq "open doc width" 800.0 (BitConverter.ToDouble(openReq, oFloatOff))
+checkEq "open doc height" 600.0 (BitConverter.ToDouble(openReq, oFloatOff + 8))
+checkEq "open doc scale" 1.5 (BitConverter.ToDouble(openReq, oFloatOff + 16))
+
+// RenderFrame (op=2): byte(2) | f64(w) | f64(h) | f64(scale) | f64(scrollX) | f64(scrollY)
+let rfReq = encodeRenderFrame 1024.0 768.0 2.0 12.5 48.25
+checkEq "render frame len" 41 rfReq.Length
+checkEq "render frame tag" 2uy rfReq.[0]
+checkEq "render frame width" 1024.0 (BitConverter.ToDouble(rfReq, 1))
+checkEq "render frame height" 768.0 (BitConverter.ToDouble(rfReq, 9))
+checkEq "render frame scale" 2.0 (BitConverter.ToDouble(rfReq, 17))
+checkEq "render frame scrollX" 12.5 (BitConverter.ToDouble(rfReq, 25))
+checkEq "render frame scrollY" 48.25 (BitConverter.ToDouble(rfReq, 33))
+
+// Close (op=3) and Turn (op=6)
+checkEq "close doc bytes" [| 3uy |] (encodeCloseDocument ())
+checkEq "turn bytes" [| 6uy |] (encodeTurn ())
 
 let private verifyRvm1 (label: string) (pack: byte[]) (expRegions: MaterializedRegion[]) (expEntryVa: int64) (expStackVa: int64) (expSlots: SnapImportSlot[]) (expInput: byte[]) =
     check (label + " magic RVM1") (pack.Length >= 28 && Encoding.ASCII.GetString(pack, 0, 4) = "RVM1")
@@ -692,7 +727,7 @@ if File.Exists realDispatchSnapPath then
                 printfn "    VA=0x%012X pages=%5d %s bytes=%d" r.UserVa r.Pages (if r.Writable then "RW" else "RX") r.Bytes.Length
             verifyRegions "real" regions
             let expectedShimVa = planTrampVa - int64 pageSize
-            checkEq "real region count" 53 regions.Length
+            checkEq "real region count" 56 regions.Length
             checkEq "real entryVa is entryShimVa" expectedShimVa entryVa
             check "real entryVa inside RX entry shim" (isInsideRx regions entryVa)
             checkEq "real trampoline slot count" 134 mappings.Length
@@ -704,17 +739,22 @@ if File.Exists realDispatchSnapPath then
             match findRegionAt regions runtimeNurseryBaseVa with
             | Some r ->
                 check "real nursery is RW" r.Writable
-                checkEq "real nursery pages" runtimeNurseryPages r.Pages
+                checkEq "real nursery pages" (2 * runtimeNurseryPages) r.Pages
             | None -> check "real nursery present" false
             match findRegionAt regions expectedShimVa with
             | Some r ->
                 check "real entry shim is RX" (not r.Writable)
                 let expectedStackTop16 = runtimeStackBaseVa + int64 (runtimeStackPages * pageSize - 16)
                 checkEq "real shim stackTop16" (uint64 expectedStackTop16) (BitConverter.ToUInt64(r.Bytes, 2))
-                checkEq "real shim ctx" (uint64 runtimeContextBaseVa) (BitConverter.ToUInt64(r.Bytes, 12))
+                checkEq "real shim xor rbp, rbp" [| 0x48uy; 0x31uy; 0xEDuy |] r.Bytes.[10..12]
+                checkEq "real shim ctx" (uint64 runtimeContextBaseVa) (BitConverter.ToUInt64(r.Bytes, 15))
                 match findThunk img engineDispatchLabel with
-                | Some t -> checkEq "real shim dispatchVa" t.EntryValue (BitConverter.ToUInt64(r.Bytes, 22))
+                | Some t -> checkEq "real shim dispatchVa" t.EntryValue (BitConverter.ToUInt64(r.Bytes, 139))
                 | None -> check "real dispatch thunk found" false
+                checkEq "real shim syscall 0xFFFF" [| 0xB8uy; 0xFFuy; 0xFFuy; 0x00uy; 0x00uy; 0x0Fuy; 0x05uy |] r.Bytes.[152..158]
+                // Looping shim with 5 installers: loopStart = 13 + 136 + 10 + 5*136 = 839; jmp at 839+136+10 = 985
+                checkEq "real shim jmp rel32 opcode" 0xE9uy r.Bytes.[985]
+                checkEq "real shim jmp target is .loop (839)" 839 (990 + BitConverter.ToInt32(r.Bytes, 986))
             | None -> check "real entry shim present" false
             match findRegionAt regions planTrampVa with
             | Some r ->
@@ -743,7 +783,7 @@ if File.Exists realDispatchSnapPath then
                 checkEq "real context ExceptionHandlerChain" 0UL (BitConverter.ToUInt64(r.Bytes, 112))
                 checkEq "real context ValidityCellBase" (uint64 runtimeValidityCellsBaseVa) (BitConverter.ToUInt64(r.Bytes, 144))
                 checkEq "real context EntryRBP" 0UL (BitConverter.ToUInt64(r.Bytes, 168))
-                checkEq "real context ConsoleOutputBase" 0UL (BitConverter.ToUInt64(r.Bytes, 176))
+                checkEq "real context ConsoleOutputBase" 0x5600C2000000UL (BitConverter.ToUInt64(r.Bytes, 176))
                 let mutable staleHostPtrs = 0
                 for off = 0 to r.Bytes.Length - 8 do
                     if off % 8 = 0 then
@@ -755,14 +795,14 @@ if File.Exists realDispatchSnapPath then
                 checkEq "real context NativeRootTableBase" 0UL (BitConverter.ToUInt64(r.Bytes, 360))
                 checkEq "real context NativeRootCount" 0UL (BitConverter.ToUInt64(r.Bytes, 368))
                 checkEq "real context CardSummaryBase" (uint64 runtimeCardSummaryBaseVa) (BitConverter.ToUInt64(r.Bytes, 376))
-                checkEq "real context ValidityCellLimit" 65536UL (BitConverter.ToUInt64(r.Bytes, 560))
+                checkEq "real context ValidityCellLimit" 1048576UL (BitConverter.ToUInt64(r.Bytes, 560))
                 checkEq "real context StackLimit" (uint64 (runtimeStackBaseVa + runtimeStackGuardBytes)) (BitConverter.ToUInt64(r.Bytes, 576))
                 checkEq "real context GcYoungSurvivorEnd" (uint64 (runtimeNurseryBaseVa + 8L)) (BitConverter.ToUInt64(r.Bytes, 584))
                 checkEq "real context CurrentBaselineSite" -1L (BitConverter.ToInt64(r.Bytes, 904))
-                checkEq "real context GcObjectBitsBase" 0UL (BitConverter.ToUInt64(r.Bytes, 1448))
-                checkEq "real context GcObjectCoverBase" 0UL (BitConverter.ToUInt64(r.Bytes, 1456))
+                checkEq "real context GcObjectBitsBase" 0x5600C0000000UL (BitConverter.ToUInt64(r.Bytes, 1448))
+                checkEq "real context GcObjectCoverBase" 0x5600C1000000UL (BitConverter.ToUInt64(r.Bytes, 1456))
             | None -> check "real context present" false
-            check "real heap old-space RW at 0x500008000000" (findRegionAt regions 0x500008000000L |> Option.exists (fun r -> r.Writable && r.Pages = 15))
+            check "real heap old-space RW at 0x500008000000" (findRegionAt regions 0x500008000000L |> Option.exists (fun r -> r.Writable && r.Pages = 4096))
             check "real permanent RW at 0x50007A800000" (findRegionAt regions 0x50007A800000L |> Option.exists (fun r -> r.Writable && r.Pages = 185))
             check "real FuncTable RW at 0x520000000000" (findRegionAt regions runtimeFuncTableBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 17))
             check "real FuncTableMeta RW at 0x528000000000" (findRegionAt regions runtimeFuncTableMetaBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 33))
@@ -781,8 +821,8 @@ if File.Exists realDispatchSnapPath then
                 checkEq "real interval[2] start (tramp)" planTrampVa (BitConverter.ToInt64(r.Bytes, 32))
                 checkEq "real interval[2] end (tramp)" (planTrampVa + int64 pageSize) (BitConverter.ToInt64(r.Bytes, 40))
             | None -> check "real execIntervalTable present" false
-            check "real ShapeTable RW at 0x540000000000" (findRegionAt regions runtimeShapeTableBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 313))
-            check "real ValidityCells RW at 0x550000000000" (findRegionAt regions runtimeValidityCellsBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 16))
+            check "real ShapeTable RW at 0x540000000000" (findRegionAt regions runtimeShapeTableBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 2048))
+            check "real ValidityCells RW at 0x550000000000" (findRegionAt regions runtimeValidityCellsBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 256))
             check "real CardTable RW at 0x550001000000" (findRegionAt regions runtimeCardTableBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = runtimeCardTablePages))
             check "real CardSummary RW at 0x550001400000" (findRegionAt regions runtimeCardSummaryBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = runtimeCardSummaryPages))
             // Export RVM1 round-trip on the real snapshot!

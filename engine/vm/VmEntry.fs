@@ -1093,10 +1093,25 @@ module private DocumentJs =
         if JsInterop.toBoolean (JsInterop.get (table doc) "observingIntersections") then
             invoke0 doc "sampleIntersections"
 
-    let private executeScript doc source =
+    let mutable private nativeJsJitAvailable : bool option = None
+
+    let private executeScriptNative doc source =
         let arguments = JsInterop.newArray 1
         JsInterop.setIndex arguments 0 (JsInterop.ofString source)
         invoke doc "executeScript" arguments |> JsInterop.toBoolean
+
+    let private hasNativeJsJit doc =
+        match nativeJsJitAvailable with
+        | Some v -> v
+        | None ->
+            let ok = executeScriptNative doc "1"
+            nativeJsJitAvailable <- Some ok
+            ok
+
+    let private executeScript doc source =
+        if executeScriptNative doc source then true
+        elif not (hasNativeJsJit doc) then Browser.JsFallbackInterp.eval source
+        else false
 
     /// The specifiers the host resolved for module graphs since the last call join the
     /// document's resolved module set (HTML "add module to resolved module set").
@@ -1130,9 +1145,18 @@ module private DocumentJs =
         // Custom element reactions waiting in the backup element queue run before a script
         // (HTML "execute the script element": the parser's "perform a microtask checkpoint").
         Browser.DomBindings.Reactions.flushBackup ()
-        let succeeded =
+        let nativeOk =
             invoke doc (if isModule then "executeModuleScript" else "executePageScript") arguments
             |> JsInterop.toBoolean
+        let succeeded =
+            if nativeOk || isModule then nativeOk
+            elif not (hasNativeJsJit doc) then
+                let scriptText =
+                    match source with
+                    | VmDocument.ScriptText text -> text
+                    | VmDocument.ScriptBuffer chain -> DocumentRuntime.utf8 chain
+                Browser.JsFallbackInterp.eval scriptText
+            else false
         if isModule then takeResolvedModules doc
         succeeded
 
