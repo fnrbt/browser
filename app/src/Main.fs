@@ -621,6 +621,8 @@ let main argv =
         let forms = App.Sim.EngineVmTests.runFormSubmission()
         let controls = App.Sim.EngineVmTests.runFormControls()
         if bindings && events && forms && controls then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--rjs-installer-test" then
+        if App.Sim.RjsInstallerTests.runAll() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--indexeddb-test" then
         if App.Sim.IndexedDbTests.run() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--engine-vm-sibling-test" then

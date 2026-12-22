@@ -7,6 +7,10 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\..\rbt-compiler\ipc\MemPipe.fs" />
+    <Compile Include="src/RjsAbi.fs" />
+    <Compile Include="src/RjsInstaller.fs" />
+    <Compile Include="src/VmDocumentSession.fs" />
     <Compile Include="src/SnapshotLoader.fs" />
     <Compile Include="src/BrowserPlatform.fs" />
     <Compile Include="src/RbtOsBrowserHost.fs" />
