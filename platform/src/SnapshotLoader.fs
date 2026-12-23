@@ -30,6 +30,9 @@ let importSlotsCapacity = 8192
 let syscallTrampolineSize = 8
 
 [<Literal>]
+let libmSyscallTrampolineSize = 24
+
+[<Literal>]
 let relocKindLegacyMovabs = 0uy
 
 [<Literal>]
@@ -1253,22 +1256,49 @@ let emitSyscallTrampoline (slotId: int) : byte[] =
     stub.[7] <- 0xC3uy
     stub
 
-/// Pack one 8-byte syscall trampoline per import slot into a page-aligned RX
-/// buffer (unused tail filled with INT3 = 0xCC) and return (pageBytes, entries)
-/// where each entry is (slotIndex, trampolineVa) to install at
-/// importSlotsTableBase + slotIndex * 8.
+/// Emit 23-byte x86-64 System V FP trampoline for libm:* slots:
+///   movq rdi, xmm0      ; 66 48 0F 7E C7
+///   movq rsi, xmm1      ; 66 48 0F 7E CE
+///   mov eax, <slotId>   ; B8 <imm32 LE>
+///   syscall             ; 0F 05
+///   movq xmm0, rax      ; 66 48 0F 6E C0
+///   ret                 ; C3
+let emitLibmSyscallTrampoline (slotId: int) : byte[] =
+    [| 0x66uy; 0x48uy; 0x0Fuy; 0x7Euy; 0xC7uy
+       0x66uy; 0x48uy; 0x0Fuy; 0x7Euy; 0xCEuy
+       0xB8uy
+       byte (slotId &&& 0xFF)
+       byte ((slotId >>> 8) &&& 0xFF)
+       byte ((slotId >>> 16) &&& 0xFF)
+       byte ((slotId >>> 24) &&& 0xFF)
+       0x0Fuy; 0x05uy
+       0x66uy; 0x48uy; 0x0Fuy; 0x6Euy; 0xC0uy
+       0xC3uy |]
+
+/// Pack one syscall trampoline per import slot into a page-aligned RX buffer
+/// (unused tail and padding filled with INT3 = 0xCC) and return
+/// (pageBytes, entries) where each entry is (slotIndex, trampolineVa) to
+/// install at importSlotsTableBase + slotIndex * 8. `libm:*` slots receive
+/// 24-byte-aligned 23-byte System V FP trampolines; other slots receive
+/// 8-byte integer-ABI trampolines.
 let buildTrampolinePage (slots: SnapImportSlot[]) (trampolineBaseVa: int64) : byte[] * (int * int64)[] =
-    let rawSize = max 1 (slots.Length * syscallTrampolineSize)
+    let isLibmSlot (key: string) = strStartsWith key "libm:"
+    let mutable totalBytes = 0
+    for i = 0 to slots.Length - 1 do
+        totalBytes <- totalBytes + (if isLibmSlot slots.[i].Key then libmSyscallTrampolineSize else syscallTrampolineSize)
+    let rawSize = max 1 totalBytes
     let pageLen = int (pageAlign64 (int64 rawSize))
     let page = Array.create pageLen 0xCCuy
     let mappings = Array.zeroCreate<int * int64> slots.Length
+    let mutable off = 0
     for i = 0 to slots.Length - 1 do
         let slot = slots.[i]
-        let off = i * syscallTrampolineSize
-        let stub = emitSyscallTrampoline slot.Slot
-        for k = 0 to syscallTrampolineSize - 1 do
+        let isLibm = isLibmSlot slot.Key
+        let stub = if isLibm then emitLibmSyscallTrampoline slot.Slot else emitSyscallTrampoline slot.Slot
+        for k = 0 to stub.Length - 1 do
             page.[off + k] <- stub.[k]
         mappings.[i] <- (slot.Slot, trampolineBaseVa + int64 off)
+        off <- off + (if isLibm then libmSyscallTrampolineSize else syscallTrampolineSize)
     page, mappings
 
 // ============================================================================
@@ -1414,6 +1444,35 @@ let private fAtanh (x: float) : float =
 let private d2b (x: float) : int64 = System.BitConverter.DoubleToInt64Bits x
 let private b2d (b: int64) : float = System.BitConverter.Int64BitsToDouble b
 
+let private fPow (x: float) (y: float) : float =
+    if System.Double.IsNaN y then System.Double.NaN
+    elif y = 0.0 then 1.0
+    elif System.Double.IsNaN x then System.Double.NaN
+    elif System.Double.IsInfinity y then
+        let ax = abs x
+        if ax = 1.0 then System.Double.NaN
+        elif (ax > 1.0 && y > 0.0) || (ax < 1.0 && y < 0.0) then System.Double.PositiveInfinity
+        else 0.0
+    elif x > 0.0 then
+        if y = 1.0 then x
+        elif y = 2.0 then x * x
+        elif y = 0.5 then sqrt x
+        else Rbt.Stdlib.Trig.pow x y
+    elif x = 0.0 then
+        if y < 0.0 then System.Double.PositiveInfinity else 0.0
+    else
+        // x < 0.0: defined for finite integer exponents per IEEE-754 / ECMA-262
+        let ay = abs y
+        let isInt = ay >= 4503599627370496.0 || float (int64 y) = y
+        if not isInt then System.Double.NaN
+        else
+            let isOdd = ay < 4503599627370496.0 && (int64 y &&& 1L) <> 0L
+            let mag =
+                if y = 1.0 then -x
+                elif y = 2.0 then x * x
+                else Rbt.Stdlib.Trig.pow (-x) y
+            if isOdd then -mag else mag
+
 let private tryDispatchLibm (name: string) (a0: int64) (a1: int64) : int64 option =
     let x = b2d a0
     let y = b2d a1
@@ -1431,7 +1490,7 @@ let private tryDispatchLibm (name: string) (a0: int64) (a1: int64) : int64 optio
     | "log1p" -> Some (d2b (fLog1p x))
     | "log2" -> Some (d2b (fLog2 x))
     | "log10" -> Some (d2b (fLog10 x))
-    | "pow" -> Some (d2b (Rbt.Stdlib.Trig.pow x y))
+    | "pow" -> Some (d2b (fPow x y))
     | "sqrt" -> Some (d2b (fSqrt x))
     | "cbrt" -> Some (d2b (fCbrt x))
     | "hypot" -> Some (d2b (fHypot x y))
