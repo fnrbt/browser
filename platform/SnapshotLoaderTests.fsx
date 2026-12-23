@@ -1,4 +1,3 @@
-#load "../../rbt-compiler/stdlib/Trig.fs"
 #load "src/SnapshotLoader.fs"
 
 open System
@@ -286,17 +285,6 @@ checkEq "stub133 bytes" [| 0xB8uy; 0x85uy; 0x00uy; 0x00uy; 0x00uy; 0x0Fuy; 0x05u
 let stubBig = emitSyscallTrampoline 0x12345678
 checkEq "stubBig bytes" [| 0xB8uy; 0x78uy; 0x56uy; 0x34uy; 0x12uy; 0x0Fuy; 0x05uy; 0xC3uy |] stubBig
 
-let libmStub4 = emitLibmSyscallTrampoline 4
-checkEq "libm stub len" 23 libmStub4.Length
-checkEq "libm stub4 bytes"
-    [| 0x66uy; 0x48uy; 0x0Fuy; 0x7Euy; 0xC7uy
-       0x66uy; 0x48uy; 0x0Fuy; 0x7Euy; 0xCEuy
-       0xB8uy; 0x04uy; 0x00uy; 0x00uy; 0x00uy
-       0x0Fuy; 0x05uy
-       0x66uy; 0x48uy; 0x0Fuy; 0x6Euy; 0xC0uy
-       0xC3uy |]
-    libmStub4
-
 let testSlots = [|
     { Key = "os:mprotect"; Slot = 0 }
     { Key = "libm:sin"; Slot = 4 }
@@ -308,10 +296,8 @@ checkEq "trampoline page aligned to 4096" 4096 page.Length
 checkEq "trampoline mapping count" 3 mappings.Length
 checkEq "mapping[0]" (0, trampBase) mappings.[0]
 checkEq "mapping[1]" (4, trampBase + 8L) mappings.[1]
-checkEq "mapping[2]" (133, trampBase + 32L) mappings.[2]
-checkEq "libm stub embedded in page" libmStub4 page.[8..30]
-checkEq "libm pad byte is INT3" 0xCCuy page.[31]
-checkEq "page tail is INT3" 0xCCuy page.[40]
+checkEq "mapping[2]" (133, trampBase + 16L) mappings.[2]
+checkEq "page tail is INT3" 0xCCuy page.[24]
 checkEq "page last byte is INT3" 0xCCuy page.[4095]
 
 let emptyPage, emptyMappings = buildTrampolinePage [||] trampBase
@@ -422,35 +408,21 @@ checkEq "fetch_message_chain" 10L (dispatchSyscall d 14 1L 2L 3L 4L)
 checkEq "fetch_body_retain" 70L (dispatchSyscall d 15 7L 0L 0L 0L)
 checkEq "fetch_body_release" 8L (dispatchSyscall d 16 7L 0L 0L 0L)
 
-// libm math
-let d2b x = BitConverter.DoubleToInt64Bits x
-let b2d b = BitConverter.Int64BitsToDouble b
-checkNear "libm:sin(0.5)" (Math.Sin 0.5) (b2d (dispatchSyscall d 17 (d2b 0.5) 0L 0L 0L)) 1e-12
-checkNear "libm:cos(0.5)" (Math.Cos 0.5) (b2d (dispatchSyscall d 18 (d2b 0.5) 0L 0L 0L)) 1e-12
-checkNear "libm:tan(0.5)" (Math.Tan 0.5) (b2d (dispatchSyscall d 19 (d2b 0.5) 0L 0L 0L)) 1e-12
-checkNear "libm:atan2(1,2)" (Math.Atan2(1.0, 2.0)) (b2d (dispatchSyscall d 20 (d2b 1.0) (d2b 2.0) 0L 0L)) 1e-12
-checkNear "libm:exp(1.5)" (Math.Exp 1.5) (b2d (dispatchSyscall d 21 (d2b 1.5) 0L 0L 0L)) 1e-10
-checkNear "libm:log(2.5)" (Math.Log 2.5) (b2d (dispatchSyscall d 22 (d2b 2.5) 0L 0L 0L)) 1e-10
-checkNear "libm:pow(2,3.5)" (Math.Pow(2.0, 3.5)) (b2d (dispatchSyscall d 23 (d2b 2.0) (d2b 3.5) 0L 0L)) 1e-10
-checkNear "libm:pow(-5,2)" 25.0 (b2d (dispatchSyscall d 23 (d2b -5.0) (d2b 2.0) 0L 0L)) 1e-12
-checkNear "libm:pow(-2,3)" -8.0 (b2d (dispatchSyscall d 23 (d2b -2.0) (d2b 3.0) 0L 0L)) 1e-10
-checkNear "libm:pow(-2,-2)" 0.25 (b2d (dispatchSyscall d 23 (d2b -2.0) (d2b -2.0) 0L 0L)) 1e-10
-check "libm:pow(-2,0.5) is NaN" (Double.IsNaN (b2d (dispatchSyscall d 23 (d2b -2.0) (d2b 0.5) 0L 0L)))
-checkNear "libm:pow(NaN,0)" 1.0 (b2d (dispatchSyscall d 23 (d2b Double.NaN) (d2b 0.0) 0L 0L)) 1e-12
-checkNear "libm:sqrt(9.0)" (Math.Sqrt 9.0) (b2d (dispatchSyscall d 24 (d2b 9.0) 0L 0L 0L)) 1e-12
-checkNear "libm:floor(-2.3)" (Math.Floor -2.3) (b2d (dispatchSyscall d 25 (d2b -2.3) 0L 0L 0L)) 1e-12
-checkNear "libm:ceil(2.1)" (Math.Ceiling 2.1) (b2d (dispatchSyscall d 26 (d2b 2.1) 0L 0L 0L)) 1e-12
-checkNear "libm:round(2.6)" (Math.Round 2.6) (b2d (dispatchSyscall d 27 (d2b 2.6) 0L 0L 0L)) 1e-12
-checkNear "libm:fmod(5.5,2)" (5.5 % 2.0) (b2d (dispatchSyscall d 28 (d2b 5.5) (d2b 2.0) 0L 0L)) 1e-12
+// libm:* must NOT be dispatched via host syscall (binds directly to Rbt.Stdlib.rbo in ring 3)
+let d2b (x: float) = BitConverter.DoubleToInt64Bits x
+let beforeUnimpl = d.UnimplementedCount
+checkEq "libm:sin returns -1 unimplemented" -1L (dispatchSyscall d 17 (d2b 0.5) 0L 0L 0L)
+checkEq "libm:pow returns -1 unimplemented" -1L (dispatchSyscall d 23 (d2b 2.0) (d2b 3.5) 0L 0L)
+checkEq "libm:* counted as unimplemented" (beforeUnimpl + 2) d.UnimplementedCount
 
 // Unimplemented & out-of-range slots fail safely
 checkEq "unimpl RTC returns -1" -1L (dispatchSyscall d 29 0L 0L 0L 0L)
-checkEq "unimpl count = 1" 1 d.UnimplementedCount
+checkEq "unimpl count = 3" (beforeUnimpl + 3) d.UnimplementedCount
 checkEq "oob slot returns -1" -1L (dispatchSyscall d 999 0L 0L 0L 0L)
 checkEq "neg slot returns -1" -1L (dispatchSyscall d -1 0L 0L 0L 0L)
-checkEq "unimpl count = 3" 3 d.UnimplementedCount
+checkEq "unimpl count = 5" 5 d.UnimplementedCount
 check "unimpl recorded last error" (d.LastError.Length > 0)
-checkEq "unimpl callback count" 3 unimplSeen.Length
+checkEq "unimpl callback count" 5 unimplSeen.Length
 
 // ============================================================================
 // 6. bootWithOps end-to-end (relocated base)
@@ -617,6 +589,28 @@ match parseSnapshot valid14 with
         check "synth14 execIntervalTable present RW" (findRegionAt regions execIntervalTableBaseVa |> Option.exists (fun r -> r.Writable && r.Pages = 1))
         checkEq "synth14 entryVa = 0" 0L entryVa
         checkEq "synth14 mappings count" 3 mappings.Length
+    // Verify planVmLayoutWithForeignLib binds libm:* directly with zero syscall trampolines
+    let fakeLibRegion : MaterializedRegion =
+        { UserVa = stdlibCodeBaseVa
+          Pages = 1
+          Writable = false
+          Bytes = Array.create pageSize 0xC3uy }
+    let fakeSinVa = stdlibCodeBaseVa + 0x10L
+    match planVmLayoutWithForeignLib img14 planTrampVa [| fakeLibRegion |] [| ("sin", fakeSinVa) |] with
+    | SnapErr e -> check ("planVmLayoutWithForeignLib: " + e) false
+    | SnapOk (fRegions, _, fMappings) ->
+        match img14.ImportSlots |> Array.tryFind (fun s -> s.Key = "libm:sin") with
+        | None -> check "synth v14 has libm:sin slot" false
+        | Some s ->
+            check "libm:sin omitted from syscall trampolines" (fMappings |> Array.exists (fun (id, _) -> id = s.Slot) |> not)
+            let tbl = fRegions |> Array.find (fun r -> r.UserVa = importSlotsTableBase)
+            checkEq "libm:sin table slot points directly to foreign VA" fakeSinVa (BitConverter.ToInt64(tbl.Bytes, s.Slot * 8))
+            check "foreign RX region included" (fRegions |> Array.exists (fun r -> r.UserVa = stdlibCodeBaseVa && not r.Writable))
+            let ivTbl = fRegions |> Array.find (fun r -> r.UserVa = execIntervalTableBaseVa)
+            let mutable foundIv = false
+            for idx = 0 to (ivTbl.Bytes.Length / 16) - 1 do
+                if BitConverter.ToInt64(ivTbl.Bytes, idx * 16) = stdlibCodeBaseVa then foundIv <- true
+            check "foreign RX region registered in execIntervals" foundIv
 
 // ============================================================================
 // 8. encodeStaticOracleRequest & exportRvm1Pack (synthetic + real .snap)

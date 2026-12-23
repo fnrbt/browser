@@ -29,8 +29,10 @@ let importSlotsCapacity = 8192
 [<Literal>]
 let syscallTrampolineSize = 8
 
+/// Canonical virtual base address for the shared read-execute `Rbt.Stdlib.rbo`
+/// `NoAllocSysV` math code mapped directly into ring 3 (zero host syscalls).
 [<Literal>]
-let libmSyscallTrampolineSize = 24
+let stdlibCodeBaseVa = 0x530000800000L
 
 [<Literal>]
 let relocKindLegacyMovabs = 0uy
@@ -1256,255 +1258,26 @@ let emitSyscallTrampoline (slotId: int) : byte[] =
     stub.[7] <- 0xC3uy
     stub
 
-/// Emit 23-byte x86-64 System V FP trampoline for libm:* slots:
-///   movq rdi, xmm0      ; 66 48 0F 7E C7
-///   movq rsi, xmm1      ; 66 48 0F 7E CE
-///   mov eax, <slotId>   ; B8 <imm32 LE>
-///   syscall             ; 0F 05
-///   movq xmm0, rax      ; 66 48 0F 6E C0
-///   ret                 ; C3
-let emitLibmSyscallTrampoline (slotId: int) : byte[] =
-    [| 0x66uy; 0x48uy; 0x0Fuy; 0x7Euy; 0xC7uy
-       0x66uy; 0x48uy; 0x0Fuy; 0x7Euy; 0xCEuy
-       0xB8uy
-       byte (slotId &&& 0xFF)
-       byte ((slotId >>> 8) &&& 0xFF)
-       byte ((slotId >>> 16) &&& 0xFF)
-       byte ((slotId >>> 24) &&& 0xFF)
-       0x0Fuy; 0x05uy
-       0x66uy; 0x48uy; 0x0Fuy; 0x6Euy; 0xC0uy
-       0xC3uy |]
-
-/// Pack one syscall trampoline per import slot into a page-aligned RX buffer
-/// (unused tail and padding filled with INT3 = 0xCC) and return
-/// (pageBytes, entries) where each entry is (slotIndex, trampolineVa) to
-/// install at importSlotsTableBase + slotIndex * 8. `libm:*` slots receive
-/// 24-byte-aligned 23-byte System V FP trampolines; other slots receive
-/// 8-byte integer-ABI trampolines.
+/// Pack one 8-byte syscall trampoline per import slot into a page-aligned RX
+/// buffer (unused tail filled with INT3 = 0xCC) and return (pageBytes, entries)
+/// where each entry is (slotIndex, trampolineVa) to install at
+/// importSlotsTableBase + slotIndex * 8. Foreign-bound `libm:*` slots are
+/// excluded before calling this helper.
 let buildTrampolinePage (slots: SnapImportSlot[]) (trampolineBaseVa: int64) : byte[] * (int * int64)[] =
-    let isLibmSlot (key: string) = strStartsWith key "libm:"
-    let mutable totalBytes = 0
-    for i = 0 to slots.Length - 1 do
-        totalBytes <- totalBytes + (if isLibmSlot slots.[i].Key then libmSyscallTrampolineSize else syscallTrampolineSize)
-    let rawSize = max 1 totalBytes
+    let rawSize = max 1 (slots.Length * syscallTrampolineSize)
     let pageLen = int (pageAlign64 (int64 rawSize))
     let page = Array.create pageLen 0xCCuy
     let mappings = Array.zeroCreate<int * int64> slots.Length
-    let mutable off = 0
     for i = 0 to slots.Length - 1 do
         let slot = slots.[i]
-        let isLibm = isLibmSlot slot.Key
-        let stub = if isLibm then emitLibmSyscallTrampoline slot.Slot else emitSyscallTrampoline slot.Slot
+        let stub = emitSyscallTrampoline slot.Slot
+        let off = i * syscallTrampolineSize
         for k = 0 to stub.Length - 1 do
             page.[off + k] <- stub.[k]
         mappings.[i] <- (slot.Slot, trampolineBaseVa + int64 off)
-        off <- off + (if isLibm then libmSyscallTrampolineSize else syscallTrampolineSize)
     page, mappings
 
-// ============================================================================
-// Pure-F# math helpers for libm:* import slots
-// ============================================================================
-
-let private dNaN = System.Double.NaN
-let private dInf = System.Double.PositiveInfinity
-
-let private fSqrt (x: float) = sqrt x
-
-let private fFloor (x: float) : float =
-    if System.Double.IsNaN x || System.Double.IsInfinity x then x
-    elif x >= 4503599627370496.0 || x <= -4503599627370496.0 then x
-    else
-        let n = int64 x
-        let f = float n
-        if f > x then f - 1.0 else f
-
-let private fCeil (x: float) : float =
-    if System.Double.IsNaN x || System.Double.IsInfinity x then x
-    elif x >= 4503599627370496.0 || x <= -4503599627370496.0 then x
-    else
-        let n = int64 x
-        let f = float n
-        if f < x then f + 1.0 else f
-
-let private fRound (x: float) : float =
-    if System.Double.IsNaN x || System.Double.IsInfinity x then x
-    else round x
-
-let private fFmod (x: float) (y: float) : float =
-    if System.Double.IsNaN x || System.Double.IsNaN y || System.Double.IsInfinity x || y = 0.0 then dNaN
-    elif System.Double.IsInfinity y then x
-    else
-        let q = x / y
-        let t = float (int64 q)
-        x - t * y
-
-let private fExp (x: float) : float =
-    if System.Double.IsNaN x then dNaN
-    elif x >= 709.782712893384 then dInf
-    elif x <= -745.1332191019412 then 0.0
-    elif x = 0.0 then 1.0
-    else Rbt.Stdlib.Trig.pow 2.71828182845904523536 x
-
-let private fLog (x: float) : float =
-    if System.Double.IsNaN x || x < 0.0 then dNaN
-    elif x = 0.0 then -dInf
-    elif System.Double.IsInfinity x then dInf
-    elif x = 1.0 then 0.0
-    else
-        let mutable m = x
-        let mutable e = 0
-        while m < 0.7071067811865476 do
-            m <- m * 2.0
-            e <- e - 1
-        while m > 1.4142135623730951 do
-            m <- m * 0.5
-            e <- e + 1
-        let t = (m - 1.0) / (m + 1.0)
-        let z = t * t
-        let mutable p = 1.0 / 21.0
-        for i = 9 downto 0 do
-            p <- 1.0 / float (2 * i + 1) + z * p
-        float e * 0.69314718055994530942 + 2.0 * t * p
-
-let private fLog2 (x: float) : float = fLog x * 1.44269504088896340736
-let private fLog10 (x: float) : float = fLog x * 0.43429448190325182765
-
-let private fTan (x: float) : float =
-    let c = Rbt.Stdlib.Trig.cos x
-    if c = 0.0 then dInf else Rbt.Stdlib.Trig.sin x / c
-
-let private fAsin (x: float) : float =
-    if x < -1.0 || x > 1.0 || System.Double.IsNaN x then dNaN
-    else Rbt.Stdlib.Trig.atan2 x (sqrt ((1.0 - x) * (1.0 + x)))
-
-let private fAtan (x: float) : float = Rbt.Stdlib.Trig.atan2 x 1.0
-
-let private fHypot (x: float) (y: float) : float =
-    let ax = abs x
-    let ay = abs y
-    if System.Double.IsInfinity ax || System.Double.IsInfinity ay then dInf
-    elif System.Double.IsNaN ax || System.Double.IsNaN ay then dNaN
-    else
-        let hi = if ax > ay then ax else ay
-        if hi = 0.0 then 0.0
-        else
-            let lo = if ax > ay then ay else ax
-            let r = lo / hi
-            hi * sqrt (1.0 + r * r)
-
-let private fCbrt (x: float) : float =
-    if x = 0.0 || System.Double.IsNaN x || System.Double.IsInfinity x then x
-    elif x < 0.0 then -Rbt.Stdlib.Trig.pow (-x) (1.0 / 3.0)
-    else Rbt.Stdlib.Trig.pow x (1.0 / 3.0)
-
-let private fSinh (x: float) : float =
-    let ex = fExp x
-    let em = fExp (-x)
-    (ex - em) * 0.5
-
-let private fCosh (x: float) : float =
-    let ex = fExp x
-    let em = fExp (-x)
-    (ex + em) * 0.5
-
-let private fTanh (x: float) : float =
-    if x > 20.0 then 1.0
-    elif x < -20.0 then -1.0
-    else
-        let e2 = fExp (2.0 * x)
-        (e2 - 1.0) / (e2 + 1.0)
-
-let private fExpm1 (x: float) : float =
-    if abs x < 1e-5 then
-        x + 0.5 * x * x + (x * x * x) / 6.0
-    else
-        fExp x - 1.0
-
-let private fLog1p (x: float) : float =
-    if x < -1.0 || System.Double.IsNaN x then dNaN
-    elif x = -1.0 then -dInf
-    elif abs x < 1e-5 then
-        let x2 = x * x
-        x - 0.5 * x2 + (x2 * x) / 3.0 - (x2 * x2) * 0.25
-    else fLog (1.0 + x)
-
-let private fAsinh (x: float) : float =
-    if x < 0.0 then -fLog (-x + sqrt (x * x + 1.0))
-    else fLog (x + sqrt (x * x + 1.0))
-
-let private fAcosh (x: float) : float =
-    if x < 1.0 then dNaN else fLog (x + sqrt (x * x - 1.0))
-
-let private fAtanh (x: float) : float =
-    if x < -1.0 || x > 1.0 then dNaN
-    elif x = 1.0 then dInf
-    elif x = -1.0 then -dInf
-    else 0.5 * fLog ((1.0 + x) / (1.0 - x))
-
 let private d2b (x: float) : int64 = System.BitConverter.DoubleToInt64Bits x
-let private b2d (b: int64) : float = System.BitConverter.Int64BitsToDouble b
-
-let private fPow (x: float) (y: float) : float =
-    if System.Double.IsNaN y then System.Double.NaN
-    elif y = 0.0 then 1.0
-    elif System.Double.IsNaN x then System.Double.NaN
-    elif System.Double.IsInfinity y then
-        let ax = abs x
-        if ax = 1.0 then System.Double.NaN
-        elif (ax > 1.0 && y > 0.0) || (ax < 1.0 && y < 0.0) then System.Double.PositiveInfinity
-        else 0.0
-    elif x > 0.0 then
-        if y = 1.0 then x
-        elif y = 2.0 then x * x
-        elif y = 0.5 then sqrt x
-        else Rbt.Stdlib.Trig.pow x y
-    elif x = 0.0 then
-        if y < 0.0 then System.Double.PositiveInfinity else 0.0
-    else
-        // x < 0.0: defined for finite integer exponents per IEEE-754 / ECMA-262
-        let ay = abs y
-        let isInt = ay >= 4503599627370496.0 || float (int64 y) = y
-        if not isInt then System.Double.NaN
-        else
-            let isOdd = ay < 4503599627370496.0 && (int64 y &&& 1L) <> 0L
-            let mag =
-                if y = 1.0 then -x
-                elif y = 2.0 then x * x
-                else Rbt.Stdlib.Trig.pow (-x) y
-            if isOdd then -mag else mag
-
-let private tryDispatchLibm (name: string) (a0: int64) (a1: int64) : int64 option =
-    let x = b2d a0
-    let y = b2d a1
-    match name with
-    | "sin" -> Some (d2b (Rbt.Stdlib.Trig.sin x))
-    | "cos" -> Some (d2b (Rbt.Stdlib.Trig.cos x))
-    | "tan" -> Some (d2b (fTan x))
-    | "asin" -> Some (d2b (fAsin x))
-    | "acos" -> Some (d2b (Rbt.Stdlib.Trig.acos x))
-    | "atan" -> Some (d2b (fAtan x))
-    | "atan2" -> Some (d2b (Rbt.Stdlib.Trig.atan2 x y))
-    | "exp" -> Some (d2b (fExp x))
-    | "expm1" -> Some (d2b (fExpm1 x))
-    | "log" -> Some (d2b (fLog x))
-    | "log1p" -> Some (d2b (fLog1p x))
-    | "log2" -> Some (d2b (fLog2 x))
-    | "log10" -> Some (d2b (fLog10 x))
-    | "pow" -> Some (d2b (fPow x y))
-    | "sqrt" -> Some (d2b (fSqrt x))
-    | "cbrt" -> Some (d2b (fCbrt x))
-    | "hypot" -> Some (d2b (fHypot x y))
-    | "floor" -> Some (d2b (fFloor x))
-    | "ceil" -> Some (d2b (fCeil x))
-    | "round" -> Some (d2b (fRound x))
-    | "fmod" -> Some (d2b (fFmod x y))
-    | "sinh" -> Some (d2b (fSinh x))
-    | "cosh" -> Some (d2b (fCosh x))
-    | "tanh" -> Some (d2b (fTanh x))
-    | "asinh" -> Some (d2b (fAsinh x))
-    | "acosh" -> Some (d2b (fAcosh x))
-    | "atanh" -> Some (d2b (fAtanh x))
-    | _ -> None
 
 // ============================================================================
 // Per-tab immutable buffer handle table & host syscall dispatcher
@@ -1758,11 +1531,6 @@ let dispatchSyscall (d: VmDispatcher) (slotId: int) (a0: int64) (a1: int64) (a2:
         let rawKey = d.SlotKeys.[slotId]
         if rawKey = "" then
             recordUnimplemented d slotId "<empty>"
-        elif strStartsWith rawKey "libm:" then
-            let name = strAfterPrefix rawKey "libm:"
-            match tryDispatchLibm name a0 a1 with
-            | Some bits -> bits
-            | None -> recordUnimplemented d slotId rawKey
         else
             let key = strAfterPrefix rawKey "managed:"
             match key with
@@ -1788,10 +1556,7 @@ let dispatchSyscall (d: VmDispatcher) (slotId: int) (a0: int64) (a1: int64) (a2:
             | "browser_fetch_message_chain" -> d.Hooks.FetchMessageChain a0 a1 a2 a3
             | "browser_fetch_body_retain" -> d.Hooks.FetchBodyRetain a0
             | "browser_fetch_body_release" -> d.Hooks.FetchBodyRelease a0
-            | _ ->
-                match tryDispatchLibm key a0 a1 with
-                | Some bits -> bits
-                | None -> recordUnimplemented d slotId rawKey
+            | _ -> recordUnimplemented d slotId rawKey
 
 // ============================================================================
 // Boot orchestrator over VmHostOps
@@ -2044,9 +1809,15 @@ let buildEntryShimPage (stackTop16: int64) (contextBaseVa: int64) (dispatchVa: i
 ///
 /// Returns `(regionsSortedByVa, entryShimVa, trampolineMappings)`. When no
 /// `engine-document-dispatch` thunk is present, `entryShimVa` is `0L`.
-let planVmLayout
+/// Like `planVmLayout`, additionally mapping pre-linked read-execute/read-only
+/// foreign library regions (e.g. `Rbt.Stdlib.rbo` `NoAllocSysV` math) and binding
+/// matching `libm:*` import slots directly to their ring-3 virtual addresses
+/// with zero syscall trampolines.
+let planVmLayoutWithForeignLib
     (image: SnapImage)
     (trampolineBaseVa: int64)
+    (extraRegions: MaterializedRegion[])
+    (foreignExports: (string * int64)[])
     : SnapResult<MaterializedRegion[] * int64 * (int * int64)[]> =
     if image.Segments.Length = 0 then
         SnapErr "snapshot contains no code segments"
@@ -2070,15 +1841,41 @@ let planVmLayout
                 | None -> 0L
             let entryShimVa =
                 if dispatchVa <> 0L then trampolineBaseVa - int64 pageSize else 0L
-            let trampPage, trampMappings = buildTrampolinePage image.ImportSlots trampolineBaseVa
+            let lookupForeign (key: string) : int64 option =
+                if strStartsWith key "libm:" then
+                    let bare = strAfterPrefix key "libm:"
+                    let mutable found = None
+                    let mutable j = 0
+                    while found.IsNone && j < foreignExports.Length do
+                        let (ename, eva) = foreignExports.[j]
+                        if ename = bare then found <- Some eva
+                        j <- j + 1
+                    found
+                else None
+            let trampSlotsList = ResizeArray<SnapImportSlot>()
+            let directBindings = ResizeArray<int * int64>()
+            for i = 0 to image.ImportSlots.Length - 1 do
+                let slot = image.ImportSlots.[i]
+                match lookupForeign slot.Key with
+                | Some fnVa -> directBindings.Add (slot.Slot, fnVa)
+                | None -> trampSlotsList.Add slot
+            let trampPage, trampMappings = buildTrampolinePage (trampSlotsList.ToArray()) trampolineBaseVa
             let tableRaw = max pageSize ((maxSlot + 1) * 8)
             let tableLen = int (pageAlign64 (int64 tableRaw))
             let tableBuf = Array.zeroCreate<byte> tableLen
             for i = 0 to trampMappings.Length - 1 do
                 let (slotIdx, stubVa) = trampMappings.[i]
                 wrU64 tableBuf (slotIdx * 8) (uint64 stubVa)
+            for i = 0 to directBindings.Count - 1 do
+                let (slotIdx, fnVa) = directBindings.[i]
+                wrU64 tableBuf (slotIdx * 8) (uint64 fnVa)
             let mutable regions : MaterializedRegion list = []
             let mutable execIntervals : (int64 * int64) list = []
+            for i = 0 to extraRegions.Length - 1 do
+                let r = extraRegions.[i]
+                regions <- r :: regions
+                if not r.Writable && r.Bytes.Length > 0 then
+                    execIntervals <- (r.UserVa, r.UserVa + int64 r.Bytes.Length) :: execIntervals
             // 1. RX code segments
             for i = 0 to image.Segments.Length - 1 do
                 let seg = image.Segments.[i]
@@ -2516,6 +2313,12 @@ let planVmLayout
             match checkErr with
             | Some e -> SnapErr e
             | None -> SnapOk (arr, entryShimVa, trampMappings)
+
+let planVmLayout
+    (image: SnapImage)
+    (trampolineBaseVa: int64)
+    : SnapResult<MaterializedRegion[] * int64 * (int * int64)[]> =
+    planVmLayoutWithForeignLib image trampolineBaseVa [||] [||]
 
 // ============================================================================
 // Pure-F# VmWire request encoders & RVM1 pack exporter
