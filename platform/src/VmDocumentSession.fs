@@ -587,6 +587,7 @@ type PreparedModuleGraph = {
 type ModuleResolverState = {
     FetchModule: string -> Result<string, string>
     CompileGraph: bool -> RjsModuleEntry[] -> RjsModuleEdge[] -> int -> Result<int64, string>
+    LookupSourceBase: int -> string
     Log: string -> unit
     Sources: ResizeArray<string * string>
     PreparedGraphs: ResizeArray<int * PreparedModuleGraph>
@@ -596,13 +597,15 @@ type ModuleResolverState = {
     mutable NextToken: int
 }
 
-let createModuleResolver
+let createModuleResolverWithSourceBase
     (fetchModule: string -> Result<string, string>)
     (compileGraph: bool -> RjsModuleEntry[] -> RjsModuleEdge[] -> int -> Result<int64, string>)
+    (lookupSourceBase: int -> string)
     (logFn: string -> unit)
     : ModuleResolverState =
     { FetchModule = fetchModule
       CompileGraph = compileGraph
+      LookupSourceBase = lookupSourceBase
       Log = logFn
       Sources = ResizeArray<string * string>()
       PreparedGraphs = ResizeArray<int * PreparedModuleGraph>()
@@ -610,6 +613,13 @@ let createModuleResolver
       CompiledEntries = ResizeArray<string * int64>()
       ResolvedModules = ResizeArray<string * string * string>()
       NextToken = 1 }
+
+let createModuleResolver
+    (fetchModule: string -> Result<string, string>)
+    (compileGraph: bool -> RjsModuleEntry[] -> RjsModuleEdge[] -> int -> Result<int64, string>)
+    (logFn: string -> unit)
+    : ModuleResolverState =
+    createModuleResolverWithSourceBase fetchModule compileGraph (fun _ -> "") logFn
 
 let private findSource (st: ModuleResolverState) (url: string) : string option =
     let mutable found = None
@@ -732,13 +742,29 @@ let resolveStaticModule (st: ModuleResolverState) (requestText: string) : int op
             if cacheEntry then putSource st url src
             prepare st cacheEntry mapText url baseUrl src
 
+let private parseDecInt (s: string) : int =
+    let mutable v = 0
+    let mutable i = 0
+    let mutable ok = s.Length > 0
+    while i < s.Length && ok do
+        let c = int s.[i]
+        if c >= 48 && c <= 57 then
+            v <- v * 10 + (c - 48)
+        else
+            ok <- false
+        i <- i + 1
+    if ok then v else -1
+
 /// Resolve a dynamic `import(spec)` request payload (`pageBase\nmapText\nsourceId\nspecifier`).
 let resolveDynamicModule (st: ModuleResolverState) (requestText: string) : int option =
     match splitUrlLines4 requestText with
     | None -> None
-    | Some (pageBase, mapText, _sourceId, specifier) ->
+    | Some (pageBase, mapText, sourceId, specifier) ->
         let mapEntries = parseImportMapEntries mapText
-        let url = resolveWithImportMap mapEntries pageBase specifier
+        let sid = parseDecInt sourceId
+        let sourceBase = if sid >= 0 then st.LookupSourceBase sid else ""
+        let effectiveBase = if sourceBase <> "" then sourceBase else pageBase
+        let url = resolveWithImportMap mapEntries effectiveBase specifier
         match fetchCached st url with
         | Error e ->
             st.Log ("[ESM] dynamic fetch error: " + e)

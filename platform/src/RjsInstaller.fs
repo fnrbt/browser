@@ -117,6 +117,8 @@ type RjsSession = {
     /// The seed's names and every name installed since. The worker keeps no names
     /// between requests: one it is not told about gets a second symbol.
     NameSymbols: ResizeArray<RjsNameSymbolIn>
+    /// Base URL recorded for each assigned SourceId (used to resolve relative dynamic import()).
+    SourceBases: ResizeArray<int * string>
 }
 
 let createSession (seed: RjsCompileRequest) (ops: RjsHostOps) : RjsSession =
@@ -134,7 +136,31 @@ let createSession (seed: RjsCompileRequest) (ops: RjsHostOps) : RjsSession =
       NextIcSlotIndex = seed.NextIcSlotIndex
       NextSymbolId = seed.NextSymbolId
       NextShapeCounter = seed.NextShapeCounter
-      NameSymbols = names }
+      NameSymbols = names
+      SourceBases = ResizeArray<int * string>() }
+
+let private recordSourceBase (sess: RjsSession) (sourceId: int) (baseUrl: string) : unit =
+    if sourceId > 0 && baseUrl <> "" then
+        let mutable updated = false
+        let mutable i = 0
+        while i < sess.SourceBases.Count && not updated do
+            let (id, _) = sess.SourceBases.[i]
+            if id = sourceId then
+                sess.SourceBases.[i] <- (sourceId, baseUrl)
+                updated <- true
+            i <- i + 1
+        if not updated then
+            sess.SourceBases.Add (sourceId, baseUrl)
+
+/// Return the recorded module base URL for `sourceId` (or "" if unknown).
+let lookupSourceBase (sess: RjsSession) (sourceId: int) : string =
+    let mutable found = ""
+    let mutable i = 0
+    while i < sess.SourceBases.Count && found = "" do
+        let (id, url) = sess.SourceBases.[i]
+        if id = sourceId then found <- url
+        i <- i + 1
+    found
 
 let private rdGuestI32 (ops: RjsHostOps) (va: int64) : int =
     let b = Array.zeroCreate<byte> 4
@@ -415,11 +441,15 @@ let private compileRequest (sess: RjsSession) (kind: int) (extraFlags: int) (mod
         installResponse sess resp
 
 let compileClassicScript (sess: RjsSession) (url: string) (srcUtf8: byte[]) : Result<int64, string> =
-    let mods = [| { Url = url; BaseUrl = url; SourceUtf8 = srcUtf8; SourceId = sess.NextSourceId } |]
+    let sid = sess.NextSourceId
+    recordSourceBase sess sid url
+    let mods = [| { Url = url; BaseUrl = url; SourceUtf8 = srcUtf8; SourceId = sid } |]
     compileRequest sess KindClassicScript 0 mods [||] 0
 
 let compilePageScript (sess: RjsSession) (url: string) (srcUtf8: byte[]) : Result<int64, string> =
-    let mods = [| { Url = url; BaseUrl = url; SourceUtf8 = srcUtf8; SourceId = sess.NextSourceId } |]
+    let sid = sess.NextSourceId
+    recordSourceBase sess sid url
+    let mods = [| { Url = url; BaseUrl = url; SourceUtf8 = srcUtf8; SourceId = sid } |]
     compileRequest sess KindPageScript 0 mods [||] 0
 
 let compileModuleGraph (sess: RjsSession) (cacheEntry: bool) (mods: RjsModuleEntry[]) (edges: RjsModuleEdge[]) (entryIdx: int) : Result<int64, string> =
@@ -428,5 +458,6 @@ let compileModuleGraph (sess: RjsSession) (cacheEntry: bool) (mods: RjsModuleEnt
     for i = 0 to mods.Length - 1 do
         let m = mods.[i]
         let sid = if m.SourceId > 0 then m.SourceId else sess.NextSourceId + i
+        recordSourceBase sess sid (if m.BaseUrl <> "" then m.BaseUrl else m.Url)
         numbered.[i] <- { m with SourceId = sid }
     compileRequest sess KindEsModuleGraph flags numbered edges entryIdx
