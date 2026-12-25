@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
-    <RbtCompilerVersion Condition="'$(RbtCompilerVersion)' == ''">0.2.39</RbtCompilerVersion>
-    <RbtStdlibVersion Condition="'$(RbtStdlibVersion)' == ''">0.2.39</RbtStdlibVersion>
+    <RbtCompilerVersion Condition="'$(RbtCompilerVersion)' == ''">0.2.40</RbtCompilerVersion>
+    <RbtStdlibVersion Condition="'$(RbtStdlibVersion)' == ''">0.2.40</RbtStdlibVersion>
     <RbtHtmlEngineVersion Condition="'$(RbtHtmlEngineVersion)' == ''">0.1.40</RbtHtmlEngineVersion>
     <RbtTlsVersion Condition="'$(RbtTlsVersion)' == ''">0.3.0</RbtTlsVersion>
     <RbtHttpVersion Condition="'$(RbtHttpVersion)' == ''">0.2.1</RbtHttpVersion>
