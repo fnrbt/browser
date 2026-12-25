@@ -216,7 +216,8 @@ let installResponse (sess: RjsSession) (resp: RjsCompileResponse) : Result<int64
         let mutable ok = true
         let mutable errMsg = ""
         // 1. Install machine code via host W^X seam + update VM code registry.
-        if resp.CodeBytes.Length > 0 then
+        let codeLen = if resp.CodeInShm then resp.CodeByteLength else resp.CodeBytes.Length
+        if codeLen > 0 then
             match ops.InstallCodeRx codeVa resp.CodeBytes with
             | Error e ->
                 ok <- false
@@ -226,7 +227,7 @@ let installResponse (sess: RjsSession) (resp: RjsCompileResponse) : Result<int64
                 if cnt >= 0L && cnt < maxCodeRegistryEntries then
                     let slotVa = codeRegistrySlotsVa + cnt * 16L
                     wrGuestI64 ops slotVa installedVa |> ignore
-                    wrGuestI64 ops (slotVa + 8L) (installedVa + int64 resp.CodeBytes.Length) |> ignore
+                    wrGuestI64 ops (slotVa + 8L) (installedVa + int64 codeLen) |> ignore
                     wrGuestI64 ops codeRegistryBaseVa (cnt + 1L) |> ignore
         // 2. Write RoData and PermBytes.
         if ok && resp.RoDataBytes.Length > 0 then
@@ -386,7 +387,7 @@ let installResponse (sess: RjsSession) (resp: RjsCompileResponse) : Result<int64
         if not ok then
             Error errMsg
         else
-            sess.CodeVaCursor <- (codeVa + int64 resp.CodeBytes.Length + 4095L) &&& (~~~4095L)
+            sess.CodeVaCursor <- (codeVa + int64 codeLen + 4095L) &&& (~~~4095L)
             sess.DataVaCursor <- (sess.DataVaCursor + int64 resp.RoDataBytes.Length + 7L) &&& (~~~7L)
             sess.PermFreeCursor <- resp.NewPermFreeCursor
             sess.NextFuncIdx <- resp.NewNextFuncIdx
@@ -395,8 +396,9 @@ let installResponse (sess: RjsSession) (resp: RjsCompileResponse) : Result<int64
             sess.NextSymbolId <- resp.NewNextSymbolId
             sess.NextShapeCounter <- resp.NewNextShapeCounter
             ops.Log (
-                "[RJS1] compiled code=" + intToDec resp.CodeBytes.Length +
-                "B rodata=" + intToDec resp.RoDataBytes.Length +
+                "[RJS1] compiled code=" + intToDec codeLen +
+                (if resp.CodeInShm then "B(shm)" else "B") +
+                " rodata=" + intToDec resp.RoDataBytes.Length +
                 "B perm=" + intToDec resp.PermBytes.Length +
                 "B funcs=" + intToDec resp.FuncSlots.Length +
                 " shapes=" + intToDec resp.Shapes.Length +
@@ -443,13 +445,13 @@ let private compileRequest (sess: RjsSession) (kind: int) (extraFlags: int) (mod
 let compileClassicScript (sess: RjsSession) (url: string) (srcUtf8: byte[]) : Result<int64, string> =
     let sid = sess.NextSourceId
     recordSourceBase sess sid url
-    let mods = [| { Url = url; BaseUrl = url; SourceUtf8 = srcUtf8; SourceId = sid } |]
+    let mods = [| { Url = url; BaseUrl = url; SourceUtf8 = srcUtf8; SourceId = sid; ShmSourceOffset = 0; ShmSourceLength = 0 } |]
     compileRequest sess KindClassicScript 0 mods [||] 0
 
 let compilePageScript (sess: RjsSession) (url: string) (srcUtf8: byte[]) : Result<int64, string> =
     let sid = sess.NextSourceId
     recordSourceBase sess sid url
-    let mods = [| { Url = url; BaseUrl = url; SourceUtf8 = srcUtf8; SourceId = sid } |]
+    let mods = [| { Url = url; BaseUrl = url; SourceUtf8 = srcUtf8; SourceId = sid; ShmSourceOffset = 0; ShmSourceLength = 0 } |]
     compileRequest sess KindPageScript 0 mods [||] 0
 
 let compileModuleGraph (sess: RjsSession) (cacheEntry: bool) (mods: RjsModuleEntry[]) (edges: RjsModuleEdge[]) (entryIdx: int) : Result<int64, string> =

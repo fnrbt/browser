@@ -689,7 +689,7 @@ let private buildGraph (st: ModuleResolverState) (cacheEntry: bool) (mapText: st
             idx
         for i = 0 to order.Count - 1 do
             let (u, b, s) = order.[i]
-            mods.[i] <- { Url = u; BaseUrl = b; SourceUtf8 = utf8Encode s; SourceId = 0 }
+            mods.[i] <- { Url = u; BaseUrl = b; SourceUtf8 = utf8Encode s; SourceId = 0; ShmSourceOffset = 0; ShmSourceLength = 0 }
         let edges = ResizeArray<RjsModuleEdge>()
         for i = 0 to rawEdges.Count - 1 do
             let (impUrl, tgtUrl, spec) = rawEdges.[i]

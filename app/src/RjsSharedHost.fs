@@ -126,7 +126,7 @@ let compilePageSource (source: string) : nativeint =
 let compilePageModules (cacheEntry: bool) (mods: App.RjsWorkerClient.ModuleInput[]) (edges: App.RjsWorkerClient.ModuleEdgeInput[]) (entryIdx: int) : nativeint =
     let mods =
         mods |> Array.map (fun m ->
-            { Url = m.Url; BaseUrl = m.BaseUrl; SourceUtf8 = Encoding.UTF8.GetBytes m.Source; SourceId = 0 })
+            { Url = m.Url; BaseUrl = m.BaseUrl; SourceUtf8 = Encoding.UTF8.GetBytes m.Source; SourceId = 0; ShmSourceOffset = 0; ShmSourceLength = 0 })
     let edges =
         edges |> Array.map (fun e ->
             { ImporterIdx = int e.ImporterIdx; TargetIdx = int e.TargetIdx; Specifier = e.Specifier })

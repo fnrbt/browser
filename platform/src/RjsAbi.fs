@@ -50,6 +50,16 @@ let ReqFlagFailOnUnsupported = 16
 let ReqFlagStackCacheEnabled = 32
 [<Literal>]
 let ReqFlagResetCaches = 64
+[<Literal>]
+let ReqFlagSourceInShm = 128
+
+// Module entry flags
+[<Literal>]
+let ModFlagSourceInShm = 1
+
+// Response flags (carried in upper 16 bits of header word 0x0C)
+[<Literal>]
+let RespFlagCodeInShm = 1
 
 // Response status codes
 [<Literal>]
@@ -115,6 +125,8 @@ type RjsModuleEntry = {
     BaseUrl: string
     SourceUtf8: byte[]
     SourceId: int
+    ShmSourceOffset: int
+    ShmSourceLength: int
 }
 
 type RjsModuleEdge = {
@@ -179,6 +191,7 @@ type RjsCompileRequest = {
     TypedArrayFastCacheVa: int64
     NextSymbolId: int
     EntryModuleIndex: int
+    SourceShmBytes: int
     Modules: RjsModuleEntry[]
     Edges: RjsModuleEdge[]
     Builtins: RjsBuiltinEntry[]
@@ -277,6 +290,8 @@ type RjsCompileResponse = {
     NewNextIcSlotIndex: int
     NewNextSymbolId: int
     NewNextShapeCounter: int64
+    CodeInShm: bool
+    CodeByteLength: int
     CodeBytes: byte[]
     RoDataBytes: byte[]
     PermBytes: byte[]
@@ -499,12 +514,14 @@ let encodeRequest (req: RjsCompileRequest) : byte[] =
     let gics = req.GlobalIcs
 
     let mutable strCap = 0
+    let reqSourceShm = (req.Flags &&& ReqFlagSourceInShm) <> 0
     let modUrlB = Array.zeroCreate<byte[]> mods.Length
     let modBaseB = Array.zeroCreate<byte[]> mods.Length
     for i = 0 to mods.Length - 1 do
         modUrlB.[i] <- utf8Encode mods.[i].Url
         modBaseB.[i] <- utf8Encode mods.[i].BaseUrl
-        strCap <- strCap + modUrlB.[i].Length + modBaseB.[i].Length + mods.[i].SourceUtf8.Length
+        let inShm = reqSourceShm && mods.[i].ShmSourceLength > 0
+        strCap <- strCap + modUrlB.[i].Length + modBaseB.[i].Length + (if inShm then 0 else mods.[i].SourceUtf8.Length)
     let edgeSpecB = Array.zeroCreate<byte[]> edges.Length
     for i = 0 to edges.Length - 1 do
         edgeSpecB.[i] <- utf8Encode edges.[i].Specifier
@@ -593,12 +610,16 @@ let encodeRequest (req: RjsCompileRequest) : byte[] =
     writeI32 buf 0xF4 gics.Length
     writeI32 buf 0xF8 stringsOff
     writeI32 buf 0xFC strCap
+    writeI32 buf 0x100 req.SourceShmBytes
 
     for i = 0 to mods.Length - 1 do
         let p = modsOff + i * ModuleEntrySize
         let (uO, uL) = addBlob modUrlB.[i]
         let (bO, bL) = addBlob modBaseB.[i]
-        let (sO, sL) = addBlob mods.[i].SourceUtf8
+        let inShm = reqSourceShm && mods.[i].ShmSourceLength > 0
+        let (sO, sL) =
+            if inShm then (mods.[i].ShmSourceOffset, mods.[i].ShmSourceLength)
+            else addBlob mods.[i].SourceUtf8
         writeI32 buf p uO
         writeI32 buf (p + 4) uL
         writeI32 buf (p + 8) bO
@@ -606,7 +627,7 @@ let encodeRequest (req: RjsCompileRequest) : byte[] =
         writeI32 buf (p + 16) sO
         writeI32 buf (p + 20) sL
         writeI32 buf (p + 24) mods.[i].SourceId
-        writeI32 buf (p + 28) 0
+        writeI32 buf (p + 28) (if inShm then ModFlagSourceInShm else 0)
 
     for i = 0 to edges.Length - 1 do
         let p = edgesOff + i * ModuleEdgeSize
@@ -699,7 +720,11 @@ let decodeRequest (buf: byte[]) : Result<RjsCompileRequest, string> =
                 let (gicsO, gicsN) = unwrap checks.[6]
                 let (strBase, strLen) = unwrap checks.[7]
 
+                let reqFlags = readI32 buf 0x10
+                let sourceShmBytes = readU32AsI64 buf 0x100
                 let mutable err : string option = None
+                if sourceShmBytes > 2147483647L then
+                    err <- Some "RJSR: sourceShmBytes out of bounds"
                 let mods = Array.zeroCreate<RjsModuleEntry> modsN
                 let mutable i = 0
                 while i < modsN && err = None do
@@ -712,11 +737,20 @@ let decodeRequest (buf: byte[]) : Result<RjsCompileRequest, string> =
                         | Ok b ->
                             let sO = readU32AsI64 buf (p + 16)
                             let sL = readU32AsI64 buf (p + 20)
-                            if sL < 0L || sO < 0L || sO > int64 strLen || sL > int64 strLen - sO then
-                                err <- Some "RJSR: module.source out of bounds"
+                            let modFlags = readI32 buf (p + 28)
+                            if (modFlags &&& ModFlagSourceInShm) <> 0 then
+                                if (reqFlags &&& ReqFlagSourceInShm) = 0 then
+                                    err <- Some "RJSR: module.source SHM flag set without ReqFlagSourceInShm"
+                                elif sL < 0L || sO < 0L || sO > sourceShmBytes || sL > sourceShmBytes - sO then
+                                    err <- Some "RJSR: module.source SHM slice out of bounds"
+                                else
+                                    mods.[i] <- { Url = u; BaseUrl = b; SourceUtf8 = [||]; SourceId = readI32 buf (p + 24); ShmSourceOffset = int sO; ShmSourceLength = int sL }
                             else
-                                let src = copyBlob buf (strBase + int sO) (int sL)
-                                mods.[i] <- { Url = u; BaseUrl = b; SourceUtf8 = src; SourceId = readI32 buf (p + 24) }
+                                if sL < 0L || sO < 0L || sO > int64 strLen || sL > int64 strLen - sO then
+                                    err <- Some "RJSR: module.source out of bounds"
+                                else
+                                    let src = copyBlob buf (strBase + int sO) (int sL)
+                                    mods.[i] <- { Url = u; BaseUrl = b; SourceUtf8 = src; SourceId = readI32 buf (p + 24); ShmSourceOffset = 0; ShmSourceLength = 0 }
                     i <- i + 1
 
                 let edges = Array.zeroCreate<RjsModuleEdge> edgesN
@@ -805,6 +839,7 @@ let decodeRequest (buf: byte[]) : Result<RjsCompileRequest, string> =
                         TypedArrayFastCacheVa = readI64 buf 0xB0
                         NextSymbolId = readI32 buf 0xB8
                         EntryModuleIndex = readI32 buf 0xBC
+                        SourceShmBytes = int sourceShmBytes
                         Modules = mods
                         Edges = edges
                         Builtins = builtins
@@ -829,8 +864,22 @@ let decodeResponse (buf: byte[]) : Result<RjsCompileResponse, string> =
             Error "RJSP: totalBytes out of bounds"
         else
             let tLen = int total
+            let rawStatus = readI32 buf 0x0C
+            let status = rawStatus &&& 0xFFFF
+            let respFlags = (rawStatus >>> 16) &&& 0xFFFF
+            let codeInShm = (respFlags &&& RespFlagCodeInShm) <> 0
+            let codeCheck =
+                if codeInShm then
+                    let cOff = readU32AsI64 buf 0x48
+                    let cLen = readU32AsI64 buf 0x4C
+                    if cOff <> 0L || cLen < 0L || cLen > 64L * 1024L * 1024L then
+                        Error "code: invalid SHM code offset/length"
+                    else
+                        Ok (0, int cLen)
+                else
+                    checkBlob tLen ResponseHeaderSize (readU32AsI64 buf 0x48) (readU32AsI64 buf 0x4C) "code"
             let checks = [|
-                checkBlob    tLen ResponseHeaderSize (readU32AsI64 buf 0x48) (readU32AsI64 buf 0x4C) "code"
+                codeCheck
                 checkBlob    tLen ResponseHeaderSize (readU32AsI64 buf 0x50) (readU32AsI64 buf 0x54) "roData"
                 checkBlob    tLen ResponseHeaderSize (readU32AsI64 buf 0x58) (readU32AsI64 buf 0x5C) "perm"
                 checkSection tLen ResponseHeaderSize (readU32AsI64 buf 0x60) (readU32AsI64 buf 0x64) RelocSize "relocs"
@@ -989,7 +1038,7 @@ let decodeResponse (buf: byte[]) : Result<RjsCompileResponse, string> =
                 | Some e -> Error e
                 | None ->
                     Ok {
-                        Status = readI32 buf 0x0C
+                        Status = status
                         ErrorMessage = errMsg
                         UnsupportedCount = readI32 buf 0x18
                         WordCount = readI32 buf 0x1C
@@ -1001,7 +1050,9 @@ let decodeResponse (buf: byte[]) : Result<RjsCompileResponse, string> =
                         NewNextIcSlotIndex = readI32 buf 0x38
                         NewNextSymbolId = readI32 buf 0x3C
                         NewNextShapeCounter = readI64 buf 0x40
-                        CodeBytes = copyBlob buf codeO codeL
+                        CodeInShm = codeInShm
+                        CodeByteLength = codeL
+                        CodeBytes = if codeInShm then [||] else copyBlob buf codeO codeL
                         RoDataBytes = copyBlob buf roO roL
                         PermBytes = copyBlob buf permO permL
                         Relocs = relocs
