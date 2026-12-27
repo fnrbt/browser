@@ -8,7 +8,7 @@ open System.Threading.Tasks
 module Wire = Browser.VmWire
 
 [<Literal>]
-let MaxPayload = 16 * 1024 * 1024
+let MaxPayload = 128 * 1024 * 1024
 
 [<Literal>]
 let Version = 1
@@ -51,7 +51,7 @@ type Services = {
 }
 
 let reader (bytes: byte[]) =
-    if isNull bytes || bytes.Length > MaxPayload then invalidArg "bytes" "Native payload exceeds 16 MiB"
+    if isNull bytes || bytes.Length > MaxPayload then invalidArg "bytes" "Native payload exceeds 128 MiB"
     let mutable offset = 0
     let r : Wire.Reader = {
         Byte = fun () ->
@@ -80,22 +80,33 @@ let writer () =
     w, (fun () -> Wire.flushWriter w; bytes.ToArray())
 
 let writeBytes (w: Wire.Writer) (bytes: byte[]) =
-    if isNull bytes || bytes.Length > MaxPayload - 4 then failwith "Native byte field exceeds 16 MiB"
+    if isNull bytes || bytes.Length > MaxPayload - 4 then failwith "Native byte field exceeds 128 MiB"
     Wire.writeInt w bytes.Length
     Wire.writeBytes w bytes 0 bytes.Length
 
 let readBytes (r: Wire.Reader) =
     let length = Wire.readInt r
     if length < 0 || length > r.Remaining() || length > MaxPayload - 4 then failwith "Invalid native byte field"
-    Array.init length (fun _ -> byte (r.Byte()))
+    r.ReadBytes length
 
 let writeSegments (w: Wire.Writer) (segments: ArraySegment<byte> list) =
-    if segments.Length > 4096 then failwith "Too many native body segments"
-    Wire.writeInt w segments.Length
-    for segment in segments do
-        if isNull segment.Array && segment.Count <> 0 then failwith "Invalid native segment"
-        Wire.writeInt w segment.Count
-        if segment.Count > 0 then Wire.writeBytes w segment.Array segment.Offset segment.Count
+    let totalCount =
+        let mutable total = 0L
+        for segment in segments do
+            if isNull segment.Array && segment.Count <> 0 then failwith "Invalid native segment"
+            total <- total + int64 segment.Count
+        total
+    if totalCount > int64 (MaxPayload - 8) then failwith "Native body exceeds 128 MiB"
+    if segments.Length > 4096 then
+        Wire.writeInt w 1
+        Wire.writeInt w (int totalCount)
+        for segment in segments do
+            if segment.Count > 0 then Wire.writeBytes w segment.Array segment.Offset segment.Count
+    else
+        Wire.writeInt w segments.Length
+        for segment in segments do
+            Wire.writeInt w segment.Count
+            if segment.Count > 0 then Wire.writeBytes w segment.Array segment.Offset segment.Count
 
 let readSegments (r: Wire.Reader) =
     let count = Wire.readInt r
@@ -103,7 +114,7 @@ let readSegments (r: Wire.Reader) =
     [ for _ in 1 .. count do
         let length = Wire.readInt r
         if length < 0 || length > r.Remaining() then failwith "Invalid native segment length"
-        yield ArraySegment<byte>(Array.init length (fun _ -> byte (r.Byte()))) ]
+        yield ArraySegment<byte>(r.ReadBytes length) ]
 
 let writeOption (w: Wire.Writer) (value: string option) =
     Wire.writeBool w value.IsSome

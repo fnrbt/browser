@@ -178,18 +178,19 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             let mutable overflow = false
                             let bytes =
                                 try response (fun w -> writePoll w { Fetches = List.ofSeq entries; Events = List.ofSeq events })
-                                with _ ->
+                                with ex ->
                                     overflow <- true
                                     if entries.Count > 0 then
+                                        let reason = if String.IsNullOrWhiteSpace ex.Message then "Native fetch completion exceeds 128 MiB" else ex.Message
                                         response (fun w ->
                                             writePoll w {
-                                                Fetches = [{ Id = entries.[0].Id; Response = failResponse "Native fetch completion exceeds 16 MiB" }]
+                                                Fetches = [{ Id = entries.[0].Id; Response = failResponse reason }]
                                                 Events = [] })
                                     elif events.Count > 0 then
                                         let replacement =
                                             match events.[0] with
-                                            | Socket(id, _) -> Socket(id, App.DocumentSocketServices.Error "Native socket event exceeds 16 MiB")
-                                            | Rtc(id, _) -> Rtc(id, Platform.WebRtcManager.RtcError "Native RTC event exceeds 16 MiB")
+                                            | Socket(id, _) -> Socket(id, App.DocumentSocketServices.Error "Native socket event exceeds 128 MiB")
+                                            | Rtc(id, _) -> Rtc(id, Platform.WebRtcManager.RtcError "Native RTC event exceeds 128 MiB")
                                         response (fun w -> writePoll w { Fetches = []; Events = [replacement] })
                                     else failwith "Native empty poll cannot be serialized"
                             if entries.Count > 0 then

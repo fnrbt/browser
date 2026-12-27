@@ -1,6 +1,7 @@
 module App.EngineProcessSupervisor
 
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
 open System.IO
@@ -128,6 +129,24 @@ let private terminate (process: Process) =
     try
         if not process.HasExited then process.Kill(true)
     with _ -> ()
+
+// Linux PR_SET_PDEATHSIG delivers SIGKILL when the spawning *thread* exits, not
+// when the parent process exits. Starting workers on a ThreadPool thread causes
+// the kernel to SIGKILL live workers whenever .NET retires an idle pool thread.
+let private spawnQueue = new BlockingCollection<Process * TaskCompletionSource<bool>>()
+let private spawnerThread =
+    let t = Thread(ThreadStart(fun () ->
+        for proc, tcs in spawnQueue.GetConsumingEnumerable() do
+            try tcs.TrySetResult(proc.Start()) |> ignore
+            with ex -> tcs.TrySetException(ex) |> ignore),
+        IsBackground = true, Name = "engine-worker-spawner")
+    t.Start()
+    t
+
+let private startOnPermanentThread (proc: Process) : bool =
+    let tcs = TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+    spawnQueue.Add((proc, tcs))
+    tcs.Task.GetAwaiter().GetResult()
 
 let private reap (process: Process) =
     task {
@@ -330,6 +349,10 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
             try
                 lifetime.CancelAsync().ContinueWith(Action<Task>(fun t -> if t.IsFaulted then t.Exception |> ignore)) |> ignore
             with _ -> ()
+            match result with
+            | Error msg when msg.Contains("Worker pipe closed") ->
+                try process.WaitForExit(500) |> ignore with _ -> ()
+            | _ -> ()
             terminate process
             try (connection :> IDisposable).Dispose() with _ -> ()
             let cleanup = task {
@@ -533,17 +556,23 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
 
     /// A dedicated script has no canvas and can only publish events to its owner.
     static member StartScriptAsync(publish: byte[] -> CancellationToken -> Task<byte[]>, token: CancellationToken) =
-        Worker.StartCore(publish, TimeSpan.FromSeconds(15.), TimeSpan.FromSeconds(15.), true, false, token)
+        Worker.StartCore(publish, TimeSpan.FromSeconds(30.), TimeSpan.FromSeconds(60.), true, false, token)
 
     static member private StartCore(nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, startupTimeout: TimeSpan,
                                     operationTimeout: TimeSpan, script: bool, isSpare: bool, token: CancellationToken) : Task<Worker> =
         task {
             if isNull (box nativeHandler) then nullArg "nativeHandler"
             validateTimeout "startupTimeout" startupTimeout
-            // BROWSER_DOCUMENT_TIMEOUT_S overrides a document operation's timeout (diagnosing a
-            // page whose frame or script turn takes longer than the default).
+            // BROWSER_WORKER_TIMEOUT_S / BROWSER_DOCUMENT_TIMEOUT_S overrides a worker operation's timeout.
+            let timeoutEnv =
+                if script then
+                    match Environment.GetEnvironmentVariable "BROWSER_WORKER_TIMEOUT_S" with
+                    | null | "" -> Environment.GetEnvironmentVariable "BROWSER_DOCUMENT_TIMEOUT_S"
+                    | v -> v
+                else
+                    Environment.GetEnvironmentVariable "BROWSER_DOCUMENT_TIMEOUT_S"
             let operationTimeout =
-                match (if script then null else Environment.GetEnvironmentVariable "BROWSER_DOCUMENT_TIMEOUT_S") with
+                match timeoutEnv with
                 | null | "" -> operationTimeout
                 | text ->
                     match Double.TryParse(text, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
@@ -571,12 +600,16 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 info.ArgumentList.Add(if script then "--engine-script-worker" else "--engine-document-worker")
                 if script then
                     info.Environment.["DOTNET_gcServer"] <- "0"
-                    info.Environment.["DOTNET_GCHeapHardLimit"] <- "18000000"
+                    let gcLimit =
+                        match Environment.GetEnvironmentVariable "BROWSER_WORKER_GC_LIMIT" with
+                        | null | "" -> if constrainedMemory then "18000000" else "60000000"
+                        | v -> v
+                    info.Environment.["DOTNET_GCHeapHardLimit"] <- gcLimit
                 info.ArgumentList.Add(server.Endpoint)
                 info.ArgumentList.Add(session.ToString())
                 process <- new Process(StartInfo = info)
                 App.EngineAttribution.StartLog.mark "parent" "worker-spawn"
-                if not (process.Start()) then invalidOp "Could not start engine worker"
+                if not (startOnPermanentThread process) then invalidOp "Could not start engine worker"
                 use _cancel = token.Register(fun () -> terminate process; server.Dispose())
                 App.EngineAttribution.StartLog.mark "parent" "worker-spawned"
                 stdoutDrain <- drain process.StandardOutput.BaseStream tail

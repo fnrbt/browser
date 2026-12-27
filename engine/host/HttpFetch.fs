@@ -32,7 +32,7 @@ type HttpRequest = {
     Body: RequestBody option
 }
 
-let private maxAbstractHttpMessageChars = 64 * 1024 * 1024
+let private maxAbstractHttpMessageChars = 256 * 1024 * 1024
 let private maxAbstractHttpHeaderCount = 4096
 
 let private tryParseIntInvariant (text: string) : int option =

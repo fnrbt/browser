@@ -487,6 +487,13 @@ let install (realm: Binding.Realm) =
     Binding.attribute realm globalWindow "length" (fun this -> ignore (Binding.receiverOf "Window" receiver this); JsInterop.ofInt w.PublishedFrameCount) (replace "length")
     Binding.attribute realm globalWindow "frameElement" (fun this -> ignore (Binding.receiverOf "Window" receiver this); JsInterop.nullValue ()) None
     Binding.attribute realm globalWindow "closed" (fun this -> ignore (Binding.receiverOf "Window" receiver this); JsInterop.ofBoolean false) None
+    let isSecureContext () =
+        let proto = w.Ctx.LocationComponent 2
+        let host = w.Ctx.LocationComponent 4
+        proto = "https:" || proto = "file:" || host = "localhost" || host = "127.0.0.1" || host = "[::1]"
+    Binding.attribute realm globalWindow "isSecureContext" (fun _this -> JsInterop.ofBoolean (isSecureContext ())) None
+    Binding.attribute realm globalWindow "crossOriginIsolated" (fun _this ->
+        JsInterop.ofBoolean (isSecureContext () && JsInterop.isCallable (JsInterop.get globalWindow "SharedArrayBuffer"))) None
     let iframe = Binding.prototypeOf realm "HTMLIFrameElement"
     Binding.attribute realm iframe "contentWindow"
         (fun this ->

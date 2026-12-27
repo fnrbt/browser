@@ -86,7 +86,7 @@ type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFil
             None
 
 [<Literal>]
-let MaxPayloadBytes = 16 * 1024 * 1024
+let MaxPayloadBytes = 128 * 1024 * 1024
 
 [<Literal>]
 let private HeaderBytes = 40

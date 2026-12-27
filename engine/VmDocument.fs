@@ -2735,6 +2735,8 @@ let private hit (doc: Document) vx vy =
     let rec walk ax ay fixedAncestor clipped px py (box: IncrementalLayout.MLayoutBox) =
         if box.style.Display <> Style.DisplayNone then
             let fixedHere = box.style.Position = Style.Fixed && not fixedAncestor
+            // A viewport-fixed element is not clipped by an ancestor's overflow (e.g. body { overflow: hidden }).
+            let clipped = if fixedHere then false else clipped
             let x, y = ax + box.x, ay + box.y
             let px = px - (if fixedHere then doc.ScrollX else 0.0)
             let py = py - (if fixedHere then doc.ScrollY else 0.0)

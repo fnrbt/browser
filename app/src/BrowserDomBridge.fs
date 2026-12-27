@@ -154,7 +154,7 @@ let mutable private nextHostBufferBuilderId = 0
 let mutable private totalFetchesStarted = 0
 let mutable private totalFetchesCompleted = 0
 let private fetchConcurrency = new System.Threading.SemaphoreSlim(8)
-let private maxPendingHostBufferBytes = 64 * 1024 * 1024
+let private maxPendingHostBufferBytes = 256 * 1024 * 1024
 let private hostWaitWake = new System.Threading.AutoResetEvent(false)
 let mutable private hostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
 let mutable private pageClockMs = 0L
@@ -933,6 +933,15 @@ let private stageViewToCanvasShm (viewBits: int32) (expectedBytes: int) : int =
             activeCanvasShmCursor <- (offset + expectedBytes + 63) &&& (~~~63)
             offset
         else -1
+    | _ -> -1
+
+let private stageBytesToCanvasShm (bytes: byte[]) : int =
+    match activeCanvasShm with
+    | Some (basePtr, cap) when bytes.Length > 0 && activeCanvasShmCursor <= cap - bytes.Length ->
+        let offset = activeCanvasShmCursor
+        System.Runtime.InteropServices.Marshal.Copy(bytes, 0, basePtr + nativeint offset, bytes.Length)
+        activeCanvasShmCursor <- (offset + bytes.Length + 63) &&& (~~~63)
+        offset
     | _ -> -1
 
 let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
@@ -1879,6 +1888,8 @@ type BridgeTabState = {
     MediaSession: App.DocumentMediaServices.Session
     VmWindow: VmWindowState option
     WasmRealm: App.BrowserWasm.Realm option
+    WebGlRealm: App.BrowserWebGl.Realm option
+    WebGpuRealm: App.BrowserWebGpu.Realm option
     RtcSession: Platform.WebRtcManager.Session
     RtcEvents: System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>
     RtcJsonEvents: System.Collections.Concurrent.ConcurrentQueue<string>
@@ -1922,6 +1933,8 @@ let saveBridgeState () : BridgeTabState =
         NextWsId = nextWsId
         VmWindow = vmWindowState
         WasmRealm = App.BrowserWasm.capture()
+        WebGlRealm = App.BrowserWebGl.capture()
+        WebGpuRealm = App.BrowserWebGpu.capture()
         RtcSession = rtcSession
         RtcEvents = rtcEvents
         RtcJsonEvents = rtcJsonEvents
@@ -1963,6 +1976,8 @@ let restoreBridgeState (s: BridgeTabState) =
     mediaSession <- s.MediaSession
     vmWindowState <- s.VmWindow
     App.BrowserWasm.restore s.WasmRealm
+    App.BrowserWebGl.restore s.WebGlRealm
+    App.BrowserWebGpu.restore s.WebGpuRealm
     nextWsId <- s.NextWsId
     rtcSession <- s.RtcSession
     rtcEvents <- s.RtcEvents
@@ -2002,6 +2017,8 @@ let freshBridgeState () : BridgeTabState =
         NextWsId = 1
         VmWindow = None
         WasmRealm = None
+        WebGlRealm = None
+        WebGpuRealm = None
         RtcSession = Platform.WebRtcManager.Session(onReady = wakeHostWait)
         RtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
         RtcJsonEvents = System.Collections.Concurrent.ConcurrentQueue<string>()
@@ -2024,6 +2041,8 @@ let private releasePendingFetchTasks
 
 let disposeBridgeState (s: BridgeTabState) : unit =
     App.BrowserWasm.dispose s.WasmRealm
+    App.BrowserWebGl.dispose s.WebGlRealm
+    App.BrowserWebGpu.dispose s.WebGpuRealm
     releasePendingFetchTasks s.FetchTasks s.ReplayFetchTasks
     s.ReadyFetchIds.Clear()
     (s.WsConnections :> System.IDisposable).Dispose()
@@ -2761,6 +2780,12 @@ let private sharedCloneBridgeScript = """(function () {
                     if (fdi === -1) return [0, 0, 0, 0, 0];
                     return [20, fdi, wm[1], wm[2], 0];
                 }
+                var modHid = wasmShared.tryExportModule(v);
+                if (modHid !== null && modHid > 0) {
+                    var modFdi = $browser_shared_dup_handle(modHid);
+                    if (modFdi === -1) return [0, 0, 0, 0, 0];
+                    return [21, modFdi, 0, 0, 0];
+                }
             }
             var hid = $js_sab_handle(v);
             if (hid >= 0) {
@@ -2781,6 +2806,11 @@ let private sharedCloneBridgeScript = """(function () {
             var hid = $browser_shared_adopt_incoming(fdIdx);
             if (hid < 0 || !wasmShared) return null;
             return wasmShared.adopt(hid, initPages, maxPages);
+        },
+        adoptWasmMod: function (fdIdx) {
+            var hid = $browser_shared_adopt_incoming(fdIdx);
+            if (hid < 0 || !wasmShared) return null;
+            return wasmShared.adoptModule(hid);
         },
         ipcMode: function (mode) {
             return $browser_shared_ipc_mode(mode);
@@ -2805,6 +2835,8 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) (documen
     installWebRtcQuoteLangRuntimeGlobals jit
     if vmTestReportRuntime then installTestReportRuntimeSurface jit
     App.BrowserWasm.install jit
+    App.BrowserWebGl.install jit stageBytesToCanvasShm
+    App.BrowserWebGpu.install jit stageBytesToCanvasShm
     let cloneEntry = Js.Compile.Compile.compileWithBuiltinAccess true jit sharedCloneBridgeScript
     Js.Compile.Compile.runWithHeapNamed "browser-shared-clone-install" cloneEntry |> ignore
     Js.Compile.BridgeClass.syncAllocPtr()

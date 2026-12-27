@@ -5113,7 +5113,7 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             JsObjectDef.data (JsHeap.nameLiteral "languages") languagesObj
             JsObjectDef.data (JsHeap.nameLiteral "cookieEnabled") (JsHeap.bool true)
             JsObjectDef.data (JsHeap.nameLiteral "onLine") (JsHeap.bool true)
-            JsObjectDef.data (JsHeap.nameLiteral "hardwareConcurrency") (JsHeap.int 8L)
+            JsObjectDef.data (JsHeap.nameLiteral "hardwareConcurrency") (JsHeap.int 4L)
             JsObjectDef.data (JsHeap.nameLiteral "deviceMemory") (JsHeap.int 8L)
             JsObjectDef.data (JsHeap.nameLiteral "maxTouchPoints") (JsHeap.int 0L)
             JsObjectDef.data (JsHeap.nameLiteral "webdriver") (JsHeap.bool false)

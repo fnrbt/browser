@@ -1328,6 +1328,25 @@ let private keyCode (key: string) =
         else 0
     | _ -> 0
 
+/// The physical KeyboardEvent.code (UI Events Code) for a logical key when the host did not supply one.
+let private physicalCode (key: string) =
+    match key with
+    | "Backspace" -> "Backspace" | "Tab" -> "Tab" | "Enter" -> "Enter"
+    | "Shift" -> "ShiftLeft" | "Control" -> "ControlLeft" | "Alt" -> "AltLeft" | "Meta" -> "MetaLeft"
+    | "Escape" -> "Escape" | " " -> "Space" | "PageUp" -> "PageUp" | "PageDown" -> "PageDown"
+    | "End" -> "End" | "Home" -> "Home"
+    | "ArrowLeft" -> "ArrowLeft" | "ArrowUp" -> "ArrowUp" | "ArrowRight" -> "ArrowRight" | "ArrowDown" -> "ArrowDown"
+    | "Delete" -> "Delete" | "Insert" -> "Insert"
+    | "-" -> "Minus" | "=" -> "Equal" | "[" -> "BracketLeft" | "]" -> "BracketRight" | "\\" -> "Backslash"
+    | ";" -> "Semicolon" | "'" -> "Quote" | "`" -> "Backquote" | "," -> "Comma" | "." -> "Period" | "/" -> "Slash"
+    | _ when key.Length = 1 ->
+        let c = key.[0]
+        if c >= 'a' && c <= 'z' then "Key" + string (char (int c - 32))
+        elif c >= 'A' && c <= 'Z' then "Key" + key
+        elif c >= '0' && c <= '9' then "Digit" + key
+        else ""
+    | _ -> ""
+
 /// An input event the host fires at a node (its details: type, bubbles, cancelable, relatedTarget,
 /// the pointer position and button, or the key and modifiers): UI events are composed, and see
 /// the window as their view.
@@ -1340,6 +1359,10 @@ let dispatchInput (node: DomNode) (details: JsValue) : bool =
         JsInterop.set details "view" (world ()).Realm.Global
     if iface = "KeyboardEvent" then
         let key = JsInterop.toString (JsInterop.get details "key")
+        let existingCode = JsInterop.get details "code"
+        if Binding.isUndefined existingCode || JsInterop.toString existingCode = "" then
+            let phys = physicalCode key
+            if phys <> "" then JsInterop.set details "code" (JsInterop.ofString phys)
         let code =
             if eventType <> "keypress" then keyCode key
             elif key = "Enter" then 13

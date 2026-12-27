@@ -133,6 +133,16 @@
                     value = wasmShared.adopt(memHid, initPages, maxPages);
                 }
                 break;
+            case 21:
+                var modIdx = int();
+                if (localShared) {
+                    value = localShared[modIdx];
+                } else {
+                    var modHid = io(7, null, modIdx);
+                    if (modHid < 0 || !wasmShared) cloneError();
+                    value = wasmShared.adoptModule(modHid);
+                }
+                break;
             default: cloneError();
             }
             seen[id] = value;
@@ -198,6 +208,19 @@
                     var memFdi = io(5, null, wm[0]);
                     if (memFdi < 0) cloneError();
                     byte(20); int(memFdi); int(wm[1]); int(wm[2]);
+                    return;
+                }
+                var wmodHid = wasmShared.tryExportModule(v);
+                if (wmodHid !== null && wmodHid > 0) {
+                    if (localShared) {
+                        var localModIdx = localShared.length;
+                        localShared[localModIdx] = v;
+                        byte(21); int(localModIdx);
+                        return;
+                    }
+                    var modFdi = io(5, null, wmodHid);
+                    if (modFdi < 0) cloneError();
+                    byte(21); int(modFdi);
                     return;
                 }
             }
@@ -400,6 +423,18 @@
         host: meta.string(), hostname: meta.string(), port: meta.string(), pathname: meta.string(),
         search: meta.string(), hash: meta.string(), toString: function () { return this.href; }});
     scope.origin = scope.location.origin;
+    var workerSecure = scope.location.protocol === 'https:' || scope.location.protocol === 'file:' ||
+        scope.location.protocol === 'blob:' || scope.location.protocol === 'data:' ||
+        scope.location.hostname === 'localhost' || scope.location.hostname === '127.0.0.1' ||
+        scope.location.hostname === '[::1]';
+    define(scope, 'isSecureContext', {
+        get: function () { return workerSecure; },
+        enumerable: true, configurable: true
+    });
+    define(scope, 'crossOriginIsolated', {
+        get: function () { return workerSecure && typeof SharedArrayBuffer === 'function'; },
+        enumerable: true, configurable: true
+    });
     meta = null;
     scope.postMessage = function postMessage(value, options) {
         if (arguments.length === 0) throw new NativeTypeError('postMessage requires a message');

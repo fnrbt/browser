@@ -6,6 +6,7 @@
     <RbtTlsVersion Condition="'$(RbtTlsVersion)' == ''">0.3.0</RbtTlsVersion>
     <RbtHttpVersion Condition="'$(RbtHttpVersion)' == ''">0.2.1</RbtHttpVersion>
     <RbtWebRtcVersion Condition="'$(RbtWebRtcVersion)' == ''">0.1.0</RbtWebRtcVersion>
+    <RbtGpuVersion Condition="'$(RbtGpuVersion)' == ''">0.3.3</RbtGpuVersion>
     <FSharpCoreImplicitPackageVersion>10.1.403</FSharpCoreImplicitPackageVersion>
   </PropertyGroup>
 </Project>

@@ -37,6 +37,7 @@ type Context = {
     ImageState: DomNode -> int64
     ScriptAttached: DomNode -> unit
     ScriptReadyState: DomNode -> string
+    ExtendedMedia: bool
     MediaLoadSrc: DomNode -> string -> bool -> unit
     MediaUnload: DomNode -> unit
     MediaPlay: DomNode -> unit
@@ -191,7 +192,7 @@ let private codecsAllowed (codecsText: string) (allowMask: int) (requireVideo: b
                 if kind = 0 || ((1 <<< kind) &&& allowMask) = 0 then allValid <- false
         allValid && (not requireVideo || hasVideo)
 
-let private directMediaSupport (mediaType: string) =
+let private directMediaSupport extended (mediaType: string) =
     let baseType, codecs, paramsOk = parseMediaParameters mediaType
     if not paramsOk then ""
     else
@@ -202,13 +203,19 @@ let private directMediaSupport (mediaType: string) =
             match baseType with
             | "video/webm" -> Some webmMask
             | "video/mp4" -> Some mp4Mask
+            | "audio/mp4" when extended -> Some ((1 <<< 10) ||| (1 <<< 11) ||| (1 <<< 13))
+            | "audio/webm" | "audio/ogg" when extended -> Some ((1 <<< 11) ||| (1 <<< 12))
+            | "audio/mpeg" when extended -> Some (1 <<< 13)
+            | "audio/aac" when extended -> Some (1 <<< 10)
+            | "audio/wav" | "audio/x-wav" | "audio/flac" when extended -> Some 0
             | "application/vnd.apple.mpegurl" | "application/x-mpegurl" -> Some hlsMask
             | _ -> None
         match maskOpt, codecs with
         | None, _ -> ""
         | Some _, None -> "maybe"
         | Some _, Some "" -> ""
-        | Some mask, Some c -> if codecsAllowed c mask true then "probably" else ""
+        | Some mask, Some c ->
+            if codecsAllowed c mask (not (baseType.StartsWith("audio/"))) then "probably" else ""
 
 let private mseMediaSupport (mediaType: string) =
     let baseType, codecs, paramsOk = parseMediaParameters mediaType
@@ -225,10 +232,10 @@ let private mseMediaSupport (mediaType: string) =
             codecsAllowed c ((1 <<< 11) ||| (1 <<< 12)) false
         | _ -> false
 
-let private canTryMediaUrl (url: string) =
+let private canTryMediaUrl extended (url: string) =
     if url.StartsWith("data:", System.StringComparison.OrdinalIgnoreCase) then
         let comma = url.IndexOf(',')
-        comma > 5 && directMediaSupport (url.Substring(5, comma - 5)) <> ""
+        comma > 5 && directMediaSupport extended (url.Substring(5, comma - 5)) <> ""
     else
         let mutable pathEnd = url.Length
         let query = url.IndexOf('?')
@@ -241,6 +248,15 @@ let private canTryMediaUrl (url: string) =
            || path.EndsWith(".m4v", System.StringComparison.OrdinalIgnoreCase)
            || path.EndsWith(".mov", System.StringComparison.OrdinalIgnoreCase)
            || path.EndsWith(".m3u8", System.StringComparison.OrdinalIgnoreCase)
+           || (extended &&
+               (path.EndsWith(".mp3", System.StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".m4a", System.StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".aac", System.StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".ogg", System.StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".oga", System.StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".opus", System.StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".wav", System.StringComparison.OrdinalIgnoreCase)
+                || path.EndsWith(".flac", System.StringComparison.OrdinalIgnoreCase)))
            || path.EndsWith(".ts", System.StringComparison.OrdinalIgnoreCase) then true
         else
             let mutable i = path.Length - 1
@@ -248,11 +264,15 @@ let private canTryMediaUrl (url: string) =
             i < 0 || path.[i] = '/'
 
 let private selectMediaSource (ctx: Context) (media: DomNode) =
-    let canPlay = match media.kind with ElementNode ("video", _, _, _) -> true | _ -> false
+    let canPlay =
+        match media.kind with
+        | ElementNode ("video", _, _, _) -> true
+        | ElementNode ("audio", _, _, _) -> ctx.ExtendedMedia
+        | _ -> false
     match MutableDom.getAttribute media "src" with
     | Some src ->
         let url = if src.Trim() = "" then "" else ctx.ResolveUrl src
-        Some (url, canPlay && url <> "" && canTryMediaUrl url)
+        Some (url, canPlay && url <> "" && canTryMediaUrl ctx.ExtendedMedia url)
     | None ->
         let mutable hasSources = false
         let selected =
@@ -265,9 +285,9 @@ let private selectMediaSource (ctx: Context) (media: DomNode) =
                     match Map.tryFind "src" attrs with
                     | Some src when canPlay && src.Trim() <> ""
                                     && (mediaQuery.Trim() = "" || ctx.MatchMedia mediaQuery)
-                                    && (contentType.Trim() = "" || directMediaSupport contentType <> "") ->
+                                    && (contentType.Trim() = "" || directMediaSupport ctx.ExtendedMedia contentType <> "") ->
                         let url = ctx.ResolveUrl src
-                        if canTryMediaUrl url then Some (url, true) else None
+                        if canTryMediaUrl ctx.ExtendedMedia url then Some (url, true) else None
                     | _ -> None
                 | _ -> None)
         if selected.IsSome then selected
@@ -1025,7 +1045,7 @@ let createOperations (ctx: Context) : JsValue =
     add "imageCurrentSrc" 1 (fun args ->
         JsInterop.ofString ((element ctx args 0).imageSource |> Option.defaultValue ""))
     add "scriptReadyState" 1 (fun args -> JsInterop.ofString (ctx.ScriptReadyState (element ctx args 0)))
-    add "mediaCanPlayType" 1 (fun args -> JsInterop.ofString (directMediaSupport (str args 0)))
+    add "mediaCanPlayType" 1 (fun args -> JsInterop.ofString (directMediaSupport ctx.ExtendedMedia (str args 0)))
     add "mediaMseTypeSupported" 1 (fun args -> JsInterop.ofBoolean (mseMediaSupport (str args 0)))
     add "mediaSelectSource" 1 (fun args ->
         match selectMediaSource ctx (element ctx args 0) with

@@ -53,6 +53,7 @@ type ChromeView = private {
     Forward: Element
     Reload: Element
     Address: Element
+    InstallApp: Element
     Bookmark: Element
     Settings: Element
 }
@@ -69,6 +70,9 @@ type ChromeState = {
     UrlInputFocusId: int
     SearchEngine: Signal<string>
     IsBookmarked: Signal<bool>
+    CanInstallPwa: Signal<bool>
+    IsPwaInstalled: Signal<bool>
+    mutable OnInstallPwa: unit -> unit
     Bookmarks: RefSignal<(string * string) list>
     mutable ObservedTabs: TabInfo list
     // The driver publishes tab changes into this UI-thread-only signal.
@@ -106,6 +110,9 @@ let createChromeState () =
       UrlInputFocusId = field.FocusId
       SearchEngine = signal defaultSearchEngine
       IsBookmarked = signal false
+      CanInstallPwa = signal false
+      IsPwaInstalled = signal false
+      OnInstallPwa = fun () -> ()
       Bookmarks = refSignal []
       ObservedTabs = tabs
       VisibleTabs = refSignal tabs
@@ -220,6 +227,11 @@ let private toolButton (label: unit -> string) enabled active action =
             else
                 [ StrokePath(path, { Width = 1.5<px>; Cap = Round; Join = RoundJoin; Paint = Solid ink
                                      DashArray = []; DashOffset = 0.0<px>; MiterLimit = 4.0 }) ]
+        | "⬇" ->
+            [ line -6.0 -6.0 6.0 -6.0; line -6.0 -6.0 -6.0 6.0
+              line 6.0 -6.0 6.0 6.0; line -6.0 6.0 6.0 6.0
+              line 0.0 -3.0 0.0 3.0
+              line -3.0 0.0 0.0 3.0; line 3.0 0.0 0.0 3.0 ]
         | _ ->
             [ line -7.0 -5.0 7.0 -5.0; line -7.0 0.0 7.0 0.0; line -7.0 5.0 7.0 5.0
               FillCircle(p -3.0 -5.0, 2.0<px>, ink); FillCircle(p 3.0 0.0, 2.0<px>, ink)
@@ -291,6 +303,9 @@ let mount (state: ChromeState) (callbacks: unit -> ChromeCallbacks) =
     let forward = toolButton (fun () -> "→") state.CanGoForward.Peek idle (fun () -> (callbacks ()).OnForward())
     let reload = toolButton (fun () -> "↻") always idle (fun () -> (callbacks ()).OnReload())
     let address = entry state.UrlField
+    let installApp =
+        toolButton (fun () -> "⬇") (fun () -> state.CanInstallPwa.Peek() && not (state.IsPwaInstalled.Peek()))
+            state.IsPwaInstalled.Peek (fun () -> state.OnInstallPwa())
     let bookmark =
         toolButton (fun () -> if state.IsBookmarked.Peek() then "★" else "☆") always state.IsBookmarked.Peek
             (fun () -> (callbacks ()).OnToggleBookmark())
@@ -299,7 +314,7 @@ let mount (state: ChromeState) (callbacks: unit -> ChromeCallbacks) =
         background theme.Panel (
             heightBox toolbarHeight (
                 padXY 8.0 0.0 (
-                    rowA MStart CCenter 4.0 [ back; forward; reload; expanded 1 address; bookmark; settings ])))
+                    rowA MStart CCenter 4.0 [ back; forward; reload; expanded 1 address; installApp; bookmark; settings ])))
     let bookmarks =
         dyn (fun () -> state.Bookmarks.Value) (fun () ->
             match state.Bookmarks.Peek() with
@@ -316,7 +331,7 @@ let mount (state: ChromeState) (callbacks: unit -> ChromeCallbacks) =
     state.View <- Some {
         Root = root; TabStrip = tabStrip; TabControls = tabControls; NewTab = newTab
         Back = back; Forward = forward; Reload = reload; Address = address
-        Bookmark = bookmark; Settings = settings
+        InstallApp = installApp; Bookmark = bookmark; Settings = settings
     }
     root
 
@@ -334,7 +349,7 @@ let geometry (state: ChromeState) =
                         {| id = id; active = id = active; select = bounds select; close = bounds close |} |]
                 toolbar = {|
                     back = bounds view.Back; forward = bounds view.Forward; reload = bounds view.Reload
-                    address = bounds view.Address; bookmark = bounds view.Bookmark; settings = bounds view.Settings
+                    address = bounds view.Address; installApp = bounds view.InstallApp; bookmark = bounds view.Bookmark; settings = bounds view.Settings
                 |}
             |})
 

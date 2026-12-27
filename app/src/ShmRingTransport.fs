@@ -32,7 +32,7 @@ let TotalMemfdBytes = 8396800L // 2 * (4096 + 4 MiB)
 let BulkThresholdBytes = 2 * 1024 * 1024
 
 [<Literal>]
-let MaxBulkPayloadBytes = 64 * 1024 * 1024
+let MaxBulkPayloadBytes = 128 * 1024 * 1024
 
 [<Literal>]
 let MaxFdsPerMessage = 252

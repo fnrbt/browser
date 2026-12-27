@@ -36,6 +36,8 @@ type private CompileJob(bytes: byte[]) =
     let mutable error: string = null
     let mutable abandoned = false
 
+    member _.Bytes = bytes
+
     member _.Run() =
         let started = Diagnostics.Stopwatch.GetTimestamp()
         let result, message =
@@ -112,6 +114,8 @@ type Realm(serial: int) =
     // WebAssembly.Module or Instance), so it bounds how many a page creates.
     let moduleLimit = 1024
     let modules = ResizeArray<CompiledModule>()
+    let moduleBytes = ResizeArray<byte[]>()
+    let moduleSharedHandles = Collections.Generic.Dictionary<int, int>()
     let instanceLimit = 1024
     // Memory handles are independent of instance handles. A standalone memory
     // or an instance-defined export is charged once, regardless of its importers.
@@ -147,14 +151,18 @@ type Realm(serial: int) =
     let mutable lastError = ""
     // The import or export entry whose fields the page reads next.
     let mutable selectedEntry = 0
-    let publish (compiled: CompiledModule) =
+    let publish (compiled: CompiledModule) (bytes: byte[]) =
         if modules.Count >= moduleLimit then
             (compiled :> IDisposable).Dispose()
             lastError <- sprintf "This page already holds %d WebAssembly modules" moduleLimit
             -1
         else
-            try modules.Add compiled
+            try
+                modules.Add compiled
+                moduleBytes.Add bytes
             with _ ->
+                if moduleBytes.Count < modules.Count then
+                    modules.RemoveAt(modules.Count - 1)
                 (compiled :> IDisposable).Dispose()
                 reraise()
             modules.Count
@@ -216,7 +224,7 @@ type Realm(serial: int) =
             // execution budget (Js.Program.withoutExecutionBudget).
             Js.Program.withoutExecutionBudget (fun () ->
                 match WasmEngine.Compile.tryLoadSupervisedModule bytes with
-                | ValueSome compiled -> publish compiled
+                | ValueSome compiled -> publish compiled bytes
                 | ValueNone ->
                     let started = Diagnostics.Stopwatch.GetTimestamp()
                     let result =
@@ -228,7 +236,7 @@ type Realm(serial: int) =
                             // A module that validates but that this engine cannot
                             // compile (a frame or code limit) is a CompileError too.
                             match (try Ok(new CompiledModule(wasm, EntryPolicy.Page)) with ex -> Error ex.Message) with
-                            | Ok compiled -> publish compiled
+                            | Ok compiled -> publish compiled bytes
                             | Error message ->
                                 lastError <- message
                                 0
@@ -264,7 +272,7 @@ type Realm(serial: int) =
                 jobs.Remove ticket |> ignore
                 match job.Take() with
                 | struct (Some compiled, _) ->
-                    let handle = publish compiled
+                    let handle = publish compiled job.Bytes
                     if Environment.GetEnvironmentVariable "WASM_PAGE_TRACE" = "1" then
                         eprintfn "[wasm-page] published ticket=%d handle=%d" ticket handle
                     handle
@@ -530,6 +538,59 @@ type Realm(serial: int) =
         if disposed || id <= 0 || id > modules.Count then -1
         else modules.[id - 1].ExportCount
 
+    member _.StartFunction(id: int) =
+        if disposed || id <= 0 || id > modules.Count then -1
+        else defaultArg modules.[id - 1].StartFunction -1
+
+    member _.ExportModuleShared(id: int) =
+        if disposed || id <= 0 || id > modules.Count then -1
+        else
+            match moduleSharedHandles.TryGetValue id with
+            | true, h -> h
+            | false, _ ->
+                let bytes = moduleBytes.[id - 1]
+                if obj.ReferenceEquals(bytes, null) || bytes.Length = 0 then -1
+                else
+                    try
+                        let struct (handleId, _, _) =
+                            Js.Runtime.SharedBuffer.SharedBufferRegistry.create (int64 bytes.Length) (int64 bytes.Length) false false
+                        match Js.Runtime.SharedBuffer.SharedBufferRegistry.getDescriptor handleId with
+                        | None ->
+                            Js.Runtime.SharedBuffer.SharedBufferRegistry.release handleId
+                            -1
+                        | Some d ->
+                            Marshal.Copy(bytes, 0, d.DataPtr, bytes.Length)
+                            moduleSharedHandles.[id] <- handleId
+                            handleId
+                    with _ -> -1
+
+    member this.AdoptModuleShared(handleId: int) =
+        if disposed || handleId <= 0 then
+            lastError <- "Invalid shared WebAssembly.Module handle"
+            -1
+        else
+            match Js.Runtime.SharedBuffer.SharedBufferRegistry.getDescriptor handleId with
+            | None ->
+                lastError <- "Missing shared WebAssembly.Module descriptor"
+                -1
+            | Some d ->
+                let curBytes = Js.Runtime.SharedBuffer.atomicLoad d.LengthPtr 8
+                let len = int curBytes
+                let bytes =
+                    try
+                        if len <= 0 || int64 len <> curBytes || len > MaxModuleBytes then None
+                        else
+                            let buf = Array.zeroCreate<byte> len
+                            Marshal.Copy(d.DataPtr, buf, 0, len)
+                            Some buf
+                    finally
+                        Js.Runtime.SharedBuffer.SharedBufferRegistry.release handleId
+                match bytes with
+                | None ->
+                    lastError <- "Invalid shared WebAssembly.Module size"
+                    -1
+                | Some buf -> this.Compile buf
+
     member _.ExportField(id: int, field: int) =
         if disposed || id <= 0 || id > modules.Count || field < 0 then -1
         else
@@ -605,8 +666,11 @@ type Realm(serial: int) =
                 memories.Clear()
                 for h in sharedHandles.Values do Js.Runtime.SharedBuffer.SharedBufferRegistry.release h
                 sharedHandles.Clear()
+                for h in moduleSharedHandles.Values do Js.Runtime.SharedBuffer.SharedBufferRegistry.release h
+                moduleSharedHandles.Clear()
                 for compiled in modules do (compiled :> IDisposable).Dispose()
                 modules.Clear()
+                moduleBytes.Clear()
 
 let mutable private active: Realm option = None
 let capture () = active
@@ -741,7 +805,7 @@ let private memoryHolder serial owner =
     let addr = nativeint (heapAbsolute owner)
     let header = uint32 (Marshal.ReadInt32 addr)
     if header >>> 16 <> 5u || ((header >>> 8) &&& 255u) <> 0x42u
-       || Marshal.ReadInt32(holderSlot addr 0) <> mkSmi (serial <<< 5) then
+       || Marshal.ReadInt32(holderSlot addr 0) <> mkSmi (serial <<< 6) then
         invalidArg "buffer" "Incorrect Wasm memory holder"
     let memoryId = smi (int64 (Marshal.ReadInt32(holderSlot addr 1)))
     let current = smi (int64 (Marshal.ReadInt32(holderSlot addr 2)))
@@ -885,6 +949,30 @@ let private copyBytes storage offset (bytes: byte[]) =
             try Browser.SharedMemory.copyImmutableBufferChainTo id (start + offset) (pin.AddrOfPinnedObject()) bytes.Length = bytes.Length
             finally pin.Free()
 
+let private sharedBacking slots =
+    let desc = liveValue (hidden slots Slot.sharedBufferDesc)
+    if not (isHeap desc) || readHeapTagVal desc <> byte Layout.BytesBlockTag then ValueNone
+    else
+        let addr = nativeint (heapAbsolute desc)
+        let header = uint32 (Marshal.ReadInt32 addr)
+        if (header &&& 0xFFFFu) <> uint32 (Layout.bytesBlockHeader 8L) then ValueNone
+        else
+            let dataPtr = Marshal.ReadIntPtr(addr, int Layout.BlockData)
+            let lenPtr = Marshal.ReadIntPtr(addr, int Layout.BlockData + 8)
+            if dataPtr = 0n || lenPtr = 0n then ValueNone
+            else
+                let len = Marshal.ReadInt64 lenPtr
+                if len < 0L then ValueNone
+                else ValueSome(struct (dataPtr, len))
+
+let private copyBufferBacking slots =
+    match backing slots with
+    | ValueSome(struct (storage, len)) -> ValueSome(struct (storage, int64 len))
+    | ValueNone ->
+        match sharedBacking slots with
+        | ValueSome(struct (ptr, len)) -> ValueSome(struct (HeapBytes ptr, len))
+        | ValueNone -> ValueNone
+
 /// Copies up to `destLen` bytes from a JS TypedArray view directly into a native byte buffer.
 /// Never allocates in or invokes the VM/JS heap. Returns bytes copied, or -1 if invalid/detached.
 let internal copyTypedArrayToNative (viewBits: int32) (destPtr: nativeint) (destLen: int) : int =
@@ -894,14 +982,15 @@ let internal copyTypedArrayToNative (viewBits: int32) (destPtr: nativeint) (dest
         if not (isSmi (hidden slots Slot.typedArrayBytesPerElement)) then -1
         else
             let buffer = hiddenSlots (hidden slots Slot.typedArrayBuffer)
-            let offset = smi (int64 (hidden slots Slot.typedArrayByteOffset))
-            let viewLength = smi (int64 (hidden slots Slot.typedArrayByteLength))
-            match backing buffer with
+            let offset = int64 (smi (int64 (hidden slots Slot.typedArrayByteOffset)))
+            let rawViewLength = smi (int64 (hidden slots Slot.typedArrayByteLength))
+            match copyBufferBacking buffer with
             | ValueNone -> -1
             | ValueSome(struct (storage, bufferLength)) ->
-                if offset < 0 || viewLength < 0 || offset > bufferLength || viewLength > bufferLength - offset then -1
+                let viewLength = if rawViewLength < 0 then bufferLength - offset else int64 rawViewLength
+                if offset < 0L || viewLength < 0L || offset > bufferLength || viewLength > bufferLength - offset then -1
                 else
-                    let count = min viewLength destLen
+                    let count = int (min viewLength (int64 destLen))
                     if count = 0 then 0
                     else
                         match storage with
@@ -924,7 +1013,7 @@ let internal copyTypedArrayToNative (viewBits: int32) (destPtr: nativeint) (dest
                                 i <- i + 1
                             if valid then count else -1
                         | HostChain(id, start) ->
-                            Browser.SharedMemory.copyImmutableBufferChainTo id (start + offset) destPtr count
+                            Browser.SharedMemory.copyImmutableBufferChainTo id (start + int offset) destPtr count
 
 /// Copies up to `srcLen` bytes from a native byte buffer directly into a materialized JS TypedArray view.
 /// Never allocates in or invokes the VM/JS heap. Returns bytes copied, or -1 if invalid/detached.
@@ -935,14 +1024,15 @@ let internal copyNativeToTypedArray (viewBits: int32) (srcPtr: nativeint) (srcLe
         if not (isSmi (hidden slots Slot.typedArrayBytesPerElement)) then -1
         else
             let buffer = hiddenSlots (hidden slots Slot.typedArrayBuffer)
-            let offset = smi (int64 (hidden slots Slot.typedArrayByteOffset))
-            let viewLength = smi (int64 (hidden slots Slot.typedArrayByteLength))
-            match backing buffer with
+            let offset = int64 (smi (int64 (hidden slots Slot.typedArrayByteOffset)))
+            let rawViewLength = smi (int64 (hidden slots Slot.typedArrayByteLength))
+            match copyBufferBacking buffer with
             | ValueNone -> -1
             | ValueSome(struct (storage, bufferLength)) ->
-                if offset < 0 || viewLength < 0 || offset > bufferLength || viewLength > bufferLength - offset then -1
+                let viewLength = if rawViewLength < 0 then bufferLength - offset else int64 rawViewLength
+                if offset < 0L || viewLength < 0L || offset > bufferLength || viewLength > bufferLength - offset then -1
                 else
-                    let count = min viewLength srcLen
+                    let count = int (min viewLength (int64 srcLen))
                     if count = 0 then 0
                     else
                         match storage with
@@ -1001,7 +1091,7 @@ let private commandTrace = Environment.GetEnvironmentVariable "WASM_PAGE_TRACE" 
 let rec private command entry (op: int64) (a: int64) (b: int64) : int64 =
     if commandTrace then
         let result = commandCore entry op a b
-        eprintfn "[wasm-page] command op=%d a=%d b=%d -> %d" ((smi op) &&& 31) (smi a) (smi b) result
+        eprintfn "[wasm-page] command op=%d a=%d b=%d -> %d" ((smi op) &&& 63) (smi a) (smi b) result
         result
     else commandCore entry op a b
 
@@ -1010,9 +1100,9 @@ and private commandCore entry (op: int64) (a: int64) (b: int64) : int64 =
     try
         let request = smi op
         match active with
-        // A request is the realm serial above a 5-bit command.
-        | Some realm when request >= 0 && (request >>> 5) = realm.Serial ->
-            match request &&& 31 with
+        // A request is the realm serial above a 6-bit command.
+        | Some realm when request >= 0 && (request >>> 6) = realm.Serial ->
+            match request &&& 63 with
             | 0 -> sourceCommand realm 0 (int32 a)
             | 1 -> sourceCommand realm 1 (int32 a)
             | 2 ->
@@ -1065,6 +1155,9 @@ and private commandCore entry (op: int64) (a: int64) (b: int64) : int64 =
                 match boundedString 36 b with
                 | Some text -> int64 (realm.RegisterExternalTableFunction(smi a, text))
                 | None -> -1L
+            | 32 -> int64 (realm.StartFunction(smi a))
+            | 33 -> int64 (realm.ExportModuleShared(smi a))
+            | 34 -> int64 (realm.AdoptModuleShared(smi a))
             | _ -> -1L
         | _ -> -1L
     with
@@ -1101,19 +1194,22 @@ let mutable private registeredJit: Js.Asm.Jit.JitCompiler option = None
 let install (jit: Js.Asm.Jit.JitCompiler) =
     disposeActive ()
     let serial = System.Threading.Interlocked.Increment(&nextSerial)
-    if serial >= (1 <<< 23) then invalidOp "Wasm realm limit exceeded"
+    if serial >= (1 <<< 22) then invalidOp "Wasm realm limit exceeded"
     let realm = new Realm(serial)
     active <- Some realm
     try
         if not (registeredJit |> Option.exists (fun owner -> obj.ReferenceEquals(owner, jit))) then
-            let callback = DomTernaryDelegate(command (compileImportEntry jit))
+            // Evaluate once: partial application inside the delegate constructor would re-JIT
+            // the import entry trampoline on every single `$browser_wasm_command` call.
+            let importEntry = compileImportEntry jit
+            let callback = DomTernaryDelegate(fun op a b -> command importEntry op a b)
             registerManagedHostBuiltin jit "browser_wasm_command" [ HostArg.Raw; HostArg.Raw; HostArg.Raw ] HostResult.Smi callback
             registeredJit <- Some jit
         // hidden_slot_set takes a raw integer key. The registered Wasm slot is
         // representable verbatim by a JS Smi (no address or pointer involved).
         let key = int32 Slot.wasmMemoryOwner
         if not (isSmi key) then invalidOp "Wasm owner slot is not Smi-encodable"
-        let init = sprintf "(%d,%d);" (serial <<< 5) (smiValue key)
+        let init = sprintf "(%d,%d);" (serial <<< 6) (smiValue key)
         let entry = compileWithBuiltinAccess true jit (source.Value + init)
         runWithHeapNamed "browser-wasm-install" entry |> ignore
         Js.Compile.BridgeClass.syncAllocPtr()

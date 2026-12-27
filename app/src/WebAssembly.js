@@ -1,6 +1,7 @@
 (function (realm, memoryOwnerSlot) {
     'use strict';
     var modules = new WeakMap(), instances = new WeakMap(), memories = new WeakMap(), tables = new WeakMap();
+    var sharedByteLengths = new WeakMap();
     var functionTypes = new WeakMap(), exportedFuncMeta = new WeakMap();
     var apply = Reflect.apply, has = WeakMap.prototype.has, get = WeakMap.prototype.get, set = WeakMap.prototype.set;
     var create = Object.create, define = Object.defineProperty, preventExtensions = Object.preventExtensions;
@@ -147,6 +148,7 @@
         if (!$js_sab_attach(sab, handleId))
             throw new RangeErrorObject('Failed to attach SharedArrayBuffer');
         $hidden_slot_set(sab, memoryOwnerSlot, state);
+        apply(set, sharedByteLengths, [state, sab.byteLength]);
         return sab;
     }
     function newSharedMemoryState(id) {
@@ -214,7 +216,16 @@
     }
     define(memoryPrototype, 'buffer', {get: function () {
         var state = memoryState(this);
-        return state[state[2]];
+        var buf = state[state[2]];
+        if (apply(has, sharedByteLengths, [state])) {
+            var curLen = buf.byteLength;
+            if (curLen !== apply(get, sharedByteLengths, [state])) {
+                var handleId = command(27, state[1], 4);
+                buf = makeSharedBuffer(handleId, state);
+                state[state[2]] = buf;
+            }
+        }
+        return buf;
     }, configurable: true, enumerable: true});
     function growMemory(state, count, shouldThrow) {
         if (command(27, state[1], 1) === 1) {
@@ -631,6 +642,8 @@
         });
         preventExtensions(exports);
         apply(set, instances, [this, exports]);
+        var startIdx = command(32, id, 0);
+        if (startIdx >= 0) makeExport(handle, startIdx, 0, [], state, instCtx)();
     }
     define(Instance.prototype, 'exports', {get: function () {
         if (!apply(has, instances, [this])) throw new TypeError('Expected a WebAssembly.Instance');
@@ -719,6 +732,18 @@
             var memory = create(memoryPrototype);
             apply(set, memories, [memory, newSharedMemoryState(id)]);
             return memory;
+        },
+        tryExportModule: function (value) {
+            var id = apply(get, modules, [value]);
+            if (id === undefined) return null;
+            return command(33, id, 0);
+        },
+        adoptModule: function (handleId) {
+            var id = command(34, handleId, 0);
+            if (id <= 0) throw new CompileError(lastError());
+            var module = create(Module.prototype);
+            apply(set, modules, [module, id]);
+            return module;
         }
     };
     globalThis.WebAssembly = {Module: Module, Instance: Instance, Memory: Memory, Table: Table, compile: compile, instantiate: instantiate,

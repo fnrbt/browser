@@ -23,7 +23,7 @@ module Protocol = App.EngineNativeProtocol
 let private maxBytes = 4 * 1024 * 1024
 let private maxWorkerFetchBytes = 12 * 1024 * 1024
 let private maxQueue = 8 * 1024 * 1024
-let private slots = new SemaphoreSlim(8, 8)
+let private slots = new SemaphoreSlim(32, 32)
 
 let private encode write =
     let writer, finish = Protocol.writer ()
@@ -428,7 +428,7 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
                 use memory = new Timer(TimerCallback(fun _ ->
                     try
                         monitor.Refresh()
-                        if not monitor.HasExited && monitor.WorkingSet64 > 512L * 1024L * 1024L then
+                        if not monitor.HasExited && monitor.WorkingSet64 > 2048L * 1024L * 1024L then
                             memoryExceeded.Cancel()
                             (child :> IDisposable).Dispose()
                     with
@@ -495,7 +495,7 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
 
     let create url name isModule blob =
         let box = lock gate (fun () ->
-            if disposed || active.Count >= 4 || nextId = Int32.MaxValue || not (slots.Wait 0) then
+            if disposed || active.Count >= 16 || nextId = Int32.MaxValue || not (slots.Wait 0) then
                 invalidOp "Dedicated worker limit exceeded"
             nextId <- nextId + 1
             let docCh, workerMfd, workerSfd =
@@ -915,7 +915,7 @@ let run (endpoint: string) (session: string) =
                                     W.writeString w (Url.getHash u))
                             fetchScratch <- packed
                             int64 packed.Length
-                | 14L -> int64 (max 1 Environment.ProcessorCount)
+                | 14L -> int64 (max 1 (min 4 Environment.ProcessorCount))
                 | 15L ->
                     let elapsedMs =
                         max 0.0 (double (Diagnostics.Stopwatch.GetTimestamp() - workerStartTimestamp) * 1000.0 / double Diagnostics.Stopwatch.Frequency)
@@ -956,10 +956,11 @@ let run (endpoint: string) (session: string) =
             with :? IOException -> closed <- true; 0L
         registerManagedHostBuiltin jit "browser_worker_io" [ HostArg.Smi; HostArg.Raw; HostArg.Smi ] HostResult.Smi (DomTernaryDelegate command)
         let dispatch = dispatchEntry jit
-        // A killed browser closes an idle worker's pipe. A worker stuck in
-        // non-interruptible JS needs its own deadline as well.
-        Environment.SetEnvironmentVariable("JS_BASELINE_EXEC_TIMEOUT_MS", "15000")
-        Js.Program.enableExecutionBudget()
+        // Only enforce a worker execution timeout when explicitly requested: Emscripten
+        // pthreads legitimately block inside worker-event on Atomics.wait / loops.
+        match Int32.TryParse(Environment.GetEnvironmentVariable("JS_BASELINE_EXEC_TIMEOUT_MS")) with
+        | true, ms when ms > 0 -> Js.Program.enableExecutionBudget()
+        | _ -> ()
         let execute label entry =
             let budget = Js.Program.beginBaselineExecutionTimeout label
             try runWithHeapNamedWithoutCheckpoint label entry

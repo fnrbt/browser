@@ -34,6 +34,8 @@
     <Compile Include="src/EngineNativeProtocol.fs" />
     <Compile Include="$(IntermediateOutputPath)EmbeddedScripts.g.fs" />
     <Compile Include="src/BrowserWasm.fs" />
+    <Compile Include="src/BrowserWebGl.fs" />
+    <Compile Include="src/BrowserWebGpu.fs" />
     <Compile Include="src/DedicatedWorker.fs" />
     <!-- Browser DOM/JS bridge -->
     <Compile Include="..\..\rbt-compiler\ipc\LinuxMemPipe.fs" />
@@ -85,6 +87,14 @@
     <ProjectReference Include="../platform/Platform.fsproj" />
     <ProjectReference Include="../engine/Engine.fsproj" />
     <ProjectReference Include="../engine/host/Engine.Host.fsproj" />
+    <PackageReference Include="Rbt.Gpu.Core" Version="$(RbtGpuVersion)" Condition="'$(RbtGpuDir)' == ''" />
+    <PackageReference Include="Rbt.Gpu.Frontends" Version="$(RbtGpuVersion)" Condition="'$(RbtGpuDir)' == ''" />
+    <PackageReference Include="Rbt.Gpu.Gles3" Version="$(RbtGpuVersion)" Condition="'$(RbtGpuDir)' == ''" />
+    <PackageReference Include="Rbt.Gpu.Vulkan" Version="$(RbtGpuVersion)" Condition="'$(RbtGpuDir)' == ''" />
+    <ProjectReference Include="$(RbtGpuDir)/src/Core/Rbt.Gpu.Core.fsproj" Condition="'$(RbtGpuDir)' != ''" />
+    <ProjectReference Include="$(RbtGpuDir)/src/Frontends/Rbt.Gpu.Frontends.fsproj" Condition="'$(RbtGpuDir)' != ''" />
+    <ProjectReference Include="$(RbtGpuDir)/src/Gles3/Rbt.Gpu.Gles3.fsproj" Condition="'$(RbtGpuDir)' != ''" />
+    <ProjectReference Include="$(RbtGpuDir)/src/Vulkan/Rbt.Gpu.Vulkan.fsproj" Condition="'$(RbtGpuDir)' != ''" />
     <!-- The F# language pack and its runtime builtins (no FCS): the VM engine runs under it. -->
     <PackageReference Include="Rbt.Compiler.FSharpRuntime" Version="$(RbtCompilerVersion)" Condition="'$(RbtCompilerDir)' == ''" />
     <ProjectReference Include="$(RbtCompilerDir)/js/FSharpRuntime/Js.FSharpRuntime.fsproj" Condition="'$(RbtCompilerDir)' != ''" />
@@ -214,6 +224,8 @@
       <DedicatedWorkerJs ParameterType="System.String" Required="true" />
       <TextCodingJs ParameterType="System.String" Required="true" />
       <WebRtcJs ParameterType="System.String" Required="true" />
+      <WebGl2Js ParameterType="System.String" Required="true" />
+      <WebGpuJs ParameterType="System.String" Required="true" />
     </ParameterGroup>
     <Task>
       <Using Namespace="System.IO" />
@@ -255,6 +267,8 @@
         code.Append("let dedicatedWorker = ").AppendLine(Escape(File.ReadAllText(DedicatedWorkerJs, Encoding.UTF8)));
         code.Append("let textCoding = ").AppendLine(Escape(File.ReadAllText(TextCodingJs, Encoding.UTF8)));
         code.Append("let webRtc = ").AppendLine(Escape(File.ReadAllText(WebRtcJs, Encoding.UTF8)));
+        code.Append("let webGl2 = ").AppendLine(Escape(File.ReadAllText(WebGl2Js, Encoding.UTF8)));
+        code.Append("let webGpu = ").AppendLine(Escape(File.ReadAllText(WebGpuJs, Encoding.UTF8)));
         var text = code.ToString();
         if (!File.Exists(OutputFile) || File.ReadAllText(OutputFile, Encoding.UTF8) != text)
             File.WriteAllText(OutputFile, text, new UTF8Encoding(false));
@@ -263,14 +277,16 @@
     </Task>
   </UsingTask>
   <Target Name="GenerateEmbeddedScripts" BeforeTargets="BeforeCompile;CoreCompile"
-          Inputs="src/WebAssembly.js;src/DedicatedWorker.js;src/TextCoding.js;src/WebRtc.js"
+          Inputs="src/WebAssembly.js;src/DedicatedWorker.js;src/TextCoding.js;src/WebRtc.js;src/WebGl2.js;src/WebGpu.js"
           Outputs="$(IntermediateOutputPath)EmbeddedScripts.g.fs">
     <GenerateEmbeddedScripts
       OutputFile="$(IntermediateOutputPath)EmbeddedScripts.g.fs"
       WebAssemblyJs="$(MSBuildProjectDirectory)/src/WebAssembly.js"
       DedicatedWorkerJs="$(MSBuildProjectDirectory)/src/DedicatedWorker.js"
       TextCodingJs="$(MSBuildProjectDirectory)/src/TextCoding.js"
-      WebRtcJs="$(MSBuildProjectDirectory)/src/WebRtc.js" />
+      WebRtcJs="$(MSBuildProjectDirectory)/src/WebRtc.js"
+      WebGl2Js="$(MSBuildProjectDirectory)/src/WebGl2.js"
+      WebGpuJs="$(MSBuildProjectDirectory)/src/WebGpu.js" />
     <ItemGroup>
       <FileWrites Include="$(IntermediateOutputPath)EmbeddedScripts.g.fs" />
     </ItemGroup>

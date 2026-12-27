@@ -47,6 +47,7 @@ type private SharedBufferHooks = {
     TryDupShared: JsValue -> (int * int * int64 * int64 * bool) option
     AdoptSharedArrayBuffer: int -> int64 -> int64 -> bool -> JsValue
     AdoptSharedWasmMemory: int -> int -> int -> JsValue
+    AdoptWasmModule: int -> JsValue
 }
 
 let mutable private sharedBufferHooks: SharedBufferHooks option = None
@@ -54,11 +55,13 @@ let mutable private sharedBufferHooks: SharedBufferHooks option = None
 let registerSharedBufferHooks
     (dupFn: JsValue -> (int * int * int64 * int64 * bool) option)
     (adoptSabFn: int -> int64 -> int64 -> bool -> JsValue)
-    (adoptWasmMemFn: int -> int -> int -> JsValue) =
+    (adoptWasmMemFn: int -> int -> int -> JsValue)
+    (adoptWasmModFn: int -> JsValue) =
     sharedBufferHooks <- Some {
         TryDupShared = dupFn
         AdoptSharedArrayBuffer = adoptSabFn
         AdoptSharedWasmMemory = adoptWasmMemFn
+        AdoptWasmModule = adoptWasmModFn
     }
 
 let private writeInt64 (w: VmWire.Writer) (value: int64) =
@@ -159,6 +162,9 @@ let rec private serializeInto (w: VmWire.Writer) (memory: JsValue) (count: int r
                             VmWire.writeInt w fdIndex
                             VmWire.writeInt w (int initialPages)
                             VmWire.writeInt w (int maxPages)
+                        | Some (21, fdIndex, _, _, _) ->
+                            w.Byte 21
+                            VmWire.writeInt w fdIndex
                         | Some _ -> dataCloneError<unit> "An invalid shared buffer"
                         | None ->
                             match objectTag value with
@@ -342,6 +348,11 @@ let rec private deserializeFrom (r: VmWire.Reader) (objects: ResizeArray<JsValue
         match sharedBufferHooks with
         | Some hooks -> remember (hooks.AdoptSharedWasmMemory fdIndex initialPages maxPages)
         | None -> dataCloneError<JsValue> "A shared WebAssembly.Memory"
+    | 21 ->
+        let fdIndex = VmWire.readInt r
+        match sharedBufferHooks with
+        | Some hooks -> remember (hooks.AdoptWasmModule fdIndex)
+        | None -> dataCloneError<JsValue> "A WebAssembly.Module"
     | _ -> dataCloneError<JsValue> "An invalid value"
 
 let deserializeWithPorts (bytes: byte[]) (receivedPorts: JsValue[]) : JsValue =

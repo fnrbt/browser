@@ -1058,20 +1058,69 @@ let private installCanvas (ctx: VmDom.Context) (realm: Binding.Realm) =
                 let size = Binding.toUnsignedLong value
                 let size = if size <= 2147483647L then size else defaultSize
                 Reactions.scope (fun () -> Attributes.set (world ()).Ctx node name (string size) None)))
-    Binding.operation1 realm elementPrototype "getContext" 1 (fun this argc contextId ->
+    Binding.operation2 realm elementPrototype "getContext" 1 (fun this argc contextId options ->
         let node = canvas this
         Binding.requireArgumentCount "HTMLCanvasElement" "getContext" 1 argc
-        if Binding.toDOMString contextId <> "2d" then JsInterop.nullValue ()
-        else
-            let state = nodeState node
+        let kind = Binding.toDOMString contextId
+        let state = nodeState node
+        if kind = "2d" then
             match state.CanvasContext with
-            | Some value -> value
+            | Some value ->
+                if (JsInterop.tryShared<CanvasTargetState> value).IsSome then value
+                else JsInterop.nullValue ()
             | None ->
                 CanvasBacking.init node
                 let value = JsInterop.ofShared { Target = CanvasNode node }
                 Binding.setPrototype realm value prototype
                 state.CanvasContext <- Some value
-                value)
+                value
+        elif kind = "webgl2" || kind = "webgl" || kind = "experimental-webgl" then
+            match state.CanvasContext with
+            | Some value ->
+                if (JsInterop.tryShared<CanvasTargetState> value).IsSome then JsInterop.nullValue ()
+                else value
+            | None ->
+                let factory = JsInterop.get realm.Global "__browserCreateWebGlContext"
+                if JsInterop.isCallable factory then
+                    CanvasBacking.init node
+                    let args = JsInterop.newArray 3
+                    JsInterop.setIndex args 0 this
+                    JsInterop.setIndex args 1 (JsInterop.ofString kind)
+                    JsInterop.setIndex args 2 options
+                    let res = JsInterop.invoke factory (JsInterop.undefined ()) args
+                    if JsInterop.isNullOrUndefined res then JsInterop.nullValue ()
+                    else
+                        state.CanvasContext <- Some res
+                        res
+                else JsInterop.nullValue ()
+        elif kind = "webgpu" then
+            match state.CanvasContext with
+            | Some value ->
+                if (JsInterop.tryShared<CanvasTargetState> value).IsSome then JsInterop.nullValue ()
+                else value
+            | None ->
+                let factory = JsInterop.get realm.Global "__browserCreateWebGpuContext"
+                if JsInterop.isCallable factory then
+                    CanvasBacking.init node
+                    let args = JsInterop.newArray 2
+                    JsInterop.setIndex args 0 this
+                    JsInterop.setIndex args 1 options
+                    let res = JsInterop.invoke factory (JsInterop.undefined ()) args
+                    if JsInterop.isNullOrUndefined res then JsInterop.nullValue ()
+                    else
+                        state.CanvasContext <- Some res
+                        res
+                else JsInterop.nullValue ()
+        else JsInterop.nullValue ())
+    Binding.operation5 realm realm.Global "__browserCanvasPresentShm" 5 (fun _this _argc canvasEl wVal hVal offVal lenVal ->
+        let node = canvas canvasEl
+        let w = Binding.toLong wVal
+        let h = Binding.toLong hVal
+        let shmOffset = Binding.toLong offVal
+        let byteLen = Binding.toLong lenVal
+        if w > 0 && h > 0 && shmOffset >= 0 && byteLen >= w * h * 4 then
+            CanvasBacking.execute node (CanvasBacking.Command.PutImageDataShm(w, h, 0, 0, 0, 0, w, h, shmOffset, byteLen))
+        JsInterop.undefined ())
     Binding.attribute realm prototype "canvas" (fun this -> Binding.ofNode (context this)) None
 
     for name, key, set in

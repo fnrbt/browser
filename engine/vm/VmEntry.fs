@@ -125,6 +125,16 @@ module private DocumentRuntime =
         webFontAnswers.Clear()
 
     let flushCanvases store =
+        try
+            let flushGl = JsInterop.get (JsInterop.globalThis()) "__browserFlushWebGl"
+            if JsInterop.isCallable flushGl then
+                JsInterop.invoke flushGl (JsInterop.undefined()) (JsInterop.newArray 0) |> ignore
+        with _ -> ()
+        try
+            let flushGpu = JsInterop.get (JsInterop.globalThis()) "__browserFlushWebGpu"
+            if JsInterop.isCallable flushGpu then
+                JsInterop.invoke flushGpu (JsInterop.undefined()) (JsInterop.newArray 0) |> ignore
+        with _ -> ()
         let maxBatchBytes = 4 * 1024 * 1024
         let opBytes = function
             | CanvasBacking.BitmapOp.Paint(_, _, _, _, _, CanvasBacking.Drawing.PutImageData(_, _, _, _, _, _, _, _, pixels)) -> pixels.Length + 64
@@ -1236,6 +1246,38 @@ module private DocumentJs =
         if not (containsNode node.id doc.PendingMedia) then
             doc.PendingMedia <- node :: doc.PendingMedia
 
+    // Hosts advertising bit 16 in query 201 can play audio-only resources
+    // and accept seeks and gain changes. ThinDomRuntime owns the writable
+    // DOM properties. Sample them before a poll overwrites currentTime,
+    // including for paused elements which aren't on the active poll list.
+    type private MediaControls =
+        { Node: MutableDom.DomNode
+          mutable Time: float
+          mutable Muted: bool
+          mutable Volume: float }
+
+    let mutable private extendedMedia = false
+    let mutable private controls: MediaControls list = []
+
+    let private forgetControls id =
+        controls <- controls |> List.filter (fun state -> state.Node.id <> id)
+
+    let private syncControls doc state =
+        let node = state.Node
+        let element = Browser.DomBindings.Binding.ofNode node
+        let muted = JsInterop.toBoolean (JsInterop.get element "muted")
+        let volume = JsInterop.toNumber (JsInterop.get element "volume")
+        let position = JsInterop.toNumber (JsInterop.get element "currentTime")
+        if volume >= 0.0 && volume <= 1.0 && (volume <> state.Volume || muted <> state.Muted) then
+            mediaQuery node.mediaResource 208 (fun w -> VmWire.writeBool w muted; VmWire.writeFloat w volume)
+            state.Muted <- muted
+            state.Volume <- volume
+        if position >= 0.0 && position <= 3155760000.0 && position <> state.Time then
+            mediaCommand doc node 207 (fun w -> VmWire.writeFloat w position)
+            state.Time <- position
+            JsInterop.set element "seeking" (JsInterop.ofBoolean true)
+            JsInterop.set element "ended" (JsInterop.ofBoolean false)
+
     let private clearVideo (doc: VmDocument.Document) (node: MutableDom.DomNode) =
         if doc.Resources.VideoFrames.Remove node.id then DocumentRuntime.bumpPaintEpoch ()
         if doc.Resources.VideoSizes.Remove node.id then VmDocument.invalidateVideoLayout doc node
@@ -1315,17 +1357,26 @@ module private DocumentJs =
               match Map.tryFind url doc.Iframes with
               | Some (Ok frame) -> Some frame
               | _ -> None
+          ExtendedMedia = extendedMedia
           MediaLoadSrc = fun node url loop ->
               clearVideo doc node
               mediaCommand doc node 11 (fun w -> VmWire.writeString w url; VmWire.writeBool w loop)
+              if extendedMedia then
+                  forgetControls node.id
+                  controls <- { Node = node; Time = 0.0; Muted = false; Volume = -1.0 } :: controls
           MediaUnload = fun node ->
               if node.mediaResource <> 0 then
                   mediaQuery node.mediaResource 26 (fun _ -> ())
+                  if extendedMedia then forgetControls node.id
                   clearVideo doc node
                   doc.PendingMedia <- doc.PendingMedia |> List.filter (fun pending -> pending.id <> node.id)
-          MediaPlay = fun node -> mediaCommand doc node 12 (fun _ -> ())
+          MediaPlay = fun node ->
+              for state in controls do
+                  if state.Node.id = node.id then syncControls doc state
+              mediaCommand doc node 12 (fun _ -> ())
           MediaPause = fun node -> mediaCommand doc node 13 (fun _ -> ())
           MediaMseAttach = fun node resource ->
+              if extendedMedia then forgetControls node.id
               clearVideo doc node
               mediaCommand doc node 14 (fun w -> VmWire.writeInt w resource)
           MediaLoop = fun node loop ->
@@ -1333,7 +1384,9 @@ module private DocumentJs =
                   mediaQuery node.mediaResource 25 (fun w -> VmWire.writeBool w loop)
           IdbQuery = fun write read -> DocumentRuntime.query (fun w -> w.Byte IdbWire.QueryTag; write w) read }
 
-    let initialize doc =
+    let initialize doc features =
+        extendedMedia <- features &&& 16 <> 0
+        controls <- []
         let operations = VmDom.createOperations (context doc)
         JsInterop.set operations "emptyArguments" (JsInterop.newArray 0)
         doc.Operations <- Some operations
@@ -1469,6 +1522,7 @@ module private DocumentJs =
             let tryDupFn = JsInterop.get sharedClone "tryDup"
             let adoptSabFn = JsInterop.get sharedClone "adoptSab"
             let adoptWasmFn = JsInterop.get sharedClone "adoptWasmMem"
+            let adoptWasmModFn = JsInterop.get sharedClone "adoptWasmMod"
             let ipcModeFn = JsInterop.get sharedClone "ipcMode"
             if JsInterop.isCallable tryDupFn && JsInterop.isCallable adoptSabFn && JsInterop.isCallable adoptWasmFn then
                 let dupHook (value: JsValue) : (int * int * int64 * int64 * bool) option =
@@ -1499,7 +1553,17 @@ module private DocumentJs =
                     if JsInterop.isNullOrUndefined res then
                         Browser.DomBindings.Binding.throwDomException<JsValue> "DataCloneError" "Shared WebAssembly.Memory could not be cloned."
                     else res
-                Browser.DomBindings.StructuredClone.registerSharedBufferHooks dupHook adoptSabHook adoptWasmHook
+                let adoptWasmModHook (fdIdx: int) : JsValue =
+                    if not (JsInterop.isCallable adoptWasmModFn) then
+                        Browser.DomBindings.Binding.throwDomException<JsValue> "DataCloneError" "WebAssembly.Module could not be cloned."
+                    else
+                        let args = JsInterop.newArray 1
+                        JsInterop.setIndex args 0 (JsInterop.ofInt fdIdx)
+                        let res = JsInterop.invoke adoptWasmModFn sharedClone args
+                        if JsInterop.isNullOrUndefined res then
+                            Browser.DomBindings.Binding.throwDomException<JsValue> "DataCloneError" "WebAssembly.Module could not be cloned."
+                        else res
+                Browser.DomBindings.StructuredClone.registerSharedBufferHooks dupHook adoptSabHook adoptWasmHook adoptWasmModHook
             if JsInterop.isCallable ipcModeFn then
                 let callIpcMode mode =
                     let args = JsInterop.newArray 1
@@ -1642,6 +1706,9 @@ module private DocumentJs =
             | _ ->
                 doc.Resources.VideoSizes.[node.id] <- width, height
                 VmDocument.invalidateVideoLayout doc node
+        if width > 0 || (extendedMedia && (networkState = 1 || networkState = 2)) then
+            for state in controls do
+                if state.Node.id = node.id then state.Time <- currentTime
             let progress = JsInterop.newArray 4
             JsInterop.setIndex progress 0 (JsInterop.ofInt width)
             JsInterop.setIndex progress 1 (JsInterop.ofInt height)
@@ -1654,6 +1721,7 @@ module private DocumentJs =
         networkState = 2 || not paused, frameHandle <> 0
 
     let private pollMedia (doc: VmDocument.Document) =
+        for state in controls do syncControls doc state
         let pending = doc.PendingMedia
         doc.PendingMedia <- []
         for node in pending do
@@ -1696,6 +1764,9 @@ module private DocumentJs =
                     JsInterop.setIndex arguments 0 target
                     JsInterop.setIndex arguments 1 (JsInterop.ofString eventType)
                     JsInterop.setIndex arguments 2 details
+                    if extendedMedia && (eventType = "seeked" || eventType = "error") then
+                        JsInterop.set target "seeking" (JsInterop.ofBoolean false)
+                        if eventType = "error" then forgetControls node.id
                     let result = invoke doc "applyMediaState" arguments
                     terminal <- eventType = "error" || eventType = "ended" || eventType = "emptied"
                     if JsInterop.toBoolean result then
@@ -2003,7 +2074,7 @@ let documentMain (iterations: int) : int64 =
                     doc.ViewHeight <- height
                     doc.LastScale <- scale
                     DocumentJs.setImageViewport doc
-                    DocumentJs.initialize doc
+                    DocumentJs.initialize doc diagnostics
                     output.Byte 0
                     match doc.Refresh with
                     | None -> Browser.VmWire.writeBool output false
