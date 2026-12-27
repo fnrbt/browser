@@ -1,0 +1,44 @@
+3d7a5a5ccb0373abe7072dab20be08072ac99753
+# Area  upstream path  expected number of subtests or rel=match reference
+css css/css-flexbox/auto-height-with-flex.html css/css-flexbox/reference/auto-height-with-flex-ref.html
+css css/css-flexbox/empty-flex-box-and-margin-collapsing.html css/css-flexbox/empty-flex-box-and-margin-collapsing-ref.html
+css css/css-grid/grid-item-non-auto-height-stretch-001.html css/css-grid/grid-item-non-auto-height-stretch-ref.html
+css css/css-sizing/calc-margins-block.html css/reference/ref-filled-green-100px-square-only.html
+css css/css-sizing/calc-margins-percent-flex.html css/reference/ref-filled-green-100px-square-only.html
+
+dom dom/nodes/Element-childElementCount-dynamic-add.html 1
+dom dom/nodes/Element-hasAttribute.html 2
+dom dom/nodes/Node-childNodes-cache.html 1
+dom dom/nodes/Node-normalize-2.html 2
+dom dom/nodes/ParentNode-querySelector-scope.html 4
+
+events dom/events/Event-defaultPrevented-after-dispatch.html 2
+events dom/events/Event-dispatch-listener-order.window.js 1
+events dom/events/Event-dispatch-order.html 1
+events dom/events/EventTarget-add-remove-listener.any.js 1
+events dom/events/EventTarget-addEventListener.any.js 1
+
+html html/syntax/parsing/adoption_agency_check_the_end_tag_name.html 1
+html html/syntax/parsing/empty-doctype-ids.html 1
+html html/syntax/parsing/Element.getElementsByTagName-foreign-01.html 2
+html html/syntax/parsing/html-integration-point.html 5
+html html/syntax/parsing/misnested-form-in-template.html 1
+html html/syntax/parsing/newline-normalization-cr-then-lf.html 6
+
+fetch fetch/api/basic/header-value-combining.any.js 6
+fetch fetch/api/basic/request-head.any.js 1
+fetch fetch/api/headers/headers-normalize.any.js 3
+fetch fetch/api/request/forbidden-method.any.js 6
+fetch fetch/api/response/json.any.js 2
+fetch fetch/api/response/response-headers-guard.any.js 1
+fetch fetch/api/response/response-static-error.any.js 2
+
+resource resources/testharness.js
+resource fetch/api/resources/data.json
+resource xhr/resources/utf16-bom.json
+resource xhr/resources/header-content-length.asis
+resource xhr/resources/header-content-length-twice.asis
+resource xhr/resources/headers-double-empty.asis
+resource xhr/resources/headers-basic.asis
+resource xhr/resources/headers-some-are-empty.asis
+resource xhr/resources/headers-www-authenticate.asis

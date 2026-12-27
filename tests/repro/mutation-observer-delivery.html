@@ -1,0 +1,94 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MutationObserver pending</title>
+<body>
+<script>
+(function () {
+  var failures = [];
+  function check(name, actual, expected) {
+    if (actual !== expected) failures.push(name + ': ' + actual + ' (expected ' + expected + ')');
+  }
+  function element() { return document.createElement('div'); }
+  var root = element(), later = element(), extra = element(), order = [];
+  var a = new MutationObserver(function (records, self) {
+    check('callback receiver', this === a && self === a, true);
+    order.push('a');
+    later.setAttribute('second', '2');
+    extra.setAttribute('first', '1');
+  });
+  var b = new MutationObserver(function (records) { order.push('b' + records.length); });
+  var c = new MutationObserver(function () { order.push('c'); });
+  a.observe(root, {attributes:true});
+  b.observe(later, {attributes:true});
+  c.observe(extra, {attributes:true});
+  // B is pending before A, but A was created first. C isn't pending until A runs.
+  later.setAttribute('first', '1');
+  root.setAttribute('start', '1');
+  queueMicrotask(function () {
+    order.push('checkpoint');
+    check('snapshot versus live queues', order.join(','), 'a,b2,checkpoint');
+    queueMicrotask(function () {
+      check('reentrant delivery', order.join(','), 'a,b2,checkpoint,c');
+      a.disconnect(); b.disconnect(); c.disconnect();
+      checkOptions();
+      queueMicrotask(checkDetached);
+    });
+  });
+
+  function checkOptions() {
+    var seen = [], node = element();
+    var mo = new MutationObserver(function () { failures.push('drained callback ran'); });
+    mo.observe(node, {
+      get attributeFilter() { seen.push('filter'); return new Set(['data-x']); },
+      get attributeOldValue() { seen.push('old'); return true; },
+      get attributes() { seen.push('attrs'); return undefined; },
+      get characterData() { seen.push('data'); return undefined; },
+      get characterDataOldValue() { seen.push('dataOld'); return false; },
+      get childList() { seen.push('children'); return false; },
+      get subtree() { seen.push('subtree'); return true; }
+    });
+    check('dictionary access', seen.join(','), 'filter,old,attrs,data,dataOld,children,subtree');
+    node.setAttribute('other', 'no');
+    node.setAttribute('data-x', 'old');
+    var error = '';
+    try { mo.observe(node, {attributeFilter:{0:'other', length:1}}); } catch (e) { error = e.name; }
+    check('array-like is not a sequence', error, 'TypeError');
+    node.setAttribute('data-x', 'new');
+    var text = node.appendChild(document.createTextNode('old'));
+    text.data = 'new';
+    var records = mo.takeRecords();
+    check('filtered records', records.length, 3);
+    if (records.length === 3) {
+      check('filter and old value', records[1].attributeName + ':' + records[1].oldValue, 'data-x:old');
+      check('false implies characterData', records[2].type + ':' + records[2].oldValue, 'characterData:null');
+    }
+    mo.disconnect();
+  }
+
+  function checkDetached() {
+    var parent = element(), child = parent.appendChild(element()), leaf = child.appendChild(element());
+    var mo = new MutationObserver(function () { failures.push('stale detached registration'); });
+    var options = {attributes:true, subtree:true};
+    mo.observe(parent, options);
+    parent.removeChild(child);
+    child.removeChild(leaf);
+    leaf.setAttribute('before', '1');
+    check('nested detach before checkpoint', mo.takeRecords().length, 1);
+    mo.observe(parent, options);
+    leaf.setAttribute('after', '2');
+    check('re-observe revokes original source', mo.takeRecords().length, 0);
+    queueMicrotask(function () {
+      // No other pending observers and no childList record to force delivery.
+      var detached = parent.appendChild(element());
+      parent.removeChild(detached);
+      queueMicrotask(function () {
+        detached.setAttribute('too-late', '3');
+        check('transient cleanup without records', mo.takeRecords().length, 0);
+        mo.disconnect();
+        document.title = failures.length ? 'FAIL ' + failures.join(' | ') : 'PASS MutationObserver delivery';
+        console.log(document.title);
+      });
+    });
+  }
+})();
+</script>

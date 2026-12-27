@@ -1,0 +1,123 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Structured clone and message isolation</title>
+<pre id="result">waiting for message delivery</pre>
+<script>
+(function () {
+  'use strict';
+  var failures = 0;
+  function check(ok, label) {
+    if (!ok) ++failures;
+    console.log((ok ? 'PASS ' : 'FAIL ') + label);
+  }
+  function rejects(fn, name, label) {
+    try { fn(); }
+    catch (e) {
+      check(e.name === name && (name !== 'DataCloneError' || (e instanceof DOMException && e.code === 25)), label);
+      return;
+    }
+    check(false, label);
+  }
+  function finish() {
+    var status = failures ? 'FAIL structured clone: ' + failures : 'PASS structured clone and message isolation';
+    document.getElementById('result').textContent = status;
+    console.log(status);
+  }
+  var original = { count: 1 };
+  var sparse = new Array(7);
+  sparse[2] = original;
+  sparse[4] = undefined;
+  sparse.extra = original;
+  var map = new Map(), set = new Set();
+  var source = { original: original, sparse: sparse, map: map, set: set, date: new Date(123456789) };
+  source.self = source;
+  map.set(original, source);
+  set.add(original);
+  set.add(set);
+  var copy = structuredClone(source);
+  source.date.setTime(42);
+  original.count = 2;
+  check(copy !== source && copy.self === copy && copy.original !== original && copy.original.count === 1, 'cycle and independent nested object');
+  check(Array.isArray(copy.sparse) && copy.sparse.length === 7 && !(0 in copy.sparse) && !(6 in copy.sparse) &&
+        4 in copy.sparse && copy.sparse[4] === undefined && copy.sparse[2] === copy.original && copy.sparse.extra === copy.original,
+        'holes, present undefined and extra array property');
+  check(copy.date instanceof Date && copy.date !== source.date && copy.date.getTime() === 123456789, 'date snapshot');
+  check(copy.map instanceof Map && copy.map.get(copy.original) === copy && !copy.map.has(original) &&
+        copy.set instanceof Set && copy.set.has(copy.original) && copy.set.has(copy.set), 'map keys and set identity');
+  var reads = 0;
+  var proto = { inherited: 5 }, special = Object.create(proto);
+  Object.defineProperty(special, 'hidden', { value: 3 });
+  Object.defineProperty(special, '__proto__', { value: original, enumerable: true });
+  Object.defineProperty(special, 'field', { enumerable: true, get: function () { ++reads; return original; } });
+  var plain = structuredClone(special);
+  check(Object.getPrototypeOf(plain) === Object.prototype && plain.__proto__ === plain.field && reads === 1 &&
+        !('hidden' in plain) && !('inherited' in plain), 'own data properties, not prototype mutation');
+  var accessor = {}, protoReads = 0;
+  Object.defineProperty(accessor, '__proto__', { enumerable: true, get: function () { ++protoReads; return 17; } });
+  var fromAccessor = structuredClone(accessor);
+  check(protoReads === 1 && fromAccessor.__proto__ === 17 && Object.getPrototypeOf(fromAccessor) === Object.prototype,
+        'own __proto__ getter becomes a data property');
+  var buffer = new ArrayBuffer(12);
+  var bytes = new Uint8Array(buffer, 2, 6), other = new DataView(buffer, 3, 4);
+  bytes[1] = 37;
+  var views = structuredClone({ bytes: bytes, again: bytes, view: other, backing: buffer });
+  bytes[1] = 88;
+  check(views.bytes !== bytes && views.again === views.bytes && views.backing !== buffer &&
+        views.bytes.buffer === views.backing && views.view.buffer === views.backing && views.bytes.byteOffset === 2 &&
+        views.bytes.length === 6 && views.view.byteLength === 4 && views.view.getUint8(0) === 37, 'aliased views over new backing buffer');
+  var large = new Uint8Array(3075);
+  large[1023] = 45;
+  large[3074] = 79;
+  var largeCopy = structuredClone({ first: large, again: large, tail: 'after bytes' });
+  check(largeCopy.first === largeCopy.again && largeCopy.first !== large && largeCopy.first[1023] === 45 &&
+        largeCopy.first[3074] === 79 && largeCopy.tail === 'after bytes', 'multi-block payload with back-reference');
+  rejects(function () { structuredClone(); }, 'TypeError', 'missing argument');
+  rejects(function () { structuredClone({ nested: [function () {}] }); }, 'DataCloneError', 'nested function');
+  rejects(function () { structuredClone(Symbol('x')); }, 'DataCloneError', 'symbol');
+  rejects(function () { structuredClone(document.body); }, 'DataCloneError', 'DOM node');
+  rejects(function () { structuredClone(Promise.resolve(1)); }, 'DataCloneError', 'promise');
+  rejects(function () { structuredClone(0, {transfer: [bytes]}); }, 'DataCloneError', 'a view is not transferable');
+  rejects(function () { structuredClone(0, {transfer: {}}); }, 'TypeError', 'non-iterable transfer list');
+  rejects(function () { structuredClone(0, {transfer: [buffer, buffer]}); }, 'DataCloneError', 'duplicate transfer');
+  rejects(function () { structuredClone(function () {}, {transfer: [buffer]}); }, 'DataCloneError', 'invalid graph with transfer');
+  check(buffer.byteLength === 12, 'failed transfers preserve source buffer');
+  var moved = structuredClone(bytes, {transfer: [buffer]});
+  check(buffer.byteLength === 0 && moved.buffer.byteLength === 12 && moved[1] === 88, 'successful transfer');
+  rejects(function () { structuredClone(buffer); }, 'DataCloneError', 'detached buffer');
+
+  var channel = new MessageChannel(), posted = { value: original, same: original };
+  posted.self = posted;
+  var deliveries = 0, microtaskRan = false;
+  var timer = setTimeout(function () { check(false, 'message delivery timeout'); finish(); }, 2000);
+  rejects(function () { channel.port1.postMessage({ bad: function () {} }); }, 'DataCloneError', 'postMessage rejects synchronously');
+  channel.port1.postMessage(posted);
+  original.count = 3;
+  channel.port1.postMessage(posted, {transfer: []});
+  original.count = 4;
+  var transfer = new Uint8Array([9, 8, 7]);
+  channel.port1.postMessage(transfer, [transfer.buffer]);
+  check(transfer.buffer.byteLength === 0, 'postMessage detaches before returning');
+  channel.port1.postMessage(undefined);
+  // Enable the receiving queue only after posting every message.
+  channel.port2.onmessage = function (event) {
+    var data = event.data;
+    ++deliveries;
+    if (deliveries <= 2) {
+      check(microtaskRan && data !== posted && data.value !== original && data.self === data && data.same === data.value &&
+            data.value.count === deliveries + 1, 'queued snapshot ' + deliveries);
+      data.value.count = -1;
+      check(original.count === 4, 'receiver cannot mutate sender ' + deliveries);
+    } else if (deliveries === 3) {
+      check(data instanceof Uint8Array && data[1] === 8, 'posted transfer contents');
+    } else {
+      check(data === undefined && deliveries === 4, 'undefined message, no delivery for rejected graph');
+      clearTimeout(timer);
+      channel.port1.close();
+      channel.port2.close();
+      finish();
+    }
+  };
+  check(deliveries === 0, 'delivery is not synchronous');
+  Promise.resolve().then(function () { microtaskRan = true; });
+})();
+</script>

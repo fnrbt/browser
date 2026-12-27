@@ -1,0 +1,25 @@
+<!doctype html>
+<title>Static scroll</title>
+<style>
+  body { margin: 0; font: 16px/28px sans-serif; color: #102030 }
+  .row { height: 80px; padding-left: 32px }
+  strong { display: block }
+  #badge { position: fixed; top: 12px; left: 640px; width: 120px; height: 32px;
+           background: #183659; color: white; text-align: center }
+</style>
+<body>
+<div id="feed"></div>
+<div id="badge">Archive</div>
+<script>
+// Construct once. Scrolling must move the rows but not the fixed badge.
+const feed = document.getElementById('feed');
+for (let i = 0; i < 128; ++i) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.style.backgroundColor = 'rgb(' + (32 + (i * 17) % 192) + ', 180, 224)';
+    row.innerHTML = '<strong>Field report ' + i + '</strong>Notes from station ' +
+        (i % 12) + ' on the coastal monitoring route.';
+    feed.appendChild(row);
+}
+</script>
+</body>

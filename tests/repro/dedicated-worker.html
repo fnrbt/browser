@@ -1,0 +1,93 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WAIT dedicated worker</title>
+<pre id="result">Waiting for dedicated workers</pre>
+<script>
+// Serve tests/repro over HTTP so that the external same-origin worker runs too.
+var pageOnly = 45, failed = false, dataDone = false, blobDone = false, terminated = false;
+var http = location.protocol === 'http:' || location.protocol === 'https:';
+var externalDone = !http;
+function show(text) {
+    console.log(text);
+    document.title = text;
+    document.getElementById('result').textContent = text;
+}
+function fail(reason) {
+    failed = true;
+    show('FAIL dedicated worker: ' + reason);
+}
+function finish() {
+    if (!failed && externalDone && dataDone && blobDone && terminated)
+        show('PASS dedicated worker ' + (http ? 'http blob data' : 'blob data'));
+}
+function check(ok, why) { if (!ok) fail(why); }
+function unexpected(event) { fail(event.type + ': ' + event.message); }
+check(window === globalThis && self === window && window.document === document, 'page window');
+try {
+    new Worker('https://worker.invalid:9443/forbidden.js');
+    fail('cross-origin worker allowed');
+} catch (e) { check(e.name === 'SecurityError', 'cross-origin: ' + e.name); }
+var blobUrl = URL.createObjectURL(new Blob([
+    'onmessage=function(e){ self.pageOnly=77; e.data.x++; postMessage([e.data.x,typeof window,typeof document,self===globalThis]); postMessage(0); };'
+], {type:'text/javascript'}));
+var blobWorker = new Worker(blobUrl);
+URL.revokeObjectURL(blobUrl);
+blobWorker.onmessage = function (e) {
+    check(!blobDone && e instanceof MessageEvent && e.target === blobWorker && this === blobWorker, 'page event target');
+    check(e.data.join(':') === '8:undefined:undefined:true' && pageOnly === 45 && original.x === 11, 'worker isolation');
+    blobDone = true;
+    blobWorker.terminate();
+    blobWorker.terminate();
+    finish();
+};
+blobWorker.onerror = unexpected;
+try { blobWorker.postMessage(function () {}); fail('function cloned'); }
+catch (e) { check(e.name === 'DataCloneError', 'clone: ' + e.name); }
+var original = {x:7};
+blobWorker.postMessage(original);
+original.x = 11;
+var dataWorker = new Worker('data:text/javascript,' + encodeURIComponent(
+    'onmessage=function(e){setTimeout(function(){postMessage(e.data+1);close()},1)};'));
+dataWorker.addEventListener('message', function (e) {
+    check(e.data === 42, 'timer/message');
+    dataDone = true;
+    finish();
+});
+dataWorker.onerror = unexpected;
+dataWorker.postMessage(41);
+var cancel = new Worker('data:text/javascript,postMessage(1)');
+cancel.onmessage = cancel.onerror = function () { fail('event after terminate'); };
+cancel.terminate();
+terminated = true;
+if (http) {
+    var ext = new Worker('./dedicated-worker.js', {name:'isolated'});
+    var item = {x:5}, bytes = new Uint8Array([2, 3]);
+    var graph = {item:item, alias:item, view:bytes};
+    graph.self = graph;
+    var stages = [];
+    ext.addEventListener('message', function (e) {
+        var reply = e.data;
+        if (reply === 'closed') {
+            check(stages.join() === 'message,error', 'message and error order');
+            externalDone = true;
+            finish();
+        } else {
+            check(reply.isolated && typeof workerOnly === 'undefined' && reply.name === 'isolated', 'external isolation');
+            check(reply.alias && reply.original === 5 && item.x === 99 && bytes[0] === 2, 'snapshot');
+            var v = reply.data;
+            check(v.self === v && v.item === v.alias && v.item.x === 6 && v.view instanceof Uint8Array && v.view[0] === 3, 'clone graph');
+            stages.push('message');
+            ext.postMessage('fail');
+        }
+    });
+    ext.onerror = function (event) {
+        event.preventDefault();
+        check(event instanceof ErrorEvent && event.message.indexOf('worker exception') >= 0, 'error event');
+        stages.push('error');
+        ext.postMessage('end');
+    };
+    ext.onmessageerror = unexpected;
+    ext.postMessage(graph);
+    item.x = 99;
+}
+</script>

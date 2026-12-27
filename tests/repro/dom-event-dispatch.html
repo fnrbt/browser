@@ -1,0 +1,82 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Event dispatch pending</title>
+<body>
+<script>
+(function () {
+  var failures = [];
+  function test(name, expected, run) {
+    var actual;
+    try { actual = run(); } catch (e) { actual = 'threw ' + e.name + ': ' + e.message; }
+    if (expected !== actual) failures.push(name + ': ' + actual + ' (expected ' + expected + ')');
+  }
+  test('legacy initialization', 'InvalidStateError,false,true,true,true,true', function () {
+    var target = new EventTarget(), event = document.createEvent('hTmLeVeNtS'), error = '';
+    try { target.dispatchEvent(event); } catch (e) { error = e.name; }
+    event.initEvent('x', false, true);
+    target.addEventListener('x', function (e) { e.initEvent('ignored'); e.preventDefault(); });
+    var result = target.dispatchEvent(event), canceled = event.defaultPrevented && event.type === 'x';
+    event.initEvent('', false, false);
+    return [error, result, canceled, !event.defaultPrevented && event.target === null,
+      target.dispatchEvent(event), target.dispatchEvent(new Event(''))].join();
+  });
+  test('interface whitelist', 'NotSupportedError', function () {
+    try { document.createEvent('PointerEvent'); } catch (e) { return e.name; }
+  });
+  test('legacy custom bubbling', 'true,true,42', function () {
+    var parent = document.createElement('div'), child = parent.appendChild(document.createElement('i'));
+    var event = document.createEvent('CustomEvent'), received;
+    parent.addEventListener('widget', function (e) { received = [e === event, e.target === child, e.detail.id].join(); });
+    event.initCustomEvent('widget', true, false, {id:42});
+    child.dispatchEvent(event);
+    return received;
+  });
+  test('legacy mouse fields', 'true,true,7,10,21,true,false,true,2,true', function () {
+    var el = document.createElement('span'), mouse = document.createEvent('MouseEvents');
+    mouse.initMouseEvent('over', true, true, window, 7, 10, 11, 20, 21, true, false, true, false, 2, el);
+    document.body.addEventListener('over', function () { mouse.initMouseEvent('ignored'); });
+    document.body.dispatchEvent(mouse);
+    return [mouse instanceof MouseEvent, mouse.view === window, mouse.detail, mouse.screenX, mouse.clientY,
+      mouse.getModifierState('Control'), mouse.altKey, mouse.shiftKey, mouse.button, mouse.relatedTarget === el].join();
+  });
+  test('object listener lookup exception', 'caught,after,after,true,true', function () {
+    var target = new EventTarget(), event = new Event('probe'), log = [], sentinel = new Error('getter');
+    function report(e) { if (e.error === sentinel) { e.preventDefault(); log.push('caught'); } }
+    window.addEventListener('error', report);
+    try {
+      target.addEventListener('probe', {get handleEvent() { throw sentinel; }}, {once:true});
+      target.addEventListener('probe', function () { log.push('after'); });
+      target.dispatchEvent(event);
+      target.dispatchEvent(event);
+      log.push(event.currentTarget === null, event.eventPhase === Event.NONE);
+    } finally { window.removeEventListener('error', report); }
+    return log.join();
+  });
+  test('element onerror', 'true,false', function () {
+    var el = document.createElement('img'), error = new ErrorEvent('error', {cancelable:true}), seen;
+    el.onerror = function (e) { seen = arguments.length === 1 && e === error; return false; };
+    var result = el.dispatchEvent(error);
+    return [seen, result].join();
+  });
+  test('iterable abort sources', '1,true,stop', function () {
+    var target = new EventTarget(), a = new AbortController(), b = new AbortController(), count = 0;
+    var signal = AbortSignal.any(new Set([a.signal, b.signal]));
+    target.addEventListener('work', function () { count++; }, {signal:signal});
+    target.dispatchEvent(new Event('work'));
+    b.abort('stop');
+    target.dispatchEvent(new Event('work'));
+    return [count, signal.aborted, signal.reason].join();
+  });
+  test('closed slot above target', 'true,true,false,false,true', function () {
+    var host = document.createElement('div'), shadow = host.attachShadow({mode:'closed'});
+    var slot = shadow.appendChild(document.createElement('slot'));
+    var light = host.appendChild(document.createElement('span')), leaf = light.appendChild(document.createElement('b'));
+    var path;
+    host.addEventListener('path', function (e) { path = e.composedPath(); });
+    leaf.dispatchEvent(new Event('path', {bubbles:true, composed:true}));
+    return [path[0] === leaf, path[1] === light, path.indexOf(slot) >= 0, path.indexOf(shadow) >= 0, path[2] === host].join();
+  });
+  document.title = failures.length ? 'FAIL ' + failures.join(' | ') : 'PASS Event dispatch';
+  console.log(document.title);
+})();
+</script>

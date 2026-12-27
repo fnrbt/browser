@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Grid sizing and subgrid gutters</title>
+<style>
+  body { margin: 24px; color: #162b41; background: #f6f8fb; font: 16px/1.5 sans-serif; }
+  main { width: 600px; margin: 0 auto; }
+  h1 { font-size: 26px; }
+  h2 { font-size: 20px; margin: 36px 0 8px; }
+  button { padding: 8px 14px; border: 1px solid #315375; background: white; color: #163c64; cursor: pointer; }
+  #result { font-weight: bold; color: #163c64; }
+  .frame { display: grid; grid-template-columns: minmax(120px, 1fr) 16px minmax(0, 384px) minmax(0, 1fr);
+           width: 600px; margin: 10px 0; overflow: hidden; background: #dfe7ef; }
+  .frame > div { height: 64px; line-height: 64px; text-align: center; white-space: nowrap; }
+  .frame > .outline { text-align: left; }
+  .compact { width: 496px; }
+  .nav, .heading { background: #234466; color: white; }
+  .article { background: #82dfcf; }
+  .outline { background: #ffd580; }
+  .matrix { display: grid; width: 600px; grid-template-columns: 136px 264px 168px;
+            grid-template-rows: 36px 56px 56px; gap: 10px 16px; margin: 18px 0; }
+  .heading { height: 36px; text-align: center; line-height: 36px; }
+  .band { display: grid; grid-column: 1 / 4; grid-row: 2 / 4;
+          grid-template-columns: subgrid; grid-template-rows: subgrid; }
+  .band > div { background: #c3efe7; text-align: center; line-height: 56px; }
+  .joined { column-gap: 0; }
+  .joined > .name { background: #82dfcf; }
+  .list { display: grid; grid-template-columns: repeat(3, 192px); gap: 12px; }
+  .entry { display: grid; grid-column: 1 / 4; grid-template-columns: subgrid; row-gap: 4px; }
+  .entry > div { height: 46px; line-height: 46px; background: #dfe7ef; text-align: center; }
+  .entry > .detail { background: #fff; }
+  .bars { display: grid; grid-template-rows: 24px minmax(0, 76px) minmax(0, 1fr); height: 140px; margin: 14px 0; }
+  .bars > div { text-align: center; }
+  .bars > .article { line-height: 76px; }
+  .bars > .outline { line-height: 40px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Grid sizing and subgrid gutters</h1>
+  <p id="result">Measuring the grids...</p>
+  <h2>1. Documentation layout</h2>
+  <p>In the compact view the article fills the remaining 360px. Its right edge hides the outline. With more room the article stops at 384px and the outline gets 80px.</p>
+  <button id="resize">Toggle the first layout</button>
+  <div class="frame compact" id="sample"><div class="nav">Contents</div><div></div><div class="article">Article</div><div class="outline">Outline</div></div>
+  <div class="frame" id="wide"><div class="nav">Contents</div><div></div><div class="article">Article</div><div class="outline">Outline</div></div>
+
+  <h2>2. A schedule sharing both axes</h2>
+  <p>The two rows should line up with all three headings. Joining the columns closes the horizontal gaps without changing the outer edges or the 10px row gap.</p>
+  <button id="join">Toggle column gaps</button>
+  <div class="matrix" id="schedule">
+    <div class="heading">Time</div><div class="heading">Workshop</div><div class="heading">Room</div>
+    <div class="band" id="sessions">
+      <div>09:00</div><div class="name" id="first">Page layout</div><div>Studio</div>
+      <div>10:30</div><div class="name">Typography</div><div id="last">Auditorium</div>
+    </div>
+  </div>
+
+  <h2>3. Independent row spacing</h2>
+  <p>Each project shares the parent columns. The 12px vertical gutters should continue through every row, even where a project sets its own 4px row gap.</p>
+  <div class="list" id="projects">
+    <div class="heading">Project</div><div class="heading">Owner</div><div class="heading">Status</div>
+    <div class="entry"><div>Wayfinding</div><div id="owner">Ana</div><div>Review</div>
+      <div class="detail">Maps</div><div class="detail">Leo</div><div class="detail" id="status">Approved</div></div>
+    <div class="entry"><div>Exhibition</div><div>Aki</div><div>Open</div>
+      <div class="detail">Lighting</div><div class="detail">Remy</div><div class="detail">Scheduled</div></div>
+    <div class="entry"><div>Publication</div><div>Mina</div><div>Draft</div>
+      <div class="detail">Proofs</div><div class="detail">Noa</div><div class="detail">Ready</div></div>
+  </div>
+
+  <h2>4. Capped rows</h2>
+  <p>In a 140px panel the middle row stops at its 76px limit. The footer takes the last 40px.</p>
+  <div class="bars" id="panel"><div class="nav">Header</div><div class="article">Main</div><div class="outline">Footer</div></div>
+  <button id="check">Check all grids again</button>
+  <p id="summary"></p>
+</main>
+<script>
+  var compact = true, joined = false;
+  function byId(id) { return document.getElementById(id); }
+  function checkGrids() {
+    var errors = 0;
+    function check(parent, selector, left, top, width, height) {
+      var box = document.querySelector(selector).getBoundingClientRect();
+      var origin = byId(parent).getBoundingClientRect();
+      var x = box.left - origin.left, y = box.top - origin.top;
+      var ok = Math.abs(x - left) < 0.5 && Math.abs(y - top) < 0.5 &&
+               Math.abs(box.width - width) < 0.5 && Math.abs(box.height - height) < 0.5;
+      if (!ok) errors++;
+      console.log((ok ? 'PASS ' : 'FAIL ') + selector + ': ' + [x, y, box.width, box.height].join(','));
+    }
+    check('sample', '#sample .nav', 0, 0, 120, 64);
+    check('sample', '#sample .article', 136, 0, compact ? 360 : 384, 64);
+    check('sample', '#sample .outline', compact ? 496 : 520, 0, compact ? 0 : 80, 64);
+    check('wide', '#wide .article', 136, 0, 384, 64);
+    check('wide', '#wide .outline', 520, 0, 80, 64);
+    check('schedule', '#first', joined ? 144 : 152, 46, joined ? 280 : 264, 56);
+    check('schedule', '#last', joined ? 424 : 432, 112, joined ? 176 : 168, 56);
+    check('projects', '#owner', 204, 48, 192, 46);
+    check('projects', '#status', 408, 98, 192, 46);
+    check('panel', '#panel .article', 0, 24, 600, 76);
+    check('panel', '#panel .outline', 0, 100, 600, 40);
+    var text = errors ? 'FAIL: ' + errors + ' geometry mismatches (see console)' : 'PASS: all grid edges match';
+    byId('result').textContent = text;
+    byId('summary').textContent = text;
+  }
+  byId('resize').addEventListener('click', function () {
+    compact = !compact;
+    byId('sample').setAttribute('class', compact ? 'frame compact' : 'frame');
+    checkGrids();
+  });
+  byId('join').addEventListener('click', function () {
+    joined = !joined;
+    byId('sessions').setAttribute('class', joined ? 'band joined' : 'band');
+    checkGrids();
+  });
+  byId('check').addEventListener('click', checkGrids);
+  checkGrids();
+</script>
+</body>
+</html>

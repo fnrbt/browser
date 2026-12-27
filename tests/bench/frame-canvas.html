@@ -1,0 +1,37 @@
+<!doctype html>
+<title>Canvas pixel upload</title>
+<style>body { margin: 0 } canvas { display: block }</style>
+<canvas id="screen" width="800" height="600"></canvas>
+<script>
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d');
+const width = canvas.width, height = canvas.height, stride = 4 * width;
+const image = ctx.createImageData(width, height);
+// Build a repeating texture once. Each frame copies a different full-size view
+// into the same ImageData and uploads it, without a JS loop per output pixel.
+const texture = new Uint8ClampedArray((height + 256) * stride);
+for (let y = 0; y < 256; ++y) {
+    for (let x = 0; x < width; ++x) {
+        const p = y * stride + 4 * x;
+        texture[p] = (x + y) & 255;
+        texture[p + 1] = x & 255;
+        texture[p + 2] = y;
+        texture[p + 3] = 255;
+    }
+}
+for (let y = 256; y < height + 256; y += 256) {
+    const rows = Math.min(256, height + 256 - y);
+    texture.set(texture.subarray(0, rows * stride), y * stride);
+}
+let phase = 0;
+function draw() {
+    const start = phase * stride;
+    image.data.set(texture.subarray(start, start + height * stride));
+    ctx.putImageData(image, 0, 0);
+    phase = (phase + 7) & 255;
+}
+draw();
+// The replay driver advances the clock 16 ms per turn. Gate rAF so the VM
+// cannot drain multiple generations of the animation in one timer batch.
+setInterval(function () { requestAnimationFrame(draw); }, 16);
+</script>
