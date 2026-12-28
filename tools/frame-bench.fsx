@@ -1,5 +1,5 @@
 // After building app/App.fsproj with its engine image:
-//   tools/heavy.sh -t 120 -m 4 bash tools/frame-bench.sh [all|scroll|jitter|canvas] [samples] &
+//   tools/heavy.sh -t 120 -m 4 bash tools/frame-bench.sh [all|scroll|jitter|canvas|mutations] [samples] &
 // One persistent document worker per workload. Wall time from the document call
 // through a completed CPU raster, not display cadence. No shell/UI, shell viewport
 // culling, vsync or PNG encoding. Replay clock control and checks are outside timing.
@@ -17,10 +17,10 @@ open App.EngineDocumentSession
 open Rbt.Renderer
 
 let cases, count =
-    let usage () = failwith "Usage: bash tools/frame-bench.sh [all|scroll|jitter|canvas] [samples]"
+    let usage () = failwith "Usage: bash tools/frame-bench.sh [all|scroll|jitter|canvas|mutations] [samples]"
     let names = function
-        | "all" -> [ "scroll"; "jitter"; "canvas" ]
-        | ("scroll" | "jitter" | "canvas") as name -> [ name ]
+        | "all" -> [ "scroll"; "jitter"; "canvas"; "mutations" ]
+        | ("scroll" | "jitter" | "canvas" | "mutations") as name -> [ name ]
         | _ -> usage ()
     match Array.tail (Environment.GetCommandLineArgs()) with
     | [||] -> names "all", 240
@@ -125,4 +125,67 @@ let run name =
     report name "document" document
     report name "translate_raster" paint
 
-for name in cases do run name
+// Keep the document and caches alive. Time the frame after the JS mutation,
+// excluding evaluation and a small fingerprint of the affected row.
+let runMutations () =
+    let html =
+        """<!doctype html><style>body{margin:0;font:16px/24px sans-serif}
+           div{height:32px;background:#ccaabb}div:nth-child(even){background:#22aabb}
+           div.hot{background:#441122}span{display:inline-block;width:12px;height:8px;background:#123456}
+           </style><body><div>item</div><div>item</div><div id="target">before</div>"""
+        + String.replicate 1021 "<div>item</div>"
+        + """<script>var el=document.getElementById('target'),toggle=false;</script>"""
+    let clock = App.EngineVmInputs.ReplayInputs(0L, Seq.empty)
+    let w, h = float width, float height
+    use doc = Session.StartAsync("https://bench.invalid/mutations", html, w, h, 1., inputs = clock) |> wait
+    let tick () = doc.FrameAsync(w, h, 1., 0., 0.) |> wait
+    let mutable first = tick ()
+    let loading = Stopwatch.StartNew()
+    while not first.Ready && loading.Elapsed.TotalSeconds < 10. do
+        first <- doc.PumpFrameAsync(w, h, 1., 0., 0.) |> wait
+    if not first.Ready then failwithf "mutations not ready: %A" doc.ConsoleDiagnostics
+    let raster = Raster.create()
+    let mutable cached = Browser.RenderService.translateScrollable 1.0 first.Ops
+    let fingerprint (fb: Framebuffer) =
+        let mutable hash = 2166136261u
+        for y = 64 to 95 do
+            for x = 0 to 159 do hash <- (hash ^^^ fb.Px.Span.[y * width + x]) * 16777619u
+        hash
+    for name, change in
+        [ "attribute", "el.setAttribute('data-probe',String(toggle))"
+          "text", "el.firstChild.data=toggle?'change':'before'"
+          "class", "el.className=toggle?'hot':''"
+          "append", "if(el.lastChild!==el.firstChild)el.removeChild(el.lastChild);var s=document.createElement('span');s.style.width=toggle?'12px':'24px';el.appendChild(s)" ] do
+        let js = "toggle=!toggle;" + change + ";'ok'"
+        let document = Array.zeroCreate count
+        let paint = Array.zeroCreate count
+        let mutable reused = 0
+        let mutable previous = 0u
+        for i = 1 to warmup + count do
+            if (doc.EvaluateStringAsync(js) |> wait) <> "ok" then failwithf "%s: mutation failed" name
+            if i = warmup + 1 then App.EngineAttribution.parent.Take() |> ignore
+            let start = Stopwatch.GetTimestamp()
+            let frame = tick ()
+            let received = Stopwatch.GetTimestamp()
+            if not frame.OpsUnchanged then cached <- Browser.RenderService.translateScrollable 1.0 frame.Ops
+            let commands = Browser.RenderService.resolveScroll 0. 0. cached
+            let fb = Scene.render raster width height (Cmd.Clear Color.white :: commands)
+            let finish = Stopwatch.GetTimestamp()
+            let current = fingerprint fb
+            if not frame.Ready || (i > 1 && (current = previous) <> (name = "attribute")) then
+                failwithf "%s frame %d: unexpected visible change or stale row" name i
+            previous <- current
+            if i > warmup then
+                let j = i - warmup - 1
+                document.[j] <- Stopwatch.GetElapsedTime(start, received).TotalMilliseconds
+                paint.[j] <- Stopwatch.GetElapsedTime(received, finish).TotalMilliseconds
+                if frame.OpsUnchanged then reused <- reused + 1
+        let layouts = App.EngineAttribution.parent.Take() |> Array.sumBy (fun b -> if b.Name = "worker.vm.frame.style-layout" then b.Count else 0L)
+        printfn "%s rows=1024 frames_checked=%d display_list_reused=%d style_layout_calls=%d last_row_hash=%08x" name count reused layouts previous
+        report name "document" document
+        report name "translate_raster" paint
+    if not doc.ConsoleDiagnostics.IsEmpty then failwithf "mutations: %A" doc.ConsoleDiagnostics
+    doc.CloseAsync().GetAwaiter().GetResult()
+
+for name in cases do
+    if name = "mutations" then runMutations () else run name

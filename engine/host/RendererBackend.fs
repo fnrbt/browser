@@ -20,17 +20,37 @@ let private sampleCanvas (src: R.Framebuffer) =
         i = size
     if exact src.W && exact src.H then src
     else
-        let xs = Array.init src.W (coordinate src.W)
+        // Usually only one axis misses its centre. Interpolate that pair
+        // directly, retaining the renderer's truncation and channel order.
+        let inline mix (a: uint32) (b: uint32) t =
+            let inline channel x y = byte (float x + (float y - float x) * t)
+            R.Pixel.pack (channel (R.Pixel.b a) (R.Pixel.b b)) (channel (R.Pixel.g a) (R.Pixel.g b))
+                         (channel (R.Pixel.r a) (R.Pixel.r b)) (channel (R.Pixel.a a) (R.Pixel.a b))
+        let columns = ResizeArray<struct (int * float)>()
+        for x = 0 to src.W - 1 do
+            let u = coordinate src.W x
+            if u <> float x then columns.Add(struct (x, u))
         let pixels = System.GC.AllocateUninitializedArray<uint32>(src.W * src.H)
         let original = src.Px.Span
         for y = 0 to src.H - 1 do
             let row = y * src.W
             let v = coordinate src.H y
-            for x = 0 to src.W - 1 do
-                let u = xs.[x]
-                pixels.[row + x] <-
-                    if u = float x && v = float y then original.[row + x]
-                    else Rbt.Renderer.Raster.sampleBilinear src u v
+            if v = float y then
+                original.Slice(row, src.W).CopyTo(System.Span<uint32>(pixels, row, src.W))
+                for struct (x, u) in columns do
+                    let left = int (floor u)
+                    let a = original.[row + max 0 left]
+                    let b = original.[row + min (src.W - 1) (left + 1)]
+                    pixels.[row + x] <- mix a b (u - float left)
+            else
+                let top = int (floor v)
+                let a = max 0 top * src.W
+                let b = min (src.H - 1) (top + 1) * src.W
+                let t = v - float top
+                for x = 0 to src.W - 1 do
+                    pixels.[row + x] <- mix original.[a + x] original.[b + x] t
+                for struct (x, u) in columns do
+                    pixels.[row + x] <- Rbt.Renderer.Raster.sampleBilinear src u v
         R.Framebuffer.ofArray pixels src.W src.H
 
 // CanvasRaster publishes immutable snapshots. Sample lazily, after culling,
