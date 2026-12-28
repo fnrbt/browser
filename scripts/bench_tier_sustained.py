@@ -28,7 +28,7 @@ RESULT = re.compile(r'^batch (\d+) (\d+) (-?\d+)$', re.MULTILINE)
 ENTER = re.compile(r'^\[tier-enter\] (call|backedge) FuncId=(\d+)(?: siteId=(\d+))? ', re.MULTILINE)
 
 
-def source(name, batches, trials=False):
+def workload_source(name):
     if name in ('richards', 'deltablue'):
         octane = BENCH / 'third_party/octane'
         code = read_source(octane / 'base.js') + '\n' + read_source(octane / f'{name}.js')
@@ -64,6 +64,11 @@ function runBatch(iterations) {{
     else:
         code = read_source(BENCH / f'tier_{name}.js')
         finish = ''
+    return code, finish
+
+
+def source(name, batches, trials=False):
+    code, finish = workload_source(name)
     body = f'''
     var startTime = Date.now();
     var answer = runBatch({WORK[name]}, batch);
@@ -120,11 +125,19 @@ def sizes(log):
     return dict(entry_bytes=entries, shared_bytes=shared, emitted_bytes=sum(entries.values()) + shared)
 
 
+def engine(args, path, env):
+    command = [args.app, '--baseline-run', path]
+    if args.worker:
+        env['RBT_RJS_WORKER_PATH'] = str(args.worker)
+        command.append('--rjs-worker')
+    return command
+
+
 def trials(args, name, path, policy):
     env = tier_env(policy, True)
     env['JS_BASELINE_EXEC_TIMEOUT_MS'] = '60000'
     path.write_text(source(name, 0, trials=True))
-    answers, _, _, _, log = execute([args.app, '--baseline-run', path, '--tier-trials'], env, None)
+    answers, _, _, _, log = execute([*engine(args, path, env), '--tier-trials'], env, None)
     windows = re.search(r'^\[tier-window\] (\d+) (\d+) (\d+)$', log, re.MULTILINE)
     rows = re.findall(r'^\[tier-trial\] (\d+) (-?\d+) (\d+) (\d+) (true|false)$', log, re.MULTILINE)
     if not windows or len(answers) != 22 + 10 * len(rows):
@@ -146,7 +159,7 @@ def measure(args, name, path):
     def run(policy, trace):
         env = tier_env(policy, trace)
         env['JS_BASELINE_EXEC_TIMEOUT_MS'] = '60000'
-        return execute([args.app, '--baseline-run', path], env, batches, oracle)
+        return execute(engine(args, path, env), env, batches, oracle)
 
     samples = {policy: [] for policy in args.policies}
     for turn in range(args.rounds):
@@ -168,7 +181,7 @@ def measure(args, name, path):
             for kind, threshold in zip(('call', 'backedge'), POLICIES[policy]):
                 if threshold == 0 and (f'[tier-up] {kind} ' in log or any(e[0] == kind for e in entries)):
                     raise SystemExit(f'{name}: disabled {kind} tier active under {policy}')
-            emit('trace', name, policy, **sizes(log),
+            emit('trace', name, policy, **sizes(log), compiles=log.count('[tier-compile]'),
                  call_published=log.count('[tier-up] call '),
                  osr_published=log.count('[tier-up] backedge '),
                  call_entered=[int(fn) for kind, fn, _ in entries if kind == 'call'],
@@ -179,6 +192,8 @@ def measure(args, name, path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app', type=Path, required=True)
+    parser.add_argument('--worker', type=lambda p: Path(p).resolve(strict=True),
+                        help='compile the workload through this RJS worker instead of in-process')
     parser.add_argument('--rounds', type=int, default=2)
     parser.add_argument('--policies', nargs='+', choices=list(POLICIES), default=list(POLICIES))
     parser.add_argument('--workloads', nargs='+', choices=list(WORK), default=list(WORK))

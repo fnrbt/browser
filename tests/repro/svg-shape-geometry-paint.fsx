@@ -1,5 +1,6 @@
 // After building app/App.fsproj: tools/heavy.sh -t 60 -m 2 dotnet fsi tests/repro/svg-shape-geometry-paint.fsx
 #I "../../app/bin/Debug/net10.0"
+#r "Rbt.Html.Engine.dll"
 #r "Engine.dll"
 open Browser
 open Browser.MutableDom
@@ -9,7 +10,7 @@ let host : VmDocument.Host =
       Fetch = fun _ -> Error "offline"
       FetchSheets = ignore
       FetchScript = fun _ -> Ok None
-      FontFace = fun _ -> None }
+      FontFace = fun _ -> VmDocument.FontFailed }
 let pageWith host css body =
     let html = "<!doctype html><style>*{margin:0;padding:0}svg{display:block}" + css + "</style>" + body
     let doc = VmDocument.create host "https://example.test/" html |> Result.defaultWith failwith
@@ -58,6 +59,13 @@ let nested,_ = page "svg{margin-left:12px}" """<svg id="v" width="120" height="8
 check "group transform + viewport origin" (42.,20.,40.,40.) (VmDocument.layoutNode nested (node nested "front"))
 hit nested 62. 40. "front"
 hit nested 43. 21. "back"
+
+let overflow,_ = page "#inner{overflow:visible}" """<svg id="outer" width="100" height="60"><svg id="inner" x="10" width="20" height="20" viewBox="0 0 10 10"><rect id="wide" x="5" width="15" height="10"/></svg><svg x="10" y="30" width="20" height="20" viewBox="0 0 10 10"><rect id="clipped" x="5" width="15" height="10"/></svg></svg>"""
+hit overflow 42. 10. "wide"
+hit overflow 42. 40. "outer"
+hit overflow 25. 40. "clipped"
+setAttribute (node overflow "inner") "style" "overflow:hidden"
+hit overflow 42. 10. "outer"
 
 let rotated,_ = page "" """<svg id="v" width="100" height="100"><g transform="translate(50 50)"><circle id="r" r="10" transform="rotate(45)"/></g></svg>"""
 let rx,ry,rw,rh = VmDocument.layoutNode rotated (node rotated "r")

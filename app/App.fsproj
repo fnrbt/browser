@@ -163,6 +163,25 @@
   <Target Name="AppReadyToRun" AfterTargets="CopyFilesToOutputDirectory" DependsOnTargets="AppReadyToRunCompile" Condition="'$(AppReadyToRun)' == 'true'">
     <Copy SourceFiles="@(AppReadyToRunInput->'$(IntermediateOutputPath)readytorun/%(Filename)%(Extension)')" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
   </Target>
+  <!-- Build the Linux page compiler from the same checkout as the host.
+       Only the NativeAOT executable ships; its debug files stay in obj. -->
+  <PropertyGroup Condition="'$(PublishRjsWorker)' == 'true'">
+    <DefineConstants>$(DefineConstants);PUBLISH_RJS_WORKER</DefineConstants>
+    <RjsWorkerProject>$(RbtCompilerDir)/js/CompilerWorker/Js.CompilerWorker.fsproj</RjsWorkerProject>
+    <RjsWorkerOutput>$(MSBuildProjectDirectory)/obj/$(Configuration)/rjs-worker/</RjsWorkerOutput>
+    <RjsCompilerOption Condition="Exists('/usr/bin/gcc') And !Exists('/usr/bin/clang')">-p:CppCompilerAndLinker=gcc</RjsCompilerOption>
+  </PropertyGroup>
+  <Target Name="PublishRjsWorker" AfterTargets="Build"
+          Condition="'$(PublishRjsWorker)' == 'true' And '$(DesignTimeBuild)' != 'true'">
+    <Error Condition="'$(RbtCompilerDir)' == '' Or !Exists('$(RjsWorkerProject)')"
+           Text="Set RbtCompilerDir to the compiler checkout to publish Js.CompilerWorker." />
+    <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; publish &quot;$(RjsWorkerProject)&quot; -c Release -r $(NETCoreSdkRuntimeIdentifier) -p:PublishAot=true $(RjsCompilerOption) -o &quot;$(RjsWorkerOutput)&quot;" />
+    <Copy SourceFiles="$(RjsWorkerOutput)Js.CompilerWorker" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <ItemGroup>
+      <FileWrites Include="$(OutDir)Js.CompilerWorker" />
+      <ResolvedFileToPublish Include="$(OutDir)Js.CompilerWorker" RelativePath="Js.CompilerWorker" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
   <!-- The runtime snapshot ships next to the binaries: the JS runtime and the browser's
        QuoteLang installers, compiled here so a first launch compiles nothing
        (docs/ARCHITECTURE-BOUNDARY.md). It is keyed on the build's assemblies

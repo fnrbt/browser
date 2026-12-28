@@ -3759,7 +3759,12 @@ let run (argv: string array) longWasmTest coldWasm =
 
     // Run JS file with baseline JIT: --baseline-run <file.js>
     elif argv.Length > 1 && argv.[0] = "--baseline-run" then
-        Js.Program.main argv
+        if Array.contains "--rjs-worker" argv then
+            let compile _ source =
+                let entry = App.RjsSharedHost.compilePageSource source
+                System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(entry)
+            Js.Program.runWithScriptCompiler compile argv
+        else Js.Program.main argv
 
     // Run Baseline V4 level sweep.
     elif argv.Length > 0 && argv.[0] = "--baseline-v4-sweep" then

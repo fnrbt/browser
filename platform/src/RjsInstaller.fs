@@ -106,6 +106,11 @@ type RjsSession = {
     Seed: RjsCompileRequest
     Ops: RjsHostOps
     mutable FirstCompile: bool
+    /// Only persistent, single-document transports can retain a seed.
+    mutable SentNames: int option
+    mutable TierHelpers: RjsWordCacheEntry[]
+    /// Hosts with native callbacks arm probes only after all guest writes.
+    mutable AfterInstall: (RjsCompileResponse -> unit) option
     mutable CodeVaCursor: int64
     mutable DataVaCursor: int64
     mutable PermFreeCursor: int
@@ -128,6 +133,9 @@ let createSession (seed: RjsCompileRequest) (ops: RjsHostOps) : RjsSession =
     { Seed = seed
       Ops = ops
       FirstCompile = true
+      SentNames = None
+      TierHelpers = Array.empty
+      AfterInstall = None
       CodeVaCursor = seed.CodeVaCursor
       DataVaCursor = seed.DataVaCursor
       PermFreeCursor = seed.PermFreeCursor
@@ -224,7 +232,14 @@ let installResponse (sess: RjsSession) (resp: RjsCompileResponse) : Result<int64
                 errMsg <- e
             | Ok installedVa ->
                 let cnt = rdGuestI64 ops codeRegistryBaseVa
-                if cnt >= 0L && cnt < maxCodeRegistryEntries then
+                // A host owning the executable segment may have published
+                // the interval itself while installing the bytes.
+                let last = codeRegistrySlotsVa + (cnt - 1L) * 16L
+                let registered =
+                    cnt > 0L && cnt <= maxCodeRegistryEntries &&
+                    rdGuestI64 ops last <= installedVa &&
+                    rdGuestI64 ops (last + 8L) >= installedVa + int64 codeLen
+                if not registered && cnt >= 0L && cnt < maxCodeRegistryEntries then
                     let slotVa = codeRegistrySlotsVa + cnt * 16L
                     wrGuestI64 ops slotVa installedVa |> ignore
                     wrGuestI64 ops (slotVa + 8L) (installedVa + int64 codeLen) |> ignore
@@ -342,8 +357,9 @@ let installResponse (sess: RjsSession) (resp: RjsCompileResponse) : Result<int64
                 for k = 0 to sh.PropCount - 1 do
                     if first + k < resp.ShapeProps.Length && resp.ShapeProps.[first + k].NameHash = protoPropHash then
                         flags <- flags ||| 0x800
-                let rawSize = 16 + sh.SlotCount * 8
-                let objSize = (rawSize + 7) &&& (~~~7)
+                // JsObjectHeader is five words aligned to 8 bytes. Properties
+                // live in a separate array regardless of the public slot count.
+                let objSize = 24
                 let mainVa = shapeBase + int64 sh.TableIndex * shapeBlockSize
                 let hdr = Array.zeroCreate<byte> 16
                 writeI32Le hdr 0 sh.PropCount
@@ -377,8 +393,6 @@ let installResponse (sess: RjsSession) (resp: RjsCompileResponse) : Result<int64
                     wrGuestBytes ops (curBlockVa + shapeHeaderSize + int64 slotInBlock * shapeDescSize) d |> ignore
                     slotInBlock <- slotInBlock + 1
                     k <- k + 1
-                if sh.PropCount = 0 then
-                    wrGuestI32 ops (mainVa + 24L) (0 ||| (0x81 <<< 16)) |> ignore
                 if sh.TableIndex + 1 > int maxShape then
                     maxShape <- int64 (sh.TableIndex + 1)
                 i <- i + 1
@@ -395,6 +409,11 @@ let installResponse (sess: RjsSession) (resp: RjsCompileResponse) : Result<int64
             sess.NextIcSlotIndex <- resp.NewNextIcSlotIndex
             sess.NextSymbolId <- resp.NewNextSymbolId
             sess.NextShapeCounter <- resp.NewNextShapeCounter
+            if resp.WordCache.Length > 0 then
+                sess.TierHelpers <- Array.append sess.TierHelpers resp.WordCache
+            match sess.AfterInstall with
+            | Some arm -> arm resp
+            | None -> ()
             ops.Log (
                 "[RJS1] compiled code=" + intToDec codeLen +
                 (if resp.CodeInShm then "B(shm)" else "B") +
@@ -407,7 +426,7 @@ let installResponse (sess: RjsSession) (resp: RjsCompileResponse) : Result<int64
                 " entry=0x" + u64ToHex resp.EntryVa)
             Ok resp.EntryVa
 
-let private compileRequest (sess: RjsSession) (kind: int) (extraFlags: int) (mods: RjsModuleEntry[]) (edges: RjsModuleEdge[]) (entryIdx: int) : Result<int64, string> =
+let makeRequest (sess: RjsSession) (kind: int) (extraFlags: int) (mods: RjsModuleEntry[]) (edges: RjsModuleEdge[]) (entryIdx: int) =
     // The VM allocates between two compiles: every new object layout takes a shape-table
     // entry. A cursor from the seed or from the last response would hand entries that are
     // in use to the worker, and the install would overwrite the shapes of live objects.
@@ -418,7 +437,13 @@ let private compileRequest (sess: RjsSession) (kind: int) (extraFlags: int) (mod
     if liveIcSlots > sess.NextIcSlotIndex then sess.NextIcSlotIndex <- liveIcSlots
     let liveSymbols = int (rdGuestI64 sess.Ops ctxNameTableCountVa)
     if liveSymbols > sess.NextSymbolId then sess.NextSymbolId <- liveSymbols
-    let reqFlags = (if sess.FirstCompile then ReqFlagResetCaches else 0) ||| extraFlags
+    let delta = sess.SentNames.IsSome && not sess.FirstCompile
+    let reqFlags = (if sess.FirstCompile then ReqFlagResetCaches elif delta then ReqFlagSeedDelta else 0) ||| extraFlags
+    let names =
+        if delta then
+            let start = sess.SentNames.Value
+            Array.init (sess.NameSymbols.Count - start) (fun i -> sess.NameSymbols.[start + i])
+        else sess.NameSymbols.ToArray()
     let req : RjsCompileRequest = {
         sess.Seed with
             Kind = kind
@@ -431,17 +456,28 @@ let private compileRequest (sess: RjsSession) (kind: int) (extraFlags: int) (mod
             NextIcSlotIndex = sess.NextIcSlotIndex
             NextSymbolId = sess.NextSymbolId
             NextShapeCounter = sess.NextShapeCounter
-            NameSymbols = sess.NameSymbols.ToArray()
+            NameSymbols = names
+            Builtins = if delta then Array.empty else sess.Seed.Builtins
+            ImportSlots = if delta then Array.empty else sess.Seed.ImportSlots
+            WordCache = if kind = KindTierSite then sess.TierHelpers else sess.Seed.WordCache
             Modules = mods
             Edges = edges
             EntryModuleIndex = entryIdx
     }
+    req
+
+let private compileRequest sess kind extraFlags mods edges entryIdx =
+    let req = makeRequest sess kind extraFlags mods edges entryIdx
     match sess.Ops.ExchangeRequest req with
     | Error e -> Error e
     | Ok resp ->
         sess.FirstCompile <- false
+        if sess.SentNames.IsSome then sess.SentNames <- Some sess.NameSymbols.Count
         installResponse sess resp
 
+/// A lazy body is identified by its already-installed function slot.
+let compileLazyBody sess ftIdx =
+    compileRequest sess KindLazyFunctionBody 0 [||] [||] ftIdx
 let compileClassicScript (sess: RjsSession) (url: string) (srcUtf8: byte[]) : Result<int64, string> =
     let sid = sess.NextSourceId
     recordSourceBase sess sid url

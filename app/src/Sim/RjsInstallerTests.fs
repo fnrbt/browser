@@ -113,4 +113,25 @@ let runAll () : bool =
         run session "globalThis.result = rjsLexical + ',' + (readRjsLexical() + 1);"
         let introduced = session.NextSymbolId - known
         if introduced <> 0 then sprintf "%d names interned again" introduced else result ())
+
+    // Exercise both hot entries and an on-demand child across request boundaries.
+    guarded "deferred closures, method receiver and loop tail" "50005000,501500,7" (fun () ->
+        run session """
+            function rjsSum(n) { var s = 0; while (n > 0) { s = s + n; n = n - 1; } return s; }
+            function rjsStep(n) { return this.offset + n; }
+            function rjsClosure(n) { return function (x) { return n + x; }; }
+            globalThis.holder = {offset: 2, step: rjsStep};
+            globalThis.incRjs = rjsClosure(1);"""
+        run session """
+            var total = 0;
+            for (var j = 0; j < 1000; j++) total += holder.step(j);
+            globalThis.result = [rjsSum(10000), total, incRjs(6)].join();"""
+        if not (Js.Compile.BaselineV4.waitForIdlePageTierCompilerForTesting 10000) then
+            failwith "timed out waiting for page compiler"
+        Js.Compile.BaselineV4.drainCompletedPageTiers ()
+        run session """
+            if (holder.step(5) !== 7 || rjsSum(10000) !== 50005000)
+                globalThis.result = 'bad promoted entry';"""
+        Js.Compile.BaselineV4.reportEnteredPageTiers ()
+        result ())
     ok

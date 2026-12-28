@@ -34,6 +34,12 @@ let KindPageScript = 1
 let KindEsModuleGraph = 2
 [<Literal>]
 let KindLazyFunctionBody = 3
+[<Literal>]
+let KindTierSite = 4
+[<Literal>]
+let ReqFlagTierProbes = 256
+[<Literal>]
+let ReqFlagSeedDelta = 512
 
 // Request flags
 [<Literal>]
@@ -256,6 +262,14 @@ type RjsLazyStubMeta = {
     Name: string
     StubCodeOffset: int
 }
+
+/// RJS1 deferred records with bit 0 set describe tier probes rather than
+/// lazy entry stubs. Only hosts providing the tier callback request them.
+let tierDescriptor (d: RjsLazyStubMeta) =
+    if d.Flags &&& 1 = 0 then None
+    else
+        let loop = if d.Flags &&& 2 <> 0 then Some d.SourceEnd else None
+        Some (d.SourceId, d.SourceStart, d.FtIdx, loop, d.StubCodeOffset, d.Flags &&& 4 <> 0)
 
 type RjsCodeBlockPos = {
     StartVa: int64

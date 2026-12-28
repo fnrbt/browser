@@ -873,9 +873,7 @@ type private CachedResolvedModule = {
 type private PreparedModuleGraph = {
     CacheKey: struct (string * string * string * bool * string) option
     CacheEntry: bool
-    MapText: string
     Modules: Js.Compile.ModuleLoader.ResolvedModule list
-    EntryUrl: string
     EntryBaseUrl: string
     EntrySource: string
 }
@@ -1044,8 +1042,6 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
         (fun source ->
             if App.RjsSharedHost.isEnabled () then
                 App.RjsSharedHost.compilePageSource source
-            elif App.RjsWorkerClient.isEnabled () then
-                App.RjsWorkerClient.compilePageScript jit source
             else
                 Js.Program.compilePageScriptForNativeExecution jit source)
         (fun () -> Js.Program.beginBaselineExecutionTimeout "native-classic-script")
@@ -1251,8 +1247,11 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
         let visited = HashSet<string>(StringComparer.Ordinal)
         let order = ResizeArray<Js.Compile.ModuleLoader.ResolvedModule>()
         let stack = Stack<ModuleTraversalFrame>()
+        let useWorker = App.RjsSharedHost.isEnabled ()
         let tryStub path =
-            if moduleLoadState.EvaluatedModules.Contains path then
+            // The worker reparses the graph and needs the original source and
+            // all its edges. The runtime module cache still owns evaluation.
+            if not useWorker && moduleLoadState.EvaluatedModules.Contains path then
                 match moduleLoadState.EffectiveExports.TryGetValue(struct (path, mapText)) with
                 | true, exportNames -> Some (makeStubModule path exportNames)
                 | false, _ -> None
@@ -1299,7 +1298,7 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
             | false, _ ->
                 let entrySrc = getSource ()
                 let graph = resolveCachedGraph true mapText (resolver mapText) entryUrl baseUrl entrySrc
-                moduleLoadState.PreparedGraphs.Add(token, { CacheKey = Some cacheKey; CacheEntry = true; MapText = mapText; Modules = graph; EntryUrl = entryUrl; EntryBaseUrl = baseUrl; EntrySource = entrySrc })
+                moduleLoadState.PreparedGraphs.Add(token, { CacheKey = Some cacheKey; CacheEntry = true; Modules = graph; EntryBaseUrl = baseUrl; EntrySource = entrySrc })
         | None ->
             let inlineSource = getSource ()
             let cacheKey =
@@ -1313,7 +1312,7 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
                 moduleLoadState.PreparedEntries.Add(token, entry)
             | None ->
                 let graph = resolveCachedGraph false mapText (resolver mapText) url baseUrl inlineSource
-                moduleLoadState.PreparedGraphs.Add(token, { CacheKey = cacheKey; CacheEntry = false; MapText = mapText; Modules = graph; EntryUrl = url; EntryBaseUrl = baseUrl; EntrySource = inlineSource })
+                moduleLoadState.PreparedGraphs.Add(token, { CacheKey = cacheKey; CacheEntry = false; Modules = graph; EntryBaseUrl = baseUrl; EntrySource = inlineSource })
         Some token
     let beginModuleExecution label () =
         let timeoutToken = Js.Program.beginBaselineExecutionTimeout label
@@ -1343,50 +1342,30 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
                 let idxByUrl = Dictionary<string, int>(StringComparer.Ordinal)
                 for i = 0 to lastIdx do
                     idxByUrl.[modsArr.[i].Path] <- i
-                let synthesizeStubSource (m: Js.Compile.ModuleLoader.ResolvedModule) =
-                    let sb = System.Text.StringBuilder()
-                    for KeyValue(extName, _) in m.Exports do
-                        if extName = "default" then sb.AppendLine("export default undefined;") |> ignore
-                        else sb.Append("export const ").Append(extName).AppendLine(" = undefined;") |> ignore
-                    sb.ToString()
-                let modInputs : App.RjsWorkerClient.ModuleInput[] =
-                    modsArr |> Array.mapi (fun i m ->
-                        let baseUrl = if i = lastIdx then p.EntryBaseUrl else m.Path
-                        let src =
-                            if i = lastIdx then p.EntrySource
-                            else
-                                match moduleLoadState.Sources.TryGetValue m.Path with
-                                | true, s -> s
-                                | false, _ ->
-                                    match moduleLoadState.ParsedModules.TryGetValue(struct (m.Path, baseUrl)) with
-                                    | true, tmpl -> tmpl.RawSource
-                                    | false, _ -> synthesizeStubSource m
-                        { Url = m.Path; BaseUrl = baseUrl; Source = src })
-                let resolveSpec = resolver p.MapText
-                let edges = ResizeArray<App.RjsWorkerClient.ModuleEdgeInput>()
+                let edges = ResizeArray<Platform.RjsAbi.RjsModuleEdge>()
                 let seenEdges = HashSet<struct (int * string)>()
-                let addEdge (importerIdx: int) (baseUrl: string) (spec: string) =
-                    if seenEdges.Add(struct (importerIdx, spec)) then
-                        let resolved = resolveSpec baseUrl spec
-                        match idxByUrl.TryGetValue resolved with
-                        | true, targetIdx ->
-                            edges.Add { ImporterIdx = importerIdx; TargetIdx = targetIdx; Specifier = spec }
-                        | false, _ -> ()
-                for i = 0 to lastIdx do
-                    let m = modsArr.[i]
-                    let baseUrl = if i = lastIdx then p.EntryBaseUrl else m.Path
-                    match moduleLoadState.ParsedModules.TryGetValue(struct (m.Path, baseUrl)) with
-                    | true, tmpl ->
-                        for spec, _ in tmpl.Imports do addEdge i baseUrl spec
-                        for spec, _ in tmpl.ReExportFrom do addEdge i baseUrl spec
-                        for spec in tmpl.ReExportStar do addEdge i baseUrl spec
-                    | false, _ -> ()
-                if App.RjsSharedHost.isEnabled () then
-                    App.RjsSharedHost.compilePageModules p.CacheEntry modInputs (edges.ToArray()) lastIdx
-                else
-                    App.RjsWorkerClient.compileModuleGraph jit p.CacheEntry modInputs (edges.ToArray()) lastIdx
+                let modInputs : Platform.RjsAbi.RjsModuleEntry[] =
+                    modsArr |> Array.mapi (fun i m ->
+                        // Pair the original specifiers (including those of an
+                        // uncached inline entry) with the graph's resolved URLs.
+                        // Re-running the resolver would record each import twice.
+                        let edge spec path =
+                            if seenEdges.Add(struct (i, spec)) then
+                                edges.Add { ImporterIdx = i; TargetIdx = idxByUrl.[path]; Specifier = spec }
+                        let named, stars = extractReExports m.Ast
+                        List.iter2 (fun (spec, _) (path, _) -> edge spec path) (extractImports m.Ast) m.Imports
+                        List.iter2 (fun (spec, _) (path, _) -> edge spec path) named m.ReExportFrom
+                        List.iter2 edge stars m.ReExportStar
+                        let source = if i = lastIdx then p.EntrySource else moduleLoadState.Sources.[m.Path]
+                        { Url = m.Path
+                          BaseUrl = if i = lastIdx then p.EntryBaseUrl else m.Path
+                          SourceUtf8 = System.Text.Encoding.UTF8.GetBytes source
+                          SourceId = 0
+                          ShmSourceOffset = 0
+                          ShmSourceLength = 0 })
+                App.RjsSharedHost.compilePageModules p.CacheEntry modInputs (edges.ToArray()) lastIdx
             let entry =
-                if App.RjsWorkerClient.isEnabled () || App.RjsSharedHost.isEnabled () then
+                if App.RjsSharedHost.isEnabled () then
                     compileViaRjsWorker prepared
                 else
                     Js.Program.compileModuleGraphEntryForNativeExecution jit prepared.CacheEntry prepared.Modules
