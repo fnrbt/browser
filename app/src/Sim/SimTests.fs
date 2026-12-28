@@ -1203,6 +1203,28 @@ let private testCssClassSelector () =
         passed, sprintf "orange pixels=%d" count
     )
 
+let private testCascadeUniversalOverrides () =
+    test "Class overrides preserve close lengths and universal importance" (fun () ->
+        let sheet = Browser.CssParser.parse """
+            * { width:8em; color:red !important }
+            .a { width:10.003em; color:blue }
+            .b { color:blue; width:10.06em }
+            .c { color:blue !important; width:10.003em }
+        """
+        let index = Browser.Cascade.indexStylesheet sheet
+        let resolve cls =
+            let element = Browser.Dom.el "div" [("class", cls)] []
+            let values = Browser.Cascade.cascadeIndexedElement Browser.Units.Context.defaults index element None None None []
+            values.["width"], values.["color"]
+        let results = List.map resolve ["a"; "b"; "c"; "b"; "a"]
+        let red = Browser.CssParser.Color (255uy, 0uy, 0uy, 255uy)
+        let blue = Browser.CssParser.Color (0uy, 0uy, 255uy, 255uy)
+        let a = Browser.CssParser.Length (10.003, "em"), red
+        let b = Browser.CssParser.Length (10.06, "em"), red
+        let c = Browser.CssParser.Length (10.003, "em"), blue
+        results = [a; b; c; b; a], sprintf "%A" results
+    )
+
 let private testDescendantVsCompoundSelector () =
     test "Descendant combinator 'li .c a' vs compound 'li.c a'" (fun () ->
         // li .link a → descendant chain: <a> inside <.link> inside <li>
@@ -15400,6 +15422,7 @@ let runAll () =
     testFlexBaselineAlignment()
     testInlineBlockLayout()
     testCssClassSelector()
+    testCascadeUniversalOverrides()
     testDescendantVsCompoundSelector()
     testStructuralLeftSiblingCombinators()
     testFunctionalPseudoComplexSelectors()
