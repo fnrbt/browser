@@ -21,6 +21,8 @@ module Heap = Js.QuoteLang.JsHeap
 module Protocol = App.EngineNativeProtocol
 
 let private maxBytes = 4 * 1024 * 1024
+// MessagePort destination + transfer count precede the clone payload.
+let private maxMessageBytes = maxBytes + 8
 let private maxWorkerFetchBytes = 12 * 1024 * 1024
 let private maxQueue = 8 * 1024 * 1024
 let private slots = new SemaphoreSlim(32, 32)
@@ -119,7 +121,9 @@ module SharedFdStaging =
                 clearOutgoingUnsafe ()
                 ipcMode <- true
             | 2 ->
-                ipcMode <- true
+                // Incoming handles are indexed by the received fd array.
+                // A local clone in the handler must not stage outgoing fds.
+                ipcMode <- false
             | _ ->
                 ipcMode <- false
                 clearIncomingUnsafe ())
@@ -327,7 +331,7 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
         else
             let accepted =
                 lock gate (fun () ->
-                    if box.Ended || not (active.ContainsKey box.Id) || payload.Length < 1 || payload.Length > maxBytes + 1
+                    if box.Ended || not (active.ContainsKey box.Id) || payload.Length < 1 || payload.Length > maxMessageBytes + 1
                        || events.Count >= 64 || payload.Length > maxQueue - receivedBytes then false
                     else
                         match payload.[0] with
@@ -372,8 +376,12 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
                         if body.Length > 0 then Buffer.BlockCopy(body, 0, full, 1, body.Length)
                         let accepted =
                             lock gate (fun () ->
-                                if box.Ended || not (active.ContainsKey box.Id) || full.Length > maxBytes + 1
-                                   || events.Count >= 64 || full.Length > maxQueue - receivedBytes then false
+                                // A ring write has already succeeded. Apply backpressure
+                                // rather than dropping an accepted message or port credit.
+                                while active.ContainsKey box.Id && full.Length <= maxMessageBytes + 1 &&
+                                      (events.Count >= 64 || full.Length > maxQueue - receivedBytes) do
+                                    Monitor.Wait gate |> ignore
+                                if not (active.ContainsKey box.Id) || full.Length > maxMessageBytes + 1 then false
                                 else
                                     enqueue box.Id full fds
                                     true)
@@ -530,6 +538,7 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
         | false, _ -> ()
         | true, box ->
             active.Remove id |> ignore
+            Monitor.PulseAll gate
             clear box
             for _ in 1 .. events.Count do
                 let source, payload, fds = events.Dequeue()
@@ -544,9 +553,9 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
     member _.HasEvents = lock gate (fun () -> events.Count > 0 || remoteWakePending)
 
     member _.Query(r: W.Reader, w: W.Writer) =
-        let rest () =
+        let rest limit =
             let n = r.Remaining ()
-            if n > maxBytes then invalidOp "Worker data exceeds limit"
+            if n > limit then invalidOp "Worker data exceeds limit"
             W.readBytes r n
         match r.Byte () with
         | 1 ->
@@ -558,7 +567,7 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
                 if W.readBool r then
                     let mime = W.readString r
                     if mime.Length > 65536 then invalidOp "Worker MIME type too large"
-                    Some (mime, rest ())
+                    Some (mime, rest maxBytes)
                 else None
             Protocol.finish r
             let id = create url name isModule blob
@@ -566,7 +575,7 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
             W.writeInt w id
         | 2 ->
             let id = W.readInt r
-            let bytes = rest ()
+            let bytes = rest maxMessageBytes
             let outFds = SharedFdStaging.takeOutgoingFds ()
             try
                 let directChannel =
@@ -603,6 +612,7 @@ type Session(owner: string, inputs: App.EngineVmInputs.ReplayInputs option, noti
                 else
                     let id, payload, fds = events.Dequeue()
                     receivedBytes <- receivedBytes - payload.Length
+                    Monitor.PulseAll gate
                     if payload.[0] = 3uy then active.Remove id |> ignore
                     Some (id, payload, fds))
             w.Byte 9
@@ -761,7 +771,7 @@ let run (endpoint: string) (session: string) =
                 | 1L when incoming.Count > 0 ->
                     pin incoming.Array (fun p ->
                         int64 (App.BrowserWasm.copyNativeToTypedArray (int32 view) (p + nativeint incoming.Offset) incoming.Count))
-                | 2L when not closed && count > 0L && count <= int64 maxBytes + 1L ->
+                | 2L when not closed && count > 0L && count <= int64 maxMessageBytes + 1L ->
                     let bytes = Array.zeroCreate<byte> (int count)
                     let copied = pin bytes (fun p -> App.BrowserWasm.copyTypedArrayToNative (int32 view) p bytes.Length)
                     if copied = bytes.Length then publish bytes else 0L

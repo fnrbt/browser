@@ -18,6 +18,7 @@ module Wire = Browser.VmWire
 module I = Browser.IdbWire
 module L = Storage.IdbLog
 module K = Storage.StorageKey
+module Tree = Storage.BPlusTree
 module Web = Storage.WebStorage
 
 /// A DOMException the reply carries: name and message.
@@ -64,13 +65,14 @@ let private ofKeyPathSpec (path: L.KeyPathSpec) =
 
 // ---- sessions, connections, transactions ---------------------------------------------------------------
 
-type private Connection = { Id: int; Origin: string; Name: string }
+type private Connection = { Id: int; Origin: string; Name: string; mutable Version: int64 }
 
 type private Transaction = {
     Id: int
     Connection: Connection
     Mode: int
     Scope: Set<string>
+    Original: L.DbState
     /// The snapshot with the transaction's writes applied.
     mutable State: L.DbState
     /// Its writes, newest first.
@@ -239,14 +241,48 @@ let private write (tx: Transaction) (op: L.Op) =
     tx.State <- L.apply tx.State op
     tx.Ops <- op :: tx.Ops
 
-/// The records of a store in a range, in the direction (DirNext ascending).
-let private records (s: L.StoreState) (range: K.KeyRange) (direction: int) : (K.DbKey * byte[]) seq =
-    if direction = I.DirPrev then
-        Storage.BPlusTree.rangeReverse None None s.Records |> Seq.filter (fun (k, _) -> K.contains range k)
-    else
-        Storage.BPlusTree.toSeq s.Records
-        |> Seq.skipWhile (fun (k, _) -> not (K.isAboveLower range k))
-        |> Seq.takeWhile (fun (k, _) -> K.contains range k)
+let private readCount (r: Wire.Reader) =
+    let count = Wire.readInt r
+    if count < 0 || count > r.Remaining() then failwith "Invalid IndexedDB count"
+    count
+
+let private readKeys r = [ for _ in 1 .. readCount r -> toDbKey (I.readKey r) ]
+
+let private index (s: L.StoreState) name =
+    match Map.tryFind name s.Indexes with
+    | Some i -> i
+    | None -> fail "NotFoundError" "The specified index was not found."
+
+/// Seek to the cursor's starting key, clipping at both range endpoints.
+let private seek range reverse start tree =
+    let lo, hi = L.bounds range
+    let clip bound =
+        match bound, start with
+        | Some b, Some k ->
+            let c = K.compare k b
+            if (if reverse then c < 0 else c > 0) then start else bound
+        | None, _ -> start
+        | _ -> bound
+    let rows =
+        if reverse then Tree.rangeReverse lo (clip hi) tree
+        else Tree.range (clip lo) hi tree
+    rows |> Seq.filter (fun (k, _) -> K.contains range k)
+
+/// An inclusive seek (continue with a target) or exclusive seek (next/advance).
+/// Both kinds of unique cursor return the lowest primary key in each group.
+let private indexRows (idx: L.IndexState) range reverse unique start (primary: K.DbKey option) inclusive =
+    seq {
+        for k, group in seek range reverse start idx.Groups do
+            let same = match start with Some key -> K.compare k key = 0 | None -> false
+            if not same || inclusive || (not unique && primary.IsSome) then
+                if unique then
+                    yield k, fst (Seq.head (Tree.toSeq group))
+                else
+                    let from = if same then primary else None
+                    let rows = if reverse then Tree.rangeReverse None from group else Tree.range from None group
+                    for pk, _ in rows do
+                        if inclusive || from.IsNone || K.compare pk from.Value <> 0 then yield k, pk
+    }
 
 /// The largest key the generator can produce (2^53).
 let private maxGeneratedKey = 9007199254740992.0
@@ -260,7 +296,7 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
         let origin = Wire.readString r
         let name = Wire.readString r
         let state = currentState origin name
-        let c = { Id = allocateId (); Origin = origin; Name = name }
+        let c = { Id = allocateId (); Origin = origin; Name = name; Version = state.Version }
         session.Connections.[c.Id] <- c
         ok ()
         Wire.writeInt w c.Id
@@ -268,7 +304,12 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
         let stores = state.Stores |> Map.toList
         Wire.writeInt w stores.Length
         for (_, s) in stores do
-            I.writeSchema w { Name = s.Def.Name; KeyPath = ofKeyPathSpec s.Def.KeyPath; AutoIncrement = s.Def.AutoIncrement }
+            let indexes : I.IndexSchema list =
+                [ for KeyValue (_, idx) in s.Indexes ->
+                    let d = idx.Schema
+                    { Name = d.Name; KeyPath = ofKeyPathSpec d.KeyPath; MultiEntry = d.MultiEntry; Unique = d.Unique } ]
+            I.writeSchema w { Name = s.Def.Name; KeyPath = ofKeyPathSpec s.Def.KeyPath
+                              AutoIncrement = s.Def.AutoIncrement; Indexes = indexes }
     | op when op = I.OpDeleteDatabase ->
         let origin = Wire.readString r
         let name = Wire.readString r
@@ -301,7 +342,8 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
             for name in scope do
                 if not (state.Stores.ContainsKey name) then
                     fail "NotFoundError" ("No object store named '" + name + "'.")
-        let tx = { Id = allocateId (); Connection = c; Mode = mode; Scope = scope; State = state; Ops = [] }
+        if c.Version <> state.Version then fail "AbortError" "The database version changed."
+        let tx = { Id = allocateId (); Connection = c; Mode = mode; Scope = scope; Original = state; State = state; Ops = [] }
         if mode = I.ModeVersionChange then
             if newVersion < 1.0 || newVersion <= float state.Version then
                 fail "VersionError" "The requested version is less than the existing version."
@@ -318,8 +360,17 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
             match db with
             | None -> fail "AbortError" "The database was deleted."
             | Some db ->
-                try L.commit db (List.rev tx.Ops)
+                // Backfill was computed over the upgrade snapshot. It cannot be
+                // rebased over another document's commits like ordinary writes.
+                let current = L.state db
+                if current.Version <> tx.Original.Version ||
+                   (tx.Mode = I.ModeVersionChange && not (obj.ReferenceEquals(current, tx.Original))) then
+                    fail "AbortError" "The database changed during the transaction."
+                try
+                    L.commit db (List.rev tx.Ops)
+                    c.Version <- tx.State.Version
                 with
+                | L.ConstraintError message -> fail "ConstraintError" message
                 | :? IO.IOException as ex -> fail "UnknownError" ("Writing the database failed: " + ex.Message)
                 | ex -> fail "AbortError" ("The transaction conflicts with the database: " + ex.Message)
         ok ()
@@ -343,6 +394,26 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
         store tx name |> ignore
         write tx (L.DeleteStore name)
         ok ()
+    | op when op = I.OpCreateIndex ->
+        let tx = transaction session (Wire.readInt r)
+        requireVersionChange tx
+        let name = Wire.readString r
+        store tx name |> ignore
+        let schema = I.readIndex r
+        let def : L.IndexDef =
+            { Name = schema.Name; KeyPath = toKeyPathSpec schema.KeyPath
+              MultiEntry = schema.MultiEntry; Unique = schema.Unique }
+        let rows = [ for _ in 1 .. readCount r -> toDbKey (I.readKey r), readKeys r ]
+        write tx (L.CreateIndex (name, def, rows))
+        ok ()
+    | op when op = I.OpDeleteIndex ->
+        let tx = transaction session (Wire.readInt r)
+        requireVersionChange tx
+        let name = Wire.readString r
+        let idx = Wire.readString r
+        index (store tx name) idx |> ignore
+        write tx (L.DeleteIndex (name, idx))
+        ok ()
     | op when op = I.OpGenerateKey ->
         let tx = transaction session (Wire.readInt r)
         requireWrite tx
@@ -351,7 +422,6 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
         if not s.Def.AutoIncrement then fail "DataError" "The object store has no key generator."
         if s.NextKey > maxGeneratedKey then fail "ConstraintError" "The key generator has reached its maximum."
         let key = s.NextKey
-        write tx (L.SetNextKey(name, key + 1.0))
         ok ()
         I.writeKey w (I.KNumber key)
     | op when op = I.OpPut ->
@@ -361,6 +431,7 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
         let key = I.readKeyOption r
         let value = I.readByteArray r
         let noOverwrite = Wire.readBool r
+        let indexes = [ for _ in 1 .. readCount r -> Wire.readString r, readKeys r ] |> Map.ofList
         let s = store tx name
         let key =
             match key with
@@ -368,12 +439,11 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
             | None ->
                 if not s.Def.AutoIncrement then fail "DataError" "No key was given and the object store has no key generator."
                 if s.NextKey > maxGeneratedKey then fail "ConstraintError" "The key generator has reached its maximum."
-                let generated = s.NextKey
-                write tx (L.SetNextKey(name, generated + 1.0))
-                K.NumberKey generated
+                K.NumberKey s.NextKey
         if noOverwrite && (Storage.BPlusTree.tryFind key s.Records).IsSome then
             fail "ConstraintError" "A record with the key already exists."
-        write tx (L.Put(name, key, value))
+        if indexes.IsEmpty then write tx (L.Put(name, key, value))
+        else write tx (L.PutIndexed(name, key, value, indexes))
         ok ()
         I.writeKey w (ofDbKey key)
     | op when op = I.OpGetAll ->
@@ -382,7 +452,7 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
         let range = toKeyRange (I.readRange r)
         let count = Wire.readInt r
         let what = r.Byte()
-        let found = records s range I.DirNext
+        let found = seek range false None s.Records
         let found = if count > 0 then Seq.truncate count found else found
         let found = List.ofSeq found
         ok ()
@@ -395,7 +465,7 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
         let s = store tx (Wire.readString r)
         let range = toKeyRange (I.readRange r)
         ok ()
-        Wire.writeInt w (Seq.length (records s range I.DirNext))
+        Wire.writeInt w (Seq.length (seek range false None s.Records))
     | op when op = I.OpDelete ->
         let tx = transaction session (Wire.readInt r)
         requireWrite tx
@@ -410,30 +480,58 @@ let private handle (session: SessionState) (r: Wire.Reader) (w: Wire.Writer) =
         store tx name |> ignore
         write tx (L.Clear name)
         ok ()
+    | op when op = I.OpIndexQuery ->
+        let tx = transaction session (Wire.readInt r)
+        let s = store tx (Wire.readString r)
+        let idx = index s (Wire.readString r)
+        let range = toKeyRange (I.readRange r)
+        let reverse = r.Byte() = I.DirPrev
+        let unique = Wire.readBool r
+        let count = Wire.readInt r
+        let what = r.Byte()
+        ok ()
+        if what = I.WhatCount then
+            seek range false None idx.Groups
+            |> Seq.sumBy (fun (_, group) -> group.Count)
+            |> Wire.writeInt w
+        else
+            let rows = indexRows idx range reverse unique None None true
+            let rows = if count > 0 then Seq.truncate count rows else rows
+            let keys = rows |> Seq.map snd |> Seq.toArray
+            Wire.writeInt w keys.Length
+            for pk in keys do
+                if what = I.WhatKeys then I.writeKey w (ofDbKey pk)
+                else I.writeByteArray w (Tree.tryFind pk s.Records).Value
     | op when op = I.OpCursor ->
         let tx = transaction session (Wire.readInt r)
         let s = store tx (Wire.readString r)
+        let idx = if Wire.readBool r then Some (index s (Wire.readString r)) else None
         let range = toKeyRange (I.readRange r)
-        let direction = r.Byte()
-        let position = I.readKeyOption r |> Option.map toDbKey
-        let target = I.readKeyOption r |> Option.map toDbKey
-        let forward = direction <> I.DirPrev
-        let past (k: K.DbKey) =
-            (match position with
-             | Some p -> let c = K.compare k p in if forward then c > 0 else c < 0
-             | None -> true)
-            && (match target with
-                | Some t -> let c = K.compare k t in if forward then c >= 0 else c <= 0
-                | None -> true)
-        match records s range direction |> Seq.tryFind (fun (k, _) -> past k) with
-        | Some (k, v) ->
-            ok ()
+        let reverse = r.Byte() = I.DirPrev
+        let unique = Wire.readBool r
+        let keyOnly = Wire.readBool r
+        let steps = Wire.readInt r
+        let readKey () = I.readKeyOption r |> Option.map toDbKey
+        let position = readKey ()
+        let primary = readKey ()
+        let target = readKey ()
+        let targetPrimary = readKey ()
+        let start, pk = if target.IsSome then target, targetPrimary else position, primary
+        let rows =
+            match idx with
+            | Some i -> indexRows i range reverse unique start pk target.IsSome
+            | None ->
+                seek range reverse start s.Records
+                |> Seq.filter (fun (k, _) -> target.IsSome || position.IsNone || K.compare k position.Value <> 0)
+                |> Seq.map (fun (k, _) -> k, k)
+        ok ()
+        match Seq.tryItem (steps - 1) rows with
+        | Some (k, primaryKey) ->
             Wire.writeBool w true
             I.writeKey w (ofDbKey k)
-            I.writeByteArray w v
-        | None ->
-            ok ()
-            Wire.writeBool w false
+            if idx.IsSome then I.writeKey w (ofDbKey primaryKey)
+            if not keyOnly then I.writeByteArray w (Tree.tryFind primaryKey s.Records).Value
+        | None -> Wire.writeBool w false
     | op when op = I.OpDatabases ->
         let origin = Wire.readString r
         let listed = L.list (directory ()) origin
@@ -465,6 +563,7 @@ let execute (owner: obj) (r: Wire.Reader) (write: (Wire.Writer -> unit) -> unit)
                 Ok (reply.ToArray())
             with
             | IdbError(name, message) -> Error (name, message)
+            | L.ConstraintError message -> Error ("ConstraintError", message)
             | :? IO.IOException as ex -> Error ("UnknownError", ex.Message)
             | :? UnauthorizedAccessException as ex -> Error ("UnknownError", ex.Message)
         // The query must be consumed whole even when the request failed part-way through.

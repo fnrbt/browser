@@ -1043,6 +1043,34 @@ let private testIdbLogCompact () =
             IdbLog.close db2
             same && after < before / 10L, sprintf "same=%b before=%d after=%d" same before after))
 
+let private testIdbLogIndexes () =
+    test "IdbLog: ordered indexes survive compaction and reject conflicting commits atomically" (fun () ->
+        withIdbDir (fun dir ->
+            let db = IdbLog.openOrCreate dir "o" "d"
+            let def : IdbLog.IndexDef = { Name = "i"; KeyPath = IdbLog.PathOf "tags"; MultiEntry = true; Unique = true }
+            let key n = NumberKey (float n)
+            let put pk k = IdbLog.PutIndexed ("s", key pk, [| byte pk |], Map.ofList [ "i", [ key k; key k ] ])
+            IdbLog.commit db [ IdbLog.CreateStore (idbStoreDef "s"); IdbLog.CreateIndex ("s", def, []) ]
+            IdbLog.commit db [ for n in 1 .. 200 -> put n (201 - n) ]
+            IdbLog.commit db [ IdbLog.DeleteRange ("s", Bound (key 31, key 100, false, true)); put 101 170 ]
+            IdbLog.compact db
+            IdbLog.close db
+            let reopened = IdbLog.openOrCreate dir "o" "d"
+            let conflict =
+                try
+                    IdbLog.commit reopened [ put 102 201; put 103 170 ]
+                    false
+                with IdbLog.ConstraintError _ -> true
+            let idx = (IdbLog.state reopened).Stores.["s"].Indexes.["i"]
+            let rows =
+                BPlusTree.rangeReverse (Some (key 98)) (Some (key 171)) idx.Groups
+                |> Seq.map (fun (k, group) -> k, fst (Seq.exactlyOne (BPlusTree.toSeq group)))
+                |> Seq.toList
+            IdbLog.close reopened
+            let expected = [ key 171, key 30; key 170, key 101; key 101, key 100; key 99, key 102; key 98, key 103 ]
+            let ok = conflict && idx.Schema = def && idx.Groups.Count = 131 && rows = expected
+            ok, sprintf "conflict=%b rows=%A" conflict rows))
+
 let private testIdbLogFailedCommit () =
     test "IdbLog: failing op leaves state and file unchanged" (fun () ->
         withIdbDir (fun dir ->
@@ -1396,6 +1424,7 @@ let runAll () : bool =
     testIdbLogDeletes()
     testIdbLogAutoIncrement()
     testIdbLogCompact()
+    testIdbLogIndexes()
     testIdbLogFailedCommit()
     testIdbLogListDelete()
     testIdbLogOddNames()

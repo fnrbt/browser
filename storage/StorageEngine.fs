@@ -254,6 +254,8 @@ let private dbToIdbLogState (db: IndexedDb.Database) : IdbLog.DbState =
                     IdbLog.StoreDef.AutoIncrement = st.Def.AutoIncrement
                 }
                 IdbLog.StoreState.Records = st.Tree
+                // The legacy blob adapter persists primary records only, as in loadIdbFromBlob.
+                IdbLog.StoreState.Indexes = Map.empty
                 IdbLog.StoreState.NextKey = st.NextAutoKey
             })
     { IdbLog.DbState.Version = int64 db.Meta.Version; IdbLog.DbState.Stores = stores }

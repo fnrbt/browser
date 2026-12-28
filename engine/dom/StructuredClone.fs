@@ -9,7 +9,7 @@ open Browser.DomBindings.Types
 
 let viewTags =
     [ "Int8Array"; "Uint8Array"; "Uint8ClampedArray"; "Int16Array"; "Uint16Array"; "Int32Array"; "Uint32Array"
-      "Float32Array"; "Float64Array"; "BigInt64Array"; "BigUint64Array"; "DataView" ]
+      "Float16Array"; "Float32Array"; "Float64Array"; "BigInt64Array"; "BigUint64Array"; "DataView" ]
 
 let private errorTags = [ "Error"; "EvalError"; "RangeError"; "ReferenceError"; "SyntaxError"; "TypeError"; "URIError" ]
 
@@ -29,12 +29,16 @@ type private Intrinsics = {
     Values: JsValue
     GetTime: JsValue
     Detached: JsValue
+    Resizable: JsValue
+    MaxByteLength: JsValue
     Transfer: JsValue
     Iterator: JsValue
     ReflectGet: JsValue
 }
 
 let mutable private current: Intrinsics option = None
+let mutable private viewFields: JsValue option = None
+let registerViewFields fn = viewFields <- Some fn
 let private realm () = (world ()).Realm
 let private construct name args = Binding.construct (realm ()) (Map.find name current.Value.Constructors) args
 let private dataCloneError<'T> (what: string) : 'T =
@@ -184,15 +188,21 @@ let rec private serializeInto (w: VmWire.Writer) (memory: JsValue) (count: int r
                                 let bytes = Array.zeroCreate<byte> (JsInterop.arrayLength view)
                                 if bytes.Length > 0 && JsInterop.copyViewToBytes view bytes <> bytes.Length then
                                     dataCloneError<unit> "An unreadable ArrayBuffer"
-                                w.Byte 12
+                                if JsInterop.toBoolean (Binding.callWith runtime.Resizable value []) then
+                                    w.Byte 21
+                                    VmWire.writeFloat w (JsInterop.toNumber (Binding.callWith runtime.MaxByteLength value []))
+                                else w.Byte 12
                                 writeBytes w bytes
                             | t when List.contains t viewTags ->
+                                // Read the slots, not shadowable properties. -1 denotes
+                                // omitted length even at the current end of the buffer.
+                                let fields = Binding.callWith viewFields.Value (JsInterop.undefined ()) [ value; JsInterop.ofBoolean (t = "DataView") ]
+                                if JsInterop.isNullOrUndefined fields then dataCloneError<unit> "An out-of-bounds view"
                                 w.Byte 13
                                 VmWire.writeString w t
-                                serializeInto w memory count transferredPorts allowShared (JsInterop.get value "buffer")
-                                VmWire.writeFloat w (JsInterop.toNumber (JsInterop.get value "byteOffset"))
-                                let length = if t = "DataView" then JsInterop.get value "byteLength" else JsInterop.get value "length"
-                                VmWire.writeFloat w (JsInterop.toNumber length)
+                                serializeInto w memory count transferredPorts allowShared (JsInterop.getIndex fields 0)
+                                VmWire.writeFloat w (JsInterop.toNumber (JsInterop.getIndex fields 1))
+                                VmWire.writeFloat w (JsInterop.toNumber (JsInterop.getIndex fields 2))
                             | ("Map" | "Set") as tag ->
                                 let isMap = tag = "Map"
                                 // Take a snapshot before serializing any keys or values. Getters
@@ -283,9 +293,16 @@ let rec private deserializeFrom (r: VmWire.Reader) (objects: ResizeArray<JsValue
         let source = VmWire.readString r
         let flags = VmWire.readString r
         remember (construct "RegExp" [ JsInterop.ofString source; JsInterop.ofString flags ])
-    | 12 ->
+    | (12 | 21) as tag ->
+        let capacity = if tag = 21 then VmWire.readFloat r else 0.0
         let bytes = readBytes r
-        let view = construct "Uint8Array" [ JsInterop.ofInt bytes.Length ]
+        let size = JsInterop.ofInt bytes.Length
+        let view =
+            if tag = 12 then construct "Uint8Array" [ size ]
+            else
+                let options = JsInterop.newObject ()
+                Binding.defineValue (realm ()) options "maxByteLength" (JsInterop.ofNumber capacity) true true true
+                construct "Uint8Array" [ construct "ArrayBuffer" [ size; options ] ]
         if bytes.Length > 0 && JsInterop.copyBytesToView view bytes <> bytes.Length then
             dataCloneError<unit> "An invalid ArrayBuffer"
         remember (JsInterop.get view "buffer")
@@ -298,7 +315,9 @@ let rec private deserializeFrom (r: VmWire.Reader) (objects: ResizeArray<JsValue
         if objectTag buffer <> "SharedArrayBuffer" then checkBuffer buffer
         let offset = VmWire.readFloat r
         let length = VmWire.readFloat r
-        let view = construct ctor [ buffer; JsInterop.ofNumber offset; JsInterop.ofNumber length ]
+        let view =
+            if length = -1.0 then construct ctor [ buffer; JsInterop.ofNumber offset ]
+            else construct ctor [ buffer; JsInterop.ofNumber offset; JsInterop.ofNumber length ]
         objects.[index] <- view
         view
     | 14 ->
@@ -355,8 +374,11 @@ let rec private deserializeFrom (r: VmWire.Reader) (objects: ResizeArray<JsValue
         | None -> dataCloneError<JsValue> "A WebAssembly.Module"
     | _ -> dataCloneError<JsValue> "An invalid value"
 
-let deserializeWithPorts (bytes: byte[]) (receivedPorts: JsValue[]) : JsValue =
-    deserializeFrom (byteReader bytes) (ResizeArray<JsValue>()) receivedPorts
+let readMessage (r: VmWire.Reader) (receivedPorts: JsValue[]) =
+    deserializeFrom r (ResizeArray<JsValue>()) receivedPorts
+
+let private deserializeWithPorts (bytes: byte[]) (receivedPorts: JsValue[]) : JsValue =
+    readMessage (byteReader bytes) receivedPorts
 
 let deserialize (bytes: byte[]) : JsValue = deserializeWithPorts bytes [||]
 
@@ -405,13 +427,7 @@ let private closePort (port: MessagePortState) =
     port.Closed <- true
     port.Peer <- None
     port.Pending <- []
-
-let private closeTransferredPorts (ports: (JsValue * MessagePortState) list) =
-    for _, port in ports do
-        match port.Peer with
-        | Some peer -> peer.Peer <- None
-        | None -> ()
-        closePort port
+    port.Incoming <- []
 
 /// Transfers MessagePorts to fresh instances entangled with the original peers.
 let transferPorts (ports: (JsValue * MessagePortState) list) : JsValue list =
@@ -423,21 +439,26 @@ let transferPorts (ports: (JsValue * MessagePortState) list) : JsValue list =
             peer.Peer <- Some fresh
         | None -> ()
         fresh.Pending <- port.Pending
+        fresh.Incoming <- port.Incoming
         closePort port
         JsInterop.ofShared fresh)
 
-/// A worker message, consumed in the destination realm.
-let serialize (value: JsValue) (options: JsValue) =
-    let buffers, ports = transfers true options
-    let portJs = ports |> List.map fst
-    let bytes = encode false portJs true value
-    validateTransfers buffers ports
-    detachBuffers buffers
-    closeTransferredPorts ports
-    bytes
+/// Encode before detaching; the caller installs the transferred endpoints in
+/// the worker's route table, including those not mentioned by the value.
+let serializeMessage value ports = encode false ports true value
 
-let private cloneWithPorts (allowSequence: bool) (value: JsValue) (options: JsValue) : JsValue * JsValue[] =
+let prepareWorkerMessage (value: JsValue) (options: JsValue) =
+    let buffers, ports = transfers true options
+    let bytes = serializeMessage value (ports |> List.map fst)
+    validateTransfers buffers ports
+    bytes, ports.Length, (fun () ->
+        detachBuffers buffers
+        transferPorts ports)
+
+let private cloneWithPorts (allowSequence: bool) (source: JsValue) (value: JsValue) (options: JsValue) : JsValue * JsValue[] =
     let buffers, ports = transfers allowSequence options
+    if ports |> List.exists (fun (item, _) -> JsInterop.strictEquals item source) then
+        dataCloneError<unit> "The sending MessagePort"
     let portJs = ports |> List.map fst
     let kind = JsInterop.valueKind value
     let bytes = if kind <= 5 || kind = 10 then [||] else encode true portJs true value
@@ -447,18 +468,20 @@ let private cloneWithPorts (allowSequence: bool) (value: JsValue) (options: JsVa
     let result = if kind <= 5 || kind = 10 then value else deserializeWithPorts bytes transferred
     result, transferred
 
-let cloneMessageWithPorts (value: JsValue) (options: JsValue) : JsValue * JsValue[] =
-    cloneWithPorts true value options
+let cloneMessageWithPorts source value options =
+    cloneWithPorts true source value options
 
 let cloneMessage (value: JsValue) (options: JsValue) =
-    cloneWithPorts true value options |> fst
+    cloneWithPorts true (JsInterop.undefined ()) value options |> fst
 
 let install (realm: Binding.Realm) =
     let globalNamed name = JsInterop.get realm.Global name
     let proto name = Binding.prototypeOf realm name
     let methodOf name key = JsInterop.get (proto name) key
-    let descriptor = Binding.callMethod realm.ObjectCtor "getOwnPropertyDescriptor" [ proto "ArrayBuffer"; JsInterop.ofString "detached" ]
-    let names = [ "Map"; "Set"; "BigInt"; "Date"; "RegExp" ] @ viewTags @ errorTags
+    let getter key =
+        let descriptor = Binding.callMethod realm.ObjectCtor "getOwnPropertyDescriptor" [ proto "ArrayBuffer"; JsInterop.ofString key ]
+        JsInterop.get descriptor "get"
+    let names = [ "Map"; "Set"; "BigInt"; "Date"; "RegExp"; "ArrayBuffer" ] @ viewTags @ errorTags
     current <- Some {
         Constructors = names |> List.map (fun name -> name, globalNamed name) |> Map.ofList
         ObjectTag = methodOf "Object" "toString"
@@ -473,10 +496,12 @@ let install (realm: Binding.Realm) =
         SetAdd = methodOf "Set" "add"
         Values = methodOf "Set" "values"
         GetTime = methodOf "Date" "getTime"
-        Detached = JsInterop.get descriptor "get"
+        Detached = getter "detached"
+        Resizable = getter "resizable"
+        MaxByteLength = getter "maxByteLength"
         Transfer = methodOf "ArrayBuffer" "transfer"
         Iterator = JsInterop.get (globalNamed "Symbol") "iterator"
         ReflectGet = JsInterop.get (globalNamed "Reflect") "get" }
     Binding.operation2 realm realm.Global "structuredClone" 1 (fun _ argc value options ->
         Binding.requireArgumentCount "Window" "structuredClone" 1 argc
-        cloneWithPorts false value options |> fst)
+        cloneWithPorts false (JsInterop.undefined ()) value options |> fst)

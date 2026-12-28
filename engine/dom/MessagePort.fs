@@ -31,34 +31,83 @@ let private deliver (port: MessagePortState) (packet: JsValue) =
     e.Trusted <- true
     Events.dispatchWith e (ObjectTarget (portTarget port)) None |> ignore
 
-/// One task per message, in order, while the queue is enabled and the port open.
+/// Two stacks: each packet is consed once and reversed at most once. A
+/// transferred port takes both stacks, not the delivery task of the old owner.
+let private fill (port: MessagePortState) =
+    if port.Pending.IsEmpty && not port.Incoming.IsEmpty then
+        port.Pending <- List.rev port.Incoming
+        port.Incoming <- []
+
+/// A remote consumer has one credit. Keep the packet until it acknowledges
+/// delivery: a transfer back can overtake the in-flight packet.
 let rec private schedule (port: MessagePortState) =
-    if port.Enabled && not port.Scheduled && not port.Pending.IsEmpty then
-        port.Scheduled <- true
-        queueTask (fun () ->
-            port.Scheduled <- false
-            match port.Pending with
-            | data :: rest when port.Enabled && not port.Closed ->
-                port.Pending <- rest
-                deliver port data
-                schedule port
-            | _ -> ())
+    if port.Enabled && not port.Scheduled then
+        fill port
+        match port.Pending with
+        | [] -> ()
+        | packet :: _ ->
+            port.Scheduled <- true
+            match port.Forward with
+            | Some send ->
+                let mutable sent = false
+                try
+                    send packet
+                    sent <- true
+                finally
+                    if not sent then port.Scheduled <- false
+            | None ->
+                queueTask (fun () ->
+                    port.Scheduled <- false
+                    match port.Pending with
+                    | data :: rest when port.Enabled && not port.Closed ->
+                        port.Pending <- rest
+                        deliver port data
+                        schedule port
+                    | _ -> ())
+
+let acknowledge (port: MessagePortState) =
+    match port.Pending with
+    | _ :: rest when port.Scheduled && port.Forward.IsSome ->
+        port.Pending <- rest
+        port.Scheduled <- false
+        schedule port
+    | _ -> ()
+
+let sendPacket (self: MessagePortState) (data: JsValue) (ports: JsValue) =
+    match self.Peer with
+    | Some peer when not self.Closed && not peer.Closed ->
+        let packet = JsInterop.newArray 2
+        JsInterop.setIndex packet 0 data
+        JsInterop.setIndex packet 1 ports
+        peer.Incoming <- packet :: peer.Incoming
+        schedule peer
+    | _ -> ()
+
+/// Both ends of a worker-created channel now live in this document. Return
+/// unacknowledged outgoing packets to the opposite inbox before reconnecting.
+let linkBridges (a: MessagePortState) (b: MessagePortState) =
+    let drain (sender: MessagePortState) (receiver: MessagePortState) =
+        let forward packet = sendPacket receiver (JsInterop.getIndex packet 0) (JsInterop.getIndex packet 1)
+        List.iter forward sender.Pending
+        List.iter forward (List.rev sender.Incoming)
+    drain a b
+    drain b a
+    match a.Peer with
+    | Some peer -> peer.Peer <- b.Peer
+    | None -> ()
+    match b.Peer with
+    | Some peer -> peer.Peer <- a.Peer
+    | None -> ()
 
 /// Clone synchronously, even on a disentangled port. A getter can close either
 /// port, and a cloning error must reach the caller without enqueuing a task.
 let postMessage (self: MessagePortState) (args: JsValue) =
-    let data, ports = StructuredClone.cloneMessageWithPorts (Binding.arg args 0) (Binding.arg args 1)
-    match self.Peer with
-    | Some peer when not self.Closed && not peer.Closed ->
+    let data, ports = StructuredClone.cloneMessageWithPorts (JsInterop.ofShared self) (Binding.arg args 0) (Binding.arg args 1)
+    if self.Peer.IsSome then
         let portArray = JsInterop.newArray ports.Length
         for i in 0 .. ports.Length - 1 do
             JsInterop.setIndex portArray i ports.[i]
-        let packet = JsInterop.newArray 2
-        JsInterop.setIndex packet 0 data
-        JsInterop.setIndex packet 1 portArray
-        peer.Pending <- peer.Pending @ [ packet ]
-        schedule peer
-    | _ -> ()
+        sendPacket self data portArray
     JsInterop.undefined ()
 
 let start (self: MessagePortState) =
@@ -70,10 +119,21 @@ let start (self: MessagePortState) =
 let close (self: MessagePortState) =
     self.Closed <- true
     self.Pending <- []
-    match self.Peer with
-    | Some peer -> peer.Peer <- None
-    | None -> ()
+    self.Incoming <- []
+    self.Enabled <- false
+    self.Forward <- None
+    self.Disconnect <- None
+    let other = self.Peer
     self.Peer <- None
+    match other with
+    | Some peer ->
+        peer.Peer <- None
+        match peer.Disconnect with
+        | Some disconnect ->
+            peer.Disconnect <- None
+            disconnect ()
+        | None -> ()
+    | None -> ()
 
 let get_onmessage (self: MessagePortState) = Events.getHandler (JsInterop.ofShared self) "message"
 

@@ -16,7 +16,11 @@ req.onupgradeneeded = e => {
   log.push('up' + e.oldVersion + '>' + e.newVersion + ':' + (e instanceof IDBVersionChangeEvent));
   const db = req.result;
   db.createObjectStore('kv');
-  db.createObjectStore('items', { keyPath: 'id', autoIncrement: true }).add({ name: 'a' });
+  const items = db.createObjectStore('items', { keyPath: 'id', autoIncrement: true });
+  items.add({ name: 'a', tags: ['x', null, 'x', 'z'] });
+  items.createIndex('names', 'name', { unique: true });
+  items.createIndex('tags', 'tags', { multiEntry: true });
+  items.createIndex('pair', ['name', 'id']);
 };
 req.onsuccess = () => {
   const db = req.result;
@@ -35,7 +39,10 @@ req.onsuccess = () => {
       const t3 = db.transaction(['kv', 'items'], 'readwrite');
       const dup = t3.objectStore('kv').add(1, 'libraryData');
       dup.onerror = e => { log.push('add:' + dup.error.name); e.preventDefault(); };
-      t3.objectStore('items').put({ name: 'b' });
+      const items = t3.objectStore('items');
+      const conflict = items.add({ name: 'a', tags: ['bad'] });
+      conflict.onerror = e => { log.push('unique:' + conflict.error.name); e.preventDefault(); };
+      items.put({ name: 'b', tags: ['x', 'y'] });
       t3.oncomplete = () => {
         const keys = [];
         const cursor = db.transaction('items').objectStore('items').openCursor();
@@ -81,6 +88,85 @@ req.onsuccess = () => {
       v.libraryItems[0].elements[0].type, v.when instanceof Date && v.when.getTime(), v.map.get(1),
       String(ab.result), String(k2.result), keys.result.join('+'), n.result,
       indexedDB.cmp([1, 'a'], [1, 'b']), IDBKeyRange.bound(1, 5, true).includes(1)].join('|');
+  };
+};
+</script>"""
+
+let private indexPage = """<!doctype html><title>waiting</title><script>
+const log = [];
+const fail = why => { document.title = 'fail|' + why; };
+const up = indexedDB.open('library-db', 2);
+up.onsuccess = () => fail('accepted duplicate backfill');
+up.onupgradeneeded = () => {
+  const tx = up.transaction;
+  const s = tx.objectStore('items');
+  s.deleteIndex('names');
+  s.createIndex('uniqueTags', 'tags', { multiEntry: true, unique: true });
+  tx.onabort = () => log.push(tx.error.name);
+};
+up.onerror = () => {
+  log.push(up.error.name);
+  const req = indexedDB.open('library-db');
+  req.onerror = () => fail(req.error.name);
+  req.onsuccess = () => {
+    const db = req.result;
+    const tx = db.transaction('items', 'readwrite');
+    tx.onabort = () => fail(tx.error.name);
+    const s = tx.objectStore('items'), tags = s.index('tags');
+    log.push(db.version, Array.from(s.indexNames).join(','), tags.multiEntry, s.index('names').unique);
+    const pair = s.index('pair').getKey(['b', 2]);
+    const keys = tags.getAllKeys(IDBKeyRange.bound('x', 'z', false, true));
+    const count = tags.count();
+    const first = tags.get('x');
+    const backwards = tags.openKeyCursor(null, 'prevunique');
+    const seen = [];
+    backwards.onsuccess = () => {
+      const c = backwards.result;
+      if (c) {
+        seen.push(c.key + c.primaryKey);
+        c.continue();
+      } else {
+        log.push(pair.result, keys.result.join(','), count.result, first.result.name, seen.join(','));
+        const cursor = tags.openCursor('x');
+        cursor.onsuccess = () => {
+          const c = cursor.result;
+          if (c) {
+            log.push(c.source === tags && c.request === cursor, c.key + c.primaryKey + c.value.name);
+            if (c.primaryKey === 1) {
+              c.update({id: 1, name: 'a', tags: ['a']});
+              c.continuePrimaryKey('x', 2);
+            } else {
+              c.delete();
+              c.continue();
+            }
+          } else {
+            s.add({name: 'b', tags: ['b']});
+            const after = tags.getAllKeys();
+            after.onsuccess = () => log.push(after.result.join(','));
+          }
+        };
+      }
+    };
+    tx.oncomplete = () => {
+      const undo = db.transaction('items', 'readwrite');
+      const t = undo.objectStore('items');
+      t.clear();
+      t.add({ name: 'a' });
+      t.add({ name: 'a' });
+      undo.oncomplete = () => fail('committed conflicting writes');
+      undo.onabort = () => {
+        const again = db.transaction('items').objectStore('items').index('tags').openKeyCursor();
+        again.onsuccess = () => {
+          const c = again.result;
+          if (c && c.key === 'a') c.advance(1);
+          else {
+            log.push(undo.error.name, c && c.key + c.primaryKey);
+            db.close();
+            document.title = log.join('|');
+          }
+        };
+      };
+    };
   };
 };
 </script>"""
@@ -325,7 +411,7 @@ let run () : bool =
             let stored = runPage "https://example.invalid/library/" writePage
             let first =
                 check "write, abort, constraint error, cursor, microtask"
-                    "stored|up0>1:true;add:ConstraintError;1:a:1,2:b:2;micro:1:1" stored
+                    "stored|up0>1:true;add:ConstraintError;unique:ConstraintError;1:a:1,2:b:2;micro:1:1" stored
             // What a browser exit does to the host side: every database file is closed.
             App.IndexedDbHost.useDirectory None
             App.IndexedDbHost.useDirectory (Some dir)
@@ -333,6 +419,10 @@ let run () : bool =
             let second =
                 check "read back after the host reopened its files"
                     "loaded|1|items+kv|rectangle|5|one|undefined|undefined|libraryData|2|-1|false" loaded
+            let indexes =
+                check "durable indexes, unique rollback, ordered cursors and mutations"
+                    "ConstraintError|AbortError|1|names,pair,tags|true|true|2|1,2,2|4|a|z1,y2,x1|true|x1a|true|x2b|1,3|ConstraintError|b3"
+                    (runPage "https://example.invalid/indexes/" indexPage)
             let isolated = runPage "https://other.invalid/" otherOriginPage
             let third = check "another origin sees nothing" "isolated|0|0" isolated
             let ws1 = runPage "https://ws-test.invalid/a" webStoragePage
@@ -343,7 +433,7 @@ let run () : bool =
             let fifth =
                 check "webstorage cross-worker visibility"
                     "ws2|one|1|null" ws2
-            hostOk && first && second && third && fourth && fifth
+            hostOk && first && second && indexes && third && fourth && fifth
         with ex ->
             printfn "FAIL indexeddb: %O" ex
             false

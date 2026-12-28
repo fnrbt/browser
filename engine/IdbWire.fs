@@ -40,11 +40,11 @@ let OpCreateStore = 7
 /// transaction, store name -> Ok.
 [<Literal>]
 let OpDeleteStore = 8
-/// transaction, store, key option, value bytes, noOverwrite -> Ok: the key. With no key the
+/// transaction, store, key option, value bytes, noOverwrite, counted (index name, keys) -> Ok: the key. With no key the
 /// store's key generator gives it (an error when the store has none).
 [<Literal>]
 let OpPut = 9
-/// transaction, store -> Ok: the next key of the store's generator (consumed), for a store with
+/// transaction, store -> Ok: peek at the generator (only consumed on successful put), for a store with
 /// a key path whose value lacks the key: the VM injects it into the value before OpPut.
 [<Literal>]
 let OpGenerateKey = 10
@@ -61,9 +61,9 @@ let OpDelete = 13
 /// transaction, store -> Ok.
 [<Literal>]
 let OpClear = 14
-/// transaction, store, range, direction (DirNext / DirPrev), position key option (exclusive:
-/// the record after it in the direction), target key option (inclusive: the first record at
-/// or past it in the direction) -> Ok: found (bool), then key and value.
+/// transaction, store, optional index, range, direction, unique, keyOnly, steps,
+/// exclusive position (key?, primary?), inclusive target (key?, primary?)
+/// -> Ok: found (bool), then key, primary (index only), value (unless keyOnly).
 [<Literal>]
 let OpCursor = 15
 /// origin -> Ok: count, then name and version per database of the origin.
@@ -87,6 +87,18 @@ let OpStorageLength = 21 // -> count
 let OpStorageKey = 22 // index -> key?
 [<Literal>]
 let OpStorageKeys = 23 // -> count, keys
+
+// 24 is Web Storage sync.
+/// transaction, store, index schema, counted (primary key, index keys) -> Ok.
+[<Literal>]
+let OpCreateIndex = 25
+/// transaction, store, index name -> Ok.
+[<Literal>]
+let OpDeleteIndex = 26
+/// transaction, store, index name, range, direction, unique, count, what
+/// -> Ok: count, then keys or values (nothing for WhatCount).
+[<Literal>]
+let OpIndexQuery = 27
 /// UTF-16 code units per area, including keys.
 [<Literal>]
 let StorageQuota = 5242880
@@ -104,6 +116,8 @@ let WhatKeys = 0
 let WhatValues = 1
 [<Literal>]
 let WhatRecords = 2
+[<Literal>]
+let WhatCount = 3
 
 [<Literal>]
 let DirNext = 0
@@ -277,16 +291,35 @@ let readKeyPath (r: Reader) : KeyPath =
         PathList [ for _ in 1 .. n -> readString r ]
     | _ -> failwith "Invalid IndexedDB key path tag"
 
+type IndexSchema = { Name: string; KeyPath: KeyPath; MultiEntry: bool; Unique: bool }
+
+let writeIndex (w: Writer) (i: IndexSchema) =
+    writeString w i.Name
+    writeKeyPath w i.KeyPath
+    writeBool w i.MultiEntry
+    writeBool w i.Unique
+
+let readIndex (r: Reader) : IndexSchema =
+    let name = readString r
+    let path = readKeyPath r
+    let multi = readBool r
+    let unique = readBool r
+    { Name = name; KeyPath = path; MultiEntry = multi; Unique = unique }
+
 /// A store's schema, as OpOpen answers it.
-type StoreSchema = { Name: string; KeyPath: KeyPath; AutoIncrement: bool }
+type StoreSchema = { Name: string; KeyPath: KeyPath; AutoIncrement: bool; Indexes: IndexSchema list }
 
 let writeSchema (w: Writer) (s: StoreSchema) =
     writeString w s.Name
     writeKeyPath w s.KeyPath
     writeBool w s.AutoIncrement
+    writeInt w (List.length s.Indexes)
+    for i in s.Indexes do writeIndex w i
 
 let readSchema (r: Reader) : StoreSchema =
     let name = readString r
     let path = readKeyPath r
     let auto = readBool r
-    { Name = name; KeyPath = path; AutoIncrement = auto }
+    let count = readInt r
+    if count < 0 || count > r.Remaining() then failwith "Invalid IndexedDB index count"
+    { Name = name; KeyPath = path; AutoIncrement = auto; Indexes = [ for _ in 1 .. count -> readIndex r ] }

@@ -49,37 +49,60 @@ let construct (init: JsValue) =
             WhatwgUrl.parseUrlencoded (if text.StartsWith "?" then text.Substring 1 else text)
     newUrlSearchParams list
 
-let get_size (self: UrlSearchParamsState) = int64 self.List.Length
+let get_size (self: UrlSearchParamsState) = int64 self.List.Count
 
 let append (self: UrlSearchParamsState) (name: string) (value: string) =
-    self.List <- self.List @ [ name, value ]
+    self.List.Add((name, value))
     update self
 
+let private matches (name: string) (value: string option) (n: string, v: string) =
+    n = name && (match value with Some x -> v = x | None -> true)
+
+let private indexOf (self: UrlSearchParamsState) (name: string) (value: string option) =
+    let mutable i = 0
+    while i < self.List.Count && not (matches name value self.List.[i]) do i <- i + 1
+    if i < self.List.Count then i else -1
+
+/// Compact once, preserving order even when many duplicate keys are removed.
+let private removeMatches (self: UrlSearchParamsState) (start: int) (name: string) (value: string option) =
+    let mutable dst = start
+    for i in start .. self.List.Count - 1 do
+        let pair = self.List.[i]
+        if not (matches name value pair) then
+            if dst <> i then self.List.[dst] <- pair
+            dst <- dst + 1
+    while self.List.Count > dst do self.List.RemoveAt(self.List.Count - 1)
+
 let delete (self: UrlSearchParamsState) (name: string) (value: string option) =
-    self.List <-
-        self.List |> List.filter (fun (n, v) -> not (n = name && (match value with Some x -> v = x | None -> true)))
+    removeMatches self 0 name value
     update self
 
 let get (self: UrlSearchParamsState) (name: string) : string option =
-    self.List |> List.tryFind (fun (n, _) -> n = name) |> Option.map snd
+    let i = indexOf self name None
+    if i < 0 then None else Some (snd self.List.[i])
 
 let getAll (self: UrlSearchParamsState) (name: string) : JsValue =
-    let values = self.List |> List.filter (fun (n, _) -> n = name) |> List.map snd
-    let array = JsInterop.newArray values.Length
-    values |> List.iteri (fun i v -> JsInterop.setIndex array i (JsInterop.ofString v))
+    let mutable count = 0
+    for i in 0 .. self.List.Count - 1 do
+        if fst self.List.[i] = name then count <- count + 1
+    let array = JsInterop.newArray count
+    let mutable dst = 0
+    for i in 0 .. self.List.Count - 1 do
+        let n, v = self.List.[i]
+        if n = name then
+            JsInterop.setIndex array dst (JsInterop.ofString v)
+            dst <- dst + 1
     array
 
 let has (self: UrlSearchParamsState) (name: string) (value: string option) =
-    self.List |> List.exists (fun (n, v) -> n = name && (match value with Some x -> v = x | None -> true))
+    indexOf self name value >= 0
 
 let set (self: UrlSearchParamsState) (name: string) (value: string) =
-    // The first pair of the name gets the value; the others go.
-    let rec replace (seen: bool) (pairs: (string * string) list) =
-        match pairs with
-        | [] -> if seen then [] else [ name, value ]
-        | (n, _) :: rest when n = name -> if seen then replace true rest else (n, value) :: replace true rest
-        | pair :: rest -> pair :: replace seen rest
-    self.List <- replace false self.List
+    let i = indexOf self name None
+    if i < 0 then self.List.Add((name, value))
+    else
+        self.List.[i] <- (name, value)
+        removeMatches self (i + 1) name None
     update self
 
 /// Code-unit order of two strings.
@@ -91,7 +114,9 @@ let private compareCodeUnits (a: string) (b: string) =
 
 let sort (self: UrlSearchParamsState) =
     // A stable sort by name.
-    self.List <- self.List |> List.sortWith (fun (a, _) (b, _) -> compareCodeUnits a b)
+    urlSearchParamsList self
+    |> List.sortWith (fun (a, _) (b, _) -> compareCodeUnits a b)
+    |> replaceUrlSearchParams self
     update self
 
-let toString (self: UrlSearchParamsState) = WhatwgUrl.serializeUrlencoded self.List
+let toString (self: UrlSearchParamsState) = WhatwgUrl.serializeUrlencoded (urlSearchParamsList self)

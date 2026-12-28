@@ -8,6 +8,9 @@
 ///     1 SetVersion int64            2 CreateStore storeDef      3 DeleteStore str
 ///     4 Put str key value           5 DeleteRange str range     6 Clear str
 ///     7 SetNextKey str float64
+///     8 CreateIndex str indexDef rows    9 DeleteIndex str str
+///    10 PutIndexed str key value (str keys)* with count
+///   indexDef = str keyPath multiEntry unique; rows = count (primaryKey keys)*; keys = count key*
 ///   str = int32 byte length | UTF-8;  key = int32 length | StorageKey.serialize bytes;
 ///   value = int32 length | bytes;  storeDef = str | keyPath | byte autoIncrement
 ///   keyPath = tag (0 none, 1 one str, 2 int32 count + str*)
@@ -32,10 +35,22 @@ type KeyPathSpec =
 /// Static definition of an object store.
 type StoreDef = { Name: string; KeyPath: KeyPathSpec; AutoIncrement: bool }
 
+type IndexDef = { Name: string; KeyPath: KeyPathSpec; MultiEntry: bool; Unique: bool }
+
+/// Grouping by index key makes unique cursors seek directly to the next group.
+/// The reverse map removes old entries without interpreting serialized JS values.
+type IndexState =
+    { Schema: IndexDef
+      Groups: BPlusTree<DbKey, BPlusTree<DbKey, unit>>
+      ByPrimary: BPlusTree<DbKey, DbKey list> }
+
+exception ConstraintError of string
+
 /// Contents of one object store; NextKey is the key generator's next number.
 type StoreState =
     { Def: StoreDef
       Records: BPlusTree<DbKey, byte[]>
+      Indexes: Map<string, IndexState>
       NextKey: float }
 
 /// Contents of one database.
@@ -50,6 +65,9 @@ type Op =
     | DeleteRange of store: string * KeyRange
     | Clear of store: string
     | SetNextKey of store: string * float
+    | CreateIndex of store: string * IndexDef * rows: (DbKey * DbKey list) list
+    | DeleteIndex of store: string * index: string
+    | PutIndexed of store: string * key: DbKey * value: byte[] * keys: Map<string, DbKey list>
 
 /// The state of a database with no history.
 let emptyState : DbState = { Version = 0L; Stores = Map.empty }
@@ -63,6 +81,49 @@ let private storeOf (state: DbState) (name: string) =
 
 let private emptyRecords () : BPlusTree<DbKey, byte[]> = BPlusTree.empty StorageKey.compare
 
+let private emptyIndex schema =
+    { Schema = schema; Groups = BPlusTree.empty StorageKey.compare; ByPrimary = BPlusTree.empty StorageKey.compare }
+
+let private removeEntries pk index =
+    match BPlusTree.tryFind pk index.ByPrimary with
+    | None -> index
+    | Some keys ->
+        let mutable groups = index.Groups
+        for k in keys do
+            let group = (BPlusTree.tryFind k groups).Value
+            groups <-
+                if group.Count = 1 then BPlusTree.delete k groups
+                else BPlusTree.insert k (BPlusTree.delete pk group) groups
+        { index with Groups = groups; ByPrimary = BPlusTree.delete pk index.ByPrimary }
+
+let private addEntries pk keys index =
+    let mutable groups = index.Groups
+    let mutable inserted = []
+    for k in keys do
+        let group =
+            match BPlusTree.tryFind k groups with
+            | Some group -> group
+            | None -> BPlusTree.empty StorageKey.compare
+        // Multiple equal elements of a multiEntry array contribute one entry.
+        if (BPlusTree.tryFind pk group).IsNone then
+            if index.Schema.Unique && group.Count > 0 then
+                raise (ConstraintError ("A key already exists in unique index '" + index.Schema.Name + "'."))
+            groups <- BPlusTree.insert k (BPlusTree.insert pk () group) groups
+            inserted <- k :: inserted
+    if inserted.IsEmpty then index
+    else { index with Groups = groups; ByPrimary = BPlusTree.insert pk inserted index.ByPrimary }
+
+let private clearRecords s =
+    { s with Records = emptyRecords (); Indexes = Map.map (fun _ i -> emptyIndex i.Schema) s.Indexes }
+
+let bounds range =
+    match range with
+    | All -> None, None
+    | Only k -> Some k, Some k
+    | LowerBound (k, _) -> Some k, None
+    | UpperBound (k, _) -> None, Some k
+    | Bound (l, u, _, _) -> Some l, Some u
+
 /// Apply one op to a state (pure). Raises on a duplicate store or a missing store.
 let apply (state: DbState) (op: Op) : DbState =
     let withStore name (s: StoreState) = { state with Stores = Map.add name s state.Stores }
@@ -71,32 +132,46 @@ let apply (state: DbState) (op: Op) : DbState =
     | CreateStore def ->
         if Map.containsKey def.Name state.Stores then
             failwithf "IdbLog: object store '%s' already exists" def.Name
-        withStore def.Name { Def = def; Records = emptyRecords (); NextKey = 1.0 }
+        withStore def.Name { Def = def; Records = emptyRecords (); Indexes = Map.empty; NextKey = 1.0 }
     | DeleteStore name ->
         storeOf state name |> ignore
         { state with Stores = Map.remove name state.Stores }
-    | Put (name, key, value) ->
+    | CreateIndex (name, schema, rows) ->
         let s = storeOf state name
+        if s.Indexes.ContainsKey schema.Name then raise (ConstraintError "Index already exists.")
+        let mutable index = emptyIndex schema
+        for pk, keys in rows do
+            index <- addEntries pk keys index
+        withStore name { s with Indexes = s.Indexes.Add(schema.Name, index) }
+    | DeleteIndex (name, index) ->
+        let s = storeOf state name
+        withStore name { s with Indexes = s.Indexes.Remove index }
+    | Put (name, key, value)
+    | PutIndexed (name, key, value, _) ->
+        let s = storeOf state name
+        let keys = match op with PutIndexed (_, _, _, keys) -> keys | _ -> Map.empty
+        if keys.Count <> s.Indexes.Count then failwith "IdbLog: index schema changed"
+        let indexes =
+            s.Indexes |> Map.map (fun n index ->
+                removeEntries key index |> addEntries key keys.[n])
         let next =
             match key with
             | NumberKey n when s.Def.AutoIncrement && n >= s.NextKey ->
-                min (Math.Floor n + 1.0) maxKeyGenerator
+                if n >= maxKeyGenerator then Double.PositiveInfinity else Math.Floor n + 1.0
             | _ -> s.NextKey
-        withStore name { s with Records = BPlusTree.insert key value s.Records; NextKey = next }
+        withStore name { s with Records = BPlusTree.insert key value s.Records; Indexes = indexes; NextKey = next }
+    | DeleteRange (name, All)
+    | Clear name -> withStore name (clearRecords (storeOf state name))
     | DeleteRange (name, range) ->
         let s = storeOf state name
-        let records =
-            match range with
-            | All -> emptyRecords ()
-            | _ ->
-                BPlusTree.toSeq s.Records
-                |> Seq.filter (fun (k, _) -> StorageKey.contains range k)
-                |> Seq.toList
-                |> List.fold (fun t (k, _) -> BPlusTree.delete k t) s.Records
-        withStore name { s with Records = records }
-    | Clear name ->
-        let s = storeOf state name
-        withStore name { s with Records = emptyRecords () }
+        let lower, upper = bounds range
+        let mutable records = s.Records
+        let mutable indexes = s.Indexes
+        for k, _ in BPlusTree.range lower upper s.Records do
+            if StorageKey.contains range k then
+                records <- BPlusTree.delete k records
+                indexes <- indexes |> Map.map (fun _ i -> removeEntries k i)
+        withStore name { s with Records = records; Indexes = indexes }
     | SetNextKey (name, n) ->
         let s = storeOf state name
         withStore name { s with NextKey = n }
@@ -204,6 +279,9 @@ let private putRange (w: ResizeArray<byte>) (r: KeyRange) =
     | All -> writeByte w 4uy
 
 let private putOp (w: ResizeArray<byte>) (op: Op) =
+    let putKeys (keys: DbKey list) =
+        writeI32 w keys.Length
+        for key in keys do putKey w key
     match op with
     | SetVersion v -> writeByte w 1uy; writeI64 w v
     | CreateStore d ->
@@ -213,6 +291,14 @@ let private putOp (w: ResizeArray<byte>) (op: Op) =
     | DeleteRange (n, r) -> writeByte w 5uy; putStr w n; putRange w r
     | Clear n -> writeByte w 6uy; putStr w n
     | SetNextKey (n, x) -> writeByte w 7uy; putStr w n; writeFloat w x
+    | CreateIndex (n, d, rows) ->
+        writeByte w 8uy; putStr w n; putStr w d.Name; putKeyPath w d.KeyPath
+        writeBool w d.MultiEntry; writeBool w d.Unique; writeI32 w rows.Length
+        for pk, keys in rows do putKey w pk; putKeys keys
+    | DeleteIndex (n, i) -> writeByte w 9uy; putStr w n; putStr w i
+    | PutIndexed (n, k, v, indexes) ->
+        writeByte w 10uy; putStr w n; putKey w k; putBytes w v; writeI32 w indexes.Count
+        for KeyValue (i, keys) in indexes do putStr w i; putKeys keys
 
 /// A framed record (length, checksum, payload) holding the ops.
 let private encodeRecord (ops: Op list) : byte[] =
@@ -297,6 +383,11 @@ let private getRange (r: Reader) : KeyRange =
     | t -> raise (FormatException (sprintf "IdbLog: bad range tag %d" t))
 
 let private getOp (r: Reader) : Op =
+    let count () =
+        let n = r.Int32()
+        if n < 0 then raise (FormatException "IdbLog: bad index count")
+        n
+    let keys () = [ for _ in 1 .. count () -> r.Key() ]
     match r.Byte() with
     | 1uy -> SetVersion (r.Int64())
     | 2uy ->
@@ -311,6 +402,16 @@ let private getOp (r: Reader) : Op =
     | 5uy -> let n = r.Str() in DeleteRange (n, getRange r)
     | 6uy -> Clear (r.Str())
     | 7uy -> let n = r.Str() in SetNextKey (n, r.Float())
+    | 8uy ->
+        let n = r.Str()
+        let d = { Name = r.Str(); KeyPath = getKeyPath r; MultiEntry = r.Bool(); Unique = r.Bool() }
+        CreateIndex (n, d, [ for _ in 1 .. count () -> r.Key(), keys () ])
+    | 9uy -> DeleteIndex (r.Str(), r.Str())
+    | 10uy ->
+        let n = r.Str()
+        let k = r.Key()
+        let v = r.Bytes()
+        PutIndexed (n, k, v, [ for _ in 1 .. count () -> r.Str(), keys () ] |> Map.ofList)
     | t -> raise (FormatException (sprintf "IdbLog: bad op tag %d" t))
 
 /// Parse the header; returns the stored name and the offset of the first record.
@@ -359,7 +460,9 @@ let private snapshotOps (st: DbState) : Op list =
           yield CreateStore s.Def
           yield SetNextKey (s.Def.Name, s.NextKey)
           for (k, v) in BPlusTree.toSeq s.Records do
-              yield Put (s.Def.Name, k, v) ]
+              yield Put (s.Def.Name, k, v)
+          for KeyValue (_, i) in s.Indexes do
+              yield CreateIndex (s.Def.Name, i.Schema, List.ofSeq (BPlusTree.toSeq i.ByPrimary)) ]
 
 /// Rough size of the snapshot record of a state.
 let private estimateSnapshotBytes (st: DbState) : int64 =
@@ -368,6 +471,10 @@ let private estimateSnapshotBytes (st: DbState) : int64 =
         total <- total + 64L + int64 (Storage.StorageKey.utf8ByteCount n)
         for (k, v) in BPlusTree.toSeq s.Records do
             total <- total + 32L + int64 (StorageKey.serialize k).Length + int64 v.Length
+        for KeyValue (_, i) in s.Indexes do
+            for pk, keys in BPlusTree.toSeq i.ByPrimary do
+                total <- total + 8L + int64 (StorageKey.serialize pk).Length
+                for k in keys do total <- total + 4L + int64 (StorageKey.serialize k).Length
     total
 
 /// Encode a complete database snapshot (header + single atomic record).

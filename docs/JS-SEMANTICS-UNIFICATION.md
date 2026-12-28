@@ -18,6 +18,11 @@ JS reaches machine code on two paths that start from the same JsIR (`js/Compile/
   it. JS uses it for `SUSPEND_TIER=hl --suspend-conformance-test` and for the opt-in page tier-up
   (`JS_HOT_CALL` / `JS_HOT_BACKEDGE`: `js/Compile/Compile.fs pageTiering` ->
   `JsIRToHL.tryCompileTierFunction` / `tryCompileTierLoop`).
+  `JS_HOT_TIER=1` enables both eligible hot calls (8,000 prior calls) and live loops (32,000 taken
+  backedges). Set an individual threshold to `0` to disable that path. `JS_HOT_TIER=0` disables
+  both regardless of thresholds. Without any of these settings page JS stays on baseline.
+  Use `scripts/bench_tier_startup.py` for recorded page loads and `scripts/bench_tier_sustained.py`
+  for repeated JS work. Run `--trace` separately to distinguish publication from native entry.
 
 Every observable semantic a tier implements by itself, instead of calling an operation both tiers call, is
 a place where the tiers can disagree, and they do. On master d13b0ecd the HL tier has 408 expected failures

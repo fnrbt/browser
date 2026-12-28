@@ -1519,6 +1519,7 @@ module private DocumentJs =
         let sharedClone = JsInterop.get (JsInterop.globalThis()) "__browserSharedClone"
         JsInterop.delete (JsInterop.globalThis()) "__browserSharedClone" |> ignore
         if not (JsInterop.isNullOrUndefined sharedClone) then
+            Browser.DomBindings.StructuredClone.registerViewFields (JsInterop.get sharedClone "viewFields")
             let tryDupFn = JsInterop.get sharedClone "tryDup"
             let adoptSabFn = JsInterop.get sharedClone "adoptSab"
             let adoptWasmFn = JsInterop.get sharedClone "adoptWasmMem"

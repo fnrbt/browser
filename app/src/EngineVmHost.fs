@@ -462,13 +462,13 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     let enqueueLocalWorkerEvent id kind (body: byte[]) (fds: int[]) =
         let wake =
             lock localWorkersGate (fun () ->
-                if disposed then
-                    closeFds fds
-                    false
-                elif localWorkers.ContainsKey id |> not then
-                    closeFds fds
-                    false
-                elif localWorkerEvents.Count >= 256 || body.Length > 8 * 1024 * 1024 - localWorkerBytes then
+                // Preserve FIFO and the worker's delivery credits when the
+                // document is busy. Only the dedicated ring reader waits.
+                let limit = 8 * 1024 * 1024
+                while not disposed && localWorkers.ContainsKey id && body.Length <= limit &&
+                      (localWorkerEvents.Count >= 256 || body.Length > limit - localWorkerBytes) do
+                    Monitor.Wait localWorkersGate |> ignore
+                if disposed || not (localWorkers.ContainsKey id) || body.Length > limit then
                     closeFds fds
                     false
                 else
@@ -555,6 +555,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
                 | true, entry ->
                     entry.Terminated <- true
                     localWorkers.Remove id |> ignore
+                    Monitor.PulseAll localWorkersGate
                     for _ = 1 to localWorkerEvents.Count do
                         let srcId, kind, body, fds = localWorkerEvents.Dequeue()
                         if srcId = id then
@@ -573,6 +574,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
                 else
                     let id, kind, body, fds = localWorkerEvents.Dequeue()
                     localWorkerBytes <- localWorkerBytes - body.Length
+                    Monitor.PulseAll localWorkersGate
                     Interlocked.Decrement(&localWorkerEventCount) |> ignore
                     if kind = 3uy then
                         match localWorkers.TryGetValue id with
@@ -868,6 +870,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
                     let entries = localWorkers.Values |> Seq.toArray
                     for e in entries do e.Terminated <- true
                     localWorkers.Clear()
+                    Monitor.PulseAll localWorkersGate
                     while localWorkerEvents.Count > 0 do
                         let _, _, body, fds = localWorkerEvents.Dequeue()
                         localWorkerBytes <- localWorkerBytes - body.Length

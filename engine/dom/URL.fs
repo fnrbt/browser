@@ -19,7 +19,7 @@ let private create (record: WhatwgUrl.UrlRecord) : UrlState =
     let state = { Url = record; Query = query }
     // The URLSearchParams update steps.
     query.Update <- Some (fun () ->
-        let serialized = WhatwgUrl.serializeUrlencoded query.List
+        let serialized = WhatwgUrl.serializeUrlencoded (urlSearchParamsList query)
         state.Url.Query <- if serialized = "" then None else Some serialized
         if serialized = "" then WhatwgUrl.stripTrailingSpaces state.Url)
     Binding.setPrototype (world ()).Realm (JsInterop.ofShared state) (prototypeNamed "URL")
@@ -108,7 +108,7 @@ let set_href (self: UrlState) (value: string) =
     match WhatwgUrl.parse value None with
     | Some record ->
         self.Url <- record
-        self.Query.List <- queryList record
+        replaceUrlSearchParams self.Query (queryList record)
     | None -> Binding.typeError<unit> (sprintf "Failed to set the 'href' property on 'URL': Invalid URL '%s'." value)
 
 let get_origin (self: UrlState) = WhatwgUrl.origin self.Url
@@ -130,7 +130,7 @@ let get_search (self: UrlState) = WhatwgUrl.getSearch self.Url
 
 let set_search (self: UrlState) (value: string) =
     WhatwgUrl.setSearch self.Url value
-    self.Query.List <- queryList self.Url
+    replaceUrlSearchParams self.Query (queryList self.Url)
 
 let get_searchParams (self: UrlState) = JsInterop.ofShared self.Query
 let get_hash (self: UrlState) = WhatwgUrl.getHash self.Url

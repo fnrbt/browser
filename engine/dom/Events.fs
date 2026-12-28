@@ -1083,7 +1083,8 @@ let dispatchEventCall (target: Target) (value: JsValue) : bool =
 /// A new AbortSignal.
 /// A new port of a MessageChannel (HTML §9.4.4), with MessagePort.prototype.
 let newMessagePort () : MessagePortState =
-    let port = { Target = None; Peer = None; Enabled = false; Closed = false; Pending = []; Scheduled = false }
+    let port = { Target = None; Peer = None; Enabled = false; Closed = false; Pending = []; Incoming = []
+                 Scheduled = false; Forward = None; Disconnect = None }
     Binding.setPrototype (world ()).Realm (JsInterop.ofShared port) (prototypeNamed "MessagePort")
     port
 

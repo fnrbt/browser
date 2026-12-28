@@ -1,5 +1,4 @@
-/// IDBObjectStore (IndexedDB §4.5). No indexes: index(), createIndex() and deleteIndex() are not
-/// implemented, and indexNames is empty.
+/// IDBObjectStore (IndexedDB §4.5).
 module Browser.DomImpl.IDBObjectStore
 
 open Browser

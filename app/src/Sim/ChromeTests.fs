@@ -1733,7 +1733,7 @@ let private testTimerMinimaAndKindSelectionOnly () =
                 let runner = Js.QuoteLang.HostTimer.runForCallback()
                 Js.QuoteLang.JsHeap.call2 runner
                     (Js.QuoteLang.JsHeap.undefined())
-                    (Js.QuoteLang.JsHeap.int 1L)
+                    (Js.QuoteLang.JsHeap.int 100L)
                     (Js.QuoteLang.JsHeap.undefined())
             @>
         let runQuotation label quotation = (OnVm.document ()).InWorld(fun () -> runQuotation label quotation)
@@ -1744,14 +1744,23 @@ let private testTimerMinimaAndKindSelectionOnly () =
             window.__timerSelectionLog = [];
             var log = window.__timerSelectionLog;
             var canceled = setTimeout(function() { log.push('canceled'); }, 0);
-            setTimeout(function() { log.push('a'); }, 10);
-            setTimeout(function() { log.push('b'); }, 10);
+            setTimeout(function() {
+                log.push(arguments.length === 1 && arguments[0] === undefined ? 'a' : 'bad-undefined');
+            }, 10, undefined);
+            var token = {};
+            requestIdleCallback(function(d) { log.push('expired:' + d.didTimeout); }, {timeout: 10});
+            var drop = requestIdleCallback(function() { log.push('canceled-idle'); }, {timeout: 5});
+            cancelIdleCallback(drop);
+            setTimeout(function() {
+                log.push(arguments.length === 8 && arguments[0] === 1 && arguments[1] === undefined &&
+                    arguments[5] === 6 && arguments[6] === token && arguments[7] === undefined ? 'b' : 'bad-timeout');
+            }, 10, 1, undefined, 3, 4, 5, 6, token, undefined);
             setTimeout(function() { log.push('c'); }, 10);
             var repeat = setInterval(function() {
-                log.push('repeat');
+                log.push(arguments.length === 7 && arguments[5] === token && arguments[6] === undefined ? 'repeat' : 'bad-interval');
                 clearInterval(repeat);
-                setTimeout(function() { log.push('followup'); }, 0);
-            }, 10);
+                setTimeout(function() { log.push(arguments.length === 0 ? 'followup' : 'bad-empty'); }, 0);
+            }, 10, 1, 2, 3, 4, 5, token, undefined);
             clearTimeout(canceled);
             requestAnimationFrame(function(ts) { log.push(typeof ts === 'number' ? 'raf' : 'bad-raf'); });
             requestIdleCallback(function() { log.push('idle'); });
@@ -1765,7 +1774,11 @@ let private testTimerMinimaAndKindSelectionOnly () =
         let scheduledCount = App.BrowserDomBridge.timerEntryCount()
         runQuotation "timer-selection-clock-zero" drive
         let zeroCount = App.BrowserDomBridge.timerEntryCount()
-        pageEffects "window.__vmTimerClock = 10;"
+        pageEffects """
+            window.__vmTimerClock = 1;
+            requestIdleCallback(function(d) { window.__timerSelectionLog.push('older:' + d.didTimeout); });
+            window.__vmTimerClock = 10;
+        """
         runQuotation "timer-selection-clock-ten" drive
         let finishedCount = App.BrowserDomBridge.timerEntryCount()
         pageEffects """(function() {
@@ -1786,13 +1799,13 @@ let private testTimerMinimaAndKindSelectionOnly () =
         let finalCount = App.BrowserDomBridge.timerEntryCount()
         pageEffects """(function() {
             var actual = window.__timerSelectionLog.join('|');
-            var expected = 'raf|idle|a|b|c|repeat|followup|wide-deadline';
+            var expected = 'raf|idle|a|expired:true|b|c|repeat|followup|older:false|wide-deadline';
             __browserTestReport(1302, actual === expected, 'expected ' + expected + ', got ' + actual);
         })();"""
         let passed, report = waitForTestReport 1302 1
         passed
-            && scheduledCount = initialCount + 6
-            && zeroCount = initialCount + 4
+            && scheduledCount = initialCount + 7
+            && zeroCount = initialCount + 5
             && finishedCount = initialCount
             && wideWakePublished && beforeWideDeadline = "0"
             && finalCount = initialCount,

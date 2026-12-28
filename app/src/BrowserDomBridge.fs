@@ -2772,6 +2772,14 @@ let private sharedCloneBridgeScript = """(function () {
     if (wasmShared !== undefined) delete globalThis.__browserWasmShared;
     var sabProto = typeof SharedArrayBuffer === 'function' ? SharedArrayBuffer.prototype : undefined;
     globalThis.__browserSharedClone = {
+        viewFields: function (v, dataView) {
+            var mode = $js_view_length_mode(v);
+            if (mode < 0) return null;
+            if (dataView) return [$js_dataview_buffer(v), $js_dataview_byte_offset(v),
+                                  mode ? -1 : $js_dataview_byte_length(v)];
+            return [$js_typed_array_buffer(v), $js_typed_array_byte_offset(v),
+                    mode ? -1 : $js_typed_array_length(v)];
+        },
         tryDup: function (v) {
             if (wasmShared) {
                 var wm = wasmShared.tryExport(v);

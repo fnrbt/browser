@@ -783,11 +783,11 @@ let private installUrlExtras (realm: Binding.Realm) =
             | Some it ->
                 let result = JsInterop.newObject ()
                 let list = it.Target.List
-                if it.Index >= list.Length then
+                if it.Index >= list.Count then
                     JsInterop.set result "value" (JsInterop.undefined ())
                     JsInterop.set result "done" (JsInterop.ofBoolean true)
                 else
-                    let name, value = List.item it.Index list
+                    let name, value = list.[it.Index]
                     it.Index <- it.Index + 1
                     let v =
                         match it.Kind with
@@ -821,8 +821,8 @@ let private installUrlExtras (realm: Binding.Realm) =
             if argc |> JsInterop.toInt < 1 || not (JsInterop.isCallable callback) then
                 Binding.typeError<unit> "Failed to execute 'forEach' on 'URLSearchParams': parameter 1 is not of type 'Function'."
             let mutable i = 0
-            while i < target.List.Length do
-                let name, value = List.item i target.List
+            while i < target.List.Count do
+                let name, value = target.List.[i]
                 Binding.callWith callback thisArg [ JsInterop.ofString value; JsInterop.ofString name; this ] |> ignore
                 i <- i + 1
             JsInterop.undefined ()))

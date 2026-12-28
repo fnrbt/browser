@@ -11,8 +11,7 @@
 /// active in the task that made it and while its requests' events are dispatched; it commits
 /// once it is inactive and has no request left.
 ///
-/// Not implemented: indexes (IDBIndex, createIndex; `indexNames` is always empty), renaming an
-/// object store, getAllRecords.
+/// Not implemented: renaming an object store or index, getAllRecords.
 module Browser.DomBindings.IndexedDb
 
 open Browser
@@ -43,22 +42,14 @@ and [<SharedJsObject>] DatabaseState = {
     Connection: int
     mutable Version: float
     mutable Stores: W.StoreSchema list
-    mutable Indexes: (string * IndexSchema list) list
     mutable ClosePending: bool
     mutable Closed: bool
     mutable Upgrade: TxState option
 }
 
-and IndexSchema = {
-    Name: string
-    KeyPath: W.KeyPath
-    MultiEntry: bool
-    Unique: bool
-}
-
 and [<SharedJsObject>] IndexState = {
     Store: StoreState
-    Schema: IndexSchema
+    Schema: W.IndexSchema
 }
 
 and [<SharedJsObject>] TxState = {
@@ -71,7 +62,9 @@ and [<SharedJsObject>] TxState = {
     mutable Phase: int
     mutable Active: bool
     mutable CommitRequested: bool
-    mutable Pending: (RequestState * (unit -> Outcome)) list
+    /// Front in execution order, back newest first. Schema operations have no request.
+    mutable Pending: (RequestState option * (unit -> Outcome)) list
+    mutable Back: (RequestState option * (unit -> Outcome)) list
     mutable PumpQueued: bool
     mutable Error: JsValue
     mutable StoreObjects: (string * StoreState) list
@@ -79,7 +72,6 @@ and [<SharedJsObject>] TxState = {
     OpenRequest: RequestState option
     OldVersion: float
     OldStores: W.StoreSchema list
-    OldIndexes: (string * IndexSchema list) list
 }
 
 and [<SharedJsObject>] RequestState = {
@@ -98,6 +90,8 @@ and [<SharedJsObject>] RequestState = {
 and [<SharedJsObject>] StoreState = {
     Tx: TxState
     mutable Schema: W.StoreSchema
+    Original: W.StoreSchema
+    mutable IndexObjects: IndexState list
     mutable Deleted: bool
 }
 
@@ -109,6 +103,8 @@ type CursorState = {
     Range: W.Range
     KeyOnly: bool
     mutable Key: W.Key option
+    Index: IndexState option
+    mutable PrimaryKey: W.Key option
     mutable Value: JsValue
     mutable GotValue: bool
 }
@@ -467,12 +463,21 @@ and private pump (tx: TxState) =
     if tx.Phase = 1 then
         if tx.Active then schedulePump tx
         else
+            if tx.Pending.IsEmpty then
+                tx.Pending <- List.rev tx.Back
+                tx.Back <- []
+            let run (operation: unit -> Outcome) =
+                try operation ()
+                with ex -> Error ("UnknownError", ex.Message)
             match tx.Pending with
-            | (request, operation) :: rest ->
+            | (None, operation) :: rest ->
                 tx.Pending <- rest
-                let outcome =
-                    try operation ()
-                    with ex -> Error ("UnknownError", ex.Message)
+                match run operation with
+                | Ok _ -> schedulePump tx
+                | Error (name, message) -> abortTransaction tx (domException name message)
+            | (Some request, operation) :: rest ->
+                tx.Pending <- rest
+                let outcome = run operation
                 request.Done <- true
                 match outcome with
                 | Ok result ->
@@ -518,16 +523,15 @@ and abortTransaction (tx: TxState) (error: JsValue) =
         if tx.Mode = W.ModeVersionChange then
             db.Version <- tx.OldVersion
             db.Stores <- tx.OldStores
-            db.Indexes <- tx.OldIndexes
             for (_, store) in tx.StoreObjects do
-                match tx.OldStores |> List.tryFind (fun s -> s.Name = store.Schema.Name) with
-                | Some old -> store.Schema <- old
-                | None -> store.Deleted <- true
-        let pending = tx.Pending
+                store.Schema <- store.Original
+                store.Deleted <- not (tx.OldStores |> List.exists (fun s -> obj.ReferenceEquals(s, store.Original)))
+        let pending = (tx.Pending @ List.rev tx.Back) |> List.choose fst
         tx.Pending <- []
+        tx.Back <- []
         removeTransaction tx
         queueTask (fun () ->
-            for (request, _) in pending do
+            for request in pending do
                 request.Done <- true
                 request.Result <- undefinedValue ()
                 request.Error <- domException "AbortError" "The transaction was aborted."
@@ -641,7 +645,7 @@ and private runOpen (f: FactoryState) (request: RequestState) =
                 ("The requested version (" + string requested + ") is less than the existing version (" + string version + ").")
         else
             let db = { Factory = f; Name = request.OpenName; Connection = connection; Version = version; Stores = stores
-                       Indexes = []; ClosePending = false; Closed = false; Upgrade = None }
+                       ClosePending = false; Closed = false; Upgrade = None }
             Binding.setPrototype (realm ()) (JsInterop.ofShared db) (prototypeNamed "IDBDatabase")
             f.Connections <- f.Connections @ [ db ]
             if requested = version then
@@ -673,8 +677,8 @@ and private runUpgrade (f: FactoryState) (request: RequestState) (db: DatabaseSt
         requestFailed f request name message
     | Ok id ->
         let tx = { Db = db; Mode = W.ModeVersionChange; Scope = []; HostId = id; Phase = 1; Active = false
-                   CommitRequested = false; Pending = []; PumpQueued = false; Error = JsInterop.nullValue ()
-                   StoreObjects = []; OpenRequest = Some request; OldVersion = oldVersion; OldStores = db.Stores; OldIndexes = db.Indexes }
+                   CommitRequested = false; Pending = []; Back = []; PumpQueued = false; Error = JsInterop.nullValue ()
+                   StoreObjects = []; OpenRequest = Some request; OldVersion = oldVersion; OldStores = db.Stores }
         Binding.setPrototype (realm ()) (JsInterop.ofShared tx) (prototypeNamed "IDBTransaction")
         f.Transactions <- f.Transactions @ [ tx ]
         db.Version <- newVersion
@@ -704,24 +708,30 @@ and private runDelete (f: FactoryState) (request: RequestState) =
             fireVersionChange (JsInterop.ofShared request) "success" oldVersion None
             openFinished f)
 
+/// Schema changes are visible to script synchronously but apply to the host
+/// snapshot in request order, including writes queued before createIndex.
+let private queueSchema (tx: TxState) (operation: unit -> Result<unit, string * string>) =
+    tx.Back <- (None, (fun () -> operation () |> mapOk undefinedValue)) :: tx.Back
+    schedulePump tx
+
 /// Queues a request of the transaction: `operation` runs in a later task, in order.
 let queueRequest (tx: TxState) (source: JsValue) (operation: unit -> Outcome) : JsValue =
     let request = newRequest source (Some tx)
-    tx.Pending <- tx.Pending @ [ (request, operation) ]
+    tx.Back <- (Some request, operation) :: tx.Back
     schedulePump tx
     JsInterop.ofShared request
 
 /// Queues a request again (a cursor's continue / advance): the same request object.
 let requeue (tx: TxState) (request: RequestState) (operation: unit -> Outcome) =
     request.Done <- false
-    tx.Pending <- tx.Pending @ [ (request, operation) ]
+    tx.Back <- (Some request, operation) :: tx.Back
     schedulePump tx
 
 /// A new transaction: active until the task that made it ends.
 let newTransaction (db: DatabaseState) (scope: string list) (mode: int) : TxState =
     let tx = { Db = db; Mode = mode; Scope = scope; HostId = 0; Phase = 0; Active = true; CommitRequested = false
-               Pending = []; PumpQueued = false; Error = JsInterop.nullValue (); StoreObjects = []
-               OpenRequest = None; OldVersion = 0.0; OldStores = []; OldIndexes = [] }
+               Pending = []; Back = []; PumpQueued = false; Error = JsInterop.nullValue (); StoreObjects = []
+               OpenRequest = None; OldVersion = 0.0; OldStores = [] }
     Binding.setPrototype (realm ()) (JsInterop.ofShared tx) (prototypeNamed "IDBTransaction")
     let f = db.Factory
     f.Transactions <- f.Transactions @ [ tx ]
@@ -731,10 +741,10 @@ let newTransaction (db: DatabaseState) (scope: string list) (mode: int) : TxStat
 
 /// The transaction's IDBObjectStore for the store ([SameObject] per transaction).
 let storeObject (tx: TxState) (schema: W.StoreSchema) : StoreState =
-    match tx.StoreObjects |> List.tryFind (fun (n, _) -> n = schema.Name) with
+    match tx.StoreObjects |> List.tryFind (fun (n, s) -> n = schema.Name && not s.Deleted) with
     | Some (_, s) -> s
     | None ->
-        let s = { Tx = tx; Schema = schema; Deleted = false }
+        let s = { Tx = tx; Schema = schema; Original = schema; Deleted = false; IndexObjects = [] }
         Binding.setPrototype (realm ()) (JsInterop.ofShared s) (prototypeNamed "IDBObjectStore")
         tx.StoreObjects <- tx.StoreObjects @ [ (schema.Name, s) ]
         s
@@ -771,8 +781,32 @@ let checkStore (store: StoreState) (write: bool) =
 
 let private storeName (store: StoreState) = store.Schema.Name
 
-/// put() / add() (IndexedDB §4.5 "add or put").
-let putValue (store: StoreState) (value: JsValue) (keyValue: JsValue) (noOverwrite: bool) : JsValue =
+/// The host deduplicates multiEntry keys using the same ordering as its tree.
+let private extractIndexKeys (value: JsValue) (schema: W.IndexSchema) : W.Key list =
+    match schema.KeyPath with
+    | W.PathString path when schema.MultiEntry ->
+        match evaluatePathString value path with
+        | Some arr when JsInterop.valueKind arr = 6 ->
+            let mutable keys = []
+            for i in 0 .. JsInterop.arrayLength arr - 1 do
+                match toKey (JsInterop.getIndex arr i) with
+                | Some k -> keys <- k :: keys
+                | None -> ()
+            keys
+        | Some v -> match toKey v with Some k -> [ k ] | None -> []
+        | None -> []
+    | path ->
+        match extractKey value path with
+        | Ok (Some k) -> [ k ]
+        | _ -> []
+
+let private writeKeys (w: VmWire.Writer) (keys: W.Key list) =
+    VmWire.writeInt w (List.length keys)
+    for k in keys do W.writeKey w k
+
+/// Capture the schema at enqueue time. A later createIndex backfills this write.
+let private putFrom (store: StoreState) (source: JsValue) (value: JsValue) (keyValue: JsValue)
+                    (noOverwrite: bool) (cursorKey: W.Key option) : JsValue =
     checkStore store true
     let schema = store.Schema
     let explicitKey = not (Binding.isUndefined keyValue)
@@ -787,44 +821,56 @@ let putValue (store: StoreState) (value: JsValue) (keyValue: JsValue) (noOverwri
     let bytes =
         try StructuredClone.serializeForStorage value
         finally tx.Active <- true
-    let clone () = StructuredClone.deserialize bytes
+    let clone =
+        if schema.KeyPath = W.NoKeyPath && schema.Indexes.IsEmpty then undefinedValue ()
+        else StructuredClone.deserialize bytes
     let inlineKey, needsGenerated =
         match schema.KeyPath with
         | W.NoKeyPath -> key, false
         | path ->
-            match extractKey (clone ()) path with
+            match extractKey clone path with
+            | Ok (Some k) when cursorKey.IsSome && W.compareKeys k cursorKey.Value <> 0 ->
+                throwError ("DataError", "The value's key differs from the cursor's primary key.")
+            | Ok None when cursorKey.IsSome -> throwError ("DataError", "The value has no primary key.")
             | Error () -> throwError ("DataError", "Evaluating the object store's key path yielded a value that is not a valid key.")
             | Ok (Some k) -> Some k, false
             | Ok None ->
                 if not schema.AutoIncrement then
                     throwError ("DataError", "Evaluating the object store's key path did not yield a value.")
                 match path with
-                | W.PathString s when canInject (clone ()) s -> None, true
+                | W.PathString s when canInject clone s -> None, true
                 | _ -> throwError ("DataError", "A generated key could not be inserted into the value.")
     let name = storeName store
-    queueRequest tx (JsInterop.ofShared store) (fun () ->
+    queueRequest tx source (fun () ->
         let finalKey, finalBytes =
             if needsGenerated then
                 match host (fun w -> w.Byte W.OpGenerateKey; VmWire.writeInt w tx.HostId; VmWire.writeString w name) W.readKey with
                 | Error e -> None, Error e
                 | Ok generated ->
-                    let target = clone ()
                     match schema.KeyPath with
-                    | W.PathString s -> inject target s generated
+                    | W.PathString s -> inject clone s generated
                     | _ -> ()
-                    Some generated, Ok (StructuredClone.serializeForStorage target)
+                    Some generated, Ok (StructuredClone.serializeForStorage clone)
             else inlineKey, Ok bytes
         match finalBytes with
         | Error e -> Error e
         | Ok valueBytes ->
+            let indexes = schema.Indexes |> List.map (fun i -> i.Name, extractIndexKeys clone i)
             host (fun w ->
                 w.Byte W.OpPut
                 VmWire.writeInt w tx.HostId
                 VmWire.writeString w name
                 W.writeKeyOption w finalKey
                 W.writeByteArray w valueBytes
-                VmWire.writeBool w noOverwrite) W.readKey
+                VmWire.writeBool w noOverwrite
+                VmWire.writeInt w (List.length indexes)
+                for name, keys in indexes do
+                    VmWire.writeString w name
+                    writeKeys w keys) W.readKey
             |> mapOk ofKey)
+
+let putValue (store: StoreState) (value: JsValue) (keyValue: JsValue) (noOverwrite: bool) : JsValue =
+    putFrom store (JsInterop.ofShared store) value keyValue noOverwrite None
 
 let private readRecords (r: VmWire.Reader) (what: int) =
     let n = VmWire.readInt r
@@ -890,17 +936,19 @@ let countRecords (store: StoreState) (query: JsValue) : JsValue =
             W.writeRange w range) VmWire.readInt
         |> mapOk JsInterop.ofInt)
 
-let deleteRecords (store: StoreState) (query: JsValue) : JsValue =
-    checkStore store true
-    let range = toRange query true
+let private deleteFrom (store: StoreState) (source: JsValue) (range: W.Range) =
     let tx = store.Tx
-    queueRequest tx (JsInterop.ofShared store) (fun () ->
+    queueRequest tx source (fun () ->
         hostUnit (fun w ->
             w.Byte W.OpDelete
             VmWire.writeInt w tx.HostId
             VmWire.writeString w (storeName store)
             W.writeRange w range)
         |> mapOk (fun () -> undefinedValue ()))
+
+let deleteRecords (store: StoreState) (query: JsValue) : JsValue =
+    checkStore store true
+    deleteFrom store (JsInterop.ofShared store) (toRange query true)
 
 let clearStore (store: StoreState) : JsValue =
     checkStore store true
@@ -911,46 +959,42 @@ let clearStore (store: StoreState) : JsValue =
 
 // ---- cursors -------------------------------------------------------------------------------------------------
 
-/// Moves the cursor (one step past its position, or to the first record at or past `target`),
-/// `steps` times: the cursor, or null at the end.
-let private cursorStep (cursor: CursorState) (target: W.Key option) (steps: int) : Outcome =
+let private indexDeleted (idx: IndexState) =
+    not (idx.Store.Schema.Indexes |> List.exists (fun i -> obj.ReferenceEquals(i, idx.Schema)))
+
+let private writeDirection (w: VmWire.Writer) (direction: string) =
+    w.Byte (if direction = "prev" || direction = "prevunique" then W.DirPrev else W.DirNext)
+    VmWire.writeBool w (direction = "nextunique" || direction = "prevunique")
+
+/// Seek afresh on each request so intervening writes are visible. Advance
+/// skips on the host, returning just the destination record.
+let private cursorStep (cursor: CursorState) (target: W.Key option) (primary: W.Key option) (steps: int) : Outcome =
     let store = cursor.Store
-    let tx = store.Tx
-    let dir = if cursor.Direction.StartsWith("prev", System.StringComparison.Ordinal) then W.DirPrev else W.DirNext
-    let mutable outcome = None
-    let mutable remaining = steps
-    let mutable firstTarget = target
-    while outcome.IsNone && remaining > 0 do
-        let found =
-            host (fun w ->
-                w.Byte W.OpCursor
-                VmWire.writeInt w tx.HostId
-                VmWire.writeString w (storeName store)
-                W.writeRange w cursor.Range
-                w.Byte dir
-                W.writeKeyOption w cursor.Key
-                W.writeKeyOption w firstTarget) (fun r ->
-                if VmWire.readBool r then
-                    let key = W.readKey r
-                    let value = W.readByteArray r
-                    Some (key, value)
-                else None)
-        firstTarget <- None
-        match found with
-        | Error e -> outcome <- Some (Error e)
-        | Ok None ->
+    host (fun w ->
+        w.Byte W.OpCursor
+        VmWire.writeInt w store.Tx.HostId
+        VmWire.writeString w (storeName store)
+        VmWire.writeBool w cursor.Index.IsSome
+        match cursor.Index with Some i -> VmWire.writeString w i.Schema.Name | None -> ()
+        W.writeRange w cursor.Range
+        writeDirection w cursor.Direction
+        VmWire.writeBool w cursor.KeyOnly
+        VmWire.writeInt w steps
+        W.writeKeyOption w cursor.Key
+        W.writeKeyOption w (if cursor.Index.IsSome then cursor.PrimaryKey else None)
+        W.writeKeyOption w target
+        W.writeKeyOption w primary) (fun r ->
+        cursor.GotValue <- VmWire.readBool r
+        if cursor.GotValue then
+            cursor.Key <- Some (W.readKey r)
+            cursor.PrimaryKey <- if cursor.Index.IsSome then Some (W.readKey r) else cursor.Key
+            cursor.Value <- if cursor.KeyOnly then undefinedValue () else StructuredClone.deserialize (W.readByteArray r)
+            JsInterop.ofShared cursor
+        else
             cursor.Key <- None
+            cursor.PrimaryKey <- None
             cursor.Value <- undefinedValue ()
-            cursor.GotValue <- false
-            outcome <- Some (Ok (JsInterop.nullValue ()))
-        | Ok (Some (key, value)) ->
-            cursor.Key <- Some key
-            remaining <- remaining - 1
-            if remaining = 0 then
-                cursor.Value <- if cursor.KeyOnly then undefinedValue () else StructuredClone.deserialize value
-                cursor.GotValue <- true
-                outcome <- Some (Ok (JsInterop.ofShared cursor))
-    outcome.Value
+            JsInterop.nullValue ())
 
 let private directionOf (value: JsValue) =
     let d = if Binding.isUndefined value then "next" else JsInterop.toString value
@@ -958,23 +1002,28 @@ let private directionOf (value: JsValue) =
     else Binding.typeError<string> ("The provided value '" + d + "' is not a valid enum value of type IDBCursorDirection.")
 
 /// openCursor() / openKeyCursor().
-let openCursor (store: StoreState) (query: JsValue) (direction: JsValue) (keyOnly: bool) : JsValue =
-    checkStore store false
+let private openCursorFrom (store: StoreState) (index: IndexState option) (query: JsValue) (direction: JsValue) (keyOnly: bool) =
     let direction = directionOf direction
     let range = toRange query false
     let tx = store.Tx
-    let request = newRequest (JsInterop.ofShared store) (Some tx)
+    let source = match index with Some i -> JsInterop.ofShared i | None -> JsInterop.ofShared store
+    let request = newRequest source (Some tx)
     let cursor = { Request = request; Store = store; Direction = direction; Range = range; KeyOnly = keyOnly
-                   Key = None; Value = undefinedValue (); GotValue = false }
+                   Index = index; Key = None; PrimaryKey = None; Value = undefinedValue (); GotValue = false }
     Binding.setPrototype (realm ()) (JsInterop.ofShared cursor)
         (prototypeNamed (if keyOnly then "IDBCursor" else "IDBCursorWithValue"))
-    requeue tx request (fun () -> cursorStep cursor None 1)
+    requeue tx request (fun () -> cursorStep cursor None None 1)
     JsInterop.ofShared request
+
+let openCursor (store: StoreState) (query: JsValue) (direction: JsValue) (keyOnly: bool) : JsValue =
+    checkStore store false
+    openCursorFrom store None query direction keyOnly
 
 let private checkCursor (cursor: CursorState) =
     let tx = cursor.Store.Tx
     if not (isActive tx) then throwError ("TransactionInactiveError", "The transaction is not active.")
-    if cursor.Store.Deleted then throwError ("InvalidStateError", "The cursor's source has been deleted.")
+    if cursor.Store.Deleted || (cursor.Index.IsSome && indexDeleted cursor.Index.Value) then
+        throwError ("InvalidStateError", "The cursor's source has been deleted.")
     if not cursor.GotValue then throwError ("InvalidStateError", "The cursor is being iterated or has iterated past its end.")
 
 let cursorContinue (cursor: CursorState) (key: JsValue) =
@@ -989,50 +1038,60 @@ let cursorContinue (cursor: CursorState) (key: JsValue) =
                 throwError ("DataError", "The key is not past the cursor's position in its direction.")
             Some k
     cursor.GotValue <- false
-    requeue cursor.Store.Tx cursor.Request (fun () -> cursorStep cursor target 1)
+    requeue cursor.Store.Tx cursor.Request (fun () -> cursorStep cursor target None 1)
+
+let cursorContinuePrimaryKey (cursor: CursorState) (key: JsValue) (primary: JsValue) =
+    checkCursor cursor
+    if cursor.Index.IsNone || (cursor.Direction <> "next" && cursor.Direction <> "prev") then
+        throwError ("InvalidAccessError", "Expected a non-unique index cursor.")
+    let k = requireKey key
+    let pk = requireKey primary
+    let c = W.compareKeys k cursor.Key.Value
+    let order = if c = 0 then W.compareKeys pk cursor.PrimaryKey.Value else c
+    if (if cursor.Direction = "next" then order <= 0 else order >= 0) then
+        throwError ("DataError", "The key pair is not past the cursor's position.")
+    cursor.GotValue <- false
+    requeue cursor.Store.Tx cursor.Request (fun () -> cursorStep cursor (Some k) (Some pk) 1)
 
 let cursorAdvance (cursor: CursorState) (count: int64) =
     if count <= 0L then Binding.typeError<unit> "The count must be greater than zero."
     checkCursor cursor
     cursor.GotValue <- false
-    requeue cursor.Store.Tx cursor.Request (fun () -> cursorStep cursor None (int (min count 2147483647L)))
+    requeue cursor.Store.Tx cursor.Request (fun () -> cursorStep cursor None None (int (min count 2147483647L)))
 
 let cursorUpdate (cursor: CursorState) (value: JsValue) : JsValue =
     checkCursor cursor
     let store = cursor.Store
     if store.Tx.Mode = W.ModeReadOnly then throwError ("ReadOnlyError", "The transaction is read-only.")
     if cursor.KeyOnly then throwError ("InvalidStateError", "The cursor is a key cursor.")
-    let key = cursor.Key.Value
-    match store.Schema.KeyPath with
-    | W.NoKeyPath -> putValue store value (ofKey key) false
-    | path ->
-        match extractKey value path with
-        | Ok (Some k) when W.compareKeys k key = 0 -> putValue store value (undefinedValue ()) false
-        | _ -> throwError ("DataError", "The effective object store of this cursor uses in-line keys and evaluating the key path of the value parameter results in a different value than the cursor's effective key.")
+    let key = if store.Schema.KeyPath = W.NoKeyPath then ofKey cursor.PrimaryKey.Value else undefinedValue ()
+    putFrom store (JsInterop.ofShared cursor) value key false cursor.PrimaryKey
 
 let cursorDelete (cursor: CursorState) : JsValue =
     checkCursor cursor
     let store = cursor.Store
     if store.Tx.Mode = W.ModeReadOnly then throwError ("ReadOnlyError", "The transaction is read-only.")
-    cursor.GotValue <- false
-    deleteRecords store (ofKey cursor.Key.Value)
+    if cursor.KeyOnly then throwError ("InvalidStateError", "The cursor is a key cursor.")
+    deleteFrom store (JsInterop.ofShared cursor) (W.only cursor.PrimaryKey.Value)
 
 // ---- indexes (IndexedDB §4.6) ---------------------------------------------------------------------------------
 
-let private indexesForStore (db: DatabaseState) (storeName: string) : IndexSchema list =
-    db.Indexes |> List.tryFind (fun (s, _) -> s = storeName) |> Option.map snd |> Option.defaultValue []
+let private setIndexes (store: StoreState) (indexes: W.IndexSchema list) =
+    let db = store.Tx.Db
+    store.Schema <- { store.Schema with Indexes = indexes }
+    db.Stores <- db.Stores |> List.map (fun s -> if s.Name = store.Schema.Name then store.Schema else s)
 
-let private setIndexesForStore (db: DatabaseState) (storeName: string) (indexes: IndexSchema list) =
-    let rest = db.Indexes |> List.filter (fun (s, _) -> s <> storeName)
-    db.Indexes <- if List.isEmpty indexes then rest else rest @ [ (storeName, indexes) ]
-
-let private makeIndexObject (store: StoreState) (schema: IndexSchema) : IndexState =
-    let idx = { Store = store; Schema = schema }
-    Binding.setPrototype (realm ()) (JsInterop.ofShared idx) (prototypeNamed "IDBIndex")
-    idx
+let private makeIndexObject (store: StoreState) (schema: W.IndexSchema) : IndexState =
+    match store.IndexObjects |> List.tryFind (fun i -> obj.ReferenceEquals(i.Schema, schema)) with
+    | Some idx -> idx
+    | None ->
+        let idx = { Store = store; Schema = schema }
+        Binding.setPrototype (realm ()) (JsInterop.ofShared idx) (prototypeNamed "IDBIndex")
+        store.IndexObjects <- idx :: store.IndexObjects
+        idx
 
 let storeIndexNames (store: StoreState) : string list =
-    indexesForStore store.Tx.Db store.Schema.Name
+    store.Schema.Indexes
     |> List.map (fun idx -> idx.Name)
     |> List.sortWith (fun a b -> W.compareKeys (W.KString a) (W.KString b))
 
@@ -1042,10 +1101,12 @@ let createIndex (store: StoreState) (name: string) (keyPathVal: JsValue) (option
         throwError ("InvalidStateError", "Indexes can only be created during a version change transaction.")
     if store.Deleted then throwError ("InvalidStateError", "The object store has been deleted.")
     if not (isActive tx) then throwError ("TransactionInactiveError", "The transaction is not active.")
-    let existing = indexesForStore tx.Db store.Schema.Name
+    let existing = store.Schema.Indexes
     if existing |> List.exists (fun i -> i.Name = name) then
         throwError ("ConstraintError", "An index with the specified name already exists.")
-    let path = keyPathOf keyPathVal
+    let path =
+        if JsInterop.valueKind keyPathVal = 6 then keyPathOf keyPathVal
+        else W.PathString (Binding.toDOMString keyPathVal)
     if not (validKeyPath path) then
         throwError ("SyntaxError", "The keyPath parameter is not a valid key path.")
     let multiEntry, unique =
@@ -1057,8 +1118,27 @@ let createIndex (store: StoreState) (name: string) (keyPathVal: JsValue) (option
         match path with
         | W.PathList _ -> throwError ("InvalidAccessError", "The multiEntry option cannot be set when keyPath is an array.")
         | _ -> ()
-    let schema : IndexSchema = { Name = name; KeyPath = path; MultiEntry = multiEntry; Unique = unique }
-    setIndexesForStore tx.Db store.Schema.Name (existing @ [ schema ])
+    let schema : W.IndexSchema = { Name = name; KeyPath = path; MultiEntry = multiEntry; Unique = unique }
+    setIndexes store (schema :: existing)
+    // Values are opaque to storage. Extract once during the upgrade; subsequent
+    // writes supply their own keys, and reads never have to deserialize a scan.
+    queueSchema tx (fun () ->
+        match getAllHost store W.unbounded 0 W.WhatRecords with
+        | Error e -> Error e
+        | Ok records ->
+            let mutable rows = []
+            for pk, bytes in records do
+                let keys = extractIndexKeys (StructuredClone.deserialize bytes.Value) schema
+                if not keys.IsEmpty then rows <- (pk.Value, keys) :: rows
+            hostUnit (fun w ->
+                w.Byte W.OpCreateIndex
+                VmWire.writeInt w tx.HostId
+                VmWire.writeString w (storeName store)
+                W.writeIndex w schema
+                VmWire.writeInt w (List.length rows)
+                for pk, keys in rows do
+                    W.writeKey w pk
+                    writeKeys w keys))
     makeIndexObject store schema
 
 let deleteIndex (store: StoreState) (name: string) =
@@ -1067,77 +1147,49 @@ let deleteIndex (store: StoreState) (name: string) =
         throwError ("InvalidStateError", "Indexes can only be deleted during a version change transaction.")
     if store.Deleted then throwError ("InvalidStateError", "The object store has been deleted.")
     if not (isActive tx) then throwError ("TransactionInactiveError", "The transaction is not active.")
-    let existing = indexesForStore tx.Db store.Schema.Name
+    let existing = store.Schema.Indexes
     if not (existing |> List.exists (fun i -> i.Name = name)) then
         throwError ("NotFoundError", "The specified index was not found.")
-    setIndexesForStore tx.Db store.Schema.Name (existing |> List.filter (fun i -> i.Name <> name))
+    setIndexes store (existing |> List.filter (fun i -> i.Name <> name))
+    queueSchema tx (fun () ->
+        hostUnit (fun w ->
+            w.Byte W.OpDeleteIndex
+            VmWire.writeInt w tx.HostId
+            VmWire.writeString w (storeName store)
+            VmWire.writeString w name))
 
 let openIndex (store: StoreState) (name: string) : IndexState =
     if store.Deleted then throwError ("InvalidStateError", "The object store has been deleted.")
     if store.Tx.Phase = 2 then throwError ("InvalidStateError", "The transaction has finished.")
-    match indexesForStore store.Tx.Db store.Schema.Name |> List.tryFind (fun i -> i.Name = name) with
+    match store.Schema.Indexes |> List.tryFind (fun i -> i.Name = name) with
     | Some schema -> makeIndexObject store schema
     | None -> throwError ("NotFoundError", "The specified index was not found.")
 
 let private checkIndex (idx: IndexState) =
+    if indexDeleted idx then throwError ("InvalidStateError", "The index has been deleted.")
     checkStore idx.Store false
-    if not (indexesForStore idx.Store.Tx.Db idx.Store.Schema.Name |> List.exists (fun i -> i.Name = idx.Schema.Name)) then
-        throwError ("InvalidStateError", "The index has been deleted.")
 
-let private extractIndexKeys (value: JsValue) (schema: IndexSchema) : W.Key list =
-    if schema.MultiEntry then
-        match schema.KeyPath with
-        | W.PathString s ->
-            match evaluatePathString value s with
-            | Some arr when JsInterop.valueKind arr = 6 ->
-                let len = JsInterop.arrayLength arr
-                let mutable keys = []
-                for i in 0 .. len - 1 do
-                    match toKey (JsInterop.getIndex arr i) with
-                    | Some k when not (keys |> List.exists (fun prev -> W.compareKeys prev k = 0)) -> keys <- keys @ [ k ]
-                    | _ -> ()
-                keys
-            | _ ->
-                match extractKey value schema.KeyPath with
-                | Ok (Some k) -> [ k ]
-                | _ -> []
-        | _ ->
-            match extractKey value schema.KeyPath with
-            | Ok (Some k) -> [ k ]
-            | _ -> []
-    else
-        match extractKey value schema.KeyPath with
-        | Ok (Some k) -> [ k ]
-        | _ -> []
+let private indexQuery (idx: IndexState) (range: W.Range) (direction: string) (limit: int) (what: int) read =
+    let tx = idx.Store.Tx
+    queueRequest tx (JsInterop.ofShared idx) (fun () ->
+        host (fun w ->
+            w.Byte W.OpIndexQuery
+            VmWire.writeInt w tx.HostId
+            VmWire.writeString w (storeName idx.Store)
+            VmWire.writeString w idx.Schema.Name
+            W.writeRange w range
+            writeDirection w direction
+            VmWire.writeInt w limit
+            w.Byte what) read)
 
-let private queryIndexMatches (idx: IndexState) (range: W.Range) =
-    getAllHost idx.Store W.unbounded 0 W.WhatRecords
-    |> mapOk (fun records ->
-        let matches = ResizeArray<W.Key * W.Key * byte[]>()
-        for (pkOpt, valOpt) in records do
-            match pkOpt, valOpt with
-            | Some pk, Some rawBytes ->
-                let value = StructuredClone.deserialize rawBytes
-                for idxKey in extractIndexKeys value idx.Schema do
-                    if W.rangeIncludes range idxKey then
-                        matches.Add(idxKey, pk, rawBytes)
-            | _ -> ()
-        matches
-        |> Seq.toList
-        |> List.sortWith (fun (k1, pk1, _) (k2, pk2, _) ->
-            let c = W.compareKeys k1 k2
-            if c <> 0 then c else W.compareKeys pk1 pk2))
+let private readIndexItem (r: VmWire.Reader) (keyOnly: bool) =
+    if keyOnly then ofKey (W.readKey r) else StructuredClone.deserialize (W.readByteArray r)
 
 let indexGet (idx: IndexState) (query: JsValue) (keyOnly: bool) : JsValue =
     checkIndex idx
     let range = toRange query true
-    queueRequest idx.Store.Tx (JsInterop.ofShared idx) (fun () ->
-        queryIndexMatches idx range
-        |> mapOk (fun records ->
-            match records with
-            | (_, pk, rawBytes) :: _ ->
-                if keyOnly then ofKey pk else StructuredClone.deserialize rawBytes
-            | [] -> undefinedValue ()))
+    indexQuery idx range "next" 1 (if keyOnly then W.WhatKeys else W.WhatValues) (fun r ->
+        if VmWire.readInt r = 0 then undefinedValue () else readIndexItem r keyOnly)
 
 let indexGetAll (idx: IndexState) (queryOrOptions: JsValue) (count: int64 option) (keyOnly: bool) : JsValue =
     checkIndex idx
@@ -1145,37 +1197,27 @@ let indexGetAll (idx: IndexState) (queryOrOptions: JsValue) (count: int64 option
         JsInterop.valueKind queryOrOptions = 7
         && (JsInterop.tryShared<KeyRangeState> queryOrOptions).IsNone
         && (toKey queryOrOptions).IsNone
-    let query, count =
+    let query, count, direction =
         if isOptions then
             let c = JsInterop.get queryOrOptions "count"
-            JsInterop.get queryOrOptions "query",
-            (if Binding.isUndefined c then None else Some (Binding.toUnsignedLong c))
-        else queryOrOptions, count
+            let d = directionOf (JsInterop.get queryOrOptions "direction")
+            JsInterop.get queryOrOptions "query", (if Binding.isUndefined c then None else Some (Binding.toUnsignedLong c)), d
+        else queryOrOptions, count, "next"
     let range = toRange query false
-    let limit = match count with Some c when c > 0L && c < 2147483647L -> Some (int c) | _ -> None
-    queueRequest idx.Store.Tx (JsInterop.ofShared idx) (fun () ->
-        queryIndexMatches idx range
-        |> mapOk (fun records ->
-            let sliced =
-                match limit with
-                | Some n when records.Length > n -> List.take n records
-                | _ -> records
-            let array = JsInterop.newArray 0
-            sliced |> List.iteri (fun i (_, pk, rawBytes) ->
-                JsInterop.setIndex array i (if keyOnly then ofKey pk else StructuredClone.deserialize rawBytes))
-            array))
+    let limit = match count with Some c when c > 0L && c < 2147483647L -> int c | _ -> 0
+    indexQuery idx range direction limit (if keyOnly then W.WhatKeys else W.WhatValues) (fun r ->
+        let n = VmWire.readInt r
+        let array = JsInterop.newArray 0
+        for i in 0 .. n - 1 do JsInterop.setIndex array i (readIndexItem r keyOnly)
+        array)
 
 let indexCount (idx: IndexState) (query: JsValue) : JsValue =
     checkIndex idx
-    let range = toRange query false
-    queueRequest idx.Store.Tx (JsInterop.ofShared idx) (fun () ->
-        queryIndexMatches idx range
-        |> mapOk (fun records -> JsInterop.ofInt records.Length))
+    indexQuery idx (toRange query false) "next" 0 W.WhatCount (fun r -> JsInterop.ofInt (VmWire.readInt r))
 
-let indexOpenCursor (idx: IndexState) (_query: JsValue) (direction: JsValue) (_keyOnly: bool) : JsValue =
+let indexOpenCursor (idx: IndexState) (query: JsValue) (direction: JsValue) (keyOnly: bool) : JsValue =
     checkIndex idx
-    ignore (directionOf direction)
-    queueRequest idx.Store.Tx (JsInterop.ofShared idx) (fun () -> Ok (JsInterop.nullValue ()))
+    openCursorFrom idx.Store (Some idx) query direction keyOnly
 
 // ---- connections and transactions as script sees them -----------------------------------------------------------
 
@@ -1219,21 +1261,15 @@ let createStore (db: DatabaseState) (name: string) (options: JsValue) : StoreSta
     | W.PathString "" | W.PathList _ when autoIncrement ->
         throwError ("InvalidAccessError", "The autoIncrement option was set but the keyPath option was empty or an array.")
     | _ -> ()
-    let created =
+    queueSchema tx (fun () ->
         hostUnit (fun w ->
             w.Byte W.OpCreateStore
             VmWire.writeInt w tx.HostId
             VmWire.writeString w name
             W.writeKeyPath w path
-            VmWire.writeBool w autoIncrement)
-    match created with
-    | Error e -> throwError e
-    | Ok () -> ()
-    let schema : W.StoreSchema = { Name = name; KeyPath = path; AutoIncrement = autoIncrement }
+            VmWire.writeBool w autoIncrement))
+    let schema : W.StoreSchema = { Name = name; KeyPath = path; AutoIncrement = autoIncrement; Indexes = [] }
     db.Stores <- db.Stores @ [ schema ]
-    match tx.StoreObjects |> List.tryFind (fun (n, _) -> n = name) with
-    | Some (_, old) when old.Deleted -> tx.StoreObjects <- tx.StoreObjects |> List.filter (fun (n, _) -> n <> name)
-    | _ -> ()
     storeObject tx schema
 
 /// IDBDatabase.deleteObjectStore().
@@ -1241,11 +1277,9 @@ let deleteStore (db: DatabaseState) (name: string) =
     let tx = activeUpgrade db
     if not (db.Stores |> List.exists (fun s -> s.Name = name)) then
         throwError ("NotFoundError", "The specified object store was not found.")
-    match hostUnit (fun w -> w.Byte W.OpDeleteStore; VmWire.writeInt w tx.HostId; VmWire.writeString w name) with
-    | Error e -> throwError e
-    | Ok () -> ()
+    queueSchema tx (fun () ->
+        hostUnit (fun w -> w.Byte W.OpDeleteStore; VmWire.writeInt w tx.HostId; VmWire.writeString w name))
     db.Stores <- db.Stores |> List.filter (fun s -> s.Name <> name)
-    db.Indexes <- db.Indexes |> List.filter (fun (s, _) -> s <> name)
     for (n, store) in tx.StoreObjects do
         if n = name then store.Deleted <- true
 

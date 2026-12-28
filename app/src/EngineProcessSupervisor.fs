@@ -65,6 +65,11 @@ let private forwardedPrefixes : byte[][] =
        Encoding.ASCII.GetBytes "[engine-vm] consuming prepared "
        Encoding.ASCII.GetBytes "[wasm-cold] "
        Encoding.ASCII.GetBytes "[compile-baseline-v4] "
+       Encoding.ASCII.GetBytes "[cps-precfg] "
+       Encoding.ASCII.GetBytes "[cps-opt] "
+       Encoding.ASCII.GetBytes "[lowir-opt] "
+       Encoding.ASCII.GetBytes "[js-iv] "
+       Encoding.ASCII.GetBytes "[tier-error] "
        Encoding.ASCII.GetBytes "[tier-enter] "
        Encoding.ASCII.GetBytes "[tier-up] "
        Encoding.ASCII.GetBytes "[tier-skip] " |]

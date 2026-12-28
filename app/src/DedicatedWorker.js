@@ -9,16 +9,20 @@
     var keys = Object.keys, tagOf = Object.prototype.toString, array = Array.isArray;
     var fromChar = String.fromCharCode, charCode = String.prototype.charCodeAt;
     var substring = String.prototype.slice, fromArray = Array.from, indexOf = Array.prototype.indexOf;
+    var arraySlice = Array.prototype.slice;
     var toBigInt = BigInt, detached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get;
     var str = String, NativeError = Error, NativeTypeError = TypeError, NativeRangeError = RangeError;
     var NativeDate = Date, time = Date.now, dateValue = Date.prototype.getTime, NativeRegExp = RegExp;
     var NativeMap = Map, NativeSet = Set, mapGet = Map.prototype.get, mapSet = Map.prototype.set;
+    var mapDelete = Map.prototype.delete;
     var mapEach = Map.prototype.forEach, setEach = Set.prototype.forEach, setAdd = Set.prototype.add;
     var NativePromise = Promise, promiseResolve = NativePromise.resolve, promiseThen = NativePromise.prototype.then;
     var NativeBuffer = ArrayBuffer, NativeBytes = Uint8Array, NativeView = DataView;
     var getFloat = NativeView.prototype.getFloat64, putFloat = NativeView.prototype.setFloat64;
     var copy = NativeBytes.prototype.set, slice = NativeBytes.prototype.slice;
     var bufferSize = Object.getOwnPropertyDescriptor(NativeBuffer.prototype, 'byteLength').get;
+    var resizable = Object.getOwnPropertyDescriptor(NativeBuffer.prototype, 'resizable').get;
+    var capacity = Object.getOwnPropertyDescriptor(NativeBuffer.prototype, 'maxByteLength').get;
     var transfer = NativeBuffer.prototype.transfer, isView = NativeBuffer.isView;
     var types = create(null), errorTypes = create(null);
     var list = ['DataView','Int8Array','Int16Array','Int32Array','Uint8Array','Uint8ClampedArray',
@@ -26,7 +30,7 @@
     for (var t = 0; t < list.length; t++) types[list[t]] = scope[list[t]];
     list = ['Error','EvalError','RangeError','ReferenceError','SyntaxError','TypeError','URIError'];
     for (var j = 0; j < list.length; j++) errorTypes[list[j]] = scope[list[j]];
-    var max = 4194305, closed = false;
+    var max = 4194313, closed = false;
     function io(op, view, n) { return $browser_worker_io(op, view, n); }
     function cloneError() {
         var error = new NativeError('Value could not be cloned');
@@ -40,8 +44,8 @@
     }
     // Browser.DomBindings.StructuredClone: depth-first records and back
     // references, little-endian scalar fields and UTF-16 code units.
-    function reader(bytes, localShared) {
-        var pos = 0, seen = [], ports = [], view = new NativeView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    function reader(bytes, localShared, ports) {
+        var pos = 0, seen = [], view = new NativeView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         function byte() { if (pos >= bytes.length) cloneError(); return bytes[pos++]; }
         function int() { return byte() | byte() << 8 | byte() << 16 | byte() << 24; }
         function int64() { var lo = int() >>> 0, hi = int(); return hi * 4294967296 + lo; }
@@ -88,13 +92,22 @@
             case 10: value = new NativeDate(number()); break;
             case 11: value = new NativeRegExp(string(), string()); break;
             case 12: value = block().buffer; break;
+            case 21:
+                var maximum = number();
+                n = int();
+                if (n < 0 || n > bytes.length - pos) cloneError();
+                value = new NativeBuffer(n, {maxByteLength: maximum});
+                apply(copy, new NativeBytes(value), [new NativeBytes(bytes.buffer, bytes.byteOffset + pos, n)]);
+                pos += n;
+                break;
             case 13:
                 name = string();
                 if (!types[name]) cloneError();
                 seen[id] = undefined;
                 buffer = read(); offset = number();
                 var ctor = types[name];
-                value = new ctor(buffer, offset, number());
+                n = number();
+                value = n === -1 ? new ctor(buffer, offset) : new ctor(buffer, offset, n);
                 break;
             case 14:
                 value = new NativeMap(); seen[id] = value; n = int();
@@ -109,8 +122,8 @@
                 value = new ErrorCtor(string()); break;
             case 18:
                 var portIdx = int();
-                if (portIdx < 0 || portIdx >= 4096) cloneError();
-                value = ports[portIdx] || (ports[portIdx] = createStubPort());
+                if (!ports || portIdx < 0 || portIdx >= ports.length) cloneError();
+                value = ports[portIdx];
                 break;
             case 19:
                 var sabIdx = int(), sabLen = int64(), sabMax = int64(), sabGrow = byte() !== 0;
@@ -148,12 +161,9 @@
             seen[id] = value;
             return value;
         }
-        return {byte: byte, int: int, int64: int64, string: string, read: read, ports: function () {
-            for (var k = 0; k < ports.length; k++) if (!ports[k]) ports[k] = createStubPort();
-            return ports;
-        }};
+        return {byte: byte, int: int, int64: int64, string: string, read: read};
     }
-    function writer(localShared) {
+    function writer(localShared, ports) {
         var bytes = new NativeBytes(256), pos = 0, seen = new NativeMap(), count = 0;
         function reserve(n) {
             if (pos + n > max) throw new NativeRangeError('Worker message too large');
@@ -195,6 +205,11 @@
             var idx = apply(mapGet, seen, [v]);
             if (idx !== undefined) { byte(7); int(idx); return; }
             apply(mapSet, seen, [v, count++]);
+            if (portState(v)) {
+                var portIdx = ports ? apply(indexOf, ports, [v]) : -1;
+                if (portIdx < 0) cloneError();
+                byte(18); int(portIdx); return;
+            }
             var tag = apply(substring, apply(tagOf, v, []), [8, -1]);
             if (wasmShared) {
                 var wm = wasmShared.tryExport(v);
@@ -237,11 +252,18 @@
             } else if (tag === 'ArrayBuffer') {
                 var n = apply(bufferSize, v, []);
                 if (apply(detached, v, [])) cloneError();
-                byte(12); int(n); reserve(n);
+                if (apply(resizable, v, [])) { byte(21); number(apply(capacity, v, [])); }
+                else byte(12);
+                int(n); reserve(n);
                 apply(copy, bytes, [new NativeBytes(v), pos]); pos += n;
             } else if (types[tag] && isView(v)) {
-                byte(13); string(tag); write(v.buffer, depth + 1);
-                number(v.byteOffset); number(tag === 'DataView' ? v.byteLength : v.length);
+                var mode = $js_view_length_mode(v);
+                if (mode < 0) cloneError();
+                var dv = tag === 'DataView';
+                byte(13); string(tag);
+                write(dv ? $js_dataview_buffer(v) : $js_typed_array_buffer(v), depth + 1);
+                number(dv ? $js_dataview_byte_offset(v) : $js_typed_array_byte_offset(v));
+                number(mode ? -1 : dv ? $js_dataview_byte_length(v) : $js_typed_array_length(v));
             } else if (tag === 'Map' || tag === 'Set') {
                 var map = tag === 'Map', entries = [];
                 apply(map ? mapEach : setEach, v, [function (item, key) {
@@ -348,11 +370,9 @@
         }
         return out;
     };
-    scope.structuredClone = function structuredClone(value) {
-        var shared = [];
-        var w = writer(shared);
-        w.write(value, 0);
-        return reader(w.finish(), shared).read();
+    scope.structuredClone = function structuredClone(value, options) {
+        if (!arguments.length) throw new NativeTypeError('structuredClone requires a value');
+        return localClone(value, options, null, false).data;
     };
     var localBlobs = create(null), localBlobSeq = 0;
     function toBytes(part) {
@@ -438,25 +458,7 @@
     meta = null;
     scope.postMessage = function postMessage(value, options) {
         if (arguments.length === 0) throw new NativeTypeError('postMessage requires a message');
-        var transfers = array(options) ? options : options && options.transfer;
-        var buffers = [], i;
-        if (transfers != null) {
-            var items = fromArray(transfers);
-            for (i = 0; i < items.length; i++) {
-                var b = items[i];
-                try { apply(bufferSize, b, []); } catch (_) { cloneError(); }
-                if (apply(detached, b, []) || apply(indexOf, buffers, [b]) !== -1) cloneError();
-                buffers[buffers.length] = b;
-            }
-        }
-        try {
-            var packet = writer(); packet.byte(1); packet.write(value, 0);
-            for (i = 0; i < buffers.length; i++) if (apply(detached, buffers[i], [])) cloneError();
-            for (i = 0; i < buffers.length; i++) apply(transfer, buffers[i], [0]);
-            packet.send();
-        } finally {
-            io(6, null, 0);
-        }
+        sendMessage(0, value, options, null);
     };
     scope.close = function close() { closed = true; io(3, null, 0); };
     function Event(type, options) {
@@ -487,14 +489,76 @@
     ErrorEvent.prototype = create(Event.prototype);
     ErrorEvent.prototype.constructor = ErrorEvent;
     function MessagePort() { throw new NativeTypeError('Illegal constructor'); }
-    MessagePort.prototype = create(null);
+    MessagePort.prototype = create(EventTarget.prototype);
     MessagePort.prototype.constructor = MessagePort;
     define(MessagePort.prototype, Symbol.toStringTag, {value: 'MessagePort'});
-    MessagePort.prototype.postMessage = function (message) {
+    // Routes > 0 are endpoints whose queues live in the document. Negative
+    // routes are bridges for channels created here. Neither is script-visible.
+    var routes = new NativeMap(), nextRoute = -1, states = new WeakMap();
+    var weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
+    function portState(port) { return apply(weakGet, states, [port]); }
+    function receiver(port) {
+        var state = portState(port);
+        if (!state) throw new NativeTypeError('Illegal invocation');
+        return state;
+    }
+    // Control frames share the same FIFO as data. The native write copies
+    // synchronously, so a delivery credit needs no per-message clone writer.
+    var header = new NativeBytes(13), headerView = new NativeView(header.buffer);
+    var putInt = NativeView.prototype.setInt32;
+    header[0] = 1;
+    function control(id, code, other) {
+        apply(putInt, headerView, [1, id, true]);
+        apply(putInt, headerView, [5, code, true]);
+        if (code === -5) apply(putInt, headerView, [9, other, true]);
+        if (!closed && io(2, header, code === -5 ? 13 : 9) !== 1)
+            throw new NativeRangeError('Worker message queue full');
+    }
+    function startPort(state) {
+        if (state.closed || state.started) return;
+        state.started = true;
+        if (state.id > 0) control(state.id, -2);
+        else schedulePort(state);
+    }
+    define(MessagePort.prototype, 'onmessage', {
+        configurable: true, enumerable: true,
+        get: function () { return receiver(this).handler; },
+        set: function (handler) {
+            var state = receiver(this);
+            state.handler = typeof handler === 'function' ? handler : null;
+            startPort(state);
+        }
+    });
+    MessagePort.prototype.postMessage = function (message, options) {
         if (arguments.length === 0) throw new NativeTypeError('postMessage requires a message');
+        var state = receiver(this);
+        if (state.id > 0 && !state.closed) sendMessage(state.id, message, options, this);
+        else if (state.peer && state.peer.id < 0) sendMessage(state.peer.id, message, options, this);
+        else {
+            var packet = localClone(message, options, this, true);
+            if (state.peer && !state.closed) enqueue(state.peer, packet);
+        }
     };
-    MessagePort.prototype.start = function () {};
-    MessagePort.prototype.close = function () {};
+    MessagePort.prototype.start = function () { startPort(receiver(this)); };
+    MessagePort.prototype.close = function () {
+        var state = receiver(this);
+        if (state.closed) return;
+        state.closed = true;
+        state.queue = [];
+        var peer = state.peer;
+        state.peer = null;
+        if (peer) peer.peer = null;
+        var id = state.id || (peer && peer.id);
+        if (id) { apply(mapDelete, routes, [id]); control(id, -1); }
+    };
+    function MessageChannel() {
+        if (!(this instanceof MessageChannel)) throw new NativeTypeError('MessageChannel requires new');
+        var a = makePort(0), b = makePort(0);
+        a.peer = b; b.peer = a;
+        define(this, 'port1', {value: a.port, enumerable: true});
+        define(this, 'port2', {value: b.port, enumerable: true});
+    }
+    scope.MessageChannel = MessageChannel;
     scope.Event = Event; scope.MessageEvent = MessageEvent; scope.ErrorEvent = ErrorEvent; scope.MessagePort = MessagePort;
     function makeTarget(target, isScope) {
         var map = create(null);
@@ -536,12 +600,160 @@
             return !event.defaultPrevented;
         };
     }
-    function createStubPort() {
+    function makePort(id) {
         var port = create(MessagePort.prototype);
-        port.dispatchEvent = makeTarget(port, false);
-        port.onmessage = null;
+        var state = {port: port, id: id, closed: false, peer: null, handler: null, started: false,
+            queue: [], head: 0, scheduled: false, dispatch: makeTarget(port, false)};
+        apply(weakSet, states, [port, state]);
+        port.dispatchEvent = state.dispatch;
         port.onmessageerror = null;
-        return port;
+        if (id) apply(mapSet, routes, [id, state]);
+        return state;
+    }
+    function enqueue(state, packet) {
+        if (state.id < 0) {
+            sendMessage(state.id, packet.data, packet.ports, null);
+            return;
+        }
+        state.queue[state.queue.length] = packet;
+        schedulePort(state);
+    }
+    function schedulePort(state) {
+        if (state.started && !state.closed && !state.scheduled && state.head < state.queue.length) {
+            state.scheduled = true;
+            schedule(function () {
+                state.scheduled = false;
+                if (state.closed) return;
+                var packet = state.queue[state.head];
+                state.queue[state.head++] = undefined;
+                if (state.head === state.queue.length) { state.head = 0; state.queue = []; }
+                else if (state.head * 2 >= state.queue.length) {
+                    state.queue = apply(arraySlice, state.queue, [state.head]);
+                    state.head = 0;
+                }
+                var event = new MessageEvent('message', packet);
+                event.isTrusted = true;
+                state.dispatch(event);
+                schedulePort(state);
+            }, 0, false, []);
+        }
+    }
+    function transfers(options, source, sequence) {
+        var list = options && sequence && options[Symbol.iterator] != null ? options : options && options.transfer;
+        var ports = [], buffers = [];
+        if (list !== undefined && options != null) {
+            var items = fromArray(list);
+            for (var i = 0; i < items.length; i++) {
+                var item = items[i], state = portState(item);
+                if (state) {
+                    if (state.closed || item === source || apply(indexOf, ports, [item]) !== -1) cloneError();
+                    ports[ports.length] = item;
+                } else {
+                    try { apply(bufferSize, item, []); } catch (_) { cloneError(); }
+                    if (apply(detached, item, []) || apply(indexOf, buffers, [item]) !== -1) cloneError();
+                    buffers[buffers.length] = item;
+                }
+            }
+        }
+        return {ports: ports, buffers: buffers};
+    }
+    function validate(items) {
+        var i;
+        for (i = 0; i < items.buffers.length; i++) if (apply(detached, items.buffers[i], [])) cloneError();
+        for (i = 0; i < items.ports.length; i++) if (portState(items.ports[i]).closed) cloneError();
+    }
+    function detach(items) {
+        for (var i = 0; i < items.buffers.length; i++) apply(transfer, items.buffers[i], [0]);
+    }
+    function move(old, id) {
+        var fresh = makePort(id);
+        fresh.peer = old.peer;
+        if (old.peer) old.peer.peer = fresh;
+        fresh.queue = old.queue; fresh.head = old.head;
+        fresh.fences = old.fences || 0;
+        old.closed = true; old.peer = null; old.queue = [];
+        return fresh;
+    }
+    function localClone(value, options, source, sequence) {
+        var items = transfers(options, source, sequence), shared = [], ports = [];
+        var w = writer(shared, items.ports);
+        w.write(value, 0);
+        validate(items);
+        detach(items);
+        for (var i = 0; i < items.ports.length; i++) {
+            var old = portState(items.ports[i]);
+            var fresh = move(old, old.id);
+            if (old.id && old.started) { fresh.fences++; control(old.id, -4); }
+            ports[i] = fresh.port;
+        }
+        return {data: reader(w.finish(), shared, ports).read(), ports: ports};
+    }
+    function sendMessage(id, value, options, source) {
+        var items = transfers(options, source, true), ports = items.ports, ids = [], i;
+        if (ports.length > 4096) cloneError();
+        try {
+            var w = writer(null, ports);
+            w.byte(1); w.int(id); w.int(ports.length);
+            for (i = 0; i < ports.length; i++) {
+                ids[i] = portState(ports[i]).id || nextRoute--;
+                w.int(ids[i]);
+            }
+            w.write(value, 0);
+            validate(items);
+            w.send();
+            detach(items);
+        } finally { io(6, null, 0); }
+        var bridges = [];
+        for (i = 0; i < ports.length; i++) {
+            var old = portState(ports[i]);
+            if (old.id) {
+                old.closed = true;
+                apply(mapDelete, routes, [old.id]);
+            } else bridges[bridges.length] = move(old, ids[i]);
+        }
+        // These messages were cloned at post time; forward that snapshot,
+        // preserving nested transfers before any subsequent peer sends.
+        for (i = 0; i < bridges.length; i++) {
+            var bridge = bridges[i];
+            for (var j = bridge.head; j < bridge.queue.length; j++) enqueue(bridge, bridge.queue[j]);
+            bridge.queue = []; bridge.head = 0;
+        }
+        // Once both ends of a worker-created channel have moved, the
+        // document can link them directly and outlive this worker.
+        for (i = 0; i < bridges.length; i++) {
+            var a = bridges[i], b = a.peer;
+            if (b && b.id < 0) {
+                control(a.id, -5, b.id);
+                apply(mapDelete, routes, [a.id]); apply(mapDelete, routes, [b.id]);
+                a.peer = null; b.peer = null;
+            }
+        }
+    }
+    function receiveMessage(bytes) {
+        var ports = [], r = reader(bytes, null, ports), id = r.int(), count = r.int();
+        var state = id ? apply(mapGet, routes, [id]) : null;
+        if (id && !state) return; // transferred back or closed while in flight
+        if (count === -1) {
+            apply(mapDelete, routes, [id]);
+            if (state.peer) state.peer.peer = null;
+            state.peer = null;
+            return;
+        }
+        if (count === -4) { state.fences--; return; }
+        if (id > 0 && (!state.started || state.fences)) return;
+        var event;
+        try {
+            if (count < 0 || count > 4096) cloneError();
+            for (var i = 0; i < count; i++) ports[i] = makePort(r.int()).port;
+            event = new MessageEvent('message', {data: r.read(), ports: ports});
+        } catch (_) { event = new MessageEvent('messageerror'); }
+        event.isTrusted = true;
+        if (!id) dispatch(event);
+        else {
+            control(id, -3);
+            if (id > 0) state.dispatch(event);
+            else if (state.peer) enqueue(state.peer, {data: event.data, ports: event.ports});
+        }
     }
     var dispatch = makeTarget(scope, true);
     var reporting = false;
@@ -974,16 +1186,8 @@
         var size = io(0, null, 0);
         if (size === -2) { arm(); return; }
         if (size === -1) report(error);
-        else if (size > 0) {
-            var event;
-            try {
-                var r = reader(input(size));
-                event = new MessageEvent('message', {data: r.read(), ports: r.ports()});
-            }
-            catch (_) { event = new MessageEvent('messageerror'); }
-            event.isTrusted = true;
-            dispatch(event);
-        } else {
+        else if (size > 0) receiveMessage(input(size));
+        else {
             var index = nextTimer();
             if (index >= 0 && timers[index].at <= time()) {
                 var timer = timers[index];

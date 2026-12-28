@@ -386,42 +386,36 @@ let rec private iterLeaves (node: Node<'K, 'V>) : (('K * 'V) seq) =
                 yield! iterLeaves children.[i]
     }
 
-/// Iterate all key-value pairs in reverse leaf order (descending).
-let rec private iterLeavesReverse (node: Node<'K, 'V>) : (('K * 'V) seq) =
-    seq {
-        match node with
-        | Leaf(keys, values, count) ->
-            for i in count - 1 .. -1 .. 0 do
-                yield (keys.[i], values.[i])
-        | Internal(_, children, count) ->
-            for i in count .. -1 .. 0 do
-                yield! iterLeavesReverse children.[i]
-    }
-
 /// All key-value pairs in order.
 let toSeq (tree: BPlusTree<'K, 'V>) : ('K * 'V) seq =
     match tree.Root with
     | None -> Seq.empty
     | Some root -> iterLeaves root
 
-/// Range query: all pairs with lower <= key <= upper (bounds optional).
-let range (lower: 'K option) (upper: 'K option) (tree: BPlusTree<'K, 'V>) : ('K * 'V) seq =
+/// Seek both endpoints through the separators. A separator belongs to its right
+/// child, so both inclusive endpoints use upper-bound search at internal nodes.
+let private bounded reverse lower upper (tree: BPlusTree<'K, 'V>) =
+    let rec visit node =
+        seq {
+            match node with
+            | Leaf(keys, values, count) ->
+                let first = match lower with None -> 0 | Some k -> searchKeys tree.Compare keys count k
+                let last = match upper with None -> count | Some k -> searchKeysUpper tree.Compare keys count k
+                for i in first .. last - 1 do
+                    let j = if reverse then last - 1 - (i - first) else i
+                    yield keys.[j], values.[j]
+            | Internal(keys, children, count) ->
+                let first = match lower with None -> 0 | Some k -> searchKeysUpper tree.Compare keys count k
+                let last = match upper with None -> count | Some k -> searchKeysUpper tree.Compare keys count k
+                for i in first .. last do
+                    yield! visit children.[if reverse then last - (i - first) else i]
+        }
     match tree.Root with
     | None -> Seq.empty
-    | Some root ->
-        iterLeaves root
-        |> Seq.filter (fun (k, _) ->
-            let aboveLower = match lower with Some l -> tree.Compare k l >= 0 | None -> true
-            let belowUpper = match upper with Some u -> tree.Compare k u <= 0 | None -> true
-            aboveLower && belowUpper)
+    | Some root -> visit root
+
+/// Range query: all pairs with lower <= key <= upper (bounds optional).
+let range lower upper tree = bounded false lower upper tree
 
 /// Reverse range query.
-let rangeReverse (lower: 'K option) (upper: 'K option) (tree: BPlusTree<'K, 'V>) : ('K * 'V) seq =
-    match tree.Root with
-    | None -> Seq.empty
-    | Some root ->
-        iterLeavesReverse root
-        |> Seq.filter (fun (k, _) ->
-            let aboveLower = match lower with Some l -> tree.Compare k l >= 0 | None -> true
-            let belowUpper = match upper with Some u -> tree.Compare k u <= 0 | None -> true
-            aboveLower && belowUpper)
+let rangeReverse lower upper tree = bounded true lower upper tree

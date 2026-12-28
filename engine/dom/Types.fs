@@ -104,7 +104,7 @@ type MutationObserverState = {
 /// steps of the URL object it belongs to (None for one made by its constructor).
 [<SharedJsObject>]
 type UrlSearchParamsState = {
-    mutable List: (string * string) list
+    List: ResizeArray<string * string>
     mutable Update: (unit -> unit) option
 }
 
@@ -221,7 +221,10 @@ type MessagePortState = {
     mutable Enabled: bool
     mutable Closed: bool
     mutable Pending: JsValue list
+    mutable Incoming: JsValue list
     mutable Scheduled: bool
+    mutable Forward: (JsValue -> unit) option
+    mutable Disconnect: (unit -> unit) option
 }
 
 /// The event target of a MessagePort.
@@ -449,9 +452,18 @@ let prototypeNamed (name: string) : JsValue =
     | Some (_, p) -> p
     | None -> Binding.prototypeOf (world ()).Realm name
 
+/// Replace the contents without changing the object seen by live iterators.
+let replaceUrlSearchParams (state: UrlSearchParamsState) (pairs: (string * string) list) =
+    state.List.Clear()
+    for pair in pairs do state.List.Add(pair)
+
+let urlSearchParamsList (state: UrlSearchParamsState) =
+    [ for i in 0 .. state.List.Count - 1 -> state.List.[i] ]
+
 /// A URLSearchParams object with the list (no URL object yet).
 let newUrlSearchParams (list: (string * string) list) : UrlSearchParamsState =
-    let state = { List = list; Update = None }
+    let state = { List = ResizeArray<string * string>(); Update = None }
+    replaceUrlSearchParams state list
     Binding.setPrototype (world ()).Realm (JsInterop.ofShared state) (prototypeNamed "URLSearchParams")
     state
 

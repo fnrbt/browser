@@ -1615,6 +1615,35 @@ let private runWptUrl () =
             Object.prototype.toString.call(sp.entries()), typeof webkitURL, URL.parse('nope') === null].join('|');
         var wantParams = 'a=%C3%A9&c=x+y|\u00e9|1|true|2|https://h/p?z=1&q=w|x=1&y=2|k:v,k2:v2|a,c|[object URLSearchParams Iterator]|function|true';
         if (params !== wantParams) failures.push('URLSearchParams: ' + params);
+        var live = new URLSearchParams('a=1&b=2&b=3&c=4');
+        var seen = [];
+        live.forEach(function (value, key, target) {
+            seen.push(key + value);
+            if (key === 'a') {
+                target.delete('b', '2');
+                target.append('d', '5');
+            } else if (key === 'b') {
+                target.delete('a');
+            }
+        });
+        if (seen.join() !== 'a1,b3,d5') failures.push('URLSearchParams live forEach: ' + seen);
+        u.search = '?z=0&b=1&a=2&b=3';
+        var entries = u.searchParams.entries(), values = u.searchParams.values();
+        var steps = [entries.next().value.join('')];
+        u.searchParams.sort();
+        steps.push(entries.next().value.join(''), values.next().value);
+        u.searchParams.set('b', '4');
+        steps.push(values.next().value, entries.next().value.join(''));
+        u.href = 'https://h/?p=5&q=6&r=7&s=8';
+        steps.push(entries.next().value.join(''));
+        u.search = '?t=9';
+        steps.push(values.next().done);
+        if (steps.join() !== 'z0,b1,2,4,z0,s8,true') failures.push('URLSearchParams live iterators: ' + steps);
+        var many = new URLSearchParams(), total = 0, position = 0;
+        for (var j = 0; j < 2048; ++j) many.append('k', String(j));
+        many.forEach(function (v) { total += Number(v); });
+        for (var v of many.values()) if (v === String(position)) ++position;
+        if (total !== 2096128 || position !== 2048) failures.push('URLSearchParams traversal: ' + total + '/' + position);
         document.title = order.map(function (k) { return k + ' ' + counts[k].pass + '/' + counts[k].total; }).join(', ')
             + (failures.length ? ' || ' + failures.join(' || ') : '');
         """

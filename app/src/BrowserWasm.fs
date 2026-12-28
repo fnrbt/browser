@@ -973,6 +973,16 @@ let private copyBufferBacking slots =
         | ValueSome(struct (ptr, len)) -> ValueSome(struct (HeapBytes ptr, len))
         | ValueNone -> ValueNone
 
+// -1 is a length-tracking view. DataView counts bytes, while a typed
+// array cannot expose an incomplete element at the end of a resized buffer.
+let private effectiveViewBytes slots offset bufferLength stored =
+    if stored <> -1 || offset < 0L || offset > bufferLength then int64 stored
+    else
+        let available = bufferLength - offset
+        let width = hidden slots Slot.typedArrayBytesPerElement
+        if not (isSmi width) then available
+        else available - available % int64 (smi (int64 width))
+
 /// Copies up to `destLen` bytes from a JS TypedArray view directly into a native byte buffer.
 /// Never allocates in or invokes the VM/JS heap. Returns bytes copied, or -1 if invalid/detached.
 let internal copyTypedArrayToNative (viewBits: int32) (destPtr: nativeint) (destLen: int) : int =
@@ -987,7 +997,7 @@ let internal copyTypedArrayToNative (viewBits: int32) (destPtr: nativeint) (dest
             match copyBufferBacking buffer with
             | ValueNone -> -1
             | ValueSome(struct (storage, bufferLength)) ->
-                let viewLength = if rawViewLength < 0 then bufferLength - offset else int64 rawViewLength
+                let viewLength = effectiveViewBytes slots offset bufferLength rawViewLength
                 if offset < 0L || viewLength < 0L || offset > bufferLength || viewLength > bufferLength - offset then -1
                 else
                     let count = int (min viewLength (int64 destLen))
@@ -1029,7 +1039,7 @@ let internal copyNativeToTypedArray (viewBits: int32) (srcPtr: nativeint) (srcLe
             match copyBufferBacking buffer with
             | ValueNone -> -1
             | ValueSome(struct (storage, bufferLength)) ->
-                let viewLength = if rawViewLength < 0 then bufferLength - offset else int64 rawViewLength
+                let viewLength = effectiveViewBytes slots offset bufferLength rawViewLength
                 if offset < 0L || viewLength < 0L || offset > bufferLength || viewLength > bufferLength - offset then -1
                 else
                     let count = int (min viewLength (int64 srcLen))
@@ -1063,7 +1073,7 @@ let private sourceCommand (realm: Realm) (mode: int) source =
     match backing buffer with
     | ValueNone -> -2L
     | ValueSome(struct (storage, bufferLength)) ->
-        let length = ValueOption.defaultValue bufferLength viewLength
+        let length = int (effectiveViewBytes slots (int64 offset) (int64 bufferLength) (ValueOption.defaultValue bufferLength viewLength))
         if offset < 0 || length < 0 || offset > bufferLength || length > bufferLength - offset then -2L
         elif length > MaxModuleBytes then 0L
         elif compile && not (realm.CanCompile length) then -1L
