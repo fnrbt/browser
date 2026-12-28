@@ -797,6 +797,13 @@ module private DocumentRuntime =
         let scrollX, scrollY = doc.ScrollX, doc.ScrollY
         let bandStep = max 256.0 (floor height)
         let bandIdx = int (floor (max 0.0 scrollY / bandStep))
+        // The ready list extends half a viewport beyond both ends of its band.
+        // Keep half that overscan in reserve. Always test against the painted
+        // band, not the last scroll position, so repeated hits cannot drift.
+        let coversViewport paintedBand =
+            let start = float paintedBand * bandStep
+            let margin = height * 0.25
+            scrollY >= start - margin && scrollY <= start + bandStep + margin
         let root =
             match precomputedRoot with
             | Some r -> r
@@ -815,7 +822,7 @@ module private DocumentRuntime =
                      && prevHeight = height
                      && prevScale = doc.LastScale
                      && prevEpoch = paintEpoch
-                     && prevBandIdx = bandIdx
+                     && coversViewport prevBandIdx
                      && not doc.ResourcesDirty ->
                 Some (prevW, prevH, prevBg)
             | _ -> None

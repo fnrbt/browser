@@ -1,9 +1,10 @@
 // After building app/App.fsproj with its engine image:
-//   tools/heavy.sh -t 120 -m 4 bash tools/frame-bench.sh [all|scroll|canvas] [samples] &
+//   tools/heavy.sh -t 120 -m 4 bash tools/frame-bench.sh [all|scroll|jitter|canvas] [samples] &
 // One persistent document worker per workload. Wall time from the document call
 // through a completed CPU raster, not display cadence. No shell/UI, shell viewport
 // culling, vsync or PNG encoding. Replay clock control and checks are outside timing.
 #r "Rbt.Renderer.dll"
+#r "Rbt.Html.Engine.dll"
 #r "Engine.dll"
 #r "Engine.Host.dll"
 #r "App.dll"
@@ -16,10 +17,10 @@ open App.EngineDocumentSession
 open Rbt.Renderer
 
 let cases, count =
-    let usage () = failwith "Usage: bash tools/frame-bench.sh [all|scroll|canvas] [samples]"
+    let usage () = failwith "Usage: bash tools/frame-bench.sh [all|scroll|jitter|canvas] [samples]"
     let names = function
-        | "all" -> [ "scroll"; "canvas" ]
-        | ("scroll" | "canvas") as name -> [ name ]
+        | "all" -> [ "scroll"; "jitter"; "canvas" ]
+        | ("scroll" | "jitter" | "canvas") as name -> [ name ]
         | _ -> usage ()
     match Array.tail (Environment.GetCommandLineArgs()) with
     | [||] -> names "all", 240
@@ -46,7 +47,7 @@ let checkPixels name index offset (fb: Framebuffer) =
         if not (App.Sim.ImageCompare.pixelMatches fb x y color 0) then
             failwithf "%s frame %d: pixel (%d,%d) expected rgb(%d,%d,%d), got %08x"
                 name index x y r g b fb.Px.Span.[y * fb.W + x]
-    if name = "scroll" then
+    if name <> "canvas" then
         // A half-row step changes at least one probe at each end of the viewport.
         for y in [ 8; 48; 528; 568 ] do
             let row = (offset + y) / 80
@@ -58,8 +59,9 @@ let checkPixels name index offset (fb: Framebuffer) =
             expect x y ((x + phase) % 256) (x % 256) phase
 
 let run name =
-    let scroll = name = "scroll"
-    let html = File.ReadAllText(Path.Combine(__SOURCE_DIRECTORY__, "../tests/bench/frame-" + name + ".html"))
+    let scroll = name <> "canvas"
+    let page = if scroll then "scroll" else "canvas"
+    let html = File.ReadAllText(Path.Combine(__SOURCE_DIRECTORY__, "../tests/bench/frame-" + page + ".html"))
     let clock = App.EngineVmInputs.ReplayInputs(0L, Seq.empty)
     let w, h = float width, float height
     use doc = Session.StartAsync("https://bench.invalid/" + name, html, w, h, 1., inputs = clock) |> wait
@@ -78,7 +80,7 @@ let run name =
     if scroll && not (first.Ops |> List.exists (function Browser.DrawOp.DrawGlyphs _ -> true | _ -> false)) then
         failwith "Scroll page has no text to paint"
     // The ready frame may reuse a loading frame that we never rasterized.
-    let mutable cached = Browser.RenderService.translateScrollable first.Ops
+    let mutable cached = Browser.RenderService.translateScrollable 1.0 first.Ops
     draw cached first |> checkPixels name 0 0
 
     let total = Array.zeroCreate<float> count
@@ -86,8 +88,11 @@ let run name =
     let paint = Array.zeroCreate<float> count
     let mutable reused = 0
     for i = 1 to warmup + count do
-        // A continuous triangular sweep: 120 steps down, 120 back, no repeated end frames.
-        let offset = if scroll then 40 * (120 - abs (i % 240 - 120)) else 0
+        let offset =
+            match name with
+            | "jitter" -> height + (if i % 2 = 0 then 40 else -40)
+            | "scroll" -> 40 * (120 - abs (i % 240 - 120))
+            | _ -> 0
         if not scroll then
             clock.AdvanceTo(16L * int64 i)
             doc.AdvanceClockAsync(clock.NowMs).GetAwaiter().GetResult()
@@ -97,7 +102,7 @@ let run name =
             if scroll then doc.FrameAsync(w, h, 1., 0., float offset) |> wait
             else doc.PumpFrameAsync(w, h, 1., 0., 0.) |> wait
         let received = Stopwatch.GetTimestamp()
-        if not frame.OpsUnchanged then cached <- Browser.RenderService.translateScrollable frame.Ops
+        if not frame.OpsUnchanged then cached <- Browser.RenderService.translateScrollable 1.0 frame.Ops
         let fb = draw cached frame
         let finish = Stopwatch.GetTimestamp()
         if not frame.Ready || frame.ContentHeight < h + float offset then
