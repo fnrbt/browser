@@ -975,12 +975,46 @@ let private refreshResourcesCore (doc: Document) =
                     fullClear "order-layer"
                 else
                     let deltaRulesBuf = ResizeArray<CssParser.StyleSheetItem>()
+                    // For a newly inserted sheet, `.dialog a` cannot affect any
+                    // existing link if the document has no .dialog. Filter only
+                    // the invalidation delta, never the installed sheet. Removed
+                    // rules must still cover matches from before DOM mutations.
+                    let mutable presentClasses = None
+                    let hasClassName name =
+                        let classes =
+                            match presentClasses with
+                            | Some names -> names
+                            | None ->
+                                let names = HashSet<string>()
+                                let ws = [|' '; '\t'; '\n'; '\r'; '\u000C'|]
+                                for KeyValue(_, n) in doc.Nodes do
+                                    match getAttribute n "class" with
+                                    | Some value ->
+                                        for token in value.Split(ws, System.StringSplitOptions.RemoveEmptyEntries) do
+                                            names.Add token |> ignore
+                                    | None -> ()
+                                presentClasses <- Some names
+                                names
+                        classes.Contains name
+                    let rec possible selector =
+                        match selector with
+                        | CssParser.Combined (left, _, _) ->
+                            match Cascade.getKeySelector left with
+                            | CssParser.Class name -> hasClassName name && possible left
+                            | _ -> possible left
+                        | _ -> true
                     for (_, _, _, _, _, rules) as e in oldEntries do
                         if not (commonSlots.Contains (slotKeyOf e)) then
                             for r in rules do deltaRulesBuf.Add r
                     for (_, _, _, _, _, rules) as e in newEntries do
-                        if not (commonSlots.Contains (slotKeyOf e)) then
-                            for r in rules do deltaRulesBuf.Add r
+                        let key = slotKeyOf e
+                        if not (commonSlots.Contains key) then
+                            let added = not (oldBySlot.ContainsKey key)
+                            for r in rules do
+                                match r with
+                                | CssParser.NormalRule rule when added ->
+                                    if List.exists possible rule.Selectors then deltaRulesBuf.Add r
+                                | _ -> deltaRulesBuf.Add r
                     for sk in movedSlots do
                         let oSrc, oRules = oldBySlot.[sk]
                         let nSrc, nRules = newBySlot.[sk]

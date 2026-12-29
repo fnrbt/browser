@@ -6289,7 +6289,7 @@ let private testIncrementalStylesheetEviction () =
         let html =
             """<html><head><style>
                 body { margin: 0; }
-                #u, #v, #w { width: 50px; height: 20px; }
+                div { width: 50px; height: 20px; }
             </style></head><body>
                 <div id="t" class="target" style="height:20px">T</div>
                 <div id="u">U1</div>
@@ -6319,13 +6319,23 @@ let private testIncrementalStylesheetEviction () =
             let traces = ResizeArray<string>()
             doc.TraceLayout <- Some traces.Add
             let st1 = Browser.MutableDom.createElement doc.Factory "style" []
-            Browser.MutableDom.appendChild st1 (Browser.MutableDom.createText doc.Factory ".target { width: 200px; }")
+            Browser.MutableDom.appendChild st1 (Browser.MutableDom.createText doc.Factory ".target { width: 200px; } .expanded div { height: 75px; }")
             Browser.MutableDom.appendChild head st1
             Browser.VmDocument.refreshResources doc
             let box2 = Browser.VmDocument.layout doc 800.0 600.0
             let incTrace = traces |> Seq.exists (fun s -> s.StartsWith("evict stylesheet-incremental"))
             let reusedSibs = traces |> Seq.exists (fun s -> s.StartsWith("end ") && not (s.Contains("reused=0 ")))
             let targetW = (findBoxId target.id box2).Value.width
+            let other = (findId "u" doc.Root).Value
+            let height box = (findBoxId other.id box).Value.height
+            let initial = height box2
+            // A class absent at insertion can later activate the installed sheet.
+            let body = (findTag "body" doc.Root).Value
+            Browser.MutableDom.setAttribute body "class" "other\u000Cexpanded"
+            let expanded = height (Browser.VmDocument.layout doc 800.0 600.0)
+            Browser.MutableDom.removeChild head st1 |> ignore
+            Browser.VmDocument.refreshResources doc
+            let removed = height (Browser.VmDocument.layout doc 800.0 600.0)
             traces.Clear()
             let st2 = Browser.MutableDom.createElement doc.Factory "style" []
             Browser.MutableDom.appendChild st2 (Browser.MutableDom.createText doc.Factory "* { box-sizing: border-box; }")
@@ -6334,7 +6344,8 @@ let private testIncrementalStylesheetEviction () =
             ignore (Browser.VmDocument.layout doc 800.0 600.0)
             let fullTrace = traces |> Seq.exists (fun s -> s.StartsWith("evict stylesheet entries="))
             let passed = incTrace && reusedSibs && abs (targetW - 200.0) < 0.1 && fullTrace
-            passed, sprintf "inc=%b reused=%b targetW=%.1f full=%b traces=%A" incTrace reusedSibs targetW fullTrace (List.ofSeq traces)
+                         && initial = 20. && expanded = 75. && removed = 20.
+            passed, sprintf "inc=%b reused=%b targetW=%.1f full=%b heights=%A traces=%A" incTrace reusedSibs targetW fullTrace (initial, expanded, removed) (List.ofSeq traces)
     )
 
 let private testHostContextDoesNotInvalidateBodySpliceOrUnrelatedAttrs () =
