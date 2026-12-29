@@ -15270,6 +15270,10 @@ let private testBatch70CompatAndPerf () =
             let scrollTop = Browser.VmDocument.computedStyle doc spanA "scrollPaddingTop"
             Browser.MutableDom.setStyle spanA "scroll-padding-top" "7px"
             let updatedTop = Browser.VmDocument.computedStyle doc spanA "scroll-padding-top"
+            Browser.MutableDom.setStyle spanA "background-size" "25% 50%"
+            let size = Browser.VmDocument.computedStyle doc spanA "backgroundSize"
+            Browser.MutableDom.setStyle spanA "background-size" "cover"
+            let updatedSize = Browser.VmDocument.computedStyle doc spanA "background-size"
             let noRelayout = doc.Layout.IsNone && not (traceLines |> Seq.exists (fun l -> l.StartsWith("begin ")))
             let zeroCascadesOnSibling = traceLines |> Seq.exists (fun l -> l.Contains("style-read-path") && l.Contains("cascades=0"))
             Browser.MutableDom.setStyle spanA "color" "rgb(255, 0, 0)"
@@ -15278,10 +15282,11 @@ let private testBatch70CompatAndPerf () =
             let passed =
                 layoutCleared && noRelayout && zeroCascadesOnSibling
                 && scrollTop = "12%" && updatedTop = "7px"
+                && size = "25% 50%" && updatedSize = "cover"
                 && opB = "0.9" && toB = "50% 50%" && trB = "none" && tlB = "none" && dpB = "inline"
                 && colA = "rgb(255, 0, 0)" && colChild = "rgb(255, 0, 0)"
-            passed, sprintf "cleared=%b noRelayout=%b zeroC=%b opB=%A toB=%A trB=%A tlB=%A dpB=%A colA=%A colC=%A scrollPadding=%A -> %A"
-                        layoutCleared noRelayout zeroCascadesOnSibling opB toB trB tlB dpB colA colChild scrollTop updatedTop
+            passed, sprintf "cleared=%b noRelayout=%b zeroC=%b opB=%A toB=%A trB=%A tlB=%A dpB=%A colA=%A colC=%A scrollPadding=%A -> %A backgroundSize=%A -> %A"
+                        layoutCleared noRelayout zeroCascadesOnSibling opB toB trB tlB dpB colA colChild scrollTop updatedTop size updatedSize
     )
 
 let private testBatch78TabFocusScroll () =

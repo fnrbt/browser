@@ -981,32 +981,44 @@ let private refreshResourcesCore (doc: Document) =
                     // without the required class or ID. Filter only
                     // the invalidation delta, never the installed sheet. Removed
                     // rules must still cover matches from before DOM mutations.
-                    let mutable presentKeys = None
-                    let keys () =
-                        match presentKeys with
-                        | Some pair -> pair
+                    // ID-only selectors need no class tokenization, and a
+                    // class-only sheet need not collect the document's IDs.
+                    let mutable presentIds = None
+                    let mutable presentClasses = None
+                    let hasId id =
+                        match presentIds with
+                        | Some (ids: HashSet<string>) -> ids.Contains id
+                        | None ->
+                            let ids = HashSet<string>()
+                            doc.Nodes |> Map.iter (fun _ n ->
+                                match getAttribute n "id" with
+                                | Some value -> ids.Add value |> ignore
+                                | None -> ())
+                            presentIds <- Some ids
+                            ids.Contains id
+                    let hasClass name =
+                        match presentClasses with
+                        | Some (classes: HashSet<string>) -> classes.Contains name
                         | None ->
                             let classes = HashSet<string>()
-                            let ids = HashSet<string>()
                             let ws = [|' '; '\t'; '\n'; '\r'; '\u000C'|]
-                            for KeyValue(_, n) in doc.Nodes do
-                                match getAttribute n "id" with
-                                | Some id -> ids.Add id |> ignore
-                                | None -> ()
+                            // Repeated rows often share the entire class list.
+                            let mutable previous = ""
+                            doc.Nodes |> Map.iter (fun _ n ->
                                 match getAttribute n "class" with
-                                | Some value ->
+                                | Some value when value <> previous ->
+                                    previous <- value
                                     for token in value.Split(ws, System.StringSplitOptions.RemoveEmptyEntries) do
                                         classes.Add token |> ignore
-                                | None -> ()
-                            let pair = classes, ids
-                            presentKeys <- Some pair
-                            pair
+                                | _ -> ())
+                            presentClasses <- Some classes
+                            classes.Contains name
                     let rec possible selector =
                         match selector with
                         | CssParser.Combined (left, _, _) ->
                             match Cascade.getKeySelector left with
-                            | CssParser.Class name -> (fst (keys ())).Contains name && possible left
-                            | CssParser.Id id -> (snd (keys ())).Contains id && possible left
+                            | CssParser.Class name -> hasClass name && possible left
+                            | CssParser.Id id -> hasId id && possible left
                             | _ -> possible left
                         | _ -> true
                     for (_, _, _, _, _, rules) as e in oldEntries do
@@ -2673,6 +2685,10 @@ let computedStyle (doc: Document) (node: DomNode) (property: string) =
         let needsOnlyComputedValue =
             match name with
             | "color" | "background-color" | "opacity" | "visibility" | "direction"
+            // CSSOM returns the background layers' computed values, not
+            // their painted dimensions or positions within the box.
+            | "background-image" | "background-size" | "background-position" | "background-repeat"
+            | "background-origin" | "background-clip" | "background-attachment"
             | "font-family" | "font-weight" | "font-style" | "text-align"
             | "position" | "z-index" | "overflow" | "overflow-x" | "overflow-y"
             | "pointer-events" | "cursor" | "box-sizing" | "float" | "clear"
