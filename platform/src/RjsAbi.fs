@@ -350,12 +350,6 @@ let private readU32AsI64 (buf: byte[]) (off: int) : int64 =
 let private readI64 (buf: byte[]) (off: int) : int64 =
     readU32AsI64 buf off ||| (readU32AsI64 buf (off + 4) <<< 32)
 
-let private copyBytes (src: byte[]) (srcOff: int) (dst: byte[]) (dstOff: int) (len: int) : unit =
-    let mutable i = 0
-    while i < len do
-        dst.[dstOff + i] <- src.[srcOff + i]
-        i <- i + 1
-
 // Pure UTF-8 encode (handles BMP + ASCII; surrogate pairs encode as 4-byte UTF-8).
 let utf8Encode (s: string) : byte[] =
     if s.Length = 0 then [||]
@@ -513,7 +507,7 @@ let private copyBlob (buf: byte[]) (off: int) (len: int) : byte[] =
     if len <= 0 then [||]
     else
         let dst = Array.zeroCreate<byte> len
-        copyBytes buf off dst 0 len
+        Array.blit buf off dst 0 len
         dst
 
 // ---- Request encoder -------------------------------------------------------
@@ -574,7 +568,7 @@ let encodeRequest (req: RjsCompileRequest) : byte[] =
         if src.Length = 0 then (0, 0)
         else
             let off = sp
-            copyBytes src 0 buf (stringsOff + off) src.Length
+            Array.blit src 0 buf (stringsOff + off) src.Length
             sp <- sp + src.Length
             (off, src.Length)
 
