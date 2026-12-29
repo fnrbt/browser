@@ -1267,20 +1267,27 @@ let attributeChanged (element: DomNode) (attribute: string) (value: string optio
 /// unchecks the others of its group (the input element's insertion steps); a select's list of
 /// options runs the selectedness setting algorithm.
 let childrenChanged (parent: DomNode) (added: DomNode list) (removed: DomNode list) =
-    let rec checkedRadios (node: DomNode) (into: ResizeArray<DomNode>) =
-        if nodeKind node = 1 then
-            if isElementNamed node "input" && inputType node = "radio" && MutableDom.isChecked node then into.Add node
-            for child in node.children do checkedRadios child into
-    let radios = ResizeArray<DomNode>()
-    for node in added do checkedRadios node radios
-    // In tree order each insertion unchecks the group's earlier members: the last checked wins.
-    for i in radios.Count - 1 .. -1 .. 0 do
-        let radio = radios.[i]
+    // Collect only checked radios, in reverse tree order: the last checked wins.
+    let rec checkedRadios (node: DomNode) acc =
+        if nodeKind node <> 1 then acc
+        else
+            let mutable radios = acc
+            if isElementNamed node "input" && inputType node = "radio" && MutableDom.isChecked node then
+                radios <- node :: radios
+            if node.elementChildCount > 0 then
+                let mutable child = node.firstChild
+                while child.IsSome do
+                    radios <- checkedRadios child.Value radios
+                    child <- child.Value.nextSibling
+            radios
+    let mutable radios = []
+    for node in added do radios <- checkedRadios node radios
+    for radio in radios do
         if MutableDom.isChecked radio then
             for other in radioGroup radio do MutableDom.setCheckedness other false false
-    Selects.childrenChanged parent added removed
     match Selects.affectedSelect parent with
     | Some select ->
+        Selects.childrenChanged select added removed
         if Binding.isNodeInitialized select then Collections.syncSelectIndices select
     | None -> ()
     // A removed modal dialog leaves the top layer and is no longer modal (HTML dialog removing

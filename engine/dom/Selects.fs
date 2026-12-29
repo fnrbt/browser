@@ -147,17 +147,16 @@ let affectedSelect (parent: DomNode) : DomNode option =
         | _ -> None
     else None
 
-/// Nodes were inserted into or removed from `parent`: when that changes a select's list of
-/// options, the selection the list had before is settled, an inserted option that is selected
-/// deselects the others (single choice), and the selectedness setting algorithm runs.
-let childrenChanged (parent: DomNode) (added: DomNode list) (removed: DomNode list) =
-    match affectedSelect parent with
-    | Some select ->
+/// A change to the affected select's options clears an explicit empty selection. Only a
+/// single-choice select needs to settle its old and new option lists.
+let childrenChanged (select: DomNode) (added: DomNode list) (removed: DomNode list) =
+    let multiple = isMultiple select
+    if not multiple || noneChosen select then
         let addedOptions = added |> List.collect optionsIn
-        let removedOptions = removed |> List.collect optionsIn
-        if not addedOptions.IsEmpty || not removedOptions.IsEmpty then
-            let options = optionsOf select
-            if not (isMultiple select) then
+        if not addedOptions.IsEmpty || removed |> List.exists (fun node -> not (optionsIn node).IsEmpty) then
+            if multiple then clearNoneChosen select
+            else
+                let options = optionsOf select
                 let isAdded (o: DomNode) = addedOptions |> List.exists (fun a -> obj.ReferenceEquals(a, o))
                 settle select (options |> List.filter (fun o -> not (isAdded o)))
                 clearNoneChosen select
@@ -166,6 +165,4 @@ let childrenChanged (parent: DomNode) (added: DomNode list) (removed: DomNode li
                     for o in options do
                         if not (obj.ReferenceEquals(o, chosen)) then setSelectedness o false false
                 | None -> ()
-            else clearNoneChosen select
-            settle select options
-    | None -> ()
+                settle select options
