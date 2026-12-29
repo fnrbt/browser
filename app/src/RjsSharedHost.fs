@@ -94,8 +94,8 @@ let private liveSeed seedShapeCount : RjsCompileRequest =
       GlobalIcs = Array.empty }
 
 let private requestLock = obj()
-let exchangeRaw (req: RjsCompileRequest) =
-    let bytes = encodeRequest req
+let private exchangeRaw req observations =
+    let bytes = encodeRequestWithFeedback req observations
     lock requestLock (fun () -> App.RjsWorkerClient.exchangeBytes bytes) |> decodeResponse
 
 let private installCode va (bytes: byte[]) =
@@ -179,20 +179,49 @@ let entryOrFail (result: Result<int64, string>) : nativeint =
         nativeint entry
     | Error e -> failwithf "RjsInstaller: %s" e
 
+// The baseline records a tagged function index per method call, zero before
+// the first call and -1 after conflicting targets. Follow one level of callees
+// to match the worker's two-level inliner. Read only on the VM thread.
+type private CallSites = Collections.Generic.Dictionary<int, ResizeArray<int>>
+
+let private observeCalls (sites: CallSites option) caller =
+    match sites with
+    | Some table when table.ContainsKey caller ->
+        let observations = ResizeArray<int * int>()
+        let addCalls owner =
+            match table.TryGetValue owner with
+            | false, _ -> ()
+            | true, cells ->
+                let mutable i = 0
+                while i < cells.Count && observations.Count < MaxCallObservations do
+                    let cell = cells.[i]
+                    let value = Marshal.ReadInt64(nativeint (FuncTable.tierSiteAddress cell))
+                    if value > 0L then observations.Add(cell, int (value >>> 3))
+                    i <- i + 1
+        addCalls caller
+        if observations.Count > 0 && observations.Count < MaxCallObservations then
+            let seen = Collections.Generic.HashSet<int>()
+            seen.Add caller |> ignore
+            for i = 0 to observations.Count - 1 do
+                let _, target = observations.[i]
+                if seen.Add target then addCalls target
+        observations.ToArray()
+    | _ -> Array.empty
+
 /// The compiler thread receives an immutable snapshot, never VM pointers to
 /// dereference. If a lazy/script compile consumed the reserved addresses in
 /// the meantime, regenerate against the current cursors before publishing.
-let private captureTier (session: RjsSession) site () =
+let private captureTier (session: RjsSession) sites caller site () =
     let world = NameSymbols.worldGeneration ()
     let snapshot () =
         synchronize session
         makeRequest session KindTierSite 0 [||] [||] site
-    let req = lock sessionLock snapshot
+    let req, observations = lock sessionLock (fun () -> snapshot (), observeCalls sites caller)
     fun current ->
         // A previous world must not send a symbol delta after a new seed.
         let response =
             lock requestLock (fun () ->
-                if current () && world = NameSymbols.worldGeneration () then exchangeRaw req
+                if current () && world = NameSymbols.worldGeneration () then exchangeRaw req observations
                 else Error "expired worker tier")
         match response with
         | Error e -> Error e
@@ -209,17 +238,27 @@ let private captureTier (session: RjsSession) site () =
                            && session.PermFreeCursor = req.PermFreeCursor && session.NextSymbolId = req.NextSymbolId
                            && (resp.Shapes.Length = 0 || session.NextShapeCounter = req.NextShapeCounter) then resp
                         else
-                            match exchangeRaw (snapshot ()) with
+                            match exchangeRaw (snapshot ()) observations with
                             | Error e -> failwith e
                             | Ok fresh -> fresh
                     prepareInstall reply
                     installResponse session reply |> entryOrFail |> int64))
 
-let private armDeferred (session: RjsSession) (response: RjsCompileResponse) =
+let private armDeferred (session: RjsSession) (sites: CallSites option) (response: RjsCompileResponse) =
     for descriptor in response.LazyStubs do
         match tierDescriptor descriptor with
         | Some (site, funcId, ft, loop, threshold, trace) ->
-            BaselineV4.registerWorkerTierSite site funcId ft loop threshold trace (captureTier session site)
+            BaselineV4.registerWorkerTierSite site funcId ft loop threshold trace (captureTier session sites ft site)
+        | None when descriptor.Flags = CallFeedbackDescriptor ->
+            let table = Option.get sites
+            let cell = descriptor.SourceId
+            if cell <= 0 || cell >= response.NewNextFuncIdx then invalidOp "Invalid worker call feedback slot"
+            match table.TryGetValue descriptor.FtIdx with
+            | true, cells -> cells.Add cell
+            | false, _ ->
+                let cells = ResizeArray<int>()
+                cells.Add cell
+                table.Add(descriptor.FtIdx, cells)
         | None ->
             let ft = descriptor.FtIdx
             BaselineV4.registerWorkerLazyBody ft (fun () ->
@@ -228,6 +267,10 @@ let private armDeferred (session: RjsSession) (response: RjsCompileResponse) =
                     compileLazyBody session ft |> entryOrFail |> ignore))
 
 let createLiveSession (seedShapeCount: int64 option) (log: string -> unit) : RjsSession =
+    let sites =
+        match Environment.GetEnvironmentVariable "JS_TIER_INLINE" with
+        | "calls" | "fields" -> Some (CallSites())
+        | _ -> None
     let ops : RjsHostOps = {
         ReadGuest = fun va dst off len ->
             Marshal.Copy(nativeint va, dst, off, len)
@@ -237,7 +280,11 @@ let createLiveSession (seedShapeCount: int64 option) (log: string -> unit) : Rjs
             true
         InstallCodeRx = installCode
         ExchangeRequest = fun request ->
-            match exchangeRaw (bindSources request) with
+            let req = bindSources request
+            let req =
+                if sites.IsSome then { req with Flags = req.Flags ||| ReqFlagCallFeedback }
+                else req
+            match exchangeRaw req Array.empty with
             | Error e -> Error e
             | Ok response ->
                 prepareInstall response
@@ -246,7 +293,7 @@ let createLiveSession (seedShapeCount: int64 option) (log: string -> unit) : Rjs
     }
     let session = createSession (liveSeed seedShapeCount) ops
     session.SentNames <- Some 0
-    session.AfterInstall <- Some (armDeferred session)
+    session.AfterInstall <- Some (armDeferred session sites)
     session
 
 let mutable private pageSession : (int64 * RjsSession) option = None

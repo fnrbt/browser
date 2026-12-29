@@ -40,6 +40,12 @@ let KindTierSite = 4
 let ReqFlagTierProbes = 256
 [<Literal>]
 let ReqFlagSeedDelta = 512
+[<Literal>]
+let ReqFlagCallFeedback = 1024
+[<Literal>]
+let CallFeedbackDescriptor = 8
+[<Literal>]
+let MaxCallObservations = 128
 
 // Request flags
 [<Literal>]
@@ -512,7 +518,8 @@ let private copyBlob (buf: byte[]) (off: int) (len: int) : byte[] =
 
 // ---- Request encoder -------------------------------------------------------
 
-let encodeRequest (req: RjsCompileRequest) : byte[] =
+let encodeRequestWithFeedback (req: RjsCompileRequest) (observations: (int * int)[]) : byte[] =
+    if observations.Length > MaxCallObservations then invalidArg "observations" "too many call observations"
     let mods = req.Modules
     let edges = req.Edges
     let builtins = req.Builtins
@@ -560,7 +567,8 @@ let encodeRequest (req: RjsCompileRequest) : byte[] =
     let wordsOff = if words.Length = 0 then 0 else let o = align8 cur in cur <- o + words.Length * WordCacheEntrySize; o
     let gicsOff = if gics.Length = 0 then 0 else let o = align8 cur in cur <- o + gics.Length * GlobalIcEntrySize; o
     let stringsOff = if strCap = 0 then 0 else let o = align8 cur in cur <- o + strCap; o
-    let totalBytes = align8 cur
+    let feedbackOff = align8 cur
+    let totalBytes = feedbackOff + 8 * observations.Length
 
     let buf = Array.zeroCreate<byte> totalBytes
     let mutable sp = 0
@@ -619,6 +627,14 @@ let encodeRequest (req: RjsCompileRequest) : byte[] =
     writeI32 buf 0xF8 stringsOff
     writeI32 buf 0xFC strCap
     writeI32 buf 0x100 req.SourceShmBytes
+    if observations.Length <> 0 then
+        writeI32 buf 0x108 feedbackOff
+        writeI32 buf 0x10C observations.Length
+        for i = 0 to observations.Length - 1 do
+            let site, target = observations.[i]
+            let p = feedbackOff + 8 * i
+            writeI32 buf p site
+            writeI32 buf (p + 4) target
 
     for i = 0 to mods.Length - 1 do
         let p = modsOff + i * ModuleEntrySize
@@ -684,6 +700,8 @@ let encodeRequest (req: RjsCompileRequest) : byte[] =
         writeI64 buf (p + 8) gics.[i].IcSlotVa
 
     buf
+
+let encodeRequest req = encodeRequestWithFeedback req Array.empty
 
 // ---- Request decoder -------------------------------------------------------
 
