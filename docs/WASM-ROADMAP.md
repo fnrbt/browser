@@ -278,9 +278,17 @@ The import page is independent of the near-quota control page and runs in the sa
 
 ### Promotion witnesses (milestones 4 and 5)
 
-Call promotion and live-loop transfer are opt-in on the baseline tier only.
-`WASM_HOT_CALL=<n>` and `WASM_HOT_BACKEDGE=<n>` are read per compilation; unset,
-empty or `0` is off, and either flag with an effective tier other than
+Fresh page modules start on baseline. Automatic promotion runs after 2,000
+calls or at 20,000 taken loop backedges when the module fits one speculative
+compile budget (512 work units, counting each function once for entry and
+again for each loop). Larger modules stay uninstrumented: in the AVIF decoder
+even counting without publishing slowed warm execution. Explicit thresholds
+can still exercise promotion on those modules.
+The page gate checks both JS and Wasm entering
+optimized code in the same document, plus a forced baseline control.
+For isolated runs `WASM_TIER=baseline` alone disables promotion. Setting
+`WASM_HOT_CALL=<n>` or `WASM_HOT_BACKEDGE=<n>` replaces the automatic policy:
+an omitted, empty or zero threshold then disables that trigger. A positive threshold on a tier other than
 `baseline` is a configuration error, never a silent fallback. With only
 `WASM_HOT_CALL=<n>` the first `n` calls of a defined function run on the
 baseline body and call `n+1` executes the published CPS body. With only

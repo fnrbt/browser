@@ -51,7 +51,7 @@ catch {
 
 const PROMOTION = /^\[wasm-tier\] (promote|enter) (call|backedge) FuncId=(\d+)(?: site=(\d+))?\b/gm;
 
-// Opt-in promotion cases (WASM-ROADMAP milestones 4 and 5). Each fixture is run
+// Isolated promotion controls. Each fixture is run
 // with promotion off and with exactly one hot trigger enabled, and must
 // report the same behavioral digest in both runs. The compiler's
 // `[wasm-tier] enter ...` line is the independent witness that the
@@ -76,6 +76,24 @@ const promotionCases = [
       env: { WASM_TIER: 'baseline', WASM_HOT_BACKEDGE: '8' },
       trace: 'enter', kind: 'backedge', func: 1, site: 0 },
 ];
+
+// step(i) increments a global and returns 3*i+1. run(n) calls step
+// from n down to 1 in a single loop. count() reads the global so a replay
+// across the live transfer cannot hide behind a correct final sum.
+const loopModule = Buffer.from(
+    '0061736d01000000010a0260017f017f6000017f0304030000010606017f0141000b070f020372756e000105636f756e740002' +
+    '0a34031100230041016a2400200041036c41016a0b1b01017f03402001200010006a2101200041016b22000d000b20010b040023000b', 'hex');
+const jsTransitions = await readFile(join(here, '..', 'tests', 'bench', 'b4_tier_transitions.js'), 'utf8');
+const paired = {
+    name: 'paired',
+    source: `<!doctype html><script>
+${jsTransitions}
+var code = new Uint8Array([${loopModule.join(',')}]);
+var functions = new WebAssembly.Instance(new WebAssembly.Module(code), {}).exports;
+var answer = functions.run(25000);
+fetch('/result', {method:'POST', body:[checksum,total,state.entries,state.steps,state.exits,answer,functions.count()].join(':')});
+</script>`,
+};
 
 function runPage(job) {
     // job: { fixture, label, query, env, expectedReport, tier }
@@ -155,10 +173,17 @@ function runPage(job) {
                 }));
                 const enters = events.filter(e => e.verb === 'enter');
                 const promotes = events.filter(e => e.verb === 'promote');
-                if (job.trace === undefined) {
+                if (job.trace === 'paired') {
+                    for (const [kind, func] of [['call', 0], ['backedge', 1]]) {
+                        if (!enters.some(e => e.kind === kind && e.func === func) ||
+                            !stderr.includes('[tier-enter] ' + kind + ' FuncId=')) {
+                            return finish(new Error(label + ' missing JS or Wasm ' + kind + ' entry\n' + stderr));
+                        }
+                    }
+                } else if (job.trace === undefined) {
                     // Tier/import jobs make no promotion claim.
                 } else if (job.trace === 'none') {
-                    if (promotes.length || enters.length) {
+                    if (promotes.length || enters.length || (fixture === paired && stderr.includes('[tier-enter] '))) {
                         return finish(new Error(label + ' promoted while disabled: '
                             + JSON.stringify(events) + '\n' + stderr));
                     }
@@ -203,6 +228,17 @@ try {
             query: '?mode=' + job.mode,
             env: job.env, expectedReport: job.report, tier: 'baseline',
             trace: job.trace, kind: job.kind, func: job.func, site: job.site,
+        });
+    }
+    // Both language packs in the same document. Wasm uses the actual page
+    // policy, not lowered test thresholds. Exercise the JS entry controls too.
+    for (const enabled of [false, true]) {
+        await runPage({
+            fixture: paired, label: enabled ? 'automatic' : 'baseline', query: '',
+            env: enabled ? {JS_HOT_TIER:'1', JS_HOT_CALL:'30', JS_HOT_BACKEDGE:'30', JS_HOT_TIER_SYNC:'1', JS_TIER_TRACE:'1'}
+                         : {JS_HOT_TIER:'0', JS_TIER_TRACE:'1', WASM_TIER:'baseline'},
+            expectedReport: '2005000:25161756:1:8192:1:937562500:25000',
+            tier: 'baseline', unsetTier: enabled, trace: enabled ? 'paired' : 'none',
         });
     }
     console.log('PASS wasm tier page gate');
