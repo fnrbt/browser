@@ -81,6 +81,8 @@ type ClientBoxIndex = private {
     InnerOffsets: Map<int, float * float>
     ByNode: Dictionary<int, ClientFragments>
     PendingSvg: Dictionary<int, SvgViewport list>
+    // A partial index can only answer the observer set that selected it.
+    Projection: (Set<int> * IncrementalLayout.MLayoutBox) option
 }
 
 /// Only the style-only CSSOM path may reuse this map; never a source of used geometry.
@@ -2103,7 +2105,7 @@ let private addClientFragment (byNode: Dictionary<int, ClientFragments>) id ownB
     | _ -> byNode.[id] <- { Bounds = bounds; Fragments = [fragment]; OwnBox = ownBox }
 
 /// HTML queries need the outer SVG border box, not the shapes inside it.
-let private indexClientBoxes (doc: Document) root =
+let private indexClientBoxes (doc: Document) root projection =
     let byNode = Dictionary<int, ClientFragments>()
     let pending = Dictionary<int, SvgViewport list>()
     let rect matrix x y width height =
@@ -2146,16 +2148,57 @@ let private indexClientBoxes (doc: Document) root =
                 for child in box.children do
                     walk (x - sx) (y - sy) (fixedAncestor || fixedHere) matrix (depth + 1) childClips child
     walk -doc.ScrollX -doc.ScrollY false None 0 [] root
-    { ScrollLeft = doc.ScrollX; ScrollTop = doc.ScrollY; InnerOffsets = doc.InnerScroll; ByNode = byNode; PendingSvg = pending }
+    { ScrollLeft = doc.ScrollX; ScrollTop = doc.ScrollY; InnerOffsets = doc.InnerScroll; ByNode = byNode; PendingSvg = pending
+      Projection = projection }
+
+let private currentViewport (doc: Document) index =
+    index.ScrollLeft = doc.ScrollX && index.ScrollTop = doc.ScrollY &&
+    obj.ReferenceEquals(index.InnerOffsets, doc.InnerScroll)
 
 let private clientBoxes (doc: Document) root =
     match doc.ClientBoxes with
-    | Some index when index.ScrollLeft = doc.ScrollX && index.ScrollTop = doc.ScrollY &&
-                      obj.ReferenceEquals(index.InnerOffsets, doc.InnerScroll) -> index
+    | Some index when index.Projection.IsNone && currentViewport doc index -> index
     | _ ->
-        let index = indexClientBoxes doc root
+        let index = indexClientBoxes doc root None
         doc.ClientBoxes <- Some index
         index
+
+// Keep the layout paths to observed fragments, not their viewport coordinates.
+// A scroll still runs the ordinary transform, fixed-position and clip logic.
+// Layout clears ClientBoxes; changing the target set replaces the projection.
+let private observerBoxes (doc: Document) (ids: Set<int>) =
+    let sample tree =
+        let index = indexClientBoxes doc tree (Some (ids, tree))
+        doc.ClientBoxes <- Some index
+        index
+    match doc.ClientBoxes with
+    | Some index when index.Projection.IsNone && currentViewport doc index -> index
+    | Some ({ Projection = Some (previous, tree) } as index) when obj.ReferenceEquals(previous, ids) ->
+        if currentViewport doc index then index else sample tree
+    | _ ->
+        let wanted = HashSet<int>()
+        let rec includeNode (node: DomNode) =
+            if wanted.Add node.id then
+                // Flattened inlines borrow their children's and pseudo boxes.
+                match Map.tryFind node.id doc.Cache with
+                | Some entry when entry.box.style.Display = Style.Inline ->
+                    wanted.Add (-node.id - 1000) |> ignore
+                    wanted.Add (-node.id - 2000) |> ignore
+                    for child in MutableDom.effectiveChildren node do includeNode child
+                | _ -> ()
+        for id in ids do
+            match Map.tryFind id doc.Nodes with
+            | Some node -> includeNode node
+            | None -> ()
+        let rec select (box: IncrementalLayout.MLayoutBox) =
+            // SVG descendants are expanded lazily from their viewport.
+            if box.tag = "svg" then Some box
+            else
+                let children = List.choose select box.children
+                if children.IsEmpty && not (wanted.Contains box.nodeId) then None
+                else Some { box with children = children }
+        let root = doc.Layout.Value
+        sample { root with children = List.choose select root.children }
 
 let private indexedFragments (doc: Document) (index: ClientBoxIndex) (node: DomNode) =
     match index.ByNode.TryGetValue node.id with
@@ -2219,7 +2262,7 @@ let rec private fragmentsFor (doc: Document) (index: ClientBoxIndex) (node: DomN
 let intersectionBoxes (doc: Document) (ids: Set<int>) =
     // Sample the frame that was just painted. A resource that arrives during that frame
     // belongs to the next one; do not refresh and lay out again to sample intersections.
-    let indexed = clientBoxes doc doc.Layout.Value
+    let indexed = observerBoxes doc ids
     let mutable boxes = Map.empty
     for id in ids do
         match Map.tryFind id doc.Nodes with

@@ -5995,6 +5995,38 @@ let private testScrollbarSteadyStateSkipsWideProbe () =
             firstCount steadyCount steadyIsNarrow begins.Count (boxSummary box2 = boxSummary freshBox2) (boxSummary box3 = boxSummary freshBox3)
     )
 
+let private testAncestorClassSubjects () =
+    test "incremental layout: class changes reach old and new subjects, including mixed edits" (fun () ->
+        let html = """<html><head><style>
+            div { height: 10px } .old section > .left { height: 27px }
+            .new .right { height: 45px } .new .inside { width: 120px }
+            .next + aside div { height: 32px }
+            </style></head><body><main class="old"><section><div class="left"></div>
+            <div class="right"><div class="inside"></div></div></section></main>
+            <aside><div></div></aside></body></html>"""
+        match Browser.VmDocument.create dummyVmHost "https://example.invalid/" html with
+        | Error err -> false, err
+        | Ok doc ->
+            while (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do ()
+            let elements = doc.Nodes |> Map.toList |> List.map snd
+            let main = elements |> List.find (fun n -> Browser.MutableDom.getAttribute n "class" = Some "old")
+            let right = elements |> List.find (fun n -> Browser.MutableDom.getAttribute n "class" = Some "right")
+            let rec sizes (b: Browser.IncrementalLayout.MLayoutBox) =
+                let rest = List.collect sizes b.children
+                if b.tag = "div" then (b.width, b.height) :: rest else rest
+            let layout () = Browser.VmDocument.layout doc 800.0 600.0 |> sizes
+            let initial = layout ()
+            Browser.MutableDom.setAttribute right "style" "color: red"
+            Browser.MutableDom.setAttribute main "class" "new"
+            let changed = layout ()
+            Browser.MutableDom.setAttribute main "class" "new next"
+            let sibling = layout ()
+            Browser.MutableDom.setAttribute main "class" "old"
+            let restored = layout ()
+            let passed = List.map snd initial = [27.;10.;10.;10.] && List.map snd changed = [10.;45.;10.;10.]
+                         && fst changed.[2] = 120. && snd sibling.[3] = 32. && restored = initial
+            passed, sprintf "%A -> %A -> %A -> %A" initial changed sibling restored)
+
 let private testHasDirtyAncestorDoesNotViralCascade () =
     test "incremental layout: :has() with ParentKey does not virally invalidate unrelated subtrees when html is dirty" (fun () ->
         let html =
@@ -15513,6 +15545,7 @@ let runAll () =
     testShadowSlotIncrementalLayoutAndCanonical()
     testComputedStyleLightShadowHostSkipsLayoutFlush()
     testScrollbarSteadyStateSkipsWideProbe()
+    testAncestorClassSubjects()
     testHasDirtyAncestorDoesNotViralCascade()
     testDefinedAndShadowAttachDoNotTriggerClassSiblingWave()
     testUnreferencedAttributeSkipsRelayoutOnVmDocument()

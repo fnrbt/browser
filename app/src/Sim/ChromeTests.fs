@@ -5462,7 +5462,8 @@ let private testIntersectionObserverNativeSurfaceOnly () =
     test "VM IntersectionObserver samples geometry after mount and scroll, then delivers crossings in a task" (fun () ->
         let html = """<!doctype html><title>before sample</title>
         <style>body{margin:0;height:600px}#root{position:absolute;left:10px;top:200px;width:20px;height:100px;overflow:hidden}
-        #target{width:20px;height:100px}</style><div id=root></div><script>
+        #target{width:20px;height:100px}</style><div id=root></div>
+        <div id=other style="position:absolute;top:350px;height:20px"></div><script>
         var root = document.getElementById('root'), target = document.createElement('div');
         target.id = 'target';
         var log = [], nativeRoot = '', calls = 0;
@@ -5507,6 +5508,8 @@ let private testIntersectionObserverNativeSurfaceOnly () =
             let half = entered + "|true:true:0.5:60:10:20:100:20:50:110"
             check "crossing half while already intersecting" half (tick 145.0)
             check "no delivery inside the same threshold interval" None doc.NextWakeDelayMs
+            evaluate "document.title = String(document.getElementById('other').getBoundingClientRect().top)"
+            check "observer sampling does not hide unobserved client boxes" "205" (tick 145.0)
             tick 200.0 |> ignore
             evaluate "document.title = io.takeRecords().map(function(e){return e.intersectionRatio}).join(',')"
             doc.Pump()
