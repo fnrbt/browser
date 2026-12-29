@@ -6351,7 +6351,7 @@ let private testIncrementalStylesheetEviction () =
             let traces = ResizeArray<string>()
             doc.TraceLayout <- Some traces.Add
             let st1 = Browser.MutableDom.createElement doc.Factory "style" []
-            Browser.MutableDom.appendChild st1 (Browser.MutableDom.createText doc.Factory ".target { width: 200px; } .expanded div { height: 75px; }")
+            Browser.MutableDom.appendChild st1 (Browser.MutableDom.createText doc.Factory ".target { width: 200px; } .expanded div { height: 75px; } #t + div { width: 80px; } #panel > div { width: 140px; }")
             Browser.MutableDom.appendChild head st1
             Browser.VmDocument.refreshResources doc
             let box2 = Browser.VmDocument.layout doc 800.0 600.0
@@ -6361,13 +6361,20 @@ let private testIncrementalStylesheetEviction () =
             let other = (findId "u" doc.Root).Value
             let height box = (findBoxId other.id box).Value.height
             let initial = height box2
-            // A class absent at insertion can later activate the installed sheet.
+            let width box = (findBoxId other.id box).Value.width
+            let siblingWidth = width box2
+            // The sibling ID already exists. The ancestor ID and class can
+            // activate independently after the sheet was installed.
             let body = (findTag "body" doc.Root).Value
+            Browser.MutableDom.setAttribute body "id" "panel"
+            let activated = width (Browser.VmDocument.layout doc 800.0 600.0)
             Browser.MutableDom.setAttribute body "class" "other\u000Cexpanded"
             let expanded = height (Browser.VmDocument.layout doc 800.0 600.0)
             Browser.MutableDom.removeChild head st1 |> ignore
             Browser.VmDocument.refreshResources doc
-            let removed = height (Browser.VmDocument.layout doc 800.0 600.0)
+            let afterRemoval = Browser.VmDocument.layout doc 800.0 600.0
+            let removed = height afterRemoval
+            let widths = siblingWidth, activated, width afterRemoval
             traces.Clear()
             let st2 = Browser.MutableDom.createElement doc.Factory "style" []
             Browser.MutableDom.appendChild st2 (Browser.MutableDom.createText doc.Factory "* { box-sizing: border-box; }")
@@ -6377,7 +6384,8 @@ let private testIncrementalStylesheetEviction () =
             let fullTrace = traces |> Seq.exists (fun s -> s.StartsWith("evict stylesheet entries="))
             let passed = incTrace && reusedSibs && abs (targetW - 200.0) < 0.1 && fullTrace
                          && initial = 20. && expanded = 75. && removed = 20.
-            passed, sprintf "inc=%b reused=%b targetW=%.1f full=%b heights=%A traces=%A" incTrace reusedSibs targetW fullTrace (initial, expanded, removed) (List.ofSeq traces)
+                         && widths = (80., 140., 50.)
+            passed, sprintf "inc=%b reused=%b targetW=%.1f full=%b heights=%A widths=%A traces=%A" incTrace reusedSibs targetW fullTrace (initial, expanded, removed) widths (List.ofSeq traces)
     )
 
 let private testHostContextDoesNotInvalidateBodySpliceOrUnrelatedAttrs () =

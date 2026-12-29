@@ -795,6 +795,20 @@ module private DocumentRuntime =
                 mark 10
                 previous
         | _ ->
+            // A font generation change between the wide and narrow passes loses
+            // text preparation and resolved styles. On large system-font pages,
+            // queue the common stacks before the probe, in one host batch.
+            // nextId estimates tree size without a traversal; it only controls
+            // prefetch. The probe still settles any other faces it discovers.
+            if doc.Cache.IsEmpty && doc.Factory.nextId > 2048
+               && not doc.PendingFonts && doc.RegisteredFonts.Count = 0 && doc.Fonts.WebFontFaces.Count = 0 then
+                let families = [ "monospace"; "sans-serif"; "serif" ]
+                Fonts.resolvedFace [ "DejaVu Sans"; "sans-serif" ] 400 false |> ignore
+                Fonts.resolvedFace [ "monospace"; "Times" ] 400 false |> ignore
+                Fonts.resolvedFace families 700 false |> ignore
+                Fonts.resolvedFace families 400 true |> ignore
+                Fonts.resolvedFace families 700 true |> ignore
+                if Fonts.hasPending doc.Fonts then settleProbeFonts doc |> ignore
             mark 8
             VmDocument.layoutWithFontSettlement settleProbeFonts doc doc.ViewWidth doc.ViewHeight
 

@@ -977,32 +977,36 @@ let private refreshResourcesCore (doc: Document) =
                     fullClear "order-layer"
                 else
                     let deltaRulesBuf = ResizeArray<CssParser.StyleSheetItem>()
-                    // For a newly inserted sheet, `.dialog a` cannot affect any
-                    // existing link if the document has no .dialog. Filter only
+                    // A new `.dialog a` or `#settings a` rule cannot match
+                    // without the required class or ID. Filter only
                     // the invalidation delta, never the installed sheet. Removed
                     // rules must still cover matches from before DOM mutations.
-                    let mutable presentClasses = None
-                    let hasClassName name =
-                        let classes =
-                            match presentClasses with
-                            | Some names -> names
-                            | None ->
-                                let names = HashSet<string>()
-                                let ws = [|' '; '\t'; '\n'; '\r'; '\u000C'|]
-                                for KeyValue(_, n) in doc.Nodes do
-                                    match getAttribute n "class" with
-                                    | Some value ->
-                                        for token in value.Split(ws, System.StringSplitOptions.RemoveEmptyEntries) do
-                                            names.Add token |> ignore
-                                    | None -> ()
-                                presentClasses <- Some names
-                                names
-                        classes.Contains name
+                    let mutable presentKeys = None
+                    let keys () =
+                        match presentKeys with
+                        | Some pair -> pair
+                        | None ->
+                            let classes = HashSet<string>()
+                            let ids = HashSet<string>()
+                            let ws = [|' '; '\t'; '\n'; '\r'; '\u000C'|]
+                            for KeyValue(_, n) in doc.Nodes do
+                                match getAttribute n "id" with
+                                | Some id -> ids.Add id |> ignore
+                                | None -> ()
+                                match getAttribute n "class" with
+                                | Some value ->
+                                    for token in value.Split(ws, System.StringSplitOptions.RemoveEmptyEntries) do
+                                        classes.Add token |> ignore
+                                | None -> ()
+                            let pair = classes, ids
+                            presentKeys <- Some pair
+                            pair
                     let rec possible selector =
                         match selector with
                         | CssParser.Combined (left, _, _) ->
                             match Cascade.getKeySelector left with
-                            | CssParser.Class name -> hasClassName name && possible left
+                            | CssParser.Class name -> (fst (keys ())).Contains name && possible left
+                            | CssParser.Id id -> (snd (keys ())).Contains id && possible left
                             | _ -> possible left
                         | _ -> true
                     for (_, _, _, _, _, rules) as e in oldEntries do
