@@ -2572,7 +2572,7 @@ let computedStyle (doc: Document) (node: DomNode) (property: string) =
         let flush () =
             ignore (ensureLayout (if doc.TraceLayout.IsSome then "computedStyle:" + property else "computedStyle") doc)
             afterLayout ()
-        let paintOrInherited =
+        let needsOnlyComputedValue =
             match name with
             | "color" | "background-color" | "opacity" | "visibility" | "direction"
             | "font-family" | "font-weight" | "font-style" | "text-align"
@@ -2588,10 +2588,14 @@ let computedStyle (doc: Document) (node: DomNode) (property: string) =
             | "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style"
             | "text-decoration-color" | "text-decoration-line" | "text-decoration-style"
             | "caret-color" | "accent-color" | "scrollbar-width"
+            // Unlike padding, scroll-padding retains percentages in CSSOM.
+            | "scroll-padding-top" | "scroll-padding-right" | "scroll-padding-bottom" | "scroll-padding-left"
+            | "scroll-padding-block-start" | "scroll-padding-block-end"
+            | "scroll-padding-inline-start" | "scroll-padding-inline-end"
             | "fill" | "fill-opacity" | "stroke" | "stroke-width" | "stroke-opacity"
             | "stop-color" | "stop-opacity" -> true
             | _ -> name.StartsWith("--")
-        if not (paintOrInherited || paddingSide name) then flush () else
+        if not (needsOnlyComputedValue || paddingSide name) then flush () else
         let indexed = index ()
         let isInheritedReadProp =
             match name with
@@ -2647,7 +2651,7 @@ let computedStyle (doc: Document) (node: DomNode) (property: string) =
                 values, hasContainer
         if hasContainerAncestor && not indexed.ContainerRules.IsEmpty then flush () else
         let value = Map.tryFind name computed
-        if paintOrInherited then Cascade.computedValueText computed name else
+        if needsOnlyComputedValue then Cascade.computedValueText computed name else
         match value |> Option.map (Cascade.resolveVar computed) with
         | Some (CssParser.Length (n, "px")) -> Cascade.valueToString (CssParser.Length (n, "px"))
         | Some (CssParser.Length (0., "")) -> "0px"

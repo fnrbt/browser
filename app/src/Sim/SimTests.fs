@@ -15215,6 +15215,10 @@ let private testBatch70CompatAndPerf () =
             let trB = Browser.VmDocument.computedStyle doc spanB "transform"
             let tlB = Browser.VmDocument.computedStyle doc spanB "translate"
             let dpB = Browser.VmDocument.computedStyle doc spanB "display"
+            Browser.MutableDom.setStyle spanA "scroll-padding-top" "12%"
+            let scrollTop = Browser.VmDocument.computedStyle doc spanA "scrollPaddingTop"
+            Browser.MutableDom.setStyle spanA "scroll-padding-top" "7px"
+            let updatedTop = Browser.VmDocument.computedStyle doc spanA "scroll-padding-top"
             let noRelayout = doc.Layout.IsNone && not (traceLines |> Seq.exists (fun l -> l.StartsWith("begin ")))
             let zeroCascadesOnSibling = traceLines |> Seq.exists (fun l -> l.Contains("style-read-path") && l.Contains("cascades=0"))
             Browser.MutableDom.setStyle spanA "color" "rgb(255, 0, 0)"
@@ -15222,10 +15226,11 @@ let private testBatch70CompatAndPerf () =
             let colChild = Browser.VmDocument.computedStyle doc childA "color"
             let passed =
                 layoutCleared && noRelayout && zeroCascadesOnSibling
+                && scrollTop = "12%" && updatedTop = "7px"
                 && opB = "0.9" && toB = "50% 50%" && trB = "none" && tlB = "none" && dpB = "inline"
                 && colA = "rgb(255, 0, 0)" && colChild = "rgb(255, 0, 0)"
-            passed, sprintf "cleared=%b noRelayout=%b zeroC=%b opB=%A toB=%A trB=%A tlB=%A dpB=%A colA=%A colC=%A"
-                        layoutCleared noRelayout zeroCascadesOnSibling opB toB trB tlB dpB colA colChild
+            passed, sprintf "cleared=%b noRelayout=%b zeroC=%b opB=%A toB=%A trB=%A tlB=%A dpB=%A colA=%A colC=%A scrollPadding=%A -> %A"
+                        layoutCleared noRelayout zeroCascadesOnSibling opB toB trB tlB dpB colA colChild scrollTop updatedTop
     )
 
 let private testBatch78TabFocusScroll () =
