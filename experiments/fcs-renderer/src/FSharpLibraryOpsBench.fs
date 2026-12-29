@@ -81,6 +81,16 @@ let parseConvertBench (iterations: int) =
         let mutable parsed64 = 0UL
         if UInt64.TryParse(text, &parsed64) then acc <- acc + int64 (parsed64 % 1000UL) else acc <- acc + 7L
         let hex = hexTexts.[i % hexTexts.Length]
+        let sample = if i % 2 = 0 then "a" else "10"
+        let culture = Globalization.CultureInfo.InvariantCulture
+        match Int32.TryParse(sample, Globalization.NumberStyles.Integer, culture) with
+        | true, n -> acc <- acc + int64 n
+        | _ -> acc <- acc - 1L
+        if Int32.TryParse(sample, Globalization.NumberStyles.HexNumber, culture, &parsed) then
+            acc <- acc + 17L * int64 parsed
+        let style = if i % 3 = 0 then Globalization.NumberStyles.Integer else Globalization.NumberStyles.HexNumber
+        if Int32.TryParse(sample, style, culture, &parsed) then acc <- acc + 31L * int64 parsed
+        else acc <- acc + int64 parsed
         acc <- acc + int64 (Convert.ToInt32(hex, 16)) % 100000L + Convert.ToInt64(hex, 16) % 1000L
         acc <- acc + int64 (Convert.ToUInt32(hex, 16) % 977u)
         acc <- acc + int64 (Int32.Parse(string (i % 1000)))
