@@ -769,6 +769,13 @@ module private DocumentRuntime =
             walk 0.0 0.0 root
             overrides, hasDynamic, finiteAnimRemainingMs
 
+    let private settleProbeFonts doc =
+        let changed = deliverFonts doc
+        if changed then
+            bumpPaintEpoch ()
+            VmDocument.invalidateFontLayout doc
+        changed
+
     let layoutForFrame (doc: VmDocument.Document) =
         // Resize callbacks can change the title or stylesheet before this frame
         // is painted. Refresh only newly dirtied metadata, not pending resources.
@@ -780,7 +787,7 @@ module private DocumentRuntime =
                 if newStuck <> doc.ScrollStateStuck then
                     doc.ScrollStateStuck <- newStuck
                     mark 8
-                    VmDocument.layout doc doc.ViewWidth doc.ViewHeight
+                    VmDocument.layoutWithFontSettlement settleProbeFonts doc doc.ViewWidth doc.ViewHeight
                 else
                     mark 10
                     previous
@@ -789,7 +796,7 @@ module private DocumentRuntime =
                 previous
         | _ ->
             mark 8
-            VmDocument.layout doc doc.ViewWidth doc.ViewHeight
+            VmDocument.layoutWithFontSettlement settleProbeFonts doc doc.ViewWidth doc.ViewHeight
 
     /// Layout (unless the previous one stands) and paint, reading only the document's store.
     let private renderWithLayout (doc: VmDocument.Document) (precomputedRoot: IncrementalLayout.MLayoutBox option) =

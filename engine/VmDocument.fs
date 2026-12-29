@@ -1708,7 +1708,7 @@ let advance (doc: Document) : ScriptStep =
                  doc.PendingFonts) -> WaitingResource
     | None -> ParsingComplete
 
-let private layoutForCore reason (doc: Document) width height =
+let private layoutForCore reason settleFonts (doc: Document) width height =
     doc.LastStyleRead <- None
     doc.ClientBoxes <- None
     doc.SvgScenes.Clear()
@@ -1937,7 +1937,7 @@ let private layoutForCore reason (doc: Document) width height =
                     attemptedNarrow <- Some (narrowBox, narrowCache, narrowContents, hintSw, narrowBottom)
                     None
             | None -> None
-        let box, cache, contents =
+        let rec chooseViewport () =
             match steadyNarrow with
             | Some res -> res
             | None ->
@@ -1967,6 +1967,13 @@ let private layoutForCore reason (doc: Document) width height =
                         doc.LastScrollbarBottom <- nbottom
                         nb, nc, ncontents
                     | _ ->
+                        // A cold width probe has discovered the system fonts. Settle them
+                        // between passes so the required narrow layout uses the real faces.
+                        let changed =
+                            match settleFonts with
+                            | Some settle when not fallbackPaired && attemptedNarrow.IsNone && doc.CaptureScrollbar.IsNone ->
+                                settle doc
+                            | _ -> false
                         let work = doc.CaptureScrollbar |> Option.map (fun _ -> Dictionary<int,int>())
                         let (b, c, _, _), contents =
                             if fallbackPaired && attemptedNarrow.IsNone then
@@ -1978,22 +1985,30 @@ let private layoutForCore reason (doc: Document) width height =
                             doc.CaptureScrollbar <- None
                             capture first b counts
                         | _ -> ()
-                        let _, _, _, narrowBottom = checkScrollbarState b
-                        doc.ScrollbarProbe <- Some {
-                            Published = c
-                            ProbeCache = firstCache
-                            ProbeContents = firstContents
-                            ScrollbarWidth = html.style.ScrollbarWidth
-                            LastBottom = narrowBottom
-                        }
-                        doc.LastScrollbarWidth <- html.style.ScrollbarWidth
-                        doc.LastScrollbarBottom <- narrowBottom
-                        b, c, contents
+                        let narrowHtml, canScroll, isStable, narrowBottom = checkScrollbarState b
+                        if changed && (not canScroll || isStable || narrowHtml.style.ScrollbarWidth <> html.style.ScrollbarWidth
+                                       || narrowBottom <= height * 1.15) then
+                            // Just as for a prior frame's hint, recheck marginal overflow
+                            // at full width and reuse this pass if a scrollbar still fits.
+                            attemptedNarrow <- Some (b, c, contents, html.style.ScrollbarWidth, narrowBottom)
+                            chooseViewport ()
+                        else
+                            doc.ScrollbarProbe <- Some {
+                                Published = c
+                                ProbeCache = firstCache
+                                ProbeContents = firstContents
+                                ScrollbarWidth = html.style.ScrollbarWidth
+                                LastBottom = narrowBottom
+                            }
+                            doc.LastScrollbarWidth <- html.style.ScrollbarWidth
+                            doc.LastScrollbarBottom <- narrowBottom
+                            b, c, contents
                 else
                     if fallbackPaired && attemptedNarrow.IsNone then IncrementalLayout.finishViewportLayout doc.Root
                     doc.LastScrollbarWidth <- 0.0
                     doc.LastScrollbarBottom <- firstBottom
                     first, firstCache, firstContents
+        let box, cache, contents = chooseViewport ()
         noteUnsafe ()
         doc.SelectiveImageUnsafe <-
             doc.SelectiveImageUnsafe || IncrementalLayout.selectiveImageUnsafeThisLayout ()
@@ -2014,17 +2029,19 @@ let private layoutForCore reason (doc: Document) width height =
     finally
         IncrementalLayout.restoreLayoutPass previousPass
 
-let private layoutFor reason doc width height =
-    IncrementalLayout.withTextPreparationCache doc.TextPrepCache (fun () -> layoutForCore reason doc width height)
+let private layoutFor reason settleFonts doc width height =
+    IncrementalLayout.withTextPreparationCache doc.TextPrepCache (fun () -> layoutForCore reason settleFonts doc width height)
 
 /// Frame layout uses the resource snapshot already prepared by the caller.
-let layout doc width height = layoutFor "frame" doc width height
+let layout doc width height = layoutFor "frame" None doc width height
+
+let layoutWithFontSettlement settle doc width height = layoutFor "frame" (Some settle) doc width height
 
 let private ensureLayout reason (doc: Document) =
     refreshResources doc
     match doc.Layout with
     | Some box when not doc.Root.subtreeDirty -> box
-    | _ -> layoutFor reason doc (max 1.0 doc.ViewWidth) (max 1.0 doc.ViewHeight)
+    | _ -> layoutFor reason None doc (max 1.0 doc.ViewWidth) (max 1.0 doc.ViewHeight)
 
 
 let private svgScene (doc: Document) (box: IncrementalLayout.MLayoutBox) =
