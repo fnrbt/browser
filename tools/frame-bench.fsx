@@ -157,6 +157,7 @@ let runMutations () =
           "class", "el.className=toggle?'hot':''"
           "append", "if(el.lastChild!==el.firstChild)el.removeChild(el.lastChild);var s=document.createElement('span');s.style.width=toggle?'12px':'24px';el.appendChild(s)" ] do
         let js = "toggle=!toggle;" + change + ";'ok'"
+        let total = Array.zeroCreate count
         let document = Array.zeroCreate count
         let paint = Array.zeroCreate count
         let mutable reused = 0
@@ -177,11 +178,13 @@ let runMutations () =
             previous <- current
             if i > warmup then
                 let j = i - warmup - 1
+                total.[j] <- Stopwatch.GetElapsedTime(start, finish).TotalMilliseconds
                 document.[j] <- Stopwatch.GetElapsedTime(start, received).TotalMilliseconds
                 paint.[j] <- Stopwatch.GetElapsedTime(received, finish).TotalMilliseconds
                 if frame.OpsUnchanged then reused <- reused + 1
         let layouts = App.EngineAttribution.parent.Take() |> Array.sumBy (fun b -> if b.Name = "worker.vm.frame.style-layout" then b.Count else 0L)
         printfn "%s rows=1024 frames_checked=%d display_list_reused=%d style_layout_calls=%d last_row_hash=%08x" name count reused layouts previous
+        report name "frame" total
         report name "document" document
         report name "translate_raster" paint
     if not doc.ConsoleDiagnostics.IsEmpty then failwithf "mutations: %A" doc.ConsoleDiagnostics
