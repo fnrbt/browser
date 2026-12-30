@@ -5884,7 +5884,12 @@ let runWireTests () =
                 if count > 0 then
                     Array.Copy(bytes, offset, slice, 0, count)
                     offset <- offset + count
-                slice }
+                slice
+              ReadString = fun count ->
+                if count < 0 || count * 2 > bytes.Length - offset then failwith "Truncated wire test input"
+                let s = Browser.VmWire.readUtf16FromBytes bytes offset count
+                offset <- offset + count * 2
+                s }
         let value = read reader
         check "complete wire consumption" bytes.Length offset
         value

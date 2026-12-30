@@ -136,6 +136,183 @@ type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFil
         else
             SharedCanvasShm.OpenManaged(path)
 
+/// Parent-owned append-only shared memory for system font bytes (memfd + SCM_RIGHTS,
+/// safe inside `bwrap --dev /dev`). Workers map PROT_READ only and intercept query tag 20 locally.
+module SharedFontShm =
+    open System.Collections.Generic
+    [<Literal>]
+    let TotalBytes = 67108864L // 64 MiB sparse memfd
+    [<Literal>]
+    let private Magic = 0x31465453 // "STF1"
+    [<Literal>]
+    let private Version = 1
+    [<Literal>]
+    let private SlotTableOffset = 4096
+    [<Literal>]
+    let private SlotCapacity = 2048
+    [<Literal>]
+    let private SlotBytes = 16
+    [<Literal>]
+    let private DataOffset = 36864 // 4096 + 2048 * 16 = 36864 (page-aligned)
+    [<Literal>]
+    let private DataCapacity = 67072000 // int TotalBytes - DataOffset
+    [<Literal>]
+    let private PublishedCountOffset = 64
+    [<Literal>]
+    let private DataCursorOffset = 68
+
+    let private writeI32 (ptr: nativeint) (off: int) (v: int) =
+        Marshal.WriteInt32(ptr, off, v)
+
+    let private readI32 (ptr: nativeint) (off: int) : int =
+        Marshal.ReadInt32(ptr, off)
+
+    type Writer private (fd: int, ptr: nativeint) =
+        let gate = obj ()
+        let published = HashSet<int>()
+        let mutable slotCount = 0
+        let mutable dataCursor = 0
+        let mutable disposed = false
+
+        static let instance =
+            lazy (
+                if not (OperatingSystem.IsLinux()) then None
+                else
+                    let mutable fd = -1
+                    let mutable ptr = 0n
+                    try
+                        fd <- LinuxIpc.createMemfd "browser-fonts" TotalBytes
+                        ptr <- LinuxIpc.mmapShared fd TotalBytes 0L
+                        writeI32 ptr 0 Magic
+                        writeI32 ptr 4 Version
+                        writeI32 ptr 8 SlotCapacity
+                        writeI32 ptr 12 DataOffset
+                        writeI32 ptr 16 DataCapacity
+                        writeI32 ptr PublishedCountOffset 0
+                        writeI32 ptr DataCursorOffset 0
+                        let w = new Writer(fd, ptr)
+                        AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> (w :> IDisposable).Dispose())
+                        Some w
+                    with _ ->
+                        if ptr <> 0n then LinuxIpc.munmapShared ptr TotalBytes
+                        if fd >= 0 then LinuxIpc.closeFd fd
+                        None)
+
+        static member TryDefault() : Writer option = instance.Value
+
+        member _.DupFd() : int =
+            lock gate (fun () ->
+                if disposed || fd < 0 then -1
+                else
+                    try LinuxIpc.dupFd fd
+                    with _ -> -1)
+
+        member _.Publish(handle: int, bytes: byte[]) : unit =
+            if handle > 0 && not (isNull bytes) && bytes.Length > 0 then
+                lock gate (fun () ->
+                    if not disposed && not (published.Contains handle) && slotCount < SlotCapacity then
+                        let aligned = (bytes.Length + 7) &&& (~~~7)
+                        if aligned > 0 && dataCursor <= DataCapacity - aligned then
+                            let offset = dataCursor
+                            Marshal.Copy(bytes, 0, ptr + nativeint (DataOffset + offset), bytes.Length)
+                            let slotOff = SlotTableOffset + slotCount * SlotBytes
+                            writeI32 ptr slotOff handle
+                            writeI32 ptr (slotOff + 4) offset
+                            writeI32 ptr (slotOff + 8) bytes.Length
+                            writeI32 ptr (slotOff + 12) 1
+                            Threading.Thread.MemoryBarrier()
+                            dataCursor <- offset + aligned
+                            let nextCount = slotCount + 1
+                            slotCount <- nextCount
+                            published.Add handle |> ignore
+                            writeI32 ptr PublishedCountOffset nextCount
+                            Threading.Thread.MemoryBarrier()
+                            writeI32 ptr DataCursorOffset dataCursor)
+
+        interface IDisposable with
+            member _.Dispose() =
+                lock gate (fun () ->
+                    if not disposed then
+                        disposed <- true
+                        if ptr <> 0n then LinuxIpc.munmapShared ptr TotalBytes
+                        if fd >= 0 then LinuxIpc.closeFd fd)
+
+    type Reader private (ptr: nativeint) =
+        let gate = obj ()
+        let index = Dictionary<int, struct (int * int)>()
+        let mutable lastSeen = 0
+        let mutable disposed = false
+
+        static member TryAttachReadOnly(fd: int) : Reader option =
+            if fd < 0 || not (OperatingSystem.IsLinux()) then
+                if fd >= 0 then LinuxIpc.closeFd fd
+                None
+            else
+                let mutable ptr = 0n
+                try
+                    ptr <-
+                        try LinuxIpc.mmapReadOnly fd TotalBytes 0L
+                        finally LinuxIpc.closeFd fd
+                    if readI32 ptr 0 = Magic
+                       && readI32 ptr 4 = Version
+                       && readI32 ptr 8 = SlotCapacity
+                       && readI32 ptr 12 = DataOffset
+                       && readI32 ptr 16 = DataCapacity then
+                        Some (new Reader(ptr))
+                    else
+                        LinuxIpc.munmapShared ptr TotalBytes
+                        None
+                with _ ->
+                    if ptr <> 0n then LinuxIpc.munmapShared ptr TotalBytes
+                    None
+
+        member _.TryReadSlice(handle: int, start: int, count: int) : (byte[] * int) option =
+            if handle <= 0 || start < 0 || count <= 0 then None
+            else
+                lock gate (fun () ->
+                    if disposed then None
+                    else
+                        let mutable entry = Unchecked.defaultof<struct (int * int)>
+                        if not (index.TryGetValue(handle, &entry)) then
+                            let pubCount = readI32 ptr PublishedCountOffset
+                            Threading.Thread.MemoryBarrier()
+                            let clamped = min SlotCapacity pubCount
+                            if clamped > lastSeen then
+                                for i = lastSeen to clamped - 1 do
+                                    let slotOff = SlotTableOffset + i * SlotBytes
+                                    let h = readI32 ptr slotOff
+                                    let off = readI32 ptr (slotOff + 4)
+                                    let len = readI32 ptr (slotOff + 8)
+                                    if h > 0 && off >= 0 && len > 0 && off <= DataCapacity - len then
+                                        index.[h] <- struct (off, len)
+                                lastSeen <- clamped
+                            if not (index.TryGetValue(handle, &entry)) then None
+                            else
+                                let struct (off, totalLen) = entry
+                                if start > totalLen then None
+                                else
+                                    let take = min count (totalLen - start)
+                                    let buf = Array.zeroCreate<byte> take
+                                    if take > 0 then
+                                        Marshal.Copy(ptr + nativeint (DataOffset + off + start), buf, 0, take)
+                                    Some (buf, totalLen)
+                        else
+                            let struct (off, totalLen) = entry
+                            if start > totalLen then None
+                            else
+                                let take = min count (totalLen - start)
+                                let buf = Array.zeroCreate<byte> take
+                                if take > 0 then
+                                    Marshal.Copy(ptr + nativeint (DataOffset + off + start), buf, 0, take)
+                                Some (buf, totalLen))
+
+        interface IDisposable with
+            member _.Dispose() =
+                lock gate (fun () ->
+                    if not disposed then
+                        disposed <- true
+                        if ptr <> 0n then LinuxIpc.munmapShared ptr TotalBytes)
+
 [<Literal>]
 let MaxPayloadBytes = 128 * 1024 * 1024
 

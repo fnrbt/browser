@@ -342,6 +342,45 @@ let setLocalWorkerWakeCallback (cb: unit -> unit) =
 let hasPendingLocalWorkerEvents () = Volatile.Read(&localWorkerEventCount) > 0
 
 let private pendingReceivedFds = new ThreadLocal<int[]>(fun () -> [||])
+let mutable private activeFontShm : App.EngineProcessTransport.SharedFontShm.Reader option = None
+let private activeFontShmGate = obj ()
+
+let disposeActiveFontShm () =
+    let reader =
+        lock activeFontShmGate (fun () ->
+            let r = activeFontShm
+            activeFontShm <- None
+            r)
+    reader |> Option.iter (fun r -> (r :> IDisposable).Dispose())
+
+let private publishSystemFontHandle (handle: int) =
+    if handle > 0 && Browser.FontCache.isSystemFace handle then
+        match App.EngineProcessTransport.SharedFontShm.Writer.TryDefault() with
+        | Some w ->
+            match Browser.FontCache.bytesOf handle with
+            | Some bytes -> w.Publish(handle, bytes)
+            | None -> ()
+        | None -> ()
+
+let private tryReadFontShmSlice (handle: int) (start: int) (count: int) =
+    match activeFontShm with
+    | Some reader -> reader.TryReadSlice(handle, start, count)
+    | None -> None
+
+let private attachFontShmFds (fds: int[]) =
+    if not (isNull fds) && fds.Length > 0 then
+        let attached =
+            lock activeFontShmGate (fun () ->
+                if activeFontShm.IsSome then false
+                else
+                    match App.EngineProcessTransport.SharedFontShm.Reader.TryAttachReadOnly(fds.[0]) with
+                    | Some reader ->
+                        activeFontShm <- Some reader
+                        true
+                    | None -> false)
+        let startIdx = if attached then 1 else 0
+        for i = startIdx to fds.Length - 1 do
+            Js.Asm.LinuxIpc.closeFd fds.[i]
 
 let setPendingReceivedFds (fds: int[]) =
     for fd in pendingReceivedFds.Value do
@@ -955,7 +994,12 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             if count > 0 then
                 Array.Copy(bytes, offset, slice, 0, count)
                 offset <- offset + count
-            slice }
+            slice
+          ReadString = fun count ->
+            if count < 0 || count * 2 > bytes.Length - offset then failwith "Truncated VM query"
+            let s = Wire.readUtf16FromBytes bytes offset count
+            offset <- offset + count * 2
+            s }
     use response = new System.IO.MemoryStream()
     let sink buffer count = response.Write(buffer, 0, count)
     let mutable writer = Wire.createWriter 1024 System.Int32.MaxValue sink
@@ -1035,7 +1079,9 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             writer.Byte 19
             Wire.writeInt writer answers.Length
             for answer in answers do
-                Wire.writeInt writer (defaultArg answer.Face 0)
+                let h = defaultArg answer.Face 0
+                if h > 0 then publishSystemFontHandle h
+                Wire.writeInt writer h
                 Wire.writeInt writer answer.Families.Length
                 for family in answer.Families do Wire.writeString writer family
         | 20 ->
@@ -1045,15 +1091,24 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             let count = Wire.readInt reader
             match Browser.FontCache.bytesOf handle with
             | Some bytes when start >= 0 && count > 0 && start <= bytes.Length ->
+                publishSystemFontHandle handle
                 writer.Byte 10
                 body <- Some [ ArraySegment<byte>(bytes, start, min count (bytes.Length - start)) ]
                 Wire.writeInt writer 0
                 Wire.writeInt writer bytes.Length
             | _ -> failure "No such font face"
         | 21 ->
-            // The font catalog: the default face.
+            // The font catalog: the default face. Also pass read-only SharedFontShm fd to remote workers.
+            let defHandle = defaultArg (Browser.FontCache.defaultFace ()) 0
+            if defHandle > 0 then publishSystemFontHandle defHandle
+            if App.EngineProcessSupervisor.isRemoteNativeCall () then
+                match App.EngineProcessTransport.SharedFontShm.Writer.TryDefault() with
+                | Some w ->
+                    let fd = w.DupFd()
+                    if fd >= 0 then App.EngineProcessSupervisor.attachOutgoingFds [| fd |]
+                | None -> ()
             writer.Byte 21
-            Wire.writeInt writer (defaultArg (Browser.FontCache.defaultFace ()) 0)
+            Wire.writeInt writer defHandle
         | 7 ->
             // An image resource: the first poll requests it; each poll answers at once (12 while
             // loading). A decoded image is a handle and its size; a response the host could not
@@ -1112,6 +1167,76 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
                 body <- Some [ ArraySegment<byte>(bytes) ]
                 Wire.writeInt writer 0
                 Wire.writeString writer contentType
+        | 30 ->
+            // Batched image poll: up to 64 URLs per IPC round trip. (Tags 27-29 are CanvasWire.)
+            let count = Wire.readInt reader
+            if count < 1 || count > 64 then failwith "Invalid image poll batch count"
+            writer.Byte 30
+            Wire.writeInt writer count
+            let mutable inlineBudget = 262144
+            for _ in 0 .. count - 1 do
+                let url = Wire.readString reader
+                try
+                    let completion =
+                        match owner.Inputs with
+                        | Some inputs ->
+                            let response = inputs.ReadResource url
+                            match loadReplayImage owner inputs url with
+                            | Ok framebuffer -> Some (Ok framebuffer)
+                            | Error _ -> Some (Error (defaultArg response.ContentType "", response.Bytes))
+                        | None ->
+                            let result =
+                                try Browser.ImageLoader.tryLoadImageResource url
+                                with _ ->
+                                    let mutable ignored = 0uy
+                                    owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                                    reraise ()
+                            match result with
+                            | None ->
+                                owner.PendingImages.TryAdd(url, 0uy) |> ignore
+                                None
+                            | Some (Browser.ImageLoader.LoadedImage framebuffer) ->
+                                let mutable ignored = 0uy
+                                owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                                Some (Ok framebuffer)
+                            | Some (Browser.ImageLoader.UndecodedImage (contentType, bytes)) ->
+                                let mutable ignored = 0uy
+                                owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                                Some (Error (contentType, bytes))
+                            | Some (Browser.ImageLoader.FailedImage reason) ->
+                                let mutable ignored = 0uy
+                                owner.PendingImages.TryRemove(url, &ignored) |> ignore
+                                failwith reason
+                    match completion with
+                    | None -> writer.Byte 12
+                    | Some (Ok framebuffer) ->
+                        let handle =
+                            match owner.ImageUrls.TryGetValue url with
+                            | true, id ->
+                                owner.Images.[id] <- framebuffer
+                                id
+                            | _ ->
+                                let id = allocateImageHandle()
+                                owner.ImageUrls.[url] <- id
+                                owner.Images.[id] <- framebuffer
+                                id
+                        writer.Byte 7
+                        Wire.writeInt writer handle
+                        Wire.writeInt writer framebuffer.W
+                        Wire.writeInt writer framebuffer.H
+                    | Some (Error (contentType, bytes)) ->
+                        owner.ValidateResourceBytes(int64 bytes.Length)
+                        if bytes.Length <= 32768 && bytes.Length <= inlineBudget then
+                            inlineBudget <- inlineBudget - bytes.Length
+                            writer.Byte 10
+                            Wire.writeString writer contentType
+                            Wire.writeInt writer bytes.Length
+                            if bytes.Length > 0 then Wire.writeBytesDirect writer bytes
+                        else
+                            writer.Byte 11
+                with ex ->
+                    writer.Byte 2
+                    Wire.writeString writer ex.Message
         | 9 ->
             // A web font: its bytes unwrapped to sfnt (the body chain) and the handle raster knows them by.
             // Live: check cached/in-memory availability synchronously before falling back to Task.Run + 12 (pending).
@@ -1430,8 +1555,30 @@ let private query (requestChain: int) : int =
         else
             match owner.Query with
             | Some remote ->
-                App.EngineAttribution.Child.pendingQueryTag <- (if bytes.Length > 0 then int bytes.[0] else 0)
-                remote bytes
+                if bytes.Length >= 13 && bytes.[0] = 20uy then
+                    let handle = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(bytes, 1)
+                    let start = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(bytes, 5)
+                    let count = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(bytes, 9)
+                    match tryReadFontShmSlice handle start count with
+                    | Some (slice, totalLen) ->
+                        let payload = Array.zeroCreate<byte> 9
+                        payload.[0] <- 10uy
+                        payload.[5] <- byte (totalLen &&& 255)
+                        payload.[6] <- byte ((totalLen >>> 8) &&& 255)
+                        payload.[7] <- byte ((totalLen >>> 16) &&& 255)
+                        payload.[8] <- byte ((totalLen >>> 24) &&& 255)
+                        { Payload = payload; Body = if slice.Length > 0 then Some [ ArraySegment<byte>(slice) ] else None }
+                    | None ->
+                        App.EngineAttribution.Child.pendingQueryTag <- 20
+                        remote bytes
+                elif bytes.Length > 0 && bytes.[0] = 21uy then
+                    App.EngineAttribution.Child.pendingQueryTag <- 21
+                    let res = remote bytes
+                    attachFontShmFds (takePendingReceivedFds ())
+                    res
+                else
+                    App.EngineAttribution.Child.pendingQueryTag <- (if bytes.Length > 0 then int bytes.[0] else 0)
+                    remote bytes
             | None -> executeQuery owner bytes
     let response =
         try response

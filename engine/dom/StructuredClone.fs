@@ -269,7 +269,12 @@ let private byteReader (bytes: byte[]) : VmWire.Reader =
         let slice = Array.zeroCreate<byte> count
         Array.blit bytes position.Value slice 0 count
         position.Value <- position.Value + count
-        slice }
+        slice
+      ReadString = fun count ->
+        if count < 0 || count * 2 > bytes.Length - position.Value then dataCloneError<unit> "A truncated value"
+        let s = VmWire.readUtf16FromBytes bytes position.Value count
+        position.Value <- position.Value + count * 2
+        s }
 
 let rec private deserializeFrom (r: VmWire.Reader) (objects: ResizeArray<JsValue>) (receivedPorts: JsValue[]) : JsValue =
     let remember (value: JsValue) = objects.Add value; value

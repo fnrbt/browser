@@ -15,18 +15,26 @@ type private Entry = {
 
 let private registryLock = obj ()
 let private faces = Dictionary<int, Entry>()
+let private systemHandles = HashSet<int>()
 let private pathHandles = Dictionary<string, int option>()
 let mutable private nextHandle = 1
 
 let private fontDebug = System.Environment.GetEnvironmentVariable("BROWSER_FONT_DEBUG") = "1"
 let private fdbg (msg: string) = if fontDebug then eprintfn "[fontdbg] %s" msg
 
-let private add (bytes: byte[]) (font: Rbt.Renderer.Text.FontData) : int =
+let private addWithKind (isSystem: bool) (bytes: byte[]) (font: Rbt.Renderer.Text.FontData) : int =
     lock registryLock (fun () ->
         let handle = nextHandle
         nextHandle <- nextHandle + 1
         faces.[handle] <- { Bytes = bytes; Font = font }
+        if isSystem then systemHandles.Add handle |> ignore
         handle)
+
+let private add (bytes: byte[]) (font: Rbt.Renderer.Text.FontData) : int =
+    addWithKind false bytes font
+
+let isSystemFace (handle: int) : bool =
+    lock registryLock (fun () -> systemHandles.Contains handle)
 
 /// The handle of a font file, loaded once per path; None when it does not load. A bitmap font
 /// (PCF) has no handle: the engine shapes outline fonts only.
@@ -39,7 +47,7 @@ let faceForPath (path: string) : int option =
                 let bytes = System.IO.File.ReadAllBytes path
                 let font = Rbt.Renderer.Text.loadFontFile path
                 if Rbt.Renderer.Text.isBitmapFont font then None
-                else Some (add bytes font)
+                else Some (addWithKind true bytes font)
             with ex ->
                 fdbg (sprintf "face %s failed to load: %s" path ex.Message)
                 None

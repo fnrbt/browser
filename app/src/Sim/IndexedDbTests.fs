@@ -233,7 +233,8 @@ let runHostWebStorageTests () : bool =
         let reqReader : Browser.VmWire.Reader =
             { Byte = fun () -> if pos >= reqBytes.Length then -1 else let b = int reqBytes.[pos] in pos <- pos + 1; b
               Remaining = fun () -> reqBytes.Length - pos
-              ReadBytes = fun n -> let s = reqBytes.[pos .. pos + n - 1] in pos <- pos + n; s }
+              ReadBytes = fun n -> let s = reqBytes.[pos .. pos + n - 1] in pos <- pos + n; s
+              ReadString = fun n -> let s = Browser.VmWire.readUtf16FromBytes reqBytes pos n in pos <- pos + n * 2; s }
         use repMs = new IO.MemoryStream()
         App.IndexedDbHost.execute owner reqReader (fun emit ->
             let rw = Browser.VmWire.createWriter 1024 Int32.MaxValue (fun buf count -> repMs.Write(buf, 0, count))
@@ -244,7 +245,8 @@ let runHostWebStorageTests () : bool =
         let repReader : Browser.VmWire.Reader =
             { Byte = fun () -> if rpos >= repBytes.Length then -1 else let b = int repBytes.[rpos] in rpos <- rpos + 1; b
               Remaining = fun () -> repBytes.Length - rpos
-              ReadBytes = fun n -> let s = repBytes.[rpos .. rpos + n - 1] in rpos <- rpos + n; s }
+              ReadBytes = fun n -> let s = repBytes.[rpos .. rpos + n - 1] in rpos <- rpos + n; s
+              ReadString = fun n -> let s = Browser.VmWire.readUtf16FromBytes repBytes rpos n in rpos <- rpos + n * 2; s }
         let tag = repReader.Byte()
         if tag = Browser.IdbWire.ReplyOk then Ok (read repReader)
         elif tag = Browser.IdbWire.ReplyError then

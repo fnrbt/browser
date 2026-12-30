@@ -68,6 +68,7 @@ let private runLoop (connection: Connection) (sessionId: Guid) : int =
         use _releaseShm =
             { new IDisposable with
                 member _.Dispose() =
+                    App.EngineVmHost.disposeActiveFontShm ()
                     App.BrowserDomBridge.setCanvasShm 0n 0
                     sharedCanvas |> Option.iter (fun shm -> (shm :> IDisposable).Dispose()) }
         sharedCanvas |> Option.iter (fun shm -> App.BrowserDomBridge.setCanvasShm shm.BasePtr shm.Capacity)

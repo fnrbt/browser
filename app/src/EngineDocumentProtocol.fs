@@ -32,7 +32,13 @@ let decode (bytes: byte[]) (f: W.Reader -> 'T) =
                             if count > 0 then
                                 Array.Copy(bytes, cursor.Position, slice, 0, count)
                                 cursor.Position <- cursor.Position + count
-                            slice }
+                            slice
+                        ReadString = fun count ->
+                            if count < 0 || count * 2 > bytes.Length - cursor.Position then
+                                raise (InvalidDataException("Truncated document payload"))
+                            let s = W.readUtf16FromBytes bytes cursor.Position count
+                            cursor.Position <- cursor.Position + count * 2
+                            s }
     readCursors.Add(r, cursor)
     let result = f r
     if cursor.Position <> bytes.Length then raise (InvalidDataException("Trailing document payload"))

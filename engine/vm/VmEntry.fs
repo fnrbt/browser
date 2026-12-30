@@ -70,7 +70,12 @@ module private DocumentRuntime =
             if count > 0 then
                 Array.blit bytes position slice 0 count
                 position <- position + count
-            slice }
+            slice
+          Reader.ReadString = fun count ->
+            if count < 0 || count * 2 > length - position then failwith "Truncated VM wire message"
+            let s = readUtf16FromBytes bytes position count
+            position <- position + count * 2
+            s }
 
     /// Reuse one VM byte block; each flush crosses to the host exactly once.
     let writer builder capacity =
@@ -303,16 +308,22 @@ module private DocumentRuntime =
     /// the response).
     let utf8 chain =
         let len = Native.hostBufferLength chain
-        let pieceSize = 65536
-        // The piece read last and its start (closures cannot capture mutable locals).
-        let piece : byte[][] = [| [||] |]
-        let pieceStart : int[] = [| 0 |]
-        let byteAt i =
-            if i < pieceStart.[0] || i >= pieceStart.[0] + piece.[0].Length then
-                pieceStart.[0] <- i - i % pieceSize
-                piece.[0] <- Native.hostBufferBytes chain pieceStart.[0] (min pieceSize (len - pieceStart.[0]))
-            int piece.[0].[i - pieceStart.[0]]
-        decodeUtf8 len byteAt
+        if len <= 262144 then
+            if len <= 0 then ""
+            else
+                let buf = Native.hostBufferBytes chain 0 len
+                decodeUtf8Bytes buf 0 len
+        else
+            let pieceSize = 65536
+            // The piece read last and its start (closures cannot capture mutable locals).
+            let piece : byte[][] = [| [||] |]
+            let pieceStart : int[] = [| 0 |]
+            let byteAt i =
+                if i < pieceStart.[0] || i >= pieceStart.[0] + piece.[0].Length then
+                    pieceStart.[0] <- i - i % pieceSize
+                    piece.[0] <- Native.hostBufferBytes chain pieceStart.[0] (min pieceSize (len - pieceStart.[0]))
+                int piece.[0].[i - pieceStart.[0]]
+            decodeUtf8 len byteAt
 
     let fetch url =
         query (fun w -> w.Byte 2; writeString w url) (fun r ->
@@ -377,6 +388,48 @@ module private DocumentRuntime =
                     finally Native.hostBufferRelease chain |> ignore
             | 2 -> Some (ResourceStore.LoadFailed (failure r))
             | _ -> failwith "Unexpected image response")
+
+    /// Poll up to 64 image URLs in one host round trip (query tag 30; tags 27-29 are CanvasWire).
+    /// Larger undecoded payloads return tag 11 and fall back to single `pollImage`.
+    let pollImagesBatch (urls: string[]) (start: int) (count: int) : ResourceStore.ImageCompletion option[] =
+        query (fun w ->
+            w.Byte 30
+            writeInt w count
+            for i in 0 .. count - 1 do
+                writeString w urls.[start + i]) (fun r ->
+            match r.Byte () with
+            | 30 ->
+                if readInt r <> count then failwith "Invalid image batch answer count"
+                let results : ResourceStore.ImageCompletion option[] = Array.zeroCreate count
+                let fallback = ResizeArray<int>()
+                for i in 0 .. count - 1 do
+                    match r.Byte () with
+                    | 12 -> results.[i] <- None
+                    | 7 ->
+                        invalidateDocCookieCache ()
+                        let handle, width, height = readInt r, readInt r, readInt r
+                        let bitmap: DrawOp.ImageBitmap = { W = width; H = height; Pixels = box handle }
+                        results.[i] <- Some (ResourceStore.Decoded bitmap)
+                    | 10 ->
+                        invalidateDocCookieCache ()
+                        let contentType = readString r
+                        let byteLen = readInt r
+                        let rawBytes = readBytes r byteLen
+                        let text =
+                            if rawBytes.Length = 0 then ""
+                            else decodeUtf8Bytes rawBytes 0 rawBytes.Length
+                        results.[i] <- Some (ResourceStore.Undecoded (contentType, text))
+                    | 11 ->
+                        fallback.Add i
+                    | 2 ->
+                        results.[i] <- Some (ResourceStore.LoadFailed (failure r))
+                    | _ -> failwith "Unexpected image batch item response"
+                for i in 0 .. fallback.Count - 1 do
+                    let idx = fallback.[i]
+                    results.[idx] <- pollImage urls.[start + idx]
+                results
+            | 2 -> failwith (failure r)
+            | _ -> failwith "Unexpected image batch response")
 
     /// The bytes of a host buffer chain, which is released.
     let chainBytes chain : byte[] =
@@ -486,6 +539,8 @@ module private DocumentRuntime =
                 | _ -> failwith "Unexpected font face response")
         match read 0 with
         | None -> None
+        | Some (total, first) when first.Length = total ->
+            Some first
         | Some (total, first) ->
             let bytes : byte[] = Array.zeroCreate total
             Array.blit first 0 bytes 0 (min first.Length total)
@@ -539,29 +594,43 @@ module private DocumentRuntime =
         let store = doc.Resources
         let mutable fullLayoutClear = false
         let mutable imagePaths: System.Collections.Generic.HashSet<int> option = None
-        for url in ResourceStore.pendingImages store do
-            let absolute =
-                match store.ImageUrls.TryGetValue url with
-                | true, value -> value
-                | _ ->
-                    let value = resolve store.Base url
-                    store.ImageUrls.[url] <- value
-                    value
-            match pollImage absolute with
-            | Some completion ->
-                bumpPaintEpoch ()
-                let neededIntrinsicSize = ResourceStore.pendingIntrinsicSize store url
-                if not fullLayoutClear && neededIntrinsicSize then
-                    let pathsOpt = ResourceStore.intrinsicEvictionPaths store url
-                    if VmDocument.imageSettlementChangesLayout doc pathsOpt completion then
-                        match pathsOpt with
-                        | Some paths ->
-                            match imagePaths with
-                            | Some ids -> for id in paths do ids.Add id |> ignore
-                            | None -> imagePaths <- Some paths
-                        | None -> fullLayoutClear <- true
-                ResourceStore.deliverImage store url completion
-            | None -> ()
+        let pendingList = ResourceStore.pendingImages store
+        if not pendingList.IsEmpty then
+            let pendingArr = List.toArray pendingList
+            let absArr = Array.zeroCreate<string> pendingArr.Length
+            for i = 0 to pendingArr.Length - 1 do
+                let url = pendingArr.[i]
+                absArr.[i] <-
+                    match store.ImageUrls.TryGetValue url with
+                    | true, value -> value
+                    | _ ->
+                        let value = resolve store.Base url
+                        store.ImageUrls.[url] <- value
+                        value
+            let mutable start = 0
+            while start < absArr.Length do
+                let count = min 64 (absArr.Length - start)
+                let completions =
+                    if count = 1 then [| pollImage absArr.[start] |]
+                    else pollImagesBatch absArr start count
+                for i = 0 to count - 1 do
+                    match completions.[i] with
+                    | Some completion ->
+                        let url = pendingArr.[start + i]
+                        bumpPaintEpoch ()
+                        let neededIntrinsicSize = ResourceStore.pendingIntrinsicSize store url
+                        if not fullLayoutClear && neededIntrinsicSize then
+                            let pathsOpt = ResourceStore.intrinsicEvictionPaths store url
+                            if VmDocument.imageSettlementChangesLayout doc pathsOpt completion then
+                                match pathsOpt with
+                                | Some paths ->
+                                    match imagePaths with
+                                    | Some ids -> for id in paths do ids.Add id |> ignore
+                                    | None -> imagePaths <- Some paths
+                                | None -> fullLayoutClear <- true
+                        ResourceStore.deliverImage store url completion
+                    | None -> ()
+                start <- start + count
         for url in store.Documents.Keys |> Seq.toList do
             let absolute = resolve store.Base url
             let frame =
@@ -819,6 +888,9 @@ module private DocumentRuntime =
                 let families = [ "monospace"; "sans-serif"; "serif" ]
                 Fonts.resolvedFace [ "DejaVu Sans"; "sans-serif" ] 400 false |> ignore
                 Fonts.resolvedFace [ "monospace"; "Times" ] 400 false |> ignore
+                Fonts.resolvedFace [ "ui-sans-serif" ] 400 false |> ignore
+                Fonts.resolvedFace [ "ui-sans-serif" ] 700 false |> ignore
+                Fonts.resolvedFace [ "ui-monospace" ] 400 false |> ignore
                 Fonts.resolvedFace families 700 false |> ignore
                 Fonts.resolvedFace families 400 true |> ignore
                 Fonts.resolvedFace families 700 true |> ignore

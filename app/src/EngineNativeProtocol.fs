@@ -67,6 +67,11 @@ let reader (bytes: byte[]) =
                 Array.Copy(bytes, offset, slice, 0, count)
                 offset <- offset + count
             slice
+        ReadString = fun count ->
+            if count < 0 || count * 2 > bytes.Length - offset then failwith "Truncated native message"
+            let s = Wire.readUtf16FromBytes bytes offset count
+            offset <- offset + count * 2
+            s
     }
     r
 

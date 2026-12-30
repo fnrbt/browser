@@ -573,12 +573,14 @@ type ScrollableCmds =
     private
         { Nodes: ScrollNode list
           HasScrollLayers: bool
+          HasImages: bool
           FrameId: int64
           Patch: PatchInfo option }
 
 let emptyScrollableCmds : ScrollableCmds =
     { Nodes = []
       HasScrollLayers = false
+      HasImages = false
       FrameId = 0L
       Patch = None }
 
@@ -704,9 +706,10 @@ let resolveForComposition (scrollX: float) (scrollY: float) (scrollable: Scrolla
 /// A standalone, unzoomed viewport translated by the requested scroll.
 let resolveScroll (scrollX: float) (scrollY: float) (scrollable: ScrollableCmds) =
     let m = R.Matrix3x2.translate (-scrollX) (-scrollY)
+    let inline prep list = if scrollable.HasImages then prepareRasterImages m list else list
     match scrollable.Patch with
     | Some p ->
-        let patchCmds = resolveNodes scrollX scrollY p.PatchNodes |> prepareRasterImages m
+        let patchCmds = resolveNodes scrollX scrollY p.PatchNodes |> prep
         let clearAndPatch =
             Rbt.Renderer.Cmd.Clip(
                 [ R.MoveTo (R.vec2 (float p.Dirty.Pos.X) (float p.Dirty.Pos.Y))
@@ -716,13 +719,13 @@ let resolveScroll (scrollX: float) (scrollY: float) (scrollable: ScrollableCmds)
                   R.Close ],
                 R.NonZero,
                 Rbt.Renderer.Cmd.Clear p.Bg :: patchCmds)
-        let fallback = lazy ((resolveNodes scrollX scrollY p.Fallback.Value |> prepareRasterImages m) @ [ clearAndPatch ])
+        let fallback = lazy ((resolveNodes scrollX scrollY p.Fallback.Value |> prep) @ [ clearAndPatch ])
         [ Rbt.Renderer.Cmd.DamagePatch(scrollable.FrameId, p.BaseFrameId, Some p.Dirty, patchCmds, fallback) ]
     | None when scrollable.FrameId > 0L ->
-        let prepared = resolveForComposition scrollX scrollY scrollable |> prepareRasterImages m
+        let prepared = resolveForComposition scrollX scrollY scrollable |> prep
         [ Rbt.Renderer.Cmd.DamagePatch(scrollable.FrameId, 0L, None, [], lazy prepared) ]
     | None ->
-        resolveForComposition scrollX scrollY scrollable |> prepareRasterImages m
+        resolveForComposition scrollX scrollY scrollable |> prep
 
 type private CmdBuffer =
     { StaticBuf: ResizeArray<Rbt.Renderer.Cmd>
@@ -866,12 +869,15 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
             scopes <- rest
             closeTransforms ()
         | _ -> ()
+    let mutable hasImages = false
     let emit cmd = cmds.StaticBuf.Add(cmd)
     // An image under the current opacity: nothing at 0, an opacity filter below 1.
     let emitImage cmd =
         if state.Opacity <= 0.0 then ()
-        elif state.Opacity < 1.0 then emit (Rbt.Renderer.Cmd.Filtered([ R.OpacityFilter state.Opacity ], [ cmd ]))
-        else emit cmd
+        else
+            hasImages <- true
+            if state.Opacity < 1.0 then emit (Rbt.Renderer.Cmd.Filtered([ R.OpacityFilter state.Opacity ], [ cmd ]))
+            else emit cmd
 
     for op in ops do
         match op with
@@ -1384,6 +1390,7 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
                         let gx = (x + (float px + 0.5) / float gw * w - cx) * invRx
                         pixels.[row + px] <- sampleEll (sqrt (gx * gx + gy * gy))
                 let gradFb = R.Framebuffer.ofArray pixels gw gh
+                hasImages <- true
                 emit (Rbt.Renderer.Cmd.Clip(clipPath, R.NonZero, [
                     Rbt.Renderer.Cmd.DrawImage(gradFb, R.rect 0.0 0.0 (float gw) (float gh), R.rect x y w h, true)
                 ]))
@@ -1430,7 +1437,7 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
     closeTransforms ()
 
     let nodes = finishBufferNodes cmds
-    { Nodes = nodes; HasScrollLayers = cmds.HasDynamic; FrameId = 0L; Patch = None }
+    { Nodes = nodes; HasScrollLayers = cmds.HasDynamic; HasImages = hasImages; FrameId = 0L; Patch = None }
 
 and translateScrollable (zoom: float) (ops: DrawOp list) : ScrollableCmds =
     match ops with
@@ -1439,7 +1446,7 @@ and translateScrollable (zoom: float) (ops: DrawOp list) : ScrollableCmds =
         let patchRes = translateScrollableInner zoom patchOps
         let dirty = R.rect x y w h
         let bgCol = toColor bg
-        let patchInfo =
+        let patchInfo, prevHasImages =
             match lastScrollable with
             | Some (prevZoom, prev) when prevZoom = zoom && prev.FrameId > 0L ->
                 let fallbackNodes =
@@ -1463,14 +1470,14 @@ and translateScrollable (zoom: float) (ops: DrawOp list) : ScrollableCmds =
                   Dirty = dirty
                   Bg = bgCol
                   PatchNodes = patchRes.Nodes
-                  Fallback = fallbackNodes }
+                  Fallback = fallbackNodes }, prev.HasImages
             | _ ->
                 { BaseFrameId = 0L
                   Dirty = dirty
                   Bg = bgCol
                   PatchNodes = patchRes.Nodes
-                  Fallback = lazy [] }
-        let res = { Nodes = patchRes.Nodes; HasScrollLayers = patchRes.HasScrollLayers; FrameId = fid; Patch = Some patchInfo }
+                  Fallback = lazy [] }, false
+        let res = { Nodes = patchRes.Nodes; HasScrollLayers = patchRes.HasScrollLayers; HasImages = patchRes.HasImages || prevHasImages; FrameId = fid; Patch = Some patchInfo }
         lastScrollable <- Some (zoom, res)
         res
     | _ ->

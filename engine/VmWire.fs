@@ -93,7 +93,19 @@ let writeBytesDirect (writer: Writer) (bytes: byte[]) =
         writer.Cursor.[0] <- writer.Cursor.[0] + count
         writer.Written.[0] <- writer.Written.[0] + count
 
-type Reader = { Byte: unit -> int; Remaining: unit -> int; ReadBytes: int -> byte[] }
+type Reader = { Byte: unit -> int; Remaining: unit -> int; ReadBytes: int -> byte[]; ReadString: int -> string }
+
+/// Decode `count` UTF-16LE code units directly from `bytes.[offset .. offset + count * 2 - 1]`.
+let readUtf16FromBytes (bytes: byte[]) (offset: int) (count: int) : string =
+    if count = 0 then ""
+    else
+        let units: char[] = Array.zeroCreate count
+        let mutable i = 0
+        while i < count do
+            let idx = offset + (i <<< 1)
+            units.[i] <- char (int bytes.[idx] ||| (int bytes.[idx + 1] <<< 8))
+            i <- i + 1
+        System.String(units)
 
 let readBytes (reader: Reader) count =
     if count < 0 || count > reader.Remaining () then failwith "Truncated wire message"
@@ -180,13 +192,73 @@ let private length (reader: Reader) minimumBytes =
 let readString (reader: Reader) =
     let count = length reader 2
     if count = 0 then ""
+    else reader.ReadString count
+
+/// Decode UTF-8 directly from `bytes.[start .. start + len - 1]` with an inner ASCII fast path,
+/// matching `decodeUtf8` replacement-character semantics for invalid/partial/surrogate/overlong sequences.
+let decodeUtf8Bytes (bytes: byte[]) (start: int) (len: int) : string =
+    if len <= 0 then ""
     else
-        let units: char[] = Array.zeroCreate count
-        for i in 0 .. count - 1 do
-            let lo = byteFrom reader
-            let hi = byteFrom reader
-            units.[i] <- char (lo ||| (hi <<< 8))
-        System.String(units)
+        let endIdx = start + len
+        let pieces = ResizeArray<string>()
+        let chars : char[] = Array.zeroCreate 16384
+        let mutable used = 0
+        let mutable i = start
+        while i < endIdx do
+            while i < endIdx && used < chars.Length && bytes.[i] < 128uy do
+                chars.[used] <- char bytes.[i]
+                used <- used + 1
+                i <- i + 1
+            if used = chars.Length then
+                pieces.Add(System.String(chars))
+                used <- 0
+            elif i < endIdx then
+                let b = int bytes.[i]
+                i <- i + 1
+                let mutable cp = b
+                let mutable n = 0
+                if b >= 240 && b <= 244 then cp <- b &&& 7; n <- 3
+                elif b >= 224 && b <= 239 then cp <- b &&& 15; n <- 2
+                elif b >= 194 && b <= 223 then cp <- b &&& 31; n <- 1
+                elif b >= 128 then cp <- 65533
+                let mutable valid = true
+                let mutable k = 0
+                while k < n && valid do
+                    if i >= endIdx then valid <- false
+                    else
+                        let next = int bytes.[i]
+                        if next < 128 || next > 191 then valid <- false
+                        else
+                            cp <- (cp <<< 6) ||| (next &&& 63)
+                            i <- i + 1
+                    k <- k + 1
+                if not valid || cp > 1114111 || (cp >= 55296 && cp <= 57343)
+                   || (n = 1 && cp < 128) || (n = 2 && cp < 2048) || (n = 3 && cp < 65536) then cp <- 65533
+                if cp < 65536 then
+                    chars.[used] <- char cp
+                    used <- used + 1
+                else
+                    let c = cp - 65536
+                    chars.[used] <- char (55296 + (c >>> 10))
+                    used <- used + 1
+                    if used = chars.Length then
+                        pieces.Add(System.String(chars))
+                        used <- 0
+                    chars.[used] <- char (56320 + (c &&& 1023))
+                    used <- used + 1
+                if used = chars.Length then
+                    pieces.Add(System.String(chars))
+                    used <- 0
+        let flushTail () =
+            let tail : char[] = Array.zeroCreate used
+            Array.blit chars 0 tail 0 used
+            System.String(tail)
+        if pieces.Count = 0 then
+            if used = 0 then ""
+            else flushTail ()
+        else
+            if used > 0 then pieces.Add(flushTail ())
+            String.concat "" pieces
 
 /// Decode resource bytes, including partial or invalid UTF-8 subsequences, the same way
 /// in the VM and at a host consumer of a transferred buffer. byteAt may page the input.
