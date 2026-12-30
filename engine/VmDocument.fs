@@ -24,6 +24,8 @@ type Host = {
     FetchScript: string -> Result<(ScriptSource * string) option, string>
     /// A web font's bytes and the host's handle for them (the host keeps them for raster).
     FontFace: string -> FontAnswer
+    /// Batched web font fetch (same semantics as FontFace per URL).
+    FontFaces: string[] -> FontAnswer[]
 }
 
 type ScriptStep =
@@ -407,6 +409,42 @@ let pollWebFont (doc: Document) url =
             doc.WebFontFaces.[url] <- Some(handle, data)
             loaded
 
+let private pollWebFontsBatch (doc: Document) (urls: string[]) : bool =
+    let unique = ResizeArray<string>()
+    let seen = HashSet<string>()
+    for i = 0 to urls.Length - 1 do
+        let u = urls.[i]
+        if not (doc.WebFontFaces.ContainsKey u) && seen.Add u then
+            unique.Add u
+    if unique.Count = 0 then false
+    elif unique.Count = 1 then
+        match pollWebFont doc unique.[0] with
+        | FontPending -> false
+        | _ -> true
+    else
+        let mutable resolvedAny = false
+        let mutable offset = 0
+        while offset < unique.Count do
+            let chunkLen = min 64 (unique.Count - offset)
+            let chunk = Array.zeroCreate<string> chunkLen
+            for i = 0 to chunkLen - 1 do
+                chunk.[i] <- unique.[offset + i]
+            let answers = doc.Host.FontFaces chunk
+            for i = 0 to chunkLen - 1 do
+                let u = chunk.[i]
+                match answers.[i] with
+                | FontPending -> doc.PendingWebFonts.Add u |> ignore
+                | FontFailed ->
+                    doc.PendingWebFonts.Remove u |> ignore
+                    doc.WebFontFaces.[u] <- None
+                    resolvedAny <- true
+                | FontLoaded (handle, data) ->
+                    doc.PendingWebFonts.Remove u |> ignore
+                    doc.WebFontFaces.[u] <- Some (handle, data)
+                    resolvedAny <- true
+            offset <- offset + chunkLen
+        resolvedAny
+
 let private failedWebFontHandles = HashSet<int>()
 
 /// The sheet's web fonts, as the .NET browser loads them (Cascade.webFontLoads: the order, one
@@ -414,8 +452,16 @@ let private failedWebFontHandles = HashSet<int>()
 /// A face still downloading is registered at a later call (refreshResources asks again while
 /// doc.PendingFonts); one that arrives drops the layout, laid out with the fallback face.
 let private registerFonts (doc: Document) sheet =
+    let loads = Cascade.webFontLoads Some (allFontFaces sheet)
+    let toFetch = ResizeArray<string>()
+    for load in loads do
+        if not (doc.RegisteredFonts.Contains load.Key)
+           && not (doc.WebFontFaces.ContainsKey load.Url) then
+            toFetch.Add load.Url
+    if toFetch.Count > 0 then
+        pollWebFontsBatch doc (toFetch.ToArray()) |> ignore
     let mutable registeredAny = false
-    for load in Cascade.webFontLoads Some (allFontFaces sheet) do
+    for load in loads do
         if not (doc.RegisteredFonts.Contains load.Key) then
             if doc.PendingWebFonts.Contains load.Url && not (doc.WebFontFaces.ContainsKey load.Url) then
                 doc.PendingFonts <- true
@@ -443,11 +489,12 @@ let private registerFonts (doc: Document) sheet =
 /// Retire completed native requests even if a stylesheet was detached during the download.
 let pollOutstandingWebFonts (doc: Document) =
     if doc.PendingWebFonts.Count > 0 then
-        let mutable resolvedAny = false
-        for url in doc.PendingWebFonts |> Seq.toList do
-            match pollWebFont doc url with
-            | FontPending -> ()
-            | _ -> resolvedAny <- true
+        let pendingArr = Array.zeroCreate<string> doc.PendingWebFonts.Count
+        let mutable i = 0
+        for url in doc.PendingWebFonts do
+            pendingArr.[i] <- url
+            i <- i + 1
+        let resolvedAny = pollWebFontsBatch doc pendingArr
         if resolvedAny && doc.PendingFonts then
             doc.PendingFonts <- false
             registerFonts doc doc.Sheet

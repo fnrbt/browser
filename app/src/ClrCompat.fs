@@ -350,7 +350,8 @@ let private renderDocumentCore backend (archive: SeedArchive) (url: string) (htm
           Fetch = archive.FetchText
           FetchSheets = fun _ -> ()
           FetchScript = fun scriptUrl -> Ok (Some (Browser.VmDocument.ScriptText "", scriptUrl))
-          FontFace = archive.FetchFontFace }
+          FontFace = archive.FetchFontFace
+          FontFaces = Array.map archive.FetchFontFace }
     match Browser.VmDocument.create host url html with
     | Error err -> failwithf "VmDocument.create failed for %s: %s" url err
     | Ok doc ->

@@ -5895,6 +5895,7 @@ let private dummyVmHost : Browser.VmDocument.Host = {
     FetchSheets = fun _ -> ()
     FetchScript = fun _ -> Ok None
     FontFace = fun _ -> Browser.VmDocument.FontFailed
+    FontFaces = Array.map (fun _ -> Browser.VmDocument.FontFailed)
 }
 
 let private testComputedStyleLightShadowHostSkipsLayoutFlush () =
@@ -14644,7 +14645,8 @@ let testBatch50BrowserSpeedAndCompat () =
               Fetch = fun _ -> Error "none"
               FetchSheets = ignore
               FetchScript = fun _ -> Ok None
-              FontFace = fun _ -> Browser.VmDocument.FontFailed }
+              FontFace = fun _ -> Browser.VmDocument.FontFailed
+              FontFaces = Array.map (fun _ -> Browser.VmDocument.FontFailed) }
         let doc =
             match Browser.VmDocument.create host "https://example.invalid/b50" html with
             | Ok d -> d

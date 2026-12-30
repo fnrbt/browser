@@ -11,6 +11,9 @@ module Native =
     /// `length` bytes of a host buffer chain from `offset`, as a new array (one host copy; past
     /// the chain's end the array is zero).
     let hostBufferBytes (chain: int) (offset: int) (length: int) : byte[] = failwith "offline compiler intrinsic"
+    /// `count` UTF-16LE code units of a host buffer chain from byte `offset`, as a new string
+    /// (one host copy; past the chain's end remaining units are zero).
+    let hostBufferUtf16 (chain: int) (offset: int) (count: int) : string = failwith "offline compiler intrinsic"
     /// Starts a host buffer (UTF-8); returns the builder.
     let hostBuilderBegin () : int = failwith "offline compiler intrinsic"
     /// Appends a UTF-16 code unit to a host buffer being built.
@@ -56,26 +59,66 @@ module private DocumentRuntime =
 
     let reader chain =
         let length = Native.hostBufferLength chain
-        let bytes = Native.hostBufferBytes chain 0 length
         let mutable position = 0
-        { Reader.Byte = fun () ->
-            if position >= length then failwith "Truncated VM wire message"
-            let b = int bytes.[position]
-            position <- position + 1
-            b
-          Reader.Remaining = fun () -> length - position
-          Reader.ReadBytes = fun count ->
-            if count < 0 || count > length - position then failwith "Truncated VM wire message"
-            let slice = Array.zeroCreate<byte> count
-            if count > 0 then
-                Array.blit bytes position slice 0 count
-                position <- position + count
-            slice
-          Reader.ReadString = fun count ->
-            if count < 0 || count * 2 > length - position then failwith "Truncated VM wire message"
-            let s = readUtf16FromBytes bytes position count
-            position <- position + count * 2
-            s }
+        if length <= 65536 then
+            let bytes = Native.hostBufferBytes chain 0 length
+            { Reader.Byte = fun () ->
+                if position >= length then failwith "Truncated VM wire message"
+                let b = int bytes.[position]
+                position <- position + 1
+                b
+              Reader.Remaining = fun () -> length - position
+              Reader.ReadBytes = fun count ->
+                if count < 0 || count > length - position then failwith "Truncated VM wire message"
+                let slice = Array.zeroCreate<byte> count
+                if count > 0 then
+                    Array.blit bytes position slice 0 count
+                    position <- position + count
+                slice
+              Reader.ReadString = fun count ->
+                if count < 0 || count * 2 > length - position then failwith "Truncated VM wire message"
+                let s =
+                    if count = 0 then ""
+                    elif count >= 64 then Native.hostBufferUtf16 chain position count
+                    else readUtf16FromBytes bytes position count
+                position <- position + count * 2
+                s }
+        else
+            let mutable winStart = 0
+            let mutable winLen = 0
+            let mutable winBuf : byte[] = [||]
+            let ensureWindow () =
+                if position < winStart || position >= winStart + winLen then
+                    let chunk = min 4096 (length - position)
+                    winBuf <- Native.hostBufferBytes chain position chunk
+                    winStart <- position
+                    winLen <- chunk
+            { Reader.Byte = fun () ->
+                if position >= length then failwith "Truncated VM wire message"
+                ensureWindow ()
+                let b = int winBuf.[position - winStart]
+                position <- position + 1
+                b
+              Reader.Remaining = fun () -> length - position
+              Reader.ReadBytes = fun count ->
+                if count < 0 || count > length - position then failwith "Truncated VM wire message"
+                if count = 0 then [||]
+                elif position >= winStart && position + count <= winStart + winLen then
+                    let slice = Array.zeroCreate<byte> count
+                    Array.blit winBuf (position - winStart) slice 0 count
+                    position <- position + count
+                    slice
+                else
+                    let slice = Native.hostBufferBytes chain position count
+                    position <- position + count
+                    slice
+              Reader.ReadString = fun count ->
+                if count < 0 || count * 2 > length - position then failwith "Truncated VM wire message"
+                let s =
+                    if count = 0 then ""
+                    else Native.hostBufferUtf16 chain position count
+                position <- position + count * 2
+                s }
 
     /// Reuse one VM byte block; each flush crosses to the host exactly once.
     let writer builder capacity =
@@ -488,9 +531,64 @@ module private DocumentRuntime =
                 webFontAnswers.[url] <- answer
                 answer
 
+    let fontFacesBatch (urls: string[]) : VmDocument.FontAnswer[] =
+        let results = Array.create urls.Length VmDocument.FontPending
+        let missing = ResizeArray<int>()
+        for i = 0 to urls.Length - 1 do
+            match webFontAnswers.TryGetValue urls.[i] with
+            | true, cached -> results.[i] <- cached
+            | _ -> missing.Add i
+        if missing.Count = 0 then
+            results
+        elif missing.Count = 1 then
+            let idx = missing.[0]
+            results.[idx] <- fontFace urls.[idx]
+            results
+        else
+            let fallback = ResizeArray<int>()
+            query (fun w ->
+                w.Byte 31
+                writeInt w missing.Count
+                for i = 0 to missing.Count - 1 do
+                    writeString w urls.[missing.[i]]) (fun r ->
+                if r.Byte () <> 31 || readInt r <> missing.Count then
+                    failwith "Unexpected batched font response"
+                for i = 0 to missing.Count - 1 do
+                    let idx = missing.[i]
+                    let url = urls.[idx]
+                    let ans =
+                        match r.Byte () with
+                        | 12 -> VmDocument.FontPending
+                        | 10 ->
+                            invalidateDocCookieCache ()
+                            let handle = readInt r
+                            let byteLen = readInt r
+                            let rawBytes = readBytes r byteLen
+                            if handle > 0 && rawBytes.Length > 0 then
+                                VmDocument.FontLoaded (handle, rawBytes)
+                            else
+                                eprintfn "[vm-font] invalid batched font payload url=%s handle=%d len=%d" url handle rawBytes.Length
+                                VmDocument.FontFailed
+                        | 11 ->
+                            fallback.Add idx
+                            VmDocument.FontPending
+                        | 2 ->
+                            let reason = failure r
+                            eprintfn "[vm-font] font load failed url=%s: %s" url reason
+                            VmDocument.FontFailed
+                        | _ -> failwith "Unexpected batched font response item"
+                    results.[idx] <- ans
+                    match ans with
+                    | VmDocument.FontPending -> ()
+                    | _ -> webFontAnswers.[url] <- ans)
+            for i = 0 to fallback.Count - 1 do
+                let idx = fallback.[i]
+                results.[idx] <- fontFace urls.[idx]
+            results
+
     let host : VmDocument.Host =
         { Resolve = resolve; Fetch = fetch; FetchSheets = prefetchSheets
-          FetchScript = fetchScript; FontFace = fontFace }
+          FetchScript = fetchScript; FontFace = fontFace; FontFaces = fontFacesBatch }
 
     /// The font catalog: the host's default face (the font of last resort).
     let fontCatalog () : int option =

@@ -1240,78 +1240,177 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
         | 9 ->
             // A web font: its bytes unwrapped to sfnt (the body chain) and the handle raster knows them by.
             // Live: check cached/in-memory availability synchronously before falling back to Task.Run + 12 (pending).
-            let url = Wire.readString reader
-            let trySyncCachedFace () =
-                let traceMode = Environment.GetEnvironmentVariable "BROWSER_HTTP_TRACE_MODE"
-                let allowCacheLookup =
-                    not (Browser.UrlService.isHttpUrl url) || String.IsNullOrEmpty traceMode
-                if not allowCacheLookup then None
-                else
-                    match Browser.HttpFetch.tryGetCachedFile url with
-                    | Some path when File.Exists path ->
-                        let info = FileInfo(path)
-                        owner.ValidateResourceBytes(info.Length)
-                        let mtime = info.LastWriteTimeUtc.Ticks
-                        match cachedWebFonts.TryGetValue path with
-                        | true, (cachedMtime, handle, sfnt)
-                            when cachedMtime = mtime && (Browser.FontCache.bytesOf handle).IsSome ->
-                            owner.ValidateResourceBytes(int64 sfnt.Length)
-                            Some (Ok (handle, sfnt))
-                        | _ ->
-                            let bytes = File.ReadAllBytes path
-                            owner.ValidateResourceBytes(int64 bytes.Length)
-                            match Browser.FontCache.faceForBytes url bytes |> Option.bind (fun h -> Browser.FontCache.bytesOf h |> Option.map (fun sfnt -> h, sfnt)) with
-                            | Some (handle, sfnt) ->
-                                if cachedWebFonts.Count >= 256 then cachedWebFonts.Clear()
-                                cachedWebFonts.[path] <- (mtime, handle, sfnt)
+            let resolveWebFont (url: string) : Result<(int * byte[]) option, string> =
+                let trySyncCachedFace () =
+                    let traceMode = Environment.GetEnvironmentVariable "BROWSER_HTTP_TRACE_MODE"
+                    let allowCacheLookup =
+                        not (Browser.UrlService.isHttpUrl url) || String.IsNullOrEmpty traceMode
+                    if not allowCacheLookup then None
+                    else
+                        match Browser.HttpFetch.tryGetCachedFile url with
+                        | Some path when File.Exists path ->
+                            let info = FileInfo(path)
+                            owner.ValidateResourceBytes(info.Length)
+                            let mtime = info.LastWriteTimeUtc.Ticks
+                            match cachedWebFonts.TryGetValue path with
+                            | true, (cachedMtime, handle, sfnt)
+                                when cachedMtime = mtime && (Browser.FontCache.bytesOf handle).IsSome ->
+                                owner.ValidateResourceBytes(int64 sfnt.Length)
                                 Some (Ok (handle, sfnt))
-                            | None -> Some (Error "Web font does not load")
-                    | Some _ when not (Browser.UrlService.isHttpUrl url) ->
-                        Some (Error "Web font download failed")
+                            | _ ->
+                                let bytes = File.ReadAllBytes path
+                                owner.ValidateResourceBytes(int64 bytes.Length)
+                                match Browser.FontCache.faceForBytes url bytes |> Option.bind (fun h -> Browser.FontCache.bytesOf h |> Option.map (fun sfnt -> h, sfnt)) with
+                                | Some (handle, sfnt) ->
+                                    if cachedWebFonts.Count >= 256 then cachedWebFonts.Clear()
+                                    cachedWebFonts.[path] <- (mtime, handle, sfnt)
+                                    Some (Ok (handle, sfnt))
+                                | None -> Some (Error "Web font does not load")
+                        | Some _ when not (Browser.UrlService.isHttpUrl url) ->
+                            Some (Error "Web font download failed")
+                        | _ -> None
+                let syncOutcome =
+                    match owner.Inputs with
+                    | None when not (owner.WebFonts.ContainsKey url) -> trySyncCachedFace ()
                     | _ -> None
-            let syncOutcome =
-                match owner.Inputs with
-                | None when not (owner.WebFonts.ContainsKey url) -> trySyncCachedFace ()
-                | _ -> None
-            let emitFace (handle: int) (sfnt: byte[]) =
+                match syncOutcome with
+                | Some (Error reason) -> Error reason
+                | Some (Ok pair) -> Ok (Some pair)
+                | None ->
+                    let downloaded =
+                        match owner.Inputs with
+                        | Some inputs ->
+                            let response = inputs.ReadResource url
+                            if response.Status >= 200 && response.Status < 300 then Some (Ok response.Bytes)
+                            else Some (Error (sprintf "Web font request returned HTTP %d" response.Status))
+                        | None ->
+                            let token = owner.CancellationToken
+                            let download =
+                                owner.WebFonts.GetOrAdd(url, fun url ->
+                                    if owner.WebFonts.Count >= owner.MaxResourceFetches then failwith "Native font resource registration limit exceeded"
+                                    let task = Threading.Tasks.Task.Run(fun () ->
+                                        let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url token
+                                        bytes)
+                                    task.ContinueWith(Action<Threading.Tasks.Task<byte[]>>(fun _ -> owner.NotifyReady()),
+                                                      Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
+                                    task)
+                            if not download.IsCompleted then None
+                            else
+                                owner.WebFonts.TryRemove url |> ignore
+                                if download.IsCompletedSuccessfully then Some (Ok download.Result)
+                                else Some (Error "Web font download failed")
+                    match downloaded with
+                    | None -> Ok None
+                    | Some (Error reason) -> Error reason
+                    | Some (Ok bytes) ->
+                        owner.ValidateResourceBytes(int64 bytes.Length)
+                        match Browser.FontCache.faceForBytes url bytes |> Option.bind (fun h -> Browser.FontCache.bytesOf h |> Option.map (fun sfnt -> h, sfnt)) with
+                        | Some pair -> Ok (Some pair)
+                        | None -> Error "Web font does not load"
+            let url = Wire.readString reader
+            match resolveWebFont url with
+            | Ok None -> writer.Byte 12
+            | Error reason -> failure reason
+            | Ok (Some (handle, sfnt)) ->
                 writer.Byte 10
                 body <- Some [ ArraySegment<byte>(sfnt) ]
                 Wire.writeInt writer 0
                 Wire.writeInt writer handle
-            match syncOutcome with
-            | Some (Error reason) -> failure reason
-            | Some (Ok (handle, sfnt)) -> emitFace handle sfnt
-            | None ->
-                let downloaded =
+        | 31 ->
+            // Batched web font fetch: up to 64 URLs per IPC round trip.
+            let count = Wire.readInt reader
+            if count < 1 || count > 64 then failwith "Invalid font batch count"
+            let resolveWebFont (url: string) : Result<(int * byte[]) option, string> =
+                let trySyncCachedFace () =
+                    let traceMode = Environment.GetEnvironmentVariable "BROWSER_HTTP_TRACE_MODE"
+                    let allowCacheLookup =
+                        not (Browser.UrlService.isHttpUrl url) || String.IsNullOrEmpty traceMode
+                    if not allowCacheLookup then None
+                    else
+                        match Browser.HttpFetch.tryGetCachedFile url with
+                        | Some path when File.Exists path ->
+                            let info = FileInfo(path)
+                            owner.ValidateResourceBytes(info.Length)
+                            let mtime = info.LastWriteTimeUtc.Ticks
+                            match cachedWebFonts.TryGetValue path with
+                            | true, (cachedMtime, handle, sfnt)
+                                when cachedMtime = mtime && (Browser.FontCache.bytesOf handle).IsSome ->
+                                owner.ValidateResourceBytes(int64 sfnt.Length)
+                                Some (Ok (handle, sfnt))
+                            | _ ->
+                                let bytes = File.ReadAllBytes path
+                                owner.ValidateResourceBytes(int64 bytes.Length)
+                                match Browser.FontCache.faceForBytes url bytes |> Option.bind (fun h -> Browser.FontCache.bytesOf h |> Option.map (fun sfnt -> h, sfnt)) with
+                                | Some (handle, sfnt) ->
+                                    if cachedWebFonts.Count >= 256 then cachedWebFonts.Clear()
+                                    cachedWebFonts.[path] <- (mtime, handle, sfnt)
+                                    Some (Ok (handle, sfnt))
+                                | None -> Some (Error "Web font does not load")
+                        | Some _ when not (Browser.UrlService.isHttpUrl url) ->
+                            Some (Error "Web font download failed")
+                        | _ -> None
+                let syncOutcome =
                     match owner.Inputs with
-                    | Some inputs ->
-                        let response = inputs.ReadResource url
-                        if response.Status >= 200 && response.Status < 300 then Some (Ok response.Bytes)
-                        else Some (Error (sprintf "Web font request returned HTTP %d" response.Status))
-                    | None ->
-                        let token = owner.CancellationToken
-                        let download =
-                            owner.WebFonts.GetOrAdd(url, fun url ->
-                                if owner.WebFonts.Count >= owner.MaxResourceFetches then failwith "Native font resource registration limit exceeded"
-                                let task = Threading.Tasks.Task.Run(fun () ->
-                                    let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url token
-                                    bytes)
-                                task.ContinueWith(Action<Threading.Tasks.Task<byte[]>>(fun _ -> owner.NotifyReady()),
-                                                  Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
-                                task)
-                        if not download.IsCompleted then None
+                    | None when not (owner.WebFonts.ContainsKey url) -> trySyncCachedFace ()
+                    | _ -> None
+                match syncOutcome with
+                | Some (Error reason) -> Error reason
+                | Some (Ok pair) -> Ok (Some pair)
+                | None ->
+                    let downloaded =
+                        match owner.Inputs with
+                        | Some inputs ->
+                            let response = inputs.ReadResource url
+                            if response.Status >= 200 && response.Status < 300 then Some (Ok response.Bytes)
+                            else Some (Error (sprintf "Web font request returned HTTP %d" response.Status))
+                        | None ->
+                            let token = owner.CancellationToken
+                            let download =
+                                owner.WebFonts.GetOrAdd(url, fun url ->
+                                    if owner.WebFonts.Count >= owner.MaxResourceFetches then failwith "Native font resource registration limit exceeded"
+                                    let task = Threading.Tasks.Task.Run(fun () ->
+                                        let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url token
+                                        bytes)
+                                    task.ContinueWith(Action<Threading.Tasks.Task<byte[]>>(fun _ -> owner.NotifyReady()),
+                                                      Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
+                                    task)
+                            if not download.IsCompleted then None
+                            else
+                                owner.WebFonts.TryRemove url |> ignore
+                                if download.IsCompletedSuccessfully then Some (Ok download.Result)
+                                else Some (Error "Web font download failed")
+                    match downloaded with
+                    | None -> Ok None
+                    | Some (Error reason) -> Error reason
+                    | Some (Ok bytes) ->
+                        owner.ValidateResourceBytes(int64 bytes.Length)
+                        match Browser.FontCache.faceForBytes url bytes |> Option.bind (fun h -> Browser.FontCache.bytesOf h |> Option.map (fun sfnt -> h, sfnt)) with
+                        | Some pair -> Ok (Some pair)
+                        | None -> Error "Web font does not load"
+            writer.Byte 31
+            Wire.writeInt writer count
+            let mutable inlineBudget = 16 * 1024 * 1024
+            for _ in 0 .. count - 1 do
+                let url = Wire.readString reader
+                try
+                    match resolveWebFont url with
+                    | Ok None -> writer.Byte 12
+                    | Error reason ->
+                        writer.Byte 2
+                        Wire.writeString writer reason
+                    | Ok (Some (handle, sfnt)) ->
+                        owner.ValidateResourceBytes(int64 sfnt.Length)
+                        if sfnt.Length <= 2 * 1024 * 1024 && sfnt.Length <= inlineBudget then
+                            inlineBudget <- inlineBudget - sfnt.Length
+                            writer.Byte 10
+                            Wire.writeInt writer handle
+                            Wire.writeInt writer sfnt.Length
+                            Wire.writeBytesDirect writer sfnt
                         else
-                            owner.WebFonts.TryRemove url |> ignore
-                            if download.IsCompletedSuccessfully then Some (Ok download.Result)
-                            else Some (Error "Web font download failed")
-                match downloaded with
-                | None -> writer.Byte 12
-                | Some (Error reason) -> failure reason
-                | Some (Ok bytes) ->
-                owner.ValidateResourceBytes(int64 bytes.Length)
-                match Browser.FontCache.faceForBytes url bytes |> Option.bind (fun h -> Browser.FontCache.bytesOf h |> Option.map (fun sfnt -> h, sfnt)) with
-                | Some (handle, sfnt) -> emitFace handle sfnt
-                | None -> failure "Web font does not load"
+                            writer.Byte 11
+                with ex ->
+                    writer.Byte 2
+                    Wire.writeString writer ex.Message
         | 10 ->
             let id = owner.CreateMedia()
             writer.Byte 11

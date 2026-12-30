@@ -983,6 +983,24 @@ and private registerSharedBufferPrimitiveBuiltinsCore (jit: Js.Asm.Jit.JitCompil
                 int64 (Browser.SharedMemory.copyImmutableBufferChainTo
                         (int chain) (int offset)
                         (block + nativeint Js.QuoteLang.TypedPtr.Offsets.BlockData) (byteBlockLength block))))
+    Js.Compile.Compile.registerManagedHostBuiltin jit "browser_buffer_copy_utf16"
+        [ Js.Compile.Compile.HostArg.Smi; Js.Compile.Compile.HostArg.Ref; Js.Compile.Compile.HostArg.Smi ]
+        Js.Compile.Compile.HostResult.Smi
+        (Js.Compile.Compile.DomTernaryDelegate(fun chain block offset ->
+            let block = nativeint block
+            if block = 0n || Marshal.ReadByte block <> Js.Value.Tagged.HeapTag.String then 0L
+            else
+                let units = int (uint32 (Marshal.ReadInt32 block) >>> 8)
+                if units <= 0 then 0L
+                else
+                    let byteLen = units * 2
+                    let dest = block + nativeint Js.QuoteLang.TypedPtr.Sizes.StringHeader
+                    let copied =
+                        Browser.SharedMemory.copyImmutableBufferChainTo (int chain) (int offset) dest byteLen
+                    if copied < byteLen then
+                        for i = copied to byteLen - 1 do
+                            Marshal.WriteByte(dest, i, 0uy)
+                    int64 copied))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_retain"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
             if Browser.SharedMemory.addImmutableBufferChainRef (int chainId) then 1L else 0L))

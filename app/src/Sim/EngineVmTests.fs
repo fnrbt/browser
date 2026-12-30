@@ -467,8 +467,13 @@ let runFontLoading () =
             |> Array.tryFind (fun b -> b.Name = "native.query.load-font-face")
             |> Option.map (fun b -> b.Count)
             |> Option.defaultValue 0L
-        if loadFontFaceCount <> 2L then
-            failwithf "Expected 2 unique load-font-face queries (deduped across 3 @font-face rules and 2 frames), got %d" loadFontFaceCount
+        let loadFontBatchCount =
+            buckets
+            |> Array.tryFind (fun b -> b.Name = "native.query.load-font-faces-batch")
+            |> Option.map (fun b -> b.Count)
+            |> Option.defaultValue 0L
+        if loadFontBatchCount <> 1L || loadFontFaceCount <> 0L then
+            failwithf "Expected 1 batched load-font-faces-batch query and 0 single load-font-face queries (deduped across 3 @font-face rules and 2 frames), got batch=%d single=%d" loadFontBatchCount loadFontFaceCount
         let runFor text =
             usaFrame.Ops
             |> List.tryPick (function Browser.DrawOp.DrawGlyphs(gids, _, handle, _, _, _, t) when t = text -> Some(handle, gids) | _ -> None)
