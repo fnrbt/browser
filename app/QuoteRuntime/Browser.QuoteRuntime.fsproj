@@ -17,6 +17,7 @@
     <Compile Include="BrowserTimerRuntime.fs" />
     <Compile Include="BrowserVmTurnRuntime.fs" />
     <Compile Include="BrowserTestRuntime.fs" />
+    <Compile Include="LazyFeaturesRuntime.fs" />
   </ItemGroup>
 
   <ItemGroup>

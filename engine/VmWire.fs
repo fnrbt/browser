@@ -531,6 +531,8 @@ let rec private writeOp (writer: Writer) imageHandle op =
         tag 56; writeList writer (writeOp writer imageHandle) ops
     | SaveBlendMode mode ->
         tag 55; s mode
+    | DamagePatch(x, y, w, h, bg, ops) ->
+        tag 58; f x; f y; f w; f h; writeColor writer bg; writeList writer (writeOp writer imageHandle) ops
 
 let rec private readOp reader resolveImage depth =
     let f () = readFloat reader
@@ -630,6 +632,9 @@ let rec private readOp reader resolveImage depth =
     | 56 ->
         if depth >= 128 then failwith "Wire mask nesting limit exceeded"
         SaveMaskLuminance (readList reader 1 (fun () -> readOp reader resolveImage (depth + 1)))
+    | 58 ->
+        if depth >= 128 then failwith "Wire patch nesting limit exceeded"
+        DamagePatch(f (), f (), f (), f (), color (), readList reader 1 (fun () -> readOp reader resolveImage (depth + 1)))
     | _ -> failwith "Invalid draw operation tag"
 
 let writeDrawOps (writer: Writer) (imageHandle: obj -> int) (ops: DrawOp list) =

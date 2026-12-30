@@ -6,6 +6,7 @@ open System.IO
 open System.IO.MemoryMappedFiles
 open System.IO.Pipes
 open System.Net.Sockets
+open System.Runtime.CompilerServices
 open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
@@ -15,21 +16,27 @@ open Js.Asm
 [<Literal>]
 let CanvasShmCapacity = 16 * 1024 * 1024
 
-type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFile, accessor: MemoryMappedViewAccessor, basePtr: nativeint, capacity: int) =
+type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFile option, accessor: MemoryMappedViewAccessor option, basePtr: nativeint, capacity: int, usesRawMmap: bool) =
     let mutable refCount = 1
     let mutable ptrAcquired = true
     let mutable unlinked = 0
 
     static let shmPath (session: Guid) =
-        let dir = if Directory.Exists "/dev/shm" then "/dev/shm" else Path.GetTempPath()
-        Path.Combine(dir, sprintf "browser-canvas-%s.shm" (session.ToString("N")))
+        if OperatingSystem.IsLinux() then
+            sprintf "/dev/shm/browser-canvas-%s.shm" (session.ToString("N"))
+        else
+            let dir = if Directory.Exists "/dev/shm" then "/dev/shm" else Path.GetTempPath()
+            Path.Combine(dir, sprintf "browser-canvas-%s.shm" (session.ToString("N")))
 
     member _.BasePtr = basePtr
     member _.Capacity = capacity
 
     member _.UnlinkFile() =
         if ownsFile && Interlocked.Exchange(&unlinked, 1) = 0 then
-            try if File.Exists path then File.Delete path with _ -> ()
+            if OperatingSystem.IsLinux() then
+                LinuxIpc.unlinkPath path
+            else
+                try if File.Exists path then File.Delete path with _ -> ()
 
     member _.AddRef() : bool =
         let rec spin () =
@@ -41,18 +48,29 @@ type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFil
 
     member this.Release() =
         if Interlocked.Decrement(&refCount) = 0 then
-            if ptrAcquired then
-                ptrAcquired <- false
-                try accessor.SafeMemoryMappedViewHandle.ReleasePointer() with _ -> ()
-            try accessor.Dispose() with _ -> ()
-            try mmf.Dispose() with _ -> ()
+            if usesRawMmap then
+                if ptrAcquired then
+                    ptrAcquired <- false
+                    try LinuxIpc.munmapShared basePtr (int64 capacity) with _ -> ()
+            else
+                if ptrAcquired then
+                    ptrAcquired <- false
+                    match accessor with
+                    | Some a -> try a.SafeMemoryMappedViewHandle.ReleasePointer() with _ -> ()
+                    | None -> ()
+                match accessor with
+                | Some a -> try a.Dispose() with _ -> ()
+                | None -> ()
+                match mmf with
+                | Some m -> try m.Dispose() with _ -> ()
+                | None -> ()
             this.UnlinkFile()
 
     interface IDisposable with
         member this.Dispose() = this.Release()
 
-    static member Create(session: Guid) : SharedCanvasShm option =
-        let path = shmPath session
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    static member private CreateManaged(path: string) : SharedCanvasShm option =
         try
             let opts = FileStreamOptions(Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.ReadWrite)
             if not (OperatingSystem.IsWindows()) then
@@ -63,13 +81,13 @@ type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFil
             let accessor = mmf.CreateViewAccessor(0L, int64 CanvasShmCapacity, MemoryMappedFileAccess.ReadWrite)
             let mutable ptr = NativePtr.ofNativeInt<byte> 0n
             accessor.SafeMemoryMappedViewHandle.AcquirePointer(&ptr)
-            Some (new SharedCanvasShm(path, true, mmf, accessor, NativePtr.toNativeInt ptr, CanvasShmCapacity))
+            Some (new SharedCanvasShm(path, true, Some mmf, Some accessor, NativePtr.toNativeInt ptr, CanvasShmCapacity, false))
         with _ ->
             try if File.Exists path then File.Delete path with _ -> ()
             None
 
-    static member Open(session: Guid) : SharedCanvasShm option =
-        let path = shmPath session
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    static member private OpenManaged(path: string) : SharedCanvasShm option =
         try
             if not (File.Exists path) then None
             else
@@ -81,9 +99,42 @@ type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFil
                     let accessor = mmf.CreateViewAccessor(0L, int64 cap, MemoryMappedFileAccess.ReadWrite)
                     let mutable ptr = NativePtr.ofNativeInt<byte> 0n
                     accessor.SafeMemoryMappedViewHandle.AcquirePointer(&ptr)
-                    Some (new SharedCanvasShm(path, false, mmf, accessor, NativePtr.toNativeInt ptr, cap))
+                    Some (new SharedCanvasShm(path, false, Some mmf, Some accessor, NativePtr.toNativeInt ptr, cap, false))
         with _ ->
             None
+
+    static member Create(session: Guid) : SharedCanvasShm option =
+        let path = shmPath session
+        if OperatingSystem.IsLinux() then
+            try
+                let fd, cap = LinuxIpc.openShmFile path true (int64 CanvasShmCapacity)
+                let ptr =
+                    try LinuxIpc.mmapShared fd cap 0L
+                    finally LinuxIpc.closeFd fd
+                Some (new SharedCanvasShm(path, true, None, None, ptr, int cap, true))
+            with _ ->
+                LinuxIpc.unlinkPath path
+                None
+        else
+            SharedCanvasShm.CreateManaged(path)
+
+    static member Open(session: Guid) : SharedCanvasShm option =
+        let path = shmPath session
+        if OperatingSystem.IsLinux() then
+            try
+                let fd, cap = LinuxIpc.openShmFile path false 0L
+                if cap <= 0L then
+                    LinuxIpc.closeFd fd
+                    None
+                else
+                    let ptr =
+                        try LinuxIpc.mmapShared fd cap 0L
+                        finally LinuxIpc.closeFd fd
+                    Some (new SharedCanvasShm(path, false, None, None, ptr, int cap, true))
+            with _ ->
+                None
+        else
+            SharedCanvasShm.OpenManaged(path)
 
 [<Literal>]
 let MaxPayloadBytes = 128 * 1024 * 1024
@@ -143,21 +194,26 @@ let private decodeHeader (session: Guid) (header: byte[]) =
 /// message and no completion goes through the socket engine and a pool thread. Receive has
 /// exactly one consumer; sends are serialized. Disposing the connection owns and closes the
 /// underlying stream, which also ends a blocked Receive or Send.
-type Connection(stream: Stream, session: Guid) =
+type Connection private (streamOpt: Stream option, rawFd: int, session: Guid) =
     let sendGate = obj()
     let mutable isClosed = 0
     let mutable receiving = 0
-    let socketOpt =
-        match stream with
-        | :? NetworkStream as ns -> Some ns.Socket
-        | _ -> None
-
-    do
-        if isNull stream then nullArg "stream"
+    let fdForAncillary =
+        if rawFd >= 0 then rawFd
+        else
+            match streamOpt with
+            | Some (:? NetworkStream as ns) -> int ns.Socket.Handle
+            | _ -> -1
 
     let close () =
         if Interlocked.Exchange(&isClosed, 1) = 0 then
-            stream.Dispose()
+            if rawFd >= 0 then
+                LinuxIpc.shutdownFd rawFd
+                LinuxIpc.closeFd rawFd
+            else
+                match streamOpt with
+                | Some s -> s.Dispose()
+                | None -> ()
 
     let ensureOpen () =
         if Volatile.Read(&isClosed) <> 0 then
@@ -168,7 +224,11 @@ type Connection(stream: Stream, session: Guid) =
         let targetEnd = offset0 + count0
         let mutable eof = false
         while offset < targetEnd && not eof do
-            let count = stream.Read(buffer, offset, targetEnd - offset)
+            let count =
+                if rawFd >= 0 then
+                    LinuxIpc.unixRecv rawFd (buffer.AsSpan(offset, targetEnd - offset))
+                else
+                    streamOpt.Value.Read(buffer, offset, targetEnd - offset)
             if count = 0 then
                 if offset = offset0 && allowCleanEof then
                     eof <- true
@@ -191,7 +251,7 @@ type Connection(stream: Stream, session: Guid) =
             | Some arr when arr.Length > 0 ->
                 if not (OperatingSystem.IsLinux()) then raise (NotSupportedException("FD passing is only supported on Linux"))
                 if arr.Length > MaxTransportFds then invalidArg "fds" "Too many file descriptors"
-                if socketOpt.IsNone then invalidOp "FD passing requires an AF_UNIX socket connection"
+                if fdForAncillary < 0 then invalidOp "FD passing requires an AF_UNIX socket connection"
                 true
             | _ -> false
         ensureOpen ()
@@ -201,25 +261,30 @@ type Connection(stream: Stream, session: Guid) =
         lock sendGate (fun () ->
             ensureOpen ()
             try
-                stream.Write(frame, 0, frame.Length)
+                if rawFd >= 0 then
+                    LinuxIpc.unixSendAll rawFd (ReadOnlySpan<byte>(frame))
+                else
+                    streamOpt.Value.Write(frame, 0, frame.Length)
                 if hasFds then
-                    let sock = socketOpt.Value
                     let countBuf = Array.zeroCreate<byte> 4
                     let arr = fds.Value
                     Rbt.Stdlib.BitConverter.WriteInt32LittleEndian(countBuf, 0, arr.Length)
-                    let sent = LinuxIpc.sendMsgWithFds (int sock.Handle) (ReadOnlySpan<byte>(countBuf)) (ReadOnlySpan<int>(arr))
+                    let sent = LinuxIpc.sendMsgWithFds fdForAncillary (ReadOnlySpan<byte>(countBuf)) (ReadOnlySpan<int>(arr))
                     if sent <= 0 then
                         raise (IOException("Failed to send transport file descriptors"))
                     if sent < 4 then
-                        stream.Write(countBuf, sent, 4 - sent)
+                        if rawFd >= 0 then
+                            LinuxIpc.unixSendAll rawFd (ReadOnlySpan<byte>(countBuf, sent, 4 - sent))
+                        else
+                            streamOpt.Value.Write(countBuf, sent, 4 - sent)
             with ex ->
                 close ()
                 raise ex)
 
-    let recvFds (sock: Socket) : int[] =
+    let recvFds (fd: int) : int[] =
         let countBuf = Array.zeroCreate<byte> 4
         let fdsOut = Array.zeroCreate<int> MaxTransportFds
-        let struct (bytesRead, fdsRead) = LinuxIpc.recvMsgWithFds (int sock.Handle) (countBuf.AsSpan()) (fdsOut.AsSpan())
+        let struct (bytesRead, fdsRead) = LinuxIpc.recvMsgWithFds fd (countBuf.AsSpan()) (fdsOut.AsSpan())
         try
             if bytesRead <= 0 then
                 raise (InvalidDataException("Unexpected EOF receiving transport file descriptors"))
@@ -233,6 +298,14 @@ type Connection(stream: Stream, session: Guid) =
             for i = 0 to fdsRead - 1 do
                 LinuxIpc.closeFd fdsOut.[i]
             reraise()
+
+    new(stream: Stream, session: Guid) =
+        if isNull stream then nullArg "stream"
+        new Connection(Some stream, -1, session)
+
+    new(fd: int, session: Guid) =
+        if fd < 0 then invalidArg (nameof fd) "Socket fd must be non-negative"
+        new Connection(None, fd, session)
 
     new(socket: Socket, session: Guid) =
         if isNull socket then nullArg "socket"
@@ -272,10 +345,9 @@ type Connection(stream: Stream, session: Guid) =
                     let payload = Array.zeroCreate<byte> length
                     if length <> 0 then readExact payload 0 length false |> ignore
                     if hasFds then
-                        match socketOpt with
-                        | Some sock when OperatingSystem.IsLinux() ->
-                            receivedFds <- recvFds sock
-                        | _ ->
+                        if fdForAncillary >= 0 && OperatingSystem.IsLinux() then
+                            receivedFds <- recvFds fdForAncillary
+                        else
                             raise (InvalidDataException("Received FD frame on non-socket transport"))
                     let fds = receivedFds
                     receivedFds <- [||]
@@ -311,55 +383,51 @@ type TransportServer internal (endpoint: string, acceptConn: Guid -> Connection,
     interface IDisposable with
         member this.Dispose() = this.Dispose()
 
-/// Create a per-launch transport server: AF_UNIX socket (0o600, unlinked after accept) on Linux,
+[<MethodImpl(MethodImplOptions.NoInlining)>]
+let private createPipeServer (id: string) : TransportServer =
+    let pipeName = "browser-engine-" + id
+    let pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly)
+    let cleanup () =
+        try pipe.Dispose() with _ -> ()
+    let acceptConn (session: Guid) =
+        pipe.WaitForConnection()
+        new Connection(pipe, session)
+    new TransportServer(pipeName, acceptConn, cleanup)
+
+[<MethodImpl(MethodImplOptions.NoInlining)>]
+let private connectPipeClient (endpoint: string) (session: Guid) (timeoutMs: int) : Connection =
+    let pipe = new NamedPipeClientStream(".", endpoint, PipeDirection.InOut, PipeOptions.CurrentUserOnly)
+    try
+        pipe.Connect(timeoutMs)
+        new Connection(pipe, session)
+    with _ ->
+        pipe.Dispose()
+        reraise()
+
+/// Create a per-launch transport server: raw AF_UNIX socket (0o600, unlinked after accept) on Linux,
 /// NamedPipeServerStream fallback on non-Linux.
 let createServer () : TransportServer =
     let id = Guid.NewGuid().ToString("N")
     if OperatingSystem.IsLinux() then
         let sockPath = sprintf "/tmp/browser-engine-%s.sock" id
-        let listener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-        let unlink () =
-            try if File.Exists sockPath then File.Delete sockPath with _ -> ()
+        let listenFd = LinuxIpc.unixListen sockPath 1
+        let mutable cleaned = 0
         let cleanup () =
-            try listener.Dispose() with _ -> ()
-            unlink ()
-        try
-            listener.Bind(UnixDomainSocketEndPoint(sockPath))
-            File.SetUnixFileMode(sockPath, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
-            listener.Listen(1)
-            let acceptConn (session: Guid) =
-                let client = listener.Accept()
-                cleanup ()
-                new Connection(client, session)
-            new TransportServer(sockPath, acceptConn, cleanup)
-        with _ ->
-            cleanup ()
-            reraise()
-    else
-        let pipeName = "browser-engine-" + id
-        let pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly)
-        let cleanup () =
-            try pipe.Dispose() with _ -> ()
+            if Interlocked.Exchange(&cleaned, 1) = 0 then
+                LinuxIpc.closeFd listenFd
+                LinuxIpc.unlinkPath sockPath
         let acceptConn (session: Guid) =
-            pipe.WaitForConnection()
-            new Connection(pipe, session)
-        new TransportServer(pipeName, acceptConn, cleanup)
+            let clientFd = LinuxIpc.unixAccept listenFd
+            cleanup ()
+            new Connection(clientFd, session)
+        new TransportServer(sockPath, acceptConn, cleanup)
+    else
+        createPipeServer id
 
 /// Connect a child worker client to the parent's transport server endpoint.
 let connectClient (endpoint: string) (session: Guid) (timeoutMs: int) : Connection =
     if OperatingSystem.IsLinux() then
-        let client = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-        try
-            client.Connect(UnixDomainSocketEndPoint(endpoint))
-            new Connection(client, session)
-        with _ ->
-            client.Dispose()
-            reraise()
+        let clientFd = LinuxIpc.unixConnect endpoint
+        new Connection(clientFd, session)
     else
-        let pipe = new NamedPipeClientStream(".", endpoint, PipeDirection.InOut, PipeOptions.CurrentUserOnly)
-        try
-            pipe.Connect(timeoutMs)
-            new Connection(pipe, session)
-        with _ ->
-            pipe.Dispose()
-            reraise()
+        connectPipeClient endpoint session timeoutMs

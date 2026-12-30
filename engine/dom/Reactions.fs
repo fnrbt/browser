@@ -62,15 +62,18 @@ let active () = not (world ()).Definitions.IsEmpty
 /// world only the window's document has one.
 let lookup (document: DomNode) (ns: string option) (localName: string) (isValue: string option) : Definition option =
     if ns <> Some htmlNamespace then None
-    elif not (obj.ReferenceEquals(document, (world ()).Ctx.Document)) then None
     else
         let w = world ()
-        match w.Definitions |> List.tryFind (fun d -> d.Name = localName && d.LocalName = localName) with
-        | Some d -> Some d
-        | None ->
-            match isValue with
-            | Some value -> w.Definitions |> List.tryFind (fun d -> d.Name = value && d.LocalName = localName)
-            | None -> None
+        if w.Definitions.IsEmpty then None
+        elif not (localName.Contains('-')) && isValue.IsNone then None
+        elif not (obj.ReferenceEquals(document, w.Ctx.Document)) then None
+        else
+            match w.Definitions |> List.tryFind (fun d -> d.Name = localName && d.LocalName = localName) with
+            | Some d -> Some d
+            | None ->
+                match isValue with
+                | Some value -> w.Definitions |> List.tryFind (fun d -> d.Name = value && d.LocalName = localName)
+                | None -> None
 
 let private definitionOf (element: DomNode) =
     lookup (documentOf element) element.namespaceUri (localNameOf element) (match tryNodeState element with Some s -> s.IsValue | None -> None)

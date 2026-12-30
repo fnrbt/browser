@@ -77,14 +77,11 @@ let attrValue (attr: AttrState) =
 /// "Change an attribute" / "append an attribute": sets the value; a new attribute goes to the
 /// end of the list. `name` gives a namespaced attribute's identity.
 let set (ctx: VmDom.Context) (element: DomNode) (qualified: string) (newValue: string) (name: AttributeName option) =
-    let isNew = (getAttribute element qualified).IsNone
-    if isNew || name.IsSome then
+    match name with
+    | Some a when a.Namespace.IsSome ->
         let state = nodeState element
-        if isNew then state.AttributeOrder <- qualified :: (state.AttributeOrder |> List.filter (fun n -> n <> qualified))
-        match name with
-        | Some a when a.Namespace.IsSome ->
-            state.AttributeNames <- a :: (state.AttributeNames |> List.filter (fun x -> x.Qualified <> qualified))
-        | _ -> ()
+        state.AttributeNames <- a :: (state.AttributeNames |> List.filter (fun x -> x.Qualified <> qualified))
+    | _ -> ()
     setAttribute element qualified newValue
     VmDom.notifyScriptMutation ctx element
 
@@ -102,7 +99,6 @@ let remove (ctx: VmDom.Context) (element: DomNode) (qualified: string) =
                         a.Value <- old
                         a.Element <- None
                     | None -> ()
-            state.AttributeOrder <- state.AttributeOrder |> List.filter (fun n -> n <> qualified)
             state.AttrObjects <- state.AttrObjects |> List.filter (fun (n, _) -> n <> qualified)
         | None -> ()
         removeAttribute element qualified

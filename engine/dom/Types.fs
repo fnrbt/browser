@@ -95,7 +95,7 @@ type MutationObserverState = {
     /// Nodes it is registered on.
     mutable Nodes: DomNode list
     /// Nodes holding a transient registration of it (removed from a subtree it observes).
-    mutable TransientNodes: DomNode list
+    mutable TransientNodes: System.Collections.Generic.Dictionary<int, DomNode>
     /// The record queue, newest first.
     mutable Records: MutationRecordState list
 }
@@ -294,9 +294,6 @@ type FrameContext = {
 type NodeState = {
     /// On a frame element, its current context; on a frame document, its window.
     mutable Frame: FrameContext option
-    /// Names of attributes the bindings added, newest first: they follow the attributes the
-    /// node was created with (which keep the tree's order).
-    mutable AttributeOrder: string list
     mutable AttributeNames: AttributeName list
     /// Attr objects handed out, by qualified name.
     mutable AttrObjects: (string * JsValue) list
@@ -344,6 +341,8 @@ type World = {
     /// Skip the ancestor walk when there are no registrations, without keeping
     /// every observed subtree alive from the world.
     mutable MutationObserverCount: int
+    mutable SubtreeObserverCount: int
+    mutable MutationRecordPrototype: JsValue
     QueueMutationTask: unit -> unit
     /// Primitive mutations made while this is positive queue no records of their own: the
     /// algorithm that made them queues the record the specification asks for.
@@ -477,7 +476,7 @@ let nodeState (node: DomNode) : NodeState =
     | Some state -> unbox<NodeState> state
     | None ->
         let state =
-            { Frame = None; AttributeOrder = []; AttributeNames = []; AttrObjects = []
+            { Frame = None; AttributeNames = []; AttrObjects = []
               ChildNodes = None; Children = None; ClassList = None; Part = None; StyleSheetList = None; Options = None; SelectedOptions = None; FormElements = None; SelectIndexCount = 0; Attributes = None
               Observers = []
               CeState = CeState.unset; CeDefinition = None; CeReactions = []; IsValue = None; Events = None

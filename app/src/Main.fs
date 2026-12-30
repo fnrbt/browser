@@ -424,12 +424,29 @@ let private runWorkerSharingMeasure (counts: int list) =
             for session in sessions do (session :> System.IDisposable).Dispose()
     0
 
-[<EntryPoint>]
-let main argv =
-    let startProcess = if argv.Length > 0 && argv.[0] = "--engine-document-worker" then "worker" else "main"
-    App.EngineAttribution.StartLog.mark startProcess "main"
+[<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private runWorkerEntry (argv: string[]) : int =
+    App.EngineAttribution.StartLog.mark "worker" "main"
     if App.EngineAttribution.StartLog.enabled then
-        Js.Runtime.Snapshot.phaseProbe <- App.EngineAttribution.StartLog.mark startProcess
+        Js.Runtime.Snapshot.phaseProbe <- App.EngineAttribution.StartLog.mark "worker"
+    if argv.Length <> 3 then
+        eprintfn "Usage: browser %s PIPE SESSION" argv.[0]
+        2
+    else
+        let code = ref 1
+        let worker = Js.Compile.Compile.createDocumentEntryThread (fun () ->
+            code.Value <-
+                if argv.[0] = "--engine-script-worker" then App.DedicatedWorker.run argv.[1] argv.[2]
+                else App.EngineDocumentWorker.run argv.[1] argv.[2])
+        worker.Start()
+        worker.Join()
+        code.Value
+
+[<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private runAppMain (argv: string[]) : int =
+    App.EngineAttribution.StartLog.mark "main" "main"
+    if App.EngineAttribution.StartLog.enabled then
+        Js.Runtime.Snapshot.phaseProbe <- App.EngineAttribution.StartLog.mark "main"
     if argv.Length > 0 && argv.[0] = "--engine-compile-cold-wasm" then
         if argv.Length <> 3 then exit 2
         try App.EngineProcessSupervisor.ColdWasm.compile argv.[1] argv.[2]; exit 0
@@ -466,19 +483,6 @@ let main argv =
     if argv.Length > 0 && argv.[0] = "--browse" && System.String.IsNullOrEmpty(System.Environment.GetEnvironmentVariable "BROWSER_OVERLAY_SCROLLBARS") then
         System.Environment.SetEnvironmentVariable("BROWSER_OVERLAY_SCROLLBARS", "1")
     if keepSpare then App.EngineVm.startSpareWorker ()
-    if argv.Length > 0 && (argv.[0] = "--engine-document-worker" || argv.[0] = "--engine-script-worker") then
-        if argv.Length <> 3 then
-            eprintfn "Usage: browser %s PIPE SESSION" argv.[0]
-            exit 2
-        // Every request enters the VM: the request loop runs on a thread that enters it directly.
-        let code = ref 1
-        let worker = Js.Compile.Compile.createDocumentEntryThread (fun () ->
-            code.Value <-
-                if argv.[0] = "--engine-script-worker" then App.DedicatedWorker.run argv.[1] argv.[2]
-                else App.EngineDocumentWorker.run argv.[1] argv.[2])
-        worker.Start()
-        worker.Join()
-        exit code.Value
     if argv.Length > 0 && argv.[0] = "--engine-vm-wire-test" then
         if argv.Length <> 1 then
             eprintfn "Usage: browser --engine-vm-wire-test"
@@ -756,3 +760,10 @@ let main argv =
         if storagePassed && jsRtPassed then 0 else 1
     else
         App.BrowserApp.run argv longWasmTest (prepared |> Option.map (fun p -> p.Descriptor))
+
+[<EntryPoint>]
+let main argv =
+    if argv.Length > 0 && (argv.[0] = "--engine-document-worker" || argv.[0] = "--engine-script-worker") then
+        runWorkerEntry argv
+    else
+        runAppMain argv

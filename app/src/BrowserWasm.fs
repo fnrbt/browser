@@ -1201,7 +1201,10 @@ let private source = lazy Browser.EmbeddedScripts.webAssembly
 let mutable private nextSerial = 0
 let mutable private registeredJit: Js.Asm.Jit.JitCompiler option = None
 
-let install (jit: Js.Asm.Jit.JitCompiler) =
+let resetForNewWorld () =
+    disposeActive ()
+
+let compileAndPrepare (jit: Js.Asm.Jit.JitCompiler) : nativeint =
     disposeActive ()
     let serial = System.Threading.Interlocked.Increment(&nextSerial)
     if serial >= (1 <<< 22) then invalidOp "Wasm realm limit exceeded"
@@ -1220,10 +1223,14 @@ let install (jit: Js.Asm.Jit.JitCompiler) =
         let key = int32 Slot.wasmMemoryOwner
         if not (isSmi key) then invalidOp "Wasm owner slot is not Smi-encodable"
         let init = sprintf "(%d,%d);" (serial <<< 6) (smiValue key)
-        let entry = compileWithBuiltinAccess true jit (source.Value + init)
-        runWithHeapNamed "browser-wasm-install" entry |> ignore
-        Js.Compile.BridgeClass.syncAllocPtr()
+        compileWithBuiltinAccessNative true jit (source.Value + init)
     with _ ->
         (realm :> IDisposable).Dispose()
         active <- None
         reraise()
+
+let install (jit: Js.Asm.Jit.JitCompiler) =
+    let addr = compileAndPrepare jit
+    let entry = Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+    runWithHeapNamed "browser-wasm-install" entry |> ignore
+    Js.Compile.BridgeClass.syncAllocPtr()

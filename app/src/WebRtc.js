@@ -918,6 +918,7 @@
   });
 
   // Expose constructors on globalThis / window
+  if (typeof Symbol === 'function' && Symbol.toStringTag) Object.defineProperty(RTCPeerConnection.prototype, Symbol.toStringTag, { value: 'RTCPeerConnection', configurable: true });
   var exports = {
     RTCPeerConnection: RTCPeerConnection,
     webkitRTCPeerConnection: RTCPeerConnection,

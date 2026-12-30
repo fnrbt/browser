@@ -23,3 +23,5 @@ let history (_mode: int64) (_delta: int64) (_url: HostBuffer.Chain) : int64 = fa
 let mediaMseCreate () : int64 = failwith "QuoteLang marker"
 let mediaMseAppend (_mseId: int64) (_bytes: HostBuffer.Chain) : int64 = failwith "QuoteLang marker"
 let mediaMseEnd (_mseId: int64) : int64 = failwith "QuoteLang marker"
+/// Compile and execute a lazy built-in browser feature on the same JIT stack (no-op if already installed).
+let installLazyFeature (_featureId: int64) (_fallback: JsHeap.Value) : JsHeap.Value = failwith "QuoteLang marker"

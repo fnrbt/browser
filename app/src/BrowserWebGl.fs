@@ -535,7 +535,12 @@ let private glStage (ctxId: int64) (rawView: int64) (byteLen: int64) : int64 =
 
 let private source = lazy Browser.EmbeddedScripts.webGl2
 
-let install (jit: Js.Asm.Jit.JitCompiler) (stageShm: byte[] -> int) =
+let resetForNewWorld (stageShm: byte[] -> int) =
+    stageCanvasShmFn <- stageShm
+    active |> Option.iter (fun r -> (r :> IDisposable).Dispose())
+    active <- Option.None
+
+let compileAndPrepare (jit: Js.Asm.Jit.JitCompiler) (stageShm: byte[] -> int) : nativeint =
     stageCanvasShmFn <- stageShm
     active |> Option.iter (fun r -> (r :> IDisposable).Dispose())
     active <- Some (new Realm())
@@ -544,6 +549,10 @@ let install (jit: Js.Asm.Jit.JitCompiler) (stageShm: byte[] -> int) =
         registerManagedHostBuiltin jit "browser_webgl_call" [ HostArg.Smi; HostArg.Smi; HostArg.Raw ] HostResult.Smi (DomTernaryDelegate glCall)
         registerManagedHostBuiltin jit "browser_webgl_stage" [ HostArg.Smi; HostArg.Raw; HostArg.Smi ] HostResult.Smi (DomTernaryDelegate glStage)
         registeredJit <- Some jit
-    let entry = compileWithBuiltinAccess true jit source.Value
+    compileWithBuiltinAccessNative true jit source.Value
+
+let install (jit: Js.Asm.Jit.JitCompiler) (stageShm: byte[] -> int) =
+    let addr = compileAndPrepare jit stageShm
+    let entry = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
     runWithHeapNamed "browser-webgl-install" entry |> ignore
     Js.Compile.BridgeClass.syncAllocPtr()

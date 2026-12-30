@@ -215,7 +215,7 @@ module Child =
         | JitThreadStarted, VmEntered -> "worker.vm.thunk-init"
         | JitBodyReturned, VmReturned -> "worker.vm.thread-exit"
         // JIT calls that are not document entries (no VM entry mark): page-JS turns, microtask drains.
-        | _, JitThreadStarted -> "worker.vm.thread-start"
+        | _, JitThreadStarted -> "worker.pre-jit-other"
         | JitThreadStarted, JitBodyReturned -> "worker.jit-call-other"
         | JitBodyReturned, id when id > VmEntry && id < VmReturned -> "worker.between-vm-calls"
         | JitBodyReturned, _ -> "worker.after-jit-call-other"

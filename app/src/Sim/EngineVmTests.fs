@@ -6393,7 +6393,7 @@ let runWasmWorkerBudgetTests () =
         ColdWasmCheck.run ()
         // Neither a managed browse nor a direct worker invocation may select
         // the test policy via argv. Reject both before opening a URL/pipe.
-        for args in [ ["--vm-long-wasm-test"; "--browse"; "about:blank"]
+        for args in [ ["--vm-long-wasm-test"; "--browse"; "--control"; "about:blank"]
                       ["--engine-document-worker"; "no-parent"; Guid.NewGuid().ToString(); "--vm-long-wasm-test"] ] do
             let info = Diagnostics.ProcessStartInfo("dotnet", UseShellExecute = false)
             info.ArgumentList.Add(Reflection.Assembly.GetExecutingAssembly().Location)

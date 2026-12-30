@@ -38,6 +38,14 @@ type private Intrinsics = {
 
 let mutable private current: Intrinsics option = None
 let mutable private viewFields: JsValue option = None
+let mutable private lazyInit: (unit -> unit) option = None
+let registerLazyInit fn = lazyInit <- Some fn
+let private ensureLazyInit () =
+    match lazyInit with
+    | Some fn ->
+        lazyInit <- None
+        fn ()
+    | None -> ()
 let registerViewFields fn = viewFields <- Some fn
 let private realm () = (world ()).Realm
 let private construct name args = Binding.construct (realm ()) (Map.find name current.Value.Constructors) args
@@ -151,9 +159,12 @@ let rec private serializeInto (w: VmWire.Writer) (memory: JsValue) (count: int r
                         VmWire.writeFloat w (float blob.LastModified)
                     | None ->
                         let sharedDup =
-                            match sharedBufferHooks with
-                            | Some hooks when allowShared -> hooks.TryDupShared value
-                            | _ -> None
+                            if allowShared then
+                                ensureLazyInit ()
+                                match sharedBufferHooks with
+                                | Some hooks -> hooks.TryDupShared value
+                                | None -> None
+                            else None
                         match sharedDup with
                         | Some (19, fdIndex, byteLength, maxByteLength, isGrowable) ->
                             w.Byte 19
@@ -196,6 +207,7 @@ let rec private serializeInto (w: VmWire.Writer) (memory: JsValue) (count: int r
                             | t when List.contains t viewTags ->
                                 // Read the slots, not shadowable properties. -1 denotes
                                 // omitted length even at the current end of the buffer.
+                                ensureLazyInit ()
                                 let fields = Binding.callWith viewFields.Value (JsInterop.undefined ()) [ value; JsInterop.ofBoolean (t = "DataView") ]
                                 if JsInterop.isNullOrUndefined fields then dataCloneError<unit> "An out-of-bounds view"
                                 w.Byte 13
@@ -357,6 +369,7 @@ let rec private deserializeFrom (r: VmWire.Reader) (objects: ResizeArray<JsValue
         let byteLength = readInt64 r
         let maxByteLength = readInt64 r
         let isGrowable = r.Byte () <> 0
+        ensureLazyInit ()
         match sharedBufferHooks with
         | Some hooks -> remember (hooks.AdoptSharedArrayBuffer fdIndex byteLength maxByteLength isGrowable)
         | None -> dataCloneError<JsValue> "A SharedArrayBuffer"
@@ -364,11 +377,13 @@ let rec private deserializeFrom (r: VmWire.Reader) (objects: ResizeArray<JsValue
         let fdIndex = VmWire.readInt r
         let initialPages = VmWire.readInt r
         let maxPages = VmWire.readInt r
+        ensureLazyInit ()
         match sharedBufferHooks with
         | Some hooks -> remember (hooks.AdoptSharedWasmMemory fdIndex initialPages maxPages)
         | None -> dataCloneError<JsValue> "A shared WebAssembly.Memory"
     | 21 ->
         let fdIndex = VmWire.readInt r
+        ensureLazyInit ()
         match sharedBufferHooks with
         | Some hooks -> remember (hooks.AdoptWasmModule fdIndex)
         | None -> dataCloneError<JsValue> "A WebAssembly.Module"

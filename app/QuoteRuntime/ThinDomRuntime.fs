@@ -2766,46 +2766,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         vmCall1 (JsHeap.nameLiteral "documentClose") thisArg |> ignore
         JsHeap.undefined()
 
-    let documentObj =
-        let sharedDocument = JsHeap.get vmOperations (JsHeap.nameLiteral "document")
-        JsHeap.setPrototype sharedDocument documentProtoValue |> ignore
-        JsObjectDef.ofValue<ThinDocumentBrand> sharedDocument
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "contains") (JsHeap.nameLiteral "Document.contains") documentContains
-        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "hasFocus") (JsHeap.nameLiteral "Document.hasFocus") documentHasFocus
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "readyState") (JsHeap.functionValue documentReadyStateGetter (JsHeap.nameLiteral "Document.readyState.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "hidden") (JsHeap.functionValue documentHiddenGetter (JsHeap.nameLiteral "Document.hidden.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "visibilityState") (JsHeap.functionValue documentVisibilityStateGetter (JsHeap.nameLiteral "Document.visibilityState.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "currentScript") (JsHeap.functionValue documentCurrentScriptGetter (JsHeap.nameLiteral "Document.currentScript.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "defaultView") (JsHeap.functionValue documentDefaultViewGetter (JsHeap.nameLiteral "Document.defaultView.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "scripts") (JsHeap.functionValue documentScriptsGetter (JsHeap.nameLiteral "Document.scripts.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "forms") (JsHeap.functionValue documentFormsGetter (JsHeap.nameLiteral "Document.forms.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "images") (JsHeap.functionValue documentImagesGetter (JsHeap.nameLiteral "Document.images.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "links") (JsHeap.functionValue documentLinksGetter (JsHeap.nameLiteral "Document.links.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "anchors") (JsHeap.functionValue documentAnchorsGetter (JsHeap.nameLiteral "Document.anchors.get")) true true
-        |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "title")
-            (JsHeap.functionValue documentTitleGetter (JsHeap.nameLiteral "Document.title.get"))
-            (JsHeap.functionValue documentTitleSetter (JsHeap.nameLiteral "Document.title.set"))
-            true true
-        |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "cookie")
-            (JsHeap.functionValue documentCookieGetter (JsHeap.nameLiteral "Document.cookie.get"))
-            (JsHeap.functionValue documentCookieSetter (JsHeap.nameLiteral "Document.cookie.set"))
-            true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "URL") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.URL.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentURI") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.documentURI.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "domain") (JsHeap.functionValue documentDomainGetter (JsHeap.nameLiteral "Document.domain.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "referrer") (JsHeap.functionValue documentReferrerGetter (JsHeap.nameLiteral "Document.referrer.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "location") (JsHeap.functionValue documentLocationGetter (JsHeap.nameLiteral "Document.location.get")) true true
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "implementation") implementationObj
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.documentElement.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "scrollingElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.scrollingElement.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "nodeType") (JsHeap.functionValue documentNodeTypeGetter (JsHeap.nameLiteral "Document.nodeType.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "nodeName") (JsHeap.functionValue documentNodeNameGetter (JsHeap.nameLiteral "Document.nodeName.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "ownerDocument") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.ownerDocument.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentNode") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.parentNode.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentElement") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.parentElement.get")) true true
-        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "body") (JsHeap.functionValue documentBodyGetter (JsHeap.nameLiteral "Document.body.get")) true true
-        |> JsObjectDef.value
-
     JsObjectDef.ofValue<ThinDocumentBrand> documentProtoValue
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "contains") (JsHeap.nameLiteral "Document.contains") documentContains
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "hasFocus") (JsHeap.nameLiteral "Document.hasFocus") documentHasFocus
@@ -2834,8 +2794,14 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "domain") (JsHeap.functionValue documentDomainGetter (JsHeap.nameLiteral "Document.domain.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "referrer") (JsHeap.functionValue documentReferrerGetter (JsHeap.nameLiteral "Document.referrer.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "location") (JsHeap.functionValue documentLocationGetter (JsHeap.nameLiteral "Document.location.get")) true true
+    |> JsObjectDef.defineData (JsHeap.nameLiteral "implementation") implementationObj
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.documentElement.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "scrollingElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.scrollingElement.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "nodeType") (JsHeap.functionValue documentNodeTypeGetter (JsHeap.nameLiteral "Document.nodeType.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "nodeName") (JsHeap.functionValue documentNodeNameGetter (JsHeap.nameLiteral "Document.nodeName.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "ownerDocument") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.ownerDocument.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentNode") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.parentNode.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentElement") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.parentElement.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "body") (JsHeap.functionValue documentBodyGetter (JsHeap.nameLiteral "Document.body.get")) true true
     |> JsObjectDef.value
     |> ignore
@@ -3032,11 +2998,13 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         JsHeap.undefined()
 
     let customElementUpgradeActiveRoots (registry: JsHeap.Value) =
-        customElementUpgradeAll registry documentObj |> ignore
-        let documentElement = documentElementGetter documentObj
-        if isObjectLike documentElement then customElementUpgradeAll registry documentElement |> ignore
-        let body = documentBodyGetter documentObj
-        if isObjectLike body then customElementUpgradeAll registry body |> ignore
+        let doc = JsHeap.get vmOperations (JsHeap.nameLiteral "document")
+        if isObjectLike doc then
+            customElementUpgradeAll registry doc |> ignore
+            let documentElement = documentElementGetter doc
+            if isObjectLike documentElement then customElementUpgradeAll registry documentElement |> ignore
+            let body = documentBodyGetter doc
+            if isObjectLike body then customElementUpgradeAll registry body |> ignore
         JsHeap.undefined()
 
     let rec customElementWalkSubtree (root: JsHeap.Value) (connected: bool) =
@@ -4523,26 +4491,23 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         else
             JsHeap.undefined()
 
-    let scrollArgumentPair (first: JsHeap.Value) =
-        let args = JsArgs.current()
+    let scrollArgumentPair (first: JsHeap.Value) (second: JsHeap.Value) =
         if isObjectLike first then
             scrollCoordinateFromOptions first (JsHeap.nameLiteral "left"),
             scrollCoordinateFromOptions first (JsHeap.nameLiteral "top")
         else
-            let second =
-                if JsArgs.count args > 1L then JsArgs.at args 1L else JsHeap.undefined()
             first, second
 
     let scrollBits (value: JsHeap.Value) =
         if usable value then JsHeap.float64Bits value else Float.fromInt 0L
 
-    let windowScrollTo (_thisArg: JsHeap.Value) (first: JsHeap.Value) =
-        let x, y = scrollArgumentPair first
+    let windowScrollTo (_thisArg: JsHeap.Value) (first: JsHeap.Value) (second: JsHeap.Value) =
+        let x, y = scrollArgumentPair first second
         HostDom.scrollTo (scrollBits x) (scrollBits y) |> ignore
         JsHeap.undefined()
 
-    let windowScrollBy (_thisArg: JsHeap.Value) (first: JsHeap.Value) =
-        let x, y = scrollArgumentPair first
+    let windowScrollBy (_thisArg: JsHeap.Value) (first: JsHeap.Value) (second: JsHeap.Value) =
+        let x, y = scrollArgumentPair first second
         HostDom.scrollBy (scrollBits x) (scrollBits y) |> ignore
         JsHeap.undefined()
 
@@ -4785,11 +4750,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         |> JsObjectDef.defineData (JsHeap.nameLiteral "filter") normFilter
         |> JsObjectDef.value
 
-    JsObjectDef.ofValue<ThinDocumentBrand> documentObj
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createTreeWalker") (JsHeap.nameLiteral "Document.createTreeWalker") documentCreateTreeWalker
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createNodeIterator") (JsHeap.nameLiteral "Document.createNodeIterator") documentCreateNodeIterator
-    |> JsObjectDef.value
-    |> ignore
     JsObjectDef.ofValue<ThinDocumentBrand> documentProtoValue
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createTreeWalker") (JsHeap.nameLiteral "Document.createTreeWalker") documentCreateTreeWalker
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createNodeIterator") (JsHeap.nameLiteral "Document.createNodeIterator") documentCreateNodeIterator
@@ -4828,8 +4788,6 @@ let vmDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         value
 
     let globalObj = repairGlobalAliases()
-    JsHeap.setGlobal (JsHeap.nameLiteral "document") documentObj |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "document") documentObj |> ignore
     let applyMediaProgress (_thisArg: JsHeap.Value) (node: JsHeap.Value) (progress: JsHeap.Value) =
         let rawDur = JsHeap.arrayGetIndex progress 3L
         let ms = JsHeap.hiddenGet node JsHeap.HiddenSlot.mediaVideoSource
@@ -5462,8 +5420,9 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "decode") (JsHeap.nameLiteral "HTMLImageElement.decode") imageDecode
     |> JsObjectDef.value
     |> ignore
-    let currentSrc = JsHeap.get vmOperations (JsHeap.nameLiteral "imageCurrentSrc")
-    let imageCurrentSrc (thisArg: JsHeap.Value) = JsHeap.call1 currentSrc vmOperations thisArg
+    let imageCurrentSrc (thisArg: JsHeap.Value) =
+        let currentSrc = JsHeap.get vmOperations (JsHeap.nameLiteral "imageCurrentSrc")
+        JsHeap.call1 currentSrc vmOperations thisArg
     JsObjectDef.ofValue<ThinHTMLElementBrand> protoImage
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "currentSrc") (JsHeap.functionValue imageCurrentSrc (JsHeap.nameLiteral "HTMLImageElement.currentSrc.get")) true true
     |> JsObjectDef.value
@@ -5524,11 +5483,12 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     let ctorLink (thisArg: JsHeap.Value) = thisArg
     let htmlLink = JsHeap.functionValue ctorLink (JsHeap.nameLiteral "HTMLLinkElement")
     let protoLink = linkInterface htmlLink
-    let resolveUrl = JsHeap.get vmOperations (JsHeap.nameLiteral "resolveUrl")
     let linkHrefGet (thisArg: JsHeap.Value) =
         let raw = JsHeap.call1 getAttr thisArg (JsHeap.stringLiteral "href")
         if raw = JsHeap.null_() then JsHeap.stringLiteral ""
-        else JsHeap.call1 resolveUrl vmOperations raw
+        else
+            let resolveUrl = JsHeap.get vmOperations (JsHeap.nameLiteral "resolveUrl")
+            JsHeap.call1 resolveUrl vmOperations raw
     let linkHrefSet (thisArg: JsHeap.Value) (value: JsHeap.Value) =
         JsHeap.call2 setAttr thisArg (JsHeap.stringLiteral "href") value
     JsObjectDef.ofValue<ThinHTMLElementBrand> protoLink
@@ -5653,8 +5613,9 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     let ctorTemplate (thisArg: JsHeap.Value) = thisArg
     let htmlTemplate = JsHeap.functionValue ctorTemplate (JsHeap.nameLiteral "HTMLTemplateElement")
     let protoTemplate = linkInterface htmlTemplate
-    let templateContent = JsHeap.get vmOperations (JsHeap.nameLiteral "templateContent")
-    let templateContentGet (thisArg: JsHeap.Value) = JsHeap.call1 templateContent vmOperations thisArg
+    let templateContentGet (thisArg: JsHeap.Value) =
+        let templateContent = JsHeap.get vmOperations (JsHeap.nameLiteral "templateContent")
+        JsHeap.call1 templateContent vmOperations thisArg
     JsObjectDef.ofValue<ThinHTMLElementBrand> protoTemplate
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "content")
         (JsHeap.functionValue templateContentGet (JsHeap.nameLiteral "HTMLTemplateElement.content.get")) true true

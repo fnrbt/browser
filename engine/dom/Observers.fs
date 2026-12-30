@@ -11,20 +11,27 @@ open Browser.DomBindings.Types
 
 let private newRecord (kind: string) (target: DomNode) (name: string option) (ns: string option) (oldValue: string option)
                       (added: DomNode list) (removed: DomNode list) (previous: DomNode option) (next: DomNode option) =
-    let record =
-        { Type = kind; Target = target; Added = added; Removed = removed; Previous = previous; Next = next
-          AttributeName = name; AttributeNamespace = ns; OldValue = oldValue; AddedList = None; RemovedList = None }
-    Binding.setPrototype (world ()).Realm (JsInterop.ofShared record) (prototypeNamed "MutationRecord")
-    record
+    { Type = kind; Target = target; Added = added; Removed = removed; Previous = previous; Next = next
+      AttributeName = name; AttributeNamespace = ns; OldValue = oldValue; AddedList = None; RemovedList = None }
 
 let takeRecords (observer: MutationObserverState) : JsValue =
     let records = observer.Records
     observer.Records <- []
     let mutable index = records.Length
     let array = JsInterop.newArray index
-    for record in records do
-        index <- index - 1
-        JsInterop.setIndex array index (JsInterop.ofShared record)
+    if index > 0 then
+        let w = world ()
+        let proto =
+            if Binding.isUndefined w.MutationRecordPrototype then
+                let p = prototypeNamed "MutationRecord"
+                w.MutationRecordPrototype <- p
+                p
+            else w.MutationRecordPrototype
+        for record in records do
+            index <- index - 1
+            let jsRec = JsInterop.ofShared record
+            Binding.setPrototype w.Realm jsRec proto
+            JsInterop.setIndex array index jsRec
     array
 
 /// Snapshot only pending observers, in creation order, before invoking any callbacks.
@@ -36,13 +43,14 @@ let private notify () =
     w.PendingMutationObservers <- []
     for observer in observers do observer.Pending <- false
     for observer in observers do
-        for node in observer.TransientNodes do
+        for kv in observer.TransientNodes do
+            let node = kv.Value
             match tryNodeState node with
             | Some state ->
                 state.Observers <-
                     state.Observers |> List.filter (fun r -> not (r.Source.IsSome && obj.ReferenceEquals(r.Observer, observer)))
             | None -> ()
-        observer.TransientNodes <- []
+        observer.TransientNodes.Clear()
         if not observer.Records.IsEmpty then
             let self = JsInterop.ofShared observer
             callReporting observer.Callback self [ takeRecords observer; self ] |> ignore
@@ -68,6 +76,7 @@ let queueRecord (kind: string) (target: DomNode) (name: string option) (ns: stri
                 (added: DomNode list) (removed: DomNode list) (previous: DomNode option) (next: DomNode option) =
     let w = world ()
     if w.MutationObserverCount <> 0 then
+        let hasSubtree = w.SubtreeObserverCount <> 0
         // The interested observers, first met first, each with the old value it is given.
         let mutable interested: (MutationObserverState * string option) list = []
         let mutable node = Some target
@@ -95,7 +104,7 @@ let queueRecord (kind: string) (target: DomNode) (name: string option) (ns: stri
                             interested <-
                                 interested |> List.map (fun (o, v) -> if obj.ReferenceEquals(o, r.Observer) then (o, oldValue) else (o, v))
             | _ -> ()
-            node <- treeParent n
+            node <- if hasSubtree then treeParent n else None
         for observer, old in interested do
             let record = newRecord kind target name ns old added removed previous next
             observer.Records <- record :: observer.Records
@@ -130,7 +139,7 @@ let fromPrimitive (kind: string) (target: DomNode) (attr: string option) (oldVal
 /// parent's inclusive ancestors gets a transient registration on the removed node.
 let addTransientObservers (parent: DomNode) (removed: DomNode list) =
     let w = world ()
-    if w.MutationObserverCount <> 0 then
+    if w.SubtreeObserverCount <> 0 then
         let mutable ancestor = Some parent
         while ancestor.IsSome do
             let a = ancestor.Value
@@ -151,8 +160,7 @@ let addTransientObservers (parent: DomNode) (removed: DomNode list) =
                             if not exists then
                                 target.Observers <- target.Observers @ [ { source with Source = Some source } ]
                                 let observer = source.Observer
-                                if not (List.exists (fun n -> obj.ReferenceEquals(n, node)) observer.TransientNodes) then
-                                    observer.TransientNodes <- node :: observer.TransientNodes
+                                observer.TransientNodes.[node.id] <- node
                                 // Even an attributes-only observer needs the cleanup checkpoint.
                                 markPending w observer
             | None -> ()
@@ -163,7 +171,8 @@ let addTransientObservers (parent: DomNode) (removed: DomNode list) =
 let create (callback: JsValue) : MutationObserverState =
     let w = world ()
     w.NextObserver <- w.NextObserver + 1
-    let observer = { Callback = callback; Sequence = w.NextObserver; Pending = false; Nodes = []; TransientNodes = []; Records = [] }
+    let transient = System.Collections.Generic.Dictionary<int, DomNode>()
+    let observer = { Callback = callback; Sequence = w.NextObserver; Pending = false; Nodes = []; TransientNodes = transient; Records = [] }
     Binding.setPrototype w.Realm (JsInterop.ofShared observer) (prototypeNamed "MutationObserver")
     observer
 
@@ -221,7 +230,8 @@ let observe (observer: MutationObserverState) (target: DomNode) (options: JsValu
     let state = nodeState target
     match state.Observers |> List.tryFind (fun r -> r.Source.IsNone && obj.ReferenceEquals(r.Observer, observer)) with
     | Some existing ->
-        for node in observer.TransientNodes do
+        for kv in observer.TransientNodes do
+            let node = kv.Value
             match tryNodeState node with
             | Some s ->
                 s.Observers <- s.Observers |> List.filter (fun r ->
@@ -229,6 +239,9 @@ let observe (observer: MutationObserverState) (target: DomNode) (options: JsValu
                     | Some source -> not (obj.ReferenceEquals(source, existing))
                     | None -> true)
             | None -> ()
+        if existing.Subtree <> subtree then
+            let w = world ()
+            w.SubtreeObserverCount <- w.SubtreeObserverCount + (if subtree then 1 else -1)
         existing.ChildList <- childList
         existing.Attributes <- attributes
         existing.CharacterData <- characterData
@@ -242,21 +255,36 @@ let observe (observer: MutationObserverState) (target: DomNode) (options: JsValu
                                   CharacterData = characterData; Subtree = subtree
                                   AttributeOldValue = attributeOldValue; CharacterDataOldValue = characterDataOldValue
                                   AttributeFilter = filter; Source = None } ]
+        let w = world ()
+        if subtree then
+            w.SubtreeObserverCount <- w.SubtreeObserverCount + 1
         if observer.Nodes.IsEmpty then
-            let w = world ()
             w.MutationObserverCount <- w.MutationObserverCount + 1
         observer.Nodes <- target :: observer.Nodes
 
 let disconnect (observer: MutationObserverState) =
+    let w = world ()
     if not observer.Nodes.IsEmpty then
-        let w = world ()
         w.MutationObserverCount <- w.MutationObserverCount - 1
-    for node in observer.Nodes @ observer.TransientNodes do
+    for node in observer.Nodes do
+        match tryNodeState node with
+        | Some state ->
+            let mutable remaining = []
+            for r in state.Observers do
+                if obj.ReferenceEquals(r.Observer, observer) then
+                    if r.Source.IsNone && r.Subtree then
+                        w.SubtreeObserverCount <- w.SubtreeObserverCount - 1
+                else
+                    remaining <- r :: remaining
+            state.Observers <- List.rev remaining
+        | None -> ()
+    for kv in observer.TransientNodes do
+        let node = kv.Value
         match tryNodeState node with
         | Some state -> state.Observers <- state.Observers |> List.filter (fun r -> not (obj.ReferenceEquals(r.Observer, observer)))
         | None -> ()
     observer.Nodes <- []
-    observer.TransientNodes <- []
+    observer.TransientNodes.Clear()
     observer.Records <- []
 
 /// Resize Observer §3.4, sampled at the render update rather than a DOM mutation.

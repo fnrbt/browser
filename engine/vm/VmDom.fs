@@ -819,7 +819,10 @@ let private installIntersections (ctx: Context) table add =
 /// Export ordinary F# callbacks as VM JavaScript functions. The same table is
 /// retained by the world so callbacks and observer records share node identity.
 let createOperations (ctx: Context) : JsValue =
-    let table = JsInterop.newObject ()
+    let existing = JsInterop.get (JsInterop.globalThis()) "__browserVmDomOperations"
+    let table =
+        if JsInterop.valueKind existing >= 6 then existing
+        else JsInterop.newObject ()
     let add name arity callback =
         JsInterop.set table name (JsInterop.export name arity (fun _ arguments ->
             currentOperation <- name
@@ -846,7 +849,19 @@ let createOperations (ctx: Context) : JsValue =
         let root = required "rootBounds"
         JsInterop.set data "rootBounds" (if JsInterop.isNullOrUndefined root then JsInterop.nullValue () else rect root)
         data)
-    JsInterop.set table "document" (jsNode ctx.Document)
+    let docObj = jsNode ctx.Document
+    let docCtor = JsInterop.get (JsInterop.globalThis()) "Document"
+    if JsInterop.isCallable docCtor then
+        let docProto = JsInterop.get docCtor "prototype"
+        let objCtor = JsInterop.get (JsInterop.globalThis()) "Object"
+        let setProto = JsInterop.get objCtor "setPrototypeOf"
+        if JsInterop.isCallable setProto then
+            let args = JsInterop.newArray 2
+            JsInterop.setIndex args 0 docObj
+            JsInterop.setIndex args 1 docProto
+            JsInterop.invoke setProto objCtor args |> ignore
+    JsInterop.set table "document" docObj
+    JsInterop.set (JsInterop.globalThis()) "document" docObj
     add "parent" 1 (fun args ->
         let n = node ctx args 0
         match n.kind with

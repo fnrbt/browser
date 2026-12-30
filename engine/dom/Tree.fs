@@ -219,7 +219,6 @@ let private copyOne (original: DomNode) (copy: DomNode) =
     match tryNodeState original with
     | Some state when nodeKind original = 1 ->
         let target = nodeState copy
-        target.AttributeOrder <- state.AttributeOrder
         target.AttributeNames <- state.AttributeNames
         target.IsValue <- state.IsValue
     | _ -> ()

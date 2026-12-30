@@ -70,11 +70,11 @@ let private closeUnclosedSelector (selectors: string) : string option =
 
 /// Parse selectors with CSS Syntax Level 3 EOF closure fallback.
 let tryParseSelectorList (selectors: string) : Query.Selector list =
-    let direct = Query.parseList selectors
+    let direct = Query.parseListCached selectors
     if not direct.IsEmpty then direct
     else
         match closeUnclosedSelector selectors with
-        | Some closed -> Query.parseList closed
+        | Some closed -> Query.parseListCached closed
         | None -> []
 
 /// "Scope-match a selectors string": the selector list, or a SyntaxError.
@@ -89,4 +89,4 @@ let querySelector (self: DomNode) (selectors: string) : DomNode option =
     Query.selectFirst self (parseSelectorList "Document" "querySelector" selectors)
 
 let querySelectorAll (self: DomNode) (selectors: string) : JsValue =
-    Collections.staticNodeList (Query.selectAll self (parseSelectorList "Document" "querySelectorAll" selectors))
+    Collections.staticNodeListResize (Query.selectAllResize self (parseSelectorList "Document" "querySelectorAll" selectors))

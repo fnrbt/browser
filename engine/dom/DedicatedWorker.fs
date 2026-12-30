@@ -17,11 +17,20 @@ type private State = {
 module Port = Browser.DomImpl.MessagePort
 let mutable private pending: (unit -> unit) option = None
 let mutable private ipcHooks: ((bool -> unit) * (bool -> unit)) option = None
+let mutable private lazyInit: (unit -> unit) option = None
+let registerLazyInit fn = lazyInit <- Some fn
+let private ensureLazyInit () =
+    match lazyInit with
+    | Some fn ->
+        lazyInit <- None
+        fn ()
+    | None -> ()
 
 let registerIpcCloneScope (setIpcSend: bool -> unit) (setIpcRecv: bool -> unit) =
     ipcHooks <- Some (setIpcSend, setIpcRecv)
 
 let private withIpcSend action =
+    ensureLazyInit ()
     match ipcHooks with
     | Some (setSend, _) ->
         setSend true
@@ -29,6 +38,7 @@ let private withIpcSend action =
     | None -> action ()
 
 let private withIpcRecv action =
+    ensureLazyInit ()
     match ipcHooks with
     | Some (_, setRecv) ->
         setRecv true

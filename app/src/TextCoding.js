@@ -48,6 +48,7 @@
       return { read: read, written: written };
     });
     hide(globalThis, 'TextEncoder', TextEncoder);
+    if (typeof Symbol === 'function' && Symbol.toStringTag) Object.defineProperty(TextEncoder.prototype, Symbol.toStringTag, { value: 'TextEncoder', configurable: true });
   }
   if (typeof globalThis.TextDecoder !== 'function') {
     var labels = ['utf-8', 'utf8', 'unicode-1-1-utf-8'];

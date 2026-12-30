@@ -106,6 +106,10 @@ module private DocumentRuntime =
          (int * Browser.Style.Style option) list * float * float * float * int64 * int *
          float * float * DrawOp.Color) option = None
 
+    let mutable private lastPatchDepth = 0
+    [<Literal>]
+    let private maxPatchDepth = 16
+
     let mutable private lastKeyframesSheet : CssParser.StyleSheet option = None
     let mutable private lastKeyframes : Map<string, (float * CssParser.Declaration list) list> = Map.empty
     let mutable private animStartTimes : Map<int, Map<string, float>> = Map.empty
@@ -117,6 +121,7 @@ module private DocumentRuntime =
     let resetPaintCache () =
         paintEpoch <- 0L
         lastFramePaint <- None
+        lastPatchDepth <- 0
         lastKeyframesSheet <- None
         lastKeyframes <- Map.empty
         animStartTimes <- Map.empty
@@ -587,7 +592,13 @@ module private DocumentRuntime =
             if fontsDelivered && not fullFromImage then
                 VmDocument.invalidateFontLayout doc
 
+    let mutable private lastExtentRoot: IncrementalLayout.MLayoutBox option = None
+    let mutable private lastExtentSize: float * float = (0.0, 0.0)
+
     let extent (root: IncrementalLayout.MLayoutBox) =
+        match lastExtentRoot with
+        | Some prev when obj.ReferenceEquals(prev, root) -> lastExtentSize
+        | _ ->
         let rec walk ax ay (box: IncrementalLayout.MLayoutBox) =
             let x, y = ax + box.x, ay + box.y
             let own = x + box.width, y + box.height
@@ -605,7 +616,10 @@ module private DocumentRuntime =
                     else
                         let cw, ch = walk x y child
                         max w cw, max h ch) own
-        walk 0.0 0.0 root
+        let res = walk 0.0 0.0 root
+        lastExtentRoot <- Some root
+        lastExtentSize <- res
+        res
 
     let canvasBox (root: IncrementalLayout.MLayoutBox) =
         let html = if root.tag = "html" then root else root.children |> List.tryFind (fun b -> b.tag = "html") |> Option.defaultValue root
@@ -801,7 +815,7 @@ module private DocumentRuntime =
             // nextId estimates tree size without a traversal; it only controls
             // prefetch. The probe still settles any other faces it discovers.
             if doc.Cache.IsEmpty && doc.Factory.nextId > 2048
-               && not doc.PendingFonts && doc.RegisteredFonts.Count = 0 && doc.Fonts.WebFontFaces.Count = 0 then
+               && not doc.PendingFonts then
                 let families = [ "monospace"; "sans-serif"; "serif" ]
                 Fonts.resolvedFace [ "DejaVu Sans"; "sans-serif" ] 400 false |> ignore
                 Fonts.resolvedFace [ "monospace"; "Times" ] 400 false |> ignore
@@ -902,6 +916,43 @@ module private DocumentRuntime =
                 && not doc.PendingFonts
                 && not (ResourceStore.hasPending doc.Resources)
                 && not (Fonts.hasPending doc.Fonts)
+            let patchRectOpt =
+                let candidate = doc.LastPaintOnlyPatch
+                doc.LastPaintOnlyPatch <- None
+                match lastFramePaint, candidate with
+                | Some (prevRoot, prevSelection, prevInnerScroll, prevTopLayer, prevWidth, prevHeight, prevScale, prevEpoch, prevBandIdx, prevW, prevH, prevBg),
+                  Some (patchPrevRoot, patchNewRoot, dirty)
+                    when preReady
+                         && lastPatchDepth < maxPatchDepth
+                         && obj.ReferenceEquals(prevRoot, patchPrevRoot)
+                         && obj.ReferenceEquals(root, patchNewRoot)
+                         && prevSelection = doc.Selection && doc.Selection.IsNone
+                         && prevInnerScroll = doc.InnerScroll
+                         && prevTopLayer = topLayer && topLayer.IsEmpty
+                         && prevWidth = width && prevHeight = height
+                         && prevScale = doc.LastScale
+                         && prevEpoch = paintEpoch
+                         && prevBandIdx = bandIdx
+                         && prevW = totalW && prevH = totalH
+                         && prevBg = background
+                         && bgOps.IsEmpty
+                         && animOverrides.IsEmpty
+                         && not hasDynamicAnim
+                         && not doc.ResourcesDirty
+                         && Browser.Selection.focusedEditableId.IsNone
+                         && dirty.width > 0.0 && dirty.height > 0.0
+                         && not (System.Double.IsNaN dirty.x || System.Double.IsNaN dirty.y || System.Double.IsNaN dirty.width || System.Double.IsNaN dirty.height) ->
+                    let dx0 = max scrollX dirty.x
+                    let dy0 = max scrollY dirty.y
+                    let dx1 = min (scrollX + width) (dirty.x + dirty.width)
+                    let dy1 = min (scrollY + height) (dirty.y + dirty.height)
+                    if dx1 <= dx0 || dy1 <= dy0 then
+                        Some (dirty.x, dirty.y, 0.0, 0.0)
+                    elif (dx1 - dx0) * (dy1 - dy0) <= 0.5 * width * height then
+                        Some (dx0, dy0, dx1 - dx0, dy1 - dy0)
+                    else None
+                | _ -> None
+            let mutable usedDamagePatch = false
             let ops =
                 try
                     Browser.Selection.currentSelection <- doc.Selection
@@ -919,13 +970,26 @@ module private DocumentRuntime =
                     let stacking =
                         if animOverrides.IsEmpty then VmDocument.stackingFor doc root
                         else IncrementalLayout.stackingPlanWithOverrides animOverrides root
-                    let painted =
-                        if preReady then
-                            let bandStart = float bandIdx * bandStep
-                            Paint.paintWithStackingViewport (bandStart - height * 0.5) (bandStart + bandStep + height * 1.5) stacking root
-                        else
-                            Paint.paintWithStackingViewport (scrollY - height * 0.5) (scrollY + height * 1.5) stacking root
-                    let result = bgOps @ painted
+                    let result =
+                        match patchRectOpt with
+                        | Some (dx, dy, dw, dh) ->
+                            let patchOps =
+                                if dw <= 0.0 || dh <= 0.0 then []
+                                else Paint.paintWithStackingClipRect dx dy (dx + dw) (dy + dh) stacking root
+                            if Paint.usedScrollDependentBackground then
+                                let bandStart = float bandIdx * bandStep
+                                bgOps @ Paint.paintWithStackingViewport (bandStart - height * 0.5) (bandStart + bandStep + height * 1.5) stacking root
+                            else
+                                usedDamagePatch <- true
+                                [ DrawOp.DamagePatch(dx, dy, dw, dh, background, patchOps) ]
+                        | None ->
+                            let painted =
+                                if preReady then
+                                    let bandStart = float bandIdx * bandStep
+                                    Paint.paintWithStackingViewport (bandStart - height * 0.5) (bandStart + bandStep + height * 1.5) stacking root
+                                else
+                                    Paint.paintWithStackingViewport (scrollY - height * 0.5) (scrollY + height * 1.5) stacking root
+                            bgOps @ painted
                     scrollDepBg <- scrollDepBg || Paint.usedScrollDependentBackground
                     result
                 finally
@@ -942,9 +1006,11 @@ module private DocumentRuntime =
                     Paint.styleOverrides <- oldStyleOverrides
                     Paint.topLayer <- []
             if preReady && bgOps.IsEmpty && not scrollDepBg then
+                lastPatchDepth <- if usedDamagePatch then lastPatchDepth + 1 else 0
                 lastFramePaint <-
                     Some (root, doc.Selection, doc.InnerScroll, topLayer, width, height, doc.LastScale, paintEpoch, bandIdx, totalW, totalH, background)
             else
+                lastPatchDepth <- 0
                 lastFramePaint <- None
             mark 3
             let animRemInt = if finiteAnimRemainingMs > 0.0 then int (ceil finiteAnimRemainingMs) else 0
@@ -1544,63 +1610,69 @@ module private DocumentJs =
                                 "application/x-www-form-urlencoded;charset=UTF-8"
                         | None -> JsInterop.nullValue ()))
         JsInterop.delete (JsInterop.globalThis()) "__browserVmDomOperations" |> ignore
-        let sharedClone = JsInterop.get (JsInterop.globalThis()) "__browserSharedClone"
-        JsInterop.delete (JsInterop.globalThis()) "__browserSharedClone" |> ignore
-        if not (JsInterop.isNullOrUndefined sharedClone) then
-            Browser.DomBindings.StructuredClone.registerViewFields (JsInterop.get sharedClone "viewFields")
-            let tryDupFn = JsInterop.get sharedClone "tryDup"
-            let adoptSabFn = JsInterop.get sharedClone "adoptSab"
-            let adoptWasmFn = JsInterop.get sharedClone "adoptWasmMem"
-            let adoptWasmModFn = JsInterop.get sharedClone "adoptWasmMod"
-            let ipcModeFn = JsInterop.get sharedClone "ipcMode"
-            if JsInterop.isCallable tryDupFn && JsInterop.isCallable adoptSabFn && JsInterop.isCallable adoptWasmFn then
-                let dupHook (value: JsValue) : (int * int * int64 * int64 * bool) option =
-                    let args = JsInterop.newArray 1
-                    JsInterop.setIndex args 0 value
-                    let res = JsInterop.invoke tryDupFn sharedClone args
-                    if JsInterop.isNullOrUndefined res || JsInterop.arrayLength res < 5 then None
-                    else
-                        let tag = JsInterop.toInt (JsInterop.getIndex res 0)
-                        let fdIdx = JsInterop.toInt (JsInterop.getIndex res 1)
-                        let a = int64 (JsInterop.toNumber (JsInterop.getIndex res 2))
-                        let b = int64 (JsInterop.toNumber (JsInterop.getIndex res 3))
-                        let g = JsInterop.toInt (JsInterop.getIndex res 4) <> 0
-                        Some (tag, fdIdx, a, b, g)
-                let adoptSabHook (fdIdx: int) (_byteLen: int64) (_maxByteLen: int64) (_isGrowable: bool) : JsValue =
-                    let args = JsInterop.newArray 1
-                    JsInterop.setIndex args 0 (JsInterop.ofInt fdIdx)
-                    let res = JsInterop.invoke adoptSabFn sharedClone args
-                    if JsInterop.isNullOrUndefined res then
-                        Browser.DomBindings.Binding.throwDomException<JsValue> "DataCloneError" "SharedArrayBuffer could not be cloned."
-                    else res
-                let adoptWasmHook (fdIdx: int) (initPages: int) (maxPages: int) : JsValue =
-                    let args = JsInterop.newArray 3
-                    JsInterop.setIndex args 0 (JsInterop.ofInt fdIdx)
-                    JsInterop.setIndex args 1 (JsInterop.ofInt initPages)
-                    JsInterop.setIndex args 2 (JsInterop.ofInt maxPages)
-                    let res = JsInterop.invoke adoptWasmFn sharedClone args
-                    if JsInterop.isNullOrUndefined res then
-                        Browser.DomBindings.Binding.throwDomException<JsValue> "DataCloneError" "Shared WebAssembly.Memory could not be cloned."
-                    else res
-                let adoptWasmModHook (fdIdx: int) : JsValue =
-                    if not (JsInterop.isCallable adoptWasmModFn) then
-                        Browser.DomBindings.Binding.throwDomException<JsValue> "DataCloneError" "WebAssembly.Module could not be cloned."
-                    else
-                        let args = JsInterop.newArray 1
-                        JsInterop.setIndex args 0 (JsInterop.ofInt fdIdx)
-                        let res = JsInterop.invoke adoptWasmModFn sharedClone args
-                        if JsInterop.isNullOrUndefined res then
-                            Browser.DomBindings.Binding.throwDomException<JsValue> "DataCloneError" "WebAssembly.Module could not be cloned."
-                        else res
-                Browser.DomBindings.StructuredClone.registerSharedBufferHooks dupHook adoptSabHook adoptWasmHook adoptWasmModHook
-            if JsInterop.isCallable ipcModeFn then
-                let callIpcMode mode =
-                    let args = JsInterop.newArray 1
-                    JsInterop.setIndex args 0 (JsInterop.ofInt mode)
-                    JsInterop.invoke ipcModeFn sharedClone args |> ignore
-                Browser.DomBindings.DedicatedWorker.registerIpcCloneScope
-                    (fun active -> callIpcMode (if active then 1 else 0))
-                    (fun active -> callIpcMode (if active then 2 else 3))
+        let mutable sharedCloneInstalled = false
+        let installSharedClone () =
+            if not sharedCloneInstalled then
+                sharedCloneInstalled <- true
+                let sharedClone = JsInterop.get (JsInterop.globalThis()) "__browserSharedClone"
+                JsInterop.delete (JsInterop.globalThis()) "__browserSharedClone" |> ignore
+                if not (JsInterop.isNullOrUndefined sharedClone) then
+                    Browser.DomBindings.StructuredClone.registerViewFields (JsInterop.get sharedClone "viewFields")
+                    let tryDupFn = JsInterop.get sharedClone "tryDup"
+                    let adoptSabFn = JsInterop.get sharedClone "adoptSab"
+                    let adoptWasmFn = JsInterop.get sharedClone "adoptWasmMem"
+                    let adoptWasmModFn = JsInterop.get sharedClone "adoptWasmMod"
+                    let ipcModeFn = JsInterop.get sharedClone "ipcMode"
+                    if JsInterop.isCallable tryDupFn && JsInterop.isCallable adoptSabFn && JsInterop.isCallable adoptWasmFn then
+                        let dupHook (value: JsValue) : (int * int * int64 * int64 * bool) option =
+                            let args = JsInterop.newArray 1
+                            JsInterop.setIndex args 0 value
+                            let res = JsInterop.invoke tryDupFn sharedClone args
+                            if JsInterop.isNullOrUndefined res || JsInterop.arrayLength res < 5 then None
+                            else
+                                let tag = JsInterop.toInt (JsInterop.getIndex res 0)
+                                let fdIdx = JsInterop.toInt (JsInterop.getIndex res 1)
+                                let a = int64 (JsInterop.toNumber (JsInterop.getIndex res 2))
+                                let b = int64 (JsInterop.toNumber (JsInterop.getIndex res 3))
+                                let g = JsInterop.toInt (JsInterop.getIndex res 4) <> 0
+                                Some (tag, fdIdx, a, b, g)
+                        let adoptSabHook (fdIdx: int) (_byteLen: int64) (_maxByteLen: int64) (_isGrowable: bool) : JsValue =
+                            let args = JsInterop.newArray 1
+                            JsInterop.setIndex args 0 (JsInterop.ofInt fdIdx)
+                            let res = JsInterop.invoke adoptSabFn sharedClone args
+                            if JsInterop.isNullOrUndefined res then
+                                Browser.DomBindings.Binding.throwDomException<JsValue> "DataCloneError" "SharedArrayBuffer could not be cloned."
+                            else res
+                        let adoptWasmHook (fdIdx: int) (initPages: int) (maxPages: int) : JsValue =
+                            let args = JsInterop.newArray 3
+                            JsInterop.setIndex args 0 (JsInterop.ofInt fdIdx)
+                            JsInterop.setIndex args 1 (JsInterop.ofInt initPages)
+                            JsInterop.setIndex args 2 (JsInterop.ofInt maxPages)
+                            let res = JsInterop.invoke adoptWasmFn sharedClone args
+                            if JsInterop.isNullOrUndefined res then
+                                Browser.DomBindings.Binding.throwDomException<JsValue> "DataCloneError" "Shared WebAssembly.Memory could not be cloned."
+                            else res
+                        let adoptWasmModHook (fdIdx: int) : JsValue =
+                            if not (JsInterop.isCallable adoptWasmModFn) then
+                                Browser.DomBindings.Binding.throwDomException<JsValue> "DataCloneError" "WebAssembly.Module could not be cloned."
+                            else
+                                let args = JsInterop.newArray 1
+                                JsInterop.setIndex args 0 (JsInterop.ofInt fdIdx)
+                                let res = JsInterop.invoke adoptWasmModFn sharedClone args
+                                if JsInterop.isNullOrUndefined res then
+                                    Browser.DomBindings.Binding.throwDomException<JsValue> "DataCloneError" "WebAssembly.Module could not be cloned."
+                                else res
+                        Browser.DomBindings.StructuredClone.registerSharedBufferHooks dupHook adoptSabHook adoptWasmHook adoptWasmModHook
+                    if JsInterop.isCallable ipcModeFn then
+                        let callIpcMode mode =
+                            let args = JsInterop.newArray 1
+                            JsInterop.setIndex args 0 (JsInterop.ofInt mode)
+                            JsInterop.invoke ipcModeFn sharedClone args |> ignore
+                        Browser.DomBindings.DedicatedWorker.registerIpcCloneScope
+                            (fun active -> callIpcMode (if active then 1 else 0))
+                            (fun active -> callIpcMode (if active then 2 else 3))
+        Browser.DomBindings.StructuredClone.registerLazyInit installSharedClone
+        Browser.DomBindings.DedicatedWorker.registerLazyInit installSharedClone
 
     let private isAutofocusCandidate (node: MutableDom.DomNode) =
         match node.kind with

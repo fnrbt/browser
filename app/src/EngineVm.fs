@@ -86,7 +86,7 @@ let private engineSources (repoRoot: string) =
 /// JS pack is otherwise installed by the runtime's initialization, after the snapshot is chosen).
 let private installPacks () =
     Js.Runtime.FSharpRuntimeBuiltins.install ()
-    Js.IR.Backend.install Js.JavaScriptBackend.Pack.pack
+    Js.IR.Backend.installLazy "javascript" (fun () -> Js.JavaScriptBackend.Pack.pack)
 
 /// Build step (app/App.fsproj, target EngineSnapshot): the runtime and the browser installers under
 /// both packs, then the engine's entry point compiled by the FCS front-end loaded from
@@ -125,6 +125,12 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
                 let existing = Js.Program.tryGetLoadedRuntimeThunkAddresses () |> Option.defaultValue [||]
                 Array.append existing [| documentDispatchLabel, documentAddr |]
             let jit = Js.Program.ensureJitInitialized ()
+            // Keep RuntimeImage clean for the static oracle self-test, and separately
+            // pre-bake the full browser QuoteLang runtime world into BrowserRuntimeImage.
+            Js.Program.newWorldFromRuntimeImage ()
+            App.BrowserDomBridge.captureBrowserRuntimeGlobalsIntoCurrentWorld jit
+            Js.Program.captureBrowserRuntimeImage ()
+            Js.Program.newWorldFromRuntimeImage ()
             // Save before running the entry: the self-test must not change the image being published.
             Js.Program.saveRuntimeSnapshotWithQuoteLangExtension jit thunks
             let html = "<p>self test</p>"
@@ -424,7 +430,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             for label in requiredThunkLabels () do
                 if not (loaded |> Array.exists (fun (name, address) -> name = label && address <> 0L)) then
                     failwithf "Validated engine image lacks binding %s" label
-            App.BrowserDomBridge.registerSharedBufferPrimitiveBuiltins jit
+            App.BrowserDomBridge.registerBrowserPrimitiveBuiltins jit
             App.EngineAttribution.StartLog.mark "vm" "shared-buffer-builtins"
             App.EngineVmHost.install()
             App.EngineAttribution.StartLog.mark "vm" "vm-host"
@@ -474,7 +480,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             | Some saved ->
                 Js.Program.restoreWorldCheckpoint saved
                 owner.Checkpoint <- None
-            | None -> Js.Program.newWorldFromRuntimeImage()
+            | None -> Js.Program.newWorldFromBrowserRuntimeImage()
             App.BrowserDomBridge.restoreBridgeState owner.Bridge
             App.BrowserDomBridge.setCurrentRegion owner.Region
             active <- Some owner

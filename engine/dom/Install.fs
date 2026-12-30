@@ -278,7 +278,8 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
     let symbolCtor = JsInterop.get realm.Global "Symbol"
     let world =
         { Ctx = ctx; Realm = realm
-          PendingMutationObservers = []; NextObserver = 0; MutationObserverCount = 0; Suppress = 0
+          PendingMutationObservers = []; NextObserver = 0; MutationObserverCount = 0; SubtreeObserverCount = 0
+          MutationRecordPrototype = JsInterop.undefined (); Suppress = 0
           QueueMutationTask = Observers.createMutationScheduler realm
           ResizeObservers = []; NextResizeObserver = 0; ResizeSample = None
           RequestResizeFrame = ignore
@@ -2893,22 +2894,35 @@ let private toStringTagInterfaces =
       "ReadableStream"; "ReadableStreamDefaultController"; "ReadableStreamDefaultReader"
       "WritableStream"; "WritableStreamDefaultWriter"
       "TransformStream"; "TransformStreamDefaultController"
-      "TextEncoder"; "TextEncoderStream"; "TextDecoderStream"; "DecompressionStream" ]
+      "TextEncoder"; "TextEncoderStream"; "TextDecoderStream"; "DecompressionStream"
+      "HTMLAnchorElement"; "HTMLAreaElement"; "HTMLAudioElement"; "HTMLBRElement"; "HTMLBaseElement"
+      "HTMLBodyElement"; "HTMLButtonElement"; "HTMLCanvasElement"; "HTMLDListElement"; "HTMLDataElement"
+      "HTMLDataListElement"; "HTMLDetailsElement"; "HTMLDialogElement"; "HTMLDirectoryElement"; "HTMLDivElement"
+      "HTMLEmbedElement"; "HTMLFieldSetElement"; "HTMLFontElement"; "HTMLFormElement"; "HTMLFrameElement"
+      "HTMLFrameSetElement"; "HTMLHRElement"; "HTMLHeadElement"; "HTMLHeadingElement"; "HTMLHtmlElement"
+      "HTMLIFrameElement"; "HTMLImageElement"; "HTMLInputElement"; "HTMLLIElement"; "HTMLLabelElement"
+      "HTMLLegendElement"; "HTMLLinkElement"; "HTMLMapElement"; "HTMLMediaElement"; "HTMLMenuElement"
+      "HTMLMetaElement"; "HTMLMeterElement"; "HTMLModElement"; "HTMLOListElement"; "HTMLObjectElement"
+      "HTMLOptGroupElement"; "HTMLOptionElement"; "HTMLOutputElement"; "HTMLParagraphElement"; "HTMLParamElement"
+      "HTMLPictureElement"; "HTMLPreElement"; "HTMLProgressElement"; "HTMLQuoteElement"; "HTMLScriptElement"
+      "HTMLSelectElement"; "HTMLSlotElement"; "HTMLSourceElement"; "HTMLSpanElement"; "HTMLStyleElement"
+      "HTMLTableCaptionElement"; "HTMLTableCellElement"; "HTMLTableColElement"; "HTMLTableElement"
+      "HTMLTableRowElement"; "HTMLTableSectionElement"; "HTMLTemplateElement"; "HTMLTextAreaElement"
+      "HTMLTimeElement"; "HTMLTitleElement"; "HTMLTrackElement"; "HTMLUListElement"; "HTMLUnknownElement"
+      "HTMLVideoElement"; "SVGAElement"; "SVGElement"; "SVGSVGElement" ]
 
 /// Ensures every existing global DOM interface prototype (plus all HTML*/SVG* element prototypes
 /// and location's prototype) has `[Symbol.toStringTag] = ifaceName` if missing.
 let private installToStringTags (realm: Binding.Realm) =
+    let getOwnPropDesc = JsInterop.get realm.ObjectCtor "getOwnPropertyDescriptor"
     let tagGlobal name =
-        let ctor = JsInterop.get realm.Global name
-        if JsInterop.isCallable ctor then
-            Binding.ensureToStringTag realm (JsInterop.get ctor "prototype") name
+        let desc = Binding.callWith getOwnPropDesc realm.ObjectCtor [ realm.Global; JsInterop.ofString name ]
+        if JsInterop.valueKind desc >= 6 && not (JsInterop.isCallable (JsInterop.get desc "get")) then
+            let ctor = JsInterop.get desc "value"
+            if JsInterop.isCallable ctor then
+                Binding.ensureToStringTag realm (JsInterop.get ctor "prototype") name
     for name in toStringTagInterfaces do
         tagGlobal name
-    let names = Binding.callWith (JsInterop.get realm.ObjectCtor "getOwnPropertyNames") realm.ObjectCtor [ realm.Global ]
-    for i in 0 .. JsInterop.arrayLength names - 1 do
-        let name = JsInterop.toString (JsInterop.getIndex names i)
-        if (name.StartsWith "HTML" || name.StartsWith "SVG") && name.EndsWith "Element" then
-            tagGlobal name
     let loc = JsInterop.get realm.Global "location"
     if JsInterop.valueKind loc >= 6 then
         let locProto = Binding.callMethod realm.ObjectCtor "getPrototypeOf" [ loc ]

@@ -942,7 +942,19 @@ let private stageBytesToCanvasShm (bytes: byte[]) : int =
         offset
     | _ -> -1
 
-let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
+let mutable private lazyFeatureCallback : int -> nativeint = fun _ -> 0n
+
+let private sharedBufferBuiltinsJit =
+    System.Runtime.CompilerServices.ConditionalWeakTable<Js.Asm.Jit.JitCompiler, obj>()
+
+let rec registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
+    match sharedBufferBuiltinsJit.TryGetValue jit with
+    | true, _ -> ()
+    | _ ->
+        sharedBufferBuiltinsJit.Add(jit, obj ())
+        registerSharedBufferPrimitiveBuiltinsCore jit
+
+and private registerSharedBufferPrimitiveBuiltinsCore (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerManagedHostBuiltin jit "browser_buffer_from_string"
         [ Js.Compile.Compile.HostArg.Ref ] Js.Compile.Compile.HostResult.Smi
         (Js.Compile.Compile.DomUnaryDelegate(fun block -> int64 (chainFromVmString (nativeint block))))
@@ -1046,6 +1058,8 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
                 Js.Program.compilePageScriptForNativeExecution jit source)
         (fun () -> Js.Program.beginBaselineExecutionTimeout "native-classic-script")
         Js.Program.endBaselineExecutionTimeout
+    Js.Compile.Compile.registerSameStackFeatureInstaller jit "browser_lazy_install_feature" (fun featureId ->
+        lazyFeatureCallback featureId)
     // The resolved-module-set entries of the graphs resolved since the VM document last took
     // them (HostDom.takeResolvedModules): it keeps the set and merges later import maps with it.
     Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_take_resolved_modules"
@@ -1491,7 +1505,8 @@ let private allBrowserQuoteLangRuntimeThunks =
        "quotelang-webrtc-install", (fun () -> Js.QuoteLang.BrowserWebRtcRuntime.webRtcGlobalsQuotation)
        "quotelang-vm-dom-install", (fun () -> Js.QuoteLang.ThinDomRuntime.vmDomGlobalsQuotation)
        "quotelang-vm-turn-install", (fun () -> Js.QuoteLang.BrowserVmTurnRuntime.globalsQuotation)
-       "quotelang-element-interfaces-install", (fun () -> Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation) |]
+       "quotelang-element-interfaces-install", (fun () -> Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation)
+       "quotelang-lazy-features-install", (fun () -> Js.QuoteLang.LazyFeaturesRuntime.globalsQuotation) |]
 
 /// Every browser thunk that a complete build-time snapshot must contain.
 let browserRuntimeThunkLabels = allBrowserQuoteLangRuntimeThunks |> Array.map fst
@@ -2690,7 +2705,7 @@ let private registerMediaPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
 
 /// The primitive builtins the browser's QuoteLang runtime calls, registered before its
 /// installers are compiled or run.
-let private registerBrowserPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
+let registerBrowserPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
     registerSharedBufferPrimitiveBuiltins jit
     registerWindowPrimitiveBuiltins jit
     registerMediaPrimitiveBuiltins jit
@@ -2738,6 +2753,8 @@ let enqueueVmFormSubmission (httpMethod: string) (url: string) (contentType: str
     else enqueueVmWindowCommand (VmNavigate(1, url))
 
 /// TextEncoder and TextDecoder for the VM window.
+let private lazyFeatureInstalled = Array.create 6 false
+
 let private textCodingScript = lazy Browser.EmbeddedScripts.textCoding
 
 /// Full W3C WebRTC + MediaDevices runtime for the VM window.
@@ -2747,8 +2764,17 @@ let private webRtcScript = lazy Browser.EmbeddedScripts.webRtc
 let mutable vmTestReportRuntime = false
 
 let private sharedCloneBridgeScript = """(function () {
-    var wasmShared = globalThis.__browserWasmShared;
-    if (wasmShared !== undefined) delete globalThis.__browserWasmShared;
+    var wasmShared;
+    function getWasmShared(forceInstall) {
+        if (wasmShared !== undefined) return wasmShared;
+        if (!forceInstall) {
+            var desc = Object.getOwnPropertyDescriptor(globalThis, '__browserWasmShared');
+            if (!desc || desc.get) return undefined;
+        }
+        wasmShared = globalThis.__browserWasmShared;
+        if (wasmShared !== undefined) delete globalThis.__browserWasmShared;
+        return wasmShared;
+    }
     var sabProto = typeof SharedArrayBuffer === 'function' ? SharedArrayBuffer.prototype : undefined;
     globalThis.__browserSharedClone = {
         viewFields: function (v, dataView) {
@@ -2760,25 +2786,26 @@ let private sharedCloneBridgeScript = """(function () {
                     mode ? -1 : $js_typed_array_length(v)];
         },
         tryDup: function (v) {
-            if (wasmShared) {
-                var wm = wasmShared.tryExport(v);
-                if (wm) {
-                    var fdi = $browser_shared_dup_handle(wm[0]);
-                    if (fdi === -1) return [0, 0, 0, 0, 0];
-                    return [20, fdi, wm[1], wm[2], 0];
-                }
-                var modHid = wasmShared.tryExportModule(v);
-                if (modHid !== null && modHid > 0) {
-                    var modFdi = $browser_shared_dup_handle(modHid);
-                    if (modFdi === -1) return [0, 0, 0, 0, 0];
-                    return [21, modFdi, 0, 0, 0];
-                }
-            }
             var hid = $js_sab_handle(v);
             if (hid >= 0) {
                 var fdIdx = $browser_shared_dup_handle(hid);
                 if (fdIdx === -1) return [0, 0, 0, 0, 0];
                 return [19, fdIdx, v.byteLength, v.maxByteLength, v.growable ? 1 : 0];
+            }
+            var ws = getWasmShared(false);
+            if (ws) {
+                var wm = ws.tryExport(v);
+                if (wm) {
+                    var fdi = $browser_shared_dup_handle(wm[0]);
+                    if (fdi === -1) return [0, 0, 0, 0, 0];
+                    return [20, fdi, wm[1], wm[2], 0];
+                }
+                var modHid = ws.tryExportModule(v);
+                if (modHid !== null && modHid > 0) {
+                    var modFdi = $browser_shared_dup_handle(modHid);
+                    if (modFdi === -1) return [0, 0, 0, 0, 0];
+                    return [21, modFdi, 0, 0, 0];
+                }
             }
             return null;
         },
@@ -2791,19 +2818,39 @@ let private sharedCloneBridgeScript = """(function () {
         },
         adoptWasmMem: function (fdIdx, initPages, maxPages) {
             var hid = $browser_shared_adopt_incoming(fdIdx);
-            if (hid < 0 || !wasmShared) return null;
-            return wasmShared.adopt(hid, initPages, maxPages);
+            var ws = getWasmShared(true);
+            if (hid < 0 || !ws) return null;
+            return ws.adopt(hid, initPages, maxPages);
         },
         adoptWasmMod: function (fdIdx) {
             var hid = $browser_shared_adopt_incoming(fdIdx);
-            if (hid < 0 || !wasmShared) return null;
-            return wasmShared.adoptModule(hid);
+            var ws = getWasmShared(true);
+            if (hid < 0 || !ws) return null;
+            return ws.adoptModule(hid);
         },
         ipcMode: function (mode) {
             return $browser_shared_ipc_mode(mode);
         }
     };
 })();"""
+
+/// Pre-bake the browser QuoteLang globals into the current world (with an empty
+/// placeholder `__browserVmDomOperations` object) for snapshot capture.
+let captureBrowserRuntimeGlobalsIntoCurrentWorld (jit: Js.Asm.Jit.JitCompiler) =
+    let seedScript = "globalThis.__browserVmDomOperations = {};"
+    let fn = Js.Program.compilePageScriptForNativeExecution jit seedScript
+    if fn <> 0n then
+        let d = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(fn)
+        Js.Compile.Compile.runWithHeapNamed "seed-vm-dom-ops" d |> ignore
+        Js.Compile.BridgeClass.syncAllocPtr()
+    installEventLoopQuoteLangRuntimeGlobals jit
+    runQuoteLangInstaller jit "quotelang-vm-dom-install" (fun () -> Js.QuoteLang.ThinDomRuntime.vmDomGlobalsQuotation)
+    runQuoteLangInstaller jit "quotelang-vm-turn-install" (fun () -> Js.QuoteLang.BrowserVmTurnRuntime.globalsQuotation)
+    runQuoteLangInstaller jit "quotelang-element-interfaces-install" (fun () -> Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation)
+    installFetchQuoteLangRuntimeGlobals jit
+    installWebSocketQuoteLangRuntimeGlobals jit
+    installWebRtcQuoteLangRuntimeGlobals jit
+    runQuoteLangInstaller jit "quotelang-lazy-features-install" (fun () -> Js.QuoteLang.LazyFeaturesRuntime.globalsQuotation)
 
 /// Install the browser runtime in the current VM document world. The document URL is the
 /// base for relative requests and their Origin, Referer and Sec-Fetch-* headers.
@@ -2812,22 +2859,37 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) (documen
     setCurrentRegion region
     fetchBaseUrl <- documentUrl
     vmWindowState <- Some { Commands = System.Collections.Generic.Queue() }
-    registerBrowserPrimitiveBuiltins jit
-    installEventLoopQuoteLangRuntimeGlobals jit
-    runQuoteLangInstaller jit "quotelang-vm-dom-install" (fun () -> Js.QuoteLang.ThinDomRuntime.vmDomGlobalsQuotation)
-    runQuoteLangInstaller jit "quotelang-vm-turn-install" (fun () -> Js.QuoteLang.BrowserVmTurnRuntime.globalsQuotation)
-    runQuoteLangInstaller jit "quotelang-element-interfaces-install" (fun () -> Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation)
-    installFetchQuoteLangRuntimeGlobals jit
-    installWebSocketQuoteLangRuntimeGlobals jit
-    installWebRtcQuoteLangRuntimeGlobals jit
+    let prebaked = Js.Program.hasBrowserRuntimeImage ()
+    if not prebaked then
+        registerBrowserPrimitiveBuiltins jit
+        installEventLoopQuoteLangRuntimeGlobals jit
+        runQuoteLangInstaller jit "quotelang-vm-dom-install" (fun () -> Js.QuoteLang.ThinDomRuntime.vmDomGlobalsQuotation)
+        runQuoteLangInstaller jit "quotelang-vm-turn-install" (fun () -> Js.QuoteLang.BrowserVmTurnRuntime.globalsQuotation)
+        runQuoteLangInstaller jit "quotelang-element-interfaces-install" (fun () -> Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation)
+        installFetchQuoteLangRuntimeGlobals jit
+        installWebSocketQuoteLangRuntimeGlobals jit
+        installWebRtcQuoteLangRuntimeGlobals jit
     if vmTestReportRuntime then installTestReportRuntimeSurface jit
-    App.BrowserWasm.install jit
-    App.BrowserWebGl.install jit stageBytesToCanvasShm
-    App.BrowserWebGpu.install jit stageBytesToCanvasShm
-    let cloneEntry = Js.Compile.Compile.compileWithBuiltinAccess true jit sharedCloneBridgeScript
-    Js.Compile.Compile.runWithHeapNamed "browser-shared-clone-install" cloneEntry |> ignore
-    Js.Compile.BridgeClass.syncAllocPtr()
-    Js.Program.runPageScriptForEffects textCodingScript.Value
-    Js.Program.runPageScriptForEffects webRtcScript.Value
-    Js.Compile.BaselineV4.invalidateAllICSlots()
+    for i = 0 to lazyFeatureInstalled.Length - 1 do
+        lazyFeatureInstalled.[i] <- false
+    lazyFeatureCallback <- fun featureId ->
+        if featureId < 0 || featureId >= lazyFeatureInstalled.Length || lazyFeatureInstalled.[featureId] then 0n
+        else
+            lazyFeatureInstalled.[featureId] <- true
+            match featureId with
+            | 0 -> App.BrowserWasm.compileAndPrepare jit
+            | 1 -> App.BrowserWebGl.compileAndPrepare jit stageBytesToCanvasShm
+            | 2 -> App.BrowserWebGpu.compileAndPrepare jit stageBytesToCanvasShm
+            | 3 -> Js.Program.compilePageScriptForNativeExecution jit textCodingScript.Value
+            | 4 -> Js.Program.compilePageScriptForNativeExecution jit webRtcScript.Value
+            | 5 -> Js.Compile.Compile.compileWithBuiltinAccessNative true jit sharedCloneBridgeScript
+            | _ -> 0n
+    App.BrowserWasm.resetForNewWorld ()
+    App.BrowserWebGl.resetForNewWorld stageBytesToCanvasShm
+    App.BrowserWebGpu.resetForNewWorld stageBytesToCanvasShm
+    if not prebaked then
+        runQuoteLangInstaller jit "quotelang-lazy-features-install" (fun () -> Js.QuoteLang.LazyFeaturesRuntime.globalsQuotation)
+        Js.Compile.BaselineV4.invalidateAllICSlots()
+    elif vmTestReportRuntime then
+        Js.Compile.BaselineV4.invalidateAllICSlots()
 

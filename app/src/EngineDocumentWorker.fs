@@ -53,10 +53,22 @@ let private parse bytes =
         | 13 -> PumpBurst (W.readInt r, W.readInt r)
         | _ -> raise (InvalidDataException("Unknown document operation")))
 
+[<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private installColdWasmHelper (path: string) (digest: string) : IDisposable =
+    WasmEngine.Compile.installSupervisedColdModule path digest
+
+[<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private beginSupervisedBudgetHelper () : IDisposable =
+    WasmEngine.Compile.beginSupervisedDocumentOperation ()
+
 let run (endpoint: string) (sessionText: string) : int =
     try
         Js.Asm.LinuxIpc.setParentDeathSigKill ()
         let sessionId = Guid.Parse sessionText
+        // Synchronous (EngineProcessTransport.Connection): requests and native responses are read
+        // on a thread of the worker's own.
+        use connection = connectClient endpoint sessionId 30000
+        App.EngineAttribution.StartLog.mark "worker" "pipe-connected"
         let sharedCanvas = SharedCanvasShm.Open(sessionId)
         use _releaseShm =
             { new IDisposable with
@@ -64,10 +76,6 @@ let run (endpoint: string) (sessionText: string) : int =
                     App.BrowserDomBridge.setCanvasShm 0n 0
                     sharedCanvas |> Option.iter (fun shm -> (shm :> IDisposable).Dispose()) }
         sharedCanvas |> Option.iter (fun shm -> App.BrowserDomBridge.setCanvasShm shm.BasePtr shm.Capacity)
-        // Synchronous (EngineProcessTransport.Connection): requests and native responses are read
-        // on a thread of the worker's own.
-        use connection = connectClient endpoint sessionId 30000
-        App.EngineAttribution.StartLog.mark "worker" "pipe-connected"
         use lifetime = new CancellationTokenSource()
         use requests = new BlockingCollection<Message * int64>(1)
         let gate = obj()
@@ -200,11 +208,11 @@ let run (endpoint: string) (sessionText: string) : int =
                     if document.IsSome then invalidOp "Document already open"
                     supervisedWasmTest <- longWasmTest
                     match image with
-                    | Some (path, digest) -> cold <- WasmEngine.Compile.installSupervisedColdModule path digest
+                    | Some (path, digest) -> cold <- installColdWasmHelper path digest
                     | None -> ()
                 | _ -> ()
                 use _budget =
-                    if supervisedWasmTest then WasmEngine.Compile.beginSupervisedDocumentOperation ()
+                    if supervisedWasmTest then beginSupervisedBudgetHelper ()
                     else null
                 let result =
                     match operation with

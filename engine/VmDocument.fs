@@ -147,6 +147,7 @@ type Document = {
     mutable StyleCacheSheet: CssParser.StyleSheet option
     mutable CachedCascades: (CssParser.StyleSheet * float * float * Cascade.MediaEnvironment * int * Dictionary<int, Map<string, CssParser.Value>>) option
     mutable CacheStyleSnapshot: (CssParser.StyleSheet * float * float * Cascade.MediaEnvironment * int * int) option
+    mutable LastLayoutSnapshot: (CssParser.StyleSheet * float * float * Cascade.MediaEnvironment * int * int) option
     TextPrepCache: IncrementalLayout.TextPreparationCache
     FlexMeasurements: Dictionary<int, IncrementalLayout.FlexMeasurement>
     FlexFinalMemo: Dictionary<int, IncrementalLayout.FlexFinalEntry list>
@@ -155,9 +156,13 @@ type Document = {
     mutable ScrollbarProbe: ScrollbarProbeState option
     mutable LastScrollbarWidth: float
     mutable LastScrollbarBottom: float
+    /// Non-None only after a paint-only layout patch succeeded and all changed boxes
+    /// are safe for 2D partial repaint: (prevRoot, newRoot, docSpaceDirtyRect).
+    mutable LastPaintOnlyPatch: (IncrementalLayout.MLayoutBox * IncrementalLayout.MLayoutBox * DamageTracker.Rect) option
     mutable LayoutPass: int
     mutable LastScale: float
     mutable Layout: IncrementalLayout.MLayoutBox option
+    mutable PrevLayout: IncrementalLayout.MLayoutBox option
     mutable PaintOrder: (IncrementalLayout.MLayoutBox * IncrementalLayout.StackingPlan) option
     mutable ClientBoxes: ClientBoxIndex option
     SvgScenes: Dictionary<int, SvgLayout.Scene>
@@ -238,9 +243,12 @@ let private clearLayoutCache (doc: Document) =
     doc.Cache <- Map.empty
     doc.CacheContents <- Map.empty
     doc.CacheStyleSnapshot <- None
+    doc.LastLayoutSnapshot <- None
+    doc.PrevLayout <- None
     doc.FlexMeasurements.Clear()
     doc.FlexFinalMemo.Clear()
     doc.ScrollbarProbe <- None
+    doc.LastPaintOnlyPatch <- None
     doc.SelectiveImageUnsafe <- false
 
 let private evictNode (doc: Document) id =
@@ -1270,7 +1278,7 @@ let create (host: Host) url html : Result<Document, string> =
         Refresh = None; Iframes = Map.empty; Resources = resources; Canvases = canvases; Fonts = Fonts.create ()
         WebFontFaces = Dictionary(); PendingWebFonts = HashSet(); PendingFonts = false; OnFontSync = None; Operations = None
         CurrentScript = None; ReadyState = "loading"
-        Cache = Map.empty; CacheContents = Map.empty; StyleCache = None; StyleCacheSheet = None; CachedCascades = None; CacheStyleSnapshot = None
+        Cache = Map.empty; CacheContents = Map.empty; StyleCache = None; StyleCacheSheet = None; CachedCascades = None; CacheStyleSnapshot = None; LastLayoutSnapshot = None
         TextPrepCache = IncrementalLayout.createTextPreparationCache ()
         FlexMeasurements = Dictionary()
         FlexFinalMemo = Dictionary()
@@ -1278,8 +1286,9 @@ let create (host: Host) url html : Result<Document, string> =
         ScrollbarProbe = None
         LastScrollbarWidth = 0.0
         LastScrollbarBottom = 0.0
+        LastPaintOnlyPatch = None
         LastStyleRead = None
-        Layout = None; InvalidationVersion = 0; FontVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
+        Layout = None; PrevLayout = None; InvalidationVersion = 0; FontVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
         HasScrollStateContainers = false; ScrollStateStuck = Map.empty
         PaintOrder = None
         TraceLayout = None; LastLayoutChange = "open"
@@ -1440,6 +1449,7 @@ let invalidateFontLayout (doc: Document) =
     if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "font"
     match doc.TraceLayout with Some trace -> trace ("evict font (selective) entries=" + string doc.Cache.Count) | None -> ()
     doc.Layout <- None
+    doc.PrevLayout <- None
     doc.ClientBoxes <- None
     doc.StyleCache <- None
 
@@ -1726,6 +1736,101 @@ let advance (doc: Document) : ScriptStep =
                  doc.PendingFonts) -> WaitingResource
     | None -> ParsingComplete
 
+let private computePaintOnlyPatch (doc: Document) (prevRoot: IncrementalLayout.MLayoutBox) (newRoot: IncrementalLayout.MLayoutBox) : (IncrementalLayout.MLayoutBox * IncrementalLayout.MLayoutBox * DamageTracker.Rect) option =
+    let mutable ok = true
+    let mutable hasRect = false
+    let mutable minX = System.Double.PositiveInfinity
+    let mutable minY = System.Double.PositiveInfinity
+    let mutable maxX = System.Double.NegativeInfinity
+    let mutable maxY = System.Double.NegativeInfinity
+    let inline unionRect x y w h =
+        if not hasRect then
+            hasRect <- true
+            minX <- x; minY <- y; maxX <- x + w; maxY <- y + h
+        else
+            if x < minX then minX <- x
+            if y < minY then minY <- y
+            if x + w > maxX then maxX <- x + w
+            if y + h > maxY then maxY <- y + h
+    let isUnsafeStyle (st: Browser.Style.Style) =
+        st.Transform.IsSome
+        || st.Filter.IsSome
+        || st.BackdropFilter.IsSome
+        || (st.MixBlendMode.IsSome && st.MixBlendMode <> Some "normal")
+        || (st.Opacity |> Option.defaultValue 1.0) < 1.0
+        || (st.StackPaintFlags &&& (Browser.Style.StackPaintClipPath ||| Browser.Style.StackPaintMask)) <> 0
+        || st.Position = Browser.Style.Fixed
+        || st.Position = Browser.Style.Sticky
+    let unionBoxPaint (ax: float) (ay: float) (b: IncrementalLayout.MLayoutBox) (st: Browser.Style.Style) =
+        let wPos = max 0.0 b.width
+        let hPos = max 0.0 b.height
+        let mutable lx = 0.0
+        let mutable rx = wPos
+        let mutable ty = 0.0
+        let mutable by = hPos
+        match st.OutlineWidth with
+        | Some ow when ow > 0.0 ->
+            let ext = ow + max 0.0 (st.OutlineOffset |> Option.defaultValue 0.0)
+            lx <- min lx (-ext); rx <- max rx (wPos + ext)
+            ty <- min ty (-ext); by <- max by (hPos + ext)
+        | _ -> ()
+        match st.BoxShadow with
+        | Some shadows ->
+            for sh in shadows do
+                if not sh.Inset then
+                    let pad = max 0.0 sh.BlurRadius * 3.0 + abs sh.SpreadRadius + 8.0
+                    lx <- min lx (min 0.0 (sh.OffsetX - pad))
+                    rx <- max rx (wPos + max 0.0 (sh.OffsetX + pad))
+                    ty <- min ty (min 0.0 (sh.OffsetY - pad))
+                    by <- max by (hPos + max 0.0 (sh.OffsetY + pad))
+        | None -> ()
+        match st.TextShadow with
+        | Some tshadows ->
+            for sh in tshadows do
+                let pad = max 0.0 sh.BlurRadius * 3.0 + 4.0
+                lx <- min lx (min 0.0 (sh.OffsetX - pad))
+                rx <- max rx (wPos + max 0.0 (sh.OffsetX + pad))
+                ty <- min ty (min 0.0 (sh.OffsetY - pad))
+                by <- max by (hPos + max 0.0 (sh.OffsetY + pad))
+        | None -> ()
+        if b.tag = "text" then
+            let overhang = max 2.0 (max 0.0 (st.FontSize - hPos) * 0.5 + 2.0)
+            lx <- min lx (-overhang); rx <- max rx (wPos + overhang)
+            ty <- min ty (-overhang); by <- max by (hPos + overhang)
+        let pad = 4.0
+        unionRect (ax + lx - pad) (ay + ty - pad) (rx - lx + pad * 2.0) (by - ty + pad * 2.0)
+    let rec walk (ax: float) (ay: float) (oldBox: IncrementalLayout.MLayoutBox) (newBox: IncrementalLayout.MLayoutBox) =
+        if not ok || obj.ReferenceEquals(oldBox, newBox) then ()
+        elif oldBox.x <> newBox.x || oldBox.y <> newBox.y || oldBox.width <> newBox.width || oldBox.height <> newBox.height
+             || oldBox.children.Length <> newBox.children.Length
+             || oldBox.tag = "svg" || newBox.tag = "svg"
+             || (newBox.nodeId > 0 && Map.containsKey newBox.nodeId doc.InnerScroll) then
+            ok <- false
+        else
+            let styleChanged = not (obj.ReferenceEquals(oldBox.style, newBox.style))
+            if isUnsafeStyle oldBox.style || isUnsafeStyle newBox.style
+               || (styleChanged && (newBox.tag = "html" || newBox.tag = "body")) then
+                ok <- false
+            else
+                let bx = ax + newBox.x
+                let by = ay + newBox.y
+                if styleChanged then
+                    unionBoxPaint bx by oldBox oldBox.style
+                    unionBoxPaint bx by newBox newBox.style
+                let rec walkKids os ns =
+                    if not ok then ()
+                    else
+                        match os, ns with
+                        | oc :: orest, nc :: nrest ->
+                            walk bx by oc nc
+                            walkKids orest nrest
+                        | _ -> ()
+                walkKids oldBox.children newBox.children
+    walk 0.0 0.0 prevRoot newRoot
+    if ok && hasRect && maxX > minX && maxY > minY then
+        Some (prevRoot, newRoot, { x = minX; y = minY; width = maxX - minX; height = maxY - minY })
+    else None
+
 let private layoutForCore reason settleFonts (doc: Document) width height =
     doc.LastStyleRead <- None
     doc.ClientBoxes <- None
@@ -1747,13 +1852,52 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
             doc.SelectiveImageUnsafe <- false
             doc.Cache, Map.empty, false
         | None -> doc.Cache, doc.CacheContents, false
-    doc.ScrollbarProbe <- None
     let ctx = { Units.Context.defaults with ViewportWidth = width; ViewportHeight = height; QuirksMode = doc.QuirksMode; ScrollX = doc.ScrollX; ScrollY = doc.ScrollY }
+    let mediaEnv = Cascade.getMediaEnvironment ()
+    let paintPatched =
+        if not (doc.Root.dirty || doc.Root.subtreeDirty) || doc.Cache.IsEmpty || doc.HasScrollStateContainers
+           || not doc.PendingImages.IsEmpty || doc.PendingFonts then None
+        else
+            match doc.PrevLayout, doc.LastLayoutSnapshot with
+            | Some prevRoot, Some (snapSheet, snapW, snapH, snapEnv, snapFontVer, snapSelVer)
+                when obj.ReferenceEquals(snapSheet, doc.Sheet)
+                     && snapW = width && snapH = height && snapEnv = mediaEnv
+                     && snapFontVer = doc.FontVersion
+                     && snapSelVer = doc.Factory.hooks.selectorStateVersion ->
+                let patchSw = if doc.TraceLayout.IsSome then Some (System.Diagnostics.Stopwatch.StartNew()) else None
+                match IncrementalLayout.tryPatchPaintOnlyLayout doc.Root prevRoot doc.Cache doc.Sheet doc.StyleCache ctx with
+                | Some (newRoot, newCache, touchedIds) ->
+                    match patchSw, doc.TraceLayout with
+                    | Some sw, Some trace ->
+                        trace (sprintf "paint-only patch ms=%d touched=%d" sw.ElapsedMilliseconds touchedIds.Count)
+                    | _ -> ()
+                    doc.Cache <- newCache
+                    doc.Layout <- Some newRoot
+                    doc.PrevLayout <- Some newRoot
+                    doc.CachedCascades <- None
+                    doc.LastPaintOnlyPatch <- computePaintOnlyPatch doc prevRoot newRoot
+                    for tid in touchedIds do
+                        doc.FlexMeasurements.Remove tid |> ignore
+                        doc.FlexFinalMemo.Remove tid |> ignore
+                    match doc.ScrollbarProbe with
+                    | Some state when obj.ReferenceEquals(state.Published, doc.Cache) -> ()
+                    | Some state ->
+                        let mutable nextProbe = state.ProbeCache
+                        for tid in touchedIds do nextProbe <- Map.remove tid nextProbe
+                        doc.ScrollbarProbe <- Some { state with Published = newCache; ProbeCache = nextProbe }
+                    | None -> ()
+                    IncrementalLayout.finishViewportLayout doc.Root
+                    Some newRoot
+                | None -> None
+            | _ -> None
+    match paintPatched with
+    | Some patchedRoot -> patchedRoot
+    | None ->
+    doc.ScrollbarProbe <- None
     let previousPass = IncrementalLayout.captureLayoutPass()
     IncrementalLayout.restoreLayoutPass doc.LayoutPass
     useUserAgentOrigin ()
     try
-        let mediaEnv = Cascade.getMediaEnvironment ()
         match doc.CachedCascades with
         | Some (_, _, _, env, _, _) when env <> mediaEnv ->
             doc.FlexMeasurements.Clear()
@@ -2034,8 +2178,11 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
         doc.CacheContents <- contents
         doc.CachedCascades <- Some (doc.Sheet, width, height, mediaEnv, doc.InvalidationVersion, selectors.Cascades)
         doc.CacheStyleSnapshot <- Some (doc.Sheet, width, height, mediaEnv, doc.FontVersion, doc.Factory.hooks.selectorStateVersion)
+        doc.LastLayoutSnapshot <- Some (doc.Sheet, width, height, mediaEnv, doc.FontVersion, doc.Factory.hooks.selectorStateVersion)
         doc.LayoutPass <- IncrementalLayout.captureLayoutPass()
         doc.Layout <- Some box
+        doc.PrevLayout <- Some box
+        doc.LastPaintOnlyPatch <- None
         doc.ViewWidth <- width
         doc.ViewHeight <- height
         doc.HasScrollStateContainers <- IncrementalLayout.lastLayoutHadScrollState ()
