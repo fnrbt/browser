@@ -426,6 +426,7 @@ let private runWorkerSharingMeasure (counts: int list) =
 
 [<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
 let private runWorkerEntry (argv: string[]) : int =
+    Js.Asm.LinuxIpc.setParentDeathSigKill ()
     App.EngineAttribution.StartLog.mark "worker" "main"
     if App.EngineAttribution.StartLog.enabled then
         Js.Runtime.Snapshot.phaseProbe <- App.EngineAttribution.StartLog.mark "worker"
@@ -434,10 +435,10 @@ let private runWorkerEntry (argv: string[]) : int =
         2
     else
         let code = ref 1
-        let worker = Js.Compile.Compile.createDocumentEntryThread (fun () ->
+        let worker = System.Threading.Thread((fun () ->
             code.Value <-
                 if argv.[0] = "--engine-script-worker" then App.DedicatedWorker.run argv.[1] argv.[2]
-                else App.EngineDocumentWorker.run argv.[1] argv.[2])
+                else App.EngineDocumentWorker.run argv.[1] argv.[2]), 256 * 1024 * 1024)
         worker.Start()
         worker.Join()
         code.Value

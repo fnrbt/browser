@@ -111,72 +111,86 @@ let private getReducedImage (srcFb: R.Framebuffer) (srcRect: R.Rect) (dstRect: R
 
 // Prepare visible raster images after culling: substitute 1:1 canvas Blit and
 // defer expensive ImageReduction downscaling until offscreen images are culled away.
-let rec private mapListSharing (f: 'T -> 'T) (xs: 'T list) : 'T list =
-    match xs with
-    | [] -> xs
-    | head :: tail ->
-        let head' = f head
-        let tail' = mapListSharing f tail
-        if obj.ReferenceEquals(head', head) && obj.ReferenceEquals(tail', tail) then xs
-        else head' :: tail'
-
-let rec prepareRasterImages (m: R.Matrix3x2) (commands: Rbt.Renderer.Cmd list) : Rbt.Renderer.Cmd list =
-    let integral (x: float) = float (int x) = x
-    let canCanvasBlit =
-        m.M11 = 1.0 && m.M22 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0
-        && integral m.DX && integral m.DY
-    let mapCmd cmd =
-        match cmd with
-        | Rbt.Renderer.Cmd.DrawImage(src, region, dst, true) ->
-            if canCanvasBlit
-               && region.Pos.X = 0.0<R.px> && region.Pos.Y = 0.0<R.px>
-               && float region.Size.X = float src.W && float region.Size.Y = float src.H
-               && dst.Size = region.Size && integral (float dst.Pos.X) && integral (float dst.Pos.Y) then
-                match canvasSamples.TryGetValue src with
-                | true, samples -> Rbt.Renderer.Cmd.Blit(samples.Value, dst.Pos, 1.0)
-                | _ ->
-                    let outFb, outSrc, outDst, smooth = getReducedImage src region dst m
-                    if obj.ReferenceEquals(outFb, src) && obj.ReferenceEquals(outSrc, region) && obj.ReferenceEquals(outDst, dst) && smooth then cmd
-                    else Rbt.Renderer.Cmd.DrawImage(outFb, outSrc, outDst, smooth)
-            else
+let rec private prepareRasterCmd (m: R.Matrix3x2) (canCanvasBlit: bool) (cmd: Rbt.Renderer.Cmd) : Rbt.Renderer.Cmd =
+    let inline integral (x: float) = float (int x) = x
+    match cmd with
+    | Rbt.Renderer.Cmd.DrawImage(src, region, dst, true) ->
+        if canCanvasBlit
+           && region.Pos.X = 0.0<R.px> && region.Pos.Y = 0.0<R.px>
+           && float region.Size.X = float src.W && float region.Size.Y = float src.H
+           && dst.Size = region.Size && integral (float dst.Pos.X) && integral (float dst.Pos.Y) then
+            match canvasSamples.TryGetValue src with
+            | true, samples -> Rbt.Renderer.Cmd.Blit(samples.Value, dst.Pos, 1.0)
+            | _ ->
                 let outFb, outSrc, outDst, smooth = getReducedImage src region dst m
                 if obj.ReferenceEquals(outFb, src) && obj.ReferenceEquals(outSrc, region) && obj.ReferenceEquals(outDst, dst) && smooth then cmd
                 else Rbt.Renderer.Cmd.DrawImage(outFb, outSrc, outDst, smooth)
-        | Rbt.Renderer.Cmd.Group(gm, op, children) ->
-            let children' = prepareRasterImages (R.Matrix3x2.multiply gm m) children
-            if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Group(gm, op, children')
-        | Rbt.Renderer.Cmd.Clip(p, r, children) ->
-            let children' = prepareRasterImages m children
-            if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Clip(p, r, children')
-        | Rbt.Renderer.Cmd.Mask(mask, children) ->
-            let children' = prepareRasterImages m children
-            if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Mask(mask, children')
-        | Rbt.Renderer.Cmd.Filtered(fs, children) ->
-            let children' = prepareRasterImages m children
-            if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Filtered(fs, children')
-        | Rbt.Renderer.Cmd.Blend(bm, children) ->
-            let children' = prepareRasterImages m children
-            if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Blend(bm, children')
-        | Rbt.Renderer.Cmd.AntiAlias(s, children) ->
-            let children' = prepareRasterImages m children
-            if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.AntiAlias(s, children')
-        | Rbt.Renderer.Cmd.BackdropFilter(p, r, fs, children) ->
-            let children' = prepareRasterImages m children
-            if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.BackdropFilter(p, r, fs, children')
-        | Rbt.Renderer.Cmd.TransparencyGroup(iso, ko, op, bm, mask, children) ->
-            let children' = prepareRasterImages m children
-            if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.TransparencyGroup(iso, ko, op, bm, mask, children')
-        | Rbt.Renderer.Cmd.ColorManagedGroup(conv, iso, ko, op, bm, mask, children) ->
-            let children' = prepareRasterImages m children
-            if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.ColorManagedGroup(conv, iso, ko, op, bm, mask, children')
-        | Rbt.Renderer.Cmd.ColorManagedGroup4(conv, iso, ko, op, bm, mask, children) ->
-            let children' = prepareRasterImages m children
-            if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.ColorManagedGroup4(conv, iso, ko, op, bm, mask, children')
-        | Rbt.Renderer.Cmd.SaveRestore children ->
-            let children' = prepareRasterImages m children
-            if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.SaveRestore children'
-        | other -> other
-    mapListSharing mapCmd commands
+        else
+            let outFb, outSrc, outDst, smooth = getReducedImage src region dst m
+            if obj.ReferenceEquals(outFb, src) && obj.ReferenceEquals(outSrc, region) && obj.ReferenceEquals(outDst, dst) && smooth then cmd
+            else Rbt.Renderer.Cmd.DrawImage(outFb, outSrc, outDst, smooth)
+    | Rbt.Renderer.Cmd.Group(gm, op, children) ->
+        let children' = prepareRasterImages (R.Matrix3x2.multiply gm m) children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Group(gm, op, children')
+    | Rbt.Renderer.Cmd.Clip(p, r, children) ->
+        let children' = prepareRasterImages m children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Clip(p, r, children')
+    | Rbt.Renderer.Cmd.Mask(mask, children) ->
+        let children' = prepareRasterImages m children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Mask(mask, children')
+    | Rbt.Renderer.Cmd.Filtered(fs, children) ->
+        let children' = prepareRasterImages m children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Filtered(fs, children')
+    | Rbt.Renderer.Cmd.Blend(bm, children) ->
+        let children' = prepareRasterImages m children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Blend(bm, children')
+    | Rbt.Renderer.Cmd.AntiAlias(s, children) ->
+        let children' = prepareRasterImages m children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.AntiAlias(s, children')
+    | Rbt.Renderer.Cmd.BackdropFilter(p, r, fs, children) ->
+        let children' = prepareRasterImages m children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.BackdropFilter(p, r, fs, children')
+    | Rbt.Renderer.Cmd.TransparencyGroup(iso, ko, op, bm, mask, children) ->
+        let children' = prepareRasterImages m children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.TransparencyGroup(iso, ko, op, bm, mask, children')
+    | Rbt.Renderer.Cmd.ColorManagedGroup(conv, iso, ko, op, bm, mask, children) ->
+        let children' = prepareRasterImages m children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.ColorManagedGroup(conv, iso, ko, op, bm, mask, children')
+    | Rbt.Renderer.Cmd.ColorManagedGroup4(conv, iso, ko, op, bm, mask, children) ->
+        let children' = prepareRasterImages m children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.ColorManagedGroup4(conv, iso, ko, op, bm, mask, children')
+    | Rbt.Renderer.Cmd.SaveRestore children ->
+        let children' = prepareRasterImages m children
+        if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.SaveRestore children'
+    | other -> other
+
+and prepareRasterImages (m: R.Matrix3x2) (commands: Rbt.Renderer.Cmd list) : Rbt.Renderer.Cmd list =
+    let inline integral (x: float) = float (int x) = x
+    let canCanvasBlit =
+        m.M11 = 1.0 && m.M22 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0
+        && integral m.DX && integral m.DY
+    let mutable cur = commands
+    let mutable buf : ResizeArray<Rbt.Renderer.Cmd> = null
+    while not cur.IsEmpty do
+        let head = cur.Head
+        let head' = prepareRasterCmd m canCanvasBlit head
+        if not (isNull buf) then
+            buf.Add(head')
+        elif not (obj.ReferenceEquals(head', head)) then
+            let b = ResizeArray<Rbt.Renderer.Cmd>()
+            let mutable prefix = commands
+            while not (obj.ReferenceEquals(prefix, cur)) do
+                b.Add(prefix.Head)
+                prefix <- prefix.Tail
+            b.Add(head')
+            buf <- b
+        cur <- cur.Tail
+    if isNull buf then commands
+    else
+        let mutable acc = []
+        for i = buf.Count - 1 downto 0 do
+            acc <- buf.[i] :: acc
+        acc
 
 // ============================================================================
 // State tracking

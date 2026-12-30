@@ -309,7 +309,7 @@ let private cgroupMemoryLimitBytes () : int64 option =
 
 let private constrainedMemory =
     match cgroupMemoryLimitBytes () with
-    | Some bytes -> bytes <= 16L * 1024L * 1024L * 1024L
+    | Some bytes -> bytes < 2L * 1024L * 1024L * 1024L
     | None -> false
 
 let mutable private activeDocWorkers = 0
@@ -556,8 +556,8 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
     static member StartAsync(nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, startupTimeout: TimeSpan, operationTimeout: TimeSpan) : Task<Worker> =
         Worker.StartCore(nativeHandler, startupTimeout, operationTimeout, false, false, CancellationToken.None)
 
-    static member internal StartSpareAsync(nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, startupTimeout: TimeSpan, operationTimeout: TimeSpan) : Task<Worker> =
-        Worker.StartCore(nativeHandler, startupTimeout, operationTimeout, false, true, CancellationToken.None)
+    static member internal StartSpareAsync(nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, startupTimeout: TimeSpan, operationTimeout: TimeSpan, ?token: CancellationToken) : Task<Worker> =
+        Worker.StartCore(nativeHandler, startupTimeout, operationTimeout, false, true, defaultArg token CancellationToken.None)
 
     /// A dedicated script has no canvas and can only publish events to its owner.
     static member StartScriptAsync(publish: byte[] -> CancellationToken -> Task<byte[]>, token: CancellationToken) =
@@ -674,7 +674,12 @@ type NativeForward() =
         | Some handler -> handler payload token
         | None -> Task.FromException<byte[]>(InvalidOperationException("No document is attached to this worker"))
 
-type SpareWorker = { Started: Task<Worker>; Forward: NativeForward; Launched: int64 }
+type SpareWorker =
+    { Started: Task<Worker>
+      Forward: NativeForward
+      Launched: int64
+      Cancel: CancellationTokenSource
+      EnvFingerprint: string }
 
 /// Pre-warmed pool of 1-2 `--engine-script-worker` processes (DOTNET_gcServer=0,
 /// DOTNET_GCHeapHardLimit=18000000) so `new Worker(...)` skips cold CLR + snapshot startup.
@@ -689,18 +694,21 @@ module ScriptSpare =
     let private slots = Queue<SpareWorker>()
 
     let private discard (spare: SpareWorker) =
+        try spare.Cancel.Cancel() with _ -> ()
         spare.Started.ContinueWith(Action<Task<Worker>>(fun started ->
             if started.IsCompletedSuccessfully then (started.Result :> IDisposable).Dispose()
-            elif started.IsFaulted then started.Exception |> ignore), TaskScheduler.Default) |> ignore
+            elif started.IsFaulted then started.Exception |> ignore
+            try spare.Cancel.Dispose() with _ -> ()), TaskScheduler.Default) |> ignore
 
     let private launch () =
         let forward = NativeForward()
         let launched = App.EngineAttribution.now ()
+        let cts = new CancellationTokenSource()
         let started =
-            try Worker.StartScriptAsync(forward.Handle, CancellationToken.None)
+            try Worker.StartScriptAsync(forward.Handle, cts.Token)
             with ex -> Task.FromException<Worker>(ex)
         started.ContinueWith(Action<Task<Worker>>(fun t -> if t.IsFaulted then t.Exception |> ignore), TaskScheduler.Default) |> ignore
-        slots.Enqueue({ Started = started; Forward = forward; Launched = launched })
+        slots.Enqueue({ Started = started; Forward = forward; Launched = launched; Cancel = cts; EnvFingerprint = "" })
 
     let private fill () =
         let limit = targetCount ()
@@ -768,49 +776,97 @@ module Spare =
     let mutable private wanted = false
     let mutable private slot: SpareWorker option = None
     let mutable private hooked = false
+    let mutable private consecutiveFailures = 0
+    let mutable private replenishCts: CancellationTokenSource = null
+    let private envVars =
+        [| "BROWSER_DOCUMENT_TIMEOUT_S"; "BROWSER_OVERLAY_SCROLLBARS"; "BROWSER_PAGE_CONSOLE"
+           "BROWSER_REPLAY_DATE_MS"; "BROWSER_HTTP_CACHE_MODE"; "JS_SNAPSHOT_LOAD"
+           "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_REQUIRED"; "JS_SNAPSHOT_ALLOW_STALE"
+           "JS_HEAP_SIZE_MB"; "JS_GC_NURSERY_KB"; "JS_PERFMAP"; "JS_BUILTIN_COUNTERS"
+           "JS_GC_PAUSE_LOG"; "WASM_TIER_TRACE"; "JS_TIER_TRACE"; "WASM_PAGE_TRACE"
+           "ENGINE_START_LOG" |]
+    let private currentEnvFingerprint () =
+        let sb = System.Text.StringBuilder(256)
+        sb.Append(Environment.CurrentDirectory).Append('\u0000') |> ignore
+        for name in envVars do
+            let v = Environment.GetEnvironmentVariable name
+            sb.Append(name).Append('=').Append(if isNull v then "" else v).Append('\u0000') |> ignore
+        sb.ToString()
     let private discard (spare: SpareWorker) =
-        spare.Started.ContinueWith(Action<Task<Worker>>(fun started ->
-            if started.IsCompletedSuccessfully then (started.Result :> IDisposable).Dispose()
-            elif started.IsFaulted then started.Exception |> ignore), TaskScheduler.Default) |> ignore
+        try spare.Cancel.Cancel() with _ -> ()
+        if spare.Started.IsCompletedSuccessfully then
+            try (spare.Started.Result :> IDisposable).Dispose() with _ -> ()
+            try spare.Cancel.Dispose() with _ -> ()
+        else
+            spare.Started.ContinueWith(Action<Task<Worker>>(fun started ->
+                if started.IsCompletedSuccessfully then (started.Result :> IDisposable).Dispose()
+                elif started.IsFaulted then started.Exception |> ignore
+                try spare.Cancel.Dispose() with _ -> ()), TaskScheduler.Default) |> ignore
+    let private cancelReplenish () =
+        if not (isNull replenishCts) then
+            try replenishCts.Cancel() with _ -> ()
+            try replenishCts.Dispose() with _ -> ()
+            replenishCts <- null
     let private launch () =
         let forward = NativeForward()
         let launched = App.EngineAttribution.now ()
+        let cts = new CancellationTokenSource()
+        let fp = currentEnvFingerprint ()
         let started =
-            try Worker.StartSpareAsync(forward.Handle, TimeSpan.FromSeconds(30.0), TimeSpan.FromSeconds(30.0))
+            try Worker.StartSpareAsync(forward.Handle, TimeSpan.FromSeconds(30.0), TimeSpan.FromSeconds(30.0), cts.Token)
             with ex -> Task.FromException<Worker>(ex)
-        started.ContinueWith(Action<Task<Worker>>(fun t -> if t.IsFaulted then t.Exception |> ignore), TaskScheduler.Default) |> ignore
-        slot <- Some { Started = started; Forward = forward; Launched = launched }
-    let private removeAll () =
-        let current = lock gate (fun () -> wanted <- false; let s = slot in slot <- None; s)
-        current |> Option.iter discard
+        let spare = { Started = started; Forward = forward; Launched = launched; Cancel = cts; EnvFingerprint = fp }
+        started.ContinueWith(Action<Task<Worker>>(fun t ->
+            if t.IsFaulted then
+                t.Exception |> ignore
+                let evict = lock gate (fun () ->
+                    match slot with
+                    | Some cur when Object.ReferenceEquals(cur, spare) ->
+                        slot <- None
+                        consecutiveFailures <- consecutiveFailures + 1
+                        true
+                    | _ -> false)
+                if evict then try cts.Dispose() with _ -> ()
+            elif t.IsCompletedSuccessfully then
+                let w = t.Result
+                w.Completion.ContinueWith(Action<Task<Result<unit, string>>>(fun _ ->
+                    let evict = lock gate (fun () ->
+                        match slot with
+                        | Some cur when Object.ReferenceEquals(cur, spare) ->
+                            slot <- None
+                            consecutiveFailures <- consecutiveFailures + 1
+                            true
+                        | _ -> false)
+                    if evict then
+                        try (w :> IDisposable).Dispose() with _ -> ()
+                        try cts.Dispose() with _ -> ()), TaskScheduler.Default) |> ignore), TaskScheduler.Default) |> ignore
+        slot <- Some spare
+    let private removeAll (waitMs: int) =
+        let current = lock gate (fun () ->
+            wanted <- false
+            cancelReplenish ()
+            let s = slot
+            slot <- None
+            s)
+        match current with
+        | Some spare ->
+            discard spare
+            if waitMs > 0 && spare.Started.IsCompletedSuccessfully then
+                try spare.Started.Result.Completion.Wait(waitMs) |> ignore with _ -> ()
+        | None -> ()
         ScriptSpare.disable ()
     /// Start keeping a spare (now, if there is none).
     let enable () =
         lock gate (fun () ->
             wanted <- true
+            consecutiveFailures <- 0
             if not hooked then
                 hooked <- true
-                AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> removeAll ())
+                AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> removeAll 500)
             if slot.IsNone && not (constrainedMemory && hasActiveWorkers ()) then launch ())
-        ScriptSpare.enable ()
     /// Stop keeping a spare and close the one there is.
-    let disable () = removeAll ()
+    let disable () = removeAll 500
     let isEnabled () = lock gate (fun () -> wanted)
-    /// The spare, if there is one; the caller owns it.
-    let take () =
-        lock gate (fun () ->
-            match slot with
-            | Some spare ->
-                slot <- None
-                Interlocked.Increment(&activeDocWorkers) |> ignore
-                spare.Started.ContinueWith(Action<Task<Worker>>(fun t ->
-                    if t.IsCompletedSuccessfully then
-                        t.Result.Completion.ContinueWith(Action<Task<Result<unit, string>>>(fun _ ->
-                            Interlocked.Decrement(&activeDocWorkers) |> ignore), TaskScheduler.Default) |> ignore
-                    else
-                        Interlocked.Decrement(&activeDocWorkers) |> ignore), TaskScheduler.Default) |> ignore
-                Some spare
-            | None -> None)
     /// Completes when the current spare (if any) has started or failed to.
     let started () : Task =
         match lock gate (fun () -> slot) with
@@ -819,15 +875,50 @@ module Spare =
     /// Start the next spare if one is wanted and there is none.
     let replenish () =
         lock gate (fun () ->
-            if wanted && slot.IsNone && not (constrainedMemory && hasActiveWorkers ()) then launch ())
+            if wanted && slot.IsNone && consecutiveFailures < 3 && not (constrainedMemory && hasActiveWorkers ()) then launch ())
     /// How long after a navigation took the spare the next one starts (BROWSER_VM_SPARE_DELAY_MS,
-    /// default 5000): starting a worker takes about two seconds of processor time, which would
-    /// otherwise compete with the page that has just opened (its loading, its first inputs).
+    /// default 500).
     let replenishDelay =
         match Int32.TryParse(Environment.GetEnvironmentVariable "BROWSER_VM_SPARE_DELAY_MS") with
         | true, ms when ms >= 0 -> TimeSpan.FromMilliseconds(float ms)
-        | _ -> TimeSpan.FromSeconds(5.0)
+        | _ -> TimeSpan.FromMilliseconds(500.0)
     /// Start the next spare after `replenishDelay`.
     let replenishLater () =
-        if isEnabled () && not (constrainedMemory && hasActiveWorkers ()) then
-            Task.Delay(replenishDelay).ContinueWith(Action<Task>(fun _ -> replenish ()), TaskScheduler.Default) |> ignore
+        let token =
+            lock gate (fun () ->
+                if not wanted || consecutiveFailures >= 3 || (constrainedMemory && hasActiveWorkers ()) then
+                    None
+                else
+                    cancelReplenish ()
+                    let cts = new CancellationTokenSource()
+                    replenishCts <- cts
+                    Some cts.Token)
+        match token with
+        | Some tok ->
+            Task.Delay(replenishDelay, tok).ContinueWith(Action<Task>(fun t ->
+                if not t.IsCanceled then replenish ()), TaskScheduler.Default) |> ignore
+        | None -> ()
+    /// The spare, if there is one matching current env/cwd; the caller owns it.
+    let take () =
+        let mismatch, taken =
+            lock gate (fun () ->
+                match slot with
+                | Some spare ->
+                    slot <- None
+                    if spare.EnvFingerprint <> currentEnvFingerprint () then
+                        Some spare, None
+                    else
+                        consecutiveFailures <- 0
+                        Interlocked.Increment(&activeDocWorkers) |> ignore
+                        let onDone () =
+                            if Interlocked.Decrement(&activeDocWorkers) = 0 && isEnabled () then
+                                replenishLater ()
+                        spare.Started.ContinueWith(Action<Task<Worker>>(fun t ->
+                            if t.IsCompletedSuccessfully then
+                                t.Result.Completion.ContinueWith(Action<Task<Result<unit, string>>>(fun _ -> onDone ()), TaskScheduler.Default) |> ignore
+                            else
+                                onDone ()), TaskScheduler.Default) |> ignore
+                        None, Some spare
+                | None -> None, None)
+        mismatch |> Option.iter discard
+        taken

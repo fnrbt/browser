@@ -112,13 +112,18 @@ let ensureToStringTag (realm: Realm) (prototype: JsValue) (name: string) =
 /// the new target) and the arguments array.
 let defineInterface (realm: Realm) (name: string) (parent: string option) (length: int)
                     (construct: (JsValue -> JsValue -> JsValue) option) : JsValue =
-    let existing = JsInterop.get realm.Global name
     let makeCtor () =
         JsInterop.exportConstructor name length (fun this args ->
             match construct with
             | Some make -> make this args
             | None -> typeError<JsValue> "Illegal constructor")
-    if JsInterop.isCallable existing && not (List.contains name realm.Owned) then
+    let existingOpt =
+        if List.contains name realm.Owned then None
+        else
+            let existing = JsInterop.get realm.Global name
+            if JsInterop.isCallable existing then Some existing else None
+    match existingOpt with
+    | Some existing ->
         let prototype = JsInterop.get existing "prototype"
         if construct.IsSome then
             let ctor = makeCtor ()
@@ -128,7 +133,7 @@ let defineInterface (realm: Realm) (name: string) (parent: string option) (lengt
             defineValue realm realm.Global name ctor true false true
         ensureToStringTag realm prototype name
         prototype
-    else
+    | None ->
         let ctor = makeCtor ()
         let prototype = JsInterop.newObject ()
         match parent with

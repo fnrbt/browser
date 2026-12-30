@@ -449,6 +449,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             thunk
 
     static member InitializeWorker() =
+        Js.Compile.Compile.registerDocumentEntryThread System.Threading.Thread.CurrentThread
         Environment.SetEnvironmentVariable("JS_SNAPSHOT_REQUIRED", "1")
         configure false
         match unavailable with

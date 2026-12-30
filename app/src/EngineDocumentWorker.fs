@@ -61,14 +61,9 @@ let private installColdWasmHelper (path: string) (digest: string) : IDisposable 
 let private beginSupervisedBudgetHelper () : IDisposable =
     WasmEngine.Compile.beginSupervisedDocumentOperation ()
 
-let run (endpoint: string) (sessionText: string) : int =
+[<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private runLoop (connection: Connection) (sessionId: Guid) : int =
     try
-        Js.Asm.LinuxIpc.setParentDeathSigKill ()
-        let sessionId = Guid.Parse sessionText
-        // Synchronous (EngineProcessTransport.Connection): requests and native responses are read
-        // on a thread of the worker's own.
-        use connection = connectClient endpoint sessionId 30000
-        App.EngineAttribution.StartLog.mark "worker" "pipe-connected"
         let sharedCanvas = SharedCanvasShm.Open(sessionId)
         use _releaseShm =
             { new IDisposable with
@@ -328,6 +323,17 @@ let run (endpoint: string) (sessionText: string) : int =
         App.EngineProfiling.flush()
         lifetime.Cancel()
         0
+    with ex ->
+        eprintfn "[document-worker] %O" ex
+        1
+
+let run (endpoint: string) (sessionText: string) : int =
+    try
+        Js.Asm.LinuxIpc.setParentDeathSigKill ()
+        let sessionId = Guid.Parse sessionText
+        use connection = connectClient endpoint sessionId 30000
+        App.EngineAttribution.StartLog.mark "worker" "pipe-connected"
+        runLoop connection sessionId
     with ex ->
         eprintfn "[document-worker] %O" ex
         1

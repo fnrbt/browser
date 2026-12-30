@@ -23,8 +23,8 @@ let globalsQuotation : Expr<JsHeap.Value> = <@
         let getFn (thisArg: JsHeap.Value) =
             JsHeap.call2 reflectDelete (JsHeap.undefined()) target key |> ignore
             HostDom.installLazyFeature (JsHeap.intValue feature) (JsHeap.undefined()) |> ignore
-            if forwardSet = JsHeap.bool true then JsHeap.getByValue thisArg key
-            else JsHeap.getByValue target key
+            if forwardSet = JsHeap.bool true then JsHeap.getByStringInvokingAccessors thisArg key
+            else JsHeap.getByStringInvokingAccessors target key
         let setFn (thisArg: JsHeap.Value) (v: JsHeap.Value) =
             if forwardSet = JsHeap.bool true then
                 JsHeap.call2 reflectDelete (JsHeap.undefined()) target key |> ignore
@@ -53,10 +53,9 @@ let globalsQuotation : Expr<JsHeap.Value> = <@
     let fWebGpu = JsHeap.int 2L
     installLazy globalObj (JsHeap.stringLiteral "__browserCreateWebGpuContext") fWebGpu (JsHeap.bool false)
 
-    // Feature 3: TextCoding.js
+    // Feature 3: TextCoding.js (TextDecoder is owned by F# DomBindings; keep only TextEncoder lazy)
     let fText = JsHeap.int 3L
     installLazy globalObj (JsHeap.stringLiteral "TextEncoder") fText (JsHeap.bool false)
-    installLazy globalObj (JsHeap.stringLiteral "TextDecoder") fText (JsHeap.bool false)
 
     // Feature 4: WebRtc.js
     let fRtc = JsHeap.int 4L

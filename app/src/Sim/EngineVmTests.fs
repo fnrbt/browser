@@ -1989,7 +1989,8 @@ let runWasmThreadsWorkers () =
             var beforeBuf = mem.buffer;
             var prevPages = mem.grow(1);
             assert('shared grow prevPages=1', prevPages === 1);
-            assert('shared grow preserves mem.buffer identity', mem.buffer === beforeBuf);
+            assert('shared grow creates new mem.buffer wrapper', mem.buffer !== beforeBuf);
+            assert('shared grow keeps prior buffer live and aliased', beforeBuf.byteLength > 0 && Atomics.load(new Int32Array(beforeBuf), 0) === 10000);
             assert('shared grow updates byteLength', mem.buffer.byteLength === 2 * 65536);
             assert('module worker message', window.__modMsg === 'mod:7');
             w1.terminate();
