@@ -33,7 +33,7 @@ let rec build (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (par
     let matchCtxWithChildCount =
         match matchCtx with
         | Some ctx -> Some { ctx with ChildCount = childCount; IsRoot = isRoot }
-        | None -> Some { Ancestors = []; AncestorSiblingCtxs = []; PrecedingSiblings = []; FollowingSiblings = []; SiblingCtx = None; ChildCount = childCount; IsRoot = true; HasFocusedDescendant = false; ShadowHost = None; AncestorBloom = ValueNone }
+        | None -> Some { Ancestors = []; AncestorSiblingCtxs = []; PrecedingSiblings = []; FollowingSiblings = []; SiblingCtx = None; ChildCount = childCount; IsRoot = true; HasFocusedDescendant = false; ShadowHost = None; HasAncestorBloom = false; AncestorBloom0 = 0L; AncestorBloom1 = 0L; AncestorBloom2 = 0L; AncestorBloom3 = 0L }
 
     // Compute style for this element with unit resolution
     // Note: interactiveState is None here - for interactive features, use BrowserWindow's manual approach
@@ -145,7 +145,7 @@ let rec build (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (par
                 IsRoot = false  // Children are never root elements
                 HasFocusedDescendant = false  // No interactive state in this static build
                 ShadowHost = None
-                AncestorBloom = ValueNone
+                HasAncestorBloom = false; AncestorBloom0 = 0L; AncestorBloom1 = 0L; AncestorBloom2 = 0L; AncestorBloom3 = 0L
             }
             let result = build childCtx stylesheet child computed childSiblingCtx childMatchCtx
             if isElement then elementIdx <- elementIdx + 1

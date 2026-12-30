@@ -327,16 +327,38 @@ let private wrapImport (rule: CssParser.ImportRule) items =
     | _ -> layered
 
 let rec private parseSheetWith fetch (host: Host) baseUrl visited text =
-    CssParser.parseWithUrlBase baseUrl text
-    |> List.collect (function
-        | CssParser.ImportRule rule ->
-            let url = host.Resolve baseUrl rule.Url
-            if List.contains url visited then []
-            else
-                match fetch url with
-                | Error _ -> []
-                | Ok (source, effective) -> parseSheetWith fetch host effective (url :: visited) source |> wrapImport rule
-        | item -> [ item ])
+    let sheet = CssParser.parseWithUrlBase baseUrl text
+    let mutable hasImport = false
+    let mutable scan = sheet
+    while not hasImport && not scan.IsEmpty do
+        match scan.Head with
+        | CssParser.ImportRule _ -> hasImport <- true
+        | _ -> ()
+        scan <- scan.Tail
+    if not hasImport then sheet
+    else
+        let out = ResizeArray<CssParser.StyleSheetItem>()
+        let mutable cur = sheet
+        while not cur.IsEmpty do
+            match cur.Head with
+            | CssParser.ImportRule rule ->
+                let url = host.Resolve baseUrl rule.Url
+                if not (List.contains url visited) then
+                    match fetch url with
+                    | Error _ -> ()
+                    | Ok (source, effective) ->
+                        let mutable imported = parseSheetWith fetch host effective (url :: visited) source |> wrapImport rule
+                        while not imported.IsEmpty do
+                            out.Add imported.Head
+                            imported <- imported.Tail
+            | item -> out.Add item
+            cur <- cur.Tail
+        let mutable acc = []
+        let mutable i = out.Count - 1
+        while i >= 0 do
+            acc <- out.[i] :: acc
+            i <- i - 1
+        acc
 
 let private parseSheet (host: Host) baseUrl visited text =
     parseSheetWith host.Fetch host baseUrl visited text
@@ -741,14 +763,16 @@ let rec private evictSubtree (doc: Document) (node: DomNode) =
 /// Update membership only for the changed subtrees. Shadow/fragment trees do not contribute
 /// to light-tree metadata, but a connected shadow mutation still invalidates layout.
 let private childrenChanged (doc: Document) (parent: DomNode) added removed =
+    let inNodes = doc.Nodes.ContainsKey parent.id
+    let isConnected = inNodes || connected doc parent
     invalidateLayout doc parent
-    if connected doc parent then
+    if isConnected then
         doc.CacheStyleSnapshot <- None
-    if doc.TraceLayout.IsSome && connected doc parent then
-        doc.LastLayoutChange <- string parent.id + ":children"
-        if doc.LayoutPass > 0 then
-            let nodes xs = xs |> List.map traceNode |> String.concat ","
-            doc.TraceLayout.Value ("children " + traceNode parent + " add=" + nodes added + " remove=" + nodes removed)
+        if doc.TraceLayout.IsSome then
+            doc.LastLayoutChange <- string parent.id + ":children"
+            if doc.LayoutPass > 0 then
+                let nodes xs = xs |> List.map traceNode |> String.concat ","
+                doc.TraceLayout.Value ("children " + traceNode parent + " add=" + nodes added + " remove=" + nodes removed)
     match parent.kind with
     | ElementNode ("picture", _, _, _) ->
         let consider sourcesChanged (child: DomNode) =
@@ -760,7 +784,7 @@ let private childrenChanged (doc: Document) (parent: DomNode) added removed =
     | ElementNode ("video", _, _, _) when parent.mediaResource = 0 && not added.IsEmpty ->
         rememberAutoplay doc parent
     | _ -> ()
-    if doc.Nodes.ContainsKey parent.id then
+    if inNodes then
         match parent.kind with
         | ElementNode ("template", _, _, _) -> ()
         | _ ->
@@ -796,12 +820,22 @@ let private childrenChanged (doc: Document) (parent: DomNode) added removed =
                     parent.children
                     |> List.tryFind (fun n -> match n.kind with ElementNode ("html", _, _, _) -> true | _ -> false)
                     |> Option.defaultValue parent
-    elif not removed.IsEmpty && (not doc.Cache.IsEmpty || doc.ScrollbarProbe.IsSome) && connected doc parent then
+    elif not removed.IsEmpty && (not doc.Cache.IsEmpty || doc.ScrollbarProbe.IsSome) && isConnected then
         // Removed from a connected shadow tree: rendered, but never in the light-tree index.
         for node in removed do evictSubtree doc node
 
 /// Rebuild ordered metadata only when a dependency changes. Polling a pending stylesheet
 /// or frame reuses the discovered sources without walking the DOM again.
+let private linkRelSeparators = [| ' '; '\t'; '\r'; '\n' |]
+
+let private hasRelToken (tokens: string[]) (target: string) =
+    let mutable found = false
+    let mutable i = 0
+    while not found && i < tokens.Length do
+        if tokens.[i].Equals(target, System.StringComparison.OrdinalIgnoreCase) then found <- true
+        i <- i + 1
+    found
+
 let private discoverResources (doc: Document) baseUrl =
     let mutable title = None
     let mutable refresh = None
@@ -820,13 +854,13 @@ let private discoverResources (doc: Document) baseUrl =
                 | None -> ()
             if tag = "link" then
                 let rel = Map.tryFind "rel" attrs |> Option.defaultValue ""
-                let tokens = rel.Split([| ' '; '\t'; '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
-                if tokens |> Array.exists (fun part -> part.Equals("stylesheet", System.StringComparison.OrdinalIgnoreCase)) then
+                let tokens = rel.Split(linkRelSeparators, System.StringSplitOptions.RemoveEmptyEntries)
+                if hasRelToken tokens "stylesheet" then
                     if not (Map.containsKey "disabled" attrs) then
                         match Map.tryFind "href" attrs with
                         | Some href -> styles.Add(node.id, href, true, Map.tryFind "media" attrs)
                         | None -> ()
-                elif tokens |> Array.exists (fun part -> part.Equals("preload", System.StringComparison.OrdinalIgnoreCase)) then
+                elif hasRelToken tokens "preload" then
                     match Map.tryFind "as" attrs, Map.tryFind "href" attrs with
                     | Some kind, Some href when href <> "" && kind.Equals("style", System.StringComparison.OrdinalIgnoreCase) ->
                         doc.StylePreloads.Add(node.id, href)
@@ -2806,7 +2840,7 @@ let private styleForReadChecked (doc: Document) (indexed: Cascade.IndexedStylesh
                         match MutableDom.shadowRootOf node with
                         | Some root -> root.parent |> Option.map project
                         | None -> None
-                      AncestorBloom = ValueNone }
+                      HasAncestorBloom = false; AncestorBloom0 = 0L; AncestorBloom1 = 0L; AncestorBloom2 = 0L; AncestorBloom3 = 0L }
                 let nextAncestorDirty = ancestorDirty || node.dirtyFlags <> 0
                 let cachedBox =
                     if cacheStyleValid && not nextAncestorDirty then Map.tryFind node.id doc.Cache

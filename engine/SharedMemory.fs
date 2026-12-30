@@ -724,14 +724,13 @@ let setEngineInputOwned (bytes: byte[]) : unit =
                 SegmentPrefixCache = None
             }
 
-/// Passes the chain's bytes to `consume (array, offset, length)` without copying when the
-/// chain is a single segment; otherwise materializes a single contiguous array first.
-let withImmutableBufferChainBytes (id: int) (consume: byte[] -> int -> int -> 'T) : 'T option =
+/// Returns the chain's bytes as a single ArraySegment without copying when the chain has
+/// one segment; otherwise materializes a single contiguous array first.
+let readImmutableBufferChainSegment (id: int) : ArraySegment<byte> option =
     match immutableBufferChains.TryGetValue(id), immutableBufferChainSegmentIndex id with
     | (true, entry), Some (segments, _) ->
         if segments.Length = 1 then
-            let seg = segments.[0]
-            Some (consume seg.Array seg.Offset seg.Count)
+            Some segments.[0]
         else
             let output = Array.zeroCreate<byte> entry.Length
             let mutable offset = 0
@@ -740,7 +739,7 @@ let withImmutableBufferChainBytes (id: int) (consume: byte[] -> int -> int -> 'T
                 if seg.Count > 0 then
                     Buffer.BlockCopy(seg.Array, seg.Offset, output, offset, seg.Count)
                     offset <- offset + seg.Count
-            Some (consume output 0 entry.Length)
+            Some (ArraySegment<byte>(output, 0, entry.Length))
     | _ -> None
 
 let readImmutableBufferChain (id: int) : byte[] option =

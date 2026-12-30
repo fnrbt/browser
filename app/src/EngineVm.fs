@@ -574,7 +574,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     member _.Refresh = refresh
     member internal _.HasScriptContinuation = scriptContinuation
 
-    static member private CallRawDecode(owner: Document, request: byte[], decode: byte[] -> int -> int -> 'T) =
+    static member private CallRawChain(owner: Document, request: byte[]) : int =
         let thunk = Document.EnsureEntry()
         Document.Activate owner
         App.EngineAttribution.Child.mark (App.EngineAttribution.Child.VmEntry + int request.[0])
@@ -591,22 +591,23 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmReturned
                 if chain <= 0L || chain > int64 Int32.MaxValue then
                     failwithf "VM document entry returned invalid chain %d" chain
-                try
-                    match Browser.SharedMemory.withImmutableBufferChainBytes (int chain) decode with
-                    | Some result -> result
-                    | None -> failwithf "VM document response chain %d disappeared" chain
-                finally
-                    Browser.SharedMemory.releaseImmutableBufferChain (int chain) |> ignore
-                    App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmChainRead))
+                int chain))
 
     static member private Call(owner: Document, writeRequest: Browser.VmWire.Writer -> unit) =
         let request = encodeRequest writeRequest
-        Document.CallRawDecode(owner, request, fun buf off len ->
-            if off = 0 && len = buf.Length then buf
-            else
-                let copy = Array.zeroCreate<byte> len
-                Buffer.BlockCopy(buf, off, copy, 0, len)
-                copy)
+        let chain = Document.CallRawChain(owner, request)
+        try
+            match Browser.SharedMemory.readImmutableBufferChainSegment chain with
+            | Some seg ->
+                App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmChainRead
+                if seg.Offset = 0 && seg.Count = seg.Array.Length then seg.Array
+                else
+                    let copy = Array.zeroCreate<byte> seg.Count
+                    Buffer.BlockCopy(seg.Array, seg.Offset, copy, 0, seg.Count)
+                    copy
+            | None -> failwithf "VM document response chain %d disappeared" chain
+        finally
+            Browser.SharedMemory.releaseImmutableBufferChain chain |> ignore
 
     member private _.Session = session
 
@@ -620,11 +621,20 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             try
                 App.BrowserDomBridge.withExecutionClockCap 0L (fun () ->
                     let request = encodeOpenDocumentRequest url html width height scale
-                    Document.CallRawDecode(this, request, fun buf off len ->
-                        readEnvelopeSlice buf off len (fun r ->
-                            if Browser.VmWire.readBool r then
-                                Some (Browser.VmWire.readFloat r, Browser.VmWire.readString r)
-                            else None)))
+                    let chain = Document.CallRawChain(this, request)
+                    let seg =
+                        try
+                            match Browser.SharedMemory.readImmutableBufferChainSegment chain with
+                            | Some s ->
+                                App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmChainRead
+                                s
+                            | None -> failwithf "VM document response chain %d disappeared" chain
+                        finally
+                            Browser.SharedMemory.releaseImmutableBufferChain chain |> ignore
+                    readEnvelopeSlice seg.Array seg.Offset seg.Count (fun r ->
+                        if Browser.VmWire.readBool r then
+                            Some (Browser.VmWire.readFloat r, Browser.VmWire.readString r)
+                        else None))
             with _ ->
                 this.Dispose()
                 reraise()
@@ -736,9 +746,18 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 Browser.VmWire.writeFloat w scale
                 Browser.VmWire.writeFloat w scrollX
                 Browser.VmWire.writeFloat w scrollY)
+        let chain = Document.CallRawChain(this, request)
+        let seg =
+            try
+                match Browser.SharedMemory.readImmutableBufferChainSegment chain with
+                | Some s ->
+                    App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmChainRead
+                    s
+                | None -> failwithf "VM document response chain %d disappeared" chain
+            finally
+                Browser.SharedMemory.releaseImmutableBufferChain chain |> ignore
         let frame =
-            Document.CallRawDecode(this, request, fun buf off len ->
-                decodeFrameSliceWithCache scrollX scrollY lastOps buf off len session.ResolveImage)
+            decodeFrameSliceWithCache scrollX scrollY lastOps seg.Array seg.Offset seg.Count session.ResolveImage
         lastOps <- frame.Ops
         frame
 

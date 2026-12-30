@@ -12,13 +12,26 @@ module R = Rbt.Renderer.Types
 // A 1:1 smooth DrawImage is almost a Blit, but the renderer normalizes pixel
 // centres and then multiplies back. A one-ulp miss can truncate a channel by
 // one. Keep those samples, including their alpha, exactly as Raster draws them.
+let private canvasColumnCache = ConcurrentDictionary<int, bool * struct (int * float)[]>()
+
+let private getCanvasAxisInfo (size: int) : bool * struct (int * float)[] =
+    match canvasColumnCache.TryGetValue size with
+    | true, info -> info
+    | false, _ ->
+        let columns = ResizeArray<struct (int * float)>()
+        for i = 0 to size - 1 do
+            let u = (float i + 0.5) / float size * float size - 0.5
+            if u <> float i then columns.Add(struct (i, u))
+        let info = (columns.Count = 0, columns.ToArray())
+        if canvasColumnCache.Count < 64 then
+            canvasColumnCache.TryAdd(size, info) |> ignore
+        info
+
 let private sampleCanvas (src: R.Framebuffer) =
-    let coordinate size i = (float i + 0.5) / float size * float size - 0.5
-    let exact size =
-        let mutable i = 0
-        while i < size && coordinate size i = float i do i <- i + 1
-        i = size
-    if exact src.W && exact src.H then src
+    let inline coordinate size i = (float i + 0.5) / float size * float size - 0.5
+    let exactW, columns = getCanvasAxisInfo src.W
+    let exactH, _ = getCanvasAxisInfo src.H
+    if exactW && exactH then src
     else
         // Usually only one axis misses its centre. Interpolate that pair
         // directly, retaining the renderer's truncation and channel order.
@@ -26,10 +39,6 @@ let private sampleCanvas (src: R.Framebuffer) =
             let inline channel x y = byte (float x + (float y - float x) * t)
             R.Pixel.pack (channel (R.Pixel.b a) (R.Pixel.b b)) (channel (R.Pixel.g a) (R.Pixel.g b))
                          (channel (R.Pixel.r a) (R.Pixel.r b)) (channel (R.Pixel.a a) (R.Pixel.a b))
-        let columns = ResizeArray<struct (int * float)>()
-        for x = 0 to src.W - 1 do
-            let u = coordinate src.W x
-            if u <> float x then columns.Add(struct (x, u))
         let pixels = System.GC.AllocateUninitializedArray<uint32>(src.W * src.H)
         let original = src.Px.Span
         for y = 0 to src.H - 1 do
@@ -37,7 +46,8 @@ let private sampleCanvas (src: R.Framebuffer) =
             let v = coordinate src.H y
             if v = float y then
                 original.Slice(row, src.W).CopyTo(System.Span<uint32>(pixels, row, src.W))
-                for struct (x, u) in columns do
+                for c = 0 to columns.Length - 1 do
+                    let struct (x, u) = columns.[c]
                     let left = int (floor u)
                     let a = original.[row + max 0 left]
                     let b = original.[row + min (src.W - 1) (left + 1)]
@@ -49,7 +59,8 @@ let private sampleCanvas (src: R.Framebuffer) =
                 let t = v - float top
                 for x = 0 to src.W - 1 do
                     pixels.[row + x] <- mix original.[a + x] original.[b + x] t
-                for struct (x, u) in columns do
+                for c = 0 to columns.Length - 1 do
+                    let struct (x, u) = columns.[c]
                     pixels.[row + x] <- Rbt.Renderer.Raster.sampleBilinear src u v
         R.Framebuffer.ofArray pixels src.W src.H
 
@@ -443,6 +454,9 @@ let private instanceGlyphPathWithInfo (info: (float * (int -> R.PathSeg list)) o
 let private varGlyphCmdsScratch =
     new System.Threading.ThreadLocal<ResizeArray<Rbt.Renderer.Cmd>>(fun () -> ResizeArray<Rbt.Renderer.Cmd>(64))
 
+let private varGlyphBackendScratch =
+    new System.Threading.ThreadLocal<Rbt.Renderer.Backend>(fun () -> Rbt.Renderer.Raster.create ())
+
 let private tryEmitCachedVariableGlyphsWithInfo
     (face: int) (weight: int) (fontSize: float)
     (info: (float * (int -> R.PathSeg list)) option)
@@ -491,7 +505,7 @@ let private tryEmitCachedVariableGlyphsWithInfo
                             | Some (bx0, by0, w, h) ->
                                 let translated =
                                     rawSegs |> List.map (Rbt.Renderer.Text.translatePathSeg (ox - float bx0) (oy - float by0) scale)
-                                let backend = Rbt.Renderer.Raster.create ()
+                                let backend = varGlyphBackendScratch.Value
                                 backend.Init w h
                                 backend.Submit
                                     [ Rbt.Renderer.Cmd.Clear (R.Color.rgba 0uy 0uy 0uy 0uy)
@@ -644,46 +658,58 @@ let private resizeToList (items: ResizeArray<'T>) : 'T list =
 let private dashedDashArray = [ 10.0<R.px>; 5.0<R.px> ]
 let private dottedDashArray = [ 2.0<R.px>; 3.0<R.px> ]
 
+let inline private addListToResize (out: ResizeArray<'T>) (items: 'T list) =
+    let mutable cur = items
+    while not cur.IsEmpty do
+        out.Add cur.Head
+        cur <- cur.Tail
+
 let rec private resolveNodes (scrollX: float) (scrollY: float) (nodes: ScrollNode list) : Rbt.Renderer.Cmd list =
-    let out = ResizeArray<Rbt.Renderer.Cmd>()
-    for node in nodes do
-        match node with
-        | StaticCmds cmds ->
-            out.AddRange(cmds)
-        | DynamicLayer (kind, children) ->
-            let childCmds = resolveNodes scrollX scrollY children
-            if not childCmds.IsEmpty then
-                let m = evalScrollTransform scrollX scrollY kind
-                if m = R.Matrix3x2.identity then out.AddRange(childCmds)
-                else out.Add(Rbt.Renderer.Cmd.Group(m, 1.0, childCmds))
-        | WrapClip (path, fillRule, boundsClip, children) ->
-            let childCmds = resolveNodes scrollX scrollY children
-            if not childCmds.IsEmpty then
-                let clipCmd = Rbt.Renderer.Cmd.Clip(path, fillRule, childCmds)
-                match boundsClip with
-                | Some bPath -> out.Add(Rbt.Renderer.Cmd.Clip(bPath, R.NonZero, [ clipCmd ]))
-                | None -> out.Add(clipCmd)
-        | WrapMask (mask, boundsClip, children) ->
-            let childCmds = resolveNodes scrollX scrollY children
-            if not childCmds.IsEmpty then
-                let maskCmd = Rbt.Renderer.Cmd.Mask(mask, childCmds)
-                match boundsClip with
-                | Some bPath -> out.Add(Rbt.Renderer.Cmd.Clip(bPath, R.NonZero, [ maskCmd ]))
-                | None -> out.Add(maskCmd)
-        | WrapGroup (matrix, children) ->
-            let childCmds = resolveNodes scrollX scrollY children
-            if not childCmds.IsEmpty then
-                if matrix = R.Matrix3x2.identity then out.AddRange(childCmds)
-                else out.Add(Rbt.Renderer.Cmd.Group(matrix, 1.0, childCmds))
-        | WrapFilter (filters, children) ->
-            let childCmds = resolveNodes scrollX scrollY children
-            if not childCmds.IsEmpty then
-                out.Add(Rbt.Renderer.Cmd.Filtered(filters, childCmds))
-        | WrapBlend (mode, children) ->
-            let childCmds = resolveNodes scrollX scrollY children
-            if not childCmds.IsEmpty then
-                out.Add(Rbt.Renderer.Cmd.Blend(mode, childCmds))
-    resizeToList out
+    match nodes with
+    | [] -> []
+    | [ StaticCmds cmds ] -> cmds
+    | _ ->
+        let out = ResizeArray<Rbt.Renderer.Cmd>()
+        let mutable cur = nodes
+        while not cur.IsEmpty do
+            match cur.Head with
+            | StaticCmds cmds ->
+                addListToResize out cmds
+            | DynamicLayer (kind, children) ->
+                let childCmds = resolveNodes scrollX scrollY children
+                if not childCmds.IsEmpty then
+                    let m = evalScrollTransform scrollX scrollY kind
+                    if m = R.Matrix3x2.identity then addListToResize out childCmds
+                    else out.Add(Rbt.Renderer.Cmd.Group(m, 1.0, childCmds))
+            | WrapClip (path, fillRule, boundsClip, children) ->
+                let childCmds = resolveNodes scrollX scrollY children
+                if not childCmds.IsEmpty then
+                    let clipCmd = Rbt.Renderer.Cmd.Clip(path, fillRule, childCmds)
+                    match boundsClip with
+                    | Some bPath -> out.Add(Rbt.Renderer.Cmd.Clip(bPath, R.NonZero, [ clipCmd ]))
+                    | None -> out.Add(clipCmd)
+            | WrapMask (mask, boundsClip, children) ->
+                let childCmds = resolveNodes scrollX scrollY children
+                if not childCmds.IsEmpty then
+                    let maskCmd = Rbt.Renderer.Cmd.Mask(mask, childCmds)
+                    match boundsClip with
+                    | Some bPath -> out.Add(Rbt.Renderer.Cmd.Clip(bPath, R.NonZero, [ maskCmd ]))
+                    | None -> out.Add(maskCmd)
+            | WrapGroup (matrix, children) ->
+                let childCmds = resolveNodes scrollX scrollY children
+                if not childCmds.IsEmpty then
+                    if matrix = R.Matrix3x2.identity then addListToResize out childCmds
+                    else out.Add(Rbt.Renderer.Cmd.Group(matrix, 1.0, childCmds))
+            | WrapFilter (filters, children) ->
+                let childCmds = resolveNodes scrollX scrollY children
+                if not childCmds.IsEmpty then
+                    out.Add(Rbt.Renderer.Cmd.Filtered(filters, childCmds))
+            | WrapBlend (mode, children) ->
+                let childCmds = resolveNodes scrollX scrollY children
+                if not childCmds.IsEmpty then
+                    out.Add(Rbt.Renderer.Cmd.Blend(mode, childCmds))
+            cur <- cur.Tail
+        resizeToList out
 
 /// Resolve layers without assuming the transform a composing parent will apply.
 let resolveForComposition (scrollX: float) (scrollY: float) (scrollable: ScrollableCmds) : Rbt.Renderer.Cmd list =
@@ -717,16 +743,17 @@ let resolveScroll (scrollX: float) (scrollY: float) (scrollable: ScrollableCmds)
     match scrollable.Patch with
     | Some p ->
         let patchCmds = resolveNodes scrollX scrollY p.PatchNodes |> prep
-        let clearAndPatch =
-            Rbt.Renderer.Cmd.Clip(
-                [ R.MoveTo (R.vec2 (float p.Dirty.Pos.X) (float p.Dirty.Pos.Y))
-                  R.LineTo (R.vec2 (float (p.Dirty.Pos.X + p.Dirty.Size.X)) (float p.Dirty.Pos.Y))
-                  R.LineTo (R.vec2 (float (p.Dirty.Pos.X + p.Dirty.Size.X)) (float (p.Dirty.Pos.Y + p.Dirty.Size.Y)))
-                  R.LineTo (R.vec2 (float p.Dirty.Pos.X) (float (p.Dirty.Pos.Y + p.Dirty.Size.Y)))
-                  R.Close ],
-                R.NonZero,
-                Rbt.Renderer.Cmd.Clear p.Bg :: patchCmds)
-        let fallback = lazy ((resolveNodes scrollX scrollY p.Fallback.Value |> prep) @ [ clearAndPatch ])
+        let fallback = lazy (
+            let clearAndPatch =
+                Rbt.Renderer.Cmd.Clip(
+                    [ R.MoveTo (R.vec2 (float p.Dirty.Pos.X) (float p.Dirty.Pos.Y))
+                      R.LineTo (R.vec2 (float (p.Dirty.Pos.X + p.Dirty.Size.X)) (float p.Dirty.Pos.Y))
+                      R.LineTo (R.vec2 (float (p.Dirty.Pos.X + p.Dirty.Size.X)) (float (p.Dirty.Pos.Y + p.Dirty.Size.Y)))
+                      R.LineTo (R.vec2 (float p.Dirty.Pos.X) (float (p.Dirty.Pos.Y + p.Dirty.Size.Y)))
+                      R.Close ],
+                    R.NonZero,
+                    Rbt.Renderer.Cmd.Clear p.Bg :: patchCmds)
+            (resolveNodes scrollX scrollY p.Fallback.Value |> prep) @ [ clearAndPatch ])
         [ Rbt.Renderer.Cmd.DamagePatch(scrollable.FrameId, p.BaseFrameId, Some p.Dirty, patchCmds, fallback) ]
     | None when scrollable.FrameId > 0L ->
         let prepared = resolveForComposition scrollX scrollY scrollable |> prep
@@ -736,34 +763,43 @@ let resolveScroll (scrollX: float) (scrollY: float) (scrollable: ScrollableCmds)
 
 type private CmdBuffer =
     { StaticBuf: ResizeArray<Rbt.Renderer.Cmd>
-      Nodes: ResizeArray<ScrollNode>
+      mutable Nodes: ResizeArray<ScrollNode>
       mutable HasDynamic: bool }
 
 let private newBuffer () =
     { StaticBuf = ResizeArray<Rbt.Renderer.Cmd>()
-      Nodes = ResizeArray<ScrollNode>()
+      Nodes = null
       HasDynamic = false }
 
 let private flushStatic (buf: CmdBuffer) =
     if buf.StaticBuf.Count > 0 then
+        if isNull buf.Nodes then buf.Nodes <- ResizeArray<ScrollNode>()
         buf.Nodes.Add(StaticCmds (resizeToList buf.StaticBuf))
         buf.StaticBuf.Clear()
 
 let private addDynamicNode (buf: CmdBuffer) (node: ScrollNode) =
     flushStatic buf
+    if isNull buf.Nodes then buf.Nodes <- ResizeArray<ScrollNode>()
     buf.Nodes.Add(node)
     buf.HasDynamic <- true
 
 let private finishBufferNodes (buf: CmdBuffer) : ScrollNode list =
-    flushStatic buf
-    resizeToList buf.Nodes
+    if isNull buf.Nodes then
+        if buf.StaticBuf.Count = 0 then []
+        else
+            let cmds = resizeToList buf.StaticBuf
+            buf.StaticBuf.Clear()
+            [ StaticCmds cmds ]
+    else
+        flushStatic buf
+        resizeToList buf.Nodes
 
 let private bufferIsEmpty (buf: CmdBuffer) =
-    buf.StaticBuf.Count = 0 && buf.Nodes.Count = 0
+    buf.StaticBuf.Count = 0 && (isNull buf.Nodes || buf.Nodes.Count = 0)
 
 type private CommandScope =
     | SavedState of RenderState
-    | TransformGroup of R.Matrix3x2 * CmdBuffer * prevLinear: R.Matrix3x2
+    | TransformGroup of R.Matrix3x2 * CmdBuffer * prevLinear: R.Matrix3x2 * prevNonAxisDepth: int
     | ScrollGroup of ScrollTransform * CmdBuffer
     | ClipGroup of path: R.PathSeg list * bounds: (float * float * float * float) option * isRect: bool * empty: bool * saved: RenderState * parent: CmdBuffer
     | MaskGroup of mask: Rbt.Renderer.Cmd list * bounds: (float * float * float * float) option * saved: RenderState * parent: CmdBuffer
@@ -823,9 +859,6 @@ let private toBlendMode (mode: string) : R.BlendMode =
         | "luminosity" -> R.Luminosity
         | _ -> R.Normal
 
-let private hasNonAxisAlignedTransform (remaining: CommandScope list) =
-    remaining |> List.exists (function TransformGroup (m, _, _) -> m.M12 <> 0.0 || m.M21 <> 0.0 | _ -> false)
-
 /// Page zoom is applied at composition, outside the local transform stack.
 let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : ScrollableCmds =
     let mutable state = createState()
@@ -837,6 +870,7 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
     let mutable cmds = newBuffer()
     let mutable scopes : CommandScope list = []
     let mutable currentLinear = R.Matrix3x2.identity
+    let mutable nonAxisAlignedDepth = 0
     let mutable lastGlyphFace = -1
     let mutable lastGlyphWeight = -1
     let mutable lastGlyphSize = System.Double.NaN
@@ -853,17 +887,21 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
     let transform matrix =
         if matrix <> R.Matrix3x2.identity then
             match scopes with
-            | TransformGroup (prior, parent, savedLinear) :: rest when bufferIsEmpty cmds ->
+            | TransformGroup (prior, parent, savedLinear, savedNonAxis) :: rest when bufferIsEmpty cmds ->
                 let combined = R.Matrix3x2.multiply matrix prior
-                scopes <- TransformGroup (combined, parent, savedLinear) :: rest
+                scopes <- TransformGroup (combined, parent, savedLinear, savedNonAxis) :: rest
                 currentLinear <- R.Matrix3x2.multiply combined savedLinear
+                nonAxisAlignedDepth <- savedNonAxis + (if combined.M12 <> 0.0 || combined.M21 <> 0.0 then 1 else 0)
             | _ ->
                 let savedLinear = currentLinear
+                let savedNonAxis = nonAxisAlignedDepth
                 currentLinear <- R.Matrix3x2.multiply matrix savedLinear
-                push (TransformGroup (matrix, cmds, savedLinear))
+                if matrix.M12 <> 0.0 || matrix.M21 <> 0.0 then
+                    nonAxisAlignedDepth <- savedNonAxis + 1
+                push (TransformGroup (matrix, cmds, savedLinear, savedNonAxis))
     let rec closeTransforms () =
         match scopes with
-        | TransformGroup (matrix, parent, savedLinear) :: rest ->
+        | TransformGroup (matrix, parent, savedLinear, savedNonAxis) :: rest ->
             if not (bufferIsEmpty cmds) then
                 if cmds.HasDynamic then
                     addDynamicNode parent (WrapGroup (matrix, finishBufferNodes cmds))
@@ -873,6 +911,7 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
                     parent.StaticBuf.Add(Rbt.Renderer.Cmd.Group(matrix, 1.0, resizeToList cmds.StaticBuf))
             cmds <- parent
             currentLinear <- savedLinear
+            nonAxisAlignedDepth <- savedNonAxis
             scopes <- rest
             closeTransforms ()
         | ScrollGroup (kind, parent) :: rest ->
@@ -911,7 +950,7 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
                         if isRect then None
                         else
                             match bounds with
-                            | Some (minX, minY, maxX, maxY) when not (hasNonAxisAlignedTransform rest) ->
+                            | Some (minX, minY, maxX, maxY) when nonAxisAlignedDepth = 0 ->
                                 let bx = floor minX - 1.0
                                 let by = floor minY - 1.0
                                 let bw = ceil maxX + 1.0 - bx
@@ -933,7 +972,7 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
                 if not mask.IsEmpty && not (bufferIsEmpty cmds) then
                     let boundsClip =
                         match bounds with
-                        | Some (minX, minY, maxX, maxY) when not (hasNonAxisAlignedTransform rest) ->
+                        | Some (minX, minY, maxX, maxY) when nonAxisAlignedDepth = 0 ->
                             let bx = floor minX - 1.0
                             let by = floor minY - 1.0
                             let bw = ceil maxX + 1.0 - bx
@@ -1353,7 +1392,17 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
                 [Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid c)]))
 
         | DrawTextShadowGlyphs(glyphIds, positions, face, fontSize, weight, _italic, offsetX, offsetY, blur, color) ->
-          match instanceGlyphPathWithInfo (Browser.FontCache.tryInstanceInfo face weight fontSize) fontSize glyphIds positions with
+          let varInfo =
+              if face = lastGlyphFace && weight = lastGlyphWeight && fontSize = lastGlyphSize then
+                  lastGlyphVarInfo
+              else
+                  let info = Browser.FontCache.tryInstanceInfo face weight fontSize
+                  lastGlyphFace <- face
+                  lastGlyphWeight <- weight
+                  lastGlyphSize <- fontSize
+                  lastGlyphVarInfo <- info
+                  info
+          match instanceGlyphPathWithInfo varInfo fontSize glyphIds positions with
           | Some path ->
             let c = applyOpacity state.Opacity (toColor color)
             emit (Rbt.Renderer.Cmd.Filtered(
@@ -1361,7 +1410,13 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
                 [Rbt.Renderer.Cmd.FillPath(path, R.Solid c, R.NonZero)]))
           | None ->
             // The glyph ids are the face's: drawn with it (it used to be the default face).
-            let font = Browser.FontCache.fontData face |> Option.defaultWith getFont
+            let font =
+                if face = lastFontFace then lastFontData
+                else
+                    let f = Browser.FontCache.fontData face |> Option.defaultWith getFont
+                    lastFontFace <- face
+                    lastFontData <- f
+                    f
             let c = applyOpacity state.Opacity (toColor color)
             let glyphs =
                 [| for i in 0 .. glyphIds.Length - 1 do
@@ -1391,7 +1446,7 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
                 let gw = min 256 (max 2 (int (ceil w)))
                 let gh = min 256 (max 2 (int (ceil h)))
                 let gStops = toGradientStops state.Opacity stops |> List.sortBy (fun s -> s.Offset) |> List.toArray
-                let pixels = Array.zeroCreate<uint32> (gw * gh)
+                let pixels = System.GC.AllocateUninitializedArray<uint32>(gw * gh)
                 let invRx = 1.0 / rx
                 let invRy = 1.0 / ry
                 let sampleEll (t: float) =
