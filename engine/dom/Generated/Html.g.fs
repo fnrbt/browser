@@ -10,7 +10,7 @@ let installCustomElementRegistry (realm: Binding.Realm) (ctx: VmDom.Context) =
     ctx |> ignore
     Binding.operation3 realm target "define" 2 (fun this argc a0 a1 a2 ->
         Binding.requireArgumentCount "CustomElementRegistry" "define" 2 argc
-        Reactions.scope (fun () -> Browser.DomImpl.CustomElementRegistry.define ctx (Binding.receiverOf "CustomElementRegistry" Browser.DomImpl.CustomElementRegistry.receiver this) (Binding.toDOMString a0) a1 a2)
+        Reactions.scope (fun () -> Browser.DomImpl.CustomElementRegistry.define (Types.world ()).Ctx (Binding.receiverOf "CustomElementRegistry" Browser.DomImpl.CustomElementRegistry.receiver this) (Binding.toDOMString a0) a1 a2)
         JsInterop.undefined ())
     Binding.operation1 realm target "get" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "CustomElementRegistry" "get" 1 argc
@@ -845,19 +845,19 @@ let installHTMLElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "HTMLElement" (Some "Element") 0 (None)
     ctx |> ignore
     Binding.attribute realm target "offsetParent"
-        (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLElement.get_offsetParent ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.HTMLElement.get_offsetParent (Types.world ()).Ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
         None
     Binding.attribute realm target "offsetTop"
-        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLElement.get_offsetTop ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLElement.get_offsetTop (Types.world ()).Ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
         None
     Binding.attribute realm target "offsetLeft"
-        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLElement.get_offsetLeft ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLElement.get_offsetLeft (Types.world ()).Ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
         None
     Binding.attribute realm target "offsetWidth"
-        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLElement.get_offsetWidth ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLElement.get_offsetWidth (Types.world ()).Ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
         None
     Binding.attribute realm target "offsetHeight"
-        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLElement.get_offsetHeight ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLElement.get_offsetHeight (Types.world ()).Ctx (Binding.receiver "HTMLElement" Browser.DomImpl.HTMLElement.is this)))
         None
     Binding.operation0 realm target "click" 0 (fun this argc ->
         argc |> ignore
@@ -1227,7 +1227,7 @@ let installHTMLButtonElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         None
     Binding.attribute realm target "formNoValidate"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLButtonElement.get_formNoValidate (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLButtonElement.set_formNoValidate ctx (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this) (JsInterop.toBoolean value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLButtonElement.set_formNoValidate (Types.world ()).Ctx (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this) (JsInterop.toBoolean value))))
     Binding.attribute realm target "willValidate"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLButtonElement.get_willValidate (Binding.receiver "HTMLButtonElement" Browser.DomImpl.HTMLButtonElement.is this)))
         None
@@ -1253,17 +1253,17 @@ let installHTMLDialogElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     ctx |> ignore
     Binding.attribute realm target "open"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLDialogElement.get_open (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.set_open ctx (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this) (JsInterop.toBoolean value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.set_open (Types.world ()).Ctx (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this) (JsInterop.toBoolean value))))
     Binding.attribute realm target "returnValue"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLDialogElement.get_returnValue (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this)))
         (Some (fun this value -> Browser.DomImpl.HTMLDialogElement.set_returnValue (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this) (Binding.toDOMString value)))
     Binding.operation0 realm target "show" 0 (fun this argc ->
         argc |> ignore
-        Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.show ctx (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this))
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.show (Types.world ()).Ctx (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this))
         JsInterop.undefined ())
     Binding.operation0 realm target "showModal" 0 (fun this argc ->
         argc |> ignore
-        Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.showModal ctx (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this))
+        Reactions.scope (fun () -> Browser.DomImpl.HTMLDialogElement.showModal (Types.world ()).Ctx (Binding.receiver "HTMLDialogElement" Browser.DomImpl.HTMLDialogElement.is this))
         JsInterop.undefined ())
     Binding.operation1 realm target "close" 0 (fun this argc a0 ->
         argc |> ignore
@@ -1279,34 +1279,34 @@ let installHTMLFormElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     ctx |> ignore
     Binding.attribute realm target "acceptCharset"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_acceptCharset (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_acceptCharset ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_acceptCharset (Types.world ()).Ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "action"
-        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_action ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_action ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toUSVString value))))
+        (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_action (Types.world ()).Ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_action (Types.world ()).Ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toUSVString value))))
     Binding.attribute realm target "autocomplete"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_autocomplete (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_autocomplete ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_autocomplete (Types.world ()).Ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "enctype"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_enctype (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_enctype ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_enctype (Types.world ()).Ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "encoding"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_encoding (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_encoding ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_encoding (Types.world ()).Ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "method"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_method (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_method ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_method (Types.world ()).Ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "name"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_name (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_name ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_name (Types.world ()).Ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "noValidate"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLFormElement.get_noValidate (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_noValidate ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (JsInterop.toBoolean value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_noValidate (Types.world ()).Ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (JsInterop.toBoolean value))))
     Binding.attribute realm target "target"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_target (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_target ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_target (Types.world ()).Ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "rel"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLFormElement.get_rel (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_rel ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLFormElement.set_rel (Types.world ()).Ctx (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "elements"
         (fun this -> Browser.DomImpl.HTMLFormElement.get_elements (Binding.receiver "HTMLFormElement" Browser.DomImpl.HTMLFormElement.is this))
         None
@@ -1401,7 +1401,7 @@ let installHTMLInputElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     ctx |> ignore
     Binding.attribute realm target "defaultChecked"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_defaultChecked (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_defaultChecked ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_defaultChecked (Types.world ()).Ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value))))
     Binding.attribute realm target "checked"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_checked (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
         (Some (fun this value -> Browser.DomImpl.HTMLInputElement.set_checked (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value)))
@@ -1413,22 +1413,22 @@ let installHTMLInputElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         (Some (fun this value -> Browser.DomImpl.HTMLInputElement.set_files (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) value))
     Binding.attribute realm target "formNoValidate"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_formNoValidate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_formNoValidate ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_formNoValidate (Types.world ()).Ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value))))
     Binding.attribute realm target "indeterminate"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_indeterminate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
         (Some (fun this value -> Browser.DomImpl.HTMLInputElement.set_indeterminate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (JsInterop.toBoolean value)))
     Binding.attribute realm target "maxLength"
         (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLInputElement.get_maxLength (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_maxLength ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toLong value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_maxLength (Types.world ()).Ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toLong value))))
     Binding.attribute realm target "minLength"
         (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLInputElement.get_minLength (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_minLength ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toLong value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_minLength (Types.world ()).Ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toLong value))))
     Binding.attribute realm target "defaultValue"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLInputElement.get_defaultValue (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_defaultValue ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_defaultValue (Types.world ()).Ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "value"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLInputElement.get_value (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_value ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toDOMStringLegacyNull value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLInputElement.set_value (Types.world ()).Ctx (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this) (Binding.toDOMStringLegacyNull value))))
     Binding.attribute realm target "willValidate"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLInputElement.get_willValidate (Binding.receiver "HTMLInputElement" Browser.DomImpl.HTMLInputElement.is this)))
         None
@@ -1457,19 +1457,19 @@ let installHTMLOptionElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         None
     Binding.attribute realm target "label"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLOptionElement.get_label (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_label ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_label (Types.world ()).Ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "defaultSelected"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLOptionElement.get_defaultSelected (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_defaultSelected ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (JsInterop.toBoolean value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_defaultSelected (Types.world ()).Ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (JsInterop.toBoolean value))))
     Binding.attribute realm target "selected"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.HTMLOptionElement.get_selected (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
         (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_selected (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (JsInterop.toBoolean value))))
     Binding.attribute realm target "value"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLOptionElement.get_value (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_value ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_value (Types.world ()).Ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "text"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLOptionElement.get_text (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_text ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLOptionElement.set_text (Types.world ()).Ctx (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "index"
         (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLOptionElement.get_index (Binding.receiver "HTMLOptionElement" Browser.DomImpl.HTMLOptionElement.is this)))
         None
@@ -1533,7 +1533,7 @@ let installHTMLSlotElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     ctx |> ignore
     Binding.attribute realm target "name"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLSlotElement.get_name (Binding.receiver "HTMLSlotElement" Browser.DomImpl.HTMLSlotElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLSlotElement.set_name ctx (Binding.receiver "HTMLSlotElement" Browser.DomImpl.HTMLSlotElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLSlotElement.set_name (Types.world ()).Ctx (Binding.receiver "HTMLSlotElement" Browser.DomImpl.HTMLSlotElement.is this) (Binding.toDOMString value))))
     Binding.operation1 realm target "assignedNodes" 0 (fun this argc a0 ->
         argc |> ignore
         Browser.DomImpl.HTMLSlotElement.assignedNodes (Binding.receiver "HTMLSlotElement" Browser.DomImpl.HTMLSlotElement.is this) a0)
@@ -1556,16 +1556,16 @@ let installHTMLTextAreaElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         None
     Binding.attribute realm target "maxLength"
         (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLTextAreaElement.get_maxLength (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLTextAreaElement.set_maxLength ctx (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toLong value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLTextAreaElement.set_maxLength (Types.world ()).Ctx (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toLong value))))
     Binding.attribute realm target "minLength"
         (fun this -> JsInterop.ofInt (Browser.DomImpl.HTMLTextAreaElement.get_minLength (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLTextAreaElement.set_minLength ctx (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toLong value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLTextAreaElement.set_minLength (Types.world ()).Ctx (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toLong value))))
     Binding.attribute realm target "type"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLTextAreaElement.get_type (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
         None
     Binding.attribute realm target "defaultValue"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLTextAreaElement.get_defaultValue (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLTextAreaElement.set_defaultValue ctx (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.HTMLTextAreaElement.set_defaultValue (Types.world ()).Ctx (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "value"
         (fun this -> JsInterop.ofString (Browser.DomImpl.HTMLTextAreaElement.get_value (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this)))
         (Some (fun this value -> Browser.DomImpl.HTMLTextAreaElement.set_value (Binding.receiver "HTMLTextAreaElement" Browser.DomImpl.HTMLTextAreaElement.is this) (Binding.toDOMStringLegacyNull value)))

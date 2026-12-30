@@ -287,7 +287,7 @@ function emitInterface(iface) {
     : `Binding.receiver ${fsString(name)} ${is} this`;
   const ceReactions = (m, expr) => hasExt(m, 'CEReactions') ? `Reactions.scope (fun () -> ${expr})` : expr;
   const call = (impl, fnName, args) =>
-    `Browser.DomImpl.${impl.mod}.${ident(fnName)} ${impl.ctx ? 'ctx ' : ''}${args.join(' ')}`;
+    `Browser.DomImpl.${impl.mod}.${ident(fnName)} ${impl.ctx ? '(Types.world ()).Ctx ' : ''}${args.join(' ')}`;
   const ctorImpl = impls.get(name) && impls.get(name).fns.get('construct');
   const dictionaryEvent = dictionaryEvents.has(name) && iface.ctors.length > 0;
   const ctor = (ctorImpl || dictionaryEvent) && iface.ctors[0];

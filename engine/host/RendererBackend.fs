@@ -440,6 +440,9 @@ let private instanceGlyphPathWithInfo (info: (float * (int -> R.PathSeg list)) o
                      yield Rbt.Renderer.Text.translatePathSeg gx gy scale seg ]
     | None -> None
 
+let private varGlyphCmdsScratch =
+    new System.Threading.ThreadLocal<ResizeArray<Rbt.Renderer.Cmd>>(fun () -> ResizeArray<Rbt.Renderer.Cmd>(64))
+
 let private tryEmitCachedVariableGlyphsWithInfo
     (face: int) (weight: int) (fontSize: float)
     (info: (float * (int -> R.PathSeg list)) option)
@@ -457,7 +460,8 @@ let private tryEmitCachedVariableGlyphsWithInfo
                 let ppemQ4 = int (round (fontSize * 4.0))
                 let scale = fontSize / upem
                 let colorKey = (uint32 color.A <<< 24) ||| (uint32 color.R <<< 16) ||| (uint32 color.G <<< 8) ||| uint32 color.B
-                let cmds = ResizeArray<Rbt.Renderer.Cmd>(glyphIds.Length)
+                let cmds = varGlyphCmdsScratch.Value
+                cmds.Clear()
                 let mutable allOk = true
                 let mutable i = 0
                 while allOk && i < glyphIds.Length do
@@ -499,8 +503,11 @@ let private tryEmitCachedVariableGlyphsWithInfo
                     i <- i + 1
                 if allOk then
                     for cmd in cmds do emit cmd
+                    cmds.Clear()
                     true
-                else false
+                else
+                    cmds.Clear()
+                    false
 
 let private getFont () =
     match loadedFont with
@@ -836,6 +843,12 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
             stateShared <- false
     let mutable cmds = newBuffer()
     let mutable scopes : CommandScope list = []
+    let mutable lastGlyphFace = -1
+    let mutable lastGlyphWeight = -1
+    let mutable lastGlyphSize = System.Double.NaN
+    let mutable lastGlyphVarInfo : (float * (int -> R.PathSeg list)) option = None
+    let mutable lastFontFace = -1
+    let mutable lastFontData = Unchecked.defaultof<_>
 
     // A clip opened inside a translated sticky box belongs to that transform,
     // not beside it. Conversely a viewBox transform inside an SVG viewport
@@ -1196,13 +1209,29 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
         | DrawOp.DrawGlyphs(glyphIds, positions, face, fontSize, weight, _italic, _fallback) ->
           let color = applyOpacity state.Opacity state.FillColor
           let m = currentLinearTransform scopes
-          let varInfo = Browser.FontCache.tryInstanceInfo face weight fontSize
+          let varInfo =
+              if face = lastGlyphFace && weight = lastGlyphWeight && fontSize = lastGlyphSize then
+                  lastGlyphVarInfo
+              else
+                  let info = Browser.FontCache.tryInstanceInfo face weight fontSize
+                  lastGlyphFace <- face
+                  lastGlyphWeight <- weight
+                  lastGlyphSize <- fontSize
+                  lastGlyphVarInfo <- info
+                  info
           // Blit moves a cached bitmap's origin but never scales its pixels.
           if zoom <> 1.0 || not (tryEmitCachedVariableGlyphsWithInfo face weight fontSize varInfo glyphIds positions color m emit) then
             match instanceGlyphPathWithInfo varInfo fontSize glyphIds positions with
             | Some path -> emit (Rbt.Renderer.Cmd.FillPath(path, R.Solid color, R.NonZero))
             | None ->
-              let font = Browser.FontCache.fontData face |> Option.defaultWith getFont
+              let font =
+                  if face = lastFontFace then
+                      lastFontData
+                  else
+                      let f = Browser.FontCache.fontData face |> Option.defaultWith getFont
+                      lastFontFace <- face
+                      lastFontData <- f
+                      f
               // Snap glyph baselines to the device pixel row under 1:1 axis-aligned transforms so
               // horizontal strokes (e.g. bold cap crossbars) do not split across fractional scanlines.
               let snapY =

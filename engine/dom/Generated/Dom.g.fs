@@ -42,23 +42,23 @@ let installDOMTokenList (realm: Binding.Realm) (ctx: VmDom.Context) =
         Binding.requireArgumentCount "DOMTokenList" "contains" 1 argc
         JsInterop.ofBoolean (Browser.DomImpl.DOMTokenList.contains (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this) (Binding.toDOMString a0)))
     Binding.operation realm target "add" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.DOMTokenList.add ctx (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this) (Binding.rest args 0 |> List.map (Binding.toDOMString)))
+        Reactions.scope (fun () -> Browser.DomImpl.DOMTokenList.add (Types.world ()).Ctx (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this) (Binding.rest args 0 |> List.map (Binding.toDOMString)))
         JsInterop.undefined ())
     Binding.operation realm target "remove" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.DOMTokenList.remove ctx (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this) (Binding.rest args 0 |> List.map (Binding.toDOMString)))
+        Reactions.scope (fun () -> Browser.DomImpl.DOMTokenList.remove (Types.world ()).Ctx (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this) (Binding.rest args 0 |> List.map (Binding.toDOMString)))
         JsInterop.undefined ())
     Binding.operation2 realm target "toggle" 1 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "DOMTokenList" "toggle" 1 argc
-        JsInterop.ofBoolean (Reactions.scope (fun () -> Browser.DomImpl.DOMTokenList.toggle ctx (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this) (Binding.toDOMString a0) (let v = a1 in if Binding.isUndefined v then None else Some (JsInterop.toBoolean v)))))
+        JsInterop.ofBoolean (Reactions.scope (fun () -> Browser.DomImpl.DOMTokenList.toggle (Types.world ()).Ctx (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this) (Binding.toDOMString a0) (let v = a1 in if Binding.isUndefined v then None else Some (JsInterop.toBoolean v)))))
     Binding.operation2 realm target "replace" 2 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "DOMTokenList" "replace" 2 argc
-        JsInterop.ofBoolean (Reactions.scope (fun () -> Browser.DomImpl.DOMTokenList.replace ctx (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this) (Binding.toDOMString a0) (Binding.toDOMString a1))))
+        JsInterop.ofBoolean (Reactions.scope (fun () -> Browser.DomImpl.DOMTokenList.replace (Types.world ()).Ctx (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this) (Binding.toDOMString a0) (Binding.toDOMString a1))))
     Binding.operation1 realm target "supports" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "DOMTokenList" "supports" 1 argc
         JsInterop.ofBoolean (Browser.DomImpl.DOMTokenList.supports (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this) (Binding.toDOMString a0)))
     Binding.attribute realm target "value"
         (fun this -> JsInterop.ofString (Browser.DomImpl.DOMTokenList.get_value (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.DOMTokenList.set_value ctx (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.DOMTokenList.set_value (Types.world ()).Ctx (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this) (Binding.toDOMString value))))
     Binding.operation0 realm target "toString" 0 (fun this argc ->
         argc |> ignore
         JsInterop.ofString (Browser.DomImpl.DOMTokenList.get_value (Binding.receiverOf "DOMTokenList" Browser.DomImpl.DOMTokenList.receiver this)))
@@ -229,16 +229,16 @@ let installNamedNodeMap (realm: Binding.Realm) (ctx: VmDom.Context) =
         Browser.DomImpl.NamedNodeMap.getNamedItemNS (Binding.receiverOf "NamedNodeMap" Browser.DomImpl.NamedNodeMap.receiver this) (Binding.toNullableString a0) (Binding.toDOMString a1))
     Binding.operation1 realm target "setNamedItem" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "NamedNodeMap" "setNamedItem" 1 argc
-        Reactions.scope (fun () -> Browser.DomImpl.NamedNodeMap.setNamedItem ctx (Binding.receiverOf "NamedNodeMap" Browser.DomImpl.NamedNodeMap.receiver this) a0))
+        Reactions.scope (fun () -> Browser.DomImpl.NamedNodeMap.setNamedItem (Types.world ()).Ctx (Binding.receiverOf "NamedNodeMap" Browser.DomImpl.NamedNodeMap.receiver this) a0))
     Binding.operation1 realm target "setNamedItemNS" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "NamedNodeMap" "setNamedItemNS" 1 argc
-        Reactions.scope (fun () -> Browser.DomImpl.NamedNodeMap.setNamedItemNS ctx (Binding.receiverOf "NamedNodeMap" Browser.DomImpl.NamedNodeMap.receiver this) a0))
+        Reactions.scope (fun () -> Browser.DomImpl.NamedNodeMap.setNamedItemNS (Types.world ()).Ctx (Binding.receiverOf "NamedNodeMap" Browser.DomImpl.NamedNodeMap.receiver this) a0))
     Binding.operation1 realm target "removeNamedItem" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "NamedNodeMap" "removeNamedItem" 1 argc
-        Reactions.scope (fun () -> Browser.DomImpl.NamedNodeMap.removeNamedItem ctx (Binding.receiverOf "NamedNodeMap" Browser.DomImpl.NamedNodeMap.receiver this) (Binding.toDOMString a0)))
+        Reactions.scope (fun () -> Browser.DomImpl.NamedNodeMap.removeNamedItem (Types.world ()).Ctx (Binding.receiverOf "NamedNodeMap" Browser.DomImpl.NamedNodeMap.receiver this) (Binding.toDOMString a0)))
     Binding.operation2 realm target "removeNamedItemNS" 2 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "NamedNodeMap" "removeNamedItemNS" 2 argc
-        Reactions.scope (fun () -> Browser.DomImpl.NamedNodeMap.removeNamedItemNS ctx (Binding.receiverOf "NamedNodeMap" Browser.DomImpl.NamedNodeMap.receiver this) (Binding.toNullableString a0) (Binding.toDOMString a1)))
+        Reactions.scope (fun () -> Browser.DomImpl.NamedNodeMap.removeNamedItemNS (Types.world ()).Ctx (Binding.receiverOf "NamedNodeMap" Browser.DomImpl.NamedNodeMap.receiver this) (Binding.toNullableString a0) (Binding.toDOMString a1)))
 
 let installNodeList (realm: Binding.Realm) (ctx: VmDom.Context) =
     let target = Binding.defineInterface realm "NodeList" None 0 (None)
@@ -321,7 +321,7 @@ let installNode (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> JsInterop.ofString (Browser.DomImpl.Node.get_nodeName (Binding.receiver "Node" Binding.anyNode this)))
         None
     Binding.attribute realm target "baseURI"
-        (fun this -> JsInterop.ofString (Browser.DomImpl.Node.get_baseURI ctx (Binding.receiver "Node" Binding.anyNode this)))
+        (fun this -> JsInterop.ofString (Browser.DomImpl.Node.get_baseURI (Types.world ()).Ctx (Binding.receiver "Node" Binding.anyNode this)))
         None
     Binding.attribute realm target "isConnected"
         (fun this -> JsInterop.ofBoolean (Browser.DomImpl.Node.get_isConnected (Binding.receiver "Node" Binding.anyNode this)))
@@ -358,17 +358,17 @@ let installNode (realm: Binding.Realm) (ctx: VmDom.Context) =
         None
     Binding.attribute realm target "nodeValue"
         (fun this -> Binding.ofStringOption (Browser.DomImpl.Node.get_nodeValue (Binding.receiver "Node" Binding.anyNode this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Node.set_nodeValue ctx (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Node.set_nodeValue (Types.world ()).Ctx (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableString value))))
     Binding.attribute realm target "textContent"
         (fun this -> Binding.ofStringOption (Browser.DomImpl.Node.get_textContent (Binding.receiver "Node" Binding.anyNode this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Node.set_textContent ctx (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Node.set_textContent (Types.world ()).Ctx (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableString value))))
     Binding.operation0 realm target "normalize" 0 (fun this argc ->
         argc |> ignore
-        Reactions.scope (fun () -> Browser.DomImpl.Node.normalize ctx (Binding.receiver "Node" Binding.anyNode this))
+        Reactions.scope (fun () -> Browser.DomImpl.Node.normalize (Types.world ()).Ctx (Binding.receiver "Node" Binding.anyNode this))
         JsInterop.undefined ())
     Binding.operation1 realm target "cloneNode" 0 (fun this argc a0 ->
         argc |> ignore
-        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Node.cloneNode ctx (Binding.receiver "Node" Binding.anyNode this) (let v = a0 in if Binding.isUndefined v then false else (JsInterop.toBoolean v)))))
+        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Node.cloneNode (Types.world ()).Ctx (Binding.receiver "Node" Binding.anyNode this) (let v = a0 in if Binding.isUndefined v then false else (JsInterop.toBoolean v)))))
     Binding.operation1 realm target "isEqualNode" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Node" "isEqualNode" 1 argc
         JsInterop.ofBoolean (Browser.DomImpl.Node.isEqualNode (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableNode "Node" Binding.anyNode a0)))
@@ -398,13 +398,13 @@ let installNode (realm: Binding.Realm) (ctx: VmDom.Context) =
         JsInterop.ofBoolean (Browser.DomImpl.Node.isDefaultNamespace (Binding.receiver "Node" Binding.anyNode this) (Binding.toNullableString a0)))
     Binding.operation2 realm target "insertBefore" 2 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "Node" "insertBefore" 2 argc
-        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Node.insertBefore ctx (Binding.receiver "Node" Binding.anyNode this) (Binding.toNode "Node" Binding.anyNode a0) (Binding.toNullableNode "Node" Binding.anyNode a1))))
+        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Node.insertBefore (Types.world ()).Ctx (Binding.receiver "Node" Binding.anyNode this) (Binding.toNode "Node" Binding.anyNode a0) (Binding.toNullableNode "Node" Binding.anyNode a1))))
     Binding.operation1 realm target "appendChild" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Node" "appendChild" 1 argc
-        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Node.appendChild ctx (Binding.receiver "Node" Binding.anyNode this) (Binding.toNode "Node" Binding.anyNode a0))))
+        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Node.appendChild (Types.world ()).Ctx (Binding.receiver "Node" Binding.anyNode this) (Binding.toNode "Node" Binding.anyNode a0))))
     Binding.operation2 realm target "replaceChild" 2 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "Node" "replaceChild" 2 argc
-        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Node.replaceChild ctx (Binding.receiver "Node" Binding.anyNode this) (Binding.toNode "Node" Binding.anyNode a0) (Binding.toNode "Node" Binding.anyNode a1))))
+        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Node.replaceChild (Types.world ()).Ctx (Binding.receiver "Node" Binding.anyNode this) (Binding.toNode "Node" Binding.anyNode a0) (Binding.toNode "Node" Binding.anyNode a1))))
     Binding.operation1 realm target "removeChild" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Node" "removeChild" 1 argc
         Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Node.removeChild (Binding.receiver "Node" Binding.anyNode this) (Binding.toNode "Node" Binding.anyNode a0))))
@@ -436,7 +436,7 @@ let installAttr (realm: Binding.Realm) (ctx: VmDom.Context) =
         None
     Binding.attribute realm target "value"
         (fun this -> JsInterop.ofString (Browser.DomImpl.Attr.get_value (Binding.receiverOf "Attr" Browser.DomImpl.Attr.receiver this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Attr.set_value ctx (Binding.receiverOf "Attr" Browser.DomImpl.Attr.receiver this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Attr.set_value (Types.world ()).Ctx (Binding.receiverOf "Attr" Browser.DomImpl.Attr.receiver this) (Binding.toDOMString value))))
     Binding.attribute realm target "ownerElement"
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.Attr.get_ownerElement (Binding.receiverOf "Attr" Browser.DomImpl.Attr.receiver this)))
         None
@@ -449,7 +449,7 @@ let installCharacterData (realm: Binding.Realm) (ctx: VmDom.Context) =
     ctx |> ignore
     Binding.attribute realm target "data"
         (fun this -> JsInterop.ofString (Browser.DomImpl.CharacterData.get_data (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this)))
-        (Some (fun this value -> Browser.DomImpl.CharacterData.set_data ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toDOMStringLegacyNull value)))
+        (Some (fun this value -> Browser.DomImpl.CharacterData.set_data (Types.world ()).Ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toDOMStringLegacyNull value)))
     Binding.attribute realm target "length"
         (fun this -> Binding.ofInt64 (Browser.DomImpl.CharacterData.get_length (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this)))
         None
@@ -458,19 +458,19 @@ let installCharacterData (realm: Binding.Realm) (ctx: VmDom.Context) =
         JsInterop.ofString (Browser.DomImpl.CharacterData.substringData (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong a0) (Binding.toUnsignedLong a1)))
     Binding.operation1 realm target "appendData" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "CharacterData" "appendData" 1 argc
-        Browser.DomImpl.CharacterData.appendData ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toDOMString a0)
+        Browser.DomImpl.CharacterData.appendData (Types.world ()).Ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toDOMString a0)
         JsInterop.undefined ())
     Binding.operation2 realm target "insertData" 2 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "CharacterData" "insertData" 2 argc
-        Browser.DomImpl.CharacterData.insertData ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong a0) (Binding.toDOMString a1)
+        Browser.DomImpl.CharacterData.insertData (Types.world ()).Ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong a0) (Binding.toDOMString a1)
         JsInterop.undefined ())
     Binding.operation2 realm target "deleteData" 2 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "CharacterData" "deleteData" 2 argc
-        Browser.DomImpl.CharacterData.deleteData ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong a0) (Binding.toUnsignedLong a1)
+        Browser.DomImpl.CharacterData.deleteData (Types.world ()).Ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong a0) (Binding.toUnsignedLong a1)
         JsInterop.undefined ())
     Binding.operation3 realm target "replaceData" 3 (fun this argc a0 a1 a2 ->
         Binding.requireArgumentCount "CharacterData" "replaceData" 3 argc
-        Browser.DomImpl.CharacterData.replaceData ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong a0) (Binding.toUnsignedLong a1) (Binding.toDOMString a2)
+        Browser.DomImpl.CharacterData.replaceData (Types.world ()).Ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.toUnsignedLong a0) (Binding.toUnsignedLong a1) (Binding.toDOMString a2)
         JsInterop.undefined ())
     Binding.attribute realm target "previousElementSibling"
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.NonDocumentTypeChildNode.get_previousElementSibling (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this)))
@@ -479,13 +479,13 @@ let installCharacterData (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.NonDocumentTypeChildNode.get_nextElementSibling (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this)))
         None
     Binding.operation realm target "before" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.before ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.before (Types.world ()).Ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation realm target "after" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.after ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.after (Types.world ()).Ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation realm target "replaceWith" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.replaceWith ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.replaceWith (Types.world ()).Ctx (Binding.receiver "CharacterData" Browser.DomImpl.CharacterData.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation0 realm target "remove" 0 (fun this argc ->
         argc |> ignore
@@ -512,22 +512,22 @@ let installDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
         Browser.DomImpl.Document.getElementsByClassName (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toDOMString a0))
     Binding.operation2 realm target "createElement" 1 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "Document" "createElement" 1 argc
-        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Document.createElement ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toDOMString a0) a1)))
+        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Document.createElement (Types.world ()).Ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toDOMString a0) a1)))
     Binding.operation3 realm target "createElementNS" 2 (fun this argc a0 a1 a2 ->
         Binding.requireArgumentCount "Document" "createElementNS" 2 argc
-        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Document.createElementNS ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toNullableString a0) (Binding.toDOMString a1) a2)))
+        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Document.createElementNS (Types.world ()).Ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toNullableString a0) (Binding.toDOMString a1) a2)))
     Binding.operation0 realm target "createDocumentFragment" 0 (fun this argc ->
         argc |> ignore
-        Binding.ofNode (Browser.DomImpl.Document.createDocumentFragment ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
+        Binding.ofNode (Browser.DomImpl.Document.createDocumentFragment (Types.world ()).Ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
     Binding.operation1 realm target "createTextNode" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Document" "createTextNode" 1 argc
-        Binding.ofNode (Browser.DomImpl.Document.createTextNode ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toDOMString a0)))
+        Binding.ofNode (Browser.DomImpl.Document.createTextNode (Types.world ()).Ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toDOMString a0)))
     Binding.operation1 realm target "createComment" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Document" "createComment" 1 argc
-        Binding.ofNode (Browser.DomImpl.Document.createComment ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toDOMString a0)))
+        Binding.ofNode (Browser.DomImpl.Document.createComment (Types.world ()).Ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toDOMString a0)))
     Binding.operation2 realm target "importNode" 1 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "Document" "importNode" 1 argc
-        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Document.importNode ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toNode "Node" Binding.anyNode a0) a1)))
+        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Document.importNode (Types.world ()).Ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toNode "Node" Binding.anyNode a0) a1)))
     Binding.operation1 realm target "adoptNode" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Document" "adoptNode" 1 argc
         Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Document.adoptNode (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toNode "Node" Binding.anyNode a0))))
@@ -547,11 +547,11 @@ let installDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> ignore (Binding.receiver "Document" Browser.DomImpl.Document.is this); Events.getHandler this "fullscreenerror")
         (Some (fun this value -> ignore (Binding.receiver "Document" Browser.DomImpl.Document.is this); Events.setHandler this "fullscreenerror" value))
     Binding.attribute realm target "cookie"
-        (fun this -> JsInterop.ofString (Browser.DomImpl.Document.get_cookie ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
-        (Some (fun this value -> Browser.DomImpl.Document.set_cookie ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toUSVString value)))
+        (fun this -> JsInterop.ofString (Browser.DomImpl.Document.get_cookie (Types.world ()).Ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
+        (Some (fun this value -> Browser.DomImpl.Document.set_cookie (Types.world ()).Ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toUSVString value)))
     Binding.attribute realm target "body"
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.Document.get_body (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Document.set_body ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toNullableNode "HTMLElement" Browser.DomImpl.HTMLElement.is value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Document.set_body (Types.world ()).Ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toNullableNode "HTMLElement" Browser.DomImpl.HTMLElement.is value))))
     Binding.attribute realm target "head"
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.Document.get_head (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
         None
@@ -574,7 +574,7 @@ let installDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
         Binding.requireArgumentCount "Document" "getElementById" 1 argc
         Binding.ofNodeOption (Browser.DomImpl.NonElementParentNode.getElementById (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.toDOMString a0)))
     Binding.attribute realm target "activeElement"
-        (fun this -> Binding.ofNodeOption (Browser.DomImpl.Document.get_activeElement ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
+        (fun this -> Binding.ofNodeOption (Browser.DomImpl.Document.get_activeElement (Types.world ()).Ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
         None
     Binding.attribute realm target "children"
         (fun this -> Browser.DomImpl.ParentNode.get_children (Binding.receiver "Document" Browser.DomImpl.Document.is this))
@@ -589,13 +589,13 @@ let installDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> Binding.ofInt64 (Browser.DomImpl.ParentNode.get_childElementCount (Binding.receiver "Document" Browser.DomImpl.Document.is this)))
         None
     Binding.operation realm target "prepend" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.prepend ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.prepend (Types.world ()).Ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation realm target "append" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.append ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.append (Types.world ()).Ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation realm target "replaceChildren" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.replaceChildren ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.replaceChildren (Types.world ()).Ctx (Binding.receiver "Document" Browser.DomImpl.Document.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation1 realm target "querySelector" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Document" "querySelector" 1 argc
@@ -896,7 +896,7 @@ let installDocument (realm: Binding.Realm) (ctx: VmDom.Context) =
         (Some (fun this value -> ignore (Binding.receiver "Document" Browser.DomImpl.Document.is this); Events.setHandler this "selectionchange" value))
 
 let installDocumentFragment (realm: Binding.Realm) (ctx: VmDom.Context) =
-    let target = Binding.defineInterface realm "DocumentFragment" (Some "Node") 0 (Some (fun this args -> Binding.constructed realm this (Binding.ofNode (Browser.DomImpl.DocumentFragment.construct ctx ()))))
+    let target = Binding.defineInterface realm "DocumentFragment" (Some "Node") 0 (Some (fun this args -> Binding.constructed realm this (Binding.ofNode (Browser.DomImpl.DocumentFragment.construct (Types.world ()).Ctx ()))))
     ctx |> ignore
     Binding.operation1 realm target "getElementById" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "DocumentFragment" "getElementById" 1 argc
@@ -914,13 +914,13 @@ let installDocumentFragment (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> Binding.ofInt64 (Browser.DomImpl.ParentNode.get_childElementCount (Binding.receiver "DocumentFragment" Browser.DomImpl.DocumentFragment.is this)))
         None
     Binding.operation realm target "prepend" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.prepend ctx (Binding.receiver "DocumentFragment" Browser.DomImpl.DocumentFragment.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.prepend (Types.world ()).Ctx (Binding.receiver "DocumentFragment" Browser.DomImpl.DocumentFragment.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation realm target "append" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.append ctx (Binding.receiver "DocumentFragment" Browser.DomImpl.DocumentFragment.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.append (Types.world ()).Ctx (Binding.receiver "DocumentFragment" Browser.DomImpl.DocumentFragment.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation realm target "replaceChildren" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.replaceChildren ctx (Binding.receiver "DocumentFragment" Browser.DomImpl.DocumentFragment.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.replaceChildren (Types.world ()).Ctx (Binding.receiver "DocumentFragment" Browser.DomImpl.DocumentFragment.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation1 realm target "querySelector" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "DocumentFragment" "querySelector" 1 argc
@@ -942,13 +942,13 @@ let installDocumentType (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> JsInterop.ofString (Browser.DomImpl.DocumentType.get_systemId (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this)))
         None
     Binding.operation realm target "before" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.before ctx (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.before (Types.world ()).Ctx (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation realm target "after" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.after ctx (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.after (Types.world ()).Ctx (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation realm target "replaceWith" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.replaceWith ctx (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.replaceWith (Types.world ()).Ctx (Binding.receiver "DocumentType" Browser.DomImpl.DocumentType.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation0 realm target "remove" 0 (fun this argc ->
         argc |> ignore
@@ -960,36 +960,36 @@ let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
     ctx |> ignore
     Binding.operation1 realm target "scrollIntoView" 0 (fun this argc a0 ->
         argc |> ignore
-        Browser.DomImpl.Element.scrollIntoView ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) a0)
+        Browser.DomImpl.Element.scrollIntoView (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) a0)
     Binding.operation realm target "scroll" 0 (fun this args ->
-        Browser.DomImpl.Element.scroll ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) args)
+        Browser.DomImpl.Element.scroll (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) args)
     Binding.operation realm target "scrollTo" 0 (fun this args ->
-        Browser.DomImpl.Element.scrollTo ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) args)
+        Browser.DomImpl.Element.scrollTo (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) args)
     Binding.operation realm target "scrollBy" 0 (fun this args ->
-        Browser.DomImpl.Element.scrollBy ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) args)
+        Browser.DomImpl.Element.scrollBy (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) args)
     Binding.attribute realm target "scrollTop"
-        (fun this -> JsInterop.ofNumber (Browser.DomImpl.Element.get_scrollTop ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
-        (Some (fun this value -> Browser.DomImpl.Element.set_scrollTop ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (JsInterop.toNumber value)))
+        (fun this -> JsInterop.ofNumber (Browser.DomImpl.Element.get_scrollTop (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        (Some (fun this value -> Browser.DomImpl.Element.set_scrollTop (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (JsInterop.toNumber value)))
     Binding.attribute realm target "scrollLeft"
-        (fun this -> JsInterop.ofNumber (Browser.DomImpl.Element.get_scrollLeft ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
-        (Some (fun this value -> Browser.DomImpl.Element.set_scrollLeft ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (JsInterop.toNumber value)))
+        (fun this -> JsInterop.ofNumber (Browser.DomImpl.Element.get_scrollLeft (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        (Some (fun this value -> Browser.DomImpl.Element.set_scrollLeft (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (JsInterop.toNumber value)))
     Binding.attribute realm target "scrollWidth"
-        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_scrollWidth ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_scrollWidth (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
         None
     Binding.attribute realm target "scrollHeight"
-        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_scrollHeight ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_scrollHeight (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
         None
     Binding.attribute realm target "clientTop"
-        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_clientTop ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_clientTop (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
         None
     Binding.attribute realm target "clientLeft"
-        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_clientLeft ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_clientLeft (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
         None
     Binding.attribute realm target "clientWidth"
-        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_clientWidth ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_clientWidth (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
         None
     Binding.attribute realm target "clientHeight"
-        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_clientHeight ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
+        (fun this -> JsInterop.ofInt (Browser.DomImpl.Element.get_clientHeight (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
         None
     Binding.attribute realm target "namespaceURI"
         (fun this -> Binding.ofStringOption (Browser.DomImpl.Element.get_namespaceURI (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
@@ -1005,10 +1005,10 @@ let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         None
     Binding.attribute realm target "id"
         (fun this -> JsInterop.ofString (Browser.DomImpl.Element.get_id (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Element.set_id ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Element.set_id (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "className"
         (fun this -> JsInterop.ofString (Browser.DomImpl.Element.get_className (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Element.set_className ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString value))))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Element.set_className (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString value))))
     Binding.attribute realm target "classList"
         (fun this -> Browser.DomImpl.Element.get_classList (Binding.receiver "Element" Browser.DomImpl.Element.is this))
         None
@@ -1029,23 +1029,23 @@ let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         Binding.ofStringOption (Browser.DomImpl.Element.getAttributeNS (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toNullableString a0) (Binding.toDOMString a1)))
     Binding.operation2 realm target "setAttribute" 2 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "Element" "setAttribute" 2 argc
-        Reactions.scope (fun () -> Browser.DomImpl.Element.setAttribute ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) a1)
+        Reactions.scope (fun () -> Browser.DomImpl.Element.setAttribute (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) a1)
         JsInterop.undefined ())
     Binding.operation3 realm target "setAttributeNS" 3 (fun this argc a0 a1 a2 ->
         Binding.requireArgumentCount "Element" "setAttributeNS" 3 argc
-        Reactions.scope (fun () -> Browser.DomImpl.Element.setAttributeNS ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toNullableString a0) (Binding.toDOMString a1) a2)
+        Reactions.scope (fun () -> Browser.DomImpl.Element.setAttributeNS (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toNullableString a0) (Binding.toDOMString a1) a2)
         JsInterop.undefined ())
     Binding.operation1 realm target "removeAttribute" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Element" "removeAttribute" 1 argc
-        Reactions.scope (fun () -> Browser.DomImpl.Element.removeAttribute ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0))
+        Reactions.scope (fun () -> Browser.DomImpl.Element.removeAttribute (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0))
         JsInterop.undefined ())
     Binding.operation2 realm target "removeAttributeNS" 2 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "Element" "removeAttributeNS" 2 argc
-        Reactions.scope (fun () -> Browser.DomImpl.Element.removeAttributeNS ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toNullableString a0) (Binding.toDOMString a1))
+        Reactions.scope (fun () -> Browser.DomImpl.Element.removeAttributeNS (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toNullableString a0) (Binding.toDOMString a1))
         JsInterop.undefined ())
     Binding.operation2 realm target "toggleAttribute" 1 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "Element" "toggleAttribute" 1 argc
-        JsInterop.ofBoolean (Reactions.scope (fun () -> Browser.DomImpl.Element.toggleAttribute ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) (let v = a1 in if Binding.isUndefined v then None else Some (JsInterop.toBoolean v)))))
+        JsInterop.ofBoolean (Reactions.scope (fun () -> Browser.DomImpl.Element.toggleAttribute (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) (let v = a1 in if Binding.isUndefined v then None else Some (JsInterop.toBoolean v)))))
     Binding.operation1 realm target "hasAttribute" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Element" "hasAttribute" 1 argc
         JsInterop.ofBoolean (Browser.DomImpl.Element.hasAttribute (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0)))
@@ -1060,13 +1060,13 @@ let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         Browser.DomImpl.Element.getAttributeNodeNS (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toNullableString a0) (Binding.toDOMString a1))
     Binding.operation1 realm target "setAttributeNode" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Element" "setAttributeNode" 1 argc
-        Reactions.scope (fun () -> Browser.DomImpl.Element.setAttributeNode ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) a0))
+        Reactions.scope (fun () -> Browser.DomImpl.Element.setAttributeNode (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) a0))
     Binding.operation1 realm target "setAttributeNodeNS" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Element" "setAttributeNodeNS" 1 argc
-        Reactions.scope (fun () -> Browser.DomImpl.Element.setAttributeNodeNS ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) a0))
+        Reactions.scope (fun () -> Browser.DomImpl.Element.setAttributeNodeNS (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) a0))
     Binding.operation1 realm target "removeAttributeNode" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Element" "removeAttributeNode" 1 argc
-        Reactions.scope (fun () -> Browser.DomImpl.Element.removeAttributeNode ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) a0))
+        Reactions.scope (fun () -> Browser.DomImpl.Element.removeAttributeNode (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) a0))
     Binding.operation1 realm target "closest" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Element" "closest" 1 argc
         Binding.ofNodeOption (Browser.DomImpl.Element.closest (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0)))
@@ -1087,10 +1087,10 @@ let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         Browser.DomImpl.Element.getElementsByClassName (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0))
     Binding.operation2 realm target "insertAdjacentElement" 2 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "Element" "insertAdjacentElement" 2 argc
-        Binding.ofNodeOption (Reactions.scope (fun () -> Browser.DomImpl.Element.insertAdjacentElement ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) (Binding.toNode "Element" Browser.DomImpl.Element.is a1))))
+        Binding.ofNodeOption (Reactions.scope (fun () -> Browser.DomImpl.Element.insertAdjacentElement (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) (Binding.toNode "Element" Browser.DomImpl.Element.is a1))))
     Binding.operation2 realm target "insertAdjacentText" 2 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "Element" "insertAdjacentText" 2 argc
-        Browser.DomImpl.Element.insertAdjacentText ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) (Binding.toDOMString a1)
+        Browser.DomImpl.Element.insertAdjacentText (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) (Binding.toDOMString a1)
         JsInterop.undefined ())
     Binding.attribute realm target "onfullscreenchange"
         (fun this -> ignore (Binding.receiver "Element" Browser.DomImpl.Element.is this); Events.getHandler this "fullscreenchange")
@@ -1100,13 +1100,13 @@ let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         (Some (fun this value -> ignore (Binding.receiver "Element" Browser.DomImpl.Element.is this); Events.setHandler this "fullscreenerror" value))
     Binding.attribute realm target "innerHTML"
         (fun this -> Browser.DomImpl.Element.get_innerHTML (Binding.receiver "Element" Browser.DomImpl.Element.is this))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Element.set_innerHTML ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) value)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Element.set_innerHTML (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) value)))
     Binding.attribute realm target "outerHTML"
         (fun this -> Browser.DomImpl.Element.get_outerHTML (Binding.receiver "Element" Browser.DomImpl.Element.is this))
-        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Element.set_outerHTML ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) value)))
+        (Some (fun this value -> Reactions.scope (fun () -> Browser.DomImpl.Element.set_outerHTML (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) value)))
     Binding.operation2 realm target "insertAdjacentHTML" 2 (fun this argc a0 a1 ->
         Binding.requireArgumentCount "Element" "insertAdjacentHTML" 2 argc
-        Reactions.scope (fun () -> Browser.DomImpl.Element.insertAdjacentHTML ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) a1)
+        Reactions.scope (fun () -> Browser.DomImpl.Element.insertAdjacentHTML (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.toDOMString a0) a1)
         JsInterop.undefined ())
     Binding.attribute realm target "children"
         (fun this -> Browser.DomImpl.ParentNode.get_children (Binding.receiver "Element" Browser.DomImpl.Element.is this))
@@ -1121,13 +1121,13 @@ let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> Binding.ofInt64 (Browser.DomImpl.ParentNode.get_childElementCount (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
         None
     Binding.operation realm target "prepend" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.prepend ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.prepend (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation realm target "append" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.append ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.append (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation realm target "replaceChildren" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.replaceChildren ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ParentNode.replaceChildren (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation1 realm target "querySelector" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Element" "querySelector" 1 argc
@@ -1142,13 +1142,13 @@ let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         (fun this -> Binding.ofNodeOption (Browser.DomImpl.NonDocumentTypeChildNode.get_nextElementSibling (Binding.receiver "Element" Browser.DomImpl.Element.is this)))
         None
     Binding.operation realm target "before" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.before ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.before (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation realm target "after" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.after ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.after (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation realm target "replaceWith" 0 (fun this args ->
-        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.replaceWith ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.rest args 0))
+        Reactions.scope (fun () -> Browser.DomImpl.ChildNode.replaceWith (Types.world ()).Ctx (Binding.receiver "Element" Browser.DomImpl.Element.is this) (Binding.rest args 0))
         JsInterop.undefined ())
     Binding.operation0 realm target "remove" 0 (fun this argc ->
         argc |> ignore
@@ -1159,7 +1159,7 @@ let installElement (realm: Binding.Realm) (ctx: VmDom.Context) =
         None
 
 let installRange (realm: Binding.Realm) (ctx: VmDom.Context) =
-    let target = Binding.defineInterface realm "Range" (Some "NodeRange") 0 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.Range.construct ctx ()))))
+    let target = Binding.defineInterface realm "Range" (Some "NodeRange") 0 (Some (fun this args -> Binding.constructed realm this (JsInterop.ofShared (Browser.DomImpl.Range.construct (Types.world ()).Ctx ()))))
     ctx |> ignore
     Binding.attribute realm target "commonAncestorContainer"
         (fun this -> Binding.ofNode (Browser.DomImpl.Range.get_commonAncestorContainer (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this)))
@@ -1209,21 +1209,21 @@ let installRange (realm: Binding.Realm) (ctx: VmDom.Context) =
         JsInterop.ofInt (Browser.DomImpl.Range.compareBoundaryPoints (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toUnsignedShort a0) a1))
     Binding.operation0 realm target "deleteContents" 0 (fun this argc ->
         argc |> ignore
-        Reactions.scope (fun () -> Browser.DomImpl.Range.deleteContents ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this))
+        Reactions.scope (fun () -> Browser.DomImpl.Range.deleteContents (Types.world ()).Ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this))
         JsInterop.undefined ())
     Binding.operation0 realm target "extractContents" 0 (fun this argc ->
         argc |> ignore
-        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Range.extractContents ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this))))
+        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Range.extractContents (Types.world ()).Ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this))))
     Binding.operation0 realm target "cloneContents" 0 (fun this argc ->
         argc |> ignore
-        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Range.cloneContents ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this))))
+        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Range.cloneContents (Types.world ()).Ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this))))
     Binding.operation1 realm target "insertNode" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Range" "insertNode" 1 argc
-        Reactions.scope (fun () -> Browser.DomImpl.Range.insertNode ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0))
+        Reactions.scope (fun () -> Browser.DomImpl.Range.insertNode (Types.world ()).Ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0))
         JsInterop.undefined ())
     Binding.operation1 realm target "surroundContents" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Range" "surroundContents" 1 argc
-        Reactions.scope (fun () -> Browser.DomImpl.Range.surroundContents ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0))
+        Reactions.scope (fun () -> Browser.DomImpl.Range.surroundContents (Types.world ()).Ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) (Binding.toNode "Node" Binding.anyNode a0))
         JsInterop.undefined ())
     Binding.operation0 realm target "cloneRange" 0 (fun this argc ->
         argc |> ignore
@@ -1246,18 +1246,18 @@ let installRange (realm: Binding.Realm) (ctx: VmDom.Context) =
         JsInterop.ofString (Browser.DomImpl.Range.toString (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this)))
     Binding.operation1 realm target "createContextualFragment" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Range" "createContextualFragment" 1 argc
-        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Range.createContextualFragment ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) a0)))
+        Binding.ofNode (Reactions.scope (fun () -> Browser.DomImpl.Range.createContextualFragment (Types.world ()).Ctx (Binding.receiverOf "Range" Browser.DomImpl.Range.receiver this) a0)))
 
 let installComment (realm: Binding.Realm) (ctx: VmDom.Context) =
-    let target = Binding.defineInterface realm "Comment" (Some "CharacterData") 0 (Some (fun this args -> Binding.constructed realm this (Binding.ofNode (Browser.DomImpl.Comment.construct ctx (let v = (Binding.arg args 0) in if Binding.isUndefined v then "" else (Binding.toDOMString v))))))
+    let target = Binding.defineInterface realm "Comment" (Some "CharacterData") 0 (Some (fun this args -> Binding.constructed realm this (Binding.ofNode (Browser.DomImpl.Comment.construct (Types.world ()).Ctx (let v = (Binding.arg args 0) in if Binding.isUndefined v then "" else (Binding.toDOMString v))))))
     ctx |> ignore
 
 let installText (realm: Binding.Realm) (ctx: VmDom.Context) =
-    let target = Binding.defineInterface realm "Text" (Some "CharacterData") 0 (Some (fun this args -> Binding.constructed realm this (Binding.ofNode (Browser.DomImpl.Text.construct ctx (let v = (Binding.arg args 0) in if Binding.isUndefined v then "" else (Binding.toDOMString v))))))
+    let target = Binding.defineInterface realm "Text" (Some "CharacterData") 0 (Some (fun this args -> Binding.constructed realm this (Binding.ofNode (Browser.DomImpl.Text.construct (Types.world ()).Ctx (let v = (Binding.arg args 0) in if Binding.isUndefined v then "" else (Binding.toDOMString v))))))
     ctx |> ignore
     Binding.operation1 realm target "splitText" 1 (fun this argc a0 ->
         Binding.requireArgumentCount "Text" "splitText" 1 argc
-        Binding.ofNode (Browser.DomImpl.Text.splitText ctx (Binding.receiver "Text" Browser.DomImpl.Text.is this) (Binding.toUnsignedLong a0)))
+        Binding.ofNode (Browser.DomImpl.Text.splitText (Types.world ()).Ctx (Binding.receiver "Text" Browser.DomImpl.Text.is this) (Binding.toUnsignedLong a0)))
     Binding.attribute realm target "wholeText"
         (fun this -> JsInterop.ofString (Browser.DomImpl.Text.get_wholeText (Binding.receiver "Text" Browser.DomImpl.Text.is this)))
         None

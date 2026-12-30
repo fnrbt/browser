@@ -1608,7 +1608,11 @@ module private DocumentJs =
     let finishInstall doc navigationType =
         let ctx = context doc
         VmDom.finishInstall ctx (table doc)
-        Browser.DomBindings.Install.install ctx navigationType
+        let prebaked = Browser.DomBindings.Types.hasWorld ()
+        if prebaked then
+            Browser.DomBindings.Install.attachDocument ctx navigationType
+        else
+            Browser.DomBindings.Install.install ctx navigationType
         let attributeChanged = ctx.Factory.hooks.attributeChanged
         ctx.Factory.hooks.attributeChanged <- Some (fun node name value ->
             if name = "loop" && node.mediaResource <> 0 then ctx.MediaLoop node value.IsSome
@@ -1616,8 +1620,9 @@ module private DocumentJs =
             | Some changed -> changed node name value
             | None -> ())
         let world = Browser.DomBindings.Types.world ()
-        Crypto.install world.Realm
-        Compression.install world.Realm
+        if not prebaked then
+            Crypto.install world.Realm
+            Compression.install world.Realm
         Browser.DomBindings.DedicatedWorker.install world.Realm doc.Url
             (fun () -> VmDocument.documentBaseUrl doc) (fun write read -> DocumentRuntime.query write read)
         Browser.DomBindings.FontLoading.install world.Realm doc
@@ -2211,7 +2216,7 @@ module private DocumentJs =
 /// Single snapshot entry for all document and oracle requests. The compiler supplies one iteration.
 let documentMain (iterations: int) : int64 =
     let dispatchDocument operation (input: Browser.VmWire.Reader) =
-        DocumentRuntime.mark 7
+        if operation <> 9 then DocumentRuntime.mark 7
         let mutable builder = Native.hostBuilderBegin ()
         if builder <= 0 then failwith "VM output buffer unavailable"
         let initialOutput, initialFlush =
@@ -2375,6 +2380,12 @@ let documentMain (iterations: int) : int64 =
                 | Some doc ->
                     output.Byte 0
                     Browser.VmWire.writeString output doc.Url
+            | 9 ->
+                Browser.DomBindings.Install.prebake ()
+                let world = Browser.DomBindings.Types.world ()
+                Crypto.install world.Realm
+                Compression.install world.Realm
+                output.Byte 0
             | _ -> failwith "Unknown VM document request"
         with ex ->
             Native.hostBuilderAbort builder |> ignore

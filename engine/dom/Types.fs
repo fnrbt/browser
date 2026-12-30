@@ -333,7 +333,8 @@ type NodeState = {
 
 /// One world's DOM binding state.
 type World = {
-    Ctx: VmDom.Context
+    mutable Ctx: VmDom.Context
+    mutable NavigationType: int
     Realm: Binding.Realm
     // Mutation observers (DOM §4.3).
     mutable PendingMutationObservers: MutationObserverState list

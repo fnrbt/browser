@@ -126,9 +126,47 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
                 Array.append existing [| documentDispatchLabel, documentAddr |]
             let jit = Js.Program.ensureJitInitialized ()
             // Keep RuntimeImage clean for the static oracle self-test, and separately
-            // pre-bake the full browser QuoteLang runtime world into BrowserRuntimeImage.
+            // pre-bake the full browser QuoteLang runtime world + DOM bindings into BrowserRuntimeImage.
             Js.Program.newWorldFromRuntimeImage ()
             App.BrowserDomBridge.captureBrowserRuntimeGlobalsIntoCurrentWorld jit
+            let prebakeThunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint documentAddr)
+            let prebakeReq = encodeRequest (fun w -> w.Byte 9)
+            Browser.SharedMemory.setEngineInput prebakeReq
+            let prebakeChain =
+                try Js.Compile.Compile.runWithHeapNamed documentDispatchLabel prebakeThunk
+                finally Browser.SharedMemory.setEngineInput [||]
+            if prebakeChain <= 0L || prebakeChain > int64 Int32.MaxValue then
+                failwithf "engine snapshot prebake (op 9) returned invalid chain %d" prebakeChain
+            let prebakeResp =
+                try
+                    match Browser.SharedMemory.readImmutableBufferChain (int prebakeChain) with
+                    | Some bytes -> bytes
+                    | None -> failwithf "engine snapshot prebake (op 9) chain %d disappeared" prebakeChain
+                finally
+                    Browser.SharedMemory.releaseImmutableBufferChain (int prebakeChain) |> ignore
+            if prebakeResp.Length = 0 || prebakeResp.[0] <> 0uy then
+                let detail =
+                    if prebakeResp.Length > 1 && prebakeResp.[0] = 2uy then
+                        let mutable pos = 1
+                        let r : Browser.VmWire.Reader =
+                            { Byte = fun () ->
+                                let v = int prebakeResp.[pos]
+                                pos <- pos + 1
+                                v
+                              Remaining = fun () -> prebakeResp.Length - pos
+                              ReadBytes = fun count ->
+                                let s = Array.zeroCreate<byte> count
+                                if count > 0 then
+                                    Array.Copy(prebakeResp, pos, s, 0, count)
+                                    pos <- pos + count
+                                s
+                              ReadString = fun count ->
+                                let s = Browser.VmWire.readUtf16FromBytes prebakeResp pos count
+                                pos <- pos + count * 2
+                                s }
+                        Browser.VmWire.readString r
+                    else sprintf "status=%s" (if prebakeResp.Length = 0 then "<empty>" else string prebakeResp.[0])
+                failwithf "engine snapshot prebake (op 9) failed: %s" detail
             Js.Program.captureBrowserRuntimeImage ()
             Js.Program.newWorldFromRuntimeImage ()
             // Save before running the entry: the self-test must not change the image being published.

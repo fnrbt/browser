@@ -171,7 +171,7 @@ let private installCssNamespace (realm: Binding.Realm) =
         Binding.defineValue realm realm.Global "CSS" css true false true
 
 /// Legacy Navigation Timing. A same-document history change does not replace this object.
-let private installPerformanceNavigation (realm: Binding.Realm) navigationType =
+let private installPerformanceNavigation (realm: Binding.Realm) =
     let prototype = Binding.defineInterface realm "PerformanceNavigation" None 0 None
     let navigation = JsInterop.newObject ()
     Binding.setPrototype realm navigation prototype
@@ -181,13 +181,12 @@ let private installPerformanceNavigation (realm: Binding.Realm) navigationType =
         if not (JsInterop.strictEquals this navigation) then Binding.typeError<unit> "Illegal invocation"
     // The network layer exposes only the final URL, not a verified same-origin redirect chain.
     let redirectCount = JsInterop.ofInt 0
-    let kind = JsInterop.ofInt navigationType
-    Binding.attribute realm prototype "type" (fun this -> check this; kind) None
+    Binding.attribute realm prototype "type" (fun this -> check this; JsInterop.ofInt (world ()).NavigationType) None
     Binding.attribute realm prototype "redirectCount" (fun this -> check this; redirectCount) None
     Binding.operation0 realm prototype "toJSON" 0 (fun this _ ->
         check this
         let result = JsInterop.newObject ()
-        JsInterop.set result "type" kind
+        JsInterop.set result "type" (JsInterop.ofInt (world ()).NavigationType)
         JsInterop.set result "redirectCount" redirectCount
         result)
     let performance = JsInterop.get realm.Global "performance"
@@ -277,7 +276,7 @@ let private createWorld (ctx: VmDom.Context) (realm: Binding.Realm) =
             failedMarker)
     let symbolCtor = JsInterop.get realm.Global "Symbol"
     let world =
-        { Ctx = ctx; Realm = realm
+        { Ctx = ctx; NavigationType = 0; Realm = realm
           PendingMutationObservers = []; NextObserver = 0; MutationObserverCount = 0; SubtreeObserverCount = 0
           MutationRecordPrototype = JsInterop.undefined (); Suppress = 0
           QueueMutationTask = Observers.createMutationScheduler realm
@@ -831,11 +830,8 @@ let private installUrlExtras (realm: Binding.Realm) =
     Binding.defineValue realm realm.Global "webkitURL" (JsInterop.get realm.Global "URL") true false true
 
 /// DOMImplementation (DOM §4.5.1): interface, prototype operations, and Document.prototype.implementation.
-let private installDomImplementation (realm: Binding.Realm) (ctx: VmDom.Context) =
-    let rawImpl = JsInterop.get (Binding.ofNode ctx.Document) "implementation"
-    let implementation =
-        if JsInterop.valueKind rawImpl >= 6 then rawImpl
-        else JsInterop.newObject ()
+let private installDomImplementation (realm: Binding.Realm) =
+    let implementation = JsInterop.newObject ()
     let proto = Binding.defineInterface realm "DOMImplementation" None 0 None
     Binding.setPrototype realm implementation proto
     JsInterop.delete implementation "createHTMLDocument" |> ignore
@@ -852,11 +848,13 @@ let private installDomImplementation (realm: Binding.Realm) (ctx: VmDom.Context)
             invalidName<unit> name
         let publicId = Binding.toDOMString publicId
         let systemId = Binding.toDOMString systemId
+        let ctx = (world ()).Ctx
         VmDom.withOwner ctx ctx.Document (fun () -> createDocumentType ctx.Factory name publicId systemId)
         |> Binding.ofNode)
     Binding.operation3 realm proto "createDocument" 2 (fun this argc ns qualifiedName doctype ->
         checkImplReceiver this
         Binding.requireArgumentCount "DOMImplementation" "createDocument" 2 argc
+        let ctx = (world ()).Ctx
         let document = createDocument ctx.Factory
         document.xmlDocument <- true
         let ns = Binding.toNullableString ns
@@ -873,6 +871,7 @@ let private installDomImplementation (realm: Binding.Realm) (ctx: VmDom.Context)
         Binding.ofNode document)
     Binding.operation1 realm proto "createHTMLDocument" 0 (fun this argc title ->
         checkImplReceiver this
+        let ctx = (world ()).Ctx
         let doc = createDocument ctx.Factory
         VmDom.withOwner ctx doc (fun () ->
             let doctype = createDocumentType ctx.Factory "html" "" ""
@@ -1001,7 +1000,7 @@ let private canvasOperations realm prototype iface (receiver: JsValue -> CanvasT
             run target (command (number a, number b, number c, number d, number e, number f)))
     noArgs, twoArgs, fourArgs, sixArgs
 
-let private installCanvas (ctx: VmDom.Context) (realm: Binding.Realm) =
+let private installCanvas (realm: Binding.Realm) =
     let elementPrototype = Binding.prototypeOf realm "HTMLCanvasElement"
     let contextName = "CanvasRenderingContext2D"
     let prototype = Binding.defineInterface realm contextName None 0 None
@@ -1455,7 +1454,7 @@ let private installCanvas (ctx: VmDom.Context) (realm: Binding.Realm) =
         if int64 sw * int64 sh * 4L > 67108864L then
             Binding.typeError<unit> "ImageData exceeds maximum size."
         let cw, ch = CanvasBacking.dimensions node
-        let rgba = ctx.ReadCanvasPixels node (int cw) (int ch) sx sy sw sh
+        let rgba = (world ()).Ctx.ReadCanvasPixels node (int cw) (int ch) sx sy sw sh
         let img = Binding.construct realm (imageDataCtor ()) [ JsInterop.ofInt sw; JsInterop.ofInt sh ]
         let copied = JsInterop.copyBytesToView (JsInterop.get img "data") rgba
         if copied <> rgba.Length then
@@ -1466,7 +1465,7 @@ let private installCanvas (ctx: VmDom.Context) (realm: Binding.Realm) =
         let node = canvas this
         let cw, ch = CanvasBacking.dimensions node
         let mime = if Binding.isUndefined mimeType then "image/png" else Binding.toDOMString mimeType
-        JsInterop.ofString (ctx.CanvasToDataUrl node (int cw) (int ch) mime))
+        JsInterop.ofString ((world ()).Ctx.CanvasToDataUrl node (int cw) (int ch) mime))
 
     let gradientPrototype = Binding.defineInterface realm "CanvasGradient" None 0 None
     let gradientOf value = Binding.receiverOf "CanvasGradient" JsInterop.tryShared<CanvasGradientState> value
@@ -1511,12 +1510,12 @@ let private installCanvas (ctx: VmDom.Context) (realm: Binding.Realm) =
             let node = context this
             compositeOps.[node.id] <- Binding.toDOMString value))
 
-let private installTextEditing (ctx: VmDom.Context) (realm: Binding.Realm) =
+let private installTextEditing (realm: Binding.Realm) =
     let htmlPrototype = Binding.prototypeOf realm "HTMLElement"
     for name, focus in [ "focus", true; "blur", false ] do
         Binding.operation0 realm htmlPrototype name 0 (fun this _ ->
             let node = Binding.receiver "HTMLElement" isHtmlElement this
-            if not focus || not (Forms.isDisabled node) then ctx.SetFocus node focus
+            if not focus || not (Forms.isDisabled node) then (world ()).Ctx.SetFocus node focus
             JsInterop.undefined ())
     for name, isControl, hasSelection in
         [ "HTMLInputElement", Browser.DomImpl.HTMLInputElement.is,
@@ -1614,7 +1613,7 @@ let installSelection (realm: Binding.Realm) (doc: VmDocument.Document) =
         selection)
 
 /// The ShadowRoot interface object comes from the runtime's DOM surface.
-let private installDocumentAndShadowRoot (ctx: VmDom.Context) (realm: Binding.Realm) =
+let private installDocumentAndShadowRoot (realm: Binding.Realm) =
     let adoptedSheets iface receiver =
         Binding.attribute realm (Binding.prototypeOf realm iface) "adoptedStyleSheets"
             (fun this -> CssomState.getAdoptedSheets (receiver this))
@@ -1629,7 +1628,7 @@ let private installDocumentAndShadowRoot (ctx: VmDom.Context) (realm: Binding.Re
         Binding.attribute realm (Binding.prototypeOf realm "ShadowRoot") "innerHTML"
             (fun this -> Browser.DomImpl.Element.get_shadowRootInnerHTML (shadowRoot this))
             (Some (fun this value ->
-                Reactions.scope (fun () -> Browser.DomImpl.Element.set_shadowRootInnerHTML ctx (shadowRoot this) value)))
+                Reactions.scope (fun () -> Browser.DomImpl.Element.set_shadowRootInnerHTML (world ()).Ctx (shadowRoot this) value)))
 
 [<SharedJsObject>]
 type private AnimState = {
@@ -2004,7 +2003,7 @@ let private installWebAnimations (realm: Binding.Realm) (_ctx: VmDom.Context) =
 
 /// Missing WebIDL reflected prototype descriptors, `Navigator`, `dataset` on HTML/SVG,
 /// and `XMLHttpRequest.prototype` accessors expected by DOM wrappers such as airgap.js.
-let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: VmDom.Context) =
+let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) =
     let getOwnPropDesc (target: JsValue) (prop: string) =
         Binding.callMethod realm.ObjectCtor "getOwnPropertyDescriptor" [ target; JsInterop.ofString prop ]
     let hasOwnProp (target: JsValue) (prop: string) =
@@ -2025,7 +2024,7 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
                     JsInterop.ofString (Browser.DomImpl.Element.getAttribute node attrName |> Option.defaultValue ""))
                 (Some (fun this v ->
                     let node = Binding.receiver protoName Browser.DomImpl.Element.is this
-                    Browser.DomImpl.Element.setAttribute ctx node attrName v))
+                    Browser.DomImpl.Element.setAttribute (world ()).Ctx node attrName v))
         | _ -> ()
 
     let reflectUrl (protoName: string) (propName: string) (attrName: string) (fallbackDocUrl: bool) =
@@ -2034,13 +2033,14 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
             Binding.attribute realm proto propName
                 (fun this ->
                     let node = Binding.receiver protoName Browser.DomImpl.Element.is this
+                    let ctx = (world ()).Ctx
                     match Browser.DomImpl.Element.getAttribute node attrName with
                     | Some v when v <> "" -> JsInterop.ofString (ctx.ResolveUrl v)
                     | Some _ -> JsInterop.ofString (ctx.ResolveUrl "")
                     | None -> JsInterop.ofString (if fallbackDocUrl then ctx.ResolveUrl "" else ""))
                 (Some (fun this v ->
                     let node = Binding.receiver protoName Browser.DomImpl.Element.is this
-                    Browser.DomImpl.Element.setAttribute ctx node attrName v))
+                    Browser.DomImpl.Element.setAttribute (world ()).Ctx node attrName v))
         | _ -> ()
 
     let reflectBool (protoName: string) (propName: string) (attrName: string) =
@@ -2052,6 +2052,7 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
                     JsInterop.ofBoolean (Browser.DomImpl.Element.hasAttribute node attrName))
                 (Some (fun this v ->
                     let node = Binding.receiver protoName Browser.DomImpl.Element.is this
+                    let ctx = (world ()).Ctx
                     if JsInterop.toBoolean v then Browser.DomImpl.Element.setAttribute ctx node attrName (JsInterop.ofString "")
                     else Browser.DomImpl.Element.removeAttribute ctx node attrName))
         | _ -> ()
@@ -2067,6 +2068,7 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
                 | None -> JsInterop.ofBoolean false)
             (Some (fun this v ->
                 let node = Binding.receiver "HTMLElement" isHtmlElement this
+                let ctx = (world ()).Ctx
                 if JsInterop.valueKind v = 5 && (Binding.toDOMString v).Equals("until-found", System.StringComparison.OrdinalIgnoreCase) then
                     Browser.DomImpl.Element.setAttribute ctx node "hidden" (JsInterop.ofString "until-found")
                 elif JsInterop.toBoolean v then
@@ -2099,7 +2101,7 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
                 match Browser.DomImpl.Element.getAttribute node "href" with
                 | None -> None
                 | Some raw ->
-                    let baseUrl = WhatwgUrl.parse (ctx.ResolveUrl "") None
+                    let baseUrl = WhatwgUrl.parse ((world ()).Ctx.ResolveUrl "") None
                     WhatwgUrl.parse raw baseUrl
             let urlPart (propName: string) (getPart: WhatwgUrl.UrlRecord -> string) (setPart: (WhatwgUrl.UrlRecord -> string -> unit) option) =
                 if not (hasOwnProp proto propName) then
@@ -2110,7 +2112,7 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
                                 match parseHref node with
                                 | Some url ->
                                     setter url (Binding.toUSVString v)
-                                    Browser.DomImpl.Element.setAttribute ctx node "href" (JsInterop.ofString (WhatwgUrl.href url))
+                                    Browser.DomImpl.Element.setAttribute (world ()).Ctx node "href" (JsInterop.ofString (WhatwgUrl.href url))
                                 | None -> ())
                     Binding.attribute realm proto propName
                         (fun this ->
@@ -2131,7 +2133,7 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
                 Binding.operation0 realm proto "toString" 0 (fun this _ ->
                     let node = Binding.receiver protoName Browser.DomImpl.Element.is this
                     match Browser.DomImpl.Element.getAttribute node "href" with
-                    | Some v -> JsInterop.ofString (ctx.ResolveUrl v)
+                    | Some v -> JsInterop.ofString ((world ()).Ctx.ResolveUrl v)
                     | None -> JsInterop.ofString "")
         | None -> ()
     installHyperlinkUrlUtils "HTMLAnchorElement"
@@ -2157,7 +2159,7 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
             (Some (fun this v ->
                 let node = Binding.receiver "HTMLScriptElement" Browser.DomImpl.Element.is this
                 Reactions.scope (fun () ->
-                    Browser.DomImpl.Node.set_textContent ctx node (Binding.toNullableString v))))
+                    Browser.DomImpl.Node.set_textContent (world ()).Ctx node (Binding.toNullableString v))))
     | _ -> ()
     match tryProto "Range" with
     | Some rangeProto ->
@@ -2190,7 +2192,7 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
                 match findElem (Some range.StartNode) with
                 | None -> None
                 | Some elem ->
-                    let x, y, w, h = ctx.Layout elem
+                    let x, y, w, h = (world ()).Ctx.Layout elem
                     match range.StartNode.kind with
                     | TextNode text when range.StartNode.id = range.EndNode.id && text.Length > 0 ->
                         let s = max 0L (min (int64 text.Length) range.StartOffset)
@@ -2240,7 +2242,7 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
                 Collections.tokenList node "sandbox")
             (Some (fun this value ->
                 let node = Binding.receiver "HTMLIFrameElement" (fun n -> isHtmlElement n && localNameOf n = "iframe") this
-                Browser.DomImpl.Element.setAttribute ctx node "sandbox" (JsInterop.ofString (Binding.toDOMString value))))
+                Browser.DomImpl.Element.setAttribute (world ()).Ctx node "sandbox" (JsInterop.ofString (Binding.toDOMString value))))
     | _ -> ()
     reflectUrl "HTMLFrameElement" "src" "src" false
     reflectString "HTMLFrameElement" "name" "name"
@@ -2262,7 +2264,7 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
                 if JsInterop.valueKind stored = 5 then stored
                 else
                     match Browser.DomImpl.Element.getAttribute node "src" with
-                    | Some v when v <> "" -> JsInterop.ofString (ctx.ResolveUrl v)
+                    | Some v when v <> "" -> JsInterop.ofString ((world ()).Ctx.ResolveUrl v)
                     | _ -> JsInterop.ofString "")
             None
     | _ -> ()
@@ -2298,7 +2300,7 @@ let private installAirgapAndReflectedDescriptors (realm: Binding.Realm) (ctx: Vm
                     Collections.tokenList node "rel")
                 (Some (fun this value ->
                     let node = Binding.receiver protoName (fun n -> isHtmlElement n && localNameOf n = tagName) this
-                    Browser.DomImpl.Element.setAttribute ctx node "rel" (JsInterop.ofString (Binding.toDOMString value))))
+                    Browser.DomImpl.Element.setAttribute (world ()).Ctx node "rel" (JsInterop.ofString (Binding.toDOMString value))))
         | _ -> ()
     reflectUrl "HTMLInputElement" "formAction" "formaction" true
     reflectUrl "HTMLButtonElement" "formAction" "formaction" true
@@ -2509,7 +2511,7 @@ let private installElementInternals (realm: Binding.Realm) =
             internals)
 
 /// Popover API on HTMLElement.prototype (HTML §6.12).
-let private installPopover (ctx: VmDom.Context) (realm: Binding.Realm) =
+let private installPopover (realm: Binding.Realm) =
     let htmlProto = Binding.prototypeOf realm "HTMLElement"
     let htmlReceiver this = Binding.receiver "HTMLElement" isHtmlElement this
     let isPopoverOpen (node: DomNode) = (getAttribute node " popover-open").IsSome
@@ -2544,8 +2546,8 @@ let private installPopover (ctx: VmDom.Context) (realm: Binding.Realm) =
             let node = htmlReceiver this
             Reactions.scope (fun () ->
                 match Binding.toNullableString value with
-                | Some v -> Attributes.set ctx node "popover" v None
-                | None -> Attributes.remove ctx node "popover")))
+                | Some v -> Attributes.set (world ()).Ctx node "popover" v None
+                | None -> Attributes.remove (world ()).Ctx node "popover")))
     Binding.operation0 realm htmlProto "showPopover" 0 (fun this _ ->
         setPopoverOpen (htmlReceiver this) true |> ignore
         JsInterop.undefined ())
@@ -2793,7 +2795,7 @@ let private installNavigationTimingEntry (ctx: VmDom.Context) (realm: Binding.Re
 
 /// Element.prototype.checkVisibility (CSSOM View / HTML): returns false when disconnected,
 /// any shadow-including ancestor has display:none, or requested visibility/opacity checks fail.
-let private installElementCheckVisibility (ctx: VmDom.Context) (realm: Binding.Realm) =
+let private installElementCheckVisibility (realm: Binding.Realm) =
     let elementProto = Binding.prototypeOf realm "Element"
     let hasOwn =
         JsInterop.valueKind (Binding.callMethod realm.ObjectCtor "getOwnPropertyDescriptor" [ elementProto; JsInterop.ofString "checkVisibility" ]) >= 6
@@ -2810,6 +2812,7 @@ let private installElementCheckVisibility (ctx: VmDom.Context) (realm: Binding.R
                 let checkOpacity = optBool "opacityProperty" || optBool "checkOpacity"
                 let isZeroOpacity (s: string) =
                     s <> "" && JsInterop.toNumber (JsInterop.ofString s) = 0.0
+                let ctx = (world ()).Ctx
                 let rec hiddenInTree (curOpt: DomNode option) =
                     match curOpt with
                     | None -> false
@@ -2957,15 +2960,15 @@ let private installDateLegacy (realm: Binding.Realm) =
                         Binding.callWith setFullYearFn this [ JsInterop.ofNumber full ]))
                 true false true
 
-let install (ctx: VmDom.Context) navigationType =
+let prebake () =
+    let dummyCtx = Unchecked.defaultof<VmDom.Context>
     let realm = Binding.createRealm owned
     installDateLegacy realm
     installDomException realm
     installCssNamespace realm
-    installPerformanceNavigation realm navigationType
     installPerformanceObserver realm
-    createWorld ctx realm
-    installNavigationTimingEntry ctx realm navigationType
+    createWorld dummyCtx realm
+    installPerformanceNavigation realm
     StructuredClone.install realm
     WebStorage.install realm
     // The File API's static members of URL (createObjectURL, revokeObjectURL) are F#'s for a
@@ -2975,22 +2978,21 @@ let install (ctx: VmDom.Context) navigationType =
         let w = world ()
         w.SurfaceCreateObjectUrl <- JsInterop.get previousUrl "createObjectURL"
         w.SurfaceRevokeObjectUrl <- JsInterop.get previousUrl "revokeObjectURL"
-    All.install realm ctx
+    All.install realm dummyCtx
     installSvgSubclasses realm
     installStorageEvent realm
     installSecurityPolicyViolationEvent realm
     installIdbIndex realm
     installExtras realm
-    installCanvas ctx realm
+    installCanvas realm
     Observers.Resize.install realm
     installCustomElements realm
-    installTextEditing ctx realm
+    installTextEditing realm
     installElementInternals realm
-    installPopover ctx realm
+    installPopover realm
     installEvents realm
     Browser.DomImpl.Window.install realm
     installWindowName realm
-    installHooks ctx
     let textPrototype = Binding.prototypeOf realm "Text"
     let commentPrototype = Binding.prototypeOf realm "Comment"
     let doctypePrototype = Binding.prototypeOf realm "DocumentType"
@@ -3026,10 +3028,25 @@ let install (ctx: VmDom.Context) navigationType =
         VmDom.initializeNode node
         assign node)
     VmDom.setNodeToJs Binding.ofNode
-    installDomImplementation realm ctx
+    installDomImplementation realm
     installXmlSerializer realm
     installUrlExtras realm
     installBlobFetch realm
+    installDocumentAndShadowRoot realm
+    installWebAnimations realm dummyCtx
+    installAirgapAndReflectedDescriptors realm
+    installLocks realm
+    installAudioConstructor realm
+    installElementCheckVisibility realm
+    XPath.install dummyCtx realm
+    installToStringTags realm
+
+let attachDocument (ctx: VmDom.Context) navigationType =
+    let w = world ()
+    w.Ctx <- ctx
+    w.NavigationType <- navigationType
+    installNavigationTimingEntry ctx w.Realm navigationType
+    installHooks ctx
     let document = Binding.ofNode ctx.Document
     for name in shadowedDocumentMembers do JsInterop.delete document name |> ignore
     let previous = ctx.Factory.created
@@ -3045,11 +3062,7 @@ let install (ctx: VmDom.Context) navigationType =
         match node.templateContent with Some fragment -> walk fragment | None -> ()
     walk ctx.Document
     Browser.DomImpl.Window.syncRoot ()
-    installDocumentAndShadowRoot ctx realm
-    installWebAnimations realm ctx
-    installAirgapAndReflectedDescriptors realm ctx
-    installLocks realm
-    installAudioConstructor realm
-    installElementCheckVisibility ctx realm
-    XPath.install ctx realm
-    installToStringTags realm
+
+let install (ctx: VmDom.Context) navigationType =
+    prebake ()
+    attachDocument ctx navigationType
