@@ -605,8 +605,8 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 info.ArgumentList.Add(if script then "--engine-script-worker" else "--engine-document-worker")
                 info.Environment.["DOTNET_TieredCompilationQuickJit"] <- "1"
                 info.Environment.["JS_SNAPSHOT_READONLY"] <- "1"
+                info.Environment.["DOTNET_gcServer"] <- "0"
                 if script then
-                    info.Environment.["DOTNET_gcServer"] <- "0"
                     let gcLimit =
                         match Environment.GetEnvironmentVariable "BROWSER_WORKER_GC_LIMIT" with
                         | null | "" -> if constrainedMemory then "18000000" else "60000000"

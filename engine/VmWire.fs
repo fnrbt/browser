@@ -183,13 +183,16 @@ let writeString (writer: Writer) (value: string) =
             writer.Byte (codeUnit >>> 8)
             index <- index + 1
         else
-            for i in 0 .. units - 1 do
-                let codeUnit = int value.[index + i]
-                buf.[cursor + i * 2] <- byte (codeUnit &&& 255)
-                buf.[cursor + i * 2 + 1] <- byte (codeUnit >>> 8)
-            writer.Cursor <- cursor + units * 2
+            let mutable off = cursor
+            let stop = index + units
+            while index < stop do
+                let codeUnit = int value.[index]
+                buf.[off] <- byte (codeUnit &&& 255)
+                buf.[off + 1] <- byte (codeUnit >>> 8)
+                off <- off + 2
+                index <- index + 1
+            writer.Cursor <- off
             writer.Written <- writer.Written + units * 2
-            index <- index + units
 
 let private length (reader: Reader) minimumBytes =
     let count = readInt reader
@@ -463,13 +466,28 @@ let private readRadius reader = if readBool reader then Some (readFloat reader) 
 
 let private writePoint writer (x, y) = writeFloat writer x; writeFloat writer y
 let private readPoint reader = readFloat reader, readFloat reader
-let private writePoints writer points = writeList writer (writePoint writer) points
+let private writePoints writer (points: (float * float) list) =
+    writeInt writer points.Length
+    let mutable cur = points
+    while not cur.IsEmpty do
+        writePoint writer cur.Head
+        cur <- cur.Tail
 let private readPoints reader = readList reader 16 (fun () -> readPoint reader)
 let private writeStop writer (position, color) = writeFloat writer position; writeColor writer color
 let private readStop reader = readFloat reader, readColor reader
-let private writeStops writer stops = writeList writer (writeStop writer) stops
+let private writeStops writer (stops: (float * Color) list) =
+    writeInt writer stops.Length
+    let mutable cur = stops
+    while not cur.IsEmpty do
+        writeStop writer cur.Head
+        cur <- cur.Tail
 let private readStops reader = readList reader 12 (fun () -> readStop reader)
-let private writeFamilies writer families = writeList writer (writeString writer) families
+let private writeFamilies writer (families: string list) =
+    writeInt writer families.Length
+    let mutable cur = families
+    while not cur.IsEmpty do
+        writeString writer cur.Head
+        cur <- cur.Tail
 let private readFamilies reader = readList reader 4 (fun () -> readString reader)
 
 let private writeFilter (writer: Writer) filter =
@@ -790,7 +808,11 @@ let rec private readOp reader resolveImage depth =
     | _ -> failwith "Invalid draw operation tag"
 
 let writeDrawOps (writer: Writer) (imageHandle: obj -> int) (ops: DrawOp list) =
-    writeList writer (writeOp writer imageHandle) ops
+    writeInt writer ops.Length
+    let mutable cur = ops
+    while not cur.IsEmpty do
+        writeOp writer imageHandle cur.Head
+        cur <- cur.Tail
 
 let readDrawOps (reader: Reader) (resolveImage: int -> obj) : DrawOp list =
     readList reader 1 (fun () -> readOp reader resolveImage 0)

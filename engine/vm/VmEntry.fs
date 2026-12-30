@@ -2357,7 +2357,7 @@ let documentMain (iterations: int) : int64 =
         let mutable builder = Native.hostBuilderBegin ()
         if builder <= 0 then failwith "VM output buffer unavailable"
         let initialOutput, initialFlush =
-            try DocumentRuntime.writer builder 65536
+            try DocumentRuntime.writer builder (if operation <= 2 then 65536 else 256)
             with _ ->
                 Native.hostBuilderAbort builder |> ignore
                 reraise ()

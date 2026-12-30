@@ -126,7 +126,8 @@ let clearNetworkLog () =
 type FetchResult = { Id: int; Status: int; BodyChainId: int; ContentType: string option; Error: string }
 type BrowserTestReport = { Passed: bool; Text: string }
 type private PendingUtf8Buffer = {
-    Bytes: ResizeArray<byte>
+    mutable Buffer: byte[]
+    mutable Count: int
     mutable Overflowed: bool
     mutable PendingHighSurrogate: int
 }
@@ -670,28 +671,42 @@ let private fetchMessageChainFromPrimitives (id: int) (chainId: int) : int =
                 wakeHostWait()
             1
 
+let private growPendingUtf8Buffer (pending: PendingUtf8Buffer) (needed: int) : unit =
+    let cur = pending.Buffer
+    let target = max 256 (max needed (if cur.Length <= maxPendingHostBufferBytes / 2 then cur.Length * 2 else maxPendingHostBufferBytes))
+    let next = System.GC.AllocateUninitializedArray<byte>(min target maxPendingHostBufferBytes)
+    if pending.Count > 0 then
+        System.Buffer.BlockCopy(cur, 0, next, 0, pending.Count)
+    pending.Buffer <- next
+
 let private appendUtf8Scalar (pending: PendingUtf8Buffer) (scalar: int) : unit =
     let needed =
         if scalar <= 0x7F then 1
         elif scalar <= 0x7FF then 2
         elif scalar <= 0xFFFF then 3
         else 4
-    if pending.Bytes.Count + needed > maxPendingHostBufferBytes then
+    let count = pending.Count
+    if count + needed > maxPendingHostBufferBytes then
         pending.Overflowed <- true
-    elif scalar <= 0x7F then
-        pending.Bytes.Add(byte scalar)
-    elif scalar <= 0x7FF then
-        pending.Bytes.Add(byte (0xC0 ||| (scalar >>> 6)))
-        pending.Bytes.Add(byte (0x80 ||| (scalar &&& 0x3F)))
-    elif scalar <= 0xFFFF then
-        pending.Bytes.Add(byte (0xE0 ||| (scalar >>> 12)))
-        pending.Bytes.Add(byte (0x80 ||| ((scalar >>> 6) &&& 0x3F)))
-        pending.Bytes.Add(byte (0x80 ||| (scalar &&& 0x3F)))
     else
-        pending.Bytes.Add(byte (0xF0 ||| (scalar >>> 18)))
-        pending.Bytes.Add(byte (0x80 ||| ((scalar >>> 12) &&& 0x3F)))
-        pending.Bytes.Add(byte (0x80 ||| ((scalar >>> 6) &&& 0x3F)))
-        pending.Bytes.Add(byte (0x80 ||| (scalar &&& 0x3F)))
+        if count + needed > pending.Buffer.Length then
+            growPendingUtf8Buffer pending (count + needed)
+        let buf = pending.Buffer
+        if scalar <= 0x7F then
+            buf.[count] <- byte scalar
+        elif scalar <= 0x7FF then
+            buf.[count] <- byte (0xC0 ||| (scalar >>> 6))
+            buf.[count + 1] <- byte (0x80 ||| (scalar &&& 0x3F))
+        elif scalar <= 0xFFFF then
+            buf.[count] <- byte (0xE0 ||| (scalar >>> 12))
+            buf.[count + 1] <- byte (0x80 ||| ((scalar >>> 6) &&& 0x3F))
+            buf.[count + 2] <- byte (0x80 ||| (scalar &&& 0x3F))
+        else
+            buf.[count] <- byte (0xF0 ||| (scalar >>> 18))
+            buf.[count + 1] <- byte (0x80 ||| ((scalar >>> 12) &&& 0x3F))
+            buf.[count + 2] <- byte (0x80 ||| ((scalar >>> 6) &&& 0x3F))
+            buf.[count + 3] <- byte (0x80 ||| (scalar &&& 0x3F))
+        pending.Count <- count + needed
 
 let private appendUtf8Replacement (pending: PendingUtf8Buffer) : unit =
     appendUtf8Scalar pending 0xFFFD
@@ -727,17 +742,26 @@ let private commitUtf8Buffer (pending: PendingUtf8Buffer) : int =
     if pending.PendingHighSurrogate <> 0 then
         pending.PendingHighSurrogate <- 0
         appendUtf8Replacement pending
-    if pending.Overflowed then 0
+    if pending.Overflowed || pending.Count = 0 then 0
     else
-        let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer(pending.Bytes.ToArray())
-        Browser.SharedMemory.createImmutableBufferChain [ segmentId ]
+        let count = pending.Count
+        let buf = pending.Buffer
+        let owned =
+            if buf.Length > 65536 && count * 2 < buf.Length then
+                let trimmed = System.GC.AllocateUninitializedArray<byte>(count)
+                System.Buffer.BlockCopy(buf, 0, trimmed, 0, count)
+                trimmed
+            else buf
+        let segmentId = Browser.SharedMemory.createOwnedImmutableBufferSlice owned 0 count
+        Browser.SharedMemory.createSingleSegmentImmutableBufferChain segmentId
 
 let private bufferBuilderBeginFromPrimitives () : int =
     let id = System.Threading.Interlocked.Increment(&nextHostBufferBuilderId)
     if id <= 0 then 0
     else
         pendingHostBufferBuilders.[id] <- {
-            Bytes = ResizeArray<byte>()
+            Buffer = [||]
+            Count = 0
             Overflowed = false
             PendingHighSurrogate = 0
         }
@@ -751,11 +775,15 @@ let private bufferBuilderAppendCodeUnitFromPrimitives (id: int) (codeUnit: int) 
 let private bufferBuilderAppendByteFromPrimitives (id: int) (value: int) : int =
     match pendingHostBufferBuilders.TryGetValue(id) with
     | true, pending ->
-        if pending.Bytes.Count + 1 > maxPendingHostBufferBytes then
+        let count = pending.Count
+        if count + 1 > maxPendingHostBufferBytes then
             pending.Overflowed <- true
             0
         else
-            pending.Bytes.Add(byte (value &&& 0xFF))
+            if count + 1 > pending.Buffer.Length then
+                growPendingUtf8Buffer pending (count + 1)
+            pending.Buffer.[count] <- byte (value &&& 0xFF)
+            pending.Count <- count + 1
             1
     | false, _ -> 0
 
@@ -763,16 +791,19 @@ let private bufferBuilderAppendByteFromPrimitives (id: int) (value: int) : int =
 let private bufferBuilderAppendBytesFromPrimitives (id: int) (source: nativeint) (count: int) : int =
     match pendingHostBufferBuilders.TryGetValue(id) with
     | true, pending ->
-        if count < 0 || pending.Bytes.Count + count > maxPendingHostBufferBytes then
+        let oldCount = pending.Count
+        if count < 0 || oldCount + count > maxPendingHostBufferBytes then
             pending.Overflowed <- true
             0
         else
             if count > 0 then
-                let oldCount = pending.Bytes.Count
-                System.Runtime.InteropServices.CollectionsMarshal.SetCount(pending.Bytes, oldCount + count)
-                let dst = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(pending.Bytes).Slice(oldCount, count)
+                let newCount = oldCount + count
+                if newCount > pending.Buffer.Length then
+                    growPendingUtf8Buffer pending newCount
+                let dst = System.Span<byte>(pending.Buffer, oldCount, count)
                 let src = System.ReadOnlySpan<byte>(source.ToPointer(), count)
                 src.CopyTo(dst)
+                pending.Count <- newCount
             1
     | false, _ -> 0
 

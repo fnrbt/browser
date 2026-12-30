@@ -485,6 +485,16 @@ let private createImmutableBufferChainFromBorrowedSegments (segments: int[]) : i
     else
         createImmutableBufferChainEntry (SegmentList (validSegments.ToArray())) total
 
+let createSingleSegmentImmutableBufferChain (segmentId: int) : int =
+    if segmentId <= 0 then 0
+    else
+        match immutableBufferLength segmentId with
+        | Some len when len > 0 ->
+            createImmutableBufferChainEntry (SegmentList [| segmentId |]) len
+        | _ ->
+            releaseImmutableBuffer segmentId |> ignore
+            0
+
 let createImmutableBufferChain (segments: int seq) : int =
     let segmentArray =
         segments
@@ -686,7 +696,7 @@ let immutableBufferChainSegments (id: int) : ArraySegment<byte> list option =
 [<Literal>]
 let EngineInputChainId = 0x0FFFFF01
 
-/// Replaces the engine's input chain with `bytes`.
+/// Replaces the engine's input chain with `bytes` (copies defensively).
 let setEngineInput (bytes: byte[]) : unit =
     releaseImmutableBufferChain EngineInputChainId |> ignore
     if bytes.Length > 0 then
@@ -700,12 +710,46 @@ let setEngineInput (bytes: byte[]) : unit =
                 SegmentPrefixCache = None
             }
 
+/// Replaces the engine's input chain with `bytes`, taking ownership without copying.
+let setEngineInputOwned (bytes: byte[]) : unit =
+    releaseImmutableBufferChain EngineInputChainId |> ignore
+    if bytes.Length > 0 then
+        let segment = createOwnedImmutableBuffer bytes
+        immutableBufferChains.[EngineInputChainId] <-
+            {
+                Node = SegmentList [| segment |]
+                Length = bytes.Length
+                RefCount = 1
+                SegmentCache = None
+                SegmentPrefixCache = None
+            }
+
+/// Passes the chain's bytes to `consume (array, offset, length)` without copying when the
+/// chain is a single segment; otherwise materializes a single contiguous array first.
+let withImmutableBufferChainBytes (id: int) (consume: byte[] -> int -> int -> 'T) : 'T option =
+    match immutableBufferChains.TryGetValue(id), immutableBufferChainSegmentIndex id with
+    | (true, entry), Some (segments, _) ->
+        if segments.Length = 1 then
+            let seg = segments.[0]
+            Some (consume seg.Array seg.Offset seg.Count)
+        else
+            let output = Array.zeroCreate<byte> entry.Length
+            let mutable offset = 0
+            for i in 0 .. segments.Length - 1 do
+                let seg = segments.[i]
+                if seg.Count > 0 then
+                    Buffer.BlockCopy(seg.Array, seg.Offset, output, offset, seg.Count)
+                    offset <- offset + seg.Count
+            Some (consume output 0 entry.Length)
+    | _ -> None
+
 let readImmutableBufferChain (id: int) : byte[] option =
-    match immutableBufferChains.TryGetValue(id), immutableBufferChainSegments id with
-    | (true, entry), Some segments ->
+    match immutableBufferChains.TryGetValue(id), immutableBufferChainSegmentIndex id with
+    | (true, entry), Some (segments, _) ->
         let output = Array.zeroCreate<byte> entry.Length
         let mutable offset = 0
-        for segment in segments do
+        for i in 0 .. segments.Length - 1 do
+            let segment = segments.[i]
             if segment.Count > 0 then
                 Buffer.BlockCopy(segment.Array, segment.Offset, output, offset, segment.Count)
                 offset <- offset + segment.Count

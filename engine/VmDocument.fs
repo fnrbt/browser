@@ -368,27 +368,68 @@ let private useUserAgentOrigin () =
     Cascade.documentUserRuleCount <- 0
 
 
+let private userAgentSheetRev = List.rev userAgentSheet
+
+let private prependUserAgentSheet (sheet: CssParser.StyleSheet) : CssParser.StyleSheet =
+    let mutable acc = sheet
+    let mutable rs = userAgentSheetRev
+    while not rs.IsEmpty do
+        acc <- rs.Head :: acc
+        rs <- rs.Tail
+    acc
+
 let private stylesheet (host: Host) baseUrl dom =
     let wrap (media: string option) items =
         match media with
         | Some m when m.Trim() <> "" && m.Trim().ToLowerInvariant() <> "all" ->
             [ CssParser.MediaRule { Query = m; Items = items } ]
         | _ -> items
-    let sources = sheetSources dom |> List.collect (function
-        | Choice1Of2 (text, media) -> parseSheet host baseUrl [] text |> wrap media
-        | Choice2Of2 (href, media) ->
-            let url = host.Resolve baseUrl href
-            match host.Fetch url with
-            | Ok (text, effective) -> parseSheet host effective [url] text |> wrap media
-            | Error _ -> [])
-    userAgentSheet @ sources
+    let collected = ResizeArray<CssParser.StyleSheetItem>()
+    let mutable srcs = sheetSources dom
+    while not srcs.IsEmpty do
+        let rules =
+            match srcs.Head with
+            | Choice1Of2 (text, media) -> parseSheet host baseUrl [] text |> wrap media
+            | Choice2Of2 (href, media) ->
+                let url = host.Resolve baseUrl href
+                match host.Fetch url with
+                | Ok (text, effective) -> parseSheet host effective [url] text |> wrap media
+                | Error _ -> []
+        let mutable r = rules
+        while not r.IsEmpty do
+            collected.Add r.Head
+            r <- r.Tail
+        srcs <- srcs.Tail
+    let mutable acc = []
+    let mutable i = collected.Count - 1
+    while i >= 0 do
+        acc <- collected.[i] :: acc
+        i <- i - 1
+    prependUserAgentSheet acc
 
-let rec private allFontFaces sheet =
-    sheet |> List.collect (function
-        | CssParser.MediaRule m -> allFontFaces m.Items
-        | CssParser.LayerRule l -> allFontFaces l.Items
-        | CssParser.SupportsRule s -> allFontFaces s.Items
-        | x -> Cascade.extractFontFaces [ x ])
+let private allFontFaces sheet =
+    let out = ResizeArray<Cascade.FontFaceDescriptor>()
+    let rec walk (items: CssParser.StyleSheet) =
+        let mutable cur = items
+        while not cur.IsEmpty do
+            match cur.Head with
+            | CssParser.MediaRule m -> walk m.Items
+            | CssParser.LayerRule l -> walk l.Items
+            | CssParser.SupportsRule s -> walk s.Items
+            | CssParser.FontFaceRule _ as item ->
+                let mutable ffs = Cascade.extractFontFaces [ item ]
+                while not ffs.IsEmpty do
+                    out.Add ffs.Head
+                    ffs <- ffs.Tail
+            | _ -> ()
+            cur <- cur.Tail
+    walk sheet
+    let mutable acc = []
+    let mutable i = out.Count - 1
+    while i >= 0 do
+        acc <- out.[i] :: acc
+        i <- i - 1
+    acc
 
 let fontFaces (doc: Document) = allFontFaces doc.Sheet
 
@@ -941,8 +982,21 @@ let private refreshResourcesCore (doc: Document) =
                     | _ ->
                         let rules = parseSheetWith fetchEntrySheet doc.Host baseUrl [] source |> wrap media
                         (id, source, isLink, media, entryPending, rules))
-        let sheet = newEntries |> List.collect (fun (_, _, _, _, _, rules) -> rules)
-        let newSheet = userAgentSheet @ sheet
+        let collectedRules = ResizeArray<CssParser.StyleSheetItem>()
+        let mutable ecur = newEntries
+        while not ecur.IsEmpty do
+            let (_, _, _, _, _, rules) = ecur.Head
+            let mutable r = rules
+            while not r.IsEmpty do
+                collectedRules.Add r.Head
+                r <- r.Tail
+            ecur <- ecur.Tail
+        let mutable sheet = []
+        let mutable ri = collectedRules.Count - 1
+        while ri >= 0 do
+            sheet <- collectedRules.[ri] :: sheet
+            ri <- ri - 1
+        let newSheet = prependUserAgentSheet sheet
         doc.Sheet <- newSheet
         doc.StyleEntries <- newEntries
         doc.PointerStateDependencies <- Cascade.pointerStateDependencies doc.Sheet
@@ -1689,15 +1743,16 @@ let private tryQueue (doc: Document) (queue: ResizeArray<ScriptJob>) ordered =
 
 let private handleParserStep (doc: Document) step =
     doc.QuirksMode <- match doc.Parser with Some parser -> parser.Quirks | None -> doc.QuirksMode
-    refreshResources doc
     match step with
     | HtmlParser.Complete ->
+        refreshResources doc
         doc.ParserFinished <- true
         doc.Parser <- None
         let hash = doc.Url.IndexOf('#')
         if hash >= 0 then setFragmentTarget doc (fragmentTarget doc (doc.Url.Substring(hash + 1)))
         changeReadyState doc "interactive"
     | HtmlParser.PausedScript script ->
+        refreshResources doc
         doc.SeenScripts.Add script.Node.id |> ignore
         doc.BlockingScript <- Some (makeJob doc true HtmlParser.Classic script)
     | HtmlParser.QueuedScript script ->
@@ -1765,7 +1820,7 @@ let advance (doc: Document) : ScriptStep =
                     HtmlParser.resumeMutableDocument parser
                 else HtmlParser.advanceMutableDocument parser
             handleParserStep doc step
-        refreshResources doc
+        if doc.BlockingScript.IsSome then refreshResources doc
     if result.IsNone then
         refreshResources doc
         result <- tryQueue doc doc.DynamicScripts false

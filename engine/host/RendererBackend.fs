@@ -763,7 +763,7 @@ let private bufferIsEmpty (buf: CmdBuffer) =
 
 type private CommandScope =
     | SavedState of RenderState
-    | TransformGroup of R.Matrix3x2 * CmdBuffer
+    | TransformGroup of R.Matrix3x2 * CmdBuffer * prevLinear: R.Matrix3x2
     | ScrollGroup of ScrollTransform * CmdBuffer
     | ClipGroup of path: R.PathSeg list * bounds: (float * float * float * float) option * isRect: bool * empty: bool * saved: RenderState * parent: CmdBuffer
     | MaskGroup of mask: Rbt.Renderer.Cmd list * bounds: (float * float * float * float) option * saved: RenderState * parent: CmdBuffer
@@ -824,14 +824,7 @@ let private toBlendMode (mode: string) : R.BlendMode =
         | _ -> R.Normal
 
 let private hasNonAxisAlignedTransform (remaining: CommandScope list) =
-    remaining |> List.exists (function TransformGroup (m, _) -> m.M12 <> 0.0 || m.M21 <> 0.0 | _ -> false)
-
-let private currentLinearTransform (scopes: CommandScope list) : R.Matrix3x2 =
-    let rec loop acc = function
-        | [] -> acc
-        | TransformGroup (m, _) :: rest -> loop (R.Matrix3x2.multiply acc m) rest
-        | _ :: rest -> loop acc rest
-    loop R.Matrix3x2.identity scopes
+    remaining |> List.exists (function TransformGroup (m, _, _) -> m.M12 <> 0.0 || m.M21 <> 0.0 | _ -> false)
 
 /// Page zoom is applied at composition, outside the local transform stack.
 let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : ScrollableCmds =
@@ -843,6 +836,7 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
             stateShared <- false
     let mutable cmds = newBuffer()
     let mutable scopes : CommandScope list = []
+    let mutable currentLinear = R.Matrix3x2.identity
     let mutable lastGlyphFace = -1
     let mutable lastGlyphWeight = -1
     let mutable lastGlyphSize = System.Double.NaN
@@ -859,12 +853,17 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
     let transform matrix =
         if matrix <> R.Matrix3x2.identity then
             match scopes with
-            | TransformGroup (prior, parent) :: rest when bufferIsEmpty cmds ->
-                scopes <- TransformGroup (R.Matrix3x2.multiply matrix prior, parent) :: rest
-            | _ -> push (TransformGroup (matrix, cmds))
+            | TransformGroup (prior, parent, savedLinear) :: rest when bufferIsEmpty cmds ->
+                let combined = R.Matrix3x2.multiply matrix prior
+                scopes <- TransformGroup (combined, parent, savedLinear) :: rest
+                currentLinear <- R.Matrix3x2.multiply combined savedLinear
+            | _ ->
+                let savedLinear = currentLinear
+                currentLinear <- R.Matrix3x2.multiply matrix savedLinear
+                push (TransformGroup (matrix, cmds, savedLinear))
     let rec closeTransforms () =
         match scopes with
-        | TransformGroup (matrix, parent) :: rest ->
+        | TransformGroup (matrix, parent, savedLinear) :: rest ->
             if not (bufferIsEmpty cmds) then
                 if cmds.HasDynamic then
                     addDynamicNode parent (WrapGroup (matrix, finishBufferNodes cmds))
@@ -873,6 +872,7 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
                 else
                     parent.StaticBuf.Add(Rbt.Renderer.Cmd.Group(matrix, 1.0, resizeToList cmds.StaticBuf))
             cmds <- parent
+            currentLinear <- savedLinear
             scopes <- rest
             closeTransforms ()
         | ScrollGroup (kind, parent) :: rest ->
@@ -1208,7 +1208,7 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
 
         | DrawOp.DrawGlyphs(glyphIds, positions, face, fontSize, weight, _italic, _fallback) ->
           let color = applyOpacity state.Opacity state.FillColor
-          let m = currentLinearTransform scopes
+          let m = currentLinear
           let varInfo =
               if face = lastGlyphFace && weight = lastGlyphWeight && fontSize = lastGlyphSize then
                   lastGlyphVarInfo

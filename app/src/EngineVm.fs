@@ -27,6 +27,40 @@ let private encodeRequest (writeRequest: Browser.VmWire.Writer -> unit) =
     Browser.VmWire.flushWriter writer
     stream.ToArray()
 
+/// Host-only fast encoder for op 1 (open document): avoids the byte-by-byte UTF-16 loop and
+/// intermediate MemoryStream when running on little-endian hosts.
+let private encodeOpenDocumentRequest (url: string) (html: string) (width: float) (height: float) (scale: float) : byte[] =
+    if not BitConverter.IsLittleEndian then
+        encodeRequest (fun w ->
+            w.Byte 1
+            Browser.VmWire.writeString w url
+            Browser.VmWire.writeString w html
+            Browser.VmWire.writeFloat w width
+            Browser.VmWire.writeFloat w height
+            Browser.VmWire.writeFloat w scale)
+    else
+        let urlBytes = url.Length * 2
+        let htmlBytes = html.Length * 2
+        let total = 1 + 4 + urlBytes + 4 + htmlBytes + 24
+        let buf = GC.AllocateUninitializedArray<byte>(total)
+        let span = buf.AsSpan()
+        span.[0] <- 1uy
+        let mutable pos = 1
+        Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), url.Length)
+        pos <- pos + 4
+        if urlBytes > 0 then
+            MemoryMarshal.AsBytes(url.AsSpan()).CopyTo(span.Slice(pos, urlBytes))
+            pos <- pos + urlBytes
+        Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), html.Length)
+        pos <- pos + 4
+        if htmlBytes > 0 then
+            MemoryMarshal.AsBytes(html.AsSpan()).CopyTo(span.Slice(pos, htmlBytes))
+            pos <- pos + htmlBytes
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(pos, 8), width)
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(pos + 8, 8), height)
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(pos + 16, 8), scale)
+        buf
+
 /// The caller supplies a fresh renderer world. The build step exercises the same
 /// operation after capture, before the staged image is published.
 let private runStaticOracle thunk html css width height =
@@ -207,24 +241,25 @@ type Frame =
       Ready: bool
       FiniteAnimationRemainingMs: int }
 
-let private readEnvelope (bytes: byte[]) (readSuccess: Browser.VmWire.Reader -> 'T) : Result<'T, bool * string> =
-    let mutable position = 0
+let private readEnvelopeSlice (bytes: byte[]) (offset: int) (length: int) (readSuccess: Browser.VmWire.Reader -> 'T) : Result<'T, bool * string> =
+    let endPos = offset + length
+    let mutable position = offset
     let reader: Browser.VmWire.Reader =
         { Byte = fun () ->
-            if position >= bytes.Length then failwith "Truncated VM document response"
+            if position >= endPos then failwith "Truncated VM document response"
             let value = int bytes.[position]
             position <- position + 1
             value
-          Remaining = fun () -> bytes.Length - position
+          Remaining = fun () -> endPos - position
           ReadBytes = fun count ->
-            if count < 0 || count > bytes.Length - position then failwith "Truncated VM document response"
+            if count < 0 || count > endPos - position then failwith "Truncated VM document response"
             let slice = Array.zeroCreate<byte> count
             if count > 0 then
                 Array.Copy(bytes, position, slice, 0, count)
                 position <- position + count
             slice
           ReadString = fun count ->
-            if count < 0 || count * 2 > bytes.Length - position then failwith "Truncated VM document response"
+            if count < 0 || count * 2 > endPos - position then failwith "Truncated VM document response"
             let s = Browser.VmWire.readUtf16FromBytes bytes position count
             position <- position + count * 2
             s }
@@ -234,11 +269,14 @@ let private readEnvelope (bytes: byte[]) (readSuccess: Browser.VmWire.Reader -> 
         | 1 -> Error (true, Browser.VmWire.readString reader)
         | 2 -> Error (false, Browser.VmWire.readString reader)
         | tag -> failwithf "Unknown VM document response tag %d" tag
-    if position <> bytes.Length then failwith "Trailing VM document response bytes"
+    if position <> endPos then failwith "Trailing VM document response bytes"
     result
 
-let decodeFrameWithCache (scrollX: float) (scrollY: float) (previousOps: Browser.DrawOp.DrawOp list) (bytes: byte[]) (resolveImage: int -> obj) : Frame =
-    match readEnvelope bytes (fun r ->
+let private readEnvelope (bytes: byte[]) (readSuccess: Browser.VmWire.Reader -> 'T) : Result<'T, bool * string> =
+    readEnvelopeSlice bytes 0 bytes.Length readSuccess
+
+let private decodeFrameSliceWithCache (scrollX: float) (scrollY: float) (previousOps: Browser.DrawOp.DrawOp list) (bytes: byte[]) (offset: int) (length: int) (resolveImage: int -> obj) : Frame =
+    match readEnvelopeSlice bytes offset length (fun r ->
         let w = Browser.VmWire.readFloat r
         let h = Browser.VmWire.readFloat r
         let title = Browser.VmWire.readString r
@@ -263,6 +301,9 @@ let decodeFrameWithCache (scrollX: float) (scrollY: float) (previousOps: Browser
           FiniteAnimationRemainingMs = finiteAnimRemainingMs }) with
     | Ok frame -> frame
     | Error (_, why) -> failwithf "VM document tick failed: %s" why
+
+let decodeFrameWithCache (scrollX: float) (scrollY: float) (previousOps: Browser.DrawOp.DrawOp list) (bytes: byte[]) (resolveImage: int -> obj) : Frame =
+    decodeFrameSliceWithCache scrollX scrollY previousOps bytes 0 bytes.Length resolveImage
 
 let decodeFrame (bytes: byte[]) (resolveImage: int -> obj) : Frame =
     decodeFrameWithCache 0.0 0.0 [] bytes resolveImage
@@ -533,16 +574,15 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     member _.Refresh = refresh
     member internal _.HasScriptContinuation = scriptContinuation
 
-    static member private Call(owner: Document, writeRequest: Browser.VmWire.Writer -> unit) =
+    static member private CallRawDecode(owner: Document, request: byte[], decode: byte[] -> int -> int -> 'T) =
         let thunk = Document.EnsureEntry()
         Document.Activate owner
-        let request = encodeRequest writeRequest
         App.EngineAttribution.Child.mark (App.EngineAttribution.Child.VmEntry + int request.[0])
         App.BrowserDomBridge.withExecutionClockCap 0L (fun () ->
             App.EngineVmHost.withSession owner.Session (fun () ->
                 let prevCanBlock = Js.Runtime.SharedBuffer.getAgentCanBlock ()
                 Js.Runtime.SharedBuffer.setAgentCanBlock false
-                Browser.SharedMemory.setEngineInput request
+                Browser.SharedMemory.setEngineInputOwned request
                 let chain =
                     try Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint documentDispatchLabel thunk
                     finally
@@ -552,12 +592,21 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 if chain <= 0L || chain > int64 Int32.MaxValue then
                     failwithf "VM document entry returned invalid chain %d" chain
                 try
-                    match Browser.SharedMemory.readImmutableBufferChain (int chain) with
-                    | Some response -> response
+                    match Browser.SharedMemory.withImmutableBufferChainBytes (int chain) decode with
+                    | Some result -> result
                     | None -> failwithf "VM document response chain %d disappeared" chain
                 finally
                     Browser.SharedMemory.releaseImmutableBufferChain (int chain) |> ignore
                     App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmChainRead))
+
+    static member private Call(owner: Document, writeRequest: Browser.VmWire.Writer -> unit) =
+        let request = encodeRequest writeRequest
+        Document.CallRawDecode(owner, request, fun buf off len ->
+            if off = 0 && len = buf.Length then buf
+            else
+                let copy = Array.zeroCreate<byte> len
+                Buffer.BlockCopy(buf, off, copy, 0, len)
+                copy)
 
     member private _.Session = session
 
@@ -570,18 +619,12 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         let response =
             try
                 App.BrowserDomBridge.withExecutionClockCap 0L (fun () ->
-                    Document.Call(this, fun w ->
-                        w.Byte 1
-                        Browser.VmWire.writeString w url
-                        Browser.VmWire.writeString w html
-                        Browser.VmWire.writeFloat w width
-                        Browser.VmWire.writeFloat w height
-                        Browser.VmWire.writeFloat w scale)
-                    |> fun bytes ->
-                        Document.ReadEnvelope(this, bytes, fun r ->
+                    let request = encodeOpenDocumentRequest url html width height scale
+                    Document.CallRawDecode(this, request, fun buf off len ->
+                        readEnvelopeSlice buf off len (fun r ->
                             if Browser.VmWire.readBool r then
                                 Some (Browser.VmWire.readFloat r, Browser.VmWire.readString r)
-                            else None))
+                            else None)))
             with _ ->
                 this.Dispose()
                 reraise()
@@ -683,7 +726,19 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 Browser.VmWire.writeFloat w value)
 
     member _.Tick(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Frame =
-        let frame = decodeFrameWithCache scrollX scrollY lastOps (this.TickBytes(width, height, scale, scrollX, scrollY)) session.ResolveImage
+        viewport <- width, height, scale
+        Document.Activate this
+        let request =
+            encodeRequest (fun w ->
+                w.Byte 2
+                Browser.VmWire.writeFloat w width
+                Browser.VmWire.writeFloat w height
+                Browser.VmWire.writeFloat w scale
+                Browser.VmWire.writeFloat w scrollX
+                Browser.VmWire.writeFloat w scrollY)
+        let frame =
+            Document.CallRawDecode(this, request, fun buf off len ->
+                decodeFrameSliceWithCache scrollX scrollY lastOps buf off len session.ResolveImage)
         lastOps <- frame.Ops
         frame
 
