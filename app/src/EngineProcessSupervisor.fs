@@ -596,15 +596,52 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
             let mutable stderrDrain: Task = Task.CompletedTask
             let tail = LogTail()
             try
-                let info = ProcessStartInfo("dotnet")
+                let assemblyPath = Assembly.GetExecutingAssembly().Location
+                let isNativeElfApphost (path: string) =
+                    if String.IsNullOrEmpty path || not (File.Exists path) then false
+                    else
+                        try
+                            use fs = File.OpenRead path
+                            let magic = Array.zeroCreate<byte> 4
+                            fs.Read(magic, 0, 4) = 4
+                            && magic.[0] = 0x7Fuy && magic.[1] = 0x45uy && magic.[2] = 0x4Cuy && magic.[3] = 0x46uy
+                        with _ -> false
+                let apphostPath =
+                    if OperatingSystem.IsLinux() then Path.ChangeExtension(assemblyPath, null)
+                    else ""
+                let runtimeRoot =
+                    match Environment.GetEnvironmentVariable "DOTNET_ROOT" with
+                    | v when not (String.IsNullOrEmpty v) && Directory.Exists v -> v
+                    | _ ->
+                        let coreDir = Path.GetDirectoryName(typeof<obj>.Assembly.Location)
+                        if String.IsNullOrEmpty coreDir then ""
+                        else
+                            let d1 = Path.GetDirectoryName coreDir
+                            let d2 = if String.IsNullOrEmpty d1 then "" else Path.GetDirectoryName d1
+                            let d3 = if String.IsNullOrEmpty d2 then "" else Path.GetDirectoryName d2
+                            if not (String.IsNullOrEmpty d3) && File.Exists(Path.Combine(d3, "dotnet")) then d3 else ""
+                let info =
+                    if isNativeElfApphost apphostPath && not (String.IsNullOrEmpty runtimeRoot) then
+                        let psi = ProcessStartInfo(apphostPath)
+                        psi.Environment.["DOTNET_ROOT"] <- runtimeRoot
+                        psi
+                    else
+                        let psi = ProcessStartInfo("dotnet")
+                        psi.ArgumentList.Add(assemblyPath)
+                        psi
                 info.UseShellExecute <- false
                 info.RedirectStandardOutput <- true
                 info.RedirectStandardError <- true
                 info.CreateNoWindow <- true
-                info.ArgumentList.Add(Assembly.GetExecutingAssembly().Location)
                 info.ArgumentList.Add(if script then "--engine-script-worker" else "--engine-document-worker")
+                if Environment.GetEnvironmentVariable "BROWSER_WORKER_DIAGNOSTICS" <> "1" then
+                    info.Environment.["DOTNET_EnableDiagnostics"] <- "0"
                 info.Environment.["DOTNET_TieredCompilationQuickJit"] <- "1"
-                info.Environment.["JS_SNAPSHOT_READONLY"] <- "1"
+                if not script then
+                    info.Environment.["JS_SNAPSHOT_READONLY"] <- "1"
+                let verifiedKey = Environment.GetEnvironmentVariable "JS_SNAPSHOT_VERIFIED_KEY"
+                if not (String.IsNullOrEmpty verifiedKey) then
+                    info.Environment.["JS_SNAPSHOT_VERIFIED_KEY"] <- verifiedKey
                 info.Environment.["DOTNET_gcServer"] <- "0"
                 if script then
                     let gcLimit =
@@ -782,6 +819,8 @@ module Spare =
         [| "BROWSER_DOCUMENT_TIMEOUT_S"; "BROWSER_OVERLAY_SCROLLBARS"; "BROWSER_PAGE_CONSOLE"
            "BROWSER_REPLAY_DATE_MS"; "BROWSER_HTTP_CACHE_MODE"; "JS_SNAPSHOT_LOAD"
            "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_REQUIRED"; "JS_SNAPSHOT_ALLOW_STALE"
+           // JS_SNAPSHOT_VERIFIED_KEY is intentionally excluded: Main.fs launches slot 0
+           // before configureVm() sets it, so including it discards the launch spare.
            "JS_HEAP_SIZE_MB"; "JS_GC_NURSERY_KB"; "JS_PERFMAP"; "JS_BUILTIN_COUNTERS"
            "JS_GC_PAUSE_LOG"; "WASM_TIER_TRACE"; "JS_TIER_TRACE"; "WASM_PAGE_TRACE"
            "ENGINE_START_LOG" |]

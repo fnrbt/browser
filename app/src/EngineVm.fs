@@ -17,7 +17,8 @@ open System.Runtime.InteropServices
 let private documentDispatchLabel = "engine-document-dispatch"
 
 let private requiredThunkLabels () =
-    Array.append App.BrowserDomBridge.browserRuntimeThunkLabels [| documentDispatchLabel |]
+    Array.append App.BrowserDomBridge.browserRuntimeThunkLabels
+        [| documentDispatchLabel; Js.Program.ProgramStringCompletionThunkLabel |]
 
 let private encodeRequest (writeRequest: Browser.VmWire.Writer -> unit) =
     use stream = new MemoryStream()
@@ -154,11 +155,12 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
             let compileEntry = compiler.GetType("Browser.EngineCompiler").GetMethod("compileEntryForSnapshot")
             let documentAddr = compileEntry.Invoke(null, [| box (engineSources repoRoot); box "documentMain" |]) :?> int64
             let tEngine = sw.ElapsedMilliseconds - tRuntime
+            let jit = Js.Program.ensureJitInitialized ()
+            let strCompletionEntry = Js.Program.prepareProgramStringCompletionThunkForSnapshot jit
             Js.Program.recaptureRuntimeImageForCurrentWorld ()
             let thunks =
                 let existing = Js.Program.tryGetLoadedRuntimeThunkAddresses () |> Option.defaultValue [||]
-                Array.append existing [| documentDispatchLabel, documentAddr |]
-            let jit = Js.Program.ensureJitInitialized ()
+                Array.append existing [| documentDispatchLabel, documentAddr; strCompletionEntry |]
             // Keep RuntimeImage clean for the static oracle self-test, and separately
             // pre-bake the full browser QuoteLang runtime world + DOM bindings into BrowserRuntimeImage.
             Js.Program.newWorldFromRuntimeImage ()
@@ -350,6 +352,9 @@ let private configure (validate: bool) =
                 if validate then
                     Js.Runtime.Snapshot.validateForPublication configuredPath
                         (requiredThunkLabels ())
+                    match Js.Runtime.Snapshot.tryGetValidatedKeyHex () with
+                    | Some hex -> Environment.SetEnvironmentVariable("JS_SNAPSHOT_VERIFIED_KEY", hex)
+                    | None -> ()
                 None
             with ex ->
                 Some (sprintf "engine image unusable: %s (%s)" configuredPath ex.Message)
@@ -464,7 +469,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             nativeServices |> Option.map (fun services -> fun bytes ->
                 let payload, body = services.Query bytes
                 ({ Payload = payload; Body = body }: App.EngineVmHost.QueryResponse))
-        new App.EngineVmHost.Session(state.MediaSession, ?inputs = inputs, ?query = query, documentUrl = url)
+        new App.EngineVmHost.Session(state.MediaSession.Value, ?inputs = inputs, ?query = query, documentUrl = url)
     let mutable session = makeSession bridge
     let mutable lastOps : Browser.DrawOp.DrawOp list = []
     let mutable refresh: (float * string) option = None

@@ -1651,13 +1651,13 @@ type WsEventKind =
     | WsClose of code: int * reasonChainId: int
     | WsError of messageChainId: int
 
-let mutable private wsConnections = new App.DocumentSocketServices.Session(onReady = wakeHostWait)
+let mutable private wsConnections = lazy (new App.DocumentSocketServices.Session(onReady = wakeHostWait))
 let mutable private wsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
 let mutable private nextWsId = 1
 // WebRTC state — events come from Platform.WebRtcManager, consumed by JS builtins
 let mutable private rtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
 let mutable private rtcJsonEvents = System.Collections.Concurrent.ConcurrentQueue<string>()
-let mutable private rtcSession = Platform.WebRtcManager.Session(onReady = wakeHostWait)
+let mutable private rtcSession = lazy (Platform.WebRtcManager.Session(onReady = wakeHostWait))
 
 let private createWsChainFromBytes (bytes: byte[]) : int =
     let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer bytes
@@ -1750,7 +1750,7 @@ let private startWebSocketConnectionFromChains (id: int) (urlChainId: int) (prot
         let accepted =
             match nativeServices with
             | Some services -> services.SocketConnect id url names
-            | None -> wsConnections.Connect(id, url, names)
+            | None -> wsConnections.Value.Connect(id, url, names)
         if accepted then 1 else 0
     | _ -> 0
 
@@ -1761,7 +1761,7 @@ let private sendWsChainFromPrimitives (id: int) (opcode: int) (chainId: int) : i
             let accepted =
                 match nativeServices with
                 | Some services -> services.SocketSend id opcode bytes
-                | None -> wsConnections.Send(id, opcode, bytes)
+                | None -> wsConnections.Value.Send(id, opcode, bytes)
             if accepted then 1 else 0
         | _ -> 0
     finally releaseChainIfPresent chainId
@@ -1770,7 +1770,7 @@ let private wsCloseFromPrimitives (id: int) (code: int) : int =
     let accepted =
         match nativeServices with
         | Some services -> services.SocketClose id code
-        | None -> wsConnections.Close(id, code)
+        | None -> wsConnections.Value.Close(id, code)
     if accepted then 1 else 0
 
 // ============================================================================
@@ -1805,14 +1805,14 @@ let private rtcCreatePeerConnection (iceServersChainId: int) : int =
     let servers = parseIceServers iceServersChainId
     match nativeServices with
     | Some services -> services.RtcCreatePeer servers
-    | None -> rtcSession.CreatePeerConnection servers
+    | None -> rtcSession.Value.CreatePeerConnection servers
 
 let private rtcCreateOffer (pcId: int) : int =
-    let sdp = match nativeServices with Some services -> services.RtcCreateOffer pcId | None -> rtcSession.CreateOffer pcId
+    let sdp = match nativeServices with Some services -> services.RtcCreateOffer pcId | None -> rtcSession.Value.CreateOffer pcId
     createWsChainFromString sdp
 
 let private rtcCreateAnswer (pcId: int) : int =
-    let sdp = match nativeServices with Some services -> services.RtcCreateAnswer pcId | None -> rtcSession.CreateAnswer pcId
+    let sdp = match nativeServices with Some services -> services.RtcCreateAnswer pcId | None -> rtcSession.Value.CreateAnswer pcId
     createWsChainFromString sdp
 
 let private rtcSetLocalDescription (pcId: int) (typeChainId: int) (sdpChainId: int) : int =
@@ -1821,7 +1821,7 @@ let private rtcSetLocalDescription (pcId: int) (typeChainId: int) (sdpChainId: i
     let kind = if sdpType = "" then "offer" else sdpType
     match nativeServices with
     | Some services -> services.RtcSetLocal pcId kind sdp
-    | None -> rtcSession.SetLocalDescription(pcId, kind, sdp)
+    | None -> rtcSession.Value.SetLocalDescription(pcId, kind, sdp)
     1
 
 let private rtcSetRemoteDescription (pcId: int) (typeChainId: int) (sdpChainId: int) : int =
@@ -1830,7 +1830,7 @@ let private rtcSetRemoteDescription (pcId: int) (typeChainId: int) (sdpChainId: 
     let kind = if sdpType = "" then "answer" else sdpType
     match nativeServices with
     | Some services -> services.RtcSetRemote pcId kind sdp
-    | None -> rtcSession.SetRemoteDescription(pcId, kind, sdp)
+    | None -> rtcSession.Value.SetRemoteDescription(pcId, kind, sdp)
     1
 
 let private rtcAddIceCandidate (pcId: int) (candidateChainId: int) (sdpMidChainId: int) : int =
@@ -1839,26 +1839,26 @@ let private rtcAddIceCandidate (pcId: int) (candidateChainId: int) (sdpMidChainI
     let mid = if sdpMid = "" then "0" else sdpMid
     match nativeServices with
     | Some services -> services.RtcAddIce pcId candidate mid
-    | None -> rtcSession.AddIceCandidate(pcId, candidate, mid)
+    | None -> rtcSession.Value.AddIceCandidate(pcId, candidate, mid)
     1
 
 let private rtcClosePeerConnection (pcId: int) : int =
-    match nativeServices with Some services -> services.RtcClose pcId | None -> rtcSession.ClosePeerConnection pcId
+    match nativeServices with Some services -> services.RtcClose pcId | None -> rtcSession.Value.ClosePeerConnection pcId
     1
 
 let private rtcEnableMedia (pcId: int) : int =
-    match nativeServices with Some services -> services.RtcEnableMedia pcId | None -> rtcSession.EnableMedia pcId
+    match nativeServices with Some services -> services.RtcEnableMedia pcId | None -> rtcSession.Value.EnableMedia pcId
     1
 
 let private rtcCreateDataChannel (pcId: int) (labelChainId: int) : int =
     let label = takeUtf8ChainString labelChainId
-    match nativeServices with Some services -> services.RtcCreateDataChannel pcId label | None -> rtcSession.CreateDataChannel(pcId, label)
+    match nativeServices with Some services -> services.RtcCreateDataChannel pcId label | None -> rtcSession.Value.CreateDataChannel(pcId, label)
 
 let private rtcSendDataChannel (pcId: int) (dcId: int) (dataChainId: int) : int =
     let data = takeUtf8ChainString dataChainId
     match nativeServices with
     | Some services -> services.RtcSendDataChannel pcId dcId data
-    | None -> rtcSession.SendDataChannelMessage(pcId, dcId, data)
+    | None -> rtcSession.Value.SendDataChannelMessage(pcId, dcId, data)
     1
 
 let private rtcRpc (pcId: int) (opChainId: int) (argChainId: int) : int =
@@ -1867,7 +1867,7 @@ let private rtcRpc (pcId: int) (opChainId: int) (argChainId: int) : int =
     let result =
         match nativeServices with
         | Some services -> services.RtcRpc pcId op argJson
-        | None -> rtcSession.HandleRpc(pcId, op, argJson)
+        | None -> rtcSession.Value.HandleRpc(pcId, op, argJson)
     createWsChainFromString result
 
 let private rtcTakeEvent () : int =
@@ -1882,7 +1882,7 @@ let mutable private currentEventTypeForJs = 0
 let mutable private ringBuiltinsRegistered = false
 let mutable private hostAsyncReadyProbe : (unit -> bool) = fun () -> false
 
-let mutable private mediaSession = new App.DocumentMediaServices.Session()
+let mutable private mediaSession = lazy (new App.DocumentMediaServices.Session())
 
 type VmWindowCommand =
     | VmNavigate of int * string
@@ -1928,18 +1928,24 @@ type BridgeTabState = {
     ModuleLoads: ModuleLoadState
     TotalFetchesStarted: int
     TotalFetchesCompleted: int
-    WsConnections: App.DocumentSocketServices.Session
+    WsConnections: Lazy<App.DocumentSocketServices.Session>
     WsEvents: System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>
     NextWsId: int
-    MediaSession: App.DocumentMediaServices.Session
+    MediaSession: Lazy<App.DocumentMediaServices.Session>
     VmWindow: VmWindowState option
     WasmRealm: App.BrowserWasm.Realm option
     WebGlRealm: App.BrowserWebGl.Realm option
     WebGpuRealm: App.BrowserWebGpu.Realm option
-    RtcSession: Platform.WebRtcManager.Session
+    RtcSession: Lazy<Platform.WebRtcManager.Session>
     RtcEvents: System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>
     RtcJsonEvents: System.Collections.Concurrent.ConcurrentQueue<string>
 }
+
+// Track whether lazy graphics/wasm features have been instantiated in this process so
+// tab save/restore/dispose/reset skip untouched modules (declared ahead of saveBridgeState).
+let mutable private wasmTouched = false
+let mutable private webGlTouched = false
+let mutable private webGpuTouched = false
 
 /// Save current module-level bridge state into a snapshot
 let saveBridgeState () : BridgeTabState =
@@ -1978,9 +1984,9 @@ let saveBridgeState () : BridgeTabState =
         WsEvents = wsEvents
         NextWsId = nextWsId
         VmWindow = vmWindowState
-        WasmRealm = App.BrowserWasm.capture()
-        WebGlRealm = App.BrowserWebGl.capture()
-        WebGpuRealm = App.BrowserWebGpu.capture()
+        WasmRealm = if wasmTouched then App.BrowserWasm.capture() else None
+        WebGlRealm = if webGlTouched then App.BrowserWebGl.capture() else None
+        WebGpuRealm = if webGpuTouched then App.BrowserWebGpu.capture() else None
         RtcSession = rtcSession
         RtcEvents = rtcEvents
         RtcJsonEvents = rtcJsonEvents
@@ -2021,9 +2027,15 @@ let restoreBridgeState (s: BridgeTabState) =
     wsEvents <- s.WsEvents
     mediaSession <- s.MediaSession
     vmWindowState <- s.VmWindow
-    App.BrowserWasm.restore s.WasmRealm
-    App.BrowserWebGl.restore s.WebGlRealm
-    App.BrowserWebGpu.restore s.WebGpuRealm
+    if s.WasmRealm.IsSome || wasmTouched then
+        if s.WasmRealm.IsSome then wasmTouched <- true
+        App.BrowserWasm.restore s.WasmRealm
+    if s.WebGlRealm.IsSome || webGlTouched then
+        if s.WebGlRealm.IsSome then webGlTouched <- true
+        App.BrowserWebGl.restore s.WebGlRealm
+    if s.WebGpuRealm.IsSome || webGpuTouched then
+        if s.WebGpuRealm.IsSome then webGpuTouched <- true
+        App.BrowserWebGpu.restore s.WebGpuRealm
     nextWsId <- s.NextWsId
     rtcSession <- s.RtcSession
     rtcEvents <- s.RtcEvents
@@ -2057,15 +2069,15 @@ let freshBridgeState () : BridgeTabState =
         ModuleLoads = freshModuleLoadState()
         TotalFetchesStarted = 0
         TotalFetchesCompleted = 0
-        WsConnections = new App.DocumentSocketServices.Session(onReady = wakeHostWait)
+        WsConnections = lazy (new App.DocumentSocketServices.Session(onReady = wakeHostWait))
         WsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
-        MediaSession = new App.DocumentMediaServices.Session()
+        MediaSession = lazy (new App.DocumentMediaServices.Session())
         NextWsId = 1
         VmWindow = None
         WasmRealm = None
         WebGlRealm = None
         WebGpuRealm = None
-        RtcSession = Platform.WebRtcManager.Session(onReady = wakeHostWait)
+        RtcSession = lazy (Platform.WebRtcManager.Session(onReady = wakeHostWait))
         RtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
         RtcJsonEvents = System.Collections.Concurrent.ConcurrentQueue<string>()
     }
@@ -2086,12 +2098,12 @@ let private releasePendingFetchTasks
     recorded.Clear()
 
 let disposeBridgeState (s: BridgeTabState) : unit =
-    App.BrowserWasm.dispose s.WasmRealm
-    App.BrowserWebGl.dispose s.WebGlRealm
-    App.BrowserWebGpu.dispose s.WebGpuRealm
+    if s.WasmRealm.IsSome then App.BrowserWasm.dispose s.WasmRealm
+    if s.WebGlRealm.IsSome then App.BrowserWebGl.dispose s.WebGlRealm
+    if s.WebGpuRealm.IsSome then App.BrowserWebGpu.dispose s.WebGpuRealm
     releasePendingFetchTasks s.FetchTasks s.ReplayFetchTasks
     s.ReadyFetchIds.Clear()
-    (s.WsConnections :> System.IDisposable).Dispose()
+    if s.WsConnections.IsValueCreated then (s.WsConnections.Value :> System.IDisposable).Dispose()
     lock s.WsEvents (fun () ->
         for _, kind in s.WsEvents.ToArray() do releaseWsEventBuffers kind
         s.WsEvents.Clear())
@@ -2100,10 +2112,10 @@ let disposeBridgeState (s: BridgeTabState) : unit =
     s.CompletedFetches.Clear()
     s.AnnouncedFetchResponses.Clear()
     releaseTrackedFetchBodyChainRefs s.LiveFetchBodyChainRefs
-    s.RtcSession.Dispose()
+    if s.RtcSession.IsValueCreated then s.RtcSession.Value.Dispose()
     s.RtcEvents.Clear()
     s.RtcJsonEvents.Clear()
-    (s.MediaSession :> System.IDisposable).Dispose()
+    if s.MediaSession.IsValueCreated then (s.MediaSession.Value :> System.IDisposable).Dispose()
 
 // ============================================================================
 // Browser runtime surfaces
@@ -2359,7 +2371,7 @@ let sweepWsEventsToRing () : bool =
                         keepWriting <- false
             wrote
 
-let hasPendingWebSocketEvents () = not wsEvents.IsEmpty || (nativeServices.IsNone && wsConnections.TryPeekEvent().IsSome)
+let hasPendingWebSocketEvents () = not wsEvents.IsEmpty || (nativeServices.IsNone && wsConnections.IsValueCreated && wsConnections.Value.TryPeekEvent().IsSome)
 
 let private hasOverdueHostTimer () =
     lock hostTimerLock (fun () ->
@@ -2395,7 +2407,7 @@ let private hostAsyncReadyForRuntimeLoop () : bool =
         completedFetches.Count > 0
         || vmTimerFetchYieldActive()
         || hasPendingWebSocketEvents()
-        || (nativeServices.IsNone && rtcSession.HasPendingEvents)
+        || (nativeServices.IsNone && rtcSession.IsValueCreated && rtcSession.Value.HasPendingEvents)
         || not rtcEvents.IsEmpty
 
 do hostAsyncReadyProbe <- hostAsyncReadyForRuntimeLoop
@@ -2407,10 +2419,10 @@ let sweepRtcEventsToRing () : bool =
     | Some region ->
     // The bridge owns the local event queue. A remote document imports events
     // only via its injected service, never via the process-global RTC manager.
-    if nativeServices.IsNone then
+    if nativeServices.IsNone && rtcSession.IsValueCreated then
         let mutable keep = true
         while keep && rtcEvents.Count < 64 do
-            match rtcSession.TakeEvent() with
+            match rtcSession.Value.TakeEvent() with
             | Some event -> rtcEvents.Enqueue(event)
             | None -> keep <- false
 
@@ -2468,11 +2480,12 @@ let private sweepAsyncToRing () : bool =
             services.Poll()
             drain()
     | None ->
-        let mutable keep = true
-        while keep && wsEvents.Count < 64 do
-            match wsConnections.TakeEvent() with
-            | Some (id, kind) -> importSocketEvent id kind
-            | None -> keep <- false
+        if wsConnections.IsValueCreated then
+            let mutable keep = true
+            while keep && wsEvents.Count < 64 do
+                match wsConnections.Value.TakeEvent() with
+                | Some (id, kind) -> importSocketEvent id kind
+                | None -> keep <- false
     // Sweep each source even when an earlier one wrote an event.
     let fetch = sweepFetchesToRing ()
     let sockets = sweepWsEventsToRing ()
@@ -2486,7 +2499,7 @@ let hasReadyWork () : bool =
     || completedFetches.Count > 0
     || hasPendingWebSocketEvents()
     || not rtcEvents.IsEmpty
-    || (nativeServices.IsNone && rtcSession.HasPendingEvents)
+    || (nativeServices.IsNone && rtcSession.IsValueCreated && rtcSession.Value.HasPendingEvents)
 
 let hasDueTimers () : bool =
     hasOverdueHostTimer()
@@ -2636,7 +2649,7 @@ let private traceMedia (message: string) =
         eprintfn "[media] %s" message
 
 let private mediaMseCreateFromPrimitive () : int =
-    let id = match nativeServices with Some services -> services.MediaCreate() | None -> mediaSession.Create()
+    let id = match nativeServices with Some services -> services.MediaCreate() | None -> mediaSession.Value.Create()
     mediaBridgeCreates <- mediaBridgeCreates + 1
     mediaBridgeLastMseId <- id
     traceMedia (sprintf "mse-create mse=%d" id)
@@ -2650,7 +2663,7 @@ let private mediaMseAppendFromPrimitive (mseId: int) (chainId: int) : int =
                 let result =
                     match nativeServices with
                     | Some services -> services.MediaAppend mseId segments
-                    | None -> mediaSession.Append(mseId, segments)
+                    | None -> mediaSession.Value.Append(mseId, segments)
                 if result > 0 then
                     if mseId > 0 then
                         let bytesWritten = segments |> List.sumBy (fun segment -> int64 segment.Count)
@@ -2674,7 +2687,7 @@ let private mediaMseAppendFromPrimitive (mseId: int) (chainId: int) : int =
         if chainId > 0 then Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
 
 let private mediaMseEndFromPrimitive (mseId: int) : int =
-    let ended = match nativeServices with Some services -> services.MediaEnd mseId | None -> mediaSession.End mseId
+    let ended = match nativeServices with Some services -> services.MediaEnd mseId | None -> mediaSession.Value.End mseId
     if ended then
         mediaBridgeEnds <- mediaBridgeEnds + 1
         mediaBridgeLastMseId <- mseId
@@ -2929,16 +2942,22 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) (documen
         else
             lazyFeatureInstalled.[featureId] <- true
             match featureId with
-            | 0 -> App.BrowserWasm.compileAndPrepare jit
-            | 1 -> App.BrowserWebGl.compileAndPrepare jit stageBytesToCanvasShm
-            | 2 -> App.BrowserWebGpu.compileAndPrepare jit stageBytesToCanvasShm
+            | 0 ->
+                wasmTouched <- true
+                App.BrowserWasm.compileAndPrepare jit
+            | 1 ->
+                webGlTouched <- true
+                App.BrowserWebGl.compileAndPrepare jit stageBytesToCanvasShm
+            | 2 ->
+                webGpuTouched <- true
+                App.BrowserWebGpu.compileAndPrepare jit stageBytesToCanvasShm
             | 3 -> Js.Program.compilePageScriptForNativeExecution jit textCodingScript.Value
             | 4 -> Js.Program.compilePageScriptForNativeExecution jit webRtcScript.Value
             | 5 -> Js.Compile.Compile.compileWithBuiltinAccessNative true jit sharedCloneBridgeScript
             | _ -> 0n
-    App.BrowserWasm.resetForNewWorld ()
-    App.BrowserWebGl.resetForNewWorld stageBytesToCanvasShm
-    App.BrowserWebGpu.resetForNewWorld stageBytesToCanvasShm
+    if wasmTouched then App.BrowserWasm.resetForNewWorld ()
+    if webGlTouched then App.BrowserWebGl.resetForNewWorld stageBytesToCanvasShm
+    if webGpuTouched then App.BrowserWebGpu.resetForNewWorld stageBytesToCanvasShm
     if not prebaked then
         runQuoteLangInstaller jit "quotelang-lazy-features-install" (fun () -> Js.QuoteLang.LazyFeaturesRuntime.globalsQuotation)
         Js.Compile.BaselineV4.invalidateAllICSlots()

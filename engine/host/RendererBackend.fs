@@ -9,69 +9,6 @@ open Browser.DrawOp
 // Module abbreviation to avoid name conflicts with DrawOp's Color, FillRule, Filter, etc.
 module R = Rbt.Renderer.Types
 
-// A 1:1 smooth DrawImage is almost a Blit, but the renderer normalizes pixel
-// centres and then multiplies back. A one-ulp miss can truncate a channel by
-// one. Keep those samples, including their alpha, exactly as Raster draws them.
-let private canvasColumnCache = ConcurrentDictionary<int, bool * struct (int * float)[]>()
-
-let private getCanvasAxisInfo (size: int) : bool * struct (int * float)[] =
-    match canvasColumnCache.TryGetValue size with
-    | true, info -> info
-    | false, _ ->
-        let columns = ResizeArray<struct (int * float)>()
-        for i = 0 to size - 1 do
-            let u = (float i + 0.5) / float size * float size - 0.5
-            if u <> float i then columns.Add(struct (i, u))
-        let info = (columns.Count = 0, columns.ToArray())
-        if canvasColumnCache.Count < 64 then
-            canvasColumnCache.TryAdd(size, info) |> ignore
-        info
-
-let private sampleCanvas (src: R.Framebuffer) =
-    let inline coordinate size i = (float i + 0.5) / float size * float size - 0.5
-    let exactW, columns = getCanvasAxisInfo src.W
-    let exactH, _ = getCanvasAxisInfo src.H
-    if exactW && exactH then src
-    else
-        // Usually only one axis misses its centre. Interpolate that pair
-        // directly, retaining the renderer's truncation and channel order.
-        let inline mix (a: uint32) (b: uint32) t =
-            let inline channel x y = byte (float x + (float y - float x) * t)
-            R.Pixel.pack (channel (R.Pixel.b a) (R.Pixel.b b)) (channel (R.Pixel.g a) (R.Pixel.g b))
-                         (channel (R.Pixel.r a) (R.Pixel.r b)) (channel (R.Pixel.a a) (R.Pixel.a b))
-        let pixels = System.GC.AllocateUninitializedArray<uint32>(src.W * src.H)
-        let original = src.Px.Span
-        for y = 0 to src.H - 1 do
-            let row = y * src.W
-            let v = coordinate src.H y
-            if v = float y then
-                original.Slice(row, src.W).CopyTo(System.Span<uint32>(pixels, row, src.W))
-                for c = 0 to columns.Length - 1 do
-                    let struct (x, u) = columns.[c]
-                    let left = int (floor u)
-                    let a = original.[row + max 0 left]
-                    let b = original.[row + min (src.W - 1) (left + 1)]
-                    pixels.[row + x] <- mix a b (u - float left)
-            else
-                let top = int (floor v)
-                let a = max 0 top * src.W
-                let b = min (src.H - 1) (top + 1) * src.W
-                let t = v - float top
-                for x = 0 to src.W - 1 do
-                    pixels.[row + x] <- mix original.[a + x] original.[b + x] t
-                for c = 0 to columns.Length - 1 do
-                    let struct (x, u) = columns.[c]
-                    pixels.[row + x] <- Rbt.Renderer.Raster.sampleBilinear src u v
-        R.Framebuffer.ofArray pixels src.W src.H
-
-// CanvasRaster publishes immutable snapshots. Sample lazily, after culling,
-// and never change the pixels retained for readback or subsequent draws.
-let private canvasSamples = ConditionalWeakTable<R.Framebuffer, Lazy<R.Framebuffer>>()
-
-let internal registerCanvasFrame (frame: R.Framebuffer) =
-    canvasSamples.GetValue(frame, fun src -> lazy (sampleCanvas src)) |> ignore
-    frame
-
 let private reducedImageCache =
     ConditionalWeakTable<R.Framebuffer, ConcurrentDictionary<struct (int * int * int * int * int * int), R.Framebuffer * R.Rect>>()
 
@@ -120,26 +57,14 @@ let private getReducedImage (srcFb: R.Framebuffer) (srcRect: R.Rect) (dstRect: R
         else
             reducedFb, reducedSrc, dstRect, true
 
-// Prepare visible raster images after culling: substitute 1:1 canvas Blit and
-// defer expensive ImageReduction downscaling until offscreen images are culled away.
-let rec private prepareRasterCmd (m: R.Matrix3x2) (canCanvasBlit: bool) (cmd: Rbt.Renderer.Cmd) : Rbt.Renderer.Cmd =
-    let inline integral (x: float) = float (int x) = x
+// Prepare visible raster images after culling: defer expensive ImageReduction
+// downscaling until offscreen images are culled away.
+let rec private prepareRasterCmd (m: R.Matrix3x2) (cmd: Rbt.Renderer.Cmd) : Rbt.Renderer.Cmd =
     match cmd with
     | Rbt.Renderer.Cmd.DrawImage(src, region, dst, true) ->
-        if canCanvasBlit
-           && region.Pos.X = 0.0<R.px> && region.Pos.Y = 0.0<R.px>
-           && float region.Size.X = float src.W && float region.Size.Y = float src.H
-           && dst.Size = region.Size && integral (float dst.Pos.X) && integral (float dst.Pos.Y) then
-            match canvasSamples.TryGetValue src with
-            | true, samples -> Rbt.Renderer.Cmd.Blit(samples.Value, dst.Pos, 1.0)
-            | _ ->
-                let outFb, outSrc, outDst, smooth = getReducedImage src region dst m
-                if obj.ReferenceEquals(outFb, src) && obj.ReferenceEquals(outSrc, region) && obj.ReferenceEquals(outDst, dst) && smooth then cmd
-                else Rbt.Renderer.Cmd.DrawImage(outFb, outSrc, outDst, smooth)
-        else
-            let outFb, outSrc, outDst, smooth = getReducedImage src region dst m
-            if obj.ReferenceEquals(outFb, src) && obj.ReferenceEquals(outSrc, region) && obj.ReferenceEquals(outDst, dst) && smooth then cmd
-            else Rbt.Renderer.Cmd.DrawImage(outFb, outSrc, outDst, smooth)
+        let outFb, outSrc, outDst, smooth = getReducedImage src region dst m
+        if obj.ReferenceEquals(outFb, src) && obj.ReferenceEquals(outSrc, region) && obj.ReferenceEquals(outDst, dst) && smooth then cmd
+        else Rbt.Renderer.Cmd.DrawImage(outFb, outSrc, outDst, smooth)
     | Rbt.Renderer.Cmd.Group(gm, op, children) ->
         let children' = prepareRasterImages (R.Matrix3x2.multiply gm m) children
         if obj.ReferenceEquals(children', children) then cmd else Rbt.Renderer.Cmd.Group(gm, op, children')
@@ -176,15 +101,11 @@ let rec private prepareRasterCmd (m: R.Matrix3x2) (canCanvasBlit: bool) (cmd: Rb
     | other -> other
 
 and prepareRasterImages (m: R.Matrix3x2) (commands: Rbt.Renderer.Cmd list) : Rbt.Renderer.Cmd list =
-    let inline integral (x: float) = float (int x) = x
-    let canCanvasBlit =
-        m.M11 = 1.0 && m.M22 = 1.0 && m.M12 = 0.0 && m.M21 = 0.0
-        && integral m.DX && integral m.DY
     let mutable cur = commands
     let mutable buf : ResizeArray<Rbt.Renderer.Cmd> = null
     while not cur.IsEmpty do
         let head = cur.Head
-        let head' = prepareRasterCmd m canCanvasBlit head
+        let head' = prepareRasterCmd m head
         if not (isNull buf) then
             buf.Add(head')
         elif not (obj.ReferenceEquals(head', head)) then
@@ -673,8 +594,9 @@ let rec private resolveNodes (scrollX: float) (scrollY: float) (nodes: ScrollNod
         let mutable cur = nodes
         while not cur.IsEmpty do
             match cur.Head with
-            | StaticCmds cmds ->
-                addListToResize out cmds
+            | StaticCmds [] -> ()
+            | StaticCmds [single] -> out.Add single
+            | StaticCmds cmds -> out.Add(Rbt.Renderer.Cmd.Group(R.Matrix3x2.identity, 1.0, cmds))
             | DynamicLayer (kind, children) ->
                 let childCmds = resolveNodes scrollX scrollY children
                 if not childCmds.IsEmpty then
@@ -1418,11 +1340,14 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
                     lastFontData <- f
                     f
             let c = applyOpacity state.Opacity (toColor color)
-            let glyphs =
-                [| for i in 0 .. glyphIds.Length - 1 do
-                    let (gx, gy) = positions.[i]
-                    yield { Rbt.Renderer.Text.GlyphId = int glyphIds.[i]
-                            Rbt.Renderer.Text.X = gx; Rbt.Renderer.Text.Y = gy; Rbt.Renderer.Text.XAdv = 0.0 } |]
+            let glyphs = Array.zeroCreate<Rbt.Renderer.Text.PositionedGlyph> glyphIds.Length
+            for i = 0 to glyphIds.Length - 1 do
+                let (gx, gy) = positions.[i]
+                glyphs.[i] <-
+                    { Rbt.Renderer.Text.GlyphId = int glyphIds.[i]
+                      Rbt.Renderer.Text.X = gx
+                      Rbt.Renderer.Text.Y = gy
+                      Rbt.Renderer.Text.XAdv = 0.0 }
             let run : Rbt.Renderer.Text.GlyphRun = {
                 Font = font
                 FontSize = fontSize
@@ -1445,7 +1370,33 @@ let rec private translateScrollableInner (zoom: float) (ops: DrawOp list) : Scro
             if rx > 0.0 && ry > 0.0 && abs (rx - ry) >= 0.01 && w > 0.0 && h > 0.0 then
                 let gw = min 256 (max 2 (int (ceil w)))
                 let gh = min 256 (max 2 (int (ceil h)))
-                let gStops = toGradientStops state.Opacity stops |> List.sortBy (fun s -> s.Offset) |> List.toArray
+                let rawStops = toGradientStops state.Opacity stops
+                let gStops =
+                    match rawStops with
+                    | [] -> [||]
+                    | [s] -> [| s |]
+                    | first :: rest ->
+                        let mutable prev = first.Offset
+                        let mutable sorted = true
+                        let mutable count = 1
+                        let mutable cur = rest
+                        while not cur.IsEmpty do
+                            let h = cur.Head
+                            if h.Offset < prev then sorted <- false
+                            prev <- h.Offset
+                            count <- count + 1
+                            cur <- cur.Tail
+                        if sorted then
+                            let arr = Array.zeroCreate<R.GradientStop> count
+                            let mutable i = 0
+                            let mutable c = rawStops
+                            while not c.IsEmpty do
+                                arr.[i] <- c.Head
+                                i <- i + 1
+                                c <- c.Tail
+                            arr
+                        else
+                            rawStops |> List.sortBy (fun s -> s.Offset) |> List.toArray
                 let pixels = System.GC.AllocateUninitializedArray<uint32>(gw * gh)
                 let invRx = 1.0 / rx
                 let invRy = 1.0 / ry

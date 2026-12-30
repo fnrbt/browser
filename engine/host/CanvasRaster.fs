@@ -366,7 +366,6 @@ type Session() =
         | true, s ->
             s.Published
             |> Option.defaultWith (fun () -> failwithf "Canvas %d has no published bitmap" id)
-            |> Browser.RendererBackend.registerCanvasFrame
         | _ -> failwithf "Canvas %d does not belong to this document" id
 
     member _.Clear() =
