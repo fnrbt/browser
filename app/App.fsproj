@@ -131,6 +131,8 @@
        only; the property AppReadyToRun=false copies IL as before. -->
   <PropertyGroup>
     <AppReadyToRun Condition="'$(AppReadyToRun)' == '' And $([MSBuild]::IsOSPlatform('Linux')) And '$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'X64'">true</AppReadyToRun>
+    <AppReadyToRunComposite Condition="'$(AppReadyToRunComposite)' == ''">true</AppReadyToRunComposite>
+    <AppReadyToRunCompositeAssemblies>;App;FSharp.Core;Js;Compiler;Asm;Js.FSharpRuntime;Compiler.FSharp;Compiler.JavaScript;Js.QuoteRuntime;Browser.QuoteRuntime;Engine;Engine.Host;Platform;Rbt.Stdlib;Rbt.Unicode.Core;</AppReadyToRunCompositeAssemblies>
     <AppCrossgen2>$(NuGetPackageRoot)microsoft.netcore.app.crossgen2.linux-x64/$(BundledNETCoreAppPackageVersion)/tools/crossgen2</AppCrossgen2>
     <CopyBuildOutputToOutputDirectory Condition="'$(AppReadyToRun)' == 'true'">false</CopyBuildOutputToOutputDirectory>
   </PropertyGroup>
@@ -143,25 +145,48 @@
                           Condition="'%(Extension)' == '.dll' And '%(ReferenceCopyLocalPaths.DestinationSubDirectory)' == ''" />
       <ReferenceCopyLocalPaths Remove="@(AppReadyToRunInput)" />
       <AppReadyToRunInput Include="@(IntermediateAssembly->'%(FullPath)')" />
+      <AppReadyToRunCompositeInput Include="@(AppReadyToRunInput)"
+                                   Condition="'$(AppReadyToRunComposite)' == 'true' And $(AppReadyToRunCompositeAssemblies.Contains(';%(Filename);'))" />
+      <AppReadyToRunSingleInput Include="@(AppReadyToRunInput)"
+                                Condition="'$(AppReadyToRunComposite)' != 'true' Or !$(AppReadyToRunCompositeAssemblies.Contains(';%(Filename);'))" />
       <AppReadyToRunReference Include="@(AppReadyToRunInput)" />
       <AppReadyToRunReference Include="$(NetCoreRoot)shared/Microsoft.NETCore.App/$(BundledNETCoreAppPackageVersion)/*.dll" />
       <AppReadyToRunReference Include="$(NetCoreRoot)shared/Microsoft.AspNetCore.App/$(BundledNETCoreAppPackageVersion)/*.dll" />
+      <AppReadyToRunCompositeReference Include="@(AppReadyToRunSingleInput)" />
+      <AppReadyToRunCompositeReference Include="$(NetCoreRoot)shared/Microsoft.NETCore.App/$(BundledNETCoreAppPackageVersion)/*.dll" />
+      <AppReadyToRunCompositeReference Include="$(NetCoreRoot)shared/Microsoft.AspNetCore.App/$(BundledNETCoreAppPackageVersion)/*.dll" />
       <FileWrites Include="@(AppReadyToRunInput->'$(OutDir)%(Filename)%(Extension)')" />
-      <FileWrites Include="@(AppReadyToRunInput->'$(IntermediateOutputPath)readytorun/%(Filename)%(Extension)')" />
+      <FileWrites Include="@(AppReadyToRunSingleInput->'$(IntermediateOutputPath)readytorun/%(Filename)%(Extension)')" />
+      <FileWrites Include="@(AppReadyToRunCompositeInput->'$(IntermediateOutputPath)readytorun-composite/%(Filename)%(Extension)')" />
+      <FileWrites Include="$(IntermediateOutputPath)readytorun-composite/App.r2r.bin" Condition="'$(AppReadyToRunComposite)' == 'true'" />
+      <FileWrites Include="$(OutDir)App.r2r.bin" Condition="'$(AppReadyToRunComposite)' == 'true'" />
     </ItemGroup>
   </Target>
   <!-- crossgen2 writes into the intermediate directory, so a copy left in the output directory
        (an IL one from a build without this step) never counts as up to date. -->
-  <Target Name="AppReadyToRunCompile" Condition="'$(AppReadyToRun)' == 'true'"
-          Inputs="@(AppReadyToRunInput)" Outputs="@(AppReadyToRunInput->'$(IntermediateOutputPath)readytorun/%(Filename)%(Extension)')">
+  <Target Name="AppReadyToRunCompile" Condition="'$(AppReadyToRun)' == 'true' And '@(AppReadyToRunSingleInput)' != ''"
+          Inputs="@(AppReadyToRunSingleInput)" Outputs="@(AppReadyToRunSingleInput->'$(IntermediateOutputPath)readytorun/%(Filename)%(Extension)')">
     <Error Condition="!Exists('$(AppCrossgen2)')" Text="crossgen2 not found at $(AppCrossgen2) (restore downloads it; -p:AppReadyToRun=false builds without it)" />
     <MakeDir Directories="$(IntermediateOutputPath)readytorun" />
     <WriteLinesToFile File="$(IntermediateOutputPath)readytorun.rsp" Lines="@(AppReadyToRunReference->'-r:%(FullPath)')" Overwrite="true" WriteOnlyWhenDifferent="true" />
-    <Exec Command="&quot;$(AppCrossgen2)&quot; &quot;%(AppReadyToRunInput.FullPath)&quot; -o &quot;$(IntermediateOutputPath)readytorun/%(AppReadyToRunInput.Filename)%(AppReadyToRunInput.Extension)&quot; --targetos:linux --targetarch:x64 -O @&quot;$(IntermediateOutputPath)readytorun.rsp&quot;"
+    <Exec Command="&quot;$(AppCrossgen2)&quot; &quot;%(AppReadyToRunSingleInput.FullPath)&quot; -o &quot;$(IntermediateOutputPath)readytorun/%(AppReadyToRunSingleInput.Filename)%(AppReadyToRunSingleInput.Extension)&quot; --targetos:linux --targetarch:x64 -O @&quot;$(IntermediateOutputPath)readytorun.rsp&quot;"
           StandardOutputImportance="low" />
   </Target>
-  <Target Name="AppReadyToRun" AfterTargets="CopyFilesToOutputDirectory" DependsOnTargets="AppReadyToRunCompile" Condition="'$(AppReadyToRun)' == 'true'">
-    <Copy SourceFiles="@(AppReadyToRunInput->'$(IntermediateOutputPath)readytorun/%(Filename)%(Extension)')" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  <Target Name="AppReadyToRunCompileComposite" Condition="'$(AppReadyToRun)' == 'true' And '$(AppReadyToRunComposite)' == 'true' And '@(AppReadyToRunCompositeInput)' != ''"
+          Inputs="@(AppReadyToRunCompositeInput)" Outputs="$(IntermediateOutputPath)readytorun-composite/App.r2r.bin;@(AppReadyToRunCompositeInput->'$(IntermediateOutputPath)readytorun-composite/%(Filename)%(Extension)')">
+    <Error Condition="!Exists('$(AppCrossgen2)')" Text="crossgen2 not found at $(AppCrossgen2) (restore downloads it; -p:AppReadyToRun=false builds without it)" />
+    <RemoveDir Directories="$(IntermediateOutputPath)readytorun-composite-in" />
+    <MakeDir Directories="$(IntermediateOutputPath)readytorun-composite-in;$(IntermediateOutputPath)readytorun-composite" />
+    <Copy SourceFiles="@(AppReadyToRunCompositeInput)" DestinationFolder="$(IntermediateOutputPath)readytorun-composite-in" />
+    <WriteLinesToFile File="$(IntermediateOutputPath)readytorun-composite.rsp" Lines="@(AppReadyToRunCompositeReference->'-r:%(FullPath)')" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <WriteLinesToFile File="$(IntermediateOutputPath)readytorun-composite-inputs.rsp" Lines="@(AppReadyToRunCompositeInput->'$(IntermediateOutputPath)readytorun-composite-in/%(Filename)%(Extension)')" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <Exec Command="&quot;$(AppCrossgen2)&quot; --composite --inputbubble --compositerootpath:&quot;$(IntermediateOutputPath)readytorun-composite-in&quot; @&quot;$(IntermediateOutputPath)readytorun-composite-inputs.rsp&quot; -o &quot;$(IntermediateOutputPath)readytorun-composite/App.r2r.bin&quot; --targetos:linux --targetarch:x64 -O @&quot;$(IntermediateOutputPath)readytorun-composite.rsp&quot;"
+          StandardOutputImportance="low" />
+  </Target>
+  <Target Name="AppReadyToRun" AfterTargets="CopyFilesToOutputDirectory" DependsOnTargets="AppReadyToRunCompile;AppReadyToRunCompileComposite" Condition="'$(AppReadyToRun)' == 'true'">
+    <Copy SourceFiles="@(AppReadyToRunSingleInput->'$(IntermediateOutputPath)readytorun/%(Filename)%(Extension)')" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="'@(AppReadyToRunSingleInput)' != ''" />
+    <Copy SourceFiles="@(AppReadyToRunCompositeInput->'$(IntermediateOutputPath)readytorun-composite/%(Filename)%(Extension)')" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="'$(AppReadyToRunComposite)' == 'true' And '@(AppReadyToRunCompositeInput)' != ''" />
+    <Copy SourceFiles="$(IntermediateOutputPath)readytorun-composite/App.r2r.bin" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="'$(AppReadyToRunComposite)' == 'true' And '@(AppReadyToRunCompositeInput)' != ''" />
   </Target>
   <!-- Build the Linux page compiler from the same checkout as the host.
        Only the NativeAOT executable ships; its debug files stay in obj. -->

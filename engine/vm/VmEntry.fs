@@ -729,7 +729,8 @@ module private DocumentRuntime =
                         ResourceStore.deliverImage store url completion
                     | None -> ()
                 start <- start + count
-        for url in store.Documents.Keys |> Seq.toList do
+        if store.Documents.Count > 0 then
+          for url in store.Documents.Keys |> Seq.toList do
             let absolute = resolve store.Base url
             let frame =
                 match Map.tryFind absolute doc.Iframes with
