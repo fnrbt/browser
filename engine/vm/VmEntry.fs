@@ -30,6 +30,12 @@ module Native =
     let hostBufferRelease (chain: int) : int = failwith "offline compiler intrinsic"
     /// Consumes a request chain and returns a response chain. The host does not enter the VM.
     let hostQuery (chain: int) : int = failwith "offline compiler intrinsic"
+    /// Records an engine attribution timestamp directly on the host without framing a query.
+    let hostMark (id: int) : unit = failwith "offline compiler intrinsic"
+    /// Returns byte length of a published system font in SharedFontShm, or -1 if unavailable.
+    let hostFontShmLength (handle: int) : int = failwith "offline compiler intrinsic"
+    /// Returns `length` bytes of a published system font from SharedFontShm starting at `offset` (one host copy).
+    let hostFontShmBytes (handle: int) (offset: int) (length: int) : byte[] = failwith "offline compiler intrinsic"
     /// Persistent traced state owned by the current VM world, not an F# module global.
     let loadDocumentState<'a> () : 'a option = failwith "offline compiler intrinsic"
     let storeDocumentState<'a> (state: 'a option) : unit = failwith "offline compiler intrinsic"
@@ -268,7 +274,7 @@ module private DocumentRuntime =
     /// and it has no effect on the document; ids: 1 resources settled, 8 layout start,
     /// 10 cached layout reused, 2 laid out, 3 painted, 9 readiness checked,
     /// 4 serialized; 5-6 input phases, 7 entered.
-    let mark (id: int) = query (fun w -> w.Byte 200; w.Byte id) (fun r -> r.Byte () |> ignore)
+    let mark (id: int) = Native.hostMark id
     let textQuery tag url =
         query (fun w -> w.Byte tag; writeString w url) (fun r ->
             match r.Byte () with
@@ -619,38 +625,44 @@ module private DocumentRuntime =
             | 2 -> failwith (failure r)
             | _ -> failwith "Unexpected font match response")
 
-    /// A system face's bytes, in pieces (a transfer is bounded).
+    /// A system face's bytes, via direct SharedFontShm copy when mapped, else IPC in pieces.
     let fontFaceBytes (handle: int) : byte[] option =
-        let piece = 4 * 1024 * 1024
-        let read offset =
-            query (fun w -> w.Byte 20; writeInt w handle; writeInt w offset; writeInt w piece) (fun r ->
-                match r.Byte () with
-                | 10 ->
-                    let chain = readInt r
-                    let total = readInt r
-                    if total < 0 then
-                        if chain > 0 then Native.hostBufferRelease chain |> ignore
-                        None
-                    elif chain <= 0 then Some (total, [||])
-                    else Some (total, chainBytes chain)
-                | 2 -> ignore (failure r); None
-                | _ -> failwith "Unexpected font face response")
-        match read 0 with
-        | None -> None
-        | Some (total, first) when first.Length = total ->
-            Some first
-        | Some (total, first) ->
-            let bytes : byte[] = Array.zeroCreate total
-            Array.blit first 0 bytes 0 (min first.Length total)
-            let mutable offset = min first.Length total
-            let mutable complete = true
-            while complete && offset < total do
-                match read offset with
-                | Some (_, chunk) when chunk.Length > 0 && offset + chunk.Length <= total ->
-                    Array.blit chunk 0 bytes offset chunk.Length
-                    offset <- offset + chunk.Length
-                | _ -> complete <- false
-            if complete then Some bytes else None
+        let shmLen = Native.hostFontShmLength handle
+        if shmLen > 0 then
+            Some (Native.hostFontShmBytes handle 0 shmLen)
+        elif shmLen = 0 then
+            Some [||]
+        else
+            let piece = 4 * 1024 * 1024
+            let read offset =
+                query (fun w -> w.Byte 20; writeInt w handle; writeInt w offset; writeInt w piece) (fun r ->
+                    match r.Byte () with
+                    | 10 ->
+                        let chain = readInt r
+                        let total = readInt r
+                        if total < 0 then
+                            if chain > 0 then Native.hostBufferRelease chain |> ignore
+                            None
+                        elif chain <= 0 then Some (total, [||])
+                        else Some (total, chainBytes chain)
+                    | 2 -> ignore (failure r); None
+                    | _ -> failwith "Unexpected font face response")
+            match read 0 with
+            | None -> None
+            | Some (total, first) when first.Length = total ->
+                Some first
+            | Some (total, first) ->
+                let bytes : byte[] = Array.zeroCreate total
+                Array.blit first 0 bytes 0 (min first.Length total)
+                let mutable offset = min first.Length total
+                let mutable complete = true
+                while complete && offset < total do
+                    match read offset with
+                    | Some (_, chunk) when chunk.Length > 0 && offset + chunk.Length <= total ->
+                        Array.blit chunk 0 bytes offset chunk.Length
+                        offset <- offset + chunk.Length
+                    | _ -> complete <- false
+                if complete then Some bytes else None
 
     /// The document's resource and font stores, for layout and paint. Text is measured and
     /// shaped in the engine (Browser.Fonts); nothing in layout or paint asks the host.
@@ -806,6 +818,10 @@ module private DocumentRuntime =
 
     let mutable private resolvedKeyframeCache =
         System.Collections.Generic.Dictionary<int * string, (float * CssParser.Declaration list) list * Map<string, CssParser.Value> * float * float * float * float * Set<string> * (float * Style.Style) list>()
+    let mutable private lastAnimDoc : obj = null
+    let mutable private lastAnimRoot : obj = null
+    let mutable private lastAnimSheet : obj = null
+    let mutable private lastHasAnim = false
 
     let buildCssAnimationOverrides
         (doc: VmDocument.Document)
@@ -824,7 +840,16 @@ module private DocumentRuntime =
             lastKeyframesSheet <- Some doc.Sheet
             lastKeyframes <- Cascade.extractKeyframes doc.Sheet
             resolvedKeyframeCache.Clear()
+            lastAnimDoc <- null
+            lastAnimRoot <- null
+            lastAnimSheet <- null
+            lastHasAnim <- false
         if lastKeyframes.IsEmpty then Map.empty, false, 0.0
+        elif not lastHasAnim
+             && obj.ReferenceEquals(lastAnimDoc, box doc)
+             && obj.ReferenceEquals(lastAnimRoot, box root)
+             && obj.ReferenceEquals(lastAnimSheet, box doc.Sheet) then
+            Map.empty, false, 0.0
         else
             let now = perfNowMs ()
             let htmlBox, _ = canvasBox root
@@ -838,6 +863,7 @@ module private DocumentRuntime =
                   ViewportH = height }
             let mutable overrides = Map.empty
             let mutable hasDynamic = false
+            let mutable anyAnimFound = false
             let mutable finiteAnimRemainingMs = 0.0
             let rec walk absX absY (box: IncrementalLayout.MLayoutBox) =
                 if box.style.Display <> Style.DisplayNone then
@@ -845,6 +871,7 @@ module private DocumentRuntime =
                     let ay = absY + box.y
                     match box.style.Animation with
                     | Some specs when box.nodeId > 0 && not specs.IsEmpty ->
+                        anyAnimFound <- true
                         let mutable currentBase = box.style
                         let mutable updated = false
                         let ctx : Units.Context =
@@ -949,6 +976,10 @@ module private DocumentRuntime =
                     for child in box.children do
                         walk ax ay child
             walk 0.0 0.0 root
+            lastAnimDoc <- box doc
+            lastAnimRoot <- box root
+            lastAnimSheet <- box doc.Sheet
+            lastHasAnim <- anyAnimFound
             overrides, hasDynamic, finiteAnimRemainingMs
 
     let private settleProbeFonts doc =
@@ -1134,7 +1165,14 @@ module private DocumentRuntime =
                     Paint.scrollIndependentLayers <- true
                     Paint.overlayScrollbars <- doc.OverlayScrollbars
                     Paint.usedScrollDependentBackground <- false
-                    Paint.selectionTextNodes <- Some doc.Nodes
+                    Paint.selectionTextNodes <-
+                        match doc.Selection with
+                        | Some _ ->
+                            let mutable m = Map.empty
+                            for KeyValue(k, v) in doc.Nodes do
+                                m <- Map.add k v m
+                            Some m
+                        | None -> None
                     Paint.selectionTextOffsets <- Map.empty
                     Paint.topLayer <- topLayer
                     Paint.styleOverrides <- animOverrides

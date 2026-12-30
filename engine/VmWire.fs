@@ -37,61 +37,61 @@ let DedicatedWorkerQuery = 42
 /// it must not retain the chunk because the next write reuses it.
 type Writer =
     { Buffer: byte[]
-      Cursor: int[]
-      Written: int[]
+      mutable Cursor: int
+      mutable Written: int
       Limit: int
       Sink: byte[] -> int -> unit }
     member writer.Byte(value: int) =
         if value < 0 || value > 255 then failwith "Invalid wire byte"
-        if writer.Written.[0] >= writer.Limit then failwith "Wire payload exceeds limit"
-        if writer.Cursor.[0] = writer.Buffer.Length then
-            writer.Sink writer.Buffer writer.Cursor.[0]
-            writer.Cursor.[0] <- 0
-        let cursor = writer.Cursor.[0]
+        if writer.Written >= writer.Limit then failwith "Wire payload exceeds limit"
+        if writer.Cursor = writer.Buffer.Length then
+            writer.Sink writer.Buffer writer.Cursor
+            writer.Cursor <- 0
+        let cursor = writer.Cursor
         writer.Buffer.[cursor] <- byte value
-        writer.Cursor.[0] <- cursor + 1
-        writer.Written.[0] <- writer.Written.[0] + 1
+        writer.Cursor <- cursor + 1
+        writer.Written <- writer.Written + 1
 
 let createWriter capacity limit sink =
     if capacity <= 0 || limit < 0 then invalidArg "capacity" "Invalid wire writer capacity or limit"
-    { Buffer = Array.zeroCreate capacity; Cursor = [| 0 |]; Written = [| 0 |]
+    { Buffer = Array.zeroCreate capacity; Cursor = 0; Written = 0
       Limit = limit; Sink = sink }
 
 let flushWriter (writer: Writer) =
-    let count = writer.Cursor.[0]
+    let count = writer.Cursor
     if count > 0 then
         writer.Sink writer.Buffer count
-        writer.Cursor.[0] <- 0
+        writer.Cursor <- 0
 
-let written (writer: Writer) = writer.Written.[0]
+let written (writer: Writer) = writer.Written
 
 /// Copy a field into the same chunk cursor as scalars, flushing only full chunks.
 let writeBytes (writer: Writer) (bytes: byte[]) offset count =
     if offset < 0 || count < 0 || offset > bytes.Length - count then
         invalidArg "count" "Invalid wire byte range"
-    if count > writer.Limit - writer.Written.[0] then failwith "Wire payload exceeds limit"
+    if count > writer.Limit - writer.Written then failwith "Wire payload exceeds limit"
     let mutable source = offset
     let endOffset = offset + count
     while source < endOffset do
-        if writer.Cursor.[0] = writer.Buffer.Length then flushWriter writer
-        let available = min (endOffset - source) (writer.Buffer.Length - writer.Cursor.[0])
-        Array.blit bytes source writer.Buffer writer.Cursor.[0] available
-        writer.Cursor.[0] <- writer.Cursor.[0] + available
-        writer.Written.[0] <- writer.Written.[0] + available
+        if writer.Cursor = writer.Buffer.Length then flushWriter writer
+        let available = min (endOffset - source) (writer.Buffer.Length - writer.Cursor)
+        Array.blit bytes source writer.Buffer writer.Cursor available
+        writer.Cursor <- writer.Cursor + available
+        writer.Written <- writer.Written + available
         source <- source + available
 
 /// Write a large whole-array payload directly to the sink when it would overflow the current chunk.
 let writeBytesDirect (writer: Writer) (bytes: byte[]) =
     let count = bytes.Length
-    if count > writer.Limit - writer.Written.[0] then failwith "Wire payload exceeds limit"
-    if count > writer.Buffer.Length - writer.Cursor.[0] then
+    if count > writer.Limit - writer.Written then failwith "Wire payload exceeds limit"
+    if count > writer.Buffer.Length - writer.Cursor then
         flushWriter writer
         writer.Sink bytes count
-        writer.Written.[0] <- writer.Written.[0] + count
+        writer.Written <- writer.Written + count
     elif count > 0 then
-        Array.blit bytes 0 writer.Buffer writer.Cursor.[0] count
-        writer.Cursor.[0] <- writer.Cursor.[0] + count
-        writer.Written.[0] <- writer.Written.[0] + count
+        Array.blit bytes 0 writer.Buffer writer.Cursor count
+        writer.Cursor <- writer.Cursor + count
+        writer.Written <- writer.Written + count
 
 type Reader = { Byte: unit -> int; Remaining: unit -> int; ReadBytes: int -> byte[]; ReadString: int -> string }
 
@@ -118,15 +118,16 @@ let private byteFrom (reader: Reader) =
     value
 
 let writeInt (writer: Writer) (value: int) =
-    if 4 > writer.Limit - writer.Written.[0] then failwith "Wire payload exceeds limit"
-    let cursor = writer.Cursor.[0]
-    if writer.Buffer.Length - cursor >= 4 then
-        writer.Buffer.[cursor] <- byte (value &&& 255)
-        writer.Buffer.[cursor + 1] <- byte ((value >>> 8) &&& 255)
-        writer.Buffer.[cursor + 2] <- byte ((value >>> 16) &&& 255)
-        writer.Buffer.[cursor + 3] <- byte ((value >>> 24) &&& 255)
-        writer.Cursor.[0] <- cursor + 4
-        writer.Written.[0] <- writer.Written.[0] + 4
+    if 4 > writer.Limit - writer.Written then failwith "Wire payload exceeds limit"
+    let cursor = writer.Cursor
+    let buf = writer.Buffer
+    if buf.Length - cursor >= 4 then
+        buf.[cursor] <- byte (value &&& 255)
+        buf.[cursor + 1] <- byte ((value >>> 8) &&& 255)
+        buf.[cursor + 2] <- byte ((value >>> 16) &&& 255)
+        buf.[cursor + 3] <- byte ((value >>> 24) &&& 255)
+        writer.Cursor <- cursor + 4
+        writer.Written <- writer.Written + 4
     else
         writer.Byte (value &&& 255)
         writer.Byte ((value >>> 8) &&& 255)
@@ -141,14 +142,21 @@ let readInt (reader: Reader) =
     a ||| (b <<< 8) ||| (c <<< 16) ||| (d <<< 24)
 
 let writeFloat (writer: Writer) (value: float) =
-    if 8 > writer.Limit - writer.Written.[0] then failwith "Wire payload exceeds limit"
+    if 8 > writer.Limit - writer.Written then failwith "Wire payload exceeds limit"
     let bits = System.BitConverter.DoubleToInt64Bits value
-    let cursor = writer.Cursor.[0]
-    if writer.Buffer.Length - cursor >= 8 then
-        for shift in 0 .. 7 do
-            writer.Buffer.[cursor + shift] <- byte ((bits >>> (shift * 8)) &&& 255L)
-        writer.Cursor.[0] <- cursor + 8
-        writer.Written.[0] <- writer.Written.[0] + 8
+    let cursor = writer.Cursor
+    let buf = writer.Buffer
+    if buf.Length - cursor >= 8 then
+        buf.[cursor] <- byte (bits &&& 255L)
+        buf.[cursor + 1] <- byte ((bits >>> 8) &&& 255L)
+        buf.[cursor + 2] <- byte ((bits >>> 16) &&& 255L)
+        buf.[cursor + 3] <- byte ((bits >>> 24) &&& 255L)
+        buf.[cursor + 4] <- byte ((bits >>> 32) &&& 255L)
+        buf.[cursor + 5] <- byte ((bits >>> 40) &&& 255L)
+        buf.[cursor + 6] <- byte ((bits >>> 48) &&& 255L)
+        buf.[cursor + 7] <- byte ((bits >>> 56) &&& 255L)
+        writer.Cursor <- cursor + 8
+        writer.Written <- writer.Written + 8
     else
         for shift in 0 .. 7 do
             writer.Byte (int ((bits >>> (shift * 8)) &&& 255L))
@@ -160,13 +168,14 @@ let readFloat (reader: Reader) =
     System.BitConverter.Int64BitsToDouble bits
 
 let writeString (writer: Writer) (value: string) =
-    let remaining = writer.Limit - writer.Written.[0]
+    let remaining = writer.Limit - writer.Written
     if remaining < 4 || value.Length > (remaining - 4) / 2 then failwith "Wire payload exceeds limit"
     writeInt writer value.Length
     let mutable index = 0
     while index < value.Length do
-        let cursor = writer.Cursor.[0]
-        let units = min (value.Length - index) ((writer.Buffer.Length - cursor) / 2)
+        let cursor = writer.Cursor
+        let buf = writer.Buffer
+        let units = min (value.Length - index) ((buf.Length - cursor) / 2)
         if units = 0 then
             // A code unit can straddle a chunk when the capacity is odd (including one).
             let codeUnit = int value.[index]
@@ -176,10 +185,10 @@ let writeString (writer: Writer) (value: string) =
         else
             for i in 0 .. units - 1 do
                 let codeUnit = int value.[index + i]
-                writer.Buffer.[cursor + i * 2] <- byte (codeUnit &&& 255)
-                writer.Buffer.[cursor + i * 2 + 1] <- byte (codeUnit >>> 8)
-            writer.Cursor.[0] <- cursor + units * 2
-            writer.Written.[0] <- writer.Written.[0] + units * 2
+                buf.[cursor + i * 2] <- byte (codeUnit &&& 255)
+                buf.[cursor + i * 2 + 1] <- byte (codeUnit >>> 8)
+            writer.Cursor <- cursor + units * 2
+            writer.Written <- writer.Written + units * 2
             index <- index + units
 
 let private length (reader: Reader) minimumBytes =
@@ -413,10 +422,21 @@ let private readList reader minimumBytes readValue =
     List.rev reversed
 
 let private writeColor (writer: Writer) (c: Color) =
-    writer.Byte (int c.R)
-    writer.Byte (int c.G)
-    writer.Byte (int c.B)
-    writer.Byte (int c.A)
+    if 4 > writer.Limit - writer.Written then failwith "Wire payload exceeds limit"
+    let cursor = writer.Cursor
+    let buf = writer.Buffer
+    if buf.Length - cursor >= 4 then
+        buf.[cursor] <- c.R
+        buf.[cursor + 1] <- c.G
+        buf.[cursor + 2] <- c.B
+        buf.[cursor + 3] <- c.A
+        writer.Cursor <- cursor + 4
+        writer.Written <- writer.Written + 4
+    else
+        writer.Byte (int c.R)
+        writer.Byte (int c.G)
+        writer.Byte (int c.B)
+        writer.Byte (int c.A)
 
 let private readColor reader : Color =
     { R = byte (byteFrom reader); G = byte (byteFrom reader)
@@ -484,13 +504,73 @@ let private readImage reader resolveImage : ImageBitmap =
     let handle = readInt reader
     { W = width; H = height; Pixels = resolveImage handle }
 
-let private writeGlyphData writer (ids: uint16[]) (positions: (float * float)[]) (face: int) size weight italic =
-    writeInt writer ids.Length
-    for glyph in ids do
-        writer.Byte (int glyph &&& 255)
-        writer.Byte (int glyph >>> 8)
-    writeInt writer positions.Length
-    for point in positions do writePoint writer point
+let private writeGlyphData (writer: Writer) (ids: uint16[]) (positions: (float * float)[]) (face: int) size weight italic =
+    let idCount = ids.Length
+    let idBytes = idCount * 2
+    if 4 + idBytes > writer.Limit - writer.Written then failwith "Wire payload exceeds limit"
+    writeInt writer idCount
+    let mutable idx = 0
+    while idx < idCount do
+        let buf = writer.Buffer
+        let cursor = writer.Cursor
+        let batch = min (idCount - idx) ((buf.Length - cursor) / 2)
+        if batch = 0 then
+            let g = int ids.[idx]
+            writer.Byte (g &&& 255)
+            writer.Byte (g >>> 8)
+            idx <- idx + 1
+        else
+            let mutable off = cursor
+            let stop = idx + batch
+            while idx < stop do
+                let g = int ids.[idx]
+                buf.[off] <- byte (g &&& 255)
+                buf.[off + 1] <- byte (g >>> 8)
+                off <- off + 2
+                idx <- idx + 1
+            writer.Cursor <- off
+            writer.Written <- writer.Written + batch * 2
+    let posCount = positions.Length
+    let posBytes = posCount * 16
+    if 4 + posBytes > writer.Limit - writer.Written then failwith "Wire payload exceeds limit"
+    writeInt writer posCount
+    let mutable pi = 0
+    while pi < posCount do
+        let buf = writer.Buffer
+        let cursor = writer.Cursor
+        let batch = min (posCount - pi) ((buf.Length - cursor) / 16)
+        if batch = 0 then
+            let (px, py) = positions.[pi]
+            writeFloat writer px
+            writeFloat writer py
+            pi <- pi + 1
+        else
+            let mutable off = cursor
+            let stop = pi + batch
+            while pi < stop do
+                let (px, py) = positions.[pi]
+                let bx = System.BitConverter.DoubleToInt64Bits px
+                buf.[off] <- byte (bx &&& 255L)
+                buf.[off + 1] <- byte ((bx >>> 8) &&& 255L)
+                buf.[off + 2] <- byte ((bx >>> 16) &&& 255L)
+                buf.[off + 3] <- byte ((bx >>> 24) &&& 255L)
+                buf.[off + 4] <- byte ((bx >>> 32) &&& 255L)
+                buf.[off + 5] <- byte ((bx >>> 40) &&& 255L)
+                buf.[off + 6] <- byte ((bx >>> 48) &&& 255L)
+                buf.[off + 7] <- byte ((bx >>> 56) &&& 255L)
+                let by = System.BitConverter.DoubleToInt64Bits py
+                buf.[off + 8] <- byte (by &&& 255L)
+                buf.[off + 9] <- byte ((by >>> 8) &&& 255L)
+                buf.[off + 10] <- byte ((by >>> 16) &&& 255L)
+                buf.[off + 11] <- byte ((by >>> 24) &&& 255L)
+                buf.[off + 12] <- byte ((by >>> 32) &&& 255L)
+                buf.[off + 13] <- byte ((by >>> 40) &&& 255L)
+                buf.[off + 14] <- byte ((by >>> 48) &&& 255L)
+                buf.[off + 15] <- byte ((by >>> 56) &&& 255L)
+                off <- off + 16
+                pi <- pi + 1
+            writer.Cursor <- off
+            writer.Written <- writer.Written + batch * 16
     writeInt writer face
     writeFloat writer size
     writeInt writer weight

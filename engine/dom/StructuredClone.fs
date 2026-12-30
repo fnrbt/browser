@@ -248,8 +248,8 @@ let private encode (local: bool) (transferredPorts: JsValue list) (allowShared: 
     if blocks.IsEmpty && (local || length = w.Buffer.Length) then w.Buffer
     else
         let result = Array.zeroCreate<byte> length
-        let mutable offset = length - w.Cursor.[0]
-        Array.blit w.Buffer 0 result offset w.Cursor.[0]
+        let mutable offset = length - w.Cursor
+        Array.blit w.Buffer 0 result offset w.Cursor
         for block in blocks do
             offset <- offset - block.Length
             Array.blit block 0 result offset block.Length

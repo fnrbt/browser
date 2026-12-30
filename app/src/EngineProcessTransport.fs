@@ -266,6 +266,80 @@ module SharedFontShm =
                     if ptr <> 0n then LinuxIpc.munmapShared ptr TotalBytes
                     None
 
+        member _.TryLength(handle: int) : int =
+            if handle <= 0 then -1
+            else
+                lock gate (fun () ->
+                    if disposed then -1
+                    else
+                        let mutable entry = Unchecked.defaultof<struct (int * int)>
+                        if not (index.TryGetValue(handle, &entry)) then
+                            let pubCount = readI32 ptr PublishedCountOffset
+                            Threading.Thread.MemoryBarrier()
+                            let clamped = min SlotCapacity pubCount
+                            if clamped > lastSeen then
+                                for i = lastSeen to clamped - 1 do
+                                    let slotOff = SlotTableOffset + i * SlotBytes
+                                    let h = readI32 ptr slotOff
+                                    let off = readI32 ptr (slotOff + 4)
+                                    let len = readI32 ptr (slotOff + 8)
+                                    if h > 0 && off >= 0 && len > 0 && off <= DataCapacity - len then
+                                        index.[h] <- struct (off, len)
+                                lastSeen <- clamped
+                            if not (index.TryGetValue(handle, &entry)) then -1
+                            else
+                                let struct (_, totalLen) = entry
+                                totalLen
+                        else
+                            let struct (_, totalLen) = entry
+                            totalLen)
+
+        member _.TryCopyTo(handle: int, start: int, dest: nativeint, count: int) : int =
+            if handle <= 0 || start < 0 || count < 0 || dest = 0n then -1
+            else
+                lock gate (fun () ->
+                    if disposed then -1
+                    else
+                        let mutable entry = Unchecked.defaultof<struct (int * int)>
+                        if not (index.TryGetValue(handle, &entry)) then
+                            let pubCount = readI32 ptr PublishedCountOffset
+                            Threading.Thread.MemoryBarrier()
+                            let clamped = min SlotCapacity pubCount
+                            if clamped > lastSeen then
+                                for i = lastSeen to clamped - 1 do
+                                    let slotOff = SlotTableOffset + i * SlotBytes
+                                    let h = readI32 ptr slotOff
+                                    let off = readI32 ptr (slotOff + 4)
+                                    let len = readI32 ptr (slotOff + 8)
+                                    if h > 0 && off >= 0 && len > 0 && off <= DataCapacity - len then
+                                        index.[h] <- struct (off, len)
+                                lastSeen <- clamped
+                            if not (index.TryGetValue(handle, &entry)) then -1
+                            else
+                                let struct (off, totalLen) = entry
+                                if start > totalLen then -1
+                                else
+                                    let take = min count (totalLen - start)
+                                    if take > 0 then
+                                        Buffer.MemoryCopy(
+                                            (ptr + nativeint (DataOffset + off + start)).ToPointer(),
+                                            dest.ToPointer(),
+                                            int64 take,
+                                            int64 take)
+                                    take
+                        else
+                            let struct (off, totalLen) = entry
+                            if start > totalLen then -1
+                            else
+                                let take = min count (totalLen - start)
+                                if take > 0 then
+                                    Buffer.MemoryCopy(
+                                        (ptr + nativeint (DataOffset + off + start)).ToPointer(),
+                                        dest.ToPointer(),
+                                        int64 take,
+                                        int64 take)
+                                take)
+
         member _.TryReadSlice(handle: int, start: int, count: int) : (byte[] * int) option =
             if handle <= 0 || start < 0 || count <= 0 then None
             else

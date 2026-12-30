@@ -198,7 +198,7 @@ type Document = {
     mutable Dragged: bool
     mutable DownX: float
     mutable DownY: float
-    mutable Nodes: Map<NodeId, DomNode>
+    mutable Nodes: Dictionary<NodeId, DomNode>
     mutable BaseUrl: string
     mutable BaseDirty: bool
     mutable ParserFinished: bool
@@ -484,7 +484,7 @@ let private registerFonts (doc: Document) sheet =
         if doc.TraceLayout.IsSome then doc.LastLayoutChange <- "font"
         doc.Layout <- None
         doc.ClientBoxes <- None
-        doc.StyleCache <- None
+        doc.StyleCache |> Option.iter Cascade.styleCacheInvalidateResolved
 
 /// Retire completed native requests even if a stylesheet was detached during the download.
 let pollOutstandingWebFonts (doc: Document) =
@@ -680,14 +680,14 @@ let private valueChanged (doc: Document) (node: DomNode) attribute =
     | ElementNode ("video", _, _, _), Some "poster" -> rememberImage doc node
     | ElementNode ("video", _, _, _), Some ("autoplay" | "src") -> rememberAutoplay doc node
     | ElementNode ("base", _, _, _), Some "href" ->
-        if Map.containsKey node.id doc.Nodes then invalidateBase doc
+        if doc.Nodes.ContainsKey node.id then invalidateBase doc
     | ElementNode ("link", _, _, _), Some ("rel" | "href" | "media" | "disabled" | "as")
     | ElementNode ("style", _, _, _), Some ("media" | "type")
     | ElementNode ("meta", _, _, _), Some ("http-equiv" | "content")
     | ElementNode ("iframe", _, _, _), Some ("src" | "srcdoc") ->
-        if Map.containsKey node.id doc.Nodes then doc.ResourcesDirty <- true
+        if doc.Nodes.ContainsKey node.id then doc.ResourcesDirty <- true
     | TextNode _, None ->
-        if not doc.ResourcesDirty && Map.containsKey node.id doc.Nodes && affectsMetadataText node then
+        if not doc.ResourcesDirty && doc.Nodes.ContainsKey node.id && affectsMetadataText node then
             doc.ResourcesDirty <- true
     | _ -> ()
 
@@ -719,16 +719,16 @@ let private childrenChanged (doc: Document) (parent: DomNode) added removed =
     | ElementNode ("video", _, _, _) when parent.mediaResource = 0 && not added.IsEmpty ->
         rememberAutoplay doc parent
     | _ -> ()
-    if Map.containsKey parent.id doc.Nodes then
+    if doc.Nodes.ContainsKey parent.id then
         match parent.kind with
         | ElementNode ("template", _, _, _) -> ()
         | _ ->
             if not doc.ResourcesDirty && affectsMetadataText parent then doc.ResourcesDirty <- true
             let rec membership adding (node: DomNode) =
-                if adding then doc.Nodes <- Map.add node.id node doc.Nodes
+                if adding then doc.Nodes.[node.id] <- node
                 else
                     if MutableDom.isFragmentTarget node then setFragmentTarget doc None
-                    doc.Nodes <- Map.remove node.id doc.Nodes
+                    doc.Nodes.Remove node.id |> ignore
                     evictNode doc node.id
                     if not doc.Cache.IsEmpty || doc.ScrollbarProbe.IsSome then
                         match node.shadowRoot with Some root -> evictSubtree doc root | None -> ()
@@ -837,13 +837,13 @@ let private refreshResourcesCore (doc: Document) =
         | true, prev when prev = url -> ()
         | _ ->
             doc.SettledStyleLinks.[keyId] <- url
-            match Map.tryFind targetId doc.Nodes with
-            | Some linkNode ->
+            match doc.Nodes.TryGetValue targetId with
+            | true, linkNode ->
                 doc.ResourceEvents.Add
                     { Target = Some linkNode
                       EventType = (if ok then "load" else "error")
                       Bubbles = false }
-            | None -> ()
+            | _ -> ()
     if not (keysChanged || baseChanged || doc.PendingStyles) && doc.PendingFonts then
         doc.PendingFonts <- false
         registerFonts doc doc.Sheet
@@ -1045,10 +1045,10 @@ let private refreshResourcesCore (doc: Document) =
                         | Some (ids: HashSet<string>) -> ids.Contains id
                         | None ->
                             let ids = HashSet<string>()
-                            doc.Nodes |> Map.iter (fun _ n ->
+                            for KeyValue(_, n) in doc.Nodes do
                                 match getAttribute n "id" with
                                 | Some value -> ids.Add value |> ignore
-                                | None -> ())
+                                | None -> ()
                             presentIds <- Some ids
                             ids.Contains id
                     let hasClass name =
@@ -1059,13 +1059,13 @@ let private refreshResourcesCore (doc: Document) =
                             let ws = [|' '; '\t'; '\n'; '\r'; '\u000C'|]
                             // Repeated rows often share the entire class list.
                             let mutable previous = ""
-                            doc.Nodes |> Map.iter (fun _ n ->
+                            for KeyValue(_, n) in doc.Nodes do
                                 match getAttribute n "class" with
                                 | Some value when value <> previous ->
                                     previous <- value
                                     for token in value.Split(ws, System.StringSplitOptions.RemoveEmptyEntries) do
                                         classes.Add token |> ignore
-                                | _ -> ())
+                                | _ -> ()
                             presentClasses <- Some classes
                             classes.Contains name
                     let rec possible selector =
@@ -1348,7 +1348,7 @@ let create (host: Host) url html : Result<Document, string> =
         PendingTextChange = None
         PrimaryButtonDown = false
         Selection = None; Selecting = false; Dragged = false; DownX = 0.0; DownY = 0.0
-        Nodes = Map.ofList [document.id, document]; BaseUrl = url; BaseDirty = false
+        Nodes = (let d = Dictionary<NodeId, DomNode>() in d.[document.id] <- document; d); BaseUrl = url; BaseDirty = false
         ParserFinished = false; BlockingScript = None; RunningScript = None
         AsyncScripts = ResizeArray(); DeferredScripts = ResizeArray(); DynamicScripts = ResizeArray()
         SeenScripts = HashSet(); ScriptStates = Dictionary(); ScriptSources = Dictionary(); StyleSources = Dictionary(); SettledStyleLinks = Dictionary()
@@ -1365,7 +1365,7 @@ let create (host: Host) url html : Result<Document, string> =
     factory.hooks.valueChanged <- Some (valueChanged doc)
     factory.hooks.stylesheetChanged <- Some (fun node ->
         invalidateLayout doc node
-        if Map.containsKey node.id doc.Nodes then doc.ResourcesDirty <- true)
+        if doc.Nodes.ContainsKey node.id then doc.ResourcesDirty <- true)
     factory.hooks.attrAffectsLayout <- Some (attrAffectsLayout doc)
     Ok doc
 
@@ -1399,7 +1399,7 @@ let dispose (doc: Document) =
     doc.Operations <- None
     doc.CachedCookie <- None
     doc.OnFontSync <- None
-    doc.Nodes <- Map.empty
+    doc.Nodes.Clear()
     clearLayoutCache doc
     doc.TextPrepCache.Clear()
     doc.LastStyleRead <- None
@@ -1498,7 +1498,7 @@ let invalidateFontLayout (doc: Document) =
     doc.Layout <- None
     doc.PrevLayout <- None
     doc.ClientBoxes <- None
-    doc.StyleCache <- None
+    doc.StyleCache |> Option.iter Cascade.styleCacheInvalidateResolved
 
 let private positiveAttrFloat (name: string) (attrs: Map<string, string>) =
     match attrs.TryFind name with
@@ -2397,9 +2397,9 @@ let private observerBoxes (doc: Document) (ids: Set<int>) =
                     for child in MutableDom.effectiveChildren node do includeNode child
                 | _ -> ()
         for id in ids do
-            match Map.tryFind id doc.Nodes with
-            | Some node -> includeNode node
-            | None -> ()
+            match doc.Nodes.TryGetValue id with
+            | true, node -> includeNode node
+            | _ -> ()
         let rec select (box: IncrementalLayout.MLayoutBox) =
             // SVG descendants are expanded lazily from their viewport.
             if box.tag = "svg" then Some box
@@ -2475,12 +2475,12 @@ let intersectionBoxes (doc: Document) (ids: Set<int>) =
     let indexed = observerBoxes doc ids
     let mutable boxes = Map.empty
     for id in ids do
-        match Map.tryFind id doc.Nodes with
-        | Some node ->
+        match doc.Nodes.TryGetValue id with
+        | true, node ->
             match fragmentsFor doc indexed node with
             | true, entry -> boxes <- Map.add id entry.Fragments boxes
             | _ -> ()
-        | None -> ()
+        | _ -> ()
     boxes
 
 /// getBoundingClientRect and intersection entries use the same viewport space.
@@ -2823,9 +2823,10 @@ let topLayerForPaint (doc: Document) : (int * Style.Style option) list =
     if MutableDom.topLayerSize () = 0 then []
     else
         let members =
-            doc.Nodes |> Map.toList |> List.map snd
-            |> List.filter (fun n -> n.topLayer <> 0 && connected doc n)
-            |> List.sortBy (fun n -> n.topLayer)
+            let xs = ResizeArray<DomNode>()
+            for KeyValue(_, n) in doc.Nodes do
+                if n.topLayer <> 0 && connected doc n then xs.Add n
+            xs |> Seq.toList |> List.sortBy (fun n -> n.topLayer)
         if members.IsEmpty then []
         else
             useUserAgentOrigin ()
@@ -2973,9 +2974,13 @@ let computedStyle (doc: Document) (node: DomNode) (property: string) =
 let private modalTop (doc: Document) : MutableDom.DomNode option =
     if MutableDom.topLayerSize () = 0 then None
     else
-        doc.Nodes |> Map.toList |> List.map snd
-        |> List.filter (fun n -> n.topLayer <> 0 && connected doc n)
-        |> List.sortBy (fun n -> -n.topLayer) |> List.tryHead
+        let mutable best : DomNode option = None
+        for KeyValue(_, n) in doc.Nodes do
+            if n.topLayer <> 0 && connected doc n then
+                match best with
+                | Some b when b.topLayer >= n.topLayer -> ()
+                | _ -> best <- Some n
+        best
 
 /// `node` lies outside the modal element `top` (inert: no pointer, focus or key events).
 let private inertUnder (top: MutableDom.DomNode option) (node: MutableDom.DomNode) =
@@ -3064,8 +3069,8 @@ let private hit (doc: Document) vx vy =
             let inside = px >= x && px < x + box.width && py >= y && py < y + box.height
             let mutable start = 0
             if box.tag = "text" && box.nodeId > 0 then
-                match box.text, Map.tryFind box.nodeId doc.Nodes with
-                | Some fragment, Some node ->
+                match box.text, doc.Nodes.TryGetValue box.nodeId with
+                | Some fragment, (true, node) ->
                     match node.kind with
                     | MutableDom.TextNode original ->
                         let previous = Map.tryFind box.nodeId offsets |> Option.defaultValue 0
@@ -3079,8 +3084,8 @@ let private hit (doc: Document) vx vy =
             // Visibility affects this box, but descendants can restore it.
             let acceptsPointer = box.style.PointerEvents <> Some "none" && visible
             if not clipped && inside && box.nodeId > 0 && acceptsPointer then
-                match Map.tryFind box.nodeId doc.Nodes with
-                | Some node when accepts node ->
+                match doc.Nodes.TryGetValue box.nodeId with
+                | true, node when accepts node ->
                     target <- Some node
                     textHit <- None
                     localDistance <- System.Double.MaxValue
@@ -3095,7 +3100,7 @@ let private hit (doc: Document) vx vy =
                     // Prefer the element under the pointer over geometrically closer
                     // text in an unrelated column or fixed-position sibling.
                     let local =
-                        doc.Selecting && (Map.tryFind box.nodeId doc.Nodes |> Option.exists withinTarget)
+                        doc.Selecting && (match doc.Nodes.TryGetValue box.nodeId with | true, n -> withinTarget n | _ -> false)
                     if inside || (doc.Selecting && (distance < nearestDistance || (local && distance < localDistance))) then
                         let glyphs = TextMetrics.glyphsForStyle box.style text
                         let spacing = box.style.LetterSpacing |> Option.defaultValue 0.0
@@ -3149,8 +3154,8 @@ let private hit (doc: Document) vx vy =
                 if not childClipped && inside then
                     match SvgLayout.hit (svgScene doc box) (px-x) (py-y) with
                     | Some shape ->
-                        match Map.tryFind shape.nodeId doc.Nodes with
-                        | Some node when accepts node ->
+                        match doc.Nodes.TryGetValue shape.nodeId with
+                        | true, node when accepts node ->
                             target <- Some node
                             textHit <- None
                             localDistance <- System.Double.MaxValue
@@ -3315,7 +3320,7 @@ let private changePointerChain (doc: Document) update keys previous next =
         let change value (node: DomNode) =
             if update node value && MutableDom.nodeKind node = 1 then
                 // Document stylesheet keys do not cover shadow-local rules.
-                let outsideSheet = node.shadowRoot.IsSome || not (Map.containsKey node.id doc.Nodes)
+                let outsideSheet = node.shadowRoot.IsSome || not (doc.Nodes.ContainsKey node.id)
                 if outsideSheet || Cascade.pointerStateMayAffect keys node then
                     markDirty node
                     invalidated <- true

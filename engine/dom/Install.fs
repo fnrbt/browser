@@ -1584,7 +1584,11 @@ let installSelection (realm: Binding.Realm) (doc: VmDocument.Document) =
         Binding.attribute realm prototype (name + "Node") (fun this ->
             let doc = self this
             match doc.Selection with
-            | Some range -> Binding.ofNodeOption (Map.tryFind (endpoint range).NodeId doc.Nodes)
+            | Some range ->
+                Binding.ofNodeOption (
+                    match doc.Nodes.TryGetValue (endpoint range).NodeId with
+                    | true, n -> Some n
+                    | _ -> None)
             | None -> JsInterop.nullValue ()) None
         Binding.attribute realm prototype (name + "Offset") (fun this ->
             JsInterop.ofInt (match current this with Some range -> (endpoint range).CharOffset | None -> 0)) None

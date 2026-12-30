@@ -6009,7 +6009,7 @@ let private testAncestorClassSubjects () =
         | Error err -> false, err
         | Ok doc ->
             while (doc.LifecycleEvents.Clear(); match Browser.VmDocument.advance doc with Browser.VmDocument.ParsingComplete -> false | _ -> true) do ()
-            let elements = doc.Nodes |> Map.toList |> List.map snd
+            let elements = doc.Nodes.Values |> Seq.toList
             let main = elements |> List.find (fun n -> Browser.MutableDom.getAttribute n "class" = Some "old")
             let right = elements |> List.find (fun n -> Browser.MutableDom.getAttribute n "class" = Some "right")
             let rec sizes (b: Browser.IncrementalLayout.MLayoutBox) =

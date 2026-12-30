@@ -1704,7 +1704,36 @@ let private query (requestChain: int) : int =
         let nativeDuring = App.EngineAttribution.Child.nativeMsSoFar () - nativeBefore
         App.EngineAttribution.Child.recordHostLocal (App.EngineAttribution.ms started (App.EngineAttribution.now ()) - nativeDuring)
 
+let private isByteBlock (block: nativeint) : bool =
+    block <> 0n
+    && int64 (System.Runtime.InteropServices.Marshal.ReadByte block) = Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
+    && System.Runtime.InteropServices.Marshal.ReadByte(block, 1) = 1uy
+
+let private byteBlockLength (block: nativeint) : int =
+    System.Runtime.InteropServices.Marshal.ReadInt32(block, int Js.QuoteLang.TypedPtr.Offsets.BlockLength)
+
 let install () =
     let jit = Js.Program.ensureJitInitialized()
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgUnitBuiltin1 jit "browser_engine_mark"
+        (Js.Compile.Compile.DomUnaryDelegate(fun id -> App.EngineAttribution.Child.mark (int id); 0L))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_engine_query"
         (Js.Compile.Compile.DomUnaryDelegate(fun chain -> int64 (query (int chain))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_font_shm_length"
+        (Js.Compile.Compile.DomUnaryDelegate(fun handle ->
+            match activeFontShm with
+            | Some reader -> int64 (reader.TryLength(int handle))
+            | None -> -1L))
+    Js.Compile.Compile.registerManagedHostBuiltin jit "browser_font_shm_copy"
+        [ Js.Compile.Compile.HostArg.Smi; Js.Compile.Compile.HostArg.Ref; Js.Compile.Compile.HostArg.Smi ]
+        Js.Compile.Compile.HostResult.Smi
+        (Js.Compile.Compile.DomTernaryDelegate(fun handle block offset ->
+            let block = nativeint block
+            if not (isByteBlock block) then -1L
+            else
+                match activeFontShm with
+                | Some reader ->
+                    int64 (reader.TryCopyTo(
+                            int handle, int offset,
+                            block + nativeint Js.QuoteLang.TypedPtr.Offsets.BlockData,
+                            byteBlockLength block))
+                | None -> -1L))

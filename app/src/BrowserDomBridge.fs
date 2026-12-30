@@ -767,9 +767,12 @@ let private bufferBuilderAppendBytesFromPrimitives (id: int) (source: nativeint)
             pending.Overflowed <- true
             0
         else
-            let bytes = Array.zeroCreate<byte> count
-            System.Runtime.InteropServices.Marshal.Copy(source, bytes, 0, count)
-            pending.Bytes.AddRange(bytes)
+            if count > 0 then
+                let oldCount = pending.Bytes.Count
+                System.Runtime.InteropServices.CollectionsMarshal.SetCount(pending.Bytes, oldCount + count)
+                let dst = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(pending.Bytes).Slice(oldCount, count)
+                let src = System.ReadOnlySpan<byte>(source.ToPointer(), count)
+                src.CopyTo(dst)
             1
     | false, _ -> 0
 

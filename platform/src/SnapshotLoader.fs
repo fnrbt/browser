@@ -1534,7 +1534,10 @@ let dispatchSyscall (d: VmDispatcher) (slotId: int) (a0: int64) (a1: int64) (a2:
         else
             let key = strAfterPrefix rawKey "managed:"
             match key with
+            | "browser_engine_mark" -> 0L
             | "browser_engine_query" -> d.Hooks.EngineQuery a0 a1 a2 a3
+            | "browser_font_shm_length" -> -1L
+            | "browser_font_shm_copy" -> -1L
             | "browser_buffer_from_string" ->
                 match d.Hooks.ReadGuestString a0 with
                 | Some bytes -> int64 (bufFromBytes d bytes)

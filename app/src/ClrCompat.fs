@@ -321,7 +321,7 @@ let private paintDocumentViewport (doc: Browser.VmDocument.Document) (root: Brow
             Browser.Paint.scrollIndependentLayers <- true
             Browser.Paint.overlayScrollbars <- doc.OverlayScrollbars
             Browser.Paint.usedScrollDependentBackground <- false
-            Browser.Paint.selectionTextNodes <- Some doc.Nodes
+            Browser.Paint.selectionTextNodes <- None
             Browser.Paint.selectionTextOffsets <- Map.empty
             Browser.Paint.topLayer <- topLayer
             Browser.Paint.styleOverrides <- Map.empty
