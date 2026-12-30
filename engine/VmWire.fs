@@ -5,6 +5,12 @@ module Browser.VmWire
 
 open Browser.DrawOp
 
+#if !RBT
+open System.Buffers.Binary
+open System.Runtime.CompilerServices
+open System.Runtime.InteropServices
+#endif
+
 /// The static oracle operation on the VM document dispatcher, in a fresh world.
 [<Literal>]
 let StaticOracleRequest = 0
@@ -413,10 +419,6 @@ let readInputResult r : InputResult =
       Navigate = navigate; ScrollY = scroll; Clipboard = clipboard }
 
 
-let private writeList writer writeValue values =
-    writeInt writer (List.length values)
-    for value in values do writeValue value
-
 let private readList reader minimumBytes readValue =
     let count = length reader minimumBytes
     let mutable reversed = []
@@ -608,203 +610,259 @@ let private readGlyphData reader =
     ids, positions, face, size, weight, italic
 
 let rec private writeOp (writer: Writer) imageHandle op =
-    let tag n = writer.Byte n
-    let f = writeFloat writer
-    let s = writeString writer
     match op with
-    | Save -> tag 0
-    | Restore -> tag 1
-    | Translate(x, y) -> tag 2; f x; f y
-    | Rotate degrees -> tag 3; f degrees
-    | Scale(x, y) -> tag 4; f x; f y
-    | Skew(x, y) -> tag 5; f x; f y
-    | ConcatMatrix(a, b, c, d, e, g) -> tag 6; f a; f b; f c; f d; f e; f g
-    | SetFillColor c -> tag 7; writeColor writer c
-    | SetStrokeColor c -> tag 8; writeColor writer c
-    | SetLineWidth width -> tag 9; f width
-    | SetStrokeCap cap -> tag 10; s cap
-    | SetStrokeJoin join -> tag 11; s join
-    | SetStrokeDashArray(pattern, offset) -> tag 12; writeList writer f pattern; f offset
-    | SetOpacity opacity -> tag 13; f opacity
-    | SaveClip(x, y, w, h) -> tag 14; f x; f y; f w; f h
-    | SaveClipPath path -> tag 15; s path
-    | RestoreClip -> tag 16
-    | FillRect(x, y, w, h) -> tag 17; f x; f y; f w; f h
-    | StrokeRect(x, y, w, h) -> tag 18; f x; f y; f w; f h
-    | FillRoundRect(x, y, w, h, radius) -> tag 19; f x; f y; f w; f h; f radius
-    | FillRoundRectPerCorner(x, y, w, h, tl, tr, br, bl) -> tag 20; f x; f y; f w; f h; f tl; f tr; f br; f bl
-    | StrokeRoundRect(x, y, w, h, radius) -> tag 21; f x; f y; f w; f h; f radius
-    | DrawLine(x1, y1, x2, y2, style) -> tag 22; f x1; f y1; f x2; f y2; writeStyle writer style
-    | FillCircle(x, y, radius) -> tag 23; f x; f y; f radius
-    | StrokeCircle(x, y, radius) -> tag 24; f x; f y; f radius
-    | FillEllipse(cx, cy, rx, ry) -> tag 25; f cx; f cy; f rx; f ry
-    | StrokeEllipse(cx, cy, rx, ry) -> tag 26; f cx; f cy; f rx; f ry
-    | FillPolygon points -> tag 27; writePoints writer points
-    | StrokePolygon points -> tag 28; writePoints writer points
-    | StrokePolyline points -> tag 29; writePoints writer points
-    | FillPath(path, rule) -> tag 30; s path; writeRule writer rule
+    | Save -> writer.Byte 0
+    | Restore -> writer.Byte 1
+    | Translate(x, y) -> writer.Byte 2; writeFloat writer x; writeFloat writer y
+    | Rotate degrees -> writer.Byte 3; writeFloat writer degrees
+    | Scale(x, y) -> writer.Byte 4; writeFloat writer x; writeFloat writer y
+    | Skew(x, y) -> writer.Byte 5; writeFloat writer x; writeFloat writer y
+    | ConcatMatrix(a, b, c, d, e, g) ->
+        writer.Byte 6; writeFloat writer a; writeFloat writer b; writeFloat writer c; writeFloat writer d; writeFloat writer e; writeFloat writer g
+    | SetFillColor c -> writer.Byte 7; writeColor writer c
+    | SetStrokeColor c -> writer.Byte 8; writeColor writer c
+    | SetLineWidth width -> writer.Byte 9; writeFloat writer width
+    | SetStrokeCap cap -> writer.Byte 10; writeString writer cap
+    | SetStrokeJoin join -> writer.Byte 11; writeString writer join
+    | SetStrokeDashArray(pattern, offset) ->
+        writer.Byte 12
+        writeInt writer pattern.Length
+        let mutable cur = pattern
+        while not cur.IsEmpty do
+            writeFloat writer cur.Head
+            cur <- cur.Tail
+        writeFloat writer offset
+    | SetOpacity opacity -> writer.Byte 13; writeFloat writer opacity
+    | SaveClip(x, y, w, h) -> writer.Byte 14; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h
+    | SaveClipPath path -> writer.Byte 15; writeString writer path
+    | RestoreClip -> writer.Byte 16
+    | FillRect(x, y, w, h) -> writer.Byte 17; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h
+    | StrokeRect(x, y, w, h) -> writer.Byte 18; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h
+    | FillRoundRect(x, y, w, h, radius) ->
+        writer.Byte 19; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h; writeFloat writer radius
+    | FillRoundRectPerCorner(x, y, w, h, tl, tr, br, bl) ->
+        writer.Byte 20; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h
+        writeFloat writer tl; writeFloat writer tr; writeFloat writer br; writeFloat writer bl
+    | StrokeRoundRect(x, y, w, h, radius) ->
+        writer.Byte 21; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h; writeFloat writer radius
+    | DrawLine(x1, y1, x2, y2, style) ->
+        writer.Byte 22; writeFloat writer x1; writeFloat writer y1; writeFloat writer x2; writeFloat writer y2; writeStyle writer style
+    | FillCircle(x, y, radius) -> writer.Byte 23; writeFloat writer x; writeFloat writer y; writeFloat writer radius
+    | StrokeCircle(x, y, radius) -> writer.Byte 24; writeFloat writer x; writeFloat writer y; writeFloat writer radius
+    | FillEllipse(cx, cy, rx, ry) -> writer.Byte 25; writeFloat writer cx; writeFloat writer cy; writeFloat writer rx; writeFloat writer ry
+    | StrokeEllipse(cx, cy, rx, ry) -> writer.Byte 26; writeFloat writer cx; writeFloat writer cy; writeFloat writer rx; writeFloat writer ry
+    | FillPolygon points -> writer.Byte 27; writePoints writer points
+    | StrokePolygon points -> writer.Byte 28; writePoints writer points
+    | StrokePolyline points -> writer.Byte 29; writePoints writer points
+    | FillPath(path, rule) -> writer.Byte 30; writeString writer path; writeRule writer rule
     | FillPathWithLinearGradient(path, rule, x1, y1, x2, y2, stops, repeating) ->
-        tag 31; s path; writeRule writer rule; f x1; f y1; f x2; f y2; writeStops writer stops; writeBool writer repeating
+        writer.Byte 31; writeString writer path; writeRule writer rule
+        writeFloat writer x1; writeFloat writer y1; writeFloat writer x2; writeFloat writer y2
+        writeStops writer stops; writeBool writer repeating
     | FillPathWithRadialGradient(path, rule, cx, cy, radius, fx, fy, stops, repeating) ->
-        tag 32; s path; writeRule writer rule; f cx; f cy; f radius; f fx; f fy; writeStops writer stops; writeBool writer repeating
+        writer.Byte 32; writeString writer path; writeRule writer rule
+        writeFloat writer cx; writeFloat writer cy; writeFloat writer radius; writeFloat writer fx; writeFloat writer fy
+        writeStops writer stops; writeBool writer repeating
     | FillPathWithConicGradient(path, rule, angle, cx, cy, stops, repeating) ->
-        tag 33; s path; writeRule writer rule; f angle; f cx; f cy; writeStops writer stops; writeBool writer repeating
-    | StrokePath path -> tag 34; s path
-    | FillText(text, x, y) -> tag 35; s text; f x; f y
+        writer.Byte 33; writeString writer path; writeRule writer rule
+        writeFloat writer angle; writeFloat writer cx; writeFloat writer cy
+        writeStops writer stops; writeBool writer repeating
+    | StrokePath path -> writer.Byte 34; writeString writer path
+    | FillText(text, x, y) -> writer.Byte 35; writeString writer text; writeFloat writer x; writeFloat writer y
     | DrawGlyphs(ids, positions, face, size, weight, italic, fallback) ->
-        tag 36; writeGlyphData writer ids positions face size weight italic; s fallback
+        writer.Byte 36; writeGlyphData writer ids positions face size weight italic; writeString writer fallback
     | SetFont(families, size, weight, italic) ->
-        tag 37; writeFamilies writer families; f size; writeInt writer weight; writeBool writer italic
-    | DrawImage(x, y, w, h, bitmap) -> tag 38; f x; f y; f w; f h; writeImage writer imageHandle bitmap
-    | DrawImageNearest(x, y, w, h, bitmap) -> tag 39; f x; f y; f w; f h; writeImage writer imageHandle bitmap
+        writer.Byte 37; writeFamilies writer families; writeFloat writer size; writeInt writer weight; writeBool writer italic
+    | DrawImage(x, y, w, h, bitmap) ->
+        writer.Byte 38; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h; writeImage writer imageHandle bitmap
+    | DrawImageNearest(x, y, w, h, bitmap) ->
+        writer.Byte 39; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h; writeImage writer imageHandle bitmap
     | DrawImageRegion(dx, dy, dw, dh, sx, sy, sw, sh, bitmap) ->
-        tag 40; f dx; f dy; f dw; f dh; f sx; f sy; f sw; f sh; writeImage writer imageHandle bitmap
+        writer.Byte 40; writeFloat writer dx; writeFloat writer dy; writeFloat writer dw; writeFloat writer dh
+        writeFloat writer sx; writeFloat writer sy; writeFloat writer sw; writeFloat writer sh; writeImage writer imageHandle bitmap
     | DrawBoxShadow(x, y, w, h, ox, oy, blur, spread, color, inset, radius) ->
-        tag 41; f x; f y; f w; f h; f ox; f oy; f blur; f spread; writeColor writer color; writeBool writer inset; writeRadius writer radius
+        writer.Byte 41; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h
+        writeFloat writer ox; writeFloat writer oy; writeFloat writer blur; writeFloat writer spread
+        writeColor writer color; writeBool writer inset; writeRadius writer radius
     | DrawTextShadow(text, x, y, ox, oy, blur, color) ->
-        tag 42; s text; f x; f y; f ox; f oy; f blur; writeColor writer color
+        writer.Byte 42; writeString writer text; writeFloat writer x; writeFloat writer y
+        writeFloat writer ox; writeFloat writer oy; writeFloat writer blur; writeColor writer color
     | DrawTextShadowGlyphs(ids, positions, face, size, weight, italic, ox, oy, blur, color) ->
-        tag 43; writeGlyphData writer ids positions face size weight italic; f ox; f oy; f blur; writeColor writer color
+        writer.Byte 43; writeGlyphData writer ids positions face size weight italic
+        writeFloat writer ox; writeFloat writer oy; writeFloat writer blur; writeColor writer color
     | FillLinearGradient(x, y, w, h, angle, stops, radius, repeating) ->
-        tag 44; f x; f y; f w; f h; f angle; writeStops writer stops; writeRadius writer radius; writeBool writer repeating
+        writer.Byte 44; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h; writeFloat writer angle
+        writeStops writer stops; writeRadius writer radius; writeBool writer repeating
     | FillRadialGradient(x, y, w, h, cx, cy, rx, ry, stops, radius, repeating) ->
-        tag 45; f x; f y; f w; f h; f cx; f cy; f rx; f ry; writeStops writer stops; writeRadius writer radius; writeBool writer repeating
+        writer.Byte 45; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h
+        writeFloat writer cx; writeFloat writer cy; writeFloat writer rx; writeFloat writer ry
+        writeStops writer stops; writeRadius writer radius; writeBool writer repeating
     | FillConicGradient(x, y, w, h, angle, atX, atY, stops, radius, repeating) ->
-        tag 46; f x; f y; f w; f h; f angle; f atX; f atY; writeStops writer stops; writeRadius writer radius; writeBool writer repeating
+        writer.Byte 46; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h
+        writeFloat writer angle; writeFloat writer atX; writeFloat writer atY
+        writeStops writer stops; writeRadius writer radius; writeBool writer repeating
     | SaveLayerWithFilters(x, y, w, h, filters) ->
-        tag 47; f x; f y; f w; f h; writeList writer (writeFilter writer) filters
+        writer.Byte 47; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h
+        writeInt writer filters.Length
+        let mutable cur = filters
+        while not cur.IsEmpty do
+            writeFilter writer cur.Head
+            cur <- cur.Tail
     | ApplyBackdropFilter(x, y, w, h, radius, filters) ->
-        tag 57; f x; f y; f w; f h; writeRadius writer radius; writeList writer (writeFilter writer) filters
-    | SaveLayerWithBlur radius -> tag 48; f radius
+        writer.Byte 57; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h; writeRadius writer radius
+        writeInt writer filters.Length
+        let mutable cur = filters
+        while not cur.IsEmpty do
+            writeFilter writer cur.Head
+            cur <- cur.Tail
+    | SaveLayerWithBlur radius -> writer.Byte 48; writeFloat writer radius
     | FillPathWithPattern(path, rule, ops, width, height) ->
-        tag 49; s path; writeRule writer rule; writeList writer (writeOp writer imageHandle) ops; f width; f height
-    | RestoreLayer -> tag 50
+        writer.Byte 49; writeString writer path; writeRule writer rule
+        writeInt writer ops.Length
+        let mutable cur = ops
+        while not cur.IsEmpty do
+            writeOp writer imageHandle cur.Head
+            cur <- cur.Tail
+        writeFloat writer width; writeFloat writer height
+    | RestoreLayer -> writer.Byte 50
     | SaveClipPathUnion paths ->
-        tag 51
-        writeList writer (fun (p: ClipFigure) ->
-            let a,b,c,d,e,g = p.Matrix
-            s p.PathData; writeRule writer p.Rule; f a; f b; f c; f d; f e; f g) paths
-    | TranslateViewportFixed -> tag 52
+        writer.Byte 51
+        writeInt writer paths.Length
+        let mutable cur = paths
+        while not cur.IsEmpty do
+            let p: ClipFigure = cur.Head
+            let a, b, c, d, e, g = p.Matrix
+            writeString writer p.PathData; writeRule writer p.Rule
+            writeFloat writer a; writeFloat writer b; writeFloat writer c
+            writeFloat writer d; writeFloat writer e; writeFloat writer g
+            cur <- cur.Tail
+    | TranslateViewportFixed -> writer.Byte 52
     | TranslateViewportSticky(baseX, baseY, boxW, boxH, left, right, top, bottom, cb, portX, portY, portW, portH) ->
-        tag 53
-        f baseX; f baseY; f boxW; f boxH
+        writer.Byte 53
+        writeFloat writer baseX; writeFloat writer baseY; writeFloat writer boxW; writeFloat writer boxH
         writeRadius writer left; writeRadius writer right
         writeRadius writer top; writeRadius writer bottom
         match cb with
         | None -> writeBool writer false
         | Some (cbX, cbY, cbW, cbH) ->
-            writeBool writer true; f cbX; f cbY; f cbW; f cbH
-        f portX; f portY; f portW; f portH
+            writeBool writer true; writeFloat writer cbX; writeFloat writer cbY; writeFloat writer cbW; writeFloat writer cbH
+        writeFloat writer portX; writeFloat writer portY; writeFloat writer portW; writeFloat writer portH
     | SaveMask ops ->
-        tag 54; writeList writer (writeOp writer imageHandle) ops
+        writer.Byte 54
+        writeInt writer ops.Length
+        let mutable cur = ops
+        while not cur.IsEmpty do
+            writeOp writer imageHandle cur.Head
+            cur <- cur.Tail
     | SaveMaskLuminance ops ->
-        tag 56; writeList writer (writeOp writer imageHandle) ops
+        writer.Byte 56
+        writeInt writer ops.Length
+        let mutable cur = ops
+        while not cur.IsEmpty do
+            writeOp writer imageHandle cur.Head
+            cur <- cur.Tail
     | SaveBlendMode mode ->
-        tag 55; s mode
+        writer.Byte 55; writeString writer mode
     | DamagePatch(x, y, w, h, bg, ops) ->
-        tag 58; f x; f y; f w; f h; writeColor writer bg; writeList writer (writeOp writer imageHandle) ops
+        writer.Byte 58; writeFloat writer x; writeFloat writer y; writeFloat writer w; writeFloat writer h; writeColor writer bg
+        writeInt writer ops.Length
+        let mutable cur = ops
+        while not cur.IsEmpty do
+            writeOp writer imageHandle cur.Head
+            cur <- cur.Tail
 
 let rec private readOp reader resolveImage depth =
-    let f () = readFloat reader
-    let s () = readString reader
-    let color () = readColor reader
-    let rule () = readRule reader
-    let points () = readPoints reader
-    let stops () = readStops reader
-    let radius () = readRadius reader
-    let image () = readImage reader resolveImage
-    let glyphs () = readGlyphData reader
     match byteFrom reader with
     | 0 -> Save
     | 1 -> Restore
-    | 2 -> Translate(f (), f ())
-    | 3 -> Rotate(f ())
-    | 4 -> Scale(f (), f ())
-    | 5 -> Skew(f (), f ())
-    | 6 -> ConcatMatrix(f (), f (), f (), f (), f (), f ())
-    | 7 -> SetFillColor(color ())
-    | 8 -> SetStrokeColor(color ())
-    | 9 -> SetLineWidth(f ())
-    | 10 -> SetStrokeCap(s ())
-    | 11 -> SetStrokeJoin(s ())
-    | 12 -> SetStrokeDashArray(readList reader 8 f, f ())
-    | 13 -> SetOpacity(f ())
-    | 14 -> SaveClip(f (), f (), f (), f ())
-    | 15 -> SaveClipPath(s ())
+    | 2 -> Translate(readFloat reader, readFloat reader)
+    | 3 -> Rotate(readFloat reader)
+    | 4 -> Scale(readFloat reader, readFloat reader)
+    | 5 -> Skew(readFloat reader, readFloat reader)
+    | 6 -> ConcatMatrix(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader)
+    | 7 -> SetFillColor(readColor reader)
+    | 8 -> SetStrokeColor(readColor reader)
+    | 9 -> SetLineWidth(readFloat reader)
+    | 10 -> SetStrokeCap(readString reader)
+    | 11 -> SetStrokeJoin(readString reader)
+    | 12 -> SetStrokeDashArray(readList reader 8 (fun () -> readFloat reader), readFloat reader)
+    | 13 -> SetOpacity(readFloat reader)
+    | 14 -> SaveClip(readFloat reader, readFloat reader, readFloat reader, readFloat reader)
+    | 15 -> SaveClipPath(readString reader)
     | 16 -> RestoreClip
-    | 17 -> FillRect(f (), f (), f (), f ())
-    | 18 -> StrokeRect(f (), f (), f (), f ())
-    | 19 -> FillRoundRect(f (), f (), f (), f (), f ())
-    | 20 -> FillRoundRectPerCorner(f (), f (), f (), f (), f (), f (), f (), f ())
-    | 21 -> StrokeRoundRect(f (), f (), f (), f (), f ())
-    | 22 -> DrawLine(f (), f (), f (), f (), readStyle reader)
-    | 23 -> FillCircle(f (), f (), f ())
-    | 24 -> StrokeCircle(f (), f (), f ())
-    | 25 -> FillEllipse(f (), f (), f (), f ())
-    | 26 -> StrokeEllipse(f (), f (), f (), f ())
-    | 27 -> FillPolygon(points ())
-    | 28 -> StrokePolygon(points ())
-    | 29 -> StrokePolyline(points ())
-    | 30 -> FillPath(s (), rule ())
-    | 31 -> FillPathWithLinearGradient(s (), rule (), f (), f (), f (), f (), stops (), readBool reader)
-    | 32 -> FillPathWithRadialGradient(s (), rule (), f (), f (), f (), f (), f (), stops (), readBool reader)
-    | 33 -> FillPathWithConicGradient(s (), rule (), f (), f (), f (), stops (), readBool reader)
-    | 34 -> StrokePath(s ())
-    | 35 -> FillText(s (), f (), f ())
+    | 17 -> FillRect(readFloat reader, readFloat reader, readFloat reader, readFloat reader)
+    | 18 -> StrokeRect(readFloat reader, readFloat reader, readFloat reader, readFloat reader)
+    | 19 -> FillRoundRect(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader)
+    | 20 -> FillRoundRectPerCorner(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader)
+    | 21 -> StrokeRoundRect(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader)
+    | 22 -> DrawLine(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readStyle reader)
+    | 23 -> FillCircle(readFloat reader, readFloat reader, readFloat reader)
+    | 24 -> StrokeCircle(readFloat reader, readFloat reader, readFloat reader)
+    | 25 -> FillEllipse(readFloat reader, readFloat reader, readFloat reader, readFloat reader)
+    | 26 -> StrokeEllipse(readFloat reader, readFloat reader, readFloat reader, readFloat reader)
+    | 27 -> FillPolygon(readPoints reader)
+    | 28 -> StrokePolygon(readPoints reader)
+    | 29 -> StrokePolyline(readPoints reader)
+    | 30 -> FillPath(readString reader, readRule reader)
+    | 31 -> FillPathWithLinearGradient(readString reader, readRule reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readStops reader, readBool reader)
+    | 32 -> FillPathWithRadialGradient(readString reader, readRule reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readStops reader, readBool reader)
+    | 33 -> FillPathWithConicGradient(readString reader, readRule reader, readFloat reader, readFloat reader, readFloat reader, readStops reader, readBool reader)
+    | 34 -> StrokePath(readString reader)
+    | 35 -> FillText(readString reader, readFloat reader, readFloat reader)
     | 36 ->
-        let ids, positions, face, size, weight, italic = glyphs ()
-        DrawGlyphs(ids, positions, face, size, weight, italic, s ())
-    | 37 -> SetFont(readFamilies reader, f (), readInt reader, readBool reader)
-    | 38 -> DrawImage(f (), f (), f (), f (), image ())
-    | 39 -> DrawImageNearest(f (), f (), f (), f (), image ())
-    | 40 -> DrawImageRegion(f (), f (), f (), f (), f (), f (), f (), f (), image ())
-    | 41 -> DrawBoxShadow(f (), f (), f (), f (), f (), f (), f (), f (), color (), readBool reader, radius ())
-    | 42 -> DrawTextShadow(s (), f (), f (), f (), f (), f (), color ())
+        let ids, positions, face, size, weight, italic = readGlyphData reader
+        DrawGlyphs(ids, positions, face, size, weight, italic, readString reader)
+    | 37 -> SetFont(readFamilies reader, readFloat reader, readInt reader, readBool reader)
+    | 38 -> DrawImage(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readImage reader resolveImage)
+    | 39 -> DrawImageNearest(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readImage reader resolveImage)
+    | 40 -> DrawImageRegion(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readImage reader resolveImage)
+    | 41 -> DrawBoxShadow(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readColor reader, readBool reader, readRadius reader)
+    | 42 -> DrawTextShadow(readString reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readColor reader)
     | 43 ->
-        let ids, positions, face, size, weight, italic = glyphs ()
-        DrawTextShadowGlyphs(ids, positions, face, size, weight, italic, f (), f (), f (), color ())
-    | 44 -> FillLinearGradient(f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
-    | 45 -> FillRadialGradient(f (), f (), f (), f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
-    | 46 -> FillConicGradient(f (), f (), f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
-    | 47 -> SaveLayerWithFilters(f (), f (), f (), f (), readList reader 9 (fun () -> readFilter reader))
-    | 57 -> ApplyBackdropFilter(f (), f (), f (), f (), readRadius reader, readList reader 9 (fun () -> readFilter reader))
-    | 48 -> SaveLayerWithBlur(f ())
+        let ids, positions, face, size, weight, italic = readGlyphData reader
+        DrawTextShadowGlyphs(ids, positions, face, size, weight, italic, readFloat reader, readFloat reader, readFloat reader, readColor reader)
+    | 44 -> FillLinearGradient(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readStops reader, readRadius reader, readBool reader)
+    | 45 -> FillRadialGradient(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readStops reader, readRadius reader, readBool reader)
+    | 46 -> FillConicGradient(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readStops reader, readRadius reader, readBool reader)
+    | 47 -> SaveLayerWithFilters(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readList reader 9 (fun () -> readFilter reader))
+    | 57 -> ApplyBackdropFilter(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readRadius reader, readList reader 9 (fun () -> readFilter reader))
+    | 48 -> SaveLayerWithBlur(readFloat reader)
     | 49 ->
         if depth >= 128 then failwith "Wire pattern nesting limit exceeded"
-        FillPathWithPattern(s (), rule (), readList reader 1 (fun () -> readOp reader resolveImage (depth + 1)), f (), f ())
+        FillPathWithPattern(readString reader, readRule reader, readList reader 1 (fun () -> readOp reader resolveImage (depth + 1)), readFloat reader, readFloat reader)
     | 50 -> RestoreLayer
     | 51 ->
         SaveClipPathUnion (readList reader 53 (fun () ->
-            let data = s ()
-            let fill = rule ()
-            { PathData = data; Rule = fill; Matrix = f (), f (), f (), f (), f (), f () }))
+            let data = readString reader
+            let fill = readRule reader
+            { PathData = data; Rule = fill; Matrix = readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader, readFloat reader }))
     | 52 -> TranslateViewportFixed
     | 53 ->
-        let baseX = f ()
-        let baseY = f ()
-        let boxW = f ()
-        let boxH = f ()
+        let baseX = readFloat reader
+        let baseY = readFloat reader
+        let boxW = readFloat reader
+        let boxH = readFloat reader
         let left = readRadius reader
         let right = readRadius reader
         let top = readRadius reader
         let bottom = readRadius reader
-        let cb = if readBool reader then Some (f (), f (), f (), f ()) else None
-        let portX = f ()
-        let portY = f ()
-        let portW = f ()
-        let portH = f ()
+        let cb = if readBool reader then Some (readFloat reader, readFloat reader, readFloat reader, readFloat reader) else None
+        let portX = readFloat reader
+        let portY = readFloat reader
+        let portW = readFloat reader
+        let portH = readFloat reader
         TranslateViewportSticky(baseX, baseY, boxW, boxH, left, right, top, bottom, cb, portX, portY, portW, portH)
     | 54 ->
         if depth >= 128 then failwith "Wire mask nesting limit exceeded"
         SaveMask (readList reader 1 (fun () -> readOp reader resolveImage (depth + 1)))
     | 55 ->
-        SaveBlendMode (s ())
+        SaveBlendMode (readString reader)
     | 56 ->
         if depth >= 128 then failwith "Wire mask nesting limit exceeded"
         SaveMaskLuminance (readList reader 1 (fun () -> readOp reader resolveImage (depth + 1)))
     | 58 ->
         if depth >= 128 then failwith "Wire patch nesting limit exceeded"
-        DamagePatch(f (), f (), f (), f (), color (), readList reader 1 (fun () -> readOp reader resolveImage (depth + 1)))
+        DamagePatch(readFloat reader, readFloat reader, readFloat reader, readFloat reader, readColor reader, readList reader 1 (fun () -> readOp reader resolveImage (depth + 1)))
     | _ -> failwith "Invalid draw operation tag"
 
 let writeDrawOps (writer: Writer) (imageHandle: obj -> int) (ops: DrawOp list) =
@@ -816,3 +874,345 @@ let writeDrawOps (writer: Writer) (imageHandle: obj -> int) (ops: DrawOp list) =
 
 let readDrawOps (reader: Reader) (resolveImage: int -> obj) : DrawOp list =
     readList reader 1 (fun () -> readOp reader resolveImage 0)
+
+#if !RBT
+[<Struct>]
+type SliceReader =
+    val Bytes: byte[]
+    val End: int
+    val mutable Pos: int
+    new(bytes: byte[], offset: int, length: int) =
+        if offset < 0 || length < 0 || offset > bytes.Length - length then
+            failwith "Truncated VM document response"
+        { Bytes = bytes; End = offset + length; Pos = offset }
+
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    member r.ReadByte() : int =
+        let p = r.Pos
+        if p >= r.End then failwith "Truncated VM document response"
+        let v = int r.Bytes.[p]
+        r.Pos <- p + 1
+        v
+
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    member r.ReadInt() : int =
+        let p = r.Pos
+        if r.End - p < 4 then failwith "Truncated VM document response"
+        let v = BinaryPrimitives.ReadInt32LittleEndian(System.ReadOnlySpan<byte>(r.Bytes, p, 4))
+        r.Pos <- p + 4
+        v
+
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    member r.ReadFloat() : float =
+        let p = r.Pos
+        if r.End - p < 8 then failwith "Truncated VM document response"
+        let v = BinaryPrimitives.ReadDoubleLittleEndian(System.ReadOnlySpan<byte>(r.Bytes, p, 8))
+        r.Pos <- p + 8
+        v
+
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    member r.ReadBool() : bool =
+        match r.ReadByte() with
+        | 0 -> false
+        | 1 -> true
+        | _ -> failwith "Invalid wire boolean"
+
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    member r.ReadLength(minimumBytes: int) : int =
+        let count = r.ReadInt()
+        if count < 0 then failwith "Negative wire length"
+        let remaining = r.End - r.Pos
+        if remaining < 0 || count > remaining / minimumBytes then failwith "Truncated wire length"
+        count
+
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    member r.ReadString() : string =
+        let count = r.ReadLength 2
+        if count = 0 then ""
+        else
+            let byteCount = count * 2
+            let p = r.Pos
+            // Raw UTF-16LE copy preserves lone surrogates (unlike Encoding.Unicode replacement fallback).
+            let s =
+                if System.BitConverter.IsLittleEndian then
+                    System.String(MemoryMarshal.Cast<byte, char>(System.ReadOnlySpan<byte>(r.Bytes, p, byteCount)))
+                else
+                    readUtf16FromBytes r.Bytes p count
+            r.Pos <- p + byteCount
+            s
+
+    [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+    member r.ReadColor() : Color =
+        let p = r.Pos
+        if r.End - p < 4 then failwith "Truncated VM document response"
+        let b = r.Bytes
+        r.Pos <- p + 4
+        { R = b.[p]; G = b.[p + 1]; B = b.[p + 2]; A = b.[p + 3] }
+
+let private readStyleFromSlice (r: byref<SliceReader>) =
+    match r.ReadByte() with
+    | 0 -> Solid | 1 -> Dashed | 2 -> Dotted | 3 -> Double | 4 -> Wavy
+    | _ -> failwith "Invalid line style tag"
+
+let private readRuleFromSlice (r: byref<SliceReader>) =
+    match r.ReadByte() with
+    | 0 -> NonZero | 1 -> EvenOdd
+    | _ -> failwith "Invalid fill rule tag"
+
+[<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+let private readRadiusFromSlice (r: byref<SliceReader>) =
+    if r.ReadBool() then Some (r.ReadFloat()) else None
+
+let inline private arrayToListBackward (arr: 'T[]) : 'T list =
+    let mutable acc = []
+    let mutable i = arr.Length - 1
+    while i >= 0 do
+        acc <- arr.[i] :: acc
+        i <- i - 1
+    acc
+
+let private readFloatsFromSlice (r: byref<SliceReader>) : float list =
+    let count = r.ReadLength 8
+    if count = 0 then []
+    else
+        let arr = Array.zeroCreate<float> count
+        let mutable i = 0
+        while i < count do
+            arr.[i] <- r.ReadFloat()
+            i <- i + 1
+        arrayToListBackward arr
+
+let private readPointsFromSlice (r: byref<SliceReader>) : (float * float) list =
+    let count = r.ReadLength 16
+    if count = 0 then []
+    else
+        let arr = Array.zeroCreate<float * float> count
+        let mutable i = 0
+        while i < count do
+            let x = r.ReadFloat()
+            let y = r.ReadFloat()
+            arr.[i] <- (x, y)
+            i <- i + 1
+        arrayToListBackward arr
+
+let private readStopsFromSlice (r: byref<SliceReader>) : (float * Color) list =
+    let count = r.ReadLength 12
+    if count = 0 then []
+    else
+        let arr = Array.zeroCreate<float * Color> count
+        let mutable i = 0
+        while i < count do
+            let pos = r.ReadFloat()
+            let col = r.ReadColor()
+            arr.[i] <- (pos, col)
+            i <- i + 1
+        arrayToListBackward arr
+
+let private readFamiliesFromSlice (r: byref<SliceReader>) : string list =
+    let count = r.ReadLength 4
+    if count = 0 then []
+    else
+        let arr = Array.zeroCreate<string> count
+        let mutable i = 0
+        while i < count do
+            arr.[i] <- r.ReadString()
+            i <- i + 1
+        arrayToListBackward arr
+
+let private readFilterFromSlice (r: byref<SliceReader>) =
+    let tag = r.ReadByte()
+    if tag > 8 then failwith "Invalid filter tag"
+    let value = r.ReadFloat()
+    match tag with
+    | 0 -> FilterGrayscale value | 1 -> FilterSepia value
+    | 2 -> FilterBrightness value | 3 -> FilterContrast value
+    | 4 -> FilterSaturate value | 5 -> FilterInvert value
+    | 6 -> FilterOpacity value | 7 -> FilterBlur value
+    | 8 -> FilterHueRotate value
+    | _ -> failwith "Invalid filter tag"
+
+let private readFiltersFromSlice (r: byref<SliceReader>) =
+    let count = r.ReadLength 9
+    if count = 0 then []
+    else
+        let arr = Array.zeroCreate count
+        let mutable i = 0
+        while i < count do
+            arr.[i] <- readFilterFromSlice &r
+            i <- i + 1
+        arrayToListBackward arr
+
+let private readClipFiguresFromSlice (r: byref<SliceReader>) : ClipFigure list =
+    let count = r.ReadLength 53
+    if count = 0 then []
+    else
+        let arr = Array.zeroCreate<ClipFigure> count
+        let mutable i = 0
+        while i < count do
+            let data = r.ReadString()
+            let fill = readRuleFromSlice &r
+            let a = r.ReadFloat()
+            let b = r.ReadFloat()
+            let c = r.ReadFloat()
+            let d = r.ReadFloat()
+            let e = r.ReadFloat()
+            let g = r.ReadFloat()
+            arr.[i] <- { PathData = data; Rule = fill; Matrix = (a, b, c, d, e, g) }
+            i <- i + 1
+        arrayToListBackward arr
+
+let private readImageFromSlice (r: byref<SliceReader>) (resolveImage: int -> obj) : ImageBitmap =
+    let width = r.ReadInt()
+    let height = r.ReadInt()
+    let handle = r.ReadInt()
+    { W = width; H = height; Pixels = resolveImage handle }
+
+let private readGlyphDataFromSlice (r: byref<SliceReader>) =
+    let idCount = r.ReadLength 2
+    let ids: uint16[] =
+        if idCount = 0 then [||]
+        else
+            let arr = System.GC.AllocateUninitializedArray<uint16>(idCount)
+            let idByteCount = idCount * 2
+            let p = r.Pos
+            if System.BitConverter.IsLittleEndian then
+                MemoryMarshal.Cast<byte, uint16>(System.ReadOnlySpan<byte>(r.Bytes, p, idByteCount)).CopyTo(System.Span<uint16>(arr))
+            else
+                let mutable i = 0
+                while i < idCount do
+                    let idx = p + (i <<< 1)
+                    arr.[i] <- uint16 (int r.Bytes.[idx] ||| (int r.Bytes.[idx + 1] <<< 8))
+                    i <- i + 1
+            r.Pos <- p + idByteCount
+            arr
+    let posCount = r.ReadLength 16
+    let positions: (float * float)[] =
+        if posCount = 0 then [||]
+        else
+            let arr = Array.zeroCreate<float * float> posCount
+            let bytes = r.Bytes
+            let p0 = r.Pos
+            let mutable i = 0
+            while i < posCount do
+                let off = p0 + i * 16
+                let x = BinaryPrimitives.ReadDoubleLittleEndian(System.ReadOnlySpan<byte>(bytes, off, 8))
+                let y = BinaryPrimitives.ReadDoubleLittleEndian(System.ReadOnlySpan<byte>(bytes, off + 8, 8))
+                arr.[i] <- (x, y)
+                i <- i + 1
+            r.Pos <- p0 + posCount * 16
+            arr
+    let face = r.ReadInt()
+    let size = r.ReadFloat()
+    let weight = r.ReadInt()
+    let italic = r.ReadBool()
+    ids, positions, face, size, weight, italic
+
+let rec private readOpListFromSlice (r: byref<SliceReader>) (resolveImage: int -> obj) (depth: int) : DrawOp list =
+    let count = r.ReadLength 1
+    if count = 0 then []
+    else
+        let arr = Array.zeroCreate<DrawOp> count
+        let mutable i = 0
+        while i < count do
+            arr.[i] <- readOpFromSlice &r resolveImage depth
+            i <- i + 1
+        arrayToListBackward arr
+
+and private readOpFromSlice (r: byref<SliceReader>) (resolveImage: int -> obj) (depth: int) : DrawOp =
+    match r.ReadByte() with
+    | 0 -> Save
+    | 1 -> Restore
+    | 2 -> Translate(r.ReadFloat(), r.ReadFloat())
+    | 3 -> Rotate(r.ReadFloat())
+    | 4 -> Scale(r.ReadFloat(), r.ReadFloat())
+    | 5 -> Skew(r.ReadFloat(), r.ReadFloat())
+    | 6 -> ConcatMatrix(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat())
+    | 7 -> SetFillColor(r.ReadColor())
+    | 8 -> SetStrokeColor(r.ReadColor())
+    | 9 -> SetLineWidth(r.ReadFloat())
+    | 10 -> SetStrokeCap(r.ReadString())
+    | 11 -> SetStrokeJoin(r.ReadString())
+    | 12 -> SetStrokeDashArray(readFloatsFromSlice &r, r.ReadFloat())
+    | 13 -> SetOpacity(r.ReadFloat())
+    | 14 -> SaveClip(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat())
+    | 15 -> SaveClipPath(r.ReadString())
+    | 16 -> RestoreClip
+    | 17 -> FillRect(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat())
+    | 18 -> StrokeRect(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat())
+    | 19 -> FillRoundRect(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat())
+    | 20 -> FillRoundRectPerCorner(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat())
+    | 21 -> StrokeRoundRect(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat())
+    | 22 -> DrawLine(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), readStyleFromSlice &r)
+    | 23 -> FillCircle(r.ReadFloat(), r.ReadFloat(), r.ReadFloat())
+    | 24 -> StrokeCircle(r.ReadFloat(), r.ReadFloat(), r.ReadFloat())
+    | 25 -> FillEllipse(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat())
+    | 26 -> StrokeEllipse(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat())
+    | 27 -> FillPolygon(readPointsFromSlice &r)
+    | 28 -> StrokePolygon(readPointsFromSlice &r)
+    | 29 -> StrokePolyline(readPointsFromSlice &r)
+    | 30 -> FillPath(r.ReadString(), readRuleFromSlice &r)
+    | 31 -> FillPathWithLinearGradient(r.ReadString(), readRuleFromSlice &r, r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), readStopsFromSlice &r, r.ReadBool())
+    | 32 -> FillPathWithRadialGradient(r.ReadString(), readRuleFromSlice &r, r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), readStopsFromSlice &r, r.ReadBool())
+    | 33 -> FillPathWithConicGradient(r.ReadString(), readRuleFromSlice &r, r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), readStopsFromSlice &r, r.ReadBool())
+    | 34 -> StrokePath(r.ReadString())
+    | 35 -> FillText(r.ReadString(), r.ReadFloat(), r.ReadFloat())
+    | 36 ->
+        let ids, positions, face, size, weight, italic = readGlyphDataFromSlice &r
+        DrawGlyphs(ids, positions, face, size, weight, italic, r.ReadString())
+    | 37 -> SetFont(readFamiliesFromSlice &r, r.ReadFloat(), r.ReadInt(), r.ReadBool())
+    | 38 -> DrawImage(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), readImageFromSlice &r resolveImage)
+    | 39 -> DrawImageNearest(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), readImageFromSlice &r resolveImage)
+    | 40 -> DrawImageRegion(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), readImageFromSlice &r resolveImage)
+    | 41 -> DrawBoxShadow(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadColor(), r.ReadBool(), readRadiusFromSlice &r)
+    | 42 -> DrawTextShadow(r.ReadString(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadColor())
+    | 43 ->
+        let ids, positions, face, size, weight, italic = readGlyphDataFromSlice &r
+        DrawTextShadowGlyphs(ids, positions, face, size, weight, italic, r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadColor())
+    | 44 -> FillLinearGradient(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), readStopsFromSlice &r, readRadiusFromSlice &r, r.ReadBool())
+    | 45 -> FillRadialGradient(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), readStopsFromSlice &r, readRadiusFromSlice &r, r.ReadBool())
+    | 46 -> FillConicGradient(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), readStopsFromSlice &r, readRadiusFromSlice &r, r.ReadBool())
+    | 47 -> SaveLayerWithFilters(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), readFiltersFromSlice &r)
+    | 57 -> ApplyBackdropFilter(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), readRadiusFromSlice &r, readFiltersFromSlice &r)
+    | 48 -> SaveLayerWithBlur(r.ReadFloat())
+    | 49 ->
+        if depth >= 128 then failwith "Wire pattern nesting limit exceeded"
+        FillPathWithPattern(r.ReadString(), readRuleFromSlice &r, readOpListFromSlice &r resolveImage (depth + 1), r.ReadFloat(), r.ReadFloat())
+    | 50 -> RestoreLayer
+    | 51 -> SaveClipPathUnion(readClipFiguresFromSlice &r)
+    | 52 -> TranslateViewportFixed
+    | 53 ->
+        let baseX = r.ReadFloat()
+        let baseY = r.ReadFloat()
+        let boxW = r.ReadFloat()
+        let boxH = r.ReadFloat()
+        let left = readRadiusFromSlice &r
+        let right = readRadiusFromSlice &r
+        let top = readRadiusFromSlice &r
+        let bottom = readRadiusFromSlice &r
+        let cb = if r.ReadBool() then Some (r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat()) else None
+        let portX = r.ReadFloat()
+        let portY = r.ReadFloat()
+        let portW = r.ReadFloat()
+        let portH = r.ReadFloat()
+        TranslateViewportSticky(baseX, baseY, boxW, boxH, left, right, top, bottom, cb, portX, portY, portW, portH)
+    | 54 ->
+        if depth >= 128 then failwith "Wire mask nesting limit exceeded"
+        SaveMask(readOpListFromSlice &r resolveImage (depth + 1))
+    | 55 -> SaveBlendMode(r.ReadString())
+    | 56 ->
+        if depth >= 128 then failwith "Wire mask nesting limit exceeded"
+        SaveMaskLuminance(readOpListFromSlice &r resolveImage (depth + 1))
+    | 58 ->
+        if depth >= 128 then failwith "Wire patch nesting limit exceeded"
+        DamagePatch(r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadFloat(), r.ReadColor(), readOpListFromSlice &r resolveImage (depth + 1))
+    | _ -> failwith "Invalid draw operation tag"
+
+let readDrawOpsFromSlice (r: byref<SliceReader>) (resolveImage: int -> obj) : DrawOp list =
+    readOpListFromSlice &r resolveImage 0
+
+let decodeDrawOpsFromSlice (bytes: byte[]) (offset: int) (length: int) (resolveImage: int -> obj) : DrawOp list =
+    let mutable r = SliceReader(bytes, offset, length)
+    let ops = readOpListFromSlice &r resolveImage 0
+    if r.Pos <> r.End then failwith "Trailing VM document response bytes"
+    ops
+#endif

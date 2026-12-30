@@ -123,6 +123,12 @@ let private installPacks () =
     Js.Runtime.FSharpRuntimeBuiltins.install ()
     Js.IR.Backend.installLazy "javascript" (fun () -> Js.JavaScriptBackend.Pack.pack)
 
+/// Thin registration for JS_SNAPSHOT_REQUIRED=1 document workers: preserves the
+/// "fsharp+javascript" snapshot name without loading Js.FSharpRuntime.dll or Compiler.FSharp.dll.
+let private installPacksThin () =
+    Js.IR.Backend.registerPackName "fsharp"
+    Js.IR.Backend.installLazy "javascript" (fun () -> Js.JavaScriptBackend.Pack.pack)
+
 /// Build step (app/App.fsproj, target EngineSnapshot): the runtime and the browser installers under
 /// both packs, then the engine's entry point compiled by the FCS front-end loaded from
 /// `compilerDll`, all saved in the VM engine's snapshot.
@@ -278,31 +284,38 @@ let private readEnvelope (bytes: byte[]) (readSuccess: Browser.VmWire.Reader -> 
     readEnvelopeSlice bytes 0 bytes.Length readSuccess
 
 let private decodeFrameSliceWithCache (scrollX: float) (scrollY: float) (previousOps: Browser.DrawOp.DrawOp list) (bytes: byte[]) (offset: int) (length: int) (resolveImage: int -> obj) : Frame =
-    match readEnvelopeSlice bytes offset length (fun r ->
-        let w = Browser.VmWire.readFloat r
-        let h = Browser.VmWire.readFloat r
-        let title = Browser.VmWire.readString r
-        let color: Browser.DrawOp.Color =
-            { R = byte (r.Byte()); G = byte (r.Byte()); B = byte (r.Byte()); A = byte (r.Byte()) }
-        let scrollbarWidth = Browser.VmWire.readFloat r
-        let scrollbarColor =
-            if Browser.VmWire.readBool r then
-                let readColor () : Browser.DrawOp.Color =
-                    { R = byte (r.Byte()); G = byte (r.Byte()); B = byte (r.Byte()); A = byte (r.Byte()) }
-                Some (readColor (), readColor ())
-            else None
-        let ready = Browser.VmWire.readBool r
-        let finiteAnimRemainingMs = Browser.VmWire.readInt r
-        let opsUnchanged = Browser.VmWire.readBool r
-        let ops =
-            if opsUnchanged then previousOps
-            else Browser.VmWire.readDrawOps r resolveImage
-        { Ops = ops; OpsUnchanged = opsUnchanged; ScrollX = scrollX; ScrollY = scrollY
-          ContentWidth = w; ContentHeight = h
-          Title = title; Background = color; ScrollbarWidth = scrollbarWidth; ScrollbarColor = scrollbarColor; Ready = ready
-          FiniteAnimationRemainingMs = finiteAnimRemainingMs }) with
-    | Ok frame -> frame
-    | Error (_, why) -> failwithf "VM document tick failed: %s" why
+    let mutable r = Browser.VmWire.SliceReader(bytes, offset, length)
+    let frame =
+        match r.ReadByte() with
+        | 0 ->
+            let w = r.ReadFloat()
+            let h = r.ReadFloat()
+            let title = r.ReadString()
+            let color = r.ReadColor()
+            let scrollbarWidth = r.ReadFloat()
+            let scrollbarColor =
+                if r.ReadBool() then
+                    let track = r.ReadColor()
+                    let thumb = r.ReadColor()
+                    Some (track, thumb)
+                else None
+            let ready = r.ReadBool()
+            let finiteAnimRemainingMs = r.ReadInt()
+            let opsUnchanged = r.ReadBool()
+            let ops =
+                if opsUnchanged then previousOps
+                else Browser.VmWire.readDrawOpsFromSlice &r resolveImage
+            { Ops = ops; OpsUnchanged = opsUnchanged; ScrollX = scrollX; ScrollY = scrollY
+              ContentWidth = w; ContentHeight = h
+              Title = title; Background = color; ScrollbarWidth = scrollbarWidth; ScrollbarColor = scrollbarColor; Ready = ready
+              FiniteAnimationRemainingMs = finiteAnimRemainingMs }
+        | 1 | 2 ->
+            let why = r.ReadString()
+            if r.Pos <> r.End then failwith "Trailing VM document response bytes"
+            failwithf "VM document tick failed: %s" why
+        | tag -> failwithf "Unknown VM document response tag %d" tag
+    if r.Pos <> r.End then failwith "Trailing VM document response bytes"
+    frame
 
 let decodeFrameWithCache (scrollX: float) (scrollY: float) (previousOps: Browser.DrawOp.DrawOp list) (bytes: byte[]) (resolveImage: int -> obj) : Frame =
     decodeFrameSliceWithCache scrollX scrollY previousOps bytes 0 bytes.Length resolveImage
@@ -346,7 +359,10 @@ let private configure (validate: bool) =
         elif not (File.Exists configuredPath) then
             Some (sprintf "engine image missing: %s (build with -p:EngineSnapshot=true)" configuredPath)
         else
-            installPacks ()
+            if not validate && Environment.GetEnvironmentVariable "JS_SNAPSHOT_REQUIRED" = "1" then
+                installPacksThin ()
+            else
+                installPacks ()
             App.EngineAttribution.StartLog.mark "vm" "packs"
             try
                 if validate then

@@ -1938,7 +1938,6 @@ let private computePaintOnlyPatch (doc: Document) (prevRoot: IncrementalLayout.M
     let rec walk (ax: float) (ay: float) (oldBox: IncrementalLayout.MLayoutBox) (newBox: IncrementalLayout.MLayoutBox) =
         if not ok || obj.ReferenceEquals(oldBox, newBox) then ()
         elif oldBox.x <> newBox.x || oldBox.y <> newBox.y || oldBox.width <> newBox.width || oldBox.height <> newBox.height
-             || oldBox.children.Length <> newBox.children.Length
              || oldBox.tag = "svg" || newBox.tag = "svg"
              || (newBox.nodeId > 0 && Map.containsKey newBox.nodeId doc.InnerScroll) then
             ok <- false
@@ -1957,12 +1956,117 @@ let private computePaintOnlyPatch (doc: Document) (prevRoot: IncrementalLayout.M
                     if not ok then ()
                     else
                         match os, ns with
+                        | [], [] -> ()
                         | oc :: orest, nc :: nrest ->
                             walk bx by oc nc
                             walkKids orest nrest
-                        | _ -> ()
+                        | _ -> ok <- false
                 walkKids oldBox.children newBox.children
     walk 0.0 0.0 prevRoot newRoot
+    if ok && hasRect && maxX > minX && maxY > minY then
+        Some (prevRoot, newRoot, { x = minX; y = minY; width = maxX - minX; height = maxY - minY })
+    else None
+
+let private computeSubtreeInkPatch
+    (doc: Document)
+    (prevRoot: IncrementalLayout.MLayoutBox)
+    (newRoot: IncrementalLayout.MLayoutBox)
+    (replaced: Dictionary<obj, IncrementalLayout.MLayoutBox>)
+    (oldB: IncrementalLayout.MLayoutBox)
+    (newB: IncrementalLayout.MLayoutBox)
+    (absBX: float)
+    (absBY: float)
+    : (IncrementalLayout.MLayoutBox * IncrementalLayout.MLayoutBox * DamageTracker.Rect) option =
+    let mutable ok =
+        oldB.tag <> "svg" && oldB.tag <> "html" && oldB.tag <> "body"
+        && newB.tag <> "svg" && newB.tag <> "html" && newB.tag <> "body"
+    let mutable hasRect = false
+    let mutable minX = System.Double.PositiveInfinity
+    let mutable minY = System.Double.PositiveInfinity
+    let mutable maxX = System.Double.NegativeInfinity
+    let mutable maxY = System.Double.NegativeInfinity
+    let isUnsafeStyle (st: Browser.Style.Style) =
+        st.Transform.IsSome
+        || st.Filter.IsSome
+        || st.BackdropFilter.IsSome
+        || (st.MixBlendMode.IsSome && st.MixBlendMode <> Some "normal")
+        || (st.Opacity |> Option.defaultValue 1.0) < 1.0
+        || (st.StackPaintFlags &&& (Browser.Style.StackPaintClipPath ||| Browser.Style.StackPaintMask)) <> 0
+        || st.Position = Browser.Style.Fixed
+        || st.Position = Browser.Style.Sticky
+    let unionBoxPaint (ax: float) (ay: float) (b: IncrementalLayout.MLayoutBox) (st: Browser.Style.Style) =
+        let wPos = max 0.0 b.width
+        let hPos = max 0.0 b.height
+        let mutable lx = 0.0
+        let mutable rx = wPos
+        let mutable ty = 0.0
+        let mutable by = hPos
+        match st.OutlineWidth with
+        | Some ow when ow > 0.0 ->
+            let ext = ow + max 0.0 (st.OutlineOffset |> Option.defaultValue 0.0)
+            lx <- min lx (-ext); rx <- max rx (wPos + ext)
+            ty <- min ty (-ext); by <- max by (hPos + ext)
+        | _ -> ()
+        match st.BoxShadow with
+        | Some shadows ->
+            for sh in shadows do
+                if not sh.Inset then
+                    let pad = max 0.0 sh.BlurRadius * 3.0 + abs sh.SpreadRadius + 8.0
+                    lx <- min lx (min 0.0 (sh.OffsetX - pad))
+                    rx <- max rx (wPos + max 0.0 (sh.OffsetX + pad))
+                    ty <- min ty (min 0.0 (sh.OffsetY - pad))
+                    by <- max by (hPos + max 0.0 (sh.OffsetY + pad))
+        | None -> ()
+        match st.TextShadow with
+        | Some tshadows ->
+            for sh in tshadows do
+                let pad = max 0.0 sh.BlurRadius * 3.0 + 4.0
+                lx <- min lx (min 0.0 (sh.OffsetX - pad))
+                rx <- max rx (wPos + max 0.0 (sh.OffsetX + pad))
+                ty <- min ty (min 0.0 (sh.OffsetY - pad))
+                by <- max by (hPos + max 0.0 (sh.OffsetY + pad))
+        | None -> ()
+        if b.tag = "text" then
+            let overhang = max 2.0 (max 0.0 (st.FontSize - hPos) * 0.5 + 2.0)
+            lx <- min lx (-overhang); rx <- max rx (wPos + overhang)
+            ty <- min ty (-overhang); by <- max by (hPos + overhang)
+        let pad = 4.0
+        let x = ax + lx - pad
+        let y = ay + ty - pad
+        let x1 = ax + rx + pad
+        let y1 = ay + by + pad
+        if not hasRect then
+            hasRect <- true
+            minX <- x; minY <- y; maxX <- x1; maxY <- y1
+        else
+            if x < minX then minX <- x
+            if y < minY then minY <- y
+            if x1 > maxX then maxX <- x1
+            if y1 > maxY then maxY <- y1
+    // O(depth): check every spine box recorded in replaced.
+    if ok then
+        for KeyValue(k, nb) in replaced do
+            let ob = k :?> IncrementalLayout.MLayoutBox
+            if isUnsafeStyle ob.style || isUnsafeStyle nb.style
+               || (nb.nodeId > 0 && Map.containsKey nb.nodeId doc.InnerScroll) then
+                ok <- false
+    if ok then
+        if Style.clipsOverflow oldB.style && Style.clipsOverflow newB.style then
+            unionBoxPaint absBX absBY oldB oldB.style
+            unionBoxPaint absBX absBY newB newB.style
+        else
+            let rec walkSub (ax: float) (ay: float) (b: IncrementalLayout.MLayoutBox) =
+                if not ok then ()
+                elif b.tag = "svg" || isUnsafeStyle b.style
+                     || (b.nodeId > 0 && Map.containsKey b.nodeId doc.InnerScroll) then
+                    ok <- false
+                else
+                    unionBoxPaint ax ay b b.style
+                    if not (Style.clipsOverflow b.style) then
+                        for c in b.children do
+                            if ok then walkSub (ax + c.x) (ay + c.y) c
+            walkSub absBX absBY oldB
+            walkSub absBX absBY newB
     if ok && hasRect && maxX > minX && maxY > minY then
         Some (prevRoot, newRoot, { x = minX; y = minY; width = maxX - minX; height = maxY - minY })
     else None
@@ -2001,17 +2105,20 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                      && snapFontVer = doc.FontVersion
                      && snapSelVer = doc.Factory.hooks.selectorStateVersion ->
                 let patchSw = if doc.TraceLayout.IsSome then Some (System.Diagnostics.Stopwatch.StartNew()) else None
-                match IncrementalLayout.tryPatchPaintOnlyLayout doc.Root prevRoot doc.Cache doc.Sheet doc.StyleCache ctx with
-                | Some (newRoot, newCache, touchedIds) ->
+                let applyPatch (label: string) newRoot newCache (touchedIds: HashSet<int>) (replaced: Dictionary<obj, IncrementalLayout.MLayoutBox>) dirtyOpt =
                     match patchSw, doc.TraceLayout with
                     | Some sw, Some trace ->
-                        trace (sprintf "paint-only patch ms=%d touched=%d" sw.ElapsedMilliseconds touchedIds.Count)
+                        trace (sprintf "%s ms=%d touched=%d" label sw.ElapsedMilliseconds touchedIds.Count)
                     | _ -> ()
                     doc.Cache <- newCache
                     doc.Layout <- Some newRoot
                     doc.PrevLayout <- Some newRoot
                     doc.CachedCascades <- None
-                    doc.LastPaintOnlyPatch <- computePaintOnlyPatch doc prevRoot newRoot
+                    match doc.PaintOrder with
+                    | Some (orderRoot, plan) when obj.ReferenceEquals(orderRoot, prevRoot) ->
+                        doc.PaintOrder <- Some (newRoot, IncrementalLayout.rekeyStackingPlan plan replaced)
+                    | _ -> ()
+                    doc.LastPaintOnlyPatch <- dirtyOpt
                     for tid in touchedIds do
                         doc.FlexMeasurements.Remove tid |> ignore
                         doc.FlexFinalMemo.Remove tid |> ignore
@@ -2024,7 +2131,22 @@ let private layoutForCore reason settleFonts (doc: Document) width height =
                     | None -> ()
                     IncrementalLayout.finishViewportLayout doc.Root
                     Some newRoot
-                | None -> None
+                match IncrementalLayout.tryPatchPaintOnlyLayout doc.Root prevRoot doc.Cache doc.Sheet doc.StyleCache ctx with
+                | Some (newRoot, newCache, touchedIds, replaced) ->
+                    applyPatch "paint-only patch" newRoot newCache touchedIds replaced (computePaintOnlyPatch doc prevRoot newRoot)
+                | None ->
+                    let previousPass = IncrementalLayout.captureLayoutPass ()
+                    IncrementalLayout.restoreLayoutPass doc.LayoutPass
+                    useUserAgentOrigin ()
+                    try
+                        match IncrementalLayout.tryPatchContainedSubtree doc.Root prevRoot doc.Cache doc.Sheet doc.StyleCache ctx doc.InnerScroll with
+                        | Some (newRoot, newCache, touchedIds, replaced, oldB, newB, absBX, absBY) ->
+                            doc.LayoutPass <- IncrementalLayout.captureLayoutPass ()
+                            applyPatch "contained-subtree patch" newRoot newCache touchedIds replaced
+                                (computeSubtreeInkPatch doc prevRoot newRoot replaced oldB newB absBX absBY)
+                        | None -> None
+                    finally
+                        IncrementalLayout.restoreLayoutPass previousPass
             | _ -> None
     match paintPatched with
     | Some patchedRoot -> patchedRoot

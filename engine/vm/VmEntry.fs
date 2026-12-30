@@ -1093,8 +1093,20 @@ module private DocumentRuntime =
                         [ DrawOp.DrawImage(scrollX + (width - w) / 2.0, scrollY + (height - h) / 2.0, w, h, bitmap) ]
                     | _ -> []
                 | None -> []
-            let w, h = extent root
-            let totalW, totalH = max width w, max height h
+            let totalW, totalH =
+                match lastFramePaint, doc.LastPaintOnlyPatch with
+                | Some (prevRoot, _, _, _, prevWidth, prevHeight, prevScale, prevEpoch, prevBandIdx, prevW, prevH, _),
+                  Some (patchPrevRoot, patchNewRoot, _)
+                    when obj.ReferenceEquals(prevRoot, patchPrevRoot)
+                         && obj.ReferenceEquals(root, patchNewRoot)
+                         && prevWidth = width && prevHeight = height
+                         && prevScale = doc.LastScale
+                         && prevEpoch = paintEpoch
+                         && prevBandIdx = bandIdx ->
+                    prevW, prevH
+                | _ ->
+                    let w, h = extent root
+                    max width w, max height h
             let animOverrides, hasDynamicAnim, cssAnimRemainingMs = buildCssAnimationOverrides doc root width height totalW totalH scrollX scrollY
             let finiteAnimRemainingMs = max cssAnimRemainingMs waapiRem
             // The persistent selection and DOM live in the traced document root.
