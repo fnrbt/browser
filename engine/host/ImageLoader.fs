@@ -445,6 +445,18 @@ let tryLoadImageResource (url: string) : ImageResource option =
         | Error reason when reason.StartsWith "download failed" -> Some (FailedImage reason)
         | Error _ -> undecodedResource url
 
+/// Drop cached entries for url across ImageLoader and Platform.ImageDecode. Any native memfd
+/// lease stays alive via the ephemeron lease table until no live DrawImage/frame references it.
+let evict (url: string) : unit =
+    let mutable ignoredResult = Unchecked.defaultof<Result<Framebuffer, string>>
+    cache.TryRemove(url, &ignoredResult) |> ignore
+    replayCache.TryRemove(url, &ignoredResult) |> ignore
+    let mutable ignoredUndecoded = Unchecked.defaultof<Result<string * byte[], string>>
+    undecoded.TryRemove(url, &ignoredUndecoded) |> ignore
+    let mutable ignoredSvg = Unchecked.defaultof<Result<string, string>>
+    svgContentCache.TryRemove(url, &ignoredSvg) |> ignore
+    Platform.ImageDecode.evict url
+
 /// `tryLoadImageResource` as the engine's completion.
 let tryLoadResource (url: string) : Browser.ResourceStore.ImageCompletion option =
     tryLoadImageResource url

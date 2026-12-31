@@ -381,6 +381,7 @@ let private sheetSources node =
         | _ -> []
     walk node
 let private userAgentSheet = CssParser.parse UserAgentCss.css
+let private userAgentPointerStateDeps = Cascade.pointerStateDependencies userAgentSheet
 
 /// Every sheet here begins with the user-agent sheet: its rules are of user-agent origin (an
 /// author `a { color }` beats the UA's `a:link`). The cascade reads the count from Cascade, as
@@ -1409,7 +1410,7 @@ let create (host: Host) url html : Result<Document, string> =
         CachedCookie = None
         HashChanged = false
         Root = document; Sheet = userAgentSheet; Title = ""; QuirksMode = parser.Quirks
-        PointerStateDependencies = Cascade.pointerStateDependencies userAgentSheet
+        PointerStateDependencies = userAgentPointerStateDeps
         Refresh = None; Iframes = Map.empty; Resources = resources; Canvases = canvases; Fonts = Fonts.create ()
         WebFontFaces = Dictionary(); PendingWebFonts = HashSet(); PendingFonts = false; OnFontSync = None; Operations = None
         CurrentScript = None; ReadyState = "loading"

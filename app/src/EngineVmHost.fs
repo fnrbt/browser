@@ -4,6 +4,7 @@
 module App.EngineVmHost
 
 open System
+open System.Buffers
 open System.Collections.Generic
 open System.IO
 open System.Threading
@@ -977,31 +978,161 @@ let private loadReplayImage (owner: Session) (inputs: App.EngineVmInputs.ReplayI
 let private layoutTracePath = Environment.GetEnvironmentVariable "BROWSER_VM_LAYOUT_TRACE"
 let private scrollbarProfilePath = Environment.GetEnvironmentVariable "BROWSER_VM_SCROLLBAR_PROFILE"
 
-/// Native service execution takes explicit session ownership and returns bytes, never
-/// process-local chain IDs. Only the JIT adapter below materializes child-local chains.
-let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
-    let mutable offset = 0
+[<Sealed>]
+type private PooledQuerySink(initialCapacity: int) =
+    let pool = ArrayPool<byte>.Shared
+    let mutable buffer = pool.Rent(max 256 initialCapacity)
+    let mutable length = 0
+
+    let ensure (extra: int) =
+        let needed = length + extra
+        if needed > buffer.Length then
+            let nextCap = max needed (buffer.Length * 2)
+            let next = pool.Rent(nextCap)
+            if length > 0 then Buffer.BlockCopy(buffer, 0, next, 0, length)
+            pool.Return(buffer)
+            buffer <- next
+
+    member _.Write(src: byte[], count: int) =
+        if count > 0 then
+            ensure count
+            Buffer.BlockCopy(src, 0, buffer, length, count)
+            length <- length + count
+
+    member _.Reset() = length <- 0
+
+    member _.ToArrayAndReturn() : byte[] =
+        let out =
+            if length = 0 then Array.empty<byte>
+            else
+                let arr = GC.AllocateUninitializedArray<byte>(length)
+                Buffer.BlockCopy(buffer, 0, arr, 0, length)
+                arr
+        let rented = buffer
+        buffer <- Array.empty<byte>
+        length <- 0
+        if rented.Length > 0 then pool.Return(rented)
+        out
+
+    interface IDisposable with
+        member _.Dispose() =
+            let rented = buffer
+            buffer <- Array.empty<byte>
+            length <- 0
+            if rented.Length > 0 then pool.Return(rented)
+
+/// Zero-copy-input streaming decompression using `Rbt.Stdlib.Compression.*Decoder`.
+/// Reads directly from a borrowed `ReadOnlySpan<byte>` and streams output into
+/// 64 KiB SOH uninitialized chunks (no byte-by-byte loop, no input copy, no doubling copy).
+let private decompressSpan (format: string) (input: ReadOnlySpan<byte>) (maxOutputBytes: int) : ArraySegment<byte> list =
+    let normalized = format.Trim().ToLowerInvariant()
+    let mutable gzipDec : Rbt.Stdlib.Compression.GzipDecoder = Unchecked.defaultof<_>
+    let mutable zlibDec : Rbt.Stdlib.Compression.ZlibDecoder = Unchecked.defaultof<_>
+    let mutable deflateDec : Rbt.Stdlib.Compression.DeflateDecoder = Unchecked.defaultof<_>
+    let mutable brotliDec : Rbt.Stdlib.Compression.BrotliDecoder = Unchecked.defaultof<_>
+    let kind =
+        match normalized with
+        | "gzip" ->
+            gzipDec <- Rbt.Stdlib.Compression.GzipDecoder(maxOutputBytes)
+            0
+        | "deflate" ->
+            zlibDec <- Rbt.Stdlib.Compression.ZlibDecoder(maxOutputBytes)
+            1
+        | "deflate-raw" ->
+            deflateDec <- Rbt.Stdlib.Compression.DeflateDecoder(maxOutputBytes)
+            2
+        | "br" | "brotli" ->
+            brotliDec <- Rbt.Stdlib.Compression.BrotliDecoder(maxOutputBytes)
+            3
+        | other -> failwithf "Unsupported decompression format: %s" other
+    let lastError () =
+        match kind with
+        | 0 -> gzipDec.LastError
+        | 1 -> zlibDec.LastError
+        | 2 -> deflateDec.LastError
+        | _ -> brotliDec.LastError
+    let maxChunk = 65536
+    let segments = ResizeArray<ArraySegment<byte>>()
+    let initCap =
+        let estimate = max 1024 (min maxChunk (if input.Length > maxChunk / 4 then maxChunk else input.Length * 4))
+        min maxOutputBytes (min maxChunk estimate)
+    let mutable chunk = if initCap > 0 then GC.AllocateUninitializedArray<byte>(initCap) else Array.empty<byte>
+    let mutable chunkPos = 0
+    let mutable inPos = 0
+    let mutable totalOut = 0
+    let mutable finished = false
+    let flushChunk () =
+        if chunkPos > 0 then
+            segments.Add(ArraySegment<byte>(chunk, 0, chunkPos))
+            chunkPos <- 0
+            let rem = maxOutputBytes - totalOut
+            chunk <- if rem > 0 then GC.AllocateUninitializedArray<byte>(min maxChunk rem) else Array.empty<byte>
+    while not finished do
+        let outRemaining = min (chunk.Length - chunkPos) (maxOutputBytes - totalOut)
+        let inSlice = input.Slice(inPos)
+        let outSlice = if outRemaining > 0 then chunk.AsSpan(chunkPos, outRemaining) else Span<byte>.Empty
+        let struct (status, consumed, produced) =
+            match kind with
+            | 0 -> gzipDec.Decompress(inSlice, outSlice)
+            | 1 -> zlibDec.Decompress(inSlice, outSlice)
+            | 2 -> deflateDec.Decompress(inSlice, outSlice)
+            | _ -> brotliDec.Decompress(inSlice, outSlice)
+        inPos <- inPos + consumed
+        chunkPos <- chunkPos + produced
+        totalOut <- totalOut + produced
+        match status with
+        | Rbt.Stdlib.Compression.DecodeStatus.Done ->
+            if kind = 0 && inPos < input.Length then
+                gzipDec.Reset()
+            else
+                if chunkPos > 0 then segments.Add(ArraySegment<byte>(chunk, 0, chunkPos))
+                finished <- true
+        | Rbt.Stdlib.Compression.DecodeStatus.DestinationTooSmall ->
+            if totalOut >= maxOutputBytes then
+                failwith "decompress: output exceeds maxOutputBytes"
+            elif chunkPos > 0 then
+                flushChunk ()
+            else
+                let err = lastError ()
+                failwith (if String.IsNullOrEmpty err then "decompress: output buffer too small" else err)
+        | Rbt.Stdlib.Compression.DecodeStatus.NeedMoreData ->
+            if consumed = 0 && produced = 0 then
+                let err = lastError ()
+                failwith (if String.IsNullOrEmpty err then "decompress: truncated input" else err)
+        | Rbt.Stdlib.Compression.DecodeStatus.InvalidData ->
+            let err = lastError ()
+            failwith (if String.IsNullOrEmpty err then "decompress: invalid data" else err)
+    Seq.toList segments
+
+/// Native service execution over a borrowed `ArraySegment<byte>` request slice.
+/// Returns bytes, never process-local chain IDs. Only the JIT adapter below materializes child-local chains.
+let executeQuerySlice (owner: Session) (request: ArraySegment<byte>) : QueryResponse =
+    let bytes = if isNull request.Array then Array.empty<byte> else request.Array
+    let baseOffset = if isNull request.Array then 0 else request.Offset
+    let endOffset = baseOffset + request.Count
+    let mutable offset = baseOffset
     let reader : Wire.Reader =
         { Byte = fun () ->
-            if offset >= bytes.Length then failwith "Truncated VM query"
+            if offset >= endOffset then failwith "Truncated VM query"
             let value = int bytes.[offset]
             offset <- offset + 1
             value
-          Remaining = fun () -> bytes.Length - offset
+          Remaining = fun () -> endOffset - offset
           ReadBytes = fun count ->
-            if count < 0 || count > bytes.Length - offset then failwith "Truncated VM query"
-            let slice = Array.zeroCreate<byte> count
-            if count > 0 then
-                Array.Copy(bytes, offset, slice, 0, count)
+            if count < 0 || count > endOffset - offset then failwith "Truncated VM query"
+            if count = 0 then Array.empty<byte>
+            else
+                let slice = GC.AllocateUninitializedArray<byte>(count)
+                Buffer.BlockCopy(bytes, offset, slice, 0, count)
                 offset <- offset + count
-            slice
+                slice
           ReadString = fun count ->
-            if count < 0 || count * 2 > bytes.Length - offset then failwith "Truncated VM query"
+            if count < 0 || count * 2 > endOffset - offset then failwith "Truncated VM query"
             let s = Wire.readUtf16FromBytes bytes offset count
             offset <- offset + count * 2
             s }
-    use response = new System.IO.MemoryStream()
-    let sink buffer count = response.Write(buffer, 0, count)
+    use response = new PooledQuerySink(1024)
+    let sink buffer count = response.Write(buffer, count)
     let mutable writer = Wire.createWriter 1024 System.Int32.MaxValue sink
     let mutable body: ArraySegment<byte> list option = None
     let text value = writer.Byte 1; Wire.writeString writer value
@@ -1018,7 +1149,10 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             writer.Byte flags
         | 203 ->
             if not (String.IsNullOrEmpty scrollbarProfilePath) then
-                System.IO.File.WriteAllBytes(scrollbarProfilePath, bytes)
+                let data =
+                    if baseOffset = 0 && endOffset = bytes.Length then bytes
+                    else request.ToArray()
+                System.IO.File.WriteAllBytes(scrollbarProfilePath, data)
             success ()
         | 202 ->
             if not (String.IsNullOrEmpty layoutTracePath) then
@@ -1066,7 +1200,7 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             if count < 2 || count > min 8 owner.MaxResourceFetches || count > reader.Remaining() / 4 then
                 failwith "Invalid stylesheet prefetch count"
             let urls = [ for _ in 1 .. count -> Wire.readString reader ]
-            if offset <> bytes.Length then failwith "Trailing VM query bytes"
+            if offset <> endOffset then failwith "Trailing VM query bytes"
             owner.PrefetchStylesheets urls
             success ()
         | 19 ->
@@ -1074,7 +1208,7 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             if count < 1 || count > Wire.maxFontMatchBatch || count > reader.Remaining() / 4 then
                 failwith "Invalid font match batch size"
             let specs = Array.init count (fun _ -> Wire.readString reader)
-            if offset <> bytes.Length then failwith "Trailing font match request bytes"
+            if offset <> endOffset then failwith "Trailing font match request bytes"
             let answers = Browser.FontCache.systemMatches specs
             writer.Byte 19
             Wire.writeInt writer answers.Length
@@ -1463,7 +1597,7 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
         | Browser.CanvasWire.QueryTag ->
             let _finalBatch = Wire.readBool reader
             let operations = Browser.CanvasWire.readOps reader
-            if offset <> bytes.Length then failwith "Trailing canvas raster request bytes"
+            if offset <> endOffset then failwith "Trailing canvas raster request bytes"
             owner.RasterCanvases operations
             success()
         | Browser.CanvasWire.ReadPixelsTag ->
@@ -1474,9 +1608,11 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             let sy = Wire.readInt reader
             let sw = Wire.readInt reader
             let sh = Wire.readInt reader
+            if sw > 0 && sh > 0 && int64 sw * int64 sh * 4L > 67108864L then
+                failwith "Canvas ReadPixels exceeds 64 MiB limit"
             let rgba = owner.ReadCanvasPixels(id, w, h, sx, sy, sw, sh)
             writer.Byte 10
-            body <- Some [ ArraySegment<byte>(rgba) ]
+            body <- Some (if rgba.Length > 0 then [ ArraySegment<byte>(rgba) ] else [])
             Wire.writeInt writer 0
         | Browser.CanvasWire.ToDataUrlTag ->
             let id = Wire.readInt reader
@@ -1501,22 +1637,14 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
         | Wire.DecompressQuery ->
             let format = Wire.readString reader
             let inputLen = Wire.readInt reader
-            if inputLen < 0 || inputLen > Wire.MaxDecompressOutputBytes then failwith "Invalid decompress input length"
-            let input = Array.zeroCreate<byte> inputLen
-            for i in 0 .. inputLen - 1 do input.[i] <- byte (reader.Byte())
-            let decompressed =
-                match format.Trim().ToLowerInvariant() with
-                | "gzip" -> Rbt.Stdlib.Compression.inflateGzip Wire.MaxDecompressOutputBytes input
-                | "deflate" -> Rbt.Stdlib.Compression.inflateZlib Wire.MaxDecompressOutputBytes input
-                | "deflate-raw" -> Rbt.Stdlib.Compression.inflateDeflate Wire.MaxDecompressOutputBytes input
-                | "br" | "brotli" -> Rbt.Stdlib.Compression.decompressBrotli Wire.MaxDecompressOutputBytes input
-                | other -> failwithf "Unsupported decompression format: %s" other
-            match decompressed with
-            | Error err -> failwith err
-            | Ok bytes ->
-                writer.Byte 10
-                body <- Some [ ArraySegment<byte>(bytes) ]
-                Wire.writeInt writer 0
+            if inputLen < 0 || inputLen > Wire.MaxDecompressOutputBytes || inputLen > endOffset - offset then
+                failwith "Invalid decompress input length"
+            let inputSpan = ReadOnlySpan<byte>(bytes, offset, inputLen)
+            offset <- offset + inputLen
+            let segments = decompressSpan format inputSpan Wire.MaxDecompressOutputBytes
+            writer.Byte 10
+            body <- Some segments
+            Wire.writeInt writer 0
         | 15 ->
             let url = Wire.readString reader
             let ready =
@@ -1596,89 +1724,116 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
         | tag when tag = Browser.IdbWire.QueryTag ->
             App.IndexedDbHost.execute (box owner) reader (fun emit -> emit writer)
         | tag -> failwithf "Unknown VM host query tag %d" tag
-        if offset <> bytes.Length then failwith "Trailing VM query bytes"
+        if offset <> endOffset then failwith "Trailing VM query bytes"
     with ex ->
-        response.SetLength(0L)
-        response.Position <- 0L
+        response.Reset()
         writer <- Wire.createWriter 1024 System.Int32.MaxValue sink
         body <- None
         failure ex.Message
     Wire.flushWriter writer
-    { Payload = response.ToArray(); Body = body }
+    { Payload = response.ToArrayAndReturn(); Body = body }
+
+let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
+    if isNull bytes then invalidArg "bytes" "VM query bytes cannot be null"
+    executeQuerySlice owner (ArraySegment<byte>(bytes))
 
 let private query (requestChain: int) : int =
     let started = App.EngineAttribution.now ()
     let nativeBefore = App.EngineAttribution.Child.nativeMsSoFar ()
-    let bytes =
-        try
-            match Buffers.readImmutableBufferChain requestChain with
-            | Some bytes -> bytes
-            | None -> failwithf "Missing VM query chain %d" requestChain
-        finally Buffers.releaseImmutableBufferChain requestChain |> ignore
     let owner = session()
+    let mutable isScriptFetch = false
     let response =
-        if bytes.Length = 2 && bytes.[0] = App.EngineAttribution.Child.MarkQueryTag then
-            // A timing mark from the VM engine (engine/vm/VmEntry.fs); answered locally.
-            App.EngineAttribution.Child.mark (int bytes.[1])
-            { Payload = [| 9uy |]; Body = None }
-        elif bytes.Length > 0 && bytes.[0] >= 201uy && bytes.[0] <= 203uy then executeQuery owner bytes
-        elif bytes.Length > 0 && int bytes.[0] = Wire.RandomBytesQuery then executeQuery owner bytes
-        elif bytes.Length > 0 && int bytes.[0] = Wire.DecompressQuery then executeQuery owner bytes
-        // A form submission only queues a window command: the queue is this process's (the document's
-        // TakeWindowCommands carries it to the browser); the parent's broker has none and would drop it.
-        elif bytes.Length > 0 && bytes.[0] = 23uy then executeQuery owner bytes
-        elif bytes.Length >= 2 && int bytes.[0] = Wire.DedicatedWorkerQuery && owner.Query.IsSome then
-            let remote = owner.Query.Value
-            match int bytes.[1] with
-            | 1 ->
-                App.EngineAttribution.Child.pendingQueryTag <- int bytes.[0]
-                let res = remote bytes
-                let fds = takePendingReceivedFds ()
-                if res.Payload.Length >= 5 && res.Payload.[0] = 9uy && fds.Length = 2 then
-                    let workerId = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(res.Payload, 1)
-                    owner.AttachLocalWorker(workerId, fds.[0], fds.[1])
-                else
-                    closeFds fds
-                res
-            | 2 -> owner.LocalWorkerPostMessage(bytes)
-            | 3 ->
-                if bytes.Length = 6 then
-                    let workerId = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(bytes, 2)
-                    owner.TerminateLocalWorker(workerId)
-                App.EngineAttribution.Child.pendingQueryTag <- int bytes.[0]
-                remote bytes
-            | 4 -> owner.LocalWorkerTakeEvent()
+        try
+            // Fast path: execute single-segment local queries (including 64 MiB DecompressQuery)
+            // directly against the borrowed SharedMemory segment with zero flatten copy.
+            let localSingleResult =
+                Buffers.withImmutableBufferChainSegments requestChain (fun segments _totalLen ->
+                    if segments.Length = 1 && segments.[0].Count > 0 then
+                        let seg = segments.[0]
+                        let tag = seg.Array.[seg.Offset]
+                        isScriptFetch <- (tag = 15uy)
+                        if seg.Count = 2 && tag = App.EngineAttribution.Child.MarkQueryTag then
+                            App.EngineAttribution.Child.mark (int seg.Array.[seg.Offset + 1])
+                            Some { Payload = [| 9uy |]; Body = None }
+                        elif (tag >= 201uy && tag <= 203uy)
+                             || int tag = Wire.RandomBytesQuery
+                             || int tag = Wire.DecompressQuery
+                             || tag = 23uy
+                             || owner.Query.IsNone then
+                            Some (executeQuerySlice owner seg)
+                        else None
+                    else None)
+            match localSingleResult with
+            | Some (Some res) -> res
             | _ ->
-                App.EngineAttribution.Child.pendingQueryTag <- int bytes.[0]
-                remote bytes
-        else
-            match owner.Query with
-            | Some remote ->
-                if bytes.Length >= 13 && bytes.[0] = 20uy then
-                    let handle = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(bytes, 1)
-                    let start = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(bytes, 5)
-                    let count = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(bytes, 9)
-                    match tryReadFontShmSlice handle start count with
-                    | Some (slice, totalLen) ->
-                        let payload = Array.zeroCreate<byte> 9
-                        payload.[0] <- 10uy
-                        payload.[5] <- byte (totalLen &&& 255)
-                        payload.[6] <- byte ((totalLen >>> 8) &&& 255)
-                        payload.[7] <- byte ((totalLen >>> 16) &&& 255)
-                        payload.[8] <- byte ((totalLen >>> 24) &&& 255)
-                        { Payload = payload; Body = if slice.Length > 0 then Some [ ArraySegment<byte>(slice) ] else None }
-                    | None ->
-                        App.EngineAttribution.Child.pendingQueryTag <- 20
+                let bytes =
+                    match Buffers.readImmutableBufferChain requestChain with
+                    | Some bytes -> bytes
+                    | None -> failwithf "Missing VM query chain %d" requestChain
+                if bytes.Length > 0 then isScriptFetch <- (bytes.[0] = 15uy)
+                if bytes.Length = 2 && bytes.[0] = App.EngineAttribution.Child.MarkQueryTag then
+                    // A timing mark from the VM engine (engine/vm/VmEntry.fs); answered locally.
+                    App.EngineAttribution.Child.mark (int bytes.[1])
+                    { Payload = [| 9uy |]; Body = None }
+                elif bytes.Length > 0 && bytes.[0] >= 201uy && bytes.[0] <= 203uy then executeQuery owner bytes
+                elif bytes.Length > 0 && int bytes.[0] = Wire.RandomBytesQuery then executeQuery owner bytes
+                elif bytes.Length > 0 && int bytes.[0] = Wire.DecompressQuery then executeQuery owner bytes
+                // A form submission only queues a window command: the queue is this process's (the document's
+                // TakeWindowCommands carries it to the browser); the parent's broker has none and would drop it.
+                elif bytes.Length > 0 && bytes.[0] = 23uy then executeQuery owner bytes
+                elif bytes.Length >= 2 && int bytes.[0] = Wire.DedicatedWorkerQuery && owner.Query.IsSome then
+                    let remote = owner.Query.Value
+                    match int bytes.[1] with
+                    | 1 ->
+                        App.EngineAttribution.Child.pendingQueryTag <- int bytes.[0]
+                        let res = remote bytes
+                        let fds = takePendingReceivedFds ()
+                        if res.Payload.Length >= 5 && res.Payload.[0] = 9uy && fds.Length = 2 then
+                            let workerId = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(res.Payload, 1)
+                            owner.AttachLocalWorker(workerId, fds.[0], fds.[1])
+                        else
+                            closeFds fds
+                        res
+                    | 2 -> owner.LocalWorkerPostMessage(bytes)
+                    | 3 ->
+                        if bytes.Length = 6 then
+                            let workerId = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(bytes, 2)
+                            owner.TerminateLocalWorker(workerId)
+                        App.EngineAttribution.Child.pendingQueryTag <- int bytes.[0]
                         remote bytes
-                elif bytes.Length > 0 && bytes.[0] = 21uy then
-                    App.EngineAttribution.Child.pendingQueryTag <- 21
-                    let res = remote bytes
-                    attachFontShmFds (takePendingReceivedFds ())
-                    res
+                    | 4 -> owner.LocalWorkerTakeEvent()
+                    | _ ->
+                        App.EngineAttribution.Child.pendingQueryTag <- int bytes.[0]
+                        remote bytes
                 else
-                    App.EngineAttribution.Child.pendingQueryTag <- (if bytes.Length > 0 then int bytes.[0] else 0)
-                    remote bytes
-            | None -> executeQuery owner bytes
+                    match owner.Query with
+                    | Some remote ->
+                        if bytes.Length >= 13 && bytes.[0] = 20uy then
+                            let handle = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(bytes, 1)
+                            let start = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(bytes, 5)
+                            let count = Rbt.Stdlib.BitConverter.ReadInt32LittleEndian(bytes, 9)
+                            match tryReadFontShmSlice handle start count with
+                            | Some (slice, totalLen) ->
+                                let payload = Array.zeroCreate<byte> 9
+                                payload.[0] <- 10uy
+                                payload.[5] <- byte (totalLen &&& 255)
+                                payload.[6] <- byte ((totalLen >>> 8) &&& 255)
+                                payload.[7] <- byte ((totalLen >>> 16) &&& 255)
+                                payload.[8] <- byte ((totalLen >>> 24) &&& 255)
+                                { Payload = payload; Body = if slice.Length > 0 then Some [ ArraySegment<byte>(slice) ] else None }
+                            | None ->
+                                App.EngineAttribution.Child.pendingQueryTag <- 20
+                                remote bytes
+                        elif bytes.Length > 0 && bytes.[0] = 21uy then
+                            App.EngineAttribution.Child.pendingQueryTag <- 21
+                            let res = remote bytes
+                            attachFontShmFds (takePendingReceivedFds ())
+                            res
+                        else
+                            App.EngineAttribution.Child.pendingQueryTag <- (if bytes.Length > 0 then int bytes.[0] else 0)
+                            remote bytes
+                    | None -> executeQuery owner bytes
+        finally Buffers.releaseImmutableBufferChain requestChain |> ignore
     let response =
         try response
         finally clearPendingReceivedFds ()
@@ -1695,7 +1850,7 @@ let private query (requestChain: int) : int =
     try
         try
             let reply = makeChain response.Payload
-            if bodyChain > 0 && bytes.[0] = 15uy then owner.OwnScriptBuffer bodyChain
+            if bodyChain > 0 && isScriptFetch then owner.OwnScriptBuffer bodyChain
             reply
         with _ ->
             if bodyChain > 0 then Buffers.releaseImmutableBufferChain bodyChain |> ignore

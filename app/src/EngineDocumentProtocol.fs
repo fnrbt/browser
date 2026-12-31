@@ -4,10 +4,18 @@ open System
 open System.IO
 module W = Browser.VmWire
 
+// Layer 1 (Parent <-> Document Worker) opcodes.
+// 1..13 are defined in EngineDocumentWorker.fs; 14 = B5 OpenEncoded, 15 = B8b Reset (reserved).
+[<Literal>]
+let OpOpenEncoded = 14uy
+[<Literal>]
+let OpReset = 15uy
+
 // A reader made here carries its byte cursor for bulk byte-array fields.
-type private Cursor(bytes: byte[]) =
-    member val Position = 0 with get, set
+type private Cursor(bytes: byte[], startOffset: int, endOffset: int) =
+    member val Position = startOffset with get, set
     member _.Bytes = bytes
+    member _.End = endOffset
 let private readCursors = System.Runtime.CompilerServices.ConditionalWeakTable<W.Reader, Cursor>()
 let encode (f: W.Writer -> unit) =
     use bytes = new MemoryStream()
@@ -17,32 +25,38 @@ let encode (f: W.Writer -> unit) =
     W.flushWriter w
     bytes.ToArray()
 
-let decode (bytes: byte[]) (f: W.Reader -> 'T) =
-    let cursor = Cursor(bytes)
+let decodeSlice (bytes: byte[]) (offset: int) (count: int) (f: W.Reader -> 'T) =
+    if offset < 0 || count < 0 || offset > bytes.Length - count then
+        raise (InvalidDataException("Invalid document payload slice"))
+    let endOffset = offset + count
+    let cursor = Cursor(bytes, offset, endOffset)
     let r: W.Reader = { Byte = fun () ->
                             let position = cursor.Position
-                            if position >= bytes.Length then raise (InvalidDataException("Truncated document payload"))
+                            if position >= cursor.End then raise (InvalidDataException("Truncated document payload"))
                             cursor.Position <- position + 1
                             int bytes[position]
-                        Remaining = fun () -> bytes.Length - cursor.Position
-                        ReadBytes = fun count ->
-                            if count < 0 || count > bytes.Length - cursor.Position then
+                        Remaining = fun () -> cursor.End - cursor.Position
+                        ReadBytes = fun n ->
+                            if n < 0 || n > cursor.End - cursor.Position then
                                 raise (InvalidDataException("Truncated document payload"))
-                            let slice = Array.zeroCreate<byte> count
-                            if count > 0 then
-                                Array.Copy(bytes, cursor.Position, slice, 0, count)
-                                cursor.Position <- cursor.Position + count
+                            let slice = Array.zeroCreate<byte> n
+                            if n > 0 then
+                                Array.Copy(bytes, cursor.Position, slice, 0, n)
+                                cursor.Position <- cursor.Position + n
                             slice
-                        ReadString = fun count ->
-                            if count < 0 || count * 2 > bytes.Length - cursor.Position then
+                        ReadString = fun n ->
+                            if n < 0 || n * 2 > cursor.End - cursor.Position then
                                 raise (InvalidDataException("Truncated document payload"))
-                            let s = W.readUtf16FromBytes bytes cursor.Position count
-                            cursor.Position <- cursor.Position + count * 2
+                            let s = W.readUtf16FromBytes bytes cursor.Position n
+                            cursor.Position <- cursor.Position + n * 2
                             s }
     readCursors.Add(r, cursor)
     let result = f r
-    if cursor.Position <> bytes.Length then raise (InvalidDataException("Trailing document payload"))
+    if cursor.Position <> endOffset then raise (InvalidDataException("Trailing document payload"))
     result
+
+let decode (bytes: byte[]) (f: W.Reader -> 'T) =
+    decodeSlice bytes 0 bytes.Length f
 
 let writeInt64 (w: W.Writer) (value: int64) =
     for i in 0 .. 7 do w.Byte (int ((value >>> (8 * i)) &&& 255L))
@@ -53,15 +67,28 @@ let readInt64 (r: W.Reader) =
 let writeBytes (w: W.Writer) (bytes: byte[]) =
     W.writeInt w bytes.Length
     W.writeBytes w bytes 0 bytes.Length
-let readBytes (r: W.Reader) =
-    let count = W.readInt r
+let writeBytesDirect (w: W.Writer) (bytes: byte[]) =
+    W.writeInt w bytes.Length
+    W.writeBytesDirect w bytes
+/// Read an explicit `count`-byte slice as a zero-copy ArraySegment<byte> over the decode buffer.
+let readByteSliceLen (r: W.Reader) (count: int) : ArraySegment<byte> =
     if count < 0 || count > r.Remaining() then raise (InvalidDataException("Invalid document byte length"))
     match readCursors.TryGetValue r with
     | true, cursor ->
-        let result = Array.sub cursor.Bytes cursor.Position count
+        let result = ArraySegment<byte>(cursor.Bytes, cursor.Position, count)
         cursor.Position <- cursor.Position + count
         result
-    | _ -> Array.init count (fun _ -> byte (r.Byte()))
+    | _ ->
+        ArraySegment<byte>(Array.init count (fun _ -> byte (r.Byte())), 0, count)
+/// Read a length-prefixed byte slice as a zero-copy ArraySegment<byte> over the decode buffer.
+let readByteSlice (r: W.Reader) : ArraySegment<byte> =
+    let count = W.readInt r
+    readByteSliceLen r count
+let readBytes (r: W.Reader) =
+    let seg = readByteSlice r
+    if seg.Count = 0 then [||]
+    elif seg.Offset = 0 && seg.Count = seg.Array.Length then seg.Array
+    else seg.ToArray()
 
 let writeCommand (w: W.Writer) command =
     match command with
@@ -129,20 +156,37 @@ let readNetwork (r: W.Reader) : App.BrowserDomBridge.NetworkRecord list =
         let finished = if W.readBool r then Some (W.readFloat r) else None
         yield { Id = id; Url = url; Method = method; StartTime = started
                 Status = status; BodySize = size; EndTime = finished } ]
-let writeSnapshot w (s: Snapshot) =
-    writeBytes w s.Result
-    W.writeInt w s.Commands.Length
-    for command in s.Commands do writeCommand w command
-    match s.Refresh with
+type SnapshotSlice =
+    { Result: ArraySegment<byte>
+      Commands: App.BrowserDomBridge.VmWindowCommand list
+      Refresh: (float * string) option
+      NextWakeDelayMs: int
+      HasPendingWork: bool
+      Console: string list
+      Network: App.BrowserDomBridge.NetworkRecord list
+      Stats: Stats
+      Timing: Timing }
+
+let writeSnapshotMetadata (w: W.Writer) (commands: App.BrowserDomBridge.VmWindowCommand list)
+                          (refresh: (float * string) option) (nextWakeDelayMs: int) (hasPendingWork: bool)
+                          (console: string list) (network: App.BrowserDomBridge.NetworkRecord list)
+                          (stats: Stats) =
+    W.writeInt w commands.Length
+    for command in commands do writeCommand w command
+    match refresh with
     | Some (delay, url) -> W.writeBool w true; W.writeFloat w delay; W.writeString w url
     | None -> W.writeBool w false
-    W.writeInt w s.NextWakeDelayMs
-    W.writeBool w s.HasPendingWork
-    writeStrings w s.Console
-    writeNetwork w s.Network
-    writeInt64 w s.Stats.ManagedAllocatedBytes
-    writeInt64 w s.Stats.MinorCollections
-    writeInt64 w s.Stats.FullCollections
+    W.writeInt w nextWakeDelayMs
+    W.writeBool w hasPendingWork
+    writeStrings w console
+    writeNetwork w network
+    writeInt64 w stats.ManagedAllocatedBytes
+    writeInt64 w stats.MinorCollections
+    writeInt64 w stats.FullCollections
+
+let writeSnapshot w (s: Snapshot) =
+    writeBytesDirect w s.Result
+    writeSnapshotMetadata w s.Commands s.Refresh s.NextWakeDelayMs s.HasPendingWork s.Console s.Network s.Stats
 /// Appended after writeSnapshot's bytes; readSnapshot reads it last.
 let writeTiming w (t: Timing) =
     writeInt64 w t.Received
@@ -168,8 +212,8 @@ let readTiming (r: W.Reader) : Timing =
             let bytes = readInt64 r
             ({ Name = name; Ms = elapsed; Count = n; Bytes = bytes }: App.EngineAttribution.Bucket) ]
     { Received = received; Started = started; Encoded = encoded; Buckets = buckets }
-let readSnapshot (r: W.Reader) =
-    let result = readBytes r
+let readSnapshotSlice (r: W.Reader) : SnapshotSlice =
+    let result = readByteSlice r
     let count = W.readInt r
     if count < 0 || count > 4096 then raise (InvalidDataException("Invalid window command count"))
     let commands = [ for _ in 1 .. count -> readCommand r ]
@@ -184,3 +228,7 @@ let readSnapshot (r: W.Reader) =
         raise (InvalidDataException("Invalid document timing or counters"))
     { Result = result; Commands = commands; Refresh = refresh; NextWakeDelayMs = delay
       HasPendingWork = pending; Console = console; Network = network; Stats = stats; Timing = timing }
+let readSnapshot (r: W.Reader) : Snapshot =
+    let s = readSnapshotSlice r
+    { Result = s.Result.ToArray(); Commands = s.Commands; Refresh = s.Refresh; NextWakeDelayMs = s.NextWakeDelayMs
+      HasPendingWork = s.HasPendingWork; Console = s.Console; Network = s.Network; Stats = s.Stats; Timing = s.Timing }

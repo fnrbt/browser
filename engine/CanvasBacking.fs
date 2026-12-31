@@ -546,6 +546,56 @@ let private drawImage node (s: Surface) (source: DomNode) (args: float[]) =
                 paint node s s.State.Transform (Drawing.Image(source.id, left, top, right - left, bottom - top, dx, dy, dw, dh, s.State.Smoothing, s.State.Alpha))
     | _ -> ()
 
+let private opTargetsNode (id: int) (op: BitmapOp) =
+    match op with
+    | BitmapOp.Reset n
+    | BitmapOp.Paint(n, _, _, _, _, _) -> n = id
+
+let private dropUnreferencedPendingForNode (id: int) =
+    let mutable pending = current.Pending
+    if not pending.IsEmpty then
+        let mutable referenced = false
+        let mutable hasTarget = false
+        let mutable scan = pending
+        while not referenced && not scan.IsEmpty do
+            let op = scan.Head
+            match op with
+            | BitmapOp.Paint(_, _, _, _, _, Drawing.Image(source, _, _, _, _, _, _, _, _, _, _)) when source = id ->
+                referenced <- true
+            | _ when opTargetsNode id op -> hasTarget <- true
+            | _ -> ()
+            scan <- scan.Tail
+        if not referenced && hasTarget then
+            let mutable kept = []
+            while not pending.IsEmpty do
+                let op = pending.Head
+                if not (opTargetsNode id op) then
+                    kept <- op :: kept
+                pending <- pending.Tail
+            current.Pending <- List.rev kept
+
+let private tryEnqueuePutImageData (id: int) (s: Surface) (sw: int) (sh: int) (dx: int) (dy: int)
+                                   (dirtyX: int) (dirtyY: int) (dirtyW: int) (dirtyH: int)
+                                   (drawing: int -> int -> int -> int -> Drawing) =
+    let mutable sx = dirtyX
+    let mutable sy = dirtyY
+    let mutable dw = dirtyW
+    let mutable dh = dirtyH
+    if dw < 0 then sx <- sx + dw; dw <- -dw
+    if dh < 0 then sy <- sy + dh; dh <- -dh
+    let x0 = max (max 0 sx) (-dx)
+    let y0 = max (max 0 sy) (-dy)
+    let x1 = min (min sw (sx + dw)) (s.Width - dx)
+    let y1 = min (min sh (sy + dh)) (s.Height - dy)
+    let cw = x1 - x0
+    let ch = y1 - y0
+    if cw > 0 && ch > 0 && sw > 0 && sh > 0 then
+        let fullOverwrite = dx = 0 && dy = 0 && x0 = 0 && y0 = 0 && cw = s.Width && ch = s.Height && sw = s.Width && sh = s.Height
+        if fullOverwrite then
+            dropUnreferencedPendingForNode id
+        enqueue (BitmapOp.Paint(id, s.Width, s.Height, identity, [], drawing x0 y0 cw ch))
+        s.HasBitmap <- true
+
 let execute (node: DomNode) op =
     let s = surface node
     let state = s.State
@@ -610,65 +660,13 @@ let execute (node: DomNode) op =
     | Command.FillText(text, x, y, maxWidth) when state.Alpha > 0. -> drawText node s text x y maxWidth false
     | Command.StrokeText(text, x, y, maxWidth) when state.Alpha > 0. -> drawText node s text x y maxWidth true
     | Command.PutImageData(sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH, pixels)
-        when s.Width > 0 && s.Height > 0 && pixels.Length >= sw * sh * 4 ->
-        let mutable sx = dirtyX
-        let mutable sy = dirtyY
-        let mutable dw = dirtyW
-        let mutable dh = dirtyH
-        if dw < 0 then sx <- sx + dw; dw <- -dw
-        if dh < 0 then sy <- sy + dh; dh <- -dh
-        let x0 = max (max 0 sx) (-dx)
-        let y0 = max (max 0 sy) (-dy)
-        let x1 = min (min sw (sx + dw)) (s.Width - dx)
-        let y1 = min (min sh (sy + dh)) (s.Height - dy)
-        let cw = x1 - x0
-        let ch = y1 - y0
-        if cw > 0 && ch > 0 && sw > 0 && sh > 0 then
-            let fullOverwrite = dx = 0 && dy = 0 && x0 = 0 && y0 = 0 && cw = s.Width && ch = s.Height && sw = s.Width && sh = s.Height
-            if fullOverwrite then
-                let referenced =
-                    current.Pending
-                    |> List.exists (function
-                        | BitmapOp.Paint(_, _, _, _, _, Drawing.Image(source, _, _, _, _, _, _, _, _, _, _)) -> source = id
-                        | _ -> false)
-                if not referenced then
-                    current.Pending <-
-                        current.Pending
-                        |> List.filter (function
-                            | BitmapOp.Reset n
-                            | BitmapOp.Paint(n, _, _, _, _, _) -> n <> id)
-            enqueue (BitmapOp.Paint(id, s.Width, s.Height, identity, [], Drawing.PutImageData(sw, sh, dx, dy, x0, y0, cw, ch, pixels)))
-            s.HasBitmap <- true
+        when s.Width > 0 && s.Height > 0 && sw > 0 && sh > 0 && int64 pixels.Length >= int64 sw * int64 sh * 4L ->
+        tryEnqueuePutImageData id s sw sh dx dy dirtyX dirtyY dirtyW dirtyH
+            (fun x0 y0 cw ch -> Drawing.PutImageData(sw, sh, dx, dy, x0, y0, cw, ch, pixels))
     | Command.PutImageDataShm(sw, sh, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH, shmOffset, byteLen)
-        when s.Width > 0 && s.Height > 0 && shmOffset >= 0 && byteLen >= sw * sh * 4 ->
-        let mutable sx = dirtyX
-        let mutable sy = dirtyY
-        let mutable dw = dirtyW
-        let mutable dh = dirtyH
-        if dw < 0 then sx <- sx + dw; dw <- -dw
-        if dh < 0 then sy <- sy + dh; dh <- -dh
-        let x0 = max (max 0 sx) (-dx)
-        let y0 = max (max 0 sy) (-dy)
-        let x1 = min (min sw (sx + dw)) (s.Width - dx)
-        let y1 = min (min sh (sy + dh)) (s.Height - dy)
-        let cw = x1 - x0
-        let ch = y1 - y0
-        if cw > 0 && ch > 0 && sw > 0 && sh > 0 then
-            let fullOverwrite = dx = 0 && dy = 0 && x0 = 0 && y0 = 0 && cw = s.Width && ch = s.Height && sw = s.Width && sh = s.Height
-            if fullOverwrite then
-                let referenced =
-                    current.Pending
-                    |> List.exists (function
-                        | BitmapOp.Paint(_, _, _, _, _, Drawing.Image(source, _, _, _, _, _, _, _, _, _, _)) -> source = id
-                        | _ -> false)
-                if not referenced then
-                    current.Pending <-
-                        current.Pending
-                        |> List.filter (function
-                            | BitmapOp.Reset n
-                            | BitmapOp.Paint(n, _, _, _, _, _) -> n <> id)
-            enqueue (BitmapOp.Paint(id, s.Width, s.Height, identity, [], Drawing.PutImageDataShm(sw, sh, dx, dy, x0, y0, cw, ch, shmOffset, byteLen)))
-            s.HasBitmap <- true
+        when s.Width > 0 && s.Height > 0 && sw > 0 && sh > 0 && shmOffset >= 0 && int64 byteLen >= int64 sw * int64 sh * 4L ->
+        tryEnqueuePutImageData id s sw sh dx dy dirtyX dirtyY dirtyW dirtyH
+            (fun x0 y0 cw ch -> Drawing.PutImageDataShm(sw, sh, dx, dy, x0, y0, cw, ch, shmOffset, byteLen))
     | _ -> pathCommand s.Path state.Transform op
 
 let getString node index =

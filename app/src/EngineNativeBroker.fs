@@ -9,28 +9,46 @@ open App.EngineNativeProtocol
 
 module W = Browser.VmWire
 
+/// Sparse capacity for lazily allocated `memfd` SharedCanvasShm (matches CanvasRaster 16M px).
+[<Literal>]
+let CanvasShmSparseCapacity = 64 * 1024 * 1024
+
 let private failResponse message = { Status = 0; Segments = []; ContentType = None; Error = message }
 
-let private response (write: W.Writer -> unit) =
-    let w, doneWriting = writer()
+let private responseWithCapacity (initialCapacity: int) (write: W.Writer -> unit) =
+    let w, doneWriting = writerWithCapacity initialCapacity
     w.Byte Version
     w.Byte 0
     write w
     doneWriting()
 
-let private readRequest (r: W.Reader) : Browser.HttpFetch.HttpRequest =
+let private response (write: W.Writer -> unit) =
+    responseWithCapacity 256 write
+
+let private readRequestSlice (sr: SliceReader) : Browser.HttpFetch.HttpRequest =
+    let r = sr.Reader
     let url = W.readString r
     let methodName = W.readString r
     let count = W.readInt r
-    if count < 0 || count > 4096 || count > r.Remaining() / 8 then failwith "Invalid HTTP header count"
+    if count < 0 || count > 4096 || count > sr.Remaining / 8 then failwith "Invalid HTTP header count"
     let headers = [for _ in 1 .. count -> W.readString r, W.readString r]
     let body =
         match r.Byte() with
         | 0 -> None
         | 1 -> Some (Browser.HttpFetch.TextRequestBody(W.readString r))
-        | 2 -> Some (Browser.HttpFetch.SegmentedRequestBody(readSegments r))
+        | 2 -> Some (Browser.HttpFetch.SegmentedRequestBody(sr.ReadSegmentSlices()))
         | _ -> failwith "Invalid HTTP body tag"
     { Url = url; Method = methodName; Headers = headers; Body = body }
+
+type private PendingCompletion = {
+    Completion: Completion
+    Lease: Browser.HttpFetch.SegmentLease option
+}
+
+let private disposeLease (lease: Browser.HttpFetch.SegmentLease option) =
+    match lease with
+    | Some l -> l.Release()
+    | None -> ()
 
 type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> unit,
              ?documentUrl: string, ?sessionStorage: App.IndexedDbHost.SessionStorage) =
@@ -46,12 +64,73 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
     let mutable sockets = new App.DocumentSocketServices.Session(?onReady = onReady)
     let mutable rtc = new Platform.WebRtcManager.Session(?onReady = onReady)
     let mutable sharedCanvas : App.EngineProcessTransport.SharedCanvasShm option = None
-    let fetches = Dictionary<int, Task<FetchResponse>>()
-    let completed = Queue<Completion>()
+    let mutable lazyCanvasFd = -1
+    let mutable lazyCanvasPtr = 0n
+    let mutable lazyCanvasCapacity = 0
+    let mutable canvasShmProvider : (int -> (App.EngineProcessTransport.SharedCanvasShm * int) option) option = None
+    let fetches = Dictionary<int, Task<FetchResponse * Browser.HttpFetch.SegmentLease option>>()
+    let completed = Queue<PendingCompletion>()
     let maxOutstanding = 256
     let mutable disposed = 0
     let mutable completedBytes = 0L
     let mutable worldGeneration = 0
+
+    let disposeLazyCanvas () =
+        let fd, ptr, cap = lazyCanvasFd, lazyCanvasPtr, lazyCanvasCapacity
+        lazyCanvasFd <- -1
+        lazyCanvasPtr <- 0n
+        lazyCanvasCapacity <- 0
+        if ptr <> 0n then try Js.Asm.LinuxIpc.munmapShared ptr (int64 cap) with _ -> ()
+        if fd >= 0 then try Js.Asm.LinuxIpc.closeFd fd with _ -> ()
+
+    let clearCompletedLocked () =
+        while completed.Count > 0 do
+            disposeLease (completed.Dequeue().Lease)
+        completedBytes <- 0L
+
+    let ensureLazyCanvasShm (_requestedBytes: int) : int =
+        match sharedCanvas with
+        | Some s -> s.Capacity
+        | None when lazyCanvasFd >= 0 && lazyCanvasPtr <> 0n ->
+            let dup = try Js.Asm.LinuxIpc.dupFd lazyCanvasFd with _ -> -1
+            if dup >= 0 then App.EngineProcessSupervisor.attachOutgoingFds [| dup |]
+            lazyCanvasCapacity
+        | None ->
+            match canvasShmProvider with
+            | Some provider ->
+                match provider CanvasShmSparseCapacity with
+                | Some (s, dupFd) ->
+                    if s.AddRef() then
+                        sharedCanvas <- Some s
+                        host.SetSharedCanvas(s.BasePtr, s.Capacity)
+                        if dupFd >= 0 then App.EngineProcessSupervisor.attachOutgoingFds [| dupFd |]
+                        s.Capacity
+                    else
+                        if dupFd >= 0 then Js.Asm.LinuxIpc.closeFd dupFd
+                        0
+                | None -> 0
+            | None ->
+                if OperatingSystem.IsLinux() then
+                    let mutable fd = -1
+                    let mutable ptr = 0n
+                    try
+                        fd <- Js.Asm.LinuxIpc.createMemfd "browser-canvas" (int64 CanvasShmSparseCapacity)
+                        ptr <- Js.Asm.LinuxIpc.mmapShared fd (int64 CanvasShmSparseCapacity) 0L
+                        lazyCanvasFd <- fd
+                        lazyCanvasPtr <- ptr
+                        lazyCanvasCapacity <- CanvasShmSparseCapacity
+                        host.SetSharedCanvas(ptr, CanvasShmSparseCapacity)
+                        let dup = Js.Asm.LinuxIpc.dupFd fd
+                        if dup >= 0 then App.EngineProcessSupervisor.attachOutgoingFds [| dup |]
+                        CanvasShmSparseCapacity
+                    with _ ->
+                        if ptr <> 0n then try Js.Asm.LinuxIpc.munmapShared ptr (int64 CanvasShmSparseCapacity) with _ -> ()
+                        if fd >= 0 then try Js.Asm.LinuxIpc.closeFd fd with _ -> ()
+                        lazyCanvasFd <- -1
+                        lazyCanvasPtr <- 0n
+                        lazyCanvasCapacity <- 0
+                        0
+                else 0
 
     let notify() =
         match onReady with
@@ -67,42 +146,54 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                 failwith "Native fetch registration limit or duplicate ID"
             let generation = worldGeneration
             let token = cancellation.Token
-            let pending : Task<FetchResponse> =
+            let pending : Task<FetchResponse * Browser.HttpFetch.SegmentLease option> =
                 match inputs with
                 | Some replay ->
                     let source = replay.Request(App.EngineVmInputs.Fetch(baseUrl, request))
                     task {
                         let! result = source
-                        return { Status = result.Status; Segments = [ ArraySegment<byte>(result.Bytes) ]; ContentType = result.ContentType; Error = "" }
+                        return { Status = result.Status; Segments = [ ArraySegment<byte>(result.Bytes) ]; ContentType = result.ContentType; Error = "" }, None
                     }
                 | None ->
-                    Task.Run<FetchResponse>(fun () ->
+                    Task.Run<FetchResponse * Browser.HttpFetch.SegmentLease option>(fun () ->
                         try
-                            let status, segments, contentType =
-                                Browser.HttpFetch.fetchByteSegmentsWithRequest (Some baseUrl) request token
-                            { Status = status; Segments = segments; ContentType = contentType; Error = "" }
-                        with ex -> failResponse ex.Message)
+                            let status, lease, contentType =
+                                Browser.HttpFetch.fetchByteSegmentsPooledWithRequest (Some baseUrl) request token
+                            { Status = status; Segments = lease.Segments; ContentType = contentType; Error = "" }, Some lease
+                        with ex -> failResponse ex.Message, None)
             fetches.Add(id, pending)
-            pending.ContinueWith(Action<Task<FetchResponse>>(fun finished ->
+            pending.ContinueWith(Action<Task<FetchResponse * Browser.HttpFetch.SegmentLease option>>(fun finished ->
+                let mutable orphanLease : Browser.HttpFetch.SegmentLease option = None
                 let ready =
                     lock gate (fun () ->
-                        if disposed <> 0 || generation <> worldGeneration || not (fetches.Remove id) then false
+                        if disposed <> 0 || generation <> worldGeneration || not (fetches.Remove id) then
+                            if finished.IsCompletedSuccessfully then orphanLease <- snd finished.Result
+                            false
                         else
-                            let result =
-                                if finished.IsCanceled then failResponse "Request cancelled"
+                            let result, lease =
+                                if finished.IsCanceled then failResponse "Request cancelled", None
                                 elif finished.IsFaulted then
                                     let error = if isNull finished.Exception.InnerException then finished.Exception.Message else finished.Exception.InnerException.Message
-                                    failResponse error
+                                    failResponse error, None
                                 else finished.Result
                             let bodySize = result.Segments |> List.sumBy (fun segment -> int64 segment.Count)
-                            let result, bodySize =
+                            let result, lease, bodySize =
                                 if bodySize > int64 (MaxPayload - 4096) || bodySize > int64 (MaxPayload - 4096) - completedBytes then
-                                    failResponse "Native fetch completion byte budget exceeded", 0L
-                                else result, bodySize
+                                    orphanLease <- lease
+                                    failResponse "Native fetch completion byte budget exceeded", None, 0L
+                                else result, lease, bodySize
                             completedBytes <- completedBytes + bodySize
-                            completed.Enqueue({ Id = id; Response = result })
+                            completed.Enqueue({ Completion = { Id = id; Response = result }; Lease = lease })
                             true)
+                disposeLease orphanLease
                 if ready then notify()), TaskContinuationOptions.ExecuteSynchronously) |> ignore)
+
+    /// Optional external factory for broker op 12 lazy `memfd` SharedCanvasShm allocation.
+    /// Returns `Some (shm, dupFdToSend)` when allocated via `EngineProcessTransport.SharedCanvasShm`.
+    member _.SetCanvasShmProvider(provider: (int -> (App.EngineProcessTransport.SharedCanvasShm * int) option) option) =
+        lock operationGate (fun () ->
+            checkOpen()
+            canvasShmProvider <- provider)
 
     member _.AttachSharedCanvas(shm: App.EngineProcessTransport.SharedCanvasShm option) =
         lock operationGate (fun () ->
@@ -112,9 +203,12 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
             sharedCanvas <- None
             match shm with
             | Some s when s.AddRef() ->
+                disposeLazyCanvas ()
                 sharedCanvas <- Some s
                 host.SetSharedCanvas(s.BasePtr, s.Capacity)
-            | _ -> ())
+            | _ ->
+                if lazyCanvasPtr <> 0n && lazyCanvasCapacity > 0 then
+                    host.SetSharedCanvas(lazyCanvasPtr, lazyCanvasCapacity))
     member _.ResolveImage(handle: int) = host.ResolveImage(handle)
     member _.HasVideoFrame = host.HasVideoFrame
     member _.HasPendingWork =
@@ -126,7 +220,8 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
     member _.HandleAsync(payload: byte[], cancellationToken: CancellationToken) : Task<byte[]> =
         try
             cancellationToken.ThrowIfCancellationRequested()
-            let r = reader payload
+            let sr = readerSliceFrom payload
+            let r = sr.Reader
             if r.Byte() <> Version then failwith "Unsupported native message version"
             let operation = r.Byte()
             let result =
@@ -135,9 +230,11 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                     let result =
                         match operation with
                         | 1 ->
-                            let query = readBytes r
-                            let queryResult = App.EngineVmHost.executeQuery host query
-                            response (fun w ->
+                            let query = sr.ReadByteSlice()
+                            let queryResult = App.EngineVmHost.executeQuerySlice host query
+                            let bodyWireSize = queryResult.Body |> Option.map segmentsWireSize |> Option.defaultValue 0L
+                            let est = min (int64 MaxPayload) (16L + int64 queryResult.Payload.Length + bodyWireSize)
+                            responseWithCapacity (int est) (fun w ->
                                 writeBytes w queryResult.Payload
                                 W.writeBool w queryResult.Body.IsSome
                                 queryResult.Body |> Option.iter (writeSegments w))
@@ -152,12 +249,13 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                                 | None ->
                                     let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url cancellation.Token
                                     bytes
-                            response (fun w -> writeBytes w bytes)
+                            let est = min (int64 MaxPayload) (16L + int64 bytes.Length)
+                            responseWithCapacity (int est) (fun w -> writeBytes w bytes)
                         | 3 ->
                             let id = W.readInt r
                             let baseUrl = W.readString r
-                            let request = readRequest r
-                            finish r // Registration ack is ordered after replay Request registration.
+                            let request = readRequestSlice sr
+                            sr.Finish() // Registration ack is ordered after replay Request registration.
                             registerFetch id baseUrl request
                             response ignore
                         | 4 ->
@@ -167,7 +265,7 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             // oversized event consumes it and reports a transport error.
                             let next = lock gate (fun () -> if completed.Count = 0 then None else Some(completed.Peek()))
                             match next with
-                            | Some entry -> entries.Add entry
+                            | Some entry -> entries.Add entry.Completion
                             | None ->
                                 match sockets.TryPeekEvent() with
                                 | Some(id, kind) -> events.Add(Socket(id, kind))
@@ -175,9 +273,11 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                                     match rtc.TryPeekEvent() with
                                     | Some(id, kind) -> events.Add(Rtc(id, kind))
                                     | None -> ()
+                            let pollPayload = { Fetches = List.ofSeq entries; Events = List.ofSeq events }
+                            let est = min (int64 MaxPayload) (16L + pollWireSize pollPayload)
                             let mutable overflow = false
                             let bytes =
-                                try response (fun w -> writePoll w { Fetches = List.ofSeq entries; Events = List.ofSeq events })
+                                try responseWithCapacity (int est) (fun w -> writePoll w pollPayload)
                                 with ex ->
                                     overflow <- true
                                     if entries.Count > 0 then
@@ -194,9 +294,13 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                                         response (fun w -> writePoll w { Fetches = []; Events = [replacement] })
                                     else failwith "Native empty poll cannot be serialized"
                             if entries.Count > 0 then
-                                lock gate (fun () ->
-                                    let removed = completed.Dequeue()
-                                    completedBytes <- completedBytes - (removed.Response.Segments |> List.sumBy (fun segment -> int64 segment.Count)))
+                                let removed =
+                                    lock gate (fun () ->
+                                        let item = completed.Dequeue()
+                                        completedBytes <- completedBytes - (item.Completion.Response.Segments |> List.sumBy (fun segment -> int64 segment.Count))
+                                        item)
+                                // Return pooled HTTP slabs strictly after `writePoll` finishes reading them.
+                                disposeLease removed.Lease
                             elif events.Count > 0 then
                                 match events.[0] with
                                 | Socket(id, _) ->
@@ -242,7 +346,7 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             let id =
                                 match op with
                                 | 1 -> media.Create()
-                                | 2 -> media.Append(W.readInt r, readSegments r)
+                                | 2 -> media.Append(W.readInt r, sr.ReadSegmentSlices())
                                 | 3 -> if media.End(W.readInt r) then 1 else 0
                                 | _ -> failwith "Invalid media operation"
                             response (fun w -> W.writeInt w id)
@@ -260,8 +364,7 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             lock gate (fun () ->
                                 worldGeneration <- worldGeneration + 1
                                 fetches.Clear()
-                                completed.Clear()
-                                completedBytes <- 0L)
+                                clearCompletedLocked ())
                             let canceled = oldCancellation.CancelAsync()
                             (oldSockets :> IDisposable).Dispose()
                             oldRtc.Dispose()
@@ -271,12 +374,23 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             cancellation <- new CancellationTokenSource()
                             media <- new App.DocumentMediaServices.Session()
                             host <- createHost ()
-                            sharedCanvas |> Option.iter (fun s -> host.SetSharedCanvas(s.BasePtr, s.Capacity))
+                            match sharedCanvas with
+                            | Some s -> host.SetSharedCanvas(s.BasePtr, s.Capacity)
+                            | None when lazyCanvasPtr <> 0n && lazyCanvasCapacity > 0 ->
+                                host.SetSharedCanvas(lazyCanvasPtr, lazyCanvasCapacity)
+                            | None -> ()
                             sockets <- new App.DocumentSocketServices.Session(?onReady = onReady)
                             rtc <- new Platform.WebRtcManager.Session(?onReady = onReady)
                             response ignore
+                        | 12 ->
+                            // Lazy sparse 64 MiB `memfd` SharedCanvasShm allocation (shared ABI op 12).
+                            // Request:  [Version: u8][12: u8][requestedBytes: i32 LE]
+                            // Response: [Version: u8][0: u8][capacity: i32 LE] + optional SCM_RIGHTS fd.
+                            let requestedBytes = W.readInt r
+                            let capacity = ensureLazyCanvasShm requestedBytes
+                            response (fun w -> W.writeInt w capacity)
                         | _ -> failwith "Unknown native operation"
-                    finish r
+                    sr.Finish()
                     result)
             Task.FromResult result
         with ex -> Task.FromException<byte[]>(ex)
@@ -293,13 +407,13 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
                             let canceled = cancellation.CancelAsync()
                             lock gate (fun () ->
                                 fetches.Clear()
-                                completed.Clear()
-                                completedBytes <- 0L)
+                                clearCompletedLocked ())
                             (sockets :> IDisposable).Dispose()
                             rtc.Dispose()
                             host.SetSharedCanvas(0n, 0)
                             sharedCanvas |> Option.iter (fun s -> (s :> IDisposable).Dispose())
                             sharedCanvas <- None
+                            disposeLazyCanvas ()
                             (host :> IDisposable).Dispose()
                             (media :> IDisposable).Dispose()
                             try canceled.GetAwaiter().GetResult() with _ -> ()

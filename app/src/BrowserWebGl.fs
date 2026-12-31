@@ -6,15 +6,28 @@ open System
 open System.Collections.Generic
 open System.Runtime.InteropServices
 open System.Text
+open Microsoft.FSharp.NativeInterop
 open Js.Compile.Compile
 open Js.Value.Tagged
 open Rbt.Gpu.Device
 open Rbt.Gpu.Vulkan
 type private GlCtx = Rbt.Gpu.Gles3.Gles3Context.Gles3Context
 
+[<Literal>]
+let private MaxCanvasShmBytes = 67108864L // 64 MiB sparse cap (matches CanvasBacking/CanvasRaster 16M px)
+
+[<Literal>]
+let private MaxTypedScratchEntries = 64
+
 type Realm() =
     let contexts = Dictionary<int, GlCtx>()
     let staged = Dictionary<int, byte[]>()
+    let presentScratch = Dictionary<int, byte[]>()
+    let mutable f64Scratch = Array.zeroCreate<float> 16
+    let f32Cache = Dictionary<int, float32[]>()
+    let i32Cache = Dictionary<int, int[]>()
+    let u32Cache = Dictionary<int, uint32[]>()
+    let mutable presentOverflowLogged = false
     let mutable nextCtxId = 1
     let mutable sharedDev : IGpuDevice option = Option.None
     let mutable disposed = false
@@ -58,11 +71,87 @@ type Realm() =
     member _.GetStaged(id: int) =
         match staged.TryGetValue id with true, b -> b | _ -> [||]
 
+    member _.GetPresentScratch(id: int, total: int) : byte[] =
+        match presentScratch.TryGetValue id with
+        | true, buf when buf.Length = total -> buf
+        | _ ->
+            let buf = GC.AllocateUninitializedArray<byte> total
+            presentScratch.[id] <- buf
+            buf
+
+    member _.GetReadPixelsScratch(id: int, total: int) : byte[] =
+        match staged.TryGetValue id with
+        | true, buf when buf.Length = total -> buf
+        | _ ->
+            let buf = GC.AllocateUninitializedArray<byte> total
+            staged.[id] <- buf
+            buf
+
+    member _.ReadF64Scratch(raw: int64, count: int) : float[] =
+        if f64Scratch.Length < count then
+            f64Scratch <- Array.zeroCreate<float> (max count (f64Scratch.Length * 2))
+        if count > 0 then
+            let byteLen = count * 8
+            use p = fixed &f64Scratch.[0]
+            let copied = App.BrowserWasm.copyTypedArrayToNative (int32 raw) (NativePtr.toNativeInt p) byteLen
+            if copied < byteLen then
+                let startByte = max 0 copied
+                Span<byte>(NativePtr.toVoidPtr p, byteLen).Slice(startByte).Clear()
+        f64Scratch
+
+    member _.BorrowFloat32(bs: byte[]) : float32[] =
+        let count = bs.Length / 4
+        if count <= 0 then [||]
+        else
+            let arr =
+                match f32Cache.TryGetValue count with
+                | true, existing -> existing
+                | _ ->
+                    let fresh = Array.zeroCreate<float32> count
+                    if f32Cache.Count < MaxTypedScratchEntries then f32Cache.[count] <- fresh
+                    fresh
+            MemoryMarshal.Cast<byte, float32>(ReadOnlySpan<byte>(bs, 0, count * 4)).CopyTo(Span<float32>(arr))
+            arr
+
+    member _.BorrowInt32(bs: byte[]) : int[] =
+        let count = bs.Length / 4
+        if count <= 0 then [||]
+        else
+            let arr =
+                match i32Cache.TryGetValue count with
+                | true, existing -> existing
+                | _ ->
+                    let fresh = Array.zeroCreate<int> count
+                    if i32Cache.Count < MaxTypedScratchEntries then i32Cache.[count] <- fresh
+                    fresh
+            MemoryMarshal.Cast<byte, int>(ReadOnlySpan<byte>(bs, 0, count * 4)).CopyTo(Span<int>(arr))
+            arr
+
+    member _.BorrowUInt32(bs: byte[]) : uint32[] =
+        let count = bs.Length / 4
+        if count <= 0 then [||]
+        else
+            let arr =
+                match u32Cache.TryGetValue count with
+                | true, existing -> existing
+                | _ ->
+                    let fresh = Array.zeroCreate<uint32> count
+                    if u32Cache.Count < MaxTypedScratchEntries then u32Cache.[count] <- fresh
+                    fresh
+            MemoryMarshal.Cast<byte, uint32>(ReadOnlySpan<byte>(bs, 0, count * 4)).CopyTo(Span<uint32>(arr))
+            arr
+
+    member _.LogPresentOverflowOnce(msg: string) =
+        if not presentOverflowLogged then
+            presentOverflowLogged <- true
+            eprintfn "[webgl] %s" msg
+
     member _.DestroyContext(id: int) =
         match contexts.TryGetValue id with
         | true, c ->
             contexts.Remove id |> ignore
             staged.Remove id |> ignore
+            presentScratch.Remove id |> ignore
             (c :> IDisposable).Dispose()
         | _ -> ()
 
@@ -73,12 +162,22 @@ type Realm() =
                 for kv in contexts do (kv.Value :> IDisposable).Dispose()
                 contexts.Clear()
                 staged.Clear()
+                presentScratch.Clear()
+                f32Cache.Clear()
+                i32Cache.Clear()
+                u32Cache.Clear()
                 sharedDev |> Option.iter (fun d -> d.Dispose())
                 sharedDev <- Option.None
 
 let mutable private active : Realm option = Option.None
 let mutable private registeredJit : Js.Asm.Jit.JitCompiler option = Option.None
 let mutable private stageCanvasShmFn : (byte[] -> int) = fun _ -> -1
+let mutable private beginCanvasShmFn : (int -> struct (nativeint * int)) = fun _ -> struct (0n, -1)
+let mutable private commitCanvasShmFn : (int -> int -> int) = fun _ _ -> -1
+
+let setCanvasShmDirect (beginStage: int -> struct (nativeint * int)) (commitStage: int -> int -> int) =
+    beginCanvasShmFn <- beginStage
+    commitCanvasShmFn <- commitStage
 
 let capture () : Realm option = active
 let restore (realm: Realm option) = active <- realm
@@ -86,40 +185,21 @@ let dispose (realm: Realm option) =
     realm |> Option.iter (fun r -> (r :> IDisposable).Dispose())
     if active = realm then active <- Option.None
 
-let private readF64Args (raw: int64) (count: int) : float[] =
-    let out = Array.zeroCreate<float> count
-    let byteLen = count * 8
-    let bytes = Array.zeroCreate<byte> byteLen
-    let h = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-    try
-        let copied = App.BrowserWasm.copyTypedArrayToNative (int32 raw) (h.AddrOfPinnedObject()) byteLen
-        if copied > 0 then
-            Buffer.BlockCopy(bytes, 0, out, 0, min copied byteLen)
-    finally
-        h.Free()
-    out
-
 let private readBytes (raw: int64) (byteLen: int) : byte[] =
     if byteLen <= 0 then [||]
     else
-        let bytes = Array.zeroCreate<byte> byteLen
-        let h = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-        try
-            let copied = App.BrowserWasm.copyTypedArrayToNative (int32 raw) (h.AddrOfPinnedObject()) byteLen
-            if copied = byteLen then bytes
-            elif copied > 0 then bytes.[0 .. copied - 1]
-            else [||]
-        finally
-            h.Free()
+        let bytes = GC.AllocateUninitializedArray<byte> byteLen
+        use p = fixed &bytes.[0]
+        let copied = App.BrowserWasm.copyTypedArrayToNative (int32 raw) (NativePtr.toNativeInt p) byteLen
+        if copied = byteLen then bytes
+        elif copied > 0 then bytes.[0 .. copied - 1]
+        else [||]
 
 let private writeBytes (raw: int64) (src: byte[]) : int =
     if src.Length = 0 then 0
     else
-        let h = GCHandle.Alloc(src, GCHandleType.Pinned)
-        try
-            App.BrowserWasm.copyNativeToTypedArray (int32 raw) (h.AddrOfPinnedObject()) src.Length
-        finally
-            h.Free()
+        use p = fixed &src.[0]
+        App.BrowserWasm.copyNativeToTypedArray (int32 raw) (NativePtr.toNativeInt p) src.Length
 
 let private readStr (raw: int64) : string =
     match Js.Runtime.Builtins.tryDecodeTaggedString raw with
@@ -149,6 +229,7 @@ let private glCall (ctxId: int64) (op: int64) (arg: int64) : int64 =
             match realm.TryGet cid with
             | Option.None -> -1L
             | Some gl ->
+                let inline readF64Args raw count = realm.ReadF64Scratch(raw, count)
                 match opcode with
                 // Stage / readback raw bytes for zero-ambiguity TypedArray transfer
                 | 100 ->
@@ -258,21 +339,15 @@ let private glCall (ctxId: int64) (op: int64) (arg: int64) : int64 =
                     gl.StencilMask(uint32 a.[0]); 0L
                 | 131 ->
                     let a = readF64Args arg 2
-                    let bs = realm.GetStaged cid
-                    let fs = Array.zeroCreate<float32> (bs.Length / 4)
-                    Buffer.BlockCopy(bs, 0, fs, 0, fs.Length * 4)
+                    let fs = realm.BorrowFloat32(realm.GetStaged cid)
                     gl.ClearBufferfv(uint32 a.[0], int a.[1], fs); 0L
                 | 132 ->
                     let a = readF64Args arg 2
-                    let bs = realm.GetStaged cid
-                    let vs = Array.zeroCreate<int> (bs.Length / 4)
-                    Buffer.BlockCopy(bs, 0, vs, 0, vs.Length * 4)
+                    let vs = realm.BorrowInt32(realm.GetStaged cid)
                     gl.ClearBufferiv(uint32 a.[0], int a.[1], vs); 0L
                 | 133 ->
                     let a = readF64Args arg 2
-                    let bs = realm.GetStaged cid
-                    let vs = Array.zeroCreate<uint32> (bs.Length / 4)
-                    Buffer.BlockCopy(bs, 0, vs, 0, vs.Length * 4)
+                    let vs = realm.BorrowUInt32(realm.GetStaged cid)
                     gl.ClearBufferuiv(uint32 a.[0], int a.[1], vs); 0L
                 | 134 ->
                     let a = readF64Args arg 4
@@ -305,14 +380,10 @@ let private glCall (ctxId: int64) (op: int64) (arg: int64) : int64 =
                         int64 bs.Length
                     | Option.None -> 0L
                 | 140 ->
-                    let bs = realm.GetStaged cid
-                    let vs = Array.zeroCreate<int> (bs.Length / 4)
-                    Buffer.BlockCopy(bs, 0, vs, 0, vs.Length * 4)
+                    let vs = realm.BorrowInt32(realm.GetStaged cid)
                     gl.Uniform1iv(argInt arg, vs); 0L
                 | 141 ->
-                    let bs = realm.GetStaged cid
-                    let vs = Array.zeroCreate<uint32> (bs.Length / 4)
-                    Buffer.BlockCopy(bs, 0, vs, 0, vs.Length * 4)
+                    let vs = realm.BorrowUInt32(realm.GetStaged cid)
                     gl.Uniform1uiv(argInt arg, vs); 0L
 
                 // --- Buffers ---
@@ -416,28 +487,20 @@ let private glCall (ctxId: int64) (op: int64) (arg: int64) : int64 =
                     gl.Uniform1i(int a.[0], int a.[1]); 0L
                 | 75 ->
                     // uniform1fv / uniform4fv using staged float32 bytes
-                    let bs = realm.GetStaged cid
-                    let fs = Array.zeroCreate<float32> (bs.Length / 4)
-                    Buffer.BlockCopy(bs, 0, fs, 0, fs.Length * 4)
+                    let fs = realm.BorrowFloat32(realm.GetStaged cid)
                     gl.Uniform1fv(argInt arg, fs); 0L
                 | 76 ->
                     // uniformMatrix4fv(loc, transpose) using staged float32 bytes
                     let a = readF64Args arg 2
-                    let bs = realm.GetStaged cid
-                    let fs = Array.zeroCreate<float32> (bs.Length / 4)
-                    Buffer.BlockCopy(bs, 0, fs, 0, fs.Length * 4)
+                    let fs = realm.BorrowFloat32(realm.GetStaged cid)
                     gl.UniformMatrix4fv(int a.[0], a.[1] <> 0.0, fs); 0L
                 | 77 ->
                     let a = readF64Args arg 2
-                    let bs = realm.GetStaged cid
-                    let fs = Array.zeroCreate<float32> (bs.Length / 4)
-                    Buffer.BlockCopy(bs, 0, fs, 0, fs.Length * 4)
+                    let fs = realm.BorrowFloat32(realm.GetStaged cid)
                     gl.UniformMatrix3fv(int a.[0], a.[1] <> 0.0, fs); 0L
                 | 78 ->
                     let a = readF64Args arg 2
-                    let bs = realm.GetStaged cid
-                    let fs = Array.zeroCreate<float32> (bs.Length / 4)
-                    Buffer.BlockCopy(bs, 0, fs, 0, fs.Length * 4)
+                    let fs = realm.BorrowFloat32(realm.GetStaged cid)
                     gl.UniformMatrix2fv(int a.[0], a.[1] <> 0.0, fs); 0L
 
                 // --- Textures & Samplers ---
@@ -508,16 +571,43 @@ let private glCall (ctxId: int64) (op: int64) (arg: int64) : int64 =
                     // readPixels(x, y, w, h, format, type) -> stages RGBA bytes
                     let a = readF64Args arg 6
                     let rw, rh = int a.[2], int a.[3]
-                    let dst = Array.zeroCreate<byte> (max 0 (rw * rh * 4))
-                    gl.ReadPixels(int a.[0], int a.[1], rw, rh, uint32 a.[4], uint32 a.[5], dst)
-                    realm.SetStaged(cid, dst)
-                    int64 dst.Length
+                    if rw <= 0 || rh <= 0 then
+                        realm.SetStaged(cid, [||])
+                        0L
+                    else
+                        let rowBytes64 = int64 rw * 4L
+                        if rowBytes64 > MaxCanvasShmBytes || int64 rh > MaxCanvasShmBytes / rowBytes64 then
+                            realm.LogPresentOverflowOnce(sprintf "readPixels exceeds 64 MiB cap (%dx%d)" rw rh)
+                            -1L
+                        else
+                            let total = int (rowBytes64 * int64 rh)
+                            let dst = realm.GetReadPixelsScratch(cid, total)
+                            gl.ReadPixels(int a.[0], int a.[1], rw, rh, uint32 a.[4], uint32 a.[5], dst)
+                            int64 total
                 | 125 ->
-                    // present() -> renders top-down RGBA directly into canvas SHM; returns shmOffset or -1
-                    let total = gl.Width * gl.Height * 4
-                    let dst = Array.zeroCreate<byte> total
-                    gl.PresentRgbaTopDown dst
-                    int64 (stageCanvasShmFn dst)
+                    // present() -> renders top-down RGBA into reusable scratch and copies directly into canvas SHM Span<byte>.
+                    // Returns shmOffset (>= 0), -2L when staged in realm (SHM full / unavailable), or -1L on invalid dimensions.
+                    let w, h = gl.Width, gl.Height
+                    let rowBytes64 = int64 w * 4L
+                    if w <= 0 || h <= 0 || rowBytes64 > MaxCanvasShmBytes || int64 h > MaxCanvasShmBytes / rowBytes64 then
+                        realm.LogPresentOverflowOnce(sprintf "present exceeds 64 MiB cap (%dx%d)" w h)
+                        -1L
+                    else
+                        let total = int (rowBytes64 * int64 h)
+                        let dst = realm.GetPresentScratch(cid, total)
+                        gl.PresentRgbaTopDown dst
+                        let struct (shmPtr, shmOff) = beginCanvasShmFn total
+                        let offset =
+                            if shmPtr <> 0n && shmOff >= 0 then
+                                ReadOnlySpan<byte>(dst, 0, total).CopyTo(Span<byte>(shmPtr.ToPointer(), total))
+                                commitCanvasShmFn shmOff total
+                            else
+                                stageCanvasShmFn dst
+                        if offset >= 0 then int64 offset
+                        else
+                            realm.SetStaged(cid, Array.copy dst)
+                            realm.LogPresentOverflowOnce(sprintf "present SHM unavailable/full for %dx%d (%d bytes); staged in realm (sentinel -2)" w h total)
+                            -2L
                 | _ -> -1L
     with ex ->
         if Environment.GetEnvironmentVariable("WEBGL_TRACE") = "1" then

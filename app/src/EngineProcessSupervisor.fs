@@ -1,6 +1,9 @@
+#nowarn "9"
+#nowarn "51"
 module App.EngineProcessSupervisor
 
 open System
+open System.Buffers.Binary
 open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
@@ -9,7 +12,9 @@ open System.Reflection
 open System.Text
 open System.Threading
 open System.Threading.Tasks
+open Microsoft.FSharp.NativeInterop
 open App.EngineProcessTransport
+open App.ShmRingTransport
 
 [<Literal>]
 let private LogLimit = 64 * 1024
@@ -322,7 +327,34 @@ let isConstrainedMemory () = constrainedMemory
 let beginDedicatedWorker () = Interlocked.Increment(&activeDedicatedWorkers) |> ignore
 let endDedicatedWorker () = Interlocked.Decrement(&activeDedicatedWorkers) |> ignore
 
-type Worker private (process: Process, connection: Connection, nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, operationTimeout: TimeSpan, tail: LogTail, stdoutDrain: Task, stderrDrain: Task, sharedCanvas: SharedCanvasShm option, trackActiveDoc: bool) =
+let private writeShmMessage (ch: ShmRingChannel) (kind: MessageKind) (requestId: int64) (payload: byte[]) (fds: int[]) =
+    let prefix = NativePtr.stackalloc<byte> 8
+    let prefixSpan = Span<byte>((NativePtr.toNativeInt prefix).ToPointer(), 8)
+    BinaryPrimitives.WriteInt64LittleEndian(prefixSpan, requestId)
+    let ok =
+        ch.WriteVectored(
+            byte kind,
+            ReadOnlySpan<byte>((NativePtr.toNativeInt prefix).ToPointer(), 8),
+            ReadOnlySpan<byte>(payload),
+            ReadOnlySpan<byte>.Empty,
+            fds,
+            -1)
+    if not ok then raise (EndOfStreamException("Worker shm ring closed"))
+
+let private readShmMessage (ch: ShmRingChannel) : Message option =
+    ch.ReadScoped(-1, ScopedReadHandler(fun kindByte span fds ->
+        if not (isNull fds) then
+            for fd in fds do Js.Asm.LinuxIpc.closeFd fd
+        if span.Length < 8 then raise (InvalidDataException("Truncated worker shm ring header"))
+        let k = int kindByte
+        if k < 1 || k > 5 then raise (InvalidDataException("Invalid worker shm ring message kind"))
+        let requestId = BinaryPrimitives.ReadInt64LittleEndian(span.Slice(0, 8))
+        if requestId <= 0L then raise (InvalidDataException("Invalid worker shm ring request ID"))
+        let body = span.Slice(8)
+        let payload = if body.Length = 0 then [||] else body.ToArray()
+        { Kind = enum<MessageKind> k; RequestId = requestId; Payload = payload }))
+
+type Worker private (process: Process, connection: Connection, shmChannel: ShmRingChannel option, nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, operationTimeout: TimeSpan, tail: LogTail, stdoutDrain: Task, stderrDrain: Task, sharedCanvas: SharedCanvasShm option, trackActiveDoc: bool) =
     let processId = process.Id
     let gate = obj()
     let lifetime = new CancellationTokenSource()
@@ -336,6 +368,19 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
     let mutable pending: (int64 * TaskCompletionSource<Message>) option = None
     let mutable lastReceived = 0L
     let mutable lastCall = Unchecked.defaultof<CallTiming>
+
+    let sendTransport (kind: MessageKind) (requestId: int64) (payload: byte[]) (fds: int[]) =
+        match shmChannel with
+        | Some ch -> writeShmMessage ch kind requestId payload fds
+        | None ->
+            let msg = { Kind = kind; RequestId = requestId; Payload = payload }
+            if isNull fds || fds.Length = 0 then connection.Send(msg)
+            else connection.SendWithFds(msg, fds)
+
+    let recvTransport () : Message option =
+        match shmChannel with
+        | Some ch -> readShmMessage ch
+        | None -> connection.Receive()
 
     let finish (result: Result<unit, string>) =
         let won, waiter =
@@ -359,6 +404,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 try process.WaitForExit(500) |> ignore with _ -> ()
             | _ -> ()
             terminate process
+            shmChannel |> Option.iter (fun ch -> try ch.Close() with _ -> ())
             try (connection :> IDisposable).Dispose() with _ -> ()
             let cleanup = task {
                 do! reap process
@@ -400,10 +446,8 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                             return MessageKind.Failure, boundedMessage ex
                     }
                     if not lifetime.IsCancellationRequested then
-                        if kind = MessageKind.NativeResponse && box.Fds.Length > 0 then
-                            connection.SendWithFds({ Kind = kind; RequestId = message.RequestId; Payload = payload }, box.Fds)
-                        else
-                            connection.Send({ Kind = kind; RequestId = message.RequestId; Payload = payload })
+                        let fds = if kind = MessageKind.NativeResponse then box.Fds else [||]
+                        sendTransport kind message.RequestId payload fds
                 with ex ->
                     if not lifetime.IsCancellationRequested then fail ex
             finally
@@ -415,14 +459,26 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
         }
         work :> Task
 
-    // A thread of its own, blocking on the pipe: a response completes the caller's promise on
+    // Keep the bootstrap AF_UNIX connection open as an EOF sentinel when SHM ring is active.
+    let watchEof () =
+        try
+            while not lifetime.IsCancellationRequested do
+                match connection.Receive() with
+                | None -> raise (EndOfStreamException("Worker pipe closed"))
+                | Some _ -> ()
+        with ex ->
+            if not lifetime.IsCancellationRequested then
+                shmChannel |> Option.iter (fun ch -> try ch.Close() with _ -> ())
+                fail ex
+
+    // A thread of its own, blocking on the ring/pipe: a response completes the caller's promise on
     // this thread (the caller's continuation runs here up to its next wait), with no hop through
     // the socket engine or the pool.
     let receiveLoop () =
         try
             let mutable running = true
             while running do
-                match connection.Receive() with
+                match recvTransport () with
                 | None -> raise (EndOfStreamException("Worker pipe closed"))
                 | Some message ->
                     let received = App.EngineAttribution.now ()
@@ -481,9 +537,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                         if promise.TrySetException(OperationCanceledException(deadline.Token)) then
                             terminate process)
                     let sendStart = App.EngineAttribution.now ()
-                    let msg = { Kind = MessageKind.Request; RequestId = id; Payload = payload }
-                    if isNull fds || fds.Length = 0 then connection.Send(msg)
-                    else connection.SendWithFds(msg, fds)
+                    sendTransport MessageKind.Request id payload fds
                     let sendEnd = App.EngineAttribution.now ()
                     let! response = promise.Task
                     lastCall <- { SendStart = sendStart; SendEnd = sendEnd; Received = lastReceived
@@ -502,6 +556,9 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
     do
         let receiver = Thread(ThreadStart(receiveLoop), IsBackground = true, Name = "engine-worker-receive")
         receiver.Start()
+        if shmChannel.IsSome then
+            let watcher = Thread(ThreadStart(watchEof), IsBackground = true, Name = "engine-worker-eof-watch")
+            watcher.Start()
 
     member _.CallAsync(payload: byte[], cancellationToken: CancellationToken) : Task<byte[]> =
         call payload [||] cancellationToken false operationTimeout
@@ -588,7 +645,30 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
             if trackActiveDoc then Interlocked.Increment(&activeDocWorkers) |> ignore
             let session = Guid.NewGuid()
             token.ThrowIfCancellationRequested()
-            let sharedCanvas = if script then None else SharedCanvasShm.Create(session)
+            // Lazy memfd SharedCanvasShm: zero /dev/shm file, fd, or mmap on non-canvas workers.
+            // Broker op 12 allocates and transfers it via SCM_RIGHTS on demand.
+            let sharedCanvas : SharedCanvasShm option = None
+            let useShmRing =
+                not script
+                && OperatingSystem.IsLinux()
+                && Environment.GetEnvironmentVariable("BROWSER_ENGINE_SHM_RING") <> "0"
+            let mutable shmChannel : ShmRingChannel option = None
+            let mutable peerMemfd = -1
+            let mutable peerSock = -1
+            let closePeerFds () =
+                let m = Interlocked.Exchange(&peerMemfd, -1)
+                if m >= 0 then try Js.Asm.LinuxIpc.closeFd m with _ -> ()
+                let s = Interlocked.Exchange(&peerSock, -1)
+                if s >= 0 then try Js.Asm.LinuxIpc.closeFd s with _ -> ()
+            if useShmRing then
+                try
+                    let ch, pm, ps = ShmRingChannel.CreatePair()
+                    shmChannel <- Some ch
+                    peerMemfd <- pm
+                    peerSock <- ps
+                with _ ->
+                    shmChannel <- None
+                    closePeerFds ()
             let server = EngineProcessTransport.createServer ()
             let mutable process: Process = null
             let mutable connection: Connection option = None
@@ -639,6 +719,8 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 info.Environment.["DOTNET_TieredCompilationQuickJit"] <- "1"
                 if not script then
                     info.Environment.["JS_SNAPSHOT_READONLY"] <- "1"
+                if shmChannel.IsSome then
+                    info.Environment.["BROWSER_ENGINE_SHM_RING_ACTIVE"] <- "1"
                 let verifiedKey = Environment.GetEnvironmentVariable "JS_SNAPSHOT_VERIFIED_KEY"
                 if not (String.IsNullOrEmpty verifiedKey) then
                     info.Environment.["JS_SNAPSHOT_VERIFIED_KEY"] <- verifiedKey
@@ -665,10 +747,16 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                        || not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable "WASM_PAGE_TRACE")) then
                         drainForwarded process.StandardError.BaseStream tail
                     else drain process.StandardError.BaseStream tail
-                // Blocking accept and first read on a pool thread; past the deadline the server is
-                // disposed, which ends them.
+                // Blocking accept, optional RingInit fd handoff, and readiness read on a pool thread;
+                // past the deadline the server is disposed, which ends them.
                 let accepted = Task.Run(fun () ->
                     let transport = server.AcceptConnection(session)
+                    if shmChannel.IsSome then
+                        try
+                            if peerMemfd >= 0 && peerSock >= 0 then
+                                transport.SendWithFds({ Kind = MessageKind.RingInit; RequestId = 1L; Payload = [||] }, [| peerMemfd; peerSock |])
+                        finally
+                            closePeerFds ()
                     transport, transport.Receive())
                 accepted.ContinueWith(Action<Task<Connection * Message option>>(fun t ->
                     if t.IsFaulted then t.Exception |> ignore), TaskScheduler.Default) |> ignore
@@ -679,14 +767,19 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                         return raise ex
                 }
                 connection <- Some transport
-                sharedCanvas |> Option.iter (fun shm -> shm.UnlinkFile())
                 App.EngineAttribution.StartLog.mark "parent" "worker-ready"
                 match ready with
+                | Some message when message.Kind = MessageKind.Response && message.RequestId = 1L && message.Payload.Length = 1 && message.Payload.[0] = 1uy && shmChannel.IsSome ->
+                    return new Worker(process, transport, shmChannel, nativeHandler, operationTimeout, tail, stdoutDrain, stderrDrain, sharedCanvas, trackActiveDoc)
                 | Some message when message.Kind = MessageKind.Response && message.RequestId = 1L && message.Payload.Length = 0 ->
-                    return new Worker(process, transport, nativeHandler, operationTimeout, tail, stdoutDrain, stderrDrain, sharedCanvas, trackActiveDoc)
+                    shmChannel |> Option.iter (fun ch -> try ch.Close() with _ -> ())
+                    shmChannel <- None
+                    return new Worker(process, transport, None, nativeHandler, operationTimeout, tail, stdoutDrain, stderrDrain, sharedCanvas, trackActiveDoc)
                 | _ -> return raise (InvalidDataException("Invalid engine worker readiness message"))
             with ex ->
                 if trackActiveDoc then Interlocked.Decrement(&activeDocWorkers) |> ignore
+                closePeerFds ()
+                shmChannel |> Option.iter (fun ch -> try ch.Close() with _ -> ())
                 sharedCanvas |> Option.iter (fun shm -> (shm :> IDisposable).Dispose())
                 match connection with
                 | Some transport -> try (transport :> IDisposable).Dispose() with _ -> ()

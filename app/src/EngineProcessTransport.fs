@@ -14,12 +14,13 @@ open Microsoft.FSharp.NativeInterop
 open Js.Asm
 
 [<Literal>]
-let CanvasShmCapacity = 16 * 1024 * 1024
+let CanvasShmCapacity = 64 * 1024 * 1024 // matches CanvasBacking/CanvasRaster 16777216 px (64 MiB RGBA)
 
-type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFile option, accessor: MemoryMappedViewAccessor option, basePtr: nativeint, capacity: int, usesRawMmap: bool) =
+type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFile option, accessor: MemoryMappedViewAccessor option, basePtr: nativeint, capacity: int, usesRawMmap: bool, memfd: int) =
     let mutable refCount = 1
     let mutable ptrAcquired = true
     let mutable unlinked = 0
+    let mutable ownedFd = memfd
 
     static let shmPath (session: Guid) =
         if OperatingSystem.IsLinux() then
@@ -31,8 +32,16 @@ type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFil
     member _.BasePtr = basePtr
     member _.Capacity = capacity
 
+    /// Return a duplicated memfd handle for SCM_RIGHTS transfer to a worker, or -1 if unavailable.
+    member _.DupFd() : int =
+        let fd = Volatile.Read(&ownedFd)
+        if fd >= 0 && OperatingSystem.IsLinux() && Volatile.Read(&refCount) > 0 then
+            try LinuxIpc.dupFd fd
+            with _ -> -1
+        else -1
+
     member _.UnlinkFile() =
-        if ownsFile && Interlocked.Exchange(&unlinked, 1) = 0 then
+        if ownsFile && not (String.IsNullOrEmpty path) && Interlocked.Exchange(&unlinked, 1) = 0 then
             if OperatingSystem.IsLinux() then
                 LinuxIpc.unlinkPath path
             else
@@ -64,6 +73,9 @@ type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFil
                 match mmf with
                 | Some m -> try m.Dispose() with _ -> ()
                 | None -> ()
+            let fd = Interlocked.Exchange(&ownedFd, -1)
+            if fd >= 0 then
+                try LinuxIpc.closeFd fd with _ -> ()
             this.UnlinkFile()
 
     interface IDisposable with
@@ -81,7 +93,7 @@ type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFil
             let accessor = mmf.CreateViewAccessor(0L, int64 CanvasShmCapacity, MemoryMappedFileAccess.ReadWrite)
             let mutable ptr = NativePtr.ofNativeInt<byte> 0n
             accessor.SafeMemoryMappedViewHandle.AcquirePointer(&ptr)
-            Some (new SharedCanvasShm(path, true, Some mmf, Some accessor, NativePtr.toNativeInt ptr, CanvasShmCapacity, false))
+            Some (new SharedCanvasShm(path, true, Some mmf, Some accessor, NativePtr.toNativeInt ptr, CanvasShmCapacity, false, -1))
         with _ ->
             try if File.Exists path then File.Delete path with _ -> ()
             None
@@ -99,9 +111,41 @@ type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFil
                     let accessor = mmf.CreateViewAccessor(0L, int64 cap, MemoryMappedFileAccess.ReadWrite)
                     let mutable ptr = NativePtr.ofNativeInt<byte> 0n
                     accessor.SafeMemoryMappedViewHandle.AcquirePointer(&ptr)
-                    Some (new SharedCanvasShm(path, false, Some mmf, Some accessor, NativePtr.toNativeInt ptr, cap, false))
+                    Some (new SharedCanvasShm(path, false, Some mmf, Some accessor, NativePtr.toNativeInt ptr, cap, false, -1))
         with _ ->
             None
+
+    /// Create a lazy sparse Linux memfd-backed canvas SHM (zero /dev/shm path, bwrap-safe).
+    /// Retains the fd until Release() so DupFd() can pass it to the worker via SCM_RIGHTS.
+    static member CreateMemfd(capacity: int) : SharedCanvasShm option =
+        if not (OperatingSystem.IsLinux()) then None
+        else
+            let cap = if capacity <= 0 then CanvasShmCapacity else min CanvasShmCapacity capacity
+            let mutable fd = -1
+            let mutable ptr = 0n
+            try
+                fd <- LinuxIpc.createMemfd "browser-canvas" (int64 cap)
+                ptr <- LinuxIpc.mmapShared fd (int64 cap) 0L
+                Some (new SharedCanvasShm("", false, None, None, ptr, cap, true, fd))
+            with _ ->
+                if ptr <> 0n then try LinuxIpc.munmapShared ptr (int64 cap) with _ -> ()
+                if fd >= 0 then try LinuxIpc.closeFd fd with _ -> ()
+                None
+
+    /// Attach to a received canvas memfd (takes ownership of `fd` and closes it after mmap).
+    static member AttachFd(fd: int, capacity: int) : SharedCanvasShm option =
+        if fd < 0 then None
+        elif not (OperatingSystem.IsLinux()) || capacity <= 0 || capacity > CanvasShmCapacity then
+            try LinuxIpc.closeFd fd with _ -> ()
+            None
+        else
+            try
+                let ptr =
+                    try LinuxIpc.mmapShared fd (int64 capacity) 0L
+                    finally LinuxIpc.closeFd fd
+                Some (new SharedCanvasShm("", false, None, None, ptr, capacity, true, -1))
+            with _ ->
+                None
 
     static member Create(session: Guid) : SharedCanvasShm option =
         let path = shmPath session
@@ -111,7 +155,7 @@ type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFil
                 let ptr =
                     try LinuxIpc.mmapShared fd cap 0L
                     finally LinuxIpc.closeFd fd
-                Some (new SharedCanvasShm(path, true, None, None, ptr, int cap, true))
+                Some (new SharedCanvasShm(path, true, None, None, ptr, int cap, true, -1))
             with _ ->
                 LinuxIpc.unlinkPath path
                 None
@@ -130,7 +174,7 @@ type SharedCanvasShm private (path: string, ownsFile: bool, mmf: MemoryMappedFil
                     let ptr =
                         try LinuxIpc.mmapShared fd cap 0L
                         finally LinuxIpc.closeFd fd
-                    Some (new SharedCanvasShm(path, false, None, None, ptr, int cap, true))
+                    Some (new SharedCanvasShm(path, false, None, None, ptr, int cap, true, -1))
             with _ ->
                 None
         else
@@ -387,11 +431,244 @@ module SharedFontShm =
                         disposed <- true
                         if ptr <> 0n then LinuxIpc.munmapShared ptr TotalBytes)
 
+/// Double-buffered sparse memfd command buffer scaffolding for DisplayList SHM (P1/P2/P3).
+/// Cache-line separated control page: producer writes 0x40..0x7F, consumer writes 0x80..0xBF.
+module SharedDisplayListShm =
+    [<Literal>]
+    let Magic = 0x314C4442u // "BDL1"
+    [<Literal>]
+    let Version = 1
+    [<Literal>]
+    let SlotCount = 2
+    [<Literal>]
+    let HeaderBytes = 4096
+    [<Literal>]
+    let DefaultSlotStride = 4 * 1024 * 1024
+    [<Literal>]
+    let MaxSlotBytes = 64 * 1024 * 1024
+    [<Literal>]
+    let SlotMagic = 0x314C5344u // "DSL1"
+    [<Literal>]
+    let SlotHeaderBytes = 128
+
+    // Control page offsets
+    [<Literal>]
+    let private OffMagic = 0x00
+    [<Literal>]
+    let private OffVersion = 0x04
+    [<Literal>]
+    let private OffSlotCount = 0x08
+    [<Literal>]
+    let private OffSlotStride = 0x0C
+    [<Literal>]
+    let private OffSlot0Offset = 0x10
+    [<Literal>]
+    let private OffSlot1Offset = 0x14
+    [<Literal>]
+    let private OffFlags = 0x18
+    [<Literal>]
+    let private OffPublishedGen = 0x40
+    [<Literal>]
+    let private OffPublishedSlot = 0x48
+    [<Literal>]
+    let private OffProducerState = 0x4C
+    [<Literal>]
+    let private OffPublishedFrameId = 0x50
+    [<Literal>]
+    let private OffConsumerAckGen = 0x80
+    [<Literal>]
+    let private OffConsumerPinnedSlot = 0x88
+    [<Literal>]
+    let private OffClosed = 0x8C
+
+    // Slot header offsets (128 bytes)
+    [<Literal>]
+    let private SlotOffMagic = 0x00
+    [<Literal>]
+    let private SlotOffState = 0x04
+    [<Literal>]
+    let private SlotOffGen = 0x08
+    [<Literal>]
+    let private SlotOffFrameId = 0x10
+    [<Literal>]
+    let private SlotOffBaseFrameId = 0x18
+    [<Literal>]
+    let private SlotOffFlags = 0x20
+    [<Literal>]
+    let private SlotOffByteLen = 0x58
+
+    [<Struct>]
+    type SlotRef =
+        { SlotIndex: int
+          Gen: int64
+          FrameId: int64
+          BaseFrameId: int64
+          Flags: uint32
+          DataPtr: nativeint
+          ByteLen: int }
+
+    [<Sealed>]
+    type Channel private (basePtr: nativeint, slotStride: int, totalBytes: int64, ownedFd: int) =
+        let mutable fd = ownedFd
+        let mutable disposed = 0
+        let mutable nextGen = 0L
+        let mutable lastPublishedSlot = 1
+
+        let slotBase (slotIdx: int) : nativeint =
+            let off = if slotIdx = 0 then HeaderBytes else HeaderBytes + slotStride
+            basePtr + nativeint off
+
+        static member Create(slotStride: int) : Channel option =
+            if not (OperatingSystem.IsLinux()) then None
+            else
+                let stride = if slotStride <= 0 then DefaultSlotStride else min MaxSlotBytes ((slotStride + 4095) &&& ~~~4095)
+                if stride <= SlotHeaderBytes then None
+                else
+                    let total = int64 HeaderBytes + int64 SlotCount * int64 stride
+                    let mutable mfd = -1
+                    let mutable ptr = 0n
+                    try
+                        mfd <- LinuxIpc.createMemfd "browser-displaylist" total
+                        ptr <- LinuxIpc.mmapShared mfd total 0L
+                        Marshal.WriteInt32(ptr, OffMagic, int Magic)
+                        Marshal.WriteInt32(ptr, OffVersion, Version)
+                        Marshal.WriteInt32(ptr, OffSlotCount, SlotCount)
+                        Marshal.WriteInt32(ptr, OffSlotStride, stride)
+                        Marshal.WriteInt32(ptr, OffSlot0Offset, HeaderBytes)
+                        Marshal.WriteInt32(ptr, OffSlot1Offset, HeaderBytes + stride)
+                        Marshal.WriteInt32(ptr, OffFlags, if BitConverter.IsLittleEndian then 1 else 0)
+                        Marshal.WriteInt64(ptr, OffPublishedGen, 0L)
+                        Marshal.WriteInt32(ptr, OffPublishedSlot, -1)
+                        Marshal.WriteInt32(ptr, OffProducerState, 0)
+                        Marshal.WriteInt64(ptr, OffPublishedFrameId, 0L)
+                        Marshal.WriteInt64(ptr, OffConsumerAckGen, 0L)
+                        Marshal.WriteInt32(ptr, OffConsumerPinnedSlot, -1)
+                        Marshal.WriteInt32(ptr, OffClosed, 0)
+                        Thread.MemoryBarrier()
+                        Some (new Channel(ptr, stride, total, mfd))
+                    with _ ->
+                        if ptr <> 0n then try LinuxIpc.munmapShared ptr total with _ -> ()
+                        if mfd >= 0 then try LinuxIpc.closeFd mfd with _ -> ()
+                        None
+
+        static member AttachFd(memfd: int, slotStride: int) : Channel option =
+            if memfd < 0 then None
+            elif not (OperatingSystem.IsLinux()) then
+                try LinuxIpc.closeFd memfd with _ -> ()
+                None
+            else
+                let stride = if slotStride <= 0 then DefaultSlotStride else min MaxSlotBytes ((slotStride + 4095) &&& ~~~4095)
+                let total = int64 HeaderBytes + int64 SlotCount * int64 stride
+                let mutable ptr = 0n
+                try
+                    ptr <-
+                        try LinuxIpc.mmapShared memfd total 0L
+                        finally LinuxIpc.closeFd memfd
+                    if uint32 (Marshal.ReadInt32(ptr, OffMagic)) = Magic
+                       && Marshal.ReadInt32(ptr, OffVersion) = Version
+                       && Marshal.ReadInt32(ptr, OffSlotCount) = SlotCount
+                       && Marshal.ReadInt32(ptr, OffSlotStride) = stride then
+                        Some (new Channel(ptr, stride, total, -1))
+                    else
+                        LinuxIpc.munmapShared ptr total
+                        None
+                with _ ->
+                    if ptr <> 0n then try LinuxIpc.munmapShared ptr total with _ -> ()
+                    None
+
+        member _.SlotStride = slotStride
+        member _.SlotDataCapacity = slotStride - SlotHeaderBytes
+
+        member _.DupFd() : int =
+            let cur = Volatile.Read(&fd)
+            if cur >= 0 && Volatile.Read(&disposed) = 0 then
+                try LinuxIpc.dupFd cur with _ -> -1
+            else -1
+
+        /// Begin writing the next free ping-pong slot; returns (slotIdx, dataPtr, dataCap) or ValueNone if busy/closed.
+        member _.BeginWrite() : struct (int * nativeint * int) voption =
+            if Volatile.Read(&disposed) <> 0 || Volatile.Read(&Unsafe.AsRef<int32>((basePtr + nativeint OffClosed).ToPointer())) <> 0 then
+                ValueNone
+            else
+                let s = if lastPublishedSlot = 0 then 1 else 0
+                let ackGen = Volatile.Read(&Unsafe.AsRef<int64>((basePtr + nativeint OffConsumerAckGen).ToPointer()))
+                let pinned = Volatile.Read(&Unsafe.AsRef<int32>((basePtr + nativeint OffConsumerPinnedSlot).ToPointer()))
+                let sBase = slotBase s
+                let sGen = Volatile.Read(&Unsafe.AsRef<int64>((sBase + nativeint SlotOffGen).ToPointer()))
+                if sGen > ackGen || pinned = s then
+                    ValueNone
+                else
+                    Volatile.Write(&Unsafe.AsRef<int32>((sBase + nativeint SlotOffState).ToPointer()), 1)
+                    Volatile.Write(&Unsafe.AsRef<int32>((basePtr + nativeint OffProducerState).ToPointer()), 1)
+                    Thread.MemoryBarrier()
+                    ValueSome struct (s, sBase + nativeint SlotHeaderBytes, slotStride - SlotHeaderBytes)
+
+        /// Commit a completed slot and publish its generation to the consumer; returns the published generation.
+        member _.Commit(slotIdx: int, frameId: int64, baseFrameId: int64, flags: uint32, byteLen: int) : int64 =
+            if slotIdx < 0 || slotIdx >= SlotCount then invalidArg (nameof slotIdx) "Invalid slot index"
+            if byteLen < 0 || byteLen > slotStride - SlotHeaderBytes then invalidArg (nameof byteLen) "Invalid slot byte length"
+            let gen = nextGen + 1L
+            nextGen <- gen
+            let sBase = slotBase slotIdx
+            Marshal.WriteInt32(sBase, SlotOffMagic, int SlotMagic)
+            Marshal.WriteInt64(sBase, SlotOffFrameId, frameId)
+            Marshal.WriteInt64(sBase, SlotOffBaseFrameId, baseFrameId)
+            Marshal.WriteInt32(sBase, SlotOffFlags, int flags)
+            Marshal.WriteInt32(sBase, SlotOffByteLen, byteLen)
+            Thread.MemoryBarrier()
+            Volatile.Write(&Unsafe.AsRef<int64>((sBase + nativeint SlotOffGen).ToPointer()), gen)
+            Volatile.Write(&Unsafe.AsRef<int32>((sBase + nativeint SlotOffState).ToPointer()), 2)
+            Thread.MemoryBarrier()
+            Volatile.Write(&Unsafe.AsRef<int32>((basePtr + nativeint OffPublishedSlot).ToPointer()), slotIdx)
+            Volatile.Write(&Unsafe.AsRef<int64>((basePtr + nativeint OffPublishedFrameId).ToPointer()), frameId)
+            Volatile.Write(&Unsafe.AsRef<int32>((basePtr + nativeint OffProducerState).ToPointer()), 0)
+            Volatile.Write(&Unsafe.AsRef<int64>((basePtr + nativeint OffPublishedGen).ToPointer()), gen)
+            lastPublishedSlot <- slotIdx
+            gen
+
+        /// Read a committed slot view if its generation and magic match and bounds are valid.
+        member _.TryReadSlot(gen: int64, slotIdx: int) : SlotRef voption =
+            if Volatile.Read(&disposed) <> 0 || gen <= 0L || slotIdx < 0 || slotIdx >= SlotCount then
+                ValueNone
+            else
+                let sBase = slotBase slotIdx
+                let sState = Volatile.Read(&Unsafe.AsRef<int32>((sBase + nativeint SlotOffState).ToPointer()))
+                let sGen = Volatile.Read(&Unsafe.AsRef<int64>((sBase + nativeint SlotOffGen).ToPointer()))
+                Thread.MemoryBarrier()
+                if sState <> 2 || sGen <> gen then ValueNone
+                elif uint32 (Marshal.ReadInt32(sBase, SlotOffMagic)) <> SlotMagic then ValueNone
+                else
+                    let byteLen = Marshal.ReadInt32(sBase, SlotOffByteLen)
+                    if byteLen < 0 || byteLen > slotStride - SlotHeaderBytes then ValueNone
+                    else
+                        ValueSome {
+                            SlotIndex = slotIdx
+                            Gen = gen
+                            FrameId = Marshal.ReadInt64(sBase, SlotOffFrameId)
+                            BaseFrameId = Marshal.ReadInt64(sBase, SlotOffBaseFrameId)
+                            Flags = uint32 (Marshal.ReadInt32(sBase, SlotOffFlags))
+                            DataPtr = sBase + nativeint SlotHeaderBytes
+                            ByteLen = byteLen }
+
+        member _.AckGen(gen: int64) : unit =
+            if Volatile.Read(&disposed) = 0 then
+                Thread.MemoryBarrier()
+                Volatile.Write(&Unsafe.AsRef<int64>((basePtr + nativeint OffConsumerAckGen).ToPointer()), gen)
+
+        interface IDisposable with
+            member _.Dispose() =
+                if Interlocked.Exchange(&disposed, 1) = 0 then
+                    Volatile.Write(&Unsafe.AsRef<int32>((basePtr + nativeint OffClosed).ToPointer()), 1)
+                    Thread.MemoryBarrier()
+                    try LinuxIpc.munmapShared basePtr totalBytes with _ -> ()
+                    let cur = Interlocked.Exchange(&fd, -1)
+                    if cur >= 0 then try LinuxIpc.closeFd cur with _ -> ()
+
 [<Literal>]
 let MaxPayloadBytes = 128 * 1024 * 1024
 
 [<Literal>]
-let private HeaderBytes = 40
+let internal HeaderBytes = 40
 
 [<Literal>]
 let private Magic = 0x314D5642u
@@ -408,23 +685,27 @@ type MessageKind =
     | Failure = 3
     | NativeRequest = 4
     | NativeResponse = 5
+    | RingInit = 6
 
 type Message =
     { Kind: MessageKind
       RequestId: int64
       Payload: byte[] }
 
-let private validKind (kind: int) = kind >= 1 && kind <= 5
+let private validKind (kind: int) = kind >= 1 && kind <= 6
 
-let private encodeHeader (session: Guid) (message: Message) (hasFds: bool) (header: byte[]) =
+let private encodeHeaderFields (session: Guid) (kind: MessageKind) (requestId: int64) (payloadLength: int) (hasFds: bool) (header: byte[]) =
     Rbt.Stdlib.BitConverter.WriteUInt32LittleEndian(header, 0, Magic)
     Rbt.Stdlib.BitConverter.WriteInt32LittleEndian(header, 4, 1)
     if not (session.TryWriteBytes(header.AsSpan(8, 16))) then
         invalidOp "Could not encode transport session"
-    let kindField = int message.Kind ||| (if hasFds then KindHasFdsFlag else 0)
+    let kindField = int kind ||| (if hasFds then KindHasFdsFlag else 0)
     Rbt.Stdlib.BitConverter.WriteInt32LittleEndian(header, 24, kindField)
-    Rbt.Stdlib.BitConverter.WriteInt64LittleEndian(header, 28, message.RequestId)
-    Rbt.Stdlib.BitConverter.WriteInt32LittleEndian(header, 36, message.Payload.Length)
+    Rbt.Stdlib.BitConverter.WriteInt64LittleEndian(header, 28, requestId)
+    Rbt.Stdlib.BitConverter.WriteInt32LittleEndian(header, 36, payloadLength)
+
+let private encodeHeader (session: Guid) (message: Message) (hasFds: bool) (header: byte[]) =
+    encodeHeaderFields session message.Kind message.RequestId message.Payload.Length hasFds header
 
 let private decodeHeader (session: Guid) (header: byte[]) =
     let magic = Rbt.Stdlib.BitConverter.ReadUInt32LittleEndian(header, 0)
@@ -570,6 +851,28 @@ type Connection private (streamOpt: Stream option, rawFd: int, session: Guid) =
             sendFrameWithOptionalFds message None
         else
             sendFrameWithOptionalFds message (Some fds)
+
+    /// Send a frame whose first HeaderBytes (40) bytes are reserved for the transport header.
+    /// Stamps the header in place and writes frame.[0 .. totalLength - 1] with zero copy.
+    member _.SendPreframed(kind: MessageKind, requestId: int64, frame: byte[], totalLength: int) =
+        if isNull frame then nullArg "frame"
+        if not (validKind (int kind)) then invalidArg "kind" "Unknown message kind"
+        if requestId <= 0L then invalidArg "requestId" "Request ID must be positive"
+        if totalLength < HeaderBytes || totalLength > frame.Length then invalidArg "totalLength" "Invalid preframed length"
+        let payloadLength = totalLength - HeaderBytes
+        if payloadLength > MaxPayloadBytes then invalidArg "totalLength" "Payload exceeds transport limit"
+        ensureOpen ()
+        encodeHeaderFields session kind requestId payloadLength false frame
+        lock sendGate (fun () ->
+            ensureOpen ()
+            try
+                if rawFd >= 0 then
+                    LinuxIpc.unixSendAll rawFd (ReadOnlySpan<byte>(frame, 0, totalLength))
+                else
+                    streamOpt.Value.Write(frame, 0, totalLength)
+            with ex ->
+                close ()
+                raise ex)
 
     /// Send, as a task (completed when the message has been written).
     member this.SendAsync(message: Message, cancellationToken: CancellationToken) : Task =

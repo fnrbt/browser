@@ -59,12 +59,17 @@ let private looksLikeAvif (data: byte[]) =
         || (data.[8] = byte 'm' && data.[9] = byte 'i' && data.[10] = byte 'f' && data.[11] = byte '1')
     )
 
-let private decodeNative format data =
-    try Ok (MediaWorker.decodeImage data)
+let private decodeNativeLease format data : Result<Framebuffer * IDisposable option, string> =
+    try
+        let lease = MediaWorker.decodeImageLease data
+        if lease.IsNative then Ok (lease.Framebuffer, Some (lease :> IDisposable))
+        else Ok (lease.Framebuffer, None)
     with ex -> Error (sprintf "%s decode failed: %s" format ex.Message)
 
 /// Decode recorded bytes with the same size and format handling as file decoding.
-let private decodeBytes (data: byte[]) (targetW: int) (targetH: int) (fit: byte) : Result<Framebuffer, string> =
+/// Managed Rbt.Image results wrap their pixel array zero-copy via Framebuffer.ofArray;
+/// native AVIF/JXL results decode directly into a pooled memfd Framebuffer.fromNative lease.
+let private decodeBytesCore (data: byte[]) (targetW: int) (targetH: int) (fit: byte) : Result<Framebuffer * IDisposable option, string> =
     let maxW, maxH =
         match fit with
         | 3uy -> 0, 0
@@ -85,11 +90,19 @@ let private decodeBytes (data: byte[]) (targetW: int) (targetH: int) (fit: byte)
     match ImageDecoder.Decode(data, options) with
     | Ok img ->
         let b = img.Frames.[0].Bitmap
-        Ok (Framebuffer.ofArray b.Pixels b.Width b.Height)
-    | Error (UnsupportedFormat ImageFormat.Avif) -> decodeNative "AVIF" data
-    | Error (UnsupportedFormat _) when looksLikeAvif data -> decodeNative "AVIF" data
-    | Error _ when looksLikeJxl data -> decodeNative "JPEG XL" data
+        Ok (Framebuffer.ofArray b.Pixels b.Width b.Height, None)
+    | Error (UnsupportedFormat ImageFormat.Avif) -> decodeNativeLease "AVIF" data
+    | Error (UnsupportedFormat _) when looksLikeAvif data -> decodeNativeLease "AVIF" data
+    | Error _ when looksLikeJxl data -> decodeNativeLease "JPEG XL" data
     | Error e -> Error (describe e)
+
+let private decodeBytes (data: byte[]) (targetW: int) (targetH: int) (fit: byte) : Result<Framebuffer, string> =
+    decodeBytesCore data targetW targetH fit |> Result.map fst
+
+/// Decode bytes synchronously returning a disposable lease when backed by a native memfd slot
+/// (None for managed array-backed images). Disposing the lease returns the slot immediately.
+let decodeBytesToLease (data: byte[]) : Result<Framebuffer * IDisposable option, string> =
+    decodeBytesCore data 4096 4096 4uy
 
 /// Decode bytes synchronously without using the process-wide URL cache.
 let decodeBytesToFramebuffer (data: byte[]) : Result<Framebuffer, string> =
@@ -161,6 +174,25 @@ let tryGetResult (url: string) : Result<Framebuffer, string> option =
 
 /// True while decodes are queued or running.
 let hasPending () : bool = not pending.IsEmpty
+
+/// True when the framebuffer is backed by an active native MediaWorker memfd lease.
+let isNativeFramebuffer (fb: Framebuffer) : bool =
+    MediaWorker.isNativeFramebuffer fb
+
+/// Retains a native lease reference for fb if one exists (None for managed array-backed images).
+let tryRetainLease (fb: Framebuffer) : IDisposable option =
+    MediaWorker.tryRetainFramebuffer fb
+
+/// Explicitly releases a caller's lease reference for fb. Only call when no live DrawImage
+/// or frame can reference fb after this release.
+let tryReleaseFramebuffer (fb: Framebuffer) : bool =
+    MediaWorker.tryReleaseFramebuffer fb
+
+/// Drop a cached URL entry so any backing native lease is reclaimed safely once no live
+/// DrawImage, frame, or caller still references the Framebuffer.
+let evict (url: string) : unit =
+    let mutable ignored = Unchecked.defaultof<Result<Framebuffer, string>>
+    cache.TryRemove(url, &ignored) |> ignore
 
 /// Decode synchronously on the calling thread (blocks; cached by path).
 /// Used by headless rendering and tests that don't run the async loop.

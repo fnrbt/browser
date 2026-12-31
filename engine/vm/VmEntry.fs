@@ -14,6 +14,9 @@ module Native =
     /// `count` UTF-16LE code units of a host buffer chain from byte `offset`, as a new string
     /// (one host copy; past the chain's end remaining units are zero).
     let hostBufferUtf16 (chain: int) (offset: int) (count: int) : string = failwith "offline compiler intrinsic"
+    /// `byteLength` UTF-8 bytes of a host buffer chain from byte `offset`, decoded directly into
+    /// a new VM string (replacement-character semantics matching `VmWire.decodeUtf8`).
+    let hostBufferUtf8 (chain: int) (offset: int) (byteLength: int) : string = failwith "offline compiler intrinsic"
     /// Starts a host buffer (UTF-8); returns the builder.
     let hostBuilderBegin () : int = failwith "offline compiler intrinsic"
     /// Appends a UTF-16 code unit to a host buffer being built.
@@ -125,6 +128,74 @@ module private DocumentRuntime =
                     else Native.hostBufferUtf16 chain position count
                 position <- position + count * 2
                 s }
+
+    /// Decode a UTF-8 slice from `chain.[offset .. offset + byteLen - 1]` without staging a
+    /// full VM byte[] copy via the `hostBufferUtf8` intrinsic.
+    let decodeUtf8Slice chain offset byteLen =
+        if byteLen <= 0 then ""
+        else Native.hostBufferUtf8 chain offset byteLen
+
+    /// Input reader for `EngineInputChainId`: avoids eagerly copying Open HTML bytes into a VM
+    /// `byte[]` before `hostBufferUtf8`/`hostBufferUtf16` decodes directly into a VM string.
+    /// Uses single-element arrays so no closure captures mutable `int`/`bool` locals.
+    let readerForInput chain =
+        let length = Native.hostBufferLength chain
+        let pos : int[] = [| 0 |]
+        let winStart : int[] = [| 0 |]
+        let winLen : int[] = [| 0 |]
+        let winBuf : byte[][] = [| [||] |]
+        let winSize = if length <= 1024 then max 1 length else 256
+        let ensureWindow () =
+            let p = pos.[0]
+            if p < winStart.[0] || p >= winStart.[0] + winLen.[0] then
+                let chunk = min winSize (length - p)
+                winBuf.[0] <- Native.hostBufferBytes chain p chunk
+                winStart.[0] <- p
+                winLen.[0] <- chunk
+        let r =
+            { Reader.Byte = fun () ->
+                let p = pos.[0]
+                if p >= length then failwith "Truncated VM wire message"
+                ensureWindow ()
+                let b = int winBuf.[0].[p - winStart.[0]]
+                pos.[0] <- p + 1
+                b
+              Reader.Remaining = fun () -> length - pos.[0]
+              Reader.ReadBytes = fun count ->
+                let p = pos.[0]
+                if count < 0 || count > length - p then failwith "Truncated VM wire message"
+                if count = 0 then [||]
+                elif p >= winStart.[0] && p + count <= winStart.[0] + winLen.[0] then
+                    let slice = Array.zeroCreate<byte> count
+                    Array.blit winBuf.[0] (p - winStart.[0]) slice 0 count
+                    pos.[0] <- p + count
+                    slice
+                else
+                    let slice = Native.hostBufferBytes chain p count
+                    pos.[0] <- p + count
+                    slice
+              Reader.ReadString = fun count ->
+                let p = pos.[0]
+                if count < 0 || count * 2 > length - p then failwith "Truncated VM wire message"
+                let s =
+                    if count = 0 then ""
+                    else Native.hostBufferUtf16 chain p count
+                pos.[0] <- p + count * 2
+                s }
+        let readUtf8Slice byteLen =
+            let p = pos.[0]
+            if byteLen < 0 || byteLen > length - p then failwith "Truncated VM wire message"
+            let s = if byteLen = 0 then "" else decodeUtf8Slice chain p byteLen
+            pos.[0] <- p + byteLen
+            s
+        let readUtf16ByteSlice byteLen =
+            let p = pos.[0]
+            if byteLen < 0 || byteLen > length - p then failwith "Truncated VM wire message"
+            if (byteLen &&& 1) <> 0 then failwith "Odd UTF-16LE HTML byte length"
+            let s = if byteLen = 0 then "" else Native.hostBufferUtf16 chain p (byteLen / 2)
+            pos.[0] <- p + byteLen
+            s
+        r, readUtf8Slice, readUtf16ByteSlice
 
     /// Reuse one VM byte block; each flush crosses to the host exactly once.
     let writer builder capacity =
@@ -353,26 +424,11 @@ module private DocumentRuntime =
         | Some doc -> doc.CachedCookie <- None
         | None -> ()
 
-    /// Decode a transferred UTF-8 chain, read in pieces of at most 64 KiB (no array the size of
-    /// the response).
+    /// Decode a transferred UTF-8 chain directly from host buffer segments via `hostBufferUtf8`
+    /// on RBT (zero VM byte[] staging copy / per-byte closure even above 256 KiB).
     let utf8 chain =
         let len = Native.hostBufferLength chain
-        if len <= 262144 then
-            if len <= 0 then ""
-            else
-                let buf = Native.hostBufferBytes chain 0 len
-                decodeUtf8Bytes buf 0 len
-        else
-            let pieceSize = 65536
-            // The piece read last and its start (closures cannot capture mutable locals).
-            let piece : byte[][] = [| [||] |]
-            let pieceStart : int[] = [| 0 |]
-            let byteAt i =
-                if i < pieceStart.[0] || i >= pieceStart.[0] + piece.[0].Length then
-                    pieceStart.[0] <- i - i % pieceSize
-                    piece.[0] <- Native.hostBufferBytes chain pieceStart.[0] (min pieceSize (len - pieceStart.[0]))
-                int piece.[0].[i - pieceStart.[0]]
-            decodeUtf8 len byteAt
+        decodeUtf8Slice chain 0 len
 
     let fetch url =
         query (fun w -> w.Byte 2; writeString w url) (fun r ->
@@ -625,10 +681,142 @@ module private DocumentRuntime =
             | 2 -> failwith (failure r)
             | _ -> failwith "Unexpected font match response")
 
-    /// A system face's bytes, via direct SharedFontShm copy when mapped, else IPC in pieces.
+    /// System font faces parsed in this VM world (immutable OS font handles from SharedFontShm).
+    /// Lives in EmbedderModuleRoot; survives across navigations and must NOT be cleared on OpReset.
+    let private systemFaceCache = System.Collections.Generic.Dictionary<int, Fonts.Face>()
+
+    let private beU16 (b: byte[]) (o: int) =
+        (int b.[o] <<< 8) ||| int b.[o + 1]
+
+    let private beU32I64 (b: byte[]) (o: int) =
+        (int64 b.[o] <<< 24) ||| (int64 b.[o + 1] <<< 16) ||| (int64 b.[o + 2] <<< 8) ||| int64 b.[o + 3]
+
+    let private tagIs (b: byte[]) (o: int) (c0: char) (c1: char) (c2: char) (c3: char) =
+        b.[o] = byte c0 && b.[o + 1] = byte c1 && b.[o + 2] = byte c2 && b.[o + 3] = byte c3
+
+    let private writeBeU16 (b: byte[]) (o: int) (v: int) =
+        b.[o] <- byte ((v >>> 8) &&& 0xFF)
+        b.[o + 1] <- byte (v &&& 0xFF)
+
+    let private writeBeU32 (b: byte[]) (o: int) (v: int) =
+        b.[o] <- byte ((v >>> 24) &&& 0xFF)
+        b.[o + 1] <- byte ((v >>> 16) &&& 0xFF)
+        b.[o + 2] <- byte ((v >>> 8) &&& 0xFF)
+        b.[o + 3] <- byte (v &&& 0xFF)
+
+    /// Phase 1B: strip unused SFNT tables (and `glyf`/`loca` when hinting/variation rules make
+    /// `parseAutoHint` skip them) before copying out of `SharedFontShm`. Falls back to the full
+    /// copy on TTC, malformed directories, missing required tables, or minimal savings.
+    let private strippedFontShmBytes (handle: int) (shmLen: int) : byte[] =
+        let hdr = Native.hostFontShmBytes handle 0 12
+        if hdr.Length < 12 then
+            Native.hostFontShmBytes handle 0 shmLen
+        else
+            let sfntVer = beU32I64 hdr 0
+            let isSupportedSfnt =
+                sfntVer = 0x00010000L || sfntVer = 0x74727565L || sfntVer = 0x4F54544FL
+            let numTables = beU16 hdr 4
+            let dirLen = numTables * 16
+            if not isSupportedSfnt || numTables <= 0 || numTables > 128 || 12 + dirLen > shmLen then
+                Native.hostFontShmBytes handle 0 shmLen
+            else
+                let dir = Native.hostFontShmBytes handle 12 dirLen
+                let mutable valid = dir.Length = dirLen
+                let mutable hasGasp = false
+                let mutable hasFpgm = false
+                let mutable hasPrep = false
+                let mutable hasCvt = false
+                let mutable hasFvar = false
+                let mutable i = 0
+                while valid && i < numTables do
+                    let o = i * 16
+                    let srcOff = beU32I64 dir (o + 8)
+                    let srcLen = beU32I64 dir (o + 12)
+                    if srcOff < 0L || srcLen < 0L || srcOff > int64 shmLen - srcLen then
+                        valid <- false
+                    else
+                        if tagIs dir o 'g' 'a' 's' 'p' then hasGasp <- true
+                        elif tagIs dir o 'f' 'p' 'g' 'm' then hasFpgm <- true
+                        elif tagIs dir o 'p' 'r' 'e' 'p' then hasPrep <- true
+                        elif tagIs dir o 'c' 'v' 't' ' ' then hasCvt <- true
+                        elif tagIs dir o 'f' 'v' 'a' 'r' then hasFvar <- true
+                    i <- i + 1
+                if not valid then
+                    Native.hostFontShmBytes handle 0 shmLen
+                else
+                    let keepOutlines = hasGasp && not hasFpgm && not hasPrep && not hasCvt && not hasFvar
+                    let keptIdx = ResizeArray<int>()
+                    let mutable requiredMask = 0
+                    let mutable totalData = 0L
+                    for t = 0 to numTables - 1 do
+                        let o = t * 16
+                        let isHead = tagIs dir o 'h' 'e' 'a' 'd'
+                        let isHhea = tagIs dir o 'h' 'h' 'e' 'a'
+                        let isHmtx = tagIs dir o 'h' 'm' 't' 'x'
+                        let isMaxp = tagIs dir o 'm' 'a' 'x' 'p'
+                        let isCmap = tagIs dir o 'c' 'm' 'a' 'p'
+                        if isHead then requiredMask <- requiredMask ||| 1
+                        elif isHhea then requiredMask <- requiredMask ||| 2
+                        elif isHmtx then requiredMask <- requiredMask ||| 4
+                        elif isMaxp then requiredMask <- requiredMask ||| 8
+                        elif isCmap then requiredMask <- requiredMask ||| 16
+                        let keep =
+                            isHead || isHhea || isHmtx || isMaxp || isCmap
+                            || tagIs dir o 'O' 'S' '/' '2'
+                            || tagIs dir o 'G' 'S' 'U' 'B'
+                            || tagIs dir o 'G' 'P' 'O' 'S'
+                            || tagIs dir o 'G' 'D' 'E' 'F'
+                            || tagIs dir o 'f' 'v' 'a' 'r'
+                            || tagIs dir o 'a' 'v' 'a' 'r'
+                            || tagIs dir o 'H' 'V' 'A' 'R'
+                            || tagIs dir o 'g' 'a' 's' 'p'
+                            || tagIs dir o 'p' 'r' 'e' 'p'
+                            || tagIs dir o 'f' 'p' 'g' 'm'
+                            || tagIs dir o 'c' 'v' 't' ' '
+                            || (keepOutlines && (tagIs dir o 'g' 'l' 'y' 'f' || tagIs dir o 'l' 'o' 'c' 'a'))
+                        if keep then
+                            keptIdx.Add t
+                            let srcLen = beU32I64 dir (o + 12)
+                            totalData <- totalData + ((srcLen + 3L) &&& (~~~3L))
+                    let keptCount = keptIdx.Count
+                    let newTotalI64 = 12L + int64 keptCount * 16L + totalData
+                    if requiredMask <> 31 || keptCount <= 0 || newTotalI64 <= 0L || newTotalI64 >= int64 ((shmLen * 7) / 8) then
+                        Native.hostFontShmBytes handle 0 shmLen
+                    else
+                        let newTotal = int newTotalI64
+                        let dst = Array.zeroCreate<byte> newTotal
+                        // Write SFNT offset table header with standard binary-search fields.
+                        Array.blit hdr 0 dst 0 4
+                        writeBeU16 dst 4 keptCount
+                        let mutable maxPow2 = 16
+                        let mutable entrySel = 0
+                        while maxPow2 * 2 <= keptCount * 16 do
+                            maxPow2 <- maxPow2 * 2
+                            entrySel <- entrySel + 1
+                        writeBeU16 dst 6 maxPow2
+                        writeBeU16 dst 8 entrySel
+                        writeBeU16 dst 10 (keptCount * 16 - maxPow2)
+                        let mutable dataOff = 12 + keptCount * 16
+                        for k = 0 to keptCount - 1 do
+                            let srcDirOff = keptIdx.[k] * 16
+                            let dstDirOff = 12 + k * 16
+                            let srcOff = int (beU32I64 dir (srcDirOff + 8))
+                            let srcLen = int (beU32I64 dir (srcDirOff + 12))
+                            Array.blit dir srcDirOff dst dstDirOff 8
+                            writeBeU32 dst (dstDirOff + 8) dataOff
+                            writeBeU32 dst (dstDirOff + 12) srcLen
+                            if srcLen > 0 then
+                                let tableBytes = Native.hostFontShmBytes handle srcOff srcLen
+                                Array.blit tableBytes 0 dst dataOff srcLen
+                            dataOff <- dataOff + ((srcLen + 3) &&& (~~~3))
+                        dst
+
+    /// A system face's bytes, via stripped SharedFontShm copy when mapped, else IPC in pieces.
     let fontFaceBytes (handle: int) : byte[] option =
         let shmLen = Native.hostFontShmLength handle
-        if shmLen > 0 then
+        if shmLen > 65536 then
+            Some (strippedFontShmBytes handle shmLen)
+        elif shmLen > 0 then
             Some (Native.hostFontShmBytes handle 0 shmLen)
         elif shmLen = 0 then
             Some [||]
@@ -689,9 +877,18 @@ module private DocumentRuntime =
                 deliverFontMatches fonts requests start count |> ignore
                 start <- start + count
         for handle in Fonts.pendingFaces fonts do
-            match fontFaceBytes handle with
-            | Some bytes -> Fonts.deliverFace fonts handle bytes
-            | None -> Fonts.failFace fonts handle "font face unavailable"
+            match systemFaceCache.TryGetValue handle with
+            | true, cached ->
+                Fonts.deliverCachedFace fonts handle cached
+            | _ ->
+                match fontFaceBytes handle with
+                | Some bytes ->
+                    Fonts.deliverFace fonts handle bytes
+                    if Native.hostFontShmLength handle >= 0 then
+                        match Fonts.tryGetReadyFace fonts handle with
+                        | Some face -> systemFaceCache.[handle] <- face
+                        | None -> ()
+                | None -> Fonts.failFace fonts handle "font face unavailable"
         fonts.Generation <> genBefore
 
     let settleFonts doc =
@@ -2364,7 +2561,7 @@ module private DocumentJs =
 
 /// Single snapshot entry for all document and oracle requests. The compiler supplies one iteration.
 let documentMain (iterations: int) : int64 =
-    let dispatchDocument operation (input: Browser.VmWire.Reader) =
+    let dispatchDocument operation (input: Browser.VmWire.Reader) (readInputUtf8: int -> string) (readInputUtf16Bytes: int -> string) =
         if operation <> 9 then DocumentRuntime.mark 7
         let mutable builder = Native.hostBuilderBegin ()
         if builder <= 0 then failwith "VM output buffer unavailable"
@@ -2375,6 +2572,36 @@ let documentMain (iterations: int) : int64 =
                 reraise ()
         let mutable output = initialOutput
         let mutable flushOutput = initialFlush
+        let openDocument (out: Browser.VmWire.Writer) url html width height scale =
+            DocumentRuntime.install (ResourceStore.create ()) (Fonts.create ())
+            CanvasBacking.install (CanvasBacking.create ())
+            DocumentRuntime.resetPaintCache ()
+            match Browser.VmDocument.create DocumentRuntime.host url html with
+            | Ok doc ->
+                let diagnostics = DocumentRuntime.query (fun w -> w.Byte 201) (fun r -> r.Byte())
+                if diagnostics &&& 2 <> 0 then doc.CaptureScrollbar <- Some DocumentRuntime.captureScrollbar
+                doc.ProfileSelectors <- diagnostics &&& 4 <> 0
+                doc.OverlayScrollbars <- diagnostics &&& 8 <> 0
+                if diagnostics &&& 1 <> 0 then
+                    doc.TraceLayout <- Some (fun msg ->
+                        DocumentRuntime.query (fun w -> w.Byte 202; Browser.VmWire.writeString w msg) (fun r -> r.Byte() |> ignore))
+                Native.storeDocumentState (Some doc)
+                DocumentRuntime.install doc.Resources doc.Fonts
+                doc.ViewWidth <- width
+                doc.ViewHeight <- height
+                doc.LastScale <- scale
+                DocumentJs.setImageViewport doc
+                DocumentJs.initialize doc diagnostics
+                out.Byte 0
+                match doc.Refresh with
+                | None -> Browser.VmWire.writeBool out false
+                | Some (delay, url) ->
+                    Browser.VmWire.writeBool out true
+                    Browser.VmWire.writeFloat out delay
+                    Browser.VmWire.writeString out url
+            | Error e ->
+                out.Byte 2
+                Browser.VmWire.writeString out e
         try
             match operation with
             | 1 ->
@@ -2383,35 +2610,20 @@ let documentMain (iterations: int) : int64 =
                 let width = Browser.VmWire.readFloat input
                 let height = Browser.VmWire.readFloat input
                 let scale = Browser.VmWire.readFloat input
-                DocumentRuntime.install (ResourceStore.create ()) (Fonts.create ())
-                CanvasBacking.install (CanvasBacking.create ())
-                DocumentRuntime.resetPaintCache ()
-                match Browser.VmDocument.create DocumentRuntime.host url html with
-                | Ok doc ->
-                    let diagnostics = DocumentRuntime.query (fun w -> w.Byte 201) (fun r -> r.Byte())
-                    if diagnostics &&& 2 <> 0 then doc.CaptureScrollbar <- Some DocumentRuntime.captureScrollbar
-                    doc.ProfileSelectors <- diagnostics &&& 4 <> 0
-                    doc.OverlayScrollbars <- diagnostics &&& 8 <> 0
-                    if diagnostics &&& 1 <> 0 then
-                        doc.TraceLayout <- Some (fun msg ->
-                            DocumentRuntime.query (fun w -> w.Byte 202; Browser.VmWire.writeString w msg) (fun r -> r.Byte() |> ignore))
-                    Native.storeDocumentState (Some doc)
-                    DocumentRuntime.install doc.Resources doc.Fonts
-                    doc.ViewWidth <- width
-                    doc.ViewHeight <- height
-                    doc.LastScale <- scale
-                    DocumentJs.setImageViewport doc
-                    DocumentJs.initialize doc diagnostics
-                    output.Byte 0
-                    match doc.Refresh with
-                    | None -> Browser.VmWire.writeBool output false
-                    | Some (delay, url) ->
-                        Browser.VmWire.writeBool output true
-                        Browser.VmWire.writeFloat output delay
-                        Browser.VmWire.writeString output url
-                | Error e ->
-                    output.Byte 2
-                    Browser.VmWire.writeString output e
+                openDocument output url html width height scale
+            | 14 ->
+                let url = Browser.VmWire.readString input
+                let htmlEncoding = input.Byte ()
+                let htmlByteLen = Browser.VmWire.readInt input
+                let html =
+                    if htmlByteLen < 0 then failwith "Negative HTML byte length"
+                    elif htmlEncoding = 1 then readInputUtf8 htmlByteLen
+                    elif htmlEncoding = 0 then readInputUtf16Bytes htmlByteLen
+                    else failwithf "Unknown HTML encoding %d" htmlEncoding
+                let width = Browser.VmWire.readFloat input
+                let height = Browser.VmWire.readFloat input
+                let scale = Browser.VmWire.readFloat input
+                openDocument output url html width height scale
             | 2 ->
                 let width = Browser.VmWire.readFloat input
                 let height = Browser.VmWire.readFloat input
@@ -2557,9 +2769,10 @@ let documentMain (iterations: int) : int64 =
             reraise ()
     let mutable result = 0
     for _ in 1 .. iterations do
-        let input = DocumentRuntime.reader Browser.SharedMemory.EngineInputChainId
+        let input, readInputUtf8, readInputUtf16Bytes =
+            DocumentRuntime.readerForInput Browser.SharedMemory.EngineInputChainId
         let operation = input.Byte ()
         result <-
             if operation = Browser.VmWire.StaticOracleRequest then renderStaticOracle input
-            else dispatchDocument operation input
+            else dispatchDocument operation input readInputUtf8 readInputUtf16Bytes
     int64 result

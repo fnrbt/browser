@@ -1,6 +1,7 @@
 module App.DocumentSocketServices
 
 open System
+open System.Buffers
 open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
@@ -195,47 +196,93 @@ type Session(?onReady: unit -> unit) =
                             if kickSender then startSender conn
                             let protocol = defaultArg ws.Subprotocol ""
                             if enqueue conn (Open protocol) then
-                                let fragments = ResizeArray<byte[]>()
+                                // Pooled fragment slabs with in-slab coalescing; returned on fin or any exit.
+                                let pool = ArrayPool<byte>.Shared
+                                let fragments = ResizeArray<struct (byte[] * int)>()
                                 let mutable fragTotal = 0
-                                let mutable running = true
-                                while running do
-                                    match! ws.ReceiveFrameAsync(conn.Cancellation.Token) with
-                                    | Result.Error Rbt.Http.Cancelled when conn.Cancellation.IsCancellationRequested ->
-                                        running <- false
-                                    | Result.Error err ->
-                                        fail conn (err.ToString())
-                                        running <- false
-                                    | Result.Ok (WsFrame.Close(code, reason)) ->
-                                        finish conn [Close(int code, reason)]
-                                        running <- false
-                                    | Result.Ok (WsFrame.Data(opcode, payload, fin)) ->
-                                        match reserveIncoming conn payload.Length with
-                                        | 0 -> running <- false
-                                        | 2 ->
-                                            fail conn "WebSocket incoming message exceeds 16 MiB limit"
+                                let releaseFragments () =
+                                    for i = 0 to fragments.Count - 1 do
+                                        let struct (slab, _) = fragments.[i]
+                                        if not (isNull slab) && slab.Length > 0 then pool.Return(slab)
+                                    fragments.Clear()
+                                    fragTotal <- 0
+                                let appendFragment (src: ReadOnlyMemory<byte>) =
+                                    let mutable srcOff = 0
+                                    let mutable rem = src.Length
+                                    while rem > 0 do
+                                        if fragments.Count > 0 then
+                                            let lastIdx = fragments.Count - 1
+                                            let struct (lastSlab, lastLen) = fragments.[lastIdx]
+                                            let free = lastSlab.Length - lastLen
+                                            if free > 0 then
+                                                let take = min free rem
+                                                src.Slice(srcOff, take).Span.CopyTo(lastSlab.AsSpan(lastLen, take))
+                                                fragments.[lastIdx] <- struct (lastSlab, lastLen + take)
+                                                srcOff <- srcOff + take
+                                                rem <- rem - take
+                                        if rem > 0 then
+                                            let desired = max 4096 (min rem (1024 * 1024))
+                                            let slab = pool.Rent(desired)
+                                            let take = min slab.Length rem
+                                            src.Slice(srcOff, take).Span.CopyTo(slab.AsSpan(0, take))
+                                            fragments.Add(struct (slab, take))
+                                            srcOff <- srcOff + take
+                                            rem <- rem - take
+                                    fragTotal <- fragTotal + src.Length
+                                let coalesceFragments () =
+                                    if fragTotal = 0 then
+                                        releaseFragments ()
+                                        Array.empty<byte>
+                                    else
+                                        let bytes = GC.AllocateUninitializedArray<byte>(fragTotal)
+                                        let mutable off = 0
+                                        for i = 0 to fragments.Count - 1 do
+                                            let struct (slab, len) = fragments.[i]
+                                            if len > 0 then
+                                                Buffer.BlockCopy(slab, 0, bytes, off, len)
+                                                off <- off + len
+                                        releaseFragments ()
+                                        bytes
+                                try
+                                    let mutable running = true
+                                    while running do
+                                        match! ws.ReceiveFrameAsync(conn.Cancellation.Token) with
+                                        | Result.Error Rbt.Http.Cancelled when conn.Cancellation.IsCancellationRequested ->
                                             running <- false
-                                        | 3 ->
-                                            fail conn "WebSocket incoming byte budget exceeded"
+                                        | Result.Error err ->
+                                            fail conn (err.ToString())
                                             running <- false
-                                        | _ ->
-                                            let opInt = match opcode with WsOpcode.Binary -> 2 | WsOpcode.Text -> 1
-                                            if fin && fragments.Count = 0 then
-                                                // Fast path: single-frame message copied once directly out of SlabBuffer.
-                                                let bytes = if payload.IsEmpty then Array.empty<byte> else payload.ToArray()
-                                                if not (enqueue conn (Message(opInt, bytes))) then running <- false
-                                            else
-                                                if not payload.IsEmpty then
-                                                    fragments.Add(payload.ToArray())
-                                                    fragTotal <- fragTotal + payload.Length
-                                                if fin then
-                                                    let bytes = Array.zeroCreate<byte> fragTotal
-                                                    let mutable off = 0
-                                                    for chunk in fragments do
-                                                        Array.Copy(chunk, 0, bytes, off, chunk.Length)
-                                                        off <- off + chunk.Length
-                                                    fragments.Clear()
-                                                    fragTotal <- 0
+                                        | Result.Ok (WsFrame.Close(code, reason)) ->
+                                            finish conn [Close(int code, reason)]
+                                            running <- false
+                                        | Result.Ok (WsFrame.Data(opcode, payload, fin)) ->
+                                            match reserveIncoming conn payload.Length with
+                                            | 0 -> running <- false
+                                            | 2 ->
+                                                fail conn "WebSocket incoming message exceeds 16 MiB limit"
+                                                running <- false
+                                            | 3 ->
+                                                fail conn "WebSocket incoming byte budget exceeded"
+                                                running <- false
+                                            | _ ->
+                                                let opInt = match opcode with WsOpcode.Binary -> 2 | WsOpcode.Text -> 1
+                                                if fin && fragments.Count = 0 then
+                                                    // Fast path: single-frame message copied once into uninitialized exact-sized storage.
+                                                    let bytes =
+                                                        if payload.IsEmpty then Array.empty<byte>
+                                                        else
+                                                            let arr = GC.AllocateUninitializedArray<byte>(payload.Length)
+                                                            payload.Span.CopyTo(arr.AsSpan())
+                                                            arr
                                                     if not (enqueue conn (Message(opInt, bytes))) then running <- false
+                                                else
+                                                    if not payload.IsEmpty then
+                                                        appendFragment payload
+                                                    if fin then
+                                                        let bytes = coalesceFragments ()
+                                                        if not (enqueue conn (Message(opInt, bytes))) then running <- false
+                                finally
+                                    releaseFragments ()
                 with
                 | :? OperationCanceledException when conn.Cancellation.IsCancellationRequested -> ()
                 | ex -> fail conn ex.Message

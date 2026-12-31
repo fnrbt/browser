@@ -19,25 +19,29 @@ type Session(invoke: byte[] -> byte[]) =
     /// A socket or peer connection was opened in this world: the parent may have events for it.
     let mutable eventSources = false
 
-    let call operation writePayload readResult =
+    let callWithCapacity initialCapacity operation writePayload readResult =
         if disposed then raise (ObjectDisposedException("EngineNativeClient.Session"))
-        let w, doneWriting = writer()
+        let w, doneWriting = writerWithCapacity initialCapacity
         w.Byte Version
         w.Byte operation
         writePayload w
         let bytes = invoke(doneWriting())
-        let r = reader bytes
+        let sr = readerSliceFrom bytes
+        let r = sr.Reader
         if r.Byte() <> Version then failwith "Unsupported native response version"
         match r.Byte() with
         | 0 ->
-            let result = readResult r
-            finish r
+            let result = readResult sr
+            sr.Finish()
             result
         | 1 ->
             let message = W.readString r
-            finish r
+            sr.Finish()
             failwith message
         | _ -> failwith "Invalid native response status"
+
+    let call operation writePayload readResult =
+        callWithCapacity 256 operation writePayload (fun sr -> readResult sr.Reader)
 
     let readInt r = W.readInt r
     let readBool r = W.readBool r
@@ -71,10 +75,11 @@ type Session(invoke: byte[] -> byte[]) =
         let mutable bodySize = 0
         let mutable completed = false
         try
+            let est = min (int64 MaxPayload) (16L + (if isNull bytes then 0L else int64 bytes.Length))
             let result =
-                call 1 (fun w -> writeBytes w bytes) (fun r ->
-                    let payload = readBytes r
-                    let body = if W.readBool r then Some(readSegments r) else None
+                callWithCapacity (int est) 1 (fun w -> writeBytes w bytes) (fun sr ->
+                    let payload = sr.ReadBytes()
+                    let body = if W.readBool sr.Reader then Some(sr.ReadSegmentSlices()) else None
                     payload, body)
             let payload, body = result
             if isFinalCanvasBatch then App.BrowserDomBridge.resetCanvasShmCursor ()
@@ -100,7 +105,13 @@ type Session(invoke: byte[] -> byte[]) =
                 let remoteId = nextRemoteFetchId
                 // JS-local fetch IDs may restart when its world is replaced; the
                 // broker only sees monotonically assigned transport IDs.
-                call 3 (fun w ->
+                let reqBodyCap =
+                    match request.Body with
+                    | None -> 0L
+                    | Some (Browser.HttpFetch.TextRequestBody text) -> 4L + int64 text.Length * 2L
+                    | Some (Browser.HttpFetch.SegmentedRequestBody segments) -> segmentsWireSize segments
+                let est = min (int64 MaxPayload) (256L + reqBodyCap)
+                callWithCapacity (int est) 3 (fun w ->
                     writeInt w remoteId
                     writeString w baseUrl
                     writeString w request.Url
@@ -123,7 +134,7 @@ type Session(invoke: byte[] -> byte[]) =
       // Only a fetch in flight, a socket or a peer connection can have something waiting in the
       // parent; with none of them a poll is a round trip that answers nothing (each timer turn).
       if lock gate (fun () -> fetches.Count > 0 || eventSources) then
-        let result = call 4 ignore readPoll
+        let result = callWithCapacity 16 4 ignore readPollSlice
         lock gate (fun () ->
             if socketEvents.Count + rtcEvents.Count + result.Events.Length > 64 then failwith "Child native event queue limit exceeded"
             for completion in result.Fetches do
@@ -161,7 +172,9 @@ type Session(invoke: byte[] -> byte[]) =
                 if protocols.Length > 64 then failwith "Excessive WebSocket protocols"
                 writeInt w protocols.Length
                 for protocol in protocols do writeString w protocol) readBool
-        SocketSend = fun id opcode bytes -> call 6 (fun w -> writeInt w id; writeInt w opcode; writeBytes w bytes) readBool
+        SocketSend = fun id opcode bytes ->
+            let est = min (int64 MaxPayload) (24L + (if isNull bytes then 0L else int64 bytes.Length))
+            callWithCapacity (int est) 6 (fun w -> writeInt w id; writeInt w opcode; writeBytes w bytes) (fun sr -> W.readBool sr.Reader)
         SocketClose = fun id code -> call 7 (fun w -> writeInt w id; writeInt w code) readBool
         SocketReset = fun () ->
             call 10 ignore (fun _ -> ())
@@ -196,7 +209,9 @@ type Session(invoke: byte[] -> byte[]) =
             if op = "createPeerConnection" then lock gate (fun () -> eventSources <- true)
             rtcText 11 (fun w -> writeInt w id; writeString w op; writeString w argJson)
         MediaCreate = fun () -> media 1 ignore
-        MediaAppend = fun id segments -> media 2 (fun w -> writeInt w id; writeSegments w segments)
+        MediaAppend = fun id segments ->
+            let est = min (int64 MaxPayload) (16L + segmentsWireSize segments)
+            callWithCapacity (int est) 9 (fun w -> w.Byte 2; writeInt w id; writeSegments w segments) (fun sr -> readInt sr.Reader)
         MediaEnd = fun id -> media 3 (fun w -> writeInt w id) <> 0
         Poll = poll
         TakeSocketEvent = fun () -> lock gate (fun () -> if socketEvents.Count = 0 then None else Some(socketEvents.Dequeue()))
@@ -205,6 +220,28 @@ type Session(invoke: byte[] -> byte[]) =
 
     member _.Services = services
     member _.Poll() = poll()
+
+    /// Zero-copy slice variant of `Services.ReadResource` returning a borrowed view over the IPC buffer.
+    member _.ReadResourceSlice(url: string) : ArraySegment<byte> =
+        let id = App.BrowserDomBridge.recordNetworkStart url "GET"
+        let mutable size = 0
+        try
+            let slice = callWithCapacity (max 64 (16 + url.Length * 2)) 2 (fun w -> writeString w url) (fun sr -> sr.ReadByteSlice())
+            size <- slice.Count
+            slice
+        finally App.BrowserDomBridge.recordNetworkComplete id (if size > 0 then 200 else 0) size
+
+    /// Lazily requests the parent-owned sparse 64 MiB `memfd` SharedCanvasShm via broker op 12.
+    /// Returns `(capacity, receivedFds)` and synchronously takes pending received fds before any
+    /// subsequent query clears them. Caller owns and must attach or close all returned fds.
+    member _.EnsureCanvasShm(requestedBytes: int) : int * int[] =
+        try
+            let capacity = callWithCapacity 16 12 (fun w -> writeInt w requestedBytes) (fun sr -> readInt sr.Reader)
+            let fds = App.EngineVmHost.takePendingReceivedFds ()
+            capacity, fds
+        with _ ->
+            App.EngineVmHost.clearPendingReceivedFds ()
+            reraise ()
 
     interface IDisposable with
         member _.Dispose() =

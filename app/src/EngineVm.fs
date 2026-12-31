@@ -62,6 +62,80 @@ let private encodeOpenDocumentRequest (url: string) (html: string) (width: float
         Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(pos + 16, 8), scale)
         buf
 
+/// Host-only encoder for OpOpenEncoded (14uy) from already-encoded wire bytes:
+/// htmlEncoding = 1uy -> UTF-8 (htmlByteLen bytes), htmlEncoding = 0uy -> raw UTF-16LE.
+/// Avoids transcoding or allocating a worker-side string/char[] for the HTML payload.
+let private encodeOpenDocumentRequestFromBytes
+    (url: string) (htmlBytes: byte[]) (htmlOffset: int) (htmlEncoding: byte) (htmlByteLen: int)
+    (width: float) (height: float) (scale: float) : byte[] =
+    if isNull htmlBytes then invalidArg (nameof htmlBytes) "htmlBytes cannot be null"
+    if htmlOffset < 0 || htmlByteLen < 0 || htmlOffset > htmlBytes.Length - htmlByteLen then
+        invalidArg (nameof htmlByteLen) "Invalid HTML byte range"
+    if htmlEncoding <> 0uy && htmlEncoding <> 1uy then
+        invalidArg (nameof htmlEncoding) (sprintf "Unknown HTML encoding %d" htmlEncoding)
+    if htmlEncoding = 0uy && (htmlByteLen &&& 1) <> 0 then
+        invalidArg (nameof htmlByteLen) "Odd UTF-16LE HTML byte length"
+    if not BitConverter.IsLittleEndian then
+        encodeRequest (fun w ->
+            w.Byte (int Browser.VmWire.OpOpenEncoded)
+            Browser.VmWire.writeString w url
+            w.Byte (int htmlEncoding)
+            Browser.VmWire.writeInt w htmlByteLen
+            if htmlByteLen > 0 then Browser.VmWire.writeBytes w htmlBytes htmlOffset htmlByteLen
+            Browser.VmWire.writeFloat w width
+            Browser.VmWire.writeFloat w height
+            Browser.VmWire.writeFloat w scale)
+    else
+        let urlBytes = url.Length * 2
+        let total = 1 + 4 + urlBytes + 1 + 4 + htmlByteLen + 24
+        let buf = GC.AllocateUninitializedArray<byte>(total)
+        let span = buf.AsSpan()
+        let mutable pos = 0
+        span.[pos] <- Browser.VmWire.OpOpenEncoded
+        pos <- pos + 1
+        Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), url.Length)
+        pos <- pos + 4
+        if urlBytes > 0 then
+            MemoryMarshal.AsBytes(url.AsSpan()).CopyTo(span.Slice(pos, urlBytes))
+            pos <- pos + urlBytes
+        span.[pos] <- htmlEncoding
+        pos <- pos + 1
+        Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(span.Slice(pos, 4), htmlByteLen)
+        pos <- pos + 4
+        if htmlByteLen > 0 then
+            htmlBytes.AsSpan(htmlOffset, htmlByteLen).CopyTo(span.Slice(pos, htmlByteLen))
+            pos <- pos + htmlByteLen
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(pos, 8), width)
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(pos + 8, 8), height)
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(pos + 16, 8), scale)
+        buf
+
+/// Host-only encoder for OpOpenEncoded (14uy) from a borrowed UTF-8 ArraySegment<byte>.
+let private encodeOpenDocumentRequestUtf8
+    (url: string) (htmlUtf8: ArraySegment<byte>) (width: float) (height: float) (scale: float) : byte[] =
+    encodeOpenDocumentRequestFromBytes url htmlUtf8.Array htmlUtf8.Offset 1uy htmlUtf8.Count width height scale
+
+/// Host-only fast encoder for op 2 (tick frame): exact 41-byte request without MemoryStream.
+let private encodeTickRequest (width: float) (height: float) (scale: float) (scrollX: float) (scrollY: float) : byte[] =
+    if not BitConverter.IsLittleEndian then
+        encodeRequest (fun w ->
+            w.Byte 2
+            Browser.VmWire.writeFloat w width
+            Browser.VmWire.writeFloat w height
+            Browser.VmWire.writeFloat w scale
+            Browser.VmWire.writeFloat w scrollX
+            Browser.VmWire.writeFloat w scrollY)
+    else
+        let buf = GC.AllocateUninitializedArray<byte>(41)
+        let span = buf.AsSpan()
+        span.[0] <- 2uy
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(1, 8), width)
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(9, 8), height)
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(17, 8), scale)
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(25, 8), scrollX)
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(33, 8), scrollY)
+        buf
+
 /// The caller supplies a fresh renderer world. The build step exercises the same
 /// operation after capture, before the staged image is published.
 let private runStaticOracle thunk html css width height =
@@ -283,7 +357,7 @@ let private readEnvelopeSlice (bytes: byte[]) (offset: int) (length: int) (readS
 let private readEnvelope (bytes: byte[]) (readSuccess: Browser.VmWire.Reader -> 'T) : Result<'T, bool * string> =
     readEnvelopeSlice bytes 0 bytes.Length readSuccess
 
-let private decodeFrameSliceWithCache (scrollX: float) (scrollY: float) (previousOps: Browser.DrawOp.DrawOp list) (bytes: byte[]) (offset: int) (length: int) (resolveImage: int -> obj) : Frame =
+let internal decodeFrameSliceWithCache (scrollX: float) (scrollY: float) (previousOps: Browser.DrawOp.DrawOp list) (bytes: byte[]) (offset: int) (length: int) (resolveImage: int -> obj) : Frame =
     let mutable r = Browser.VmWire.SliceReader(bytes, offset, length)
     let frame =
         match r.ReadByte() with
@@ -635,13 +709,11 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     static member private ReadEnvelope(_owner: Document, bytes: byte[], readSuccess: Browser.VmWire.Reader -> 'T) =
         readEnvelope bytes readSuccess
 
-    member private _.Initialize(html: string, navigationType: int) : Result<unit, string> =
-        let width, height, scale = viewport
+    member private _.InitializeWithRequest(request: byte[], navigationType: int) : Result<unit, string> =
         Document.Activate this
         let response =
             try
                 App.BrowserDomBridge.withExecutionClockCap 0L (fun () ->
-                    let request = encodeOpenDocumentRequest url html width height scale
                     let chain = Document.CallRawChain(this, request)
                     let seg =
                         try
@@ -681,6 +753,11 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             this.Dispose()
             failwithf "VM document open failed: %s" why
 
+    member private _.Initialize(html: string, navigationType: int) : Result<unit, string> =
+        let width, height, scale = viewport
+        let request = encodeOpenDocumentRequest url html width height scale
+        this.InitializeWithRequest(request, navigationType)
+
     static member TryCreate(url: string, html: string, width: float, height: float, scale: float,
                             ?inputs: App.EngineVmInputs.ReplayInputs,
                             ?nativeServices: App.EngineNativeProtocol.Services, ?navigationType: int) : Result<Document, string> =
@@ -691,6 +768,36 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             refreshReplayDateAnchor ()
             let owner = Document(url, width, height, scale, inputs, nativeServices)
             match owner.Initialize(html, defaultArg navigationType 0) with
+            | Ok () -> Ok owner
+            | Error why -> Error why
+
+    static member TryCreateFromEncoded(url: string, htmlBytes: byte[], htmlOffset: int, htmlEncoding: byte, htmlByteLen: int,
+                                       width: float, height: float, scale: float,
+                                       ?inputs: App.EngineVmInputs.ReplayInputs,
+                                       ?nativeServices: App.EngineNativeProtocol.Services, ?navigationType: int) : Result<Document, string> =
+        match unavailable with
+        | Some reason -> Error reason
+        | None ->
+            Document.EnsureEntry() |> ignore
+            refreshReplayDateAnchor ()
+            let owner = Document(url, width, height, scale, inputs, nativeServices)
+            let request = encodeOpenDocumentRequestFromBytes url htmlBytes htmlOffset htmlEncoding htmlByteLen width height scale
+            match owner.InitializeWithRequest(request, defaultArg navigationType 0) with
+            | Ok () -> Ok owner
+            | Error why -> Error why
+
+    static member TryCreateFromUtf8(url: string, htmlUtf8: ArraySegment<byte>,
+                                    width: float, height: float, scale: float,
+                                    ?inputs: App.EngineVmInputs.ReplayInputs,
+                                    ?nativeServices: App.EngineNativeProtocol.Services, ?navigationType: int) : Result<Document, string> =
+        match unavailable with
+        | Some reason -> Error reason
+        | None ->
+            Document.EnsureEntry() |> ignore
+            refreshReplayDateAnchor ()
+            let owner = Document(url, width, height, scale, inputs, nativeServices)
+            let request = encodeOpenDocumentRequestUtf8 url htmlUtf8 width height scale
+            match owner.InitializeWithRequest(request, defaultArg navigationType 0) with
             | Ok () -> Ok owner
             | Error why -> Error why
 
@@ -748,25 +855,44 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         Document.Activate this
         App.BrowserDomBridge.nextTimerDueInMs()
 
+    /// Runs a tick and passes the response chain's raw segments to `consume` before releasing
+    /// the chain, avoiding flattening multi-segment chains into a temporary contiguous array.
+    member _.TickWithSegments(width: float, height: float, scale: float, scrollX: float, scrollY: float, consume: ArraySegment<byte>[] -> int -> 'T) : 'T =
+        viewport <- width, height, scale
+        Document.Activate this
+        let request = encodeTickRequest width height scale scrollX scrollY
+        let chain = Document.CallRawChain(this, request)
+        try
+            match Browser.SharedMemory.withImmutableBufferChainSegments chain consume with
+            | Some result ->
+                App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmChainRead
+                result
+            | None -> failwithf "VM document response chain %d disappeared" chain
+        finally
+            Browser.SharedMemory.releaseImmutableBufferChain chain |> ignore
+
     member _.TickBytes(width: float, height: float, scale: float, scrollX: float, scrollY: float) : byte[] =
         viewport <- width, height, scale
         Document.Activate this
-        Document.Call(this, fun w ->
-            w.Byte 2
-            for value in [ width; height; scale; scrollX; scrollY ] do
-                Browser.VmWire.writeFloat w value)
+        let request = encodeTickRequest width height scale scrollX scrollY
+        let chain = Document.CallRawChain(this, request)
+        try
+            match Browser.SharedMemory.readImmutableBufferChainSegment chain with
+            | Some seg ->
+                App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmChainRead
+                if seg.Offset = 0 && seg.Count = seg.Array.Length then seg.Array
+                else
+                    let copy = Array.zeroCreate<byte> seg.Count
+                    Buffer.BlockCopy(seg.Array, seg.Offset, copy, 0, seg.Count)
+                    copy
+            | None -> failwithf "VM document response chain %d disappeared" chain
+        finally
+            Browser.SharedMemory.releaseImmutableBufferChain chain |> ignore
 
     member _.Tick(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Frame =
         viewport <- width, height, scale
         Document.Activate this
-        let request =
-            encodeRequest (fun w ->
-                w.Byte 2
-                Browser.VmWire.writeFloat w width
-                Browser.VmWire.writeFloat w height
-                Browser.VmWire.writeFloat w scale
-                Browser.VmWire.writeFloat w scrollX
-                Browser.VmWire.writeFloat w scrollY)
+        let request = encodeTickRequest width height scale scrollX scrollY
         let chain = Document.CallRawChain(this, request)
         let seg =
             try

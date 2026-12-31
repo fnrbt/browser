@@ -50,14 +50,14 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
             queue.Enqueue value
             if queue.Count > 128 then queue.Dequeue() |> ignore
     let pageConsoleTrace = Environment.GetEnvironmentVariable "BROWSER_PAGE_CONSOLE" = "1"
-    let appendDiagnostics (snapshot: P.Snapshot) =
+    let appendDiagnostics (snapshot: P.SnapshotSlice) =
         let lines = App.EngineVm.presentConsoleLines pageConsoleTrace snapshot.Console
         appendBounded console lines
         appendBounded network snapshot.Network
         appendBounded pendingConsole lines
         appendBounded pendingNetwork snapshot.Network
-    let apply allowClosing (bytes: byte[]) =
-        let snapshot = P.decode bytes P.readSnapshot
+    let apply allowClosing (bytes: byte[]) : ArraySegment<byte> =
+        let snapshot = P.decode bytes P.readSnapshotSlice
         lastTiming <- snapshot.Timing
         lock gate (fun () ->
             if Volatile.Read(&released) <> 0 || (not allowClosing && Volatile.Read(&closed) <> 0) then
@@ -89,8 +89,8 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         finally
             Volatile.Write(&busy, 0)
     }
-    let unitResult (bytes: byte[]) =
-        if bytes.Length <> 0 then invalidOp "Unexpected document operation result"
+    let unitResult (bytes: ArraySegment<byte>) =
+        if bytes.Count <> 0 then invalidOp "Unexpected document operation result"
     do
         worker.Completion.ContinueWith(Action<Task<Result<unit,string>>>(fun _ ->
             if Volatile.Read(&closed) = 0 then release ()), TaskScheduler.Default) |> ignore
@@ -100,13 +100,13 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
             w.Byte 2
             for value in [ width; height; scale; scrollX; scrollY ] do W.writeFloat w value)
         return! call request (fun result ->
-            let frame = App.EngineVm.decodeFrameWithCache scrollX scrollY lastOps result broker.ResolveImage
+            let frame = App.EngineVm.decodeFrameSliceWithCache scrollX scrollY lastOps result.Array result.Offset result.Count broker.ResolveImage
             lastOps <- frame.Ops
             lock gate (fun () -> finiteAnimRemainingMs <- frame.FiniteAnimationRemainingMs)
             frame)
     }
     member _.InputAsync(input: W.InputEvent) : Task<W.InputResult> = task {
-        return! call (P.encode (fun w -> w.Byte 4; W.writeInputEvent w input)) (fun result -> P.decode result W.readInputResult)
+        return! call (P.encode (fun w -> w.Byte 4; W.writeInputEvent w input)) (fun result -> P.decodeSlice result.Array result.Offset result.Count W.readInputResult)
     }
     /// An input and, when it changed layout or paint, the frame at this view, in one call.
     member _.InputFrameAsync(input: W.InputEvent, width: float, height: float, scale: float,
@@ -116,17 +116,17 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
             W.writeInputEvent w input
             for value in [ width; height; scale; scrollX; scrollY ] do W.writeFloat w value)
         return! call request (fun result ->
-            P.decode result (fun r ->
-                let response = W.readInputResult r
-                let frame = if W.readBool r then Some (P.readBytes r) else None
-                response, frame)
-            |> fun (response, frame) ->
-                response,
-                frame |> Option.map (fun bytes ->
-                    let decoded = App.EngineVm.decodeFrameWithCache scrollX scrollY lastOps bytes broker.ResolveImage
-                    lastOps <- decoded.Ops
-                    lock gate (fun () -> finiteAnimRemainingMs <- decoded.FiniteAnimationRemainingMs)
-                    decoded))
+            let response, frameSeg =
+                P.decodeSlice result.Array result.Offset result.Count (fun r ->
+                    let response = W.readInputResult r
+                    let frame = if W.readBool r then Some (P.readByteSlice r) else None
+                    response, frame)
+            response,
+            frameSeg |> Option.map (fun seg ->
+                let decoded = App.EngineVm.decodeFrameSliceWithCache scrollX scrollY lastOps seg.Array seg.Offset seg.Count broker.ResolveImage
+                lastOps <- decoded.Ops
+                lock gate (fun () -> finiteAnimRemainingMs <- decoded.FiniteAnimationRemainingMs)
+                decoded))
     }
     /// A turn and the frame at this view after it, in one call.
     member _.PumpFrameAsync(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Task<App.EngineVm.Frame> = task {
@@ -134,7 +134,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
             w.Byte 11
             for value in [ width; height; scale; scrollX; scrollY ] do W.writeFloat w value)
         return! call request (fun result ->
-            let frame = App.EngineVm.decodeFrameWithCache scrollX scrollY lastOps result broker.ResolveImage
+            let frame = App.EngineVm.decodeFrameSliceWithCache scrollX scrollY lastOps result.Array result.Offset result.Count broker.ResolveImage
             lastOps <- frame.Ops
             lock gate (fun () -> finiteAnimRemainingMs <- frame.FiniteAnimationRemainingMs)
             frame)
@@ -151,7 +151,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     } :> Task)
     /// The string completion value of `source` run in the page ("" when it is no string).
     member _.EvaluateStringAsync(source: string) : Task<string> = task {
-        return! call (P.encode (fun w -> w.Byte 12; W.writeString w source)) (fun result -> P.decode result W.readString)
+        return! call (P.encode (fun w -> w.Byte 12; W.writeString w source)) (fun result -> P.decodeSlice result.Array result.Offset result.Count W.readString)
     }
     member _.AdvanceClockAsync(timeMs: int64) : Task = (task {
         do! call (P.encode (fun w -> w.Byte 7; P.writeInt64 w timeMs)) unitResult
@@ -160,7 +160,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         do! call [| 8uy |] unitResult
     } :> Task)
     member _.RuntimeDiagnosticsAsync() : Task<string list> = task {
-        return! call [| 9uy |] (fun result -> P.decode result P.readStrings)
+        return! call [| 9uy |] (fun result -> P.decodeSlice result.Array result.Offset result.Count P.readStrings)
     }
     member _.TakeWindowCommands() = lock gate (fun () ->
         let result = commands |> Seq.toList
@@ -202,6 +202,87 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         Session.StartInTabAsync(None, url, html, width, height, scale, ?inputs = inputs,
                                 ?longWasmTest = longWasmTest, ?coldWasm = coldWasm, ?navigationType = navigationType)
 
+    /// Returns true when `s` contains an unpaired UTF-16 surrogate code unit.
+    /// When false, UTF-8 round-trips `s` bit-identically.
+    static member private HasLoneSurrogate (s: string) : bool =
+        if String.IsNullOrEmpty s then false
+        else
+            let mutable i = 0
+            let len = s.Length
+            let mutable bad = false
+            while not bad && i < len do
+                let u = int s.[i]
+                if u >= 0xD800 && u <= 0xDFFF then
+                    if u <= 0xDBFF && i + 1 < len then
+                        let low = int s.[i + 1]
+                        if low >= 0xDC00 && low <= 0xDFFF then i <- i + 2
+                        else bad <- true
+                    else bad <- true
+                else i <- i + 1
+            bad
+
+    static member private EncodeOpenEncoded
+        (url: string) (html: string) (width: float) (height: float) (scale: float)
+        (navigationType: int) (clockMs: int64 option) (longWasmTest: bool) (coldWasm: (string * string) option) : byte[] =
+        let urlBytes = url.Length * 2
+        let htmlIsUtf8 = not (Session.HasLoneSurrogate html)
+        let htmlEnc = if htmlIsUtf8 then 1uy else 0uy
+        let htmlByteLen =
+            if htmlIsUtf8 then Text.Encoding.UTF8.GetByteCount(html)
+            else html.Length * 2
+        let coldExtra =
+            if not longWasmTest then 0
+            else
+                match coldWasm with
+                | None -> 1
+                | Some (p, d) -> 1 + 4 + p.Length * 2 + 4 + d.Length * 2
+        let total =
+            1 + 4 + urlBytes + 1 + 4 + htmlByteLen + 24 + 1
+            + (if clockMs.IsSome then 9 else 1) + 1 + coldExtra
+        if total > App.EngineProcessTransport.MaxPayloadBytes then
+            invalidOp "Wire payload exceeds limit"
+        let buf = GC.AllocateUninitializedArray<byte>(total)
+        let span = buf.AsSpan()
+        let mutable pos = 0
+        span.[pos] <- P.OpOpenEncoded; pos <- pos + 1
+        let writeUtf16 (s: string) =
+            let sp = buf.AsSpan()
+            Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(sp.Slice(pos, 4), s.Length)
+            pos <- pos + 4
+            let n = s.Length * 2
+            if n > 0 then
+                Runtime.InteropServices.MemoryMarshal.AsBytes(s.AsSpan()).CopyTo(sp.Slice(pos, n))
+                pos <- pos + n
+        writeUtf16 url
+        buf.[pos] <- htmlEnc; pos <- pos + 1
+        Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(buf.AsSpan(pos, 4), htmlByteLen)
+        pos <- pos + 4
+        if htmlByteLen > 0 then
+            if htmlIsUtf8 then
+                let written = Text.Encoding.UTF8.GetBytes(html.AsSpan(), buf.AsSpan(pos, htmlByteLen))
+                if written <> htmlByteLen then invalidOp "UTF-8 encode length mismatch"
+            else
+                Runtime.InteropServices.MemoryMarshal.AsBytes(html.AsSpan()).CopyTo(buf.AsSpan(pos, htmlByteLen))
+            pos <- pos + htmlByteLen
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(buf.AsSpan(pos, 8), width); pos <- pos + 8
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(buf.AsSpan(pos, 8), height); pos <- pos + 8
+        Buffers.Binary.BinaryPrimitives.WriteDoubleLittleEndian(buf.AsSpan(pos, 8), scale); pos <- pos + 8
+        buf.[pos] <- byte navigationType; pos <- pos + 1
+        match clockMs with
+        | None -> buf.[pos] <- 0uy; pos <- pos + 1
+        | Some ms ->
+            buf.[pos] <- 1uy; pos <- pos + 1
+            Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(buf.AsSpan(pos, 8), ms); pos <- pos + 8
+        buf.[pos] <- (if longWasmTest then 1uy else 0uy); pos <- pos + 1
+        if longWasmTest then
+            match coldWasm with
+            | None -> buf.[pos] <- 0uy; pos <- pos + 1
+            | Some (p, d) ->
+                buf.[pos] <- 1uy; pos <- pos + 1
+                writeUtf16 p
+                writeUtf16 d
+        buf
+
     static member StartInTabAsync(sessionStorage: App.IndexedDbHost.SessionStorage option,
                                   url: string, html: string, width: float, height: float, scale: float,
                                   ?inputs: App.EngineVmInputs.ReplayInputs, ?longWasmTest: bool,
@@ -242,29 +323,35 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
             let session = new Session(worker, broker, available)
             brokerOwned <- false
             try
-                let request = P.encode (fun w ->
-                    w.Byte 1
-                    W.writeString w url
-                    W.writeString w html
-                    W.writeFloat w width
-                    W.writeFloat w height
-                    W.writeFloat w scale
-                    w.Byte (defaultArg navigationType 0)
-                    match inputs with
-                    | None -> W.writeBool w false
-                    | Some clock -> W.writeBool w true; P.writeInt64 w clock.NowMs
-                    W.writeBool w longWasmTest
-                    if longWasmTest then
-                        W.writeBool w coldWasm.IsSome
-                        match coldWasm with
-                        | Some (path, digest) -> W.writeString w path; W.writeString w digest
-                        | None -> ())
+                let navType = defaultArg navigationType 0
+                let request =
+                    if BitConverter.IsLittleEndian then
+                        let clockMs = inputs |> Option.map (fun c -> c.NowMs)
+                        Session.EncodeOpenEncoded url html width height scale navType clockMs longWasmTest coldWasm
+                    else
+                        P.encode (fun w ->
+                            w.Byte 1
+                            W.writeString w url
+                            W.writeString w html
+                            W.writeFloat w width
+                            W.writeFloat w height
+                            W.writeFloat w scale
+                            w.Byte navType
+                            match inputs with
+                            | None -> W.writeBool w false
+                            | Some clock -> W.writeBool w true; P.writeInt64 w clock.NowMs
+                            W.writeBool w longWasmTest
+                            if longWasmTest then
+                                W.writeBool w coldWasm.IsSome
+                                match coldWasm with
+                                | Some (path, digest) -> W.writeString w path; W.writeString w digest
+                                | None -> ())
                 let! response = worker.CallAsync(request, CancellationToken.None)
                 let call = worker.LastCall
-                let snapshot = P.decode response P.readSnapshot
+                let snapshot = P.decode response P.readSnapshotSlice
                 let decoded = App.EngineAttribution.now ()
                 attribute call snapshot.Timing decoded decoded
-                if snapshot.Result.Length <> 0 then invalidOp "Unexpected document open result"
+                if snapshot.Result.Count <> 0 then invalidOp "Unexpected document open result"
                 session.ApplyOpen(snapshot)
                 if longWasmTest then
                     eprintfn "[engine-vm] supervised Wasm test budget active (worker %d)" worker.ProcessId
@@ -288,7 +375,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
             if brokerOwned then (broker :> IDisposable).Dispose()
             return raise ex
     }
-    member private _.ApplyOpen(snapshot: P.Snapshot) =
+    member private _.ApplyOpen(snapshot: P.SnapshotSlice) =
         lock gate (fun () ->
             if Volatile.Read(&closed) <> 0 then raise (ObjectDisposedException("EngineDocumentSession"))
             for command in snapshot.Commands do commands.Enqueue command

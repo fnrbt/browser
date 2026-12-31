@@ -8,6 +8,16 @@ let ofFramebuffer (fb: Framebuffer) : DrawOp.ImageBitmap = { W = fb.W; H = fb.H;
 
 let framebufferOf (bitmap: DrawOp.ImageBitmap) : Framebuffer = bitmap.Pixels :?> Framebuffer
 
+/// True when the framebuffer is backed by an active native memfd lease.
+let isNative (fb: Framebuffer) : bool = Platform.ImageDecode.isNativeFramebuffer fb
+
+/// Retain a native lease reference for fb while held outside GC-tracked caches (None for managed bitmaps).
+let tryRetainLease (fb: Framebuffer) : System.IDisposable option = Platform.ImageDecode.tryRetainLease fb
+
+/// Release an explicit caller lease reference on fb. Only call when no live DrawImage or frame
+/// can reference fb after this release.
+let tryReleaseLease (fb: Framebuffer) : bool = Platform.ImageDecode.tryReleaseFramebuffer fb
+
 let private framesOf (frames: System.Collections.Generic.Dictionary<int, Framebuffer> option) =
     match frames with
     | Some fbs -> [ for KeyValue(node, fb) in fbs -> node, ofFramebuffer fb ]

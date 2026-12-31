@@ -690,6 +690,29 @@ let immutableBufferChainSegments (id: int) : ArraySegment<byte> list option =
     | Some (segments, _) -> Some (segments |> Array.toList)
     | None -> None
 
+/// Returns the cached segment array without allocating a list or flattening multi-segment chains.
+/// Callers must not mutate the returned array or its backing segment bytes.
+let immutableBufferChainSegmentArray (id: int) : ArraySegment<byte>[] option =
+    match immutableBufferChainSegmentIndex id with
+    | Some (segments, _) -> Some segments
+    | None -> None
+
+/// Invokes `consume` with each segment in order, avoiding flattening multi-segment chains.
+let iterImmutableBufferChainSegments (id: int) (consume: ArraySegment<byte> -> unit) : bool =
+    match immutableBufferChainSegmentIndex id with
+    | Some (segments, _) ->
+        for i in 0 .. segments.Length - 1 do
+            let seg = segments.[i]
+            if seg.Count > 0 then consume seg
+        true
+    | None -> false
+
+/// Invokes `consume segments totalLength` without flattening multi-segment chains.
+let withImmutableBufferChainSegments (id: int) (consume: ArraySegment<byte>[] -> int -> 'T) : 'T option =
+    match immutableBufferChains.TryGetValue(id), immutableBufferChainSegmentIndex id with
+    | (true, entry), Some (segments, _) -> Some (consume segments entry.Length)
+    | _ -> None
+
 /// The buffer chain the engine's VM dispatcher reads its input from (engine/vm/VmEntry.fs):
 /// a fixed id, outside the range chain ids are allocated from (they count up from 1), that the
 /// host replaces before each call. It crosses into the VM as a small integer (28 bits).
@@ -724,8 +747,23 @@ let setEngineInputOwned (bytes: byte[]) : unit =
                 SegmentPrefixCache = None
             }
 
+/// Replaces the engine's input chain with a slice of `bytes`, taking ownership without copying.
+let setEngineInputOwnedSlice (bytes: byte[]) (offset: int) (length: int) : unit =
+    releaseImmutableBufferChain EngineInputChainId |> ignore
+    if length > 0 then
+        let segment = createOwnedImmutableBufferSlice bytes offset length
+        immutableBufferChains.[EngineInputChainId] <-
+            {
+                Node = SegmentList [| segment |]
+                Length = length
+                RefCount = 1
+                SegmentCache = None
+                SegmentPrefixCache = None
+            }
+
 /// Returns the chain's bytes as a single ArraySegment without copying when the chain has
 /// one segment; otherwise materializes a single contiguous array first.
+/// Prefer `immutableBufferChainSegmentArray` / `iterImmutableBufferChainSegments` for segment-aware sinks.
 let readImmutableBufferChainSegment (id: int) : ArraySegment<byte> option =
     match immutableBufferChains.TryGetValue(id), immutableBufferChainSegmentIndex id with
     | (true, entry), Some (segments, _) ->

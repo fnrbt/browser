@@ -15,6 +15,14 @@ open System.Runtime.InteropServices
 [<Literal>]
 let StaticOracleRequest = 0
 
+/// B5: open document with explicit HTML encoding (1uy = UTF-8, 0uy = raw UTF-16LE).
+[<Literal>]
+let OpOpenEncoded = 14uy
+
+/// B8b (reserved): warm reset of a document world.
+[<Literal>]
+let OpReset = 15uy
+
 /// Max specs per system-font query. Larger pending sets are sent in order in chunks.
 let maxFontMatchBatch = 64
 
@@ -102,6 +110,7 @@ let writeBytesDirect (writer: Writer) (bytes: byte[]) =
 type Reader = { Byte: unit -> int; Remaining: unit -> int; ReadBytes: int -> byte[]; ReadString: int -> string }
 
 /// Decode `count` UTF-16LE code units directly from `bytes.[offset .. offset + count * 2 - 1]`.
+/// Preserves lone surrogates verbatim (never uses Encoding.Unicode.GetString).
 let readUtf16FromBytes (bytes: byte[]) (offset: int) (count: int) : string =
     if count = 0 then ""
     else
@@ -112,6 +121,27 @@ let readUtf16FromBytes (bytes: byte[]) (offset: int) (count: int) : string =
             units.[i] <- char (int bytes.[idx] ||| (int bytes.[idx + 1] <<< 8))
             i <- i + 1
         System.String(units)
+
+#if !RBT
+/// Returns true when `s` contains an unpaired UTF-16 surrogate code unit.
+/// When false, UTF-8 round-trips `s` bit-identically.
+let hasLoneSurrogate (s: string) : bool =
+    if System.String.IsNullOrEmpty s then false
+    else
+        let mutable i = 0
+        let len = s.Length
+        let mutable bad = false
+        while not bad && i < len do
+            let u = int s.[i]
+            if u >= 0xD800 && u <= 0xDFFF then
+                if u <= 0xDBFF && i + 1 < len then
+                    let low = int s.[i + 1]
+                    if low >= 0xDC00 && low <= 0xDFFF then i <- i + 2
+                    else bad <- true
+                else bad <- true
+            else i <- i + 1
+        bad
+#endif
 
 let readBytes (reader: Reader) count =
     if count < 0 || count > reader.Remaining () then failwith "Truncated wire message"

@@ -3,6 +3,7 @@
 module Browser.HttpFetch
 
 open System
+open System.Buffers
 open System.Globalization
 open System.IO
 open System.Text
@@ -801,6 +802,100 @@ let private readResponseSegmentsBounded (url: string) (maxBytes: int64) (resp: F
     | Ok segs -> segs
     | Error err -> raiseFetchError url err
 
+/// Ref-counted lease over `ArrayPool<byte>.Shared` slabs. Returning the last ref
+/// returns every pooled slab to the pool. Unpooled segments wrapped via `FromSegments`
+/// carry an empty rented list so `Dispose()` is a safe no-op.
+[<Sealed>]
+type SegmentLease internal (segments: ArraySegment<byte> list, rented: byte[] list) =
+    let mutable refCount = 1
+    let mutable totalBytes = -1L
+
+    member _.Segments : ArraySegment<byte> list = segments
+    member _.TotalBytes : int64 =
+        if totalBytes < 0L then
+            let mutable sum = 0L
+            for s in segments do sum <- sum + int64 s.Count
+            totalBytes <- sum
+        totalBytes
+
+    member _.AddRef() : bool =
+        let rec spin () =
+            let cur = Volatile.Read(&refCount)
+            if cur <= 0 then false
+            elif Interlocked.CompareExchange(&refCount, cur + 1, cur) = cur then true
+            else spin ()
+        spin ()
+
+    member _.Release() : unit =
+        if Interlocked.Decrement(&refCount) = 0 && not (List.isEmpty rented) then
+            let pool = ArrayPool<byte>.Shared
+            for arr in rented do
+                if not (isNull arr) && arr.Length > 0 then pool.Return(arr)
+
+    interface IDisposable with
+        member this.Dispose() = this.Release()
+
+    static member Empty : SegmentLease = SegmentLease([], [])
+    static member FromSegments(segments: ArraySegment<byte> list) : SegmentLease = SegmentLease(segments, [])
+
+let private readStreamSegmentsPooled (url: string) (maxBytes: int64) (stream: Stream) (cancellationToken: CancellationToken) : SegmentLease =
+    let pool = ArrayPool<byte>.Shared
+    let segments = ResizeArray<ArraySegment<byte>>()
+    let rented = ResizeArray<byte[]>()
+    let bufferSize = 64 * 1024
+    let mutable total = 0L
+    let mutable doneReading = false
+    try
+        while not doneReading do
+            cancellationToken.ThrowIfCancellationRequested()
+            let requestSize =
+                if stream.CanSeek then
+                    let remaining = stream.Length - stream.Position
+                    if remaining <= 0L then 0
+                    elif remaining < int64 bufferSize then int remaining
+                    else bufferSize
+                else bufferSize
+            if requestSize = 0 then
+                doneReading <- true
+            else
+                let buffer = pool.Rent(requestSize)
+                let toRead = min requestSize buffer.Length
+                let read =
+                    try
+                        if cancellationToken.CanBeCanceled then
+                            // A ValueTask must not be waited on before it completes: through a Task.
+                            stream.ReadAsync(buffer.AsMemory(0, toRead), cancellationToken).AsTask().GetAwaiter().GetResult()
+                        else stream.Read(buffer, 0, toRead)
+                    with _ ->
+                        pool.Return(buffer)
+                        reraise()
+                if read <= 0 then
+                    pool.Return(buffer)
+                    doneReading <- true
+                else
+                    total <- total + int64 read
+                    try ensureWithinBound url maxBytes total
+                    with _ ->
+                        pool.Return(buffer)
+                        reraise()
+                    rented.Add(buffer)
+                    segments.Add(ArraySegment<byte>(buffer, 0, read))
+        cancellationToken.ThrowIfCancellationRequested()
+        new SegmentLease(Seq.toList segments, Seq.toList rented)
+    with _ ->
+        for arr in rented do
+            if not (isNull arr) && arr.Length > 0 then pool.Return(arr)
+        reraise()
+
+let private readFileSegmentsPooled (url: string) (maxBytes: int64) path (cancellationToken: CancellationToken) : SegmentLease =
+    cancellationToken.ThrowIfCancellationRequested()
+    use stream =
+        if cancellationToken.CanBeCanceled then
+            new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.Asynchronous)
+        else File.OpenRead(path)
+    if maxBytes < unbounded then ensureWithinBound url maxBytes stream.Length
+    readStreamSegmentsPooled url maxBytes stream cancellationToken
+
 let private readStreamSegmentsBounded (url: string) (maxBytes: int64) (stream: Stream) (cancellationToken: CancellationToken) : ArraySegment<byte> list =
     let segments = ResizeArray<ArraySegment<byte>>()
     let bufferSize = 64 * 1024
@@ -808,18 +903,28 @@ let private readStreamSegmentsBounded (url: string) (maxBytes: int64) (stream: S
     let mutable doneReading = false
     while not doneReading do
         cancellationToken.ThrowIfCancellationRequested()
-        let buffer = Array.zeroCreate<byte> bufferSize
-        let read =
-            if cancellationToken.CanBeCanceled then
-                // A ValueTask must not be waited on before it completes: through a Task.
-                stream.ReadAsync(buffer.AsMemory(), cancellationToken).AsTask().GetAwaiter().GetResult()
-            else stream.Read(buffer, 0, buffer.Length)
-        if read <= 0 then
+        let requestSize =
+            if stream.CanSeek then
+                let remaining = stream.Length - stream.Position
+                if remaining <= 0L then 0
+                elif remaining < int64 bufferSize then int remaining
+                else bufferSize
+            else bufferSize
+        if requestSize = 0 then
             doneReading <- true
         else
-            total <- total + int64 read
-            ensureWithinBound url maxBytes total
-            segments.Add(ArraySegment<byte>(buffer, 0, read))
+            let buffer = GC.AllocateUninitializedArray<byte>(requestSize)
+            let read =
+                if cancellationToken.CanBeCanceled then
+                    // A ValueTask must not be waited on before it completes: through a Task.
+                    stream.ReadAsync(buffer.AsMemory(), cancellationToken).AsTask().GetAwaiter().GetResult()
+                else stream.Read(buffer, 0, buffer.Length)
+            if read <= 0 then
+                doneReading <- true
+            else
+                total <- total + int64 read
+                ensureWithinBound url maxBytes total
+                segments.Add(ArraySegment<byte>(buffer, 0, read))
     cancellationToken.ThrowIfCancellationRequested()
     segments |> Seq.toList
 
@@ -987,6 +1092,20 @@ let private readRequestCacheHashes (url: string) (httpMethod: string) (headers: 
 let private tryReadCachedBytesFromHashes (hashes: string list) (url: string) (allowStale: bool) =
     hashes |> List.tryPick (fun hash ->
         (tryReadCachedBytesAsync hash url allowStale CancellationToken.None).GetAwaiter().GetResult())
+
+let private tryReadCachedSegmentsPooledBounded (maxBytes: int64) (hash: string) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) : (int * SegmentLease * string option) option =
+    match readMetaWithCancellation hash cancellationToken with
+    | Some entry when File.Exists(dataPath hash) && (allowStale || isFresh entry) ->
+        cancellationToken.ThrowIfCancellationRequested()
+        ensureFileWithinBound url maxBytes (dataPath hash)
+        touchAccess hash entry
+        contentTypeCache.[url] <- entry.ContentType
+        traceCache (if allowStale && not (isFresh entry) then "stale-hit" else "hit") url
+        Some (entry.StatusCode, readFileSegmentsPooled url maxBytes (dataPath hash) cancellationToken, entry.ContentType)
+    | _ -> None
+
+let private tryReadCachedSegmentsFromHashesPooled (maxBytes: int64) (hashes: string list) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) =
+    hashes |> List.tryPick (fun hash -> tryReadCachedSegmentsPooledBounded maxBytes hash url allowStale cancellationToken)
 
 let private tryReadCachedSegmentsFromHashes (maxBytes: int64) (hashes: string list) (url: string) (allowStale: bool) (cancellationToken: CancellationToken) =
     hashes |> List.tryPick (fun hash -> tryReadCachedSegmentsBounded maxBytes hash url allowStale cancellationToken)
@@ -1192,6 +1311,22 @@ let private tryReplayHttpTraceBytesBoundedAsync (maxBytes: int64) (request: Http
 
 let private tryReplayHttpTraceBytesAsync (request: HttpTraceRequest option) (cancellationToken: CancellationToken) =
     tryReplayHttpTraceBytesBoundedAsync unbounded request cancellationToken
+
+let private tryReplayHttpTraceSegmentsPooled (maxBytes: int64) (request: HttpTraceRequest option) (cancellationToken: CancellationToken) =
+    cancellationToken.ThrowIfCancellationRequested()
+    match request with
+    | Some request when httpTraceReplayEnabled() ->
+        match readHttpTraceEntryWithFallback request cancellationToken with
+        | Some (servedRequest, entry) ->
+            ensureFileWithinBound request.Url maxBytes entry.DataPath
+            contentTypeCache.[request.Url] <- entry.ContentType
+            httpTraceLog (if servedRequest.Occurrence = request.Occurrence then "replay" else "replay-fallback") servedRequest
+            Some (entry.StatusCode, readFileSegmentsPooled request.Url maxBytes entry.DataPath cancellationToken, entry.ContentType, entry.EffectiveUrl)
+        | _ ->
+            match syntheticHttpTraceBytes request with
+            | Some (status, bytes, contentType) -> Some (status, SegmentLease.FromSegments [ ArraySegment<byte>(bytes) ], contentType, Some request.Url)
+            | None -> invalidOp (sprintf "HTTP trace miss in BROWSER_HTTP_TRACE_MODE=replay for #%d %s" request.Occurrence request.Url)
+    | _ -> None
 
 let private tryReplayHttpTraceSegments (maxBytes: int64) (request: HttpTraceRequest option) (cancellationToken: CancellationToken) =
     cancellationToken.ThrowIfCancellationRequested()
@@ -1615,6 +1750,92 @@ let private traceFailure (headers: (string * string) list) (body: RequestBody op
     | None -> ()
     let response = segments |> Seq.collect (fun part -> part :> seq<byte>) |> Seq.toArray
     eprintfn "[net]   < body: %s" (clip (Encoding.UTF8.GetString response))
+
+let private fetchResponseSegmentsPooledWithRequestBodyBounded (maxBytes: int64) (url: string) (httpMethod: string) (headers: (string*string) list) (body: RequestBody option) (cancellationToken: CancellationToken) =
+    cancellationToken.ThrowIfCancellationRequested()
+    match dataUrlToSegments url with
+    | Some (segments, contentType) ->
+        cancellationToken.ThrowIfCancellationRequested()
+        ensureWithinBound url maxBytes (segments |> List.sumBy (fun segment -> int64 segment.Count))
+        contentTypeCache.[url] <- contentType
+        (200, SegmentLease.FromSegments segments, contentType, Some url)
+    | None ->
+        if httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) && List.isEmpty headers && body.IsNone && not (isHttpUrl url) then
+            let path = toLocalPath url
+            (200, readFileSegmentsPooled url maxBytes path cancellationToken, None, Some url)
+        else
+            let traceRequest = beginHttpTraceRequest url httpMethod
+            let finish status (lease: SegmentLease) contentType effectiveUrl =
+                try
+                    cancellationToken.ThrowIfCancellationRequested()
+                    if httpTraceRecordEnabled() && traceRequest.IsSome then
+                        writeHttpTraceBytes traceRequest status (segmentsToBytes lease.Segments) contentType effectiveUrl
+                    cancellationToken.ThrowIfCancellationRequested()
+                    (status, lease, contentType, effectiveUrl)
+                with _ ->
+                    lease.Release()
+                    reraise()
+            match tryReplayHttpTraceSegmentsPooled maxBytes traceRequest cancellationToken with
+            | Some (status, lease, contentType, effectiveUrl) ->
+                finish status lease contentType effectiveUrl
+            | None ->
+                cancellationToken.ThrowIfCancellationRequested()
+                let forcedCacheHashes =
+                    if canUseForcedRequestCache url then requestCacheHashes url httpMethod headers body
+                    else []
+                let readHashes =
+                    if canUseForcedRequestCache url then readRequestCacheHashes url httpMethod headers body
+                    else []
+                cancellationToken.ThrowIfCancellationRequested()
+                match forcedCacheHashes with
+                | _ :: _ ->
+                    ensureCacheDir()
+                    match tryReadCachedSegmentsFromHashesPooled maxBytes readHashes url true cancellationToken with
+                    | Some (status, lease, contentType) -> finish status lease contentType None
+                    | None when cacheOfflineOnly() && isYoutubeStatsUrl url ->
+                        traceCache "synthetic-hit" url
+                        finish 204 SegmentLease.Empty (Some "text/plain") (Some url)
+                    | None when cacheOfflineOnly() -> cacheMissOffline url
+                    | None ->
+                        cancellationToken.ThrowIfCancellationRequested()
+                        let request = createRequestWithBody url httpMethod headers body
+                        use response = (sendRbtAsync request cancellationToken).GetAwaiter().GetResult()
+                        cancellationToken.ThrowIfCancellationRequested()
+                        let effectiveUrl = rememberEffectiveUrl url response
+                        let contentType = responseContentType response
+                        let segments = readResponseSegmentsBounded url maxBytes response cancellationToken
+                        let bytes = segmentsToBytes segments
+                        cancellationToken.ThrowIfCancellationRequested()
+                        let cc = cacheControlForResponse response
+                        let status = response.Status
+                        if status >= 200 && status < 400 then
+                            let entry = cacheEntryFromResponse url status contentType bytes.Length response cc
+                            for cacheHash in forcedCacheHashes do
+                                cancellationToken.ThrowIfCancellationRequested()
+                                writeCachedBytes cacheHash bytes entry cc
+                        finish status (SegmentLease.FromSegments segments) contentType (Some effectiveUrl)
+                | [] ->
+                    cancellationToken.ThrowIfCancellationRequested()
+                    let request = createRequestWithBody url httpMethod headers body
+                    use response = (sendRbtAsync request cancellationToken).GetAwaiter().GetResult()
+                    cancellationToken.ThrowIfCancellationRequested()
+                    let effectiveUrl = rememberEffectiveUrl url response
+                    let contentType = responseContentType response
+                    let segments = readResponseSegmentsBounded url maxBytes response cancellationToken
+                    finish response.Status (SegmentLease.FromSegments segments) contentType (Some effectiveUrl)
+
+/// Zero-copy pooled-slab fetch variant. Caller owns the returned `SegmentLease` and must
+/// call `Dispose()` once the segments have been consumed or copied onto the wire.
+let fetchByteSegmentsPooledWithRequest (baseUrl: string option) (request: HttpRequest) (cancellationToken: CancellationToken) : int * SegmentLease * string option =
+    cancellationToken.ThrowIfCancellationRequested()
+    if String.IsNullOrWhiteSpace request.Url then invalidArg "request" "Invalid HTTP request URL"
+    let url = resolveAbstractRequestUrl baseUrl request.Url
+    let httpMethod = if String.IsNullOrWhiteSpace request.Method then "GET" else request.Method
+    let headers = augmentBrowserFetchHeaders baseUrl url httpMethod request.Headers
+    let status, lease, contentType, _ = fetchResponseSegmentsPooledWithRequestBodyBounded unbounded url httpMethod headers request.Body cancellationToken
+    if traceRequests then eprintfn "[net] %d %s %s" status httpMethod url
+    if traceLevel > 1 && status >= 400 then traceFailure headers request.Body lease.Segments
+    status, lease, contentType
 
 let fetchByteSegmentsWithRequest (baseUrl: string option) (request: HttpRequest) (cancellationToken: CancellationToken) : int * ArraySegment<byte> list * string option =
     cancellationToken.ThrowIfCancellationRequested()

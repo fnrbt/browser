@@ -130,6 +130,7 @@ type private PendingUtf8Buffer = {
     mutable Count: int
     mutable Overflowed: bool
     mutable PendingHighSurrogate: int
+    mutable IsPooled: bool
 }
 
 // Timer records and selection live in the JIT heap. The host retains only a
@@ -498,18 +499,46 @@ let private createFetchBodyChain (segments: System.ArraySegment<byte> list) : in
                 Browser.SharedMemory.releaseImmutableBuffer segmentId |> ignore
             reraise()
 
+let private traceFetchResponseSummaryEnabled =
+    System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_RESPONSE_SUMMARY") = "1"
+
 let private traceFetchResponseSummary (id: int) (status: int) (message: string) (segments: System.ArraySegment<byte> list) (contentType: string option) : unit =
-    if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_RESPONSE_SUMMARY") = "1" then
-        let total = segments |> List.sumBy (fun segment -> segment.Count)
-        let maxBytes = min total (512 * 1024)
-        let bytes = Array.zeroCreate<byte> maxBytes
-        let mutable offset = 0
+    if traceFetchResponseSummaryEnabled then
+        let mutable total = 0
         for segment in segments do
-            if offset < maxBytes && not (isNull segment.Array) && segment.Count > 0 then
-                let count = min segment.Count (maxBytes - offset)
-                System.Buffer.BlockCopy(segment.Array, segment.Offset, bytes, offset, count)
-                offset <- offset + count
-        let text = System.Text.Encoding.UTF8.GetString(bytes, 0, offset)
+            if not (isNull segment.Array) && segment.Count > 0 then
+                total <- total + segment.Count
+        let maxBytes = min total (512 * 1024)
+        let decoder = System.Text.Encoding.UTF8.GetDecoder()
+        let sb = System.Text.StringBuilder(min maxBytes 65536)
+        let charBuf = System.Buffers.ArrayPool<char>.Shared.Rent(min (max 256 maxBytes) 16384)
+        let mutable offset = 0
+        try
+            for segment in segments do
+                if offset < maxBytes && not (isNull segment.Array) && segment.Count > 0 then
+                    let mutable segPos = segment.Offset
+                    let mutable segRem = min segment.Count (maxBytes - offset)
+                    offset <- offset + segRem
+                    while segRem > 0 do
+                        let mutable bytesUsed = 0
+                        let mutable charsUsed = 0
+                        let mutable completed = false
+                        decoder.Convert(segment.Array, segPos, segRem, charBuf, 0, charBuf.Length, false, &bytesUsed, &charsUsed, &completed)
+                        if charsUsed > 0 then sb.Append(charBuf, 0, charsUsed) |> ignore
+                        segPos <- segPos + bytesUsed
+                        segRem <- segRem - bytesUsed
+                        if bytesUsed = 0 && charsUsed = 0 then segRem <- 0
+            let mutable flushDone = false
+            while not flushDone do
+                let mutable bytesUsed = 0
+                let mutable charsUsed = 0
+                let mutable completed = false
+                decoder.Convert(System.Array.Empty<byte>(), 0, 0, charBuf, 0, charBuf.Length, true, &bytesUsed, &charsUsed, &completed)
+                if charsUsed > 0 then sb.Append(charBuf, 0, charsUsed) |> ignore
+                flushDone <- completed || charsUsed = 0
+        finally
+            System.Buffers.ArrayPool<char>.Shared.Return(charBuf)
+        let text = sb.ToString()
         let countKey (key: string) =
             let needle = "\"" + key + "\""
             let mutable count = 0
@@ -671,13 +700,26 @@ let private fetchMessageChainFromPrimitives (id: int) (chainId: int) : int =
                 wakeHostWait()
             1
 
+let private releasePendingUtf8Buffer (pending: PendingUtf8Buffer) : unit =
+    let buf = pending.Buffer
+    if pending.IsPooled && buf.Length > 0 then
+        System.Buffers.ArrayPool<byte>.Shared.Return(buf)
+    pending.Buffer <- [||]
+    pending.IsPooled <- false
+
 let private growPendingUtf8Buffer (pending: PendingUtf8Buffer) (needed: int) : unit =
     let cur = pending.Buffer
-    let target = max 256 (max needed (if cur.Length <= maxPendingHostBufferBytes / 2 then cur.Length * 2 else maxPendingHostBufferBytes))
-    let next = System.GC.AllocateUninitializedArray<byte>(min target maxPendingHostBufferBytes)
+    let doubled =
+        if cur.Length <= maxPendingHostBufferBytes / 2 then cur.Length * 2
+        else maxPendingHostBufferBytes
+    let target = min maxPendingHostBufferBytes (max 256 (max needed doubled))
+    let next = System.Buffers.ArrayPool<byte>.Shared.Rent(target)
     if pending.Count > 0 then
         System.Buffer.BlockCopy(cur, 0, next, 0, pending.Count)
+    if pending.IsPooled && cur.Length > 0 then
+        System.Buffers.ArrayPool<byte>.Shared.Return(cur)
     pending.Buffer <- next
+    pending.IsPooled <- true
 
 let private appendUtf8Scalar (pending: PendingUtf8Buffer) (scalar: int) : unit =
     let needed =
@@ -742,17 +784,17 @@ let private commitUtf8Buffer (pending: PendingUtf8Buffer) : int =
     if pending.PendingHighSurrogate <> 0 then
         pending.PendingHighSurrogate <- 0
         appendUtf8Replacement pending
-    if pending.Overflowed || pending.Count = 0 then 0
+    if pending.Overflowed || pending.Count = 0 then
+        releasePendingUtf8Buffer pending
+        0
     else
         let count = pending.Count
         let buf = pending.Buffer
-        let owned =
-            if buf.Length > 65536 && count * 2 < buf.Length then
-                let trimmed = System.GC.AllocateUninitializedArray<byte>(count)
-                System.Buffer.BlockCopy(buf, 0, trimmed, 0, count)
-                trimmed
-            else buf
-        let segmentId = Browser.SharedMemory.createOwnedImmutableBufferSlice owned 0 count
+        // Transfer slice ownership directly to SharedMemory without a trim BlockCopy.
+        // Do not return `buf` to ArrayPool because SharedMemory retains it until GC.
+        pending.Buffer <- [||]
+        pending.IsPooled <- false
+        let segmentId = Browser.SharedMemory.createOwnedImmutableBufferSlice buf 0 count
         Browser.SharedMemory.createSingleSegmentImmutableBufferChain segmentId
 
 let private bufferBuilderBeginFromPrimitives () : int =
@@ -764,6 +806,7 @@ let private bufferBuilderBeginFromPrimitives () : int =
             Count = 0
             Overflowed = false
             PendingHighSurrogate = 0
+            IsPooled = false
         }
         id
 
@@ -792,7 +835,7 @@ let private bufferBuilderAppendBytesFromPrimitives (id: int) (source: nativeint)
     match pendingHostBufferBuilders.TryGetValue(id) with
     | true, pending ->
         let oldCount = pending.Count
-        if count < 0 || oldCount + count > maxPendingHostBufferBytes then
+        if count < 0 || int64 oldCount + int64 count > int64 maxPendingHostBufferBytes then
             pending.Overflowed <- true
             0
         else
@@ -815,7 +858,12 @@ let private bufferBuilderCommitFromPrimitives (id: int) : int =
     | false, _ -> 0
 
 let private bufferBuilderAbortFromPrimitives (id: int) : int =
-    if pendingHostBufferBuilders.Remove(id) then 1 else 0
+    match pendingHostBufferBuilders.TryGetValue(id) with
+    | true, pending ->
+        pendingHostBufferBuilders.Remove(id) |> ignore
+        releasePendingUtf8Buffer pending
+        1
+    | false, _ -> 0
 
 let resetTestReports () : unit =
     browserTestReports.Clear()
@@ -946,35 +994,70 @@ let private freshModuleLoadState () =
 
 let mutable private moduleLoadState = freshModuleLoadState ()
 
+[<Literal>]
+let private MaxCanvasShmBytes = 67108864 // 64 MiB sparse cap (matches lazy broker op 12 & CanvasBacking/CanvasRaster)
+
 let mutable private activeCanvasShm : (nativeint * int) option = None
 let mutable private activeCanvasShmCursor = 0
+let mutable private ensureCanvasShmFn : (int -> bool) = fun _ -> false
 
 let setCanvasShm (basePtr: nativeint) (capacity: int) =
     activeCanvasShm <- if basePtr <> 0n && capacity > 0 then Some (basePtr, capacity) else None
     activeCanvasShmCursor <- 0
 
+let setCanvasShmEnsurer (fn: int -> bool) =
+    ensureCanvasShmFn <- fn
+
 let resetCanvasShmCursor () =
     activeCanvasShmCursor <- 0
 
-let private stageViewToCanvasShm (viewBits: int32) (expectedBytes: int) : int =
-    match activeCanvasShm with
-    | Some (basePtr, cap) when expectedBytes > 0 && activeCanvasShmCursor <= cap - expectedBytes ->
-        let offset = activeCanvasShmCursor
-        let copied = App.BrowserWasm.copyTypedArrayToNative viewBits (basePtr + nativeint offset) expectedBytes
-        if copied = expectedBytes then
-            activeCanvasShmCursor <- (offset + expectedBytes + 63) &&& (~~~63)
+let private tryBeginCanvasShm (expectedBytes: int) : struct (nativeint * int) =
+    if expectedBytes <= 0 || expectedBytes > MaxCanvasShmBytes then struct (0n, -1)
+    else
+        if activeCanvasShm.IsNone then
+            ensureCanvasShmFn expectedBytes |> ignore
+        match activeCanvasShm with
+        | Some (basePtr, cap) when expectedBytes <= cap && activeCanvasShmCursor <= cap - expectedBytes ->
+            let offset = activeCanvasShmCursor
+            struct (basePtr + nativeint offset, offset)
+        | _ -> struct (0n, -1)
+
+let private commitCanvasShm (offset: int) (byteCount: int) : int =
+    if offset < 0 || byteCount <= 0 || byteCount > MaxCanvasShmBytes then -1
+    else
+        match activeCanvasShm with
+        | Some (_, cap) when offset = activeCanvasShmCursor && byteCount <= cap && offset <= cap - byteCount ->
+            activeCanvasShmCursor <- (offset + byteCount + 63) &&& (~~~63)
             offset
-        else -1
-    | _ -> -1
+        | _ -> -1
+
+let private stageViewToCanvasShm (viewBits: int32) (expectedBytes: int) : int =
+    if expectedBytes <= 0 || expectedBytes > MaxCanvasShmBytes then -1
+    else
+        if activeCanvasShm.IsNone then
+            ensureCanvasShmFn expectedBytes |> ignore
+        match activeCanvasShm with
+        | Some (basePtr, cap) when expectedBytes <= cap && activeCanvasShmCursor <= cap - expectedBytes ->
+            let offset = activeCanvasShmCursor
+            let copied = App.BrowserWasm.copyTypedArrayToNative viewBits (basePtr + nativeint offset) expectedBytes
+            if copied = expectedBytes then
+                activeCanvasShmCursor <- (offset + expectedBytes + 63) &&& (~~~63)
+                offset
+            else -1
+        | _ -> -1
 
 let private stageBytesToCanvasShm (bytes: byte[]) : int =
-    match activeCanvasShm with
-    | Some (basePtr, cap) when bytes.Length > 0 && activeCanvasShmCursor <= cap - bytes.Length ->
-        let offset = activeCanvasShmCursor
-        System.Runtime.InteropServices.Marshal.Copy(bytes, 0, basePtr + nativeint offset, bytes.Length)
-        activeCanvasShmCursor <- (offset + bytes.Length + 63) &&& (~~~63)
-        offset
-    | _ -> -1
+    if isNull bytes || bytes.Length <= 0 || bytes.Length > MaxCanvasShmBytes then -1
+    else
+        if activeCanvasShm.IsNone then
+            ensureCanvasShmFn bytes.Length |> ignore
+        match activeCanvasShm with
+        | Some (basePtr, cap) when bytes.Length <= cap && activeCanvasShmCursor <= cap - bytes.Length ->
+            let offset = activeCanvasShmCursor
+            ReadOnlySpan<byte>(bytes).CopyTo(Span<byte>((basePtr + nativeint offset).ToPointer(), bytes.Length))
+            activeCanvasShmCursor <- (offset + bytes.Length + 63) &&& (~~~63)
+            offset
+        | _ -> -1
 
 let mutable private lazyFeatureCallback : int -> nativeint = fun _ -> 0n
 
@@ -1035,6 +1118,126 @@ and private registerSharedBufferPrimitiveBuiltinsCore (jit: Js.Asm.Jit.JitCompil
                         for i = copied to byteLen - 1 do
                             Marshal.WriteByte(dest, i, 0uy)
                     int64 copied))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_utf8_len"
+        (Js.Compile.Compile.DomUnaryDelegate(fun chain ->
+            let charCount =
+                Browser.SharedMemory.withImmutableBufferChainSegments (int chain) (fun segments _totalBytes ->
+                    let segCount = segments.Length
+                    if segCount = 0 then 0
+                    else
+                        let mutable asciiOnly = true
+                        let mutable totalBytes = 0
+                        for i = 0 to segCount - 1 do
+                            let seg = segments.[i]
+                            totalBytes <- totalBytes + seg.Count
+                            if asciiOnly then
+                                let arr = seg.Array
+                                let stop = seg.Offset + seg.Count
+                                let mutable j = seg.Offset
+                                while asciiOnly && j < stop do
+                                    if arr.[j] >= 0x80uy then asciiOnly <- false
+                                    j <- j + 1
+                        if asciiOnly then totalBytes
+                        else
+                            let decoder = System.Text.Encoding.UTF8.GetDecoder()
+                            let scratch = System.Buffers.ArrayPool<char>.Shared.Rent(4096)
+                            try
+                                let mutable chars = 0
+                                for i = 0 to segCount - 1 do
+                                    let seg = segments.[i]
+                                    let mutable pos = seg.Offset
+                                    let mutable rem = seg.Count
+                                    let isLastSeg = (i = segCount - 1)
+                                    let mutable doneSeg = false
+                                    while not doneSeg do
+                                        let mutable bytesUsed = 0
+                                        let mutable charsUsed = 0
+                                        let mutable completed = false
+                                        decoder.Convert(
+                                            seg.Array, pos, rem,
+                                            scratch, 0, scratch.Length,
+                                            (isLastSeg && rem = 0),
+                                            &bytesUsed, &charsUsed, &completed)
+                                        chars <- chars + charsUsed
+                                        pos <- pos + bytesUsed
+                                        rem <- rem - bytesUsed
+                                        if rem = 0 && (not isLastSeg || completed) then
+                                            doneSeg <- true
+                                chars
+                            finally
+                                System.Buffers.ArrayPool<char>.Shared.Return(scratch))
+                |> Option.defaultValue 0
+            int64 charCount))
+    Js.Compile.Compile.registerManagedHostBuiltin jit "browser_buffer_copy_utf8"
+        [ Js.Compile.Compile.HostArg.Smi; Js.Compile.Compile.HostArg.Ref; Js.Compile.Compile.HostArg.Smi ]
+        Js.Compile.Compile.HostResult.Smi
+        (Js.Compile.Compile.DomTernaryDelegate(fun chain block _offset ->
+            let block = nativeint block
+            if block = 0n || Marshal.ReadByte block <> Js.Value.Tagged.HeapTag.String then 0L
+            else
+                let units = int (uint32 (Marshal.ReadInt32 block) >>> 8)
+                if units <= 0 then 0L
+                else
+                    let dest = block + nativeint Js.QuoteLang.TypedPtr.Sizes.StringHeader
+                    let written =
+                        Browser.SharedMemory.withImmutableBufferChainSegments (int chain) (fun segments _totalBytes ->
+                            let segCount = segments.Length
+                            if segCount = 0 then 0
+                            else
+                                let mutable outPos = 0
+                                let mutable asciiOnly = true
+                                for i = 0 to segCount - 1 do
+                                    if asciiOnly then
+                                        let seg = segments.[i]
+                                        let arr = seg.Array
+                                        let stop = seg.Offset + seg.Count
+                                        let mutable j = seg.Offset
+                                        while asciiOnly && j < stop && outPos < units do
+                                            let b = arr.[j]
+                                            if b < 0x80uy then
+                                                Marshal.WriteInt16(dest, outPos * 2, int16 b)
+                                                outPos <- outPos + 1
+                                                j <- j + 1
+                                            else
+                                                asciiOnly <- false
+                                if asciiOnly then outPos
+                                else
+                                    let decoder = System.Text.Encoding.UTF8.GetDecoder()
+                                    let scratch = System.Buffers.ArrayPool<char>.Shared.Rent(4096)
+                                    try
+                                        outPos <- 0
+                                        for i = 0 to segCount - 1 do
+                                            let seg = segments.[i]
+                                            let mutable pos = seg.Offset
+                                            let mutable rem = seg.Count
+                                            let isLastSeg = (i = segCount - 1)
+                                            let mutable doneSeg = false
+                                            while not doneSeg && outPos < units do
+                                                let mutable bytesUsed = 0
+                                                let mutable charsUsed = 0
+                                                let mutable completed = false
+                                                let maxChars = min scratch.Length (units - outPos)
+                                                decoder.Convert(
+                                                    seg.Array, pos, rem,
+                                                    scratch, 0, maxChars,
+                                                    (isLastSeg && rem = 0),
+                                                    &bytesUsed, &charsUsed, &completed)
+                                                if charsUsed > 0 then
+                                                    System.Runtime.InteropServices.Marshal.Copy(
+                                                        scratch, 0, dest + nativeint (outPos * 2), charsUsed)
+                                                    outPos <- outPos + charsUsed
+                                                pos <- pos + bytesUsed
+                                                rem <- rem - bytesUsed
+                                                if rem = 0 && (not isLastSeg || completed) then
+                                                    doneSeg <- true
+                                        outPos
+                                    finally
+                                        System.Buffers.ArrayPool<char>.Shared.Return(scratch))
+                        |> Option.defaultValue 0
+                    if written < units then
+                        for i = written to units - 1 do
+                            Marshal.WriteInt16(dest, i * 2, 0s)
+                    int64 written))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_retain"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
             if Browser.SharedMemory.addImmutableBufferChainRef (int chainId) then 1L else 0L))
@@ -2947,17 +3150,23 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) (documen
                 App.BrowserWasm.compileAndPrepare jit
             | 1 ->
                 webGlTouched <- true
+                App.BrowserWebGl.setCanvasShmDirect tryBeginCanvasShm commitCanvasShm
                 App.BrowserWebGl.compileAndPrepare jit stageBytesToCanvasShm
             | 2 ->
                 webGpuTouched <- true
+                App.BrowserWebGpu.setCanvasShmDirect tryBeginCanvasShm commitCanvasShm
                 App.BrowserWebGpu.compileAndPrepare jit stageBytesToCanvasShm
             | 3 -> Js.Program.compilePageScriptForNativeExecution jit textCodingScript.Value
             | 4 -> Js.Program.compilePageScriptForNativeExecution jit webRtcScript.Value
             | 5 -> Js.Compile.Compile.compileWithBuiltinAccessNative true jit sharedCloneBridgeScript
             | _ -> 0n
     if wasmTouched then App.BrowserWasm.resetForNewWorld ()
-    if webGlTouched then App.BrowserWebGl.resetForNewWorld stageBytesToCanvasShm
-    if webGpuTouched then App.BrowserWebGpu.resetForNewWorld stageBytesToCanvasShm
+    if webGlTouched then
+        App.BrowserWebGl.setCanvasShmDirect tryBeginCanvasShm commitCanvasShm
+        App.BrowserWebGl.resetForNewWorld stageBytesToCanvasShm
+    if webGpuTouched then
+        App.BrowserWebGpu.setCanvasShmDirect tryBeginCanvasShm commitCanvasShm
+        App.BrowserWebGpu.resetForNewWorld stageBytesToCanvasShm
     if not prebaked then
         runQuoteLangInstaller jit "quotelang-lazy-features-install" (fun () -> Js.QuoteLang.LazyFeaturesRuntime.globalsQuotation)
         Js.Compile.BaselineV4.invalidateAllICSlots()

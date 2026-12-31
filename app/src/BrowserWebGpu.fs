@@ -6,6 +6,7 @@ open System
 open System.Collections.Generic
 open System.Runtime.InteropServices
 open System.Text
+open Microsoft.FSharp.NativeInterop
 open Js.Compile.Compile
 open Js.Value.Tagged
 open Gpu.Ir
@@ -73,6 +74,18 @@ type internal CmdRecord =
     | CmdCopyBufToBuf of srcId: int * srcOff: uint64 * dstId: int * dstOff: uint64 * sz: uint64
     | CmdCopyTexToBuf of texId: int * dstId: int * dstOff: uint64 * bytesPerRow: uint32 * w: uint32 * h: uint32
 
+[<Literal>]
+let private MaxCanvasShmBytes = 67108864L // 64 MiB sparse cap (matches CanvasBacking/CanvasRaster 16M px)
+
+[<Literal>]
+let private StagingRingCount = 3
+
+type internal StagingSlot = {
+    mutable Buffer: GpuBuffer option
+    mutable Size: uint64
+    mutable Fence: GpuFence option
+}
+
 type Realm() =
     let mutable devOpt : IGpuDevice option = Option.None
     let mutable nextId = 1
@@ -88,6 +101,12 @@ type Realm() =
     let computePipes = Dictionary<int, GpuComputePipeState>()
     let encoders = Dictionary<int, List<CmdRecord>>()
     let cmdBufs = Dictionary<int, CmdRecord list>()
+    let stagingRing = Array.init StagingRingCount (fun _ -> { Buffer = Option.None; Size = 0UL; Fence = Option.None })
+    let mutable stagingNext = 0
+    let mutable presentScratch : byte[] = [||]
+    let mutable f64Scratch : float[] = Array.zeroCreate<float> 32
+    let mutable submitIdsScratch : int[] = Array.zeroCreate<int> 16
+    let mutable presentOverflowLogged = false
     let mutable stagedBytes : byte[] = [||]
     let mutable disposed = false
 
@@ -105,6 +124,49 @@ type Realm() =
     member _.Device = ensureDevice ()
     member _.SetStaged(bs: byte[]) = stagedBytes <- bs
     member _.GetStaged() = stagedBytes
+    member _.GetPresentScratch(total: int) : byte[] =
+        if presentScratch.Length <> total then
+            presentScratch <- GC.AllocateUninitializedArray<byte> total
+        presentScratch
+    member _.GetStagedExact(total: int) : byte[] =
+        if stagedBytes.Length <> total then
+            stagedBytes <- GC.AllocateUninitializedArray<byte> total
+        stagedBytes
+    member _.ReadF64Scratch(raw: int64, count: int) : float[] =
+        if f64Scratch.Length < count then
+            f64Scratch <- Array.zeroCreate<float> (max count (f64Scratch.Length * 2))
+        if count > 0 then
+            let byteLen = count * 8
+            use p = fixed &f64Scratch.[0]
+            let copied = App.BrowserWasm.copyTypedArrayToNative (int32 raw) (NativePtr.toNativeInt p) byteLen
+            if copied < byteLen then
+                let startByte = max 0 copied
+                Span<byte>(NativePtr.toVoidPtr p, byteLen).Slice(startByte).Clear()
+        f64Scratch
+    member _.GetSubmitIdsScratch(count: int) : int[] =
+        if submitIdsScratch.Length < count then
+            submitIdsScratch <- Array.zeroCreate<int> (max count (submitIdsScratch.Length * 2))
+        submitIdsScratch
+    member _.LogPresentOverflowOnce(msg: string) =
+        if not presentOverflowLogged then
+            presentOverflowLogged <- true
+            eprintfn "[webgpu] %s" msg
+    member internal _.AcquireStagingBuffer(dev: IGpuDevice, requiredBytes: uint64) : StagingSlot * GpuBuffer =
+        let slot = stagingRing.[stagingNext]
+        stagingNext <- (stagingNext + 1) % StagingRingCount
+        match slot.Fence with
+        | Some f ->
+            dev.WaitFence(f, UInt64.MaxValue) |> ignore
+            slot.Fence <- Option.None
+        | Option.None -> ()
+        match slot.Buffer with
+        | Some existing when slot.Size >= requiredBytes -> slot, existing
+        | oldOpt ->
+            oldOpt |> Option.iter dev.DestroyBuffer
+            let fresh = dev.CreateBuffer { Size = requiredBytes; Usage = BufferUsage.CopyDst; Label = "webgpu_present_ring" }
+            slot.Buffer <- Some fresh
+            slot.Size <- requiredBytes
+            slot, fresh
     member _.AllocId() = allocId ()
     member internal _.Buffers = buffers
     member internal _.Textures = textures
@@ -118,11 +180,15 @@ type Realm() =
     member internal _.Encoders = encoders
     member internal _.CmdBufs = cmdBufs
 
-    member _.Submit(ids: int[]) =
+    member this.Submit(ids: int[]) =
+        this.SubmitSlice(ids, ids.Length)
+
+    member _.SubmitSlice(ids: int[], count: int) =
         match ensureDevice () with
         | Error _ -> ()
         | Ok dev ->
-            for id in ids do
+            for i in 0 .. count - 1 do
+                let id = ids.[i]
                 match cmdBufs.TryGetValue id with
                 | false, _ -> ()
                 | true, recs ->
@@ -187,12 +253,26 @@ type Realm() =
                     for kv in views do dev.DestroyTextureView kv.Value.Handle
                     for kv in textures do dev.DestroyTexture kv.Value.Handle
                     for kv in buffers do dev.DestroyBuffer kv.Value.Handle
+                    for slot in stagingRing do
+                        slot.Fence |> Option.iter (fun f -> dev.WaitFence(f, UInt64.MaxValue) |> ignore)
+                        slot.Fence <- Option.None
+                        slot.Buffer |> Option.iter dev.DestroyBuffer
+                        slot.Buffer <- Option.None
+                        slot.Size <- 0UL
+                    presentScratch <- [||]
+                    stagedBytes <- [||]
                     dev.Dispose())
                 devOpt <- Option.None
 
 let mutable private active : Realm option = Option.None
 let mutable private registeredJit : Js.Asm.Jit.JitCompiler option = Option.None
 let mutable private stageCanvasShmFn : (byte[] -> int) = fun _ -> -1
+let mutable private beginCanvasShmFn : (int -> struct (nativeint * int)) = fun _ -> struct (0n, -1)
+let mutable private commitCanvasShmFn : (int -> int -> int) = fun _ _ -> -1
+
+let setCanvasShmDirect (beginStage: int -> struct (nativeint * int)) (commitStage: int -> int -> int) =
+    beginCanvasShmFn <- beginStage
+    commitCanvasShmFn <- commitStage
 
 let capture () : Realm option = active
 let restore (r: Realm option) = active <- r
@@ -204,32 +284,19 @@ let private argInt (raw: int64) : int =
     let v = int32 raw
     if isSmi v then smiValue v else 0
 
-let private readF64 (raw: int64) (count: int) : float[] =
-    let out = Array.zeroCreate<float> count
-    let bytes = Array.zeroCreate<byte> (count * 8)
-    let h = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-    try
-        let copied = App.BrowserWasm.copyTypedArrayToNative (int32 raw) (h.AddrOfPinnedObject()) bytes.Length
-        if copied > 0 then Buffer.BlockCopy(bytes, 0, out, 0, min copied bytes.Length)
-    finally h.Free()
-    out
-
 let private readBytes (raw: int64) (byteLen: int) : byte[] =
     if byteLen <= 0 then [||]
     else
-        let bytes = Array.zeroCreate<byte> byteLen
-        let h = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-        try
-            let copied = App.BrowserWasm.copyTypedArrayToNative (int32 raw) (h.AddrOfPinnedObject()) byteLen
-            if copied = byteLen then bytes elif copied > 0 then bytes.[0 .. copied - 1] else [||]
-        finally h.Free()
+        let bytes = GC.AllocateUninitializedArray<byte> byteLen
+        use p = fixed &bytes.[0]
+        let copied = App.BrowserWasm.copyTypedArrayToNative (int32 raw) (NativePtr.toNativeInt p) byteLen
+        if copied = byteLen then bytes elif copied > 0 then bytes.[0 .. copied - 1] else [||]
 
 let private writeBytes (raw: int64) (src: byte[]) : int =
     if src.Length = 0 then 0
     else
-        let h = GCHandle.Alloc(src, GCHandleType.Pinned)
-        try App.BrowserWasm.copyNativeToTypedArray (int32 raw) (h.AddrOfPinnedObject()) src.Length
-        finally h.Free()
+        use p = fixed &src.[0]
+        App.BrowserWasm.copyNativeToTypedArray (int32 raw) (NativePtr.toNativeInt p) src.Length
 
 let private readStr (raw: int64) : string =
     match Js.Runtime.Builtins.tryDecodeTaggedString raw with
@@ -345,6 +412,7 @@ let private gpuCall (op: int64) (arg: int64) (extra: int64) : int64 =
             match realm.Device with
             | Error _ -> -1L
             | Ok dev ->
+                let inline readF64 raw count = realm.ReadF64Scratch(raw, count)
                 match opcode with
                 | 2 ->
                     // stage string
@@ -380,11 +448,18 @@ let private gpuCall (op: int64) (arg: int64) (extra: int64) : int64 =
                     // readBuffer(bufId, offset, size) -> staged bytes
                     let a = readF64 arg 3
                     let b = realm.Buffers.[int a.[0]]
-                    let sz = int a.[2]
-                    let dst = Array.zeroCreate<byte> sz
-                    dev.ReadBuffer(b.Handle, uint64 a.[1], dst)
-                    realm.SetStaged dst
-                    int64 sz
+                    let sz64 = int64 a.[2]
+                    if sz64 <= 0L then
+                        realm.SetStaged [||]
+                        0L
+                    elif sz64 > MaxCanvasShmBytes then
+                        realm.LogPresentOverflowOnce(sprintf "readBuffer exceeds 64 MiB cap (%d bytes)" sz64)
+                        -1L
+                    else
+                        let sz = int sz64
+                        let dst = realm.GetStagedExact sz
+                        dev.ReadBuffer(b.Handle, uint64 a.[1], dst)
+                        int64 sz
 
                 // Textures & Views & Samplers
                 | 20 ->
@@ -651,22 +726,45 @@ let private gpuCall (op: int64) (arg: int64) (extra: int64) : int64 =
                 | 78 ->
                     // submit([cmdBufIds...])
                     let n = argInt extra
-                    let a = readF64 arg n
-                    realm.Submit(a |> Array.map int)
+                    if n > 0 then
+                        let a = readF64 arg n
+                        let ids = realm.GetSubmitIdsScratch n
+                        for i in 0 .. n - 1 do ids.[i] <- int a.[i]
+                        realm.SubmitSlice(ids, n)
                     0L
                 | 80 ->
-                    // presentTextureToShm(texId) -> shmOffset
+                    // presentTextureToShm(texId) -> uses persistent 3-slot staging buffer ring + reusable scratch + SHM Span<byte>.
+                    // Returns shmOffset (>= 0), -2L when staged in realm (SHM full / unavailable), or -1L on invalid dimensions.
                     let t = realm.Textures.[argInt arg]
-                    let total = int (t.Width * t.Height * 4u)
-                    let rb = dev.CreateBuffer { Size = uint64 total; Usage = BufferUsage.CopyDst; Label = "webgpu_present" }
-                    let enc = dev.CreateCommandEncoder()
-                    enc.CopyTextureToBuffer(t.Handle, 0u, 0u, t.Width, t.Height, rb, 0UL, t.Width * 4u)
-                    let f = dev.Submit [| enc.Finish() |]
-                    dev.WaitFence(f, UInt64.MaxValue) |> ignore
-                    let px = Array.zeroCreate<byte> total
-                    dev.ReadBuffer(rb, 0UL, px)
-                    dev.DestroyBuffer rb
-                    int64 (stageCanvasShmFn px)
+                    let rowBytes64 = uint64 t.Width * 4UL
+                    let maxBytes64 = uint64 MaxCanvasShmBytes
+                    if t.Width = 0u || t.Height = 0u || rowBytes64 > maxBytes64 || uint64 t.Height > maxBytes64 / rowBytes64 then
+                        realm.LogPresentOverflowOnce(sprintf "presentTextureToShm exceeds 64 MiB cap (%ux%u)" t.Width t.Height)
+                        -1L
+                    else
+                        let total64 = rowBytes64 * uint64 t.Height
+                        let total = int total64
+                        let slot, rb = realm.AcquireStagingBuffer(dev, total64)
+                        let enc = dev.CreateCommandEncoder()
+                        enc.CopyTextureToBuffer(t.Handle, 0u, 0u, t.Width, t.Height, rb, 0UL, uint32 rowBytes64)
+                        let f = dev.Submit [| enc.Finish() |]
+                        slot.Fence <- Some f
+                        dev.WaitFence(f, UInt64.MaxValue) |> ignore
+                        slot.Fence <- Option.None
+                        let px = realm.GetPresentScratch total
+                        dev.ReadBuffer(rb, 0UL, px)
+                        let struct (shmPtr, shmOff) = beginCanvasShmFn total
+                        let offset =
+                            if shmPtr <> 0n && shmOff >= 0 then
+                                ReadOnlySpan<byte>(px, 0, total).CopyTo(Span<byte>(shmPtr.ToPointer(), total))
+                                commitCanvasShmFn shmOff total
+                            else
+                                stageCanvasShmFn px
+                        if offset >= 0 then int64 offset
+                        else
+                            realm.SetStaged(Array.copy px)
+                            realm.LogPresentOverflowOnce(sprintf "presentTextureToShm SHM unavailable/full for %ux%u (%d bytes); staged in realm (sentinel -2)" t.Width t.Height total)
+                            -2L
                 | _ -> -1L
     with ex ->
         if Environment.GetEnvironmentVariable("WEBGPU_TRACE") = "1" then
